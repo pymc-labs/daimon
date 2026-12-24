@@ -44,7 +44,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     is_public_thread,
 )
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
-from daimon.core.agent_servers import AgentServer, servers_of
+from daimon.core.agent_servers import AgentServer, usable_by
 from daimon.core.artifact_pages.access import can_edit
 from daimon.core.artifact_pages.documents import build_list_query, check_tool_read
 from daimon.core.artifact_pages.model import ArtifactError
@@ -603,7 +603,9 @@ async def authorize_source(
         server_url = str(watch.source_state["server_url"])
         tool = str(watch.source_state.get("tool"))
         async with runtime.session_factory() as db:
-            held = await servers_of(db, tenant_id=watch.tenant_id, agent=agent)
+            held = await usable_by(
+                db, tenant_id=watch.tenant_id, agent=agent, person=watch.owner_account_id
+            )
         server = attached_server(
             held, server_url, tool, name=str(watch.source_state.get("server_name_at_enrollment"))
         )

@@ -17,7 +17,7 @@ from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_servers import definition_servers, given_by_agent
+from daimon.core.agent_servers import AgentServer, usable_by
 from daimon.core.config import Settings
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
@@ -239,14 +239,29 @@ def _rule_channels(spec: object) -> list[str | None]:
     return list(dict.fromkeys(found))
 
 
+async def _servers(
+    env: Env, agents: Sequence[BetaManagedAgentsAgent]
+) -> dict[str, list[AgentServer]]:
+    """What each agent has for the person who checks, by agent id."""
+    async with env.sm() as session:
+        return {
+            agent.id: await usable_by(
+                session, tenant_id=env.who.tenant_id, agent=agent, person=env.who.account_id
+            )
+            for agent in agents
+        }
+
+
 async def _catalog(env: Env, spec: object) -> Catalog:
     channels = _rule_channels(spec)
-    async with env.sm() as session:
-        given = await given_by_agent(session, tenant_id=env.who.tenant_id)
+    listed = await env.agents() if env.agents is not None else ()
+    held = await _servers(env, listed)
+
+    async def again() -> Sequence[BetaManagedAgentsAgent]:
+        return listed
 
     def rules_of(agent: BetaManagedAgentsAgent) -> RuleLookup:
-        held = (*definition_servers(agent), *given.get(agent.id, ()))
-        servers = {s.name: s.address for s in held}
+        servers = {s.name: s.address for s in held.get(agent.id, ())}
         lookups = [
             agent_rule_lookup(
                 env.sm,
@@ -266,12 +281,12 @@ async def _catalog(env: Env, spec: object) -> Catalog:
 
     return await tool_catalogs.tool_catalog(
         env.settings.tool_safety,
-        env.agents,
+        None if env.agents is None else again,
         env.skills,
         spec=spec,
         rules_of=rules_of,
         default_agent=slug(default_agent_name(env.settings)),
-        given=given,
+        servers=held,
     )
 
 
@@ -385,10 +400,14 @@ async def publish_checks(
     listed = await env.agents() if env.agents is not None else ()
     if probe and spec is not None:
         default = slug(default_agent_name(env.settings))
-        async with env.sm() as session:
-            given = await given_by_agent(session, tenant_id=env.who.tenant_id)
         live, inputs, sign_in = await tool_catalogs.live_listing(
-            env.sm, env.settings, env.who.tenant_id, listed, spec, default, given
+            env.sm,
+            env.settings,
+            env.who.tenant_id,
+            listed,
+            spec,
+            default,
+            await _servers(env, listed),
         )
         catalog = catalog.model_copy(
             update={"live_tools": live, "tool_inputs": inputs, "needs_sign_in": sign_in}

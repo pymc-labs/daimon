@@ -18,7 +18,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import OPEN_RULE, TenantAccessPolicy
 from daimon.core.agent_model_names import AmbiguousModel
-from daimon.core.agent_servers import servers_of
+from daimon.core.agent_servers import named
 from daimon.core.authz import Action, Place, authorize, build_agent_ref
 from daimon.core.backend_refusals import refusal_card
 from daimon.core.channel_backend import (
@@ -269,14 +269,20 @@ async def _compare_skills(
 
 
 async def tool_server_url(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, tool_key: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+    tool_key: str,
+    person: uuid.UUID | None = None,
 ) -> str:
-    """The URL of the connection `tool_key` (connection/tool) names on `agent`."""
+    """The URL of the connection `tool_key` (connection/tool) names on `agent`, for the person
+    who sets the rule (None: nobody known)."""
     server, sep, tool = tool_key.partition("/")
     if sep and server and tool and "/" not in tool:
-        for entry in await servers_of(session, tenant_id=tenant_id, agent=agent):
-            if entry.name == server:
-                return entry.address
+        entry = await named(session, tenant_id=tenant_id, agent=agent, word=server, person=person)
+        if entry is not None:
+            return entry.address
     raise ChannelChangeRefused(_BAD_TOOL, kind="invalid", reason="bad_tool")
 
 

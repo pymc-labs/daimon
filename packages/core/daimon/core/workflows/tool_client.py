@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 import anthropic
+from daimon.core.agent_servers import named
 from daimon.core.call_place import CallPlace
 from daimon.core.config import PollableTool, Settings
 from daimon.core.connections import calls
@@ -48,7 +49,6 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.own_tools import ACTION_STEP_TOOLS, RETRY_HINT
 from daimon.core.stores import agent_mcp_credentials as credential_store
-from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
@@ -160,13 +160,17 @@ class McpToolClient:
     async def server_url(self, work: StepWork, server: str) -> str | None:
         if server == DAIMON_SERVER_NAME:
             return self._own_url()
-        agent_id, agent = await self._agent(work)
+        _, agent = await self._agent(work)
         urls = [str(s.url) for s in agent.mcp_servers if s.name == server]
         if urls or self.connections is None:
             return urls[0] if len(urls) == 1 else None
         async with self.sm() as s:
             return await given_address(
-                s, tenant_id=work.run.tenant_id, agent_id=agent_id, server=server
+                s,
+                tenant_id=work.run.tenant_id,
+                agent=agent,
+                person=work.run.run_as_account_id,
+                server=server,
             )
 
     async def call(
@@ -197,7 +201,11 @@ class McpToolClient:
             if not names and self.connections is not None:
                 async with self.sm() as s:
                     given = await given_name(
-                        s, tenant_id=work.run.tenant_id, agent_id=agent_id, address=url
+                        s,
+                        tenant_id=work.run.tenant_id,
+                        agent=agent,
+                        person=work.run.run_as_account_id,
+                        address=url,
                     )
                 if given is not None:
                     return await self._call_given(
@@ -444,9 +452,11 @@ class McpPollClient:
         urls = [str(s.url) for s in record.mcp_servers if s.name == server]
         if not urls and self.connections is not None:
             async with self.sm() as s:
-                held = await store.agent_connections(s, tenant_id=tenant_id, agent_id=agent_id)
-            if (conn := next((c for c, h in held if h.name == server), None)) is not None:
-                return await self._read_given(self.connections, agent_id, conn, server, name, args)
+                found = await named(s, tenant_id=tenant_id, agent=record, word=server, person=None)
+            if found is not None and found.connection is not None:
+                return await self._read_given(
+                    self.connections, agent_id, found.connection, server, name, args
+                )
         if len(urls) != 1 or not _enabled(record, server, name):
             raise PollPaused("tool_unlisted")
         url = urls[0]

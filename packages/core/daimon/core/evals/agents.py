@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from itertools import chain
 
 from anthropic import AsyncAnthropic
-from daimon.core.agent_servers import definition_servers, given_by_agent
+from daimon.core.agent_servers import usable_by
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.evals.format import JsonObject
 from daimon.core.routine_service import isolation_view_loader
@@ -45,8 +45,10 @@ def server_lookup(
     async def lookup(tenant_id: uuid.UUID) -> list[str]:
         agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
         async with sessions() as session:
-            given = await given_by_agent(session, tenant_id=tenant_id)
-        held = (server for agent in agents for server in definition_servers(agent))
-        return [server.address for server in (*held, *chain.from_iterable(given.values()))]
+            held = [
+                await usable_by(session, tenant_id=tenant_id, agent=agent, person=None)
+                for agent in agents
+            ]
+        return [server.address for server in chain.from_iterable(held)]
 
     return lookup

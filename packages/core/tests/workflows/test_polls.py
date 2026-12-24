@@ -320,12 +320,17 @@ def test_polls_only_record_events_and_the_client_decides_every_call() -> None:
     }
     assert not {"start_run", "start"} & used, "a poll never starts a run itself"
     tree = ast.parse((root / "tool_client.py").read_text())
-    listing = next(
-        f for f in ast.walk(tree) if isinstance(f, ast.AsyncFunctionDef) and f.name == "_listing"
-    )
     called = {
-        c.func.id
-        for c in ast.walk(listing)
-        if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+        f.name: {
+            c.func.id if isinstance(c.func, ast.Name) else c.func.attr
+            for c in ast.walk(f)
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Name | ast.Attribute)
+        }
+        for f in ast.walk(tree)
+        if isinstance(f, ast.AsyncFunctionDef | ast.FunctionDef)
     }
-    assert "decide_unattended_call" in called, "the poll client asks the one unattended decision"
+    for read in ("read", "_read_given"):
+        assert "_checked" in called[read], f"{read} reads a tool without checking its listing"
+    assert "decide_unattended_call" in called["_checked"], (
+        "the poll client asks the one unattended decision"
+    )

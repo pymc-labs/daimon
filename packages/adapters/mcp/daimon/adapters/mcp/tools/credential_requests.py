@@ -56,7 +56,7 @@ from daimon.adapters.mcp.tools.teams._send import (
 )
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.agent_servers import servers_of
+from daimon.core.agent_servers import usable_by
 from daimon.core.config import PollableTool, load_watches_settings
 from daimon.core.connections.connect_card import CONNECT_KINDS, Shown
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
@@ -880,7 +880,9 @@ async def _watch_server_url(
     if server.lower().startswith("https://"):
         return ascii_mcp_url(server), ma_agent
     async with runtime.session_factory() as session:
-        held = await servers_of(session, tenant_id=auth.tenant_id, agent=ma_agent)
+        held = await usable_by(
+            session, tenant_id=auth.tenant_id, agent=ma_agent, person=auth.account_id
+        )
     attached = [item for item in held if item.name == server]
     if len(attached) != 1 or server == DAIMON_SERVER_NAME:
         raise ToolError("This agent has no such server. Ask me to list its servers.")
