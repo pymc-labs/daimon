@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
+import type { Use } from "@/components/Uses"
 import { ApiError, api, stream } from "@/lib/api"
 import { usePaged } from "@/lib/hooks"
 import { ACTIVE_RUN, project } from "./runs"
@@ -16,6 +17,7 @@ export const useWorkflows = () => useQuery({ queryKey: ["workflows"], queryFn: (
 export const useWorkflow = (id: string) => useQuery({ queryKey: ["workflows", id], queryFn: () => api.get<Workflow>(base(id)), enabled: !!id })
 export const useDraft = (id: string, enabled = true) => useQuery({ queryKey: ["workflows", id, "draft"], queryFn: () => api.get<Draft>(`${base(id)}/draft`), enabled })
 export const getDraft = (id: string) => api.get<Draft>(`${base(id)}/draft`)
+export const useUses = (id: string) => useQuery({ queryKey: ["workflows", id, "uses"], queryFn: () => api.get<Use[]>(`${base(id)}/uses`) })
 export const useVersions = (id: string) => useQuery({ queryKey: ["workflows", id, "versions"], queryFn: () => api.get<Version[]>(`${base(id)}/versions`) })
 export const useSavedState = (id: string) => useQuery({ queryKey: ["workflows", id, "state"], queryFn: () => api.get<SavedState>(`${base(id)}/state`) })
 export function useClearState(id: string) {

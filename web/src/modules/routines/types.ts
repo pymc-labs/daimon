@@ -1,10 +1,9 @@
+import type { Use } from "@/components/Uses"
+
 export type Choice = { id: string; name: string }
 /** Where a routine posts; a thread gets no "#". */
 export type Destination = Choice & { kind?: "channel" | "thread" }
 export type CatchUp = "skip" | "run-once"
-
-/** A connection the routine uses with its owner's yes, and where that stands. */
-export type Use = { id: string; name: string; state: "allowed" | "waiting" | "declined" | "lost" }
 
 export type Routine = {
   id: string
