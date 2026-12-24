@@ -142,7 +142,6 @@ shutting down. Any such connection blocks the preview in step 10 and the move.
 
 <!-- knowledge: web -->
 In the agent editor, select the old data server and choose **Disconnect**.
-For a plain MCP server, choose **Remove server**, then review and apply the draft.
 <!-- /knowledge -->
 
 <!-- step stop -->
