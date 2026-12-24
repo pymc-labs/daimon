@@ -298,6 +298,7 @@ _KEPT_NAME_COLUMNS = {
     ("space_agents", "agent_name"): "the provider's listing when the workspace was prepared",
     ("space_move_agents", "agent_name"): "the provider's listing when the workspace was prepared",
     ("space_status", "default_agent_name"): "the default agent when the workspace was prepared",
+    ("connection_agents", "name"): "what the agent calls the connection, not the agent",
 }
 # Moved outside the column lists: by `rename_selfhosted_agent` and by hand.
 _OTHER_RENAMED = {("selfhosted_agents", "name"), ("user_config", "agent_name")}

@@ -38,7 +38,7 @@ function Body({ path, asked: a }: { path: string; asked: Asked }) {
         <ul className="space-y-1 text-sm break-words">{a.facts.map((f, i) => <li key={i}>{f}</li>)}</ul>
         {a.button && (
           <form className="mt-4 space-y-1.5" onSubmit={submit}>
-            {wantsKey && <Input type="password" autoComplete="off" autoFocus aria-label="Key" value={key} onChange={(e) => setKey(e.target.value)} />}
+            {wantsKey && <Input type="password" autoComplete="off" autoFocus aria-label="Key" placeholder="Key" value={key} onChange={(e) => setKey(e.target.value)} />}
             <div className="flex justify-end"><Button type="submit" disabled={press.isPending || (wantsKey && !key.trim())}>{wantsKey ? "Save key" : a.button}</Button></div>
           </form>
         )}
