@@ -100,7 +100,7 @@ async def _answer(
         return
     try:
         actor = await _presser(interaction, runtime, row)
-        step = await connect.press(deps, actor, row.token, key=key, located=True)
+        step = await connect.press(deps, actor, row.token, key=key)
     except Exception as err:
         # Class name only: the exception may carry the submitted key.
         _log.warning("connection_forms.press_failed", err_type=type(err).__name__)

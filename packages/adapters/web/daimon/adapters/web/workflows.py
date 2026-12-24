@@ -29,7 +29,7 @@ from daimon.adapters.web.paging import PageRequest, page_of, send
 from daimon.adapters.web.routines import reachable_channels_of
 from daimon.adapters.web.run_wakeups import RunWakeups
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core.agent_servers import usable_by
+from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.channel_audience import channels_with_outsiders
 from daimon.core.routine_files import FileGone, read_file
 from daimon.core.stores import tenants
@@ -191,16 +191,12 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
         agents: list[catalog.AgentOption] = []
         tools: dict[str, catalog.ToolOption] = {}
         usable = sorted(await usable_agents(caller), key=lambda a: a.name.lower())
-        async with runtime.sessionmaker() as db:
-            held = {
-                a.id: await usable_by(
-                    db, tenant_id=tenant_id, agent=a, person=caller.person.account_id
-                )
-                for a in usable
-            }
+        reached = await reached_by(
+            runtime.sessionmaker, tenant_id=tenant_id, account_id=caller.person.account_id
+        )
         for agent in usable:
             # `server/*` names no tool to pick; a spec may still name one under it.
-            own = catalog.agent_tool_ids(agent, held[agent.id])
+            own = catalog.agent_tool_ids(agent, usable_by(agent, reached))
             ids = [t for t in own if not t.endswith("/*")]
             for tool_id in ids:
                 tools.setdefault(

@@ -5,9 +5,8 @@ Every path runs in the same order. The reach is decided before anything leaves D
 (`decide_read`), then the server's listing is read (the tools through a cache, noted for an
 admin's review on a miss), the tool or skill is looked up as `review` finds it for the caller
 and decided (`decide_call`, `decide_via`, `decide_read`), and only then is the server dialled
-for the call or the read. An agent's reach is `agent_use`, read afresh for each use, and what
-was given to it is used as itself (`GivenTo`), or with the own sign-in of the one person the
-turn runs for, who let that agent (`Reach.signer`). Each use ends in
+for the call or the read. An agent's reach is `agent_use`, read afresh for each use, with the
+access of the person its turn runs for. Each use ends in
 one record (`record`) with its outcome and the agent that made it, never its arguments or
 its result. A record that cannot be written is logged and does not fail the call, as the
 security audit is kept everywhere else (`security_audit.write_failed`): the work was
@@ -29,7 +28,7 @@ from typing import Final, Literal
 import httpx
 import structlog
 from daimon.core.config import Settings
-from daimon.core.connections import agents, review, sign_in
+from daimon.core.connections import review, sign_in
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
 from daimon.core.connections.decide import (
@@ -41,9 +40,9 @@ from daimon.core.connections.decide import (
     decide_via,
 )
 from daimon.core.connections.model import (
+    GONE,
     Actor,
     Deps,
-    GivenTo,
     Offered,
     Person,
     Reach,
@@ -156,9 +155,9 @@ channel's rules, as for a server attached to the agent."""
 
 @dataclass(frozen=True, slots=True)
 class ByAgent:
-    """An agent's use in its running turn: with the access of the person who asks (`turn.person`),
-    or as itself on a connection given to it. `approved` is for a call Daimon makes for the agent
-    (`via` is `run`): a person approved exactly this one."""
+    """An agent's use in its running turn, with the access of the person it runs for
+    (`turn.person`), None for somebody from outside. `approved` is for a call Daimon makes for the
+    agent (`via` is `run`): a person approved exactly this one."""
 
     turn: AgentTurn
     verdict: Verdict
@@ -169,16 +168,9 @@ Caller = Person | ByAgent
 """Who uses a connection: a person from their coding tool or the web app, or an agent."""
 
 
-def _access(caller: Caller, reach: Reach) -> Person | GivenTo:
-    """Whose access the use has. On what it was given, an agent signs in as nobody but the
-    person `agent_use` found to have let it."""
-    if isinstance(caller, Person):
-        return caller
-    if reach.given:
-        return reach.signer or GivenTo(caller.turn.place.tenant_id)
-    if caller.turn.person is None:
-        raise ValueError("nobody asks, so only a given connection can be used")
-    return caller.turn.person
+def _access(caller: Caller) -> Person | None:
+    """Whose access the use has."""
+    return caller if isinstance(caller, Person) else caller.turn.person
 
 
 OPERATION: Final = "connection_call"
@@ -305,7 +297,7 @@ async def recent(
     limit: int = 100,
 ) -> list[Call]:
     """The latest recorded uses in a workspace, newest first, of one connection, by whatever name
-    an agent has for it, and one person where given. A use that reached none counts by its key,
+    it was used, and one person where given. A use that reached none counts by its key,
     only since the connection was added, as one removed before may have had the key."""
     async with sessions() as session:
         rows = await list_recent(
@@ -429,31 +421,24 @@ async def sign_in_link(deps: CallDeps, person: Person, conn: ConnectionRow) -> s
 
 
 async def signs_in_to(
-    deps: CallDeps, actor: Actor, connection_id: uuid.UUID, agent_id: str | None
+    deps: CallDeps, actor: Actor, connection_id: uuid.UUID
 ) -> ConnectionRow | Refused:
     """The connection, where the asker may sign in to it, by the one rule every place that
-    offers a sign-in follows: they reach or manage it, or the agent they ask (`agent_id`) was
-    given it, each person signs in to it, and this Daimon has keys and an address for it."""
+    offers a sign-in follows: they reach or manage it, each person signs in to it, and this
+    Daimon has keys and an address for it."""
     person = actor.person
     async with deps.upstream.sessions() as session:
         conn = await store.get_connection(
             session, tenant_id=person.tenant_id, connection_id=connection_id
         )
-        given = agent_id is not None and connection_id in {
-            held.id
-            for held, _ in await store.agent_connections(
-                session, tenant_id=person.tenant_id, agent_id=agent_id
-            )
-        }
     if conn is None or not (
-        given
-        or manages(actor, conn)
+        manages(actor, conn)
         or any(
             reach.connection.id == conn.id
             for reach in await reachable(deps.upstream.sessions, person, now=deps.upstream.clock())
         )
     ):
-        return Refused(agents.GONE)
+        return Refused(GONE)
     if conn.sign_in != "person":
         return Refused(NO_OWN_SIGN_IN)
     if (missing := keys_missing(deps.upstream.fernet, conn.sign_in)) is not None:
@@ -461,18 +446,16 @@ async def signs_in_to(
     return Refused(SIGN_IN_NOT_SET_UP) if deps.app_root_url is None else conn
 
 
-async def sign_in_refusal(
-    deps: CallDeps, actor: Actor, connection_id: uuid.UUID, *, agent_id: str | None = None
-) -> Refused | None:
+async def sign_in_refusal(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Refused | None:
     """Why the asker cannot sign in to this connection, asked before a link is made; None
     where they can."""
-    found = await signs_in_to(deps, actor, connection_id, agent_id)
+    found = await signs_in_to(deps, actor, connection_id)
     return found if isinstance(found, Refused) else None
 
 
 async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> str | Refused:
     """A sign-in link for the asker alone, good for ten minutes."""
-    found = await signs_in_to(deps, actor, connection_id, None)
+    found = await signs_in_to(deps, actor, connection_id)
     if isinstance(found, Refused):
         return found
     link = await sign_in_link(deps, actor.person, found)
@@ -492,11 +475,10 @@ async def end_sign_in(deps: CallDeps, person: Person, connection_id: uuid.UUID) 
 async def how_to_sign_in(deps: CallDeps, caller: Caller, reach: Reach) -> str:
     """What the caller reads where the sign-in is missing. A link signs in whoever opens it as
     the person it was made for, so an agent never gets one: it asks for the button instead, or,
-    where nobody's sign-in could be used or nobody is there to press, for a chat with itself."""
+    where nobody is there to press, for a chat with itself."""
     conn = reach.connection
     if isinstance(caller, ByAgent):
-        turn = caller.turn
-        if turn.person is None or (reach.given and turn.signs_in(conn) is None):
+        if not caller.turn.asks:
             return ASK_ME.format(name=conn.name)
         return f"Sign in to {conn.name} first: call sign_in_to_connection. Then call again."
     link = await sign_in_link(deps, caller, conn)
@@ -578,12 +560,12 @@ async def _listed(
     (`review.with_instructions`): from the cache, else asked and noted for review. Raises
     `_Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
     call itself may, whatever a listing just found."""
-    conn, user = reach.connection, _access(caller, reach)
+    conn, user = reach.connection, _access(caller)
     plan = await plan_upstream(deps.upstream, user, conn)
     if isinstance(plan, NeedsSignIn | Refused):
         raise _unreached(plan)
     requester: uuid.UUID | None = None
-    if isinstance(user, Person) and conn.sign_in in ("person", "signed"):
+    if user is not None and reach.own_account:
         requester = user.account_id
     stamp = fingerprint(plan)
     # Its own entry for each connection: two may have one address, each with its own review.
@@ -711,7 +693,7 @@ async def call(
         attended = True
         if isinstance(caller, ByAgent):
             rule = await caller.verdict(reach, standing, arguments)
-            attended = caller.turn.person is not None or caller.approved
+            attended = caller.turn.asks or caller.approved
         decision = decide_via(reach, standing, via, rule=rule, attended=attended)
         if decision.verdict == "refuse":
             raise _Stop(decision.code, decision.text)
@@ -720,7 +702,7 @@ async def call(
         try:
             async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
                 opened = await open_upstream(
-                    deps.upstream, _access(caller, reach), conn, stack=stack, limits=limits
+                    deps.upstream, _access(caller), conn, stack=stack, limits=limits
                 )
                 if not isinstance(opened, McpToolSession):
                     raise _unreached(opened)
@@ -758,7 +740,7 @@ async def _shown[T](reach: Reach, work: Callable[[], Awaitable[T]]) -> T | Needs
 
 async def _channel(deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack) -> Channel:
     conn = reach.connection
-    opened = await open_channel(deps.upstream, _access(caller, reach), conn, stack=stack)
+    opened = await open_channel(deps.upstream, _access(caller), conn, stack=stack)
     if isinstance(opened, Channel):
         return opened
     raise _unreached(opened)

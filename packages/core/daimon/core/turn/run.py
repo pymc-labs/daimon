@@ -755,7 +755,7 @@ def _web_search_sources(prepared: PreparedTurn, *, unattended: bool, builtins: b
     return sources_prefix(on=native_searches(native) if native is not None else wanted)
 
 
-async def _given_connections(
+async def _connections(
     deps: TurnDeps,
     admission: Admission,
     *,
@@ -765,9 +765,10 @@ async def _given_connections(
     attended: bool,
     recheck: Callable[[], Awaitable[None]],
 ) -> tuple[str, AskGiven | None]:
-    """What this message is told of the connections given to the agent (`connections_line`),
-    and how to ask them about it. Nothing for a turn whose caller registered no record: a
-    routine, a workflow step and an agent chat say it in the message they send."""
+    """What this message is told of the connections the agent can use (`connections_line`), and
+    how to ask some of them about it. Nothing for a turn whose caller registered no record: a
+    routine, a workflow step and an agent chat say it in the message they send. What cannot be
+    read costs the turn this line, never the turn."""
     # Deferred: the connection rules import the turn's own machinery.
     from daimon.core.connections.agent_use import turn_on_record
     from daimon.core.connections.turn_line import connections_line
@@ -775,17 +776,22 @@ async def _given_connections(
     settings, ask = deps.settings, deps.given_context
     if origin_id is None or settings is None or not admission.toolset.daimon_tools:
         return "", None
-    async with deps.sessionmaker() as session:
-        found = await turn_on_record(
-            session,
-            origin_id=origin_id,
-            tenant_id=tenant_id,
-            platform=platform,
-            held=admission.hold and admission.hold.channel_id,
-            now=datetime.now(UTC),
-            shared=admission.shared_owner is not None,
-            starts=(admission.grant is not None and admission.grant.human_invocation, attended),
-        )
+    human = admission.grant is not None and admission.grant.human_invocation
+    try:
+        async with deps.sessionmaker() as session:
+            found = await turn_on_record(
+                session,
+                origin_id=origin_id,
+                tenant_id=tenant_id,
+                platform=platform,
+                held=admission.hold and admission.hold.channel_id,
+                now=datetime.now(UTC),
+                shared=admission.shared_owner is not None,
+                starts=(human, attended),
+            )
+    except Exception:  # named boundary: the message goes out without the line
+        log.warning("connections.line_unreadable", exc_info=True)
+        return "", None
     if found is None:
         return "", None
     turn = found[1]
@@ -794,7 +800,10 @@ async def _given_connections(
         assert ask is not None, "passed only with it"
         try:
             await recheck()
-            return await ask(turn, deps.tool_safety, thread_scope=thread_scope, prompt=prompt)
+            # None named yet: the move writes which of an agent's servers gave context.
+            return await ask(
+                turn, deps.tool_safety, connections=(), thread_scope=thread_scope, prompt=prompt
+            )
         # Boundary, as in `mcp_context`: a read that fails costs the turn its context only.
         except Exception as err:
             log.warning("mcp_context.failed", server=None, error=type(err).__name__)
@@ -2229,7 +2238,7 @@ async def run_prepared_turn_impl(
         # recovery on the same admission re-sends the same answer.
         if briefing_cell and briefing_cell[0][0] is admission:
             return briefing_cell[0][1]
-        line, given = await _given_connections(
+        line, given = await _connections(
             deps,
             admission,
             origin_id=callers_origin,

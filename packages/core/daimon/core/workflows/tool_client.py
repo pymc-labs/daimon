@@ -1,6 +1,6 @@
 """The tool client Actions and approved proposals call through: the step agent's attached
 MCP server, with the agent's own credential for that exact URL, as the watch poller does, or a
-connection given to the agent, through `connections.calls`."""
+connection of the person the run runs as, through `connections.calls`."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 import anthropic
-from daimon.core.agent_servers import named
+from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace
 from daimon.core.config import PollableTool, Settings
 from daimon.core.connections import calls
-from daimon.core.connections.agent_safety import inner_verdict
-from daimon.core.connections.agent_use import routine_turn
+from daimon.core.connections.agent_safety import connection_rule, inner_verdict
+from daimon.core.connections.agent_use import AgentTurn, owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.model import Offered, Reach
@@ -56,7 +56,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.core.turn.approvals import agent_rule_lookup, rule_for
 from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
-from daimon.core.workflows.connected import given_address, given_name, turn_of_run
+from daimon.core.workflows.connected import connection_address, connection_at, turn_of_run
 from daimon.core.workflows.polls import Polled, PollFailed, PollPaused
 from daimon.core.workflows.runs import Sessions, StepWork, Targets
 from daimon.core.workflows.unattended import Call, decide_unattended_call
@@ -146,7 +146,7 @@ class McpToolClient:
     sm: Sessions
     settings: Settings
     targets: Targets
-    #: For the connections given to the agent; None leaves only what its definition attaches.
+    #: For the connections of the person; None leaves only what the agent's definition attaches.
     connections: CallDeps | None = None
 
     async def _agent(self, work: StepWork) -> tuple[str, Any]:
@@ -164,14 +164,7 @@ class McpToolClient:
         urls = [str(s.url) for s in agent.mcp_servers if s.name == server]
         if urls or self.connections is None:
             return urls[0] if len(urls) == 1 else None
-        async with self.sm() as s:
-            return await given_address(
-                s,
-                tenant_id=work.run.tenant_id,
-                agent=agent,
-                person=work.run.run_as_account_id,
-                server=server,
-            )
+        return await connection_address(self.sm, work.run, server)
 
     async def call(
         self,
@@ -199,20 +192,13 @@ class McpToolClient:
                 ) from None
             names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
             if not names and self.connections is not None:
-                async with self.sm() as s:
-                    given = await given_name(
-                        s,
-                        tenant_id=work.run.tenant_id,
-                        agent=agent,
-                        person=work.run.run_as_account_id,
-                        address=url,
-                    )
-                if given is not None:
-                    return await self._call_given(
+                held = await connection_at(self.sm, work.run, url)
+                if held is not None:
+                    return await self._call_connection(
                         self.connections,
                         work,
                         agent_id,
-                        given,
+                        held,
                         tool,
                         args,
                         timeout_s=timeout_s,
@@ -266,7 +252,7 @@ class McpToolClient:
                 async with self.sm.begin() as s:
                     await revoke_mcp_token(s, jti=jti, now=datetime.now(UTC))
 
-    async def _call_given(
+    async def _call_connection(
         self,
         deps: CallDeps,
         work: StepWork,
@@ -280,12 +266,12 @@ class McpToolClient:
         channel: str | None,
         claim: Claim | None,
     ) -> JsonValue:
-        """`tool` of the connection the agent calls `name`, by the connection's own rules and the
-        agent's. A change that waits for a person runs only where one approved it (`asked`)."""
+        """`tool` of the person's connection `name`, by the connection's own rules and the agent's
+        for it. A change that waits for a person runs only where one approved it (`asked`)."""
 
         async def verdict(reach: Reach, offered: Offered, _: object) -> Rule:
-            url = reach.connection.url
-            return await self._rule(work, agent_id, reach.handle, offered.name, url, channel)
+            url, name = reach.connection.url, offered.name
+            return await self._rule(work, agent_id, reach.handle, name, url, channel, held=True)
 
         async def sending() -> None:
             if claim is not None and not await claim():
@@ -319,8 +305,12 @@ class McpToolClient:
         tool: str,
         url: str,
         channel: str | None,
+        *,
+        held: bool = False,
     ) -> Rule:
-        """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`."""
+        """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`; `held`
+        for a connection's tool, whose rules always count. The step's own `writes` were decided
+        before the call."""
         lookup = agent_rule_lookup(
             self.sm,
             tenant_id=work.run.tenant_id,
@@ -329,7 +319,8 @@ class McpToolClient:
             channel_id=channel,
         )
         call = ToolCall(tool_use_id="", server_name=server, tool_name=tool)
-        rule, read_error = await rule_for(self.settings.tool_safety, call, lookup)
+        read = connection_rule if held else rule_for
+        rule, read_error = await read(self.settings.tool_safety, call, lookup)
         if read_error:
             raise ToolFailed(
                 "Daimon couldn't check the agent's tool rules.", sent=False, transient=True
@@ -439,11 +430,19 @@ class McpPollClient:
     settings: Settings
     #: The Managed Agents id of a workspace agent by its spec key.
     agent_id: Callable[[uuid.UUID, str], Awaitable[str]]
-    #: For the connections given to the agent; None leaves only what its definition attaches.
+    #: For the connections of the person; None leaves only what the agent's definition attaches.
     connections: CallDeps | None = None
 
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        workflow_id: uuid.UUID,
+        person: uuid.UUID | None,
     ) -> Polled:
         server, _, name = tool.partition("/")
         agent_id = await self.agent_id(tenant_id, agent)
@@ -451,12 +450,16 @@ class McpPollClient:
         record = await retrieve_agent(self.client, agent_id, scope=scope, records=self.sm)
         urls = [str(s.url) for s in record.mcp_servers if s.name == server]
         if not urls and self.connections is not None:
-            async with self.sm() as s:
-                found = await named(s, tenant_id=tenant_id, agent=record, word=server, person=None)
-            if found is not None and found.connection is not None:
-                return await self._read_given(
-                    self.connections, agent_id, found.connection, server, name, args
-                )
+            held = await reached_by(self.sm, tenant_id=tenant_id, account_id=person)
+            conn = next((s.connection for s in held if s.name == server), None)
+            if conn is not None:
+                async with self.sm() as s:
+                    tenant = await get_tenant(s, tenant_id)
+                    platform = "" if tenant is None else tenant.platform
+                    place = CallPlace(tenant_id, "routine", platform, "dm", person, None, None)
+                    task = ("workflow", str(workflow_id))
+                    turn = await owner_turn(s, place, agent_id, task=task)
+                return await self._read_connection(self.connections, turn, conn, server, name, args)
         if len(urls) != 1 or not _enabled(record, server, name):
             raise PollPaused("tool_unlisted")
         url = urls[0]
@@ -478,23 +481,18 @@ class McpPollClient:
             raise PollPaused("tool_unlisted")  # a workflow has no owner key to read with
         return listed
 
-    async def _read_given(
+    async def _read_connection(
         self,
         deps: CallDeps,
-        agent_id: str,
+        turn: AgentTurn,
         conn: ConnectionRow,
         server: str,
         name: str,
         args: dict[str, JsonValue],
     ) -> Polled:
-        """The same read through a connection given to the agent, as nobody: only the workflow
-        reads the answer. While the connection refuses, the next interval tries again."""
+        """The same read through the person's connection: only the workflow reads the answer.
+        While the connection refuses, the next interval tries again."""
         self._on_list(conn.url, name)
-        async with self.sm() as s:
-            tenant = await get_tenant(s, conn.tenant_id)
-            platform = "" if tenant is None else tenant.platform
-            place = CallPlace(conn.tenant_id, "routine", platform, "dm", None, None, None)
-            turn = await routine_turn(s, place, agent_id)
         caller = ByAgent(turn, inner_verdict(self.sm, self.settings.tool_safety, turn))
         entry = await calls.readable(deps, caller, server, name)
         if isinstance(entry, Refused):

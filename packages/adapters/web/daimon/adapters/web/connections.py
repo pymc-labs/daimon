@@ -20,14 +20,15 @@ from daimon.adapters.web.agent_access import actor_of, agents_client, change_dep
 from daimon.adapters.web.caller import WebCaller, requires
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core import agent_admin, agent_editing
+from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.connections import agents, calls, connect, inbox, keys, requests, views
+from daimon.core.connections import calls, connect, inbox, keys, requests, views
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import shown_of
 from daimon.core.connections.model import (
     ADMIN_ONLY,
+    GONE,
     NOT_YOURS,
     Actor,
     Audience,
@@ -157,7 +158,6 @@ class Connection(Row):
     tools: list[Tool]
     skill_list: list[Skill]
     knowledge: list[Knowledge]
-    agents: list[Held]
     can: Can
     note: str | None
 
@@ -235,10 +235,6 @@ class SkillBody(BaseModel):
     state: Literal["approved"]
 
 
-class GiveBody(BaseModel):
-    agent_id: str
-
-
 class Link(BaseModel):
     link: str
 
@@ -265,7 +261,7 @@ class Pressed(BaseModel):
 def _status(text: str) -> int:
     """A refusal's status: gone is 404, one that names who may act 403, the rest a request to
     change what was sent."""
-    if text == agents.GONE:
+    if text == GONE:
         return 404
     return 403 if text in (NOT_YOURS, ADMIN_ONLY) else 422
 
@@ -322,9 +318,8 @@ class _Names:
 
 
 def connections_router(runtime: WebRuntime) -> APIRouter:
-    """The routes. Giving a connection to an agent and the rules of a share need the agents
-    client, so the deps are built on first use and a route that needs them answers 503
-    where this process reads none."""
+    """The routes. The rules of a share need the agents client, so the deps are built on first use
+    and a route that needs them answers 503 where this process reads none."""
     router = APIRouter()
 
     @cache
@@ -394,13 +389,10 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
         found = await views.detail(deps(), actor, connection_id)
         if found is None:
-            raise HTTPException(status_code=404, detail=agents.GONE)
+            raise HTTPException(status_code=404, detail=GONE)
         tenant_id = actor.person.tenant_id
         conn = found.entry.connection
         known = await names(tenant_id, conn.added_by, *(s.person_id for s in found.entry.shares))
-        listed = {a.id: a for a in await listed_agents(runtime, tenant_id)}
-        held = [listed[a] for a in found.agents if a in listed]
-        faces = await avatars_of(runtime, tenant_id, held)
         return Connection(
             **known.row(found.entry).model_dump(),
             url=shown_address(actor, conn),
@@ -423,7 +415,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             ],
             skill_list=[Skill(uri=s.uri, name=s.name, state=s.state) for s in found.skills],
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
-            agents=[Held(id=a.id, name=_agent_name(a), avatar=faces.get(a.id)) for a in held],
             can=Can(edit=found.can_edit, resume=found.can_resume, review=found.can_review),
             note=found.note,
         )
@@ -447,22 +438,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-
-    async def givable(caller: WebCaller, actor: Actor, agent_id: str) -> BetaManagedAgentsAgent:
-        """The agent, if this person may give it a connection or take one from it."""
-        if actor.admin:
-            try:
-                target = await agent_admin.load_admin_target(
-                    change_deps(runtime).edit,
-                    actor=actor_of(caller),
-                    ma_agent_id=agent_id,
-                    what="Giving a connection",
-                )
-            except AgentEditError as exc:
-                raise edit_refusal(exc) from exc
-            if agents.built_in_by_admin(actor, target.agent):
-                return target.agent
-        return await editable(caller, agent_id)
 
     async def _shared(actor: Actor, done: Done | Waiting | Decided, response: Response) -> Share:
         """The share a change made or asked for; 202 when an admin has yet to decide."""
@@ -568,9 +543,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                     connection=None
                     if conn is None
                     else Mentioned(id=str(conn.id), name=conn.name, host=shown_host(conn)),
-                    agent=Ref(id=row.agent_id, name=entry.agent or "")
-                    if row.agent_id is not None
-                    else None
+                    agent=None
                     if conn is not None
                     else Ref(
                         id=agent.id if agent else str(share.agent_id if share else ""),
@@ -792,7 +765,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
         row = next((t for t in rows if t.name == name), None)
         if row is None:
-            raise HTTPException(status_code=404, detail=agents.GONE)
+            raise HTTPException(status_code=404, detail=GONE)
         return Tool(
             name=row.name,
             description=str(row.snapshot.get("description") or ""),
@@ -821,33 +794,8 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
         row = next((s for s in rows if s.uri == uri), None)
         if row is None:
-            raise HTTPException(status_code=404, detail=agents.GONE)
+            raise HTTPException(status_code=404, detail=GONE)
         return Skill(uri=row.uri, name=row.name, state=row.state)
-
-    @router.post(f"{base}/{{connection_id}}/agents", status_code=201)
-    async def give(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: GiveBody, caller: User
-    ) -> Held:
-        actor = await asker(caller)
-        agent = await givable(caller, actor, body.agent_id)
-        await settle(
-            actor,
-            "give",
-            await agents.give(deps().changes, actor, connection_id, agent),
-        )
-        faces = await avatars_of(runtime, actor.person.tenant_id, [agent])
-        return Held(id=agent.id, name=_agent_name(agent), avatar=faces.get(agent.id))
-
-    @router.delete(f"{base}/{{connection_id}}/agents/{{agent_id}}", status_code=204)
-    async def take(connection_id: uuid.UUID, agent_id: str, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
-        actor = await asker(caller)
-        agent = await givable(caller, actor, agent_id)
-        await settle(
-            actor,
-            "take",
-            await agents.take(deps().changes, actor, connection_id, agent.id),
-        )
-        return Response(status_code=204)
 
     @router.get("/api/agents/{agent_id}/shares")
     async def agent_shares(agent_id: str, caller: User) -> AgentShares:  # pyright: ignore[reportUnusedFunction]

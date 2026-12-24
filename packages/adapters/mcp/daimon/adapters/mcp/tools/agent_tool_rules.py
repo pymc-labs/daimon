@@ -14,7 +14,7 @@ from daimon.adapters.mcp.tools._scopes import require_scope, scope_tags
 from daimon.adapters.mcp.tools._words import admin_noun
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.agent_servers import named
+from daimon.core.agent_servers import server_url
 from daimon.core.authz import Action, Place, authorize
 from daimon.core.channel_settings import connection_urls, rule_counts
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
@@ -78,10 +78,10 @@ async def _server_url(
     server, sep, tool = tool_key.partition("/")
     if not sep or not server or not tool or "/" in tool:
         raise ToolError("tool_key must be exactly server/tool")
-    entry = await named(session, tenant_id=tenant_id, agent=agent, word=server, person=None)
-    if entry is not None:
-        return entry.address
-    raise ToolError(f"Agent has no connection named {server!r}.")
+    url = await server_url(session, tenant_id=tenant_id, agent=agent, name=server)
+    if url is None:
+        raise ToolError(f"No connection here is named {server!r}.")
+    return url
 
 
 def _switched_on(runtime: McpRuntime) -> bool:

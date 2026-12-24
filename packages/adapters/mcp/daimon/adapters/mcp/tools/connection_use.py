@@ -1,5 +1,4 @@
-"""Connections for an agent in its running turn: what it may use for the person who asks now,
-and what was given to it.
+"""Connections for an agent in its running turn: what it may use for the person it works for.
 
 The tools are the hub's own (`connection_tools`). This side says who is asking, from
 `live_asker`, and adds the two things only a person can do here: say yes to their connections
@@ -40,10 +39,11 @@ from pydantic import JsonValue
 
 NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
 ANOTHER_AGENT = (
-    "A skill from a connection is added by the agent that was given it. Ask that agent in chat."
+    "An agent adds a connection's skill to itself. Ask that agent in chat to add this skill."
 )
-NOT_GIVEN = (
-    "Only a skill of a connection given to this agent can be added. An admin can give it one."
+NOT_SHARED = (
+    "Everyone who talks to an agent reads its skills, so only a skill of a connection that is "
+    "shared can be added. Ask an admin to share the connection."
 )
 NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
 
@@ -59,7 +59,7 @@ class _Approved(Connection):
 
     async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result:
         # With nobody there to approve, `calls` refuses every change itself.
-        if via == "make_change" and self.asking.turn.person is not None:
+        if via == "make_change" and self.asking.turn.asks:
             card = (self.runtime, self.auth, self.asking.origin)
             await require_card_in(*card, tool_name="make_change")
             made = self.reach.connection.created_at
@@ -112,19 +112,19 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     )
 
 
-async def copy_given_skill(
+async def copy_connection_skill(
     runtime: McpRuntime, auth: AuthIdentity, *, agent_id: str, connection: str, skill: str
 ) -> ServerSkill:
-    """A skill of a connection given to the calling agent, for it to keep. Never one of a
-    person's own connection: what an agent keeps, everyone who talks to it reads."""
+    """A skill of a connection the asker reaches, for the calling agent to keep. Never one of
+    theirs alone or read with their account: everyone who talks to the agent reads it."""
     deps, asking = await _asks(runtime, auth)
     if asking.turn.agent_id != agent_id:
         raise ToolError(ANOTHER_AGENT)
     reach = (await _use(deps, asking)).find(connection)
     if not isinstance(reach, Reach):
         raise ToolError(reach.text)
-    if not reach.given:
-        raise ToolError(NOT_GIVEN)
+    if reach.own_account or not reach.shares:
+        raise ToolError(NOT_SHARED)
     verdict = inner_verdict(deps.upstream.sessions, runtime.settings.tool_safety, asking.turn)
     copied = await copy_skill(deps, ByAgent(asking.turn, verdict), connection, skill)
     if not isinstance(copied, ServerSkill):
@@ -168,7 +168,7 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 __all__ = [
     "NOT_AN_AGENT",
     "NOT_SET_UP",
-    "copy_given_skill",
+    "copy_connection_skill",
     "look",
     "register_connection_use_tools",
     "use_my_connections_impl",

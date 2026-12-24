@@ -215,7 +215,6 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "remove_connection": "connection",
     "share_connection": "connection",
     "review_connection": "connection",
-    "give_connection_to_agent": "connection",
     "decide_connection_request": "requests",
     "share_agent": "agent",
 }
@@ -227,7 +226,6 @@ CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
         "remove_connection",
         "share_connection",
         "review_connection",
-        "give_connection_to_agent",
         "decide_connection_request",
         "share_agent",
     }
@@ -437,8 +435,6 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "attach_mcp_server",
         "detach_mcp_server",
-        "give_connection_to_agent",
-        "take_connection_from_agent",
         "share_connection",
         "change_connection",
         "review_connection",

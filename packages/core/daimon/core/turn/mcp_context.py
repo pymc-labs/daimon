@@ -29,7 +29,7 @@ up threads; rotating the first crypto key changes them. A turn waits at most
 `timeout_s` for each server's answer, and Stop ends the wait; a server that
 failed rests for a minute.
 
-Connections given to the agent are asked too (`connections.given_context`).
+Connections named for the agent are asked too (`connections.given_context`).
 """
 
 from __future__ import annotations
@@ -588,7 +588,7 @@ async def mcp_context_prefix(
     or a turn held to a shared channel or in a sealed one. Only the connectors the
     reply mounts are asked (`mounted`, by name; None: all of the agent's, as on
     Claude), so a provider is never sent answers from a server it cannot call.
-    `given` asks the connections given to the agent.
+    `given` asks the connections named for the agent.
     Returns ``""`` as soon as `cancel` is set.
     """
     if fetch is None or origin != "chat" or request_text is None or cancel.is_set():

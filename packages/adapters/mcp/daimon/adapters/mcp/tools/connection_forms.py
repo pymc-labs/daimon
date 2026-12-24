@@ -18,9 +18,7 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._live_asker import Asking
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.adapters.mcp.tools.connections import (
-    ExpectedAgent,
     Handle,
-    _agent,  # pyright: ignore[reportPrivateUsage]
     _asker,  # pyright: ignore[reportPrivateUsage]
     _entry,  # pyright: ignore[reportPrivateUsage]
     _say,  # pyright: ignore[reportPrivateUsage]
@@ -31,12 +29,11 @@ from daimon.adapters.mcp.tools.credential_requests import (
     _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.connections import calls, connect, keys
-from daimon.core.connections.agent_use import PRIVATE_ONLY, YOUR_OWN, agent_use, pick
+from daimon.core.connections.agent_use import YOUR_OWN, agent_use, pick
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.model import Done, Refused
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
-from daimon.core.credential_requests import CredentialRequestKind
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
@@ -74,6 +71,11 @@ async def _own_turn(
     return origin
 
 
+def _private_chat(asking: Asking) -> str | None:
+    """The conversation the card's press is also a yes for: only one the person reads alone."""
+    return None if asking.turn.place.hide_personal else asking.turn.conversation or None
+
+
 async def _responder(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
 ) -> BetaManagedAgentsAgent:
@@ -92,7 +94,6 @@ async def _post(
     origin: TurnOriginRow,
     agent: BetaManagedAgentsAgent,
     *,
-    kind: CredentialRequestKind,
     card: Proposed,
     requested_work: str | None,
 ) -> str:
@@ -101,7 +102,7 @@ async def _post(
     posted = await _mint_and_post(
         runtime,
         auth,
-        kind=kind,
+        kind=card.kind,
         # The name is what people read; the id and the address find the server again when the
         # card is pressed.
         target=card.name,
@@ -116,7 +117,7 @@ async def _post(
         channel_id=origin.thread_id,
         origin=origin,
         requested_work=None if work is None else work[:MAX_REQUESTED_WORK],
-        changes_agent=kind == "connect" and card.shown.gives and card.shown.standing != "member",
+        changes_agent=False,
         shown=card.shown,
         own_turn=asking is not None and asking.turn.own,
     )
@@ -136,8 +137,6 @@ async def add_connection_impl(
     origin_context_id: str | None,
     url: str,
     name: str | None,
-    agent: str | None,
-    expected_ma_agent_id: str | None,
     requested_work: str | None,
 ) -> str:
     deps, actor, asking = await _asker(runtime, auth)
@@ -150,19 +149,8 @@ async def add_connection_impl(
         text = f"{text} Its handle is {outcome.connection.key}."
         return f"{text} {_KEY_NEXT}" if outcome.connection.sign_in == "key" else text
     origin = await _own_turn(runtime, auth, origin_context_id)
-    target = (
-        await _responder(runtime, auth, origin)
-        if agent is None
-        else await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
-    )
-    private = not asking.turn.place.hide_personal
     card = await connect.propose(
-        deps,
-        actor,
-        target,
-        url=url,
-        name=name,
-        conversation=asking.turn.conversation if private else None,
+        deps, actor, url=url, name=name, conversation=_private_chat(asking)
     )
     if isinstance(card, Refused):
         raise ToolError(card.text)
@@ -171,8 +159,7 @@ async def add_connection_impl(
         auth,
         asking,
         origin,
-        target,
-        kind="connect",
+        await _responder(runtime, auth, origin),
         card=card,
         requested_work=requested_work,
     )
@@ -197,21 +184,20 @@ async def set_connection_key_impl(
         asking,
         origin,
         await _responder(runtime, auth, origin),
-        kind="connect",
-        card=Proposed(conn.name, conn.url, conn.id, connect.key_card(conn)),
+        card=connect.key_card(conn),
         requested_work=requested_work,
     )
 
 
-async def _given(deps: CallDeps, asking: Asking, name: str) -> ConnectionRow | None:
-    """The connection the agent was given and may name where it is asked, by what it calls it."""
+async def _in_use(deps: CallDeps, asking: Asking, name: str) -> ConnectionRow | Refused:
+    """The connection the agent may use, and so name, where it is asked."""
     use = await agent_use(
         deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
     )
     if isinstance(use, Refused):
-        return None
-    reach = pick([r for r in use.usable if r.given], name, missing="")
-    return None if isinstance(reach, Refused) else reach.connection
+        return use
+    reach = pick(use.usable, name, missing=use.missing)
+    return reach if isinstance(reach, Refused) else reach.connection
 
 
 async def sign_in_to_connection_impl(
@@ -224,11 +210,11 @@ async def sign_in_to_connection_impl(
     requested_work: str | None = None,
 ) -> str:
     deps, actor, asking = await _asker(runtime, auth)
-    conn = None if asking is None else await _given(deps, asking, connection)
-    if conn is None:
-        # In a room an agent never names a connection the others there may not have.
-        if asking is not None and asking.turn.place.hide_personal:
-            raise ToolError(PRIVATE_ONLY)
+    conn = None if asking is None else await _in_use(deps, asking, connection)
+    if not isinstance(conn, ConnectionRow):
+        # In a room an agent never names a connection it may not use there.
+        if conn is not None and asking is not None and asking.turn.place.hide_personal:
+            raise ToolError(conn.text)
         conn = (await _entry(deps, actor, connection)).connection
     if sign_out:
         gone = await calls.end_sign_in(deps, actor.person, conn.id)
@@ -237,11 +223,10 @@ async def sign_in_to_connection_impl(
             if gone
             else f"You were not signed in to {conn.name}."
         )
-    shown = await connect.sign_in_card(
-        deps, actor, conn, None if asking is None else asking.turn.agent_id
-    )
-    if isinstance(shown, Refused):
-        raise ToolError(shown.text)
+    private = None if asking is None else _private_chat(asking)
+    card = await connect.sign_in_card(deps, actor, conn, conversation=private)
+    if isinstance(card, Refused):
+        raise ToolError(card.text)
     origin = await _own_turn(runtime, auth, origin_context_id)
     return await _post(
         runtime,
@@ -249,8 +234,7 @@ async def sign_in_to_connection_impl(
         asking,
         origin,
         await _responder(runtime, auth, origin),
-        kind="connection_sign_in",
-        card=Proposed(conn.name, conn.url, conn.id, shown),
+        card=card,
         requested_work=requested_work,
     )
 
@@ -264,28 +248,22 @@ def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         name: Annotated[
             str | None, Field(description="Only a name the person chose. Omit it otherwise.")
         ] = None,
-        agent: Annotated[
-            str | None, Field(description="Another agent to connect it to. Omit it for yourself.")
-        ] = None,
-        expected_ma_agent_id: ExpectedAgent = None,
         requested_work: RequestedWork = None,
     ) -> str:
-        """Connect an MCP server and give it to you, such as "connect Linear and file this bug".
+        """Connect an MCP server for the person who asks, such as "connect Linear and file this
+        bug". It is theirs alone until they share it, and you use it for them.
         Daimon asks the server which sign-in it wants, so never ask the person: call this at
         once with the address. In chat it posts one card that only the asker can press. There
         they press once, and enter a key or sign in where the server wants it, never in chat.
-        Where they may not decide it, an admin is asked. Pass what they want done as
+        Pass what they want done as
         requested_work: you go on with it by yourself afterwards. Where a chat shows no card,
-        you get a link for the person. From a coding tool it adds the server for the person's
-        own use."""
+        you get a link for the person."""
         return await add_connection_impl(
             runtime,
             await _auth(ctx),
             origin_context_id=origin_context_id,
             url=url,
             name=name,
-            agent=agent,
-            expected_ma_agent_id=expected_ma_agent_id,
             requested_work=requested_work,
         )
 

@@ -296,22 +296,6 @@ async def record_press(
     return CredentialRequestRow.model_validate(orm)
 
 
-async def admin_s_card(session: AsyncSession, *, connection_id: uuid.UUID) -> str | None:
-    """The newest card an admin gave this connection to an agent with."""
-    return await session.scalar(
-        select(CredentialRequest.token)
-        .where(
-            CredentialRequest.connection_id == connection_id,
-            CredentialRequest.kind == "connect",
-            CredentialRequest.outcome == "applied",
-            CredentialRequest.shown["standing"].astext == "admin",
-            CredentialRequest.shown["gives"].astext == "true",
-        )
-        .order_by(CredentialRequest.used_at.desc())
-        .limit(1)
-    )
-
-
 async def delete_credential_requests_for_platform_user(
     session: AsyncSession,
     *,

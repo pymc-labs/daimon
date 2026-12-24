@@ -1,11 +1,11 @@
 """Consents: a person's yes to an agent using their connections in one place.
 
 A place is a conversation, a routine, a watch, a workflow or a channel. A conversation's yes
-lasts 24 hours (and ends with the session it was given in); the others stand until taken back
-(`stands`). A yes names one connection, or none for all that need only the question: a yes for
-one connection never reads as a yes for another or for all, and one with no connection covers
-every one. Only a channel's yes may have no person: it names its connection and is read only
-for a person from outside, never as a team member's.
+lasts 24 hours (and ends with the session it was given in); the others stand until taken back.
+A yes names one connection, or none for all that need only the question: a yes for one
+connection never reads as a yes for another or for all, and one with no connection covers every
+one. Only a channel's yes may have no person: it names its connection and is read only for a
+person from outside, never as a team member's.
 
 Each yes ends when the person, the agent, the connection, their share of it or the task goes,
 when the agent is blocked, and for a channel's with no person when the connection's outside
@@ -21,7 +21,7 @@ from typing import Any, Final, Literal, cast
 
 from daimon.core._models import Connection, ConnectionConsent
 from daimon.core.stores.thread_sessions import get_live_thread_session
-from sqlalchemy import CursorResult, delete, func, or_, select
+from sqlalchemy import CursorResult, delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,28 +54,15 @@ class ConsentKey:
             raise ValueError(
                 "a consent names its agent and place, and a conversation or channel its platform"
             )
-        if self.account_id is None and not (
-            self.kind == "channel" and self.connection_id is not None
-        ):
-            raise ValueError("only a channel's consent has no person, and it names a connection")
-
-
-@dataclass(frozen=True)
-class Consent:
-    """A yes that was given, and when."""
-
-    key: ConsentKey
-    allowed_at: datetime
-
-    @property
-    def stands(self) -> bool:
-        """Whether it lasts until taken back, not a day."""
-        return self.key.kind != "conversation"
+        if self.account_id is None and self.kind != "channel":
+            raise ValueError("only a channel's consent has no person")
 
 
 async def allow(session: AsyncSession, key: ConsentKey) -> None:
     """The person said yes, now (or an admin's move wrote a channel's). The person's
     conversation yeses that ran out go."""
+    if key.account_id is None and key.connection_id is None:
+        raise ValueError("a consent with no person names its connection")
     if key.account_id is not None:
         await session.execute(
             delete(ConnectionConsent).where(
@@ -92,16 +79,14 @@ async def allow(session: AsyncSession, key: ConsentKey) -> None:
     )
 
 
-async def held(session: AsyncSession, key: ConsentKey) -> list[Consent]:
-    """The yeses that cover `key`, valid or not: its own, and for a key naming a connection
-    also the one for all. A yes of another person, agent, place or connection is never among
-    them, and a key with no person finds only yeses with none."""
-    covers = (
-        or_(ConnectionConsent.connection_id == key.connection_id,
-            ConnectionConsent.connection_id.is_(None))
-        if key.connection_id is not None
-        else ConnectionConsent.connection_id.is_(None)
-    )  # fmt: skip
+async def held(
+    session: AsyncSession, key: ConsentKey, *, now: datetime
+) -> dict[uuid.UUID | None, datetime]:
+    """Every yes that stands at `now` for the person, agent and place of `key`, and when it was
+    given, by the connection it names: None for the one that covers all. Which connection `key`
+    names does not matter. A yes of another person, agent or place is never among them, and a
+    key with no person finds only yeses with none. A conversation with no live session keeps its
+    yes until it runs out; one whose session began after it asks again."""
     rows = await session.scalars(
         select(ConnectionConsent).where(
             ConnectionConsent.tenant_id == key.tenant_id,
@@ -110,45 +95,24 @@ async def held(session: AsyncSession, key: ConsentKey) -> list[Consent]:
             ConnectionConsent.kind == key.kind,
             ConnectionConsent.platform == key.platform,
             ConnectionConsent.place_id == key.place_id,
-            covers,
         )
     )
-    return [
-        Consent(
-            ConsentKey(
-                key.tenant_id,
-                key.account_id,
-                key.agent_id,
-                key.platform,
-                key.place_id,
-                key.kind,
-                row.connection_id,
-            ),
-            row.allowed_at,
-        )
-        for row in rows
-    ]
-
-
-async def is_allowed(session: AsyncSession, key: ConsentKey, *, now: datetime) -> bool:
-    """Whether a yes covering `key` stands at `now`. A conversation with no live session keeps
-    its yes until it runs out; one whose session began after it asks again."""
-    for consent in await held(session, key):
-        if consent.stands:
-            return True
-        if now >= consent.allowed_at + LASTS:
-            continue
-        assert key.account_id is not None, "a conversation's yes has a person"
-        live = await get_live_thread_session(
-            session,
-            tenant_id=key.tenant_id,
-            platform=key.platform,
-            thread_id=key.place_id,
-            account_id=key.account_id,
-        )
-        if live is None or live.created_at <= consent.allowed_at:
-            return True
-    return False
+    found = {row.connection_id: row.allowed_at for row in rows}
+    if key.kind != "conversation" or not found:
+        return found
+    assert key.account_id is not None, "a conversation's yes has a person"
+    live = await get_live_thread_session(
+        session,
+        tenant_id=key.tenant_id,
+        platform=key.platform,
+        thread_id=key.place_id,
+        account_id=key.account_id,
+    )
+    return {
+        connection: at
+        for connection, at in found.items()
+        if now < at + LASTS and (live is None or live.created_at <= at)
+    }
 
 
 async def end_for_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> None:

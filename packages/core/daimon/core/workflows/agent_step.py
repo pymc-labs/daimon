@@ -108,7 +108,7 @@ from daimon.core.workflows.connected import (
     LISTED_STEP_TOOLS,
     BehindOf,
     behind_of,
-    given_address,
+    connection_address,
     turn_of_run,
 )
 from daimon.core.workflows.expressions import ExpressionError
@@ -706,8 +706,8 @@ async def work_decider(
 ) -> tuple[ToolSafetyPolicy, Decider]:
     """The tool policy and decider one step attempt runs under, on every provider: Managed
     Agents decides its calls in the session, another provider's at the server
-    (`running_step_decider`). `agent_id` is the step's agent, whose given connections it may
-    use; None where a call cannot be one's."""
+    (`running_step_decider`). `agent_id` is the step's agent, which may use its person's
+    connections; None where a call cannot be one's."""
     node = work.node
     assert isinstance(node, AgentNode)
     test = work.run.mode == "test"
@@ -748,7 +748,7 @@ async def running_step_decider(
 ) -> tuple[ToolSafetyPolicy, Decider] | None:
     """`work_decider` of the agent step running in the lane of `execution_id`, for a provider
     turn's call that reaches the server; a proposal records `url`, or the address of the
-    connection given to `agent_id`. None when none runs."""
+    connection behind a call of `agent_id`. None when none runs."""
     async with sm() as s:
         found = await running_agent_work(
             s, settings, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
@@ -760,11 +760,7 @@ async def running_step_decider(
     async def url_of(call: ToolCall) -> str | None:
         if url is not None or agent_id is None:
             return url
-        agent = await agent_id()
-        async with sm() as s:
-            return await given_address(
-                s, tenant_id=tenant_id, agent=agent, person=None, server=call.server_name or ""
-            )
+        return await connection_address(sm, work.run, call.server_name or "")
 
     propose = proposer(sm, work, url_of)
     return await work_decider(sm, settings, work, attempt_id, propose, agent_id)
@@ -897,7 +893,7 @@ class AgentStepExecutor:
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     async def _connected(self, work: StepWork, node: AgentNode) -> str:
-        """The line naming the connections given to the step's agent that its tools reach."""
+        """The line naming the connections the step can use that its tools reach."""
         if self.targets is None:
             return ""
         agent_id = (await self.targets(work))[0]

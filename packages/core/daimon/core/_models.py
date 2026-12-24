@@ -9015,59 +9015,14 @@ class ConnectionSkill(Base):
     noted_at: Mapped[TsNow]
 
 
-class ConnectionAgent(Base):
-    """An agent a connection was given to; `agent_id` is the Managed Agents id. `name` is what
-    this agent calls the server: tool rules and call records go by it. `outside` lets the agent
-    use it where people from outside read. Erasure only clears who gave it."""
-
-    __tablename__ = "connection_agents"
-    __table_args__ = (
-        PrimaryKeyConstraint("connection_id", "agent_id", name="pk_connection_agents"),
-        UniqueConstraint("tenant_id", "agent_id", "name", name="uq_connection_agents_name"),
-    )
-
-    tenant_id: Mapped[TenantFK]
-    connection_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("connections.id", ondelete="CASCADE")
-    )
-    agent_id: Mapped[str]
-    name: Mapped[str]
-    outside: Mapped[FalseFlag]
-    given_by: Mapped[AccountSetNull]
-    given_at: Mapped[TsNow]
-
-
-class ConnectionAgentPerson(Base):
-    """A person signed in to a connection for one agent it was given to, or said yes to that
-    agent using the sign-in they have. Without it the agent never uses their sign-in. The
-    person's erasure, and taking the connection from the agent, delete it."""
-
-    __tablename__ = "connection_agent_people"
-    __table_args__ = (
-        PrimaryKeyConstraint(
-            "connection_id", "agent_id", "account_id", name="pk_connection_agent_people"
-        ),
-    )
-
-    tenant_id: Mapped[TenantFK]
-    connection_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("connections.id", ondelete="CASCADE")
-    )
-    agent_id: Mapped[str]
-    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))
-    allowed_at: Mapped[TsNow]
-
-
 class ConnectionRequest(Base):
     """A decision an admin is asked to make about a connection: a share, a looser `changes`
-    setting, new tools, new skills, or that an agent (`agent_id`, its Managed Agents id) gets it.
-    `requested_by` is NULL when Daimon raised it (tools, skills). At most one is open per
-    connection, kind and share; for an agent, per connection, agent and person. `form_id` is the
-    request card that holds the conversation and the work that waits for the decision. A declined
-    share request keeps its row with `share_id` cleared, so the requester is still told.
-    `retry_at` holds back a card or an answer that could not go out yet; `no_admin_at` is when
-    the requester was told no admin could get the card. Erasure deletes the account's open
-    requests and clears the chat user id from the rest."""
+    setting, new tools or new skills. `requested_by` is NULL when Daimon raised it (tools,
+    skills). At most one is open per connection, kind and share. A declined share request keeps
+    its row with `share_id` cleared, so the requester is still told. `retry_at` holds back a card
+    or an answer that could not go out yet; `no_admin_at` is when the requester was told no admin
+    could get the card. Erasure deletes the account's open requests and clears the chat user id
+    from the rest."""
 
     __tablename__ = "connection_requests"
     __table_args__ = (
@@ -9077,25 +9032,16 @@ class ConnectionRequest(Base):
             "kind",
             "share_id",
             unique=True,
-            postgresql_where=text("state = 'open' AND kind <> 'agent'"),
+            postgresql_where=text("state = 'open'"),
             postgresql_nulls_not_distinct=True,
         ),
-        Index(
-            "uq_connection_requests_agent",
-            "connection_id",
-            "agent_id",
-            "requested_by",
-            unique=True,
-            postgresql_where=text("state = 'open' AND kind = 'agent'"),
-        ),
         Index("ix_connection_requests_state", "tenant_id", "state"),
-        _one_of("kind", ("share", "changes", "tools", "skills", "agent"), "connection_requests"),
+        _one_of("kind", ("share", "changes", "tools", "skills"), "connection_requests"),
         _one_of("state", ("open", "approved", "declined"), "connection_requests"),
         CheckConstraint(
             "(kind = 'share' OR share_id IS NULL)"
             " AND (kind <> 'share' OR share_id IS NOT NULL OR state = 'declined')"
-            " AND (kind = 'share' OR connection_id IS NOT NULL)"
-            " AND (kind = 'agent') = (agent_id IS NOT NULL)",
+            " AND (kind = 'share' OR connection_id IS NOT NULL)",
             name="ck_connection_requests_subject",
         ),
     )
@@ -9108,10 +9054,6 @@ class ConnectionRequest(Base):
     )
     share_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("connection_shares.id", ondelete="CASCADE")
-    )
-    agent_id: Mapped[str | None]
-    form_id: Mapped[str | None] = mapped_column(
-        ForeignKey("credential_requests.token", ondelete="SET NULL")
     )
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     requested_by: Mapped[AccountSetNull]

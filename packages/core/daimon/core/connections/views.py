@@ -3,8 +3,7 @@
 The web routes and the chat tools both read through here, so they show the same facts. These
 only read: every change goes through `requests`. Who sees what is decided here once. An admin
 sees every connection of the workspace, anyone else the ones they reach (`access.reachable`).
-Only someone who manages a connection sees its shares, every tool and skill with its state,
-and the agents that hold it.
+Only someone who manages a connection sees its shares and every tool and skill with its state.
 """
 
 from __future__ import annotations
@@ -89,7 +88,6 @@ class Detail:
     tools: tuple[ConnectionToolRow, ...]
     skills: tuple[ConnectionSkillRow, ...]
     knowledge: tuple[tuple[str, str], ...]
-    agents: tuple[str, ...]
     can_edit: bool
     can_resume: bool
     can_review: bool
@@ -290,7 +288,6 @@ async def detail(
         shares = await store.list_shares(session, tenant_id=tenant_id)
         tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
         skills = await store.list_skills(session, tenant_id=tenant_id, connection_id=conn.id)
-        held = await store.list_agents(session, tenant_id=tenant_id, connection_id=conn.id)
         requested = None if in_room else await _requested_changes(session, conn, now)
     shared = any(s.connection_id == conn.id and s.state == "approved" for s in shares)
     return Detail(
@@ -300,7 +297,6 @@ async def detail(
         tools=tuple(tools if manage else _usable_tools(conn, tools, offered)),
         skills=tuple(skills if manage else _usable_skills(conn, skills, visible)),
         knowledge=tuple(knowledge) if isinstance(knowledge, list) else (),
-        agents=tuple(row.agent_id for row in held) if manage else (),
         can_edit=manage,
         can_resume=conn.paused and may_resume(actor, conn, shared=shared),
         can_review=actor.admin,

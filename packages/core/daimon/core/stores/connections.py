@@ -1,7 +1,7 @@
 """Store for connections: outside servers of tools, skills and knowledge, reached through Daimon.
 
-A connection has shares (who reaches it, or an agent), the tools and skills it lists with
-their review state, and the agents it was given to. Every function runs in the caller's
+A connection has shares (who reaches it, or an agent) and the tools and skills it lists with
+their review state. Every function runs in the caller's
 session and transaction and takes the tenant, so one workspace never reads another's rows.
 
 The vocabularies here are the one definition: the rules that read these rows import them.
@@ -17,16 +17,14 @@ from typing import Any, Final, Literal, cast
 
 from daimon.core._models import (
     Connection,
-    ConnectionAgent,
     ConnectionShare,
     ConnectionSkill,
     ConnectionTool,
     Tenant,
 )
 from daimon.core.errors import StoreError
-from daimon.core.stores import connection_agent_people as people
 from daimon.core.stores import connection_consents, locked_batch_ids
-from daimon.core.stores.connection_requests import TELL_FOR, drop_for_agent
+from daimon.core.stores.connection_requests import TELL_FOR
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -52,10 +50,6 @@ the store."""
 
 class ConnectionTaken(StoreError):
     """The workspace already has a connection with this key."""
-
-
-class AgentNameTaken(StoreError):
-    """The agent already uses this name for another connection."""
 
 
 class ConnectionRow(BaseModel):
@@ -124,21 +118,6 @@ class ConnectionSkillRow(BaseModel):
     digest: str
     state: SkillState
     noted_at: datetime
-
-
-class ConnectionAgentRow(BaseModel):
-    """A connection an agent was given. `name` is what the agent calls it, `outside` whether it
-    may be used where people from outside read."""
-
-    model_config = ConfigDict(from_attributes=True, frozen=True)
-
-    tenant_id: uuid.UUID
-    connection_id: uuid.UUID
-    agent_id: str
-    name: str
-    outside: bool = False
-    given_by: uuid.UUID | None
-    given_at: datetime
 
 
 @dataclass(frozen=True)
@@ -655,118 +634,3 @@ async def list_skills(
         .order_by(ConnectionSkill.uri)
     )
     return [ConnectionSkillRow.model_validate(r) for r in rows]
-
-
-async def give_agent(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    connection_id: uuid.UUID,
-    agent_id: str,
-    name: str,
-    given_by: uuid.UUID | None,
-) -> bool:
-    """Record that the connection was given to a Managed Agents agent, which calls it `name`.
-    False when it already was: nothing changes then. Raises `AgentNameTaken` when the agent calls
-    another connection so."""
-    stmt = (
-        insert(ConnectionAgent)
-        .values(
-            tenant_id=tenant_id,
-            connection_id=connection_id,
-            agent_id=agent_id,
-            name=name,
-            given_by=given_by,
-        )
-        .on_conflict_do_nothing(index_elements=["connection_id", "agent_id"])
-    )
-    try:
-        async with session.begin_nested():
-            return _changed(await session.execute(stmt))
-    except IntegrityError as exc:
-        if "uq_connection_agents_name" in str(exc.orig):
-            raise AgentNameTaken("the agent uses this name for another connection") from exc
-        raise
-
-
-async def set_agent_outside(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    connection_id: uuid.UUID,
-    agent_id: str,
-    outside: bool,
-) -> bool:
-    """Whether the agent may use the connection where people from outside read. False when it was
-    not given the connection."""
-    result = await session.execute(
-        update(ConnectionAgent)
-        .where(
-            ConnectionAgent.tenant_id == tenant_id,
-            ConnectionAgent.connection_id == connection_id,
-            ConnectionAgent.agent_id == agent_id,
-        )
-        .values(outside=outside)
-    )
-    return _changed(result)
-
-
-async def ungive_agent(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, agent_id: str
-) -> bool:
-    """Take the connection from the agent, with the yes of everyone who let it use theirs."""
-    await people.end_for_agent(
-        session, tenant_id=tenant_id, agent_id=agent_id, connection_id=connection_id
-    )
-    result = await session.execute(
-        delete(ConnectionAgent).where(
-            ConnectionAgent.tenant_id == tenant_id,
-            ConnectionAgent.connection_id == connection_id,
-            ConnectionAgent.agent_id == agent_id,
-        )
-    )
-    return _changed(result)
-
-
-async def forget_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> None:
-    """Drop every connection given to an agent that is archived, and what was asked for it."""
-    await people.end_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
-    await drop_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
-    await session.execute(
-        delete(ConnectionAgent).where(
-            ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id
-        )
-    )
-
-
-async def list_agents(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
-) -> list[ConnectionAgentRow]:
-    rows = await session.scalars(
-        select(ConnectionAgent)
-        .where(
-            ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.connection_id == connection_id
-        )
-        .order_by(ConnectionAgent.agent_id)
-    )
-    return [ConnectionAgentRow.model_validate(r) for r in rows]
-
-
-async def agent_connections(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str | None
-) -> list[tuple[ConnectionRow, ConnectionAgentRow]]:
-    """The connections given to a Managed Agents agent, by the agent's name for each; those of
-    every agent of the workspace where `agent_id` is None."""
-    query = (
-        select(Connection, ConnectionAgent)
-        .join(ConnectionAgent, ConnectionAgent.connection_id == Connection.id)
-        .where(ConnectionAgent.tenant_id == tenant_id)
-        .order_by(ConnectionAgent.name)
-    )
-    if agent_id is not None:
-        query = query.where(ConnectionAgent.agent_id == agent_id)
-    rows = await session.execute(query)
-    return [
-        (ConnectionRow.model_validate(conn), ConnectionAgentRow.model_validate(held))
-        for conn, held in rows
-    ]

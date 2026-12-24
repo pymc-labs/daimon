@@ -17,7 +17,7 @@ from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_servers import AgentServer, usable_by
+from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.config import Settings
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
@@ -243,13 +243,10 @@ async def _servers(
     env: Env, agents: Sequence[BetaManagedAgentsAgent]
 ) -> dict[str, list[AgentServer]]:
     """What each agent has for the person who checks, by agent id."""
-    async with env.sm() as session:
-        return {
-            agent.id: await usable_by(
-                session, tenant_id=env.who.tenant_id, agent=agent, person=env.who.account_id
-            )
-            for agent in agents
-        }
+    if not agents:
+        return {}
+    reached = await reached_by(env.sm, tenant_id=env.who.tenant_id, account_id=env.who.account_id)
+    return {agent.id: usable_by(agent, reached) for agent in agents}
 
 
 async def _catalog(env: Env, spec: object) -> Catalog:

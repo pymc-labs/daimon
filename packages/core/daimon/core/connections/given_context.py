@@ -1,7 +1,7 @@
-"""The briefing before a message (`daimon.core.turn.mcp_context`) from the connections given to
-the agent.
+"""The briefing before a message (`daimon.core.turn.mcp_context`) from connections: only those the
+caller names, as every message would else go to each shared server that offers one.
 
-A given connection that Daimon reaches with its own key, or with none, is asked like a server
+A named connection that Daimon reaches with its own key, or with none, is asked like a server
 in the agent's definition, when an admin approved its context tool as a read. The call goes
 through `connections.calls`, so a pause, a review and the call record hold for it. One that
 people sign in to themselves is not asked: the message would go out in a person's name.
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 
 import structlog
@@ -47,11 +48,17 @@ class GivenContext:
     looks: set[asyncio.Task[object]] = field(default_factory=set[asyncio.Task[object]])
 
     async def __call__(
-        self, turn: AgentTurn, policy: ToolSafetyPolicy, *, thread_scope: str, prompt: str
+        self,
+        turn: AgentTurn,
+        policy: ToolSafetyPolicy,
+        *,
+        connections: Collection[uuid.UUID],
+        thread_scope: str,
+        prompt: str,
     ) -> str:
-        """The connections' answers in front of the message; empty where none has any."""
+        """The answers of `connections` in front of the message; empty where none has any."""
         place, tenants = turn.place, self.settings.tenants
-        if tenants and place.tenant_id not in tenants:
+        if not connections or (tenants and place.tenant_id not in tenants):
             return ""
         sessions = self.deps.upstream.sessions
         use = await agent_use(sessions, self.deps.settings, turn, now=self.deps.upstream.clock())
@@ -60,7 +67,7 @@ class GivenContext:
         asked = [
             reach
             for reach in use.usable
-            if reach.given
+            if reach.connection.id in connections
             and reach.connection.sign_in in ("key", "none")
             and not self.resting.recall(reach.connection.id)
             and await self._offers(reach)

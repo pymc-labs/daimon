@@ -44,7 +44,7 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
 )
 from daimon.core import channel_backend
-from daimon.core.agent_servers import usable_by
+from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.artifact_pages.events import describe_where
 from daimon.core.config import Settings, env_dm_policy, load_watches_settings
 from daimon.core.confirmation import watch_card_skipped
@@ -799,10 +799,10 @@ async def create_mcp_watch(
             scope=resource_scope(tenant_id=str(auth.tenant_id)),
             records=runtime.session_factory,
         )
-        async with runtime.session_factory() as db:
-            held = await usable_by(
-                db, tenant_id=auth.tenant_id, agent=agent, person=auth.account_id
-            )
+        reached = await reached_by(
+            runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
+        )
+        held = usable_by(agent, reached)
         if server.lower().startswith("https://"):
             named = [item for item in held if same_ascii_mcp_url(item.address, server)]
         else:

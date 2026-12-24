@@ -1,5 +1,5 @@
-"""What the approval card says before an agent changes who reaches a connection, what it may
-do, or who has it.
+"""What the approval card says before an agent changes who reaches a connection or what it may
+do.
 
 Each card says in plain words all that the press sets off. Names, settings and audiences are
 read from the database and the call only picks among them; a new connection's name and address
@@ -45,10 +45,14 @@ WHICH_AGENT: Final = (
     "Nothing was done."
 )
 NO_SPACE: Final = "No Space has that name. Check the name."
-NOTHING_NAMED: Final = "Say what to change: changes, skills or paused."
+NOTHING_NAMED: Final = "Say what to change: changes, skills, paused or outside."
 CHOOSE: Final = "Choose who to share with."
 _WAITS: Final = "An admin decides it before it applies."
 _FROM_A_CODING_TOOL: Final = "They can use it from their coding tool."
+_OUTSIDE: Final = (
+    "It also works in rooms that people from outside read, and anyone there can use it."
+)
+_NOT_OUTSIDE: Final = "It stops working in rooms that people from outside read."
 _FREE_SKILLS: Final = "New skills are used without a review."
 _TITLE_NAME: Final = 80
 
@@ -66,6 +70,7 @@ class _Change(_Input):
     changes: Changes | None = None
     skills: SkillsMode | None = None
     paused: bool | None = None
+    outside: bool | None = None
 
 
 class _Remove(_Input):
@@ -88,13 +93,6 @@ class _Review(_Input):
     changes: tuple[str, ...] = ()
     off: tuple[str, ...] = ()
     skills: tuple[str, ...] = ()
-
-
-class _Give(_Input):
-    connection: str
-    agent: str
-    outside: bool = False
-    expected_ma_agent_id: str | None = None
 
 
 class _Decide(_Input):
@@ -166,7 +164,6 @@ class _Reading:
                 for s in await store.list_shares(session, tenant_id=conn.tenant_id)
                 if s.connection_id == conn.id and s.state == "approved"
             ]
-            held = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
             spaces = {
                 id_: name
                 for name, id_ in (await space_ids(session, tenant_id=conn.tenant_id)).named.items()
@@ -175,7 +172,6 @@ class _Reading:
         who = ["everyone here"] if any(s.audience == "everyone" for s in shares) else []
         who += [f"the Space {_words(spaces.get(s.space_id, ''))}" for s in shares if s.space_id]
         who += [_count(people, "person", "people")] if people else []
-        who += [_count(len(held), "agent", "agents")] if held else []
         return f"Who has it: {', '.join(who) or 'only the person who added it'}."
 
 
@@ -219,9 +215,9 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
     conn = await on.managed(sent.connection)
     if isinstance(conn, Refused):
         return conn
-    if sent.skills is not None and not on.actor.admin:
+    if (sent.skills is not None or sent.outside is not None) and not on.actor.admin:
         return Refused(ADMIN_ONLY)
-    if sent.changes is None and sent.skills is None and sent.paused is None:
+    if (sent.changes, sent.skills, sent.paused, sent.outside) == (None, None, None, None):
         return Refused(NOTHING_NAMED)
     lines: list[str] = []
     if sent.changes is not None:
@@ -235,6 +231,8 @@ async def _change(on: _Reading, sent: _Change) -> ConnectionCard | Refused:
         lines.append(
             "Nobody can use it until it is resumed." if sent.paused else "It can be used again."
         )
+    if sent.outside is not None:
+        lines.append(_OUTSIDE if sent.outside else _NOT_OUTSIDE)
     name = _name(conn.name)
     return _card(f"Change {name}?", f"{name} not changed", [*lines, await on.holders(conn)])
 
@@ -300,35 +298,6 @@ async def _review(on: _Reading, sent: _Review) -> ConnectionCard | Refused:
     )
 
 
-def _everyone_there(agent: str) -> str:
-    return f"Everyone who can use {agent} can use it there, also after it is no longer shared."
-
-
-async def _give(on: _Reading, sent: _Give) -> ConnectionCard | Refused:
-    if sent.outside and not on.actor.admin:
-        return Refused(ADMIN_ONLY)
-    conn = await on.managed(sent.connection)
-    if isinstance(conn, Refused):
-        return conn
-    agent = await on.agent(sent.agent, sent.expected_ma_agent_id)
-    if isinstance(agent, Refused):
-        return agent
-    approved = [t for t in await on.tools(conn) if t.state == "approved"]
-    name, to = _name(conn.name), _name(agent_name_of(agent))
-    return _card(
-        f"Give {name} to {to}?",
-        f"{name} not given to {to}",
-        [
-            _everyone_there(to),
-            _can(conn),
-            f"Its tools: {_words(inbox.tool_list(approved))}."
-            if approved
-            else "Its tools stay off until an admin approves them.",
-            *([f"{to} can use it where people from outside read."] if sent.outside else []),
-        ],
-    )
-
-
 async def _decide(on: _Reading, sent: _Decide) -> ConnectionCard | Refused:
     if not on.actor.admin:
         return Refused(ADMIN_ONLY)
@@ -366,9 +335,6 @@ async def _asks(on: _Reading, sent: _Decide, asked: inbox.Asked) -> list[str] | 
             if conn is None or wanted not in inbox.CHANGES_WORDS:
                 return Refused(UNREADABLE)
             lines = [f"{_can(conn, wanted)} Today it can {_today(conn)}."]
-        case "agent":
-            to = _name(asked.agent)
-            lines = [f"Give {name} to {to}. {_everyone_there(to)}", *lines]
         case "tools" | "skills":
             pass
     if asked.tools:
@@ -432,8 +398,6 @@ async def _written(on: _Reading, call: ToolCall) -> ConnectionCard | Refused:
             return await _share(on, _Share.model_validate(call.input))
         case "review_connection":
             return await _review(on, _Review.model_validate(call.input))
-        case "give_connection_to_agent":
-            return await _give(on, _Give.model_validate(call.input))
         case "decide_connection_request":
             return await _decide(on, _Decide.model_validate(call.input))
         case "share_agent":

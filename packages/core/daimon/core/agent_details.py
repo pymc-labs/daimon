@@ -20,7 +20,7 @@ from datetime import datetime
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_servers import AgentServer, definition_servers, usable_by
+from daimon.core.agent_servers import definition_servers
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -159,7 +159,6 @@ def build_agent_details(
     public_mcp_url: str | None,
     is_admin: bool,
     channel_label: str | None,
-    servers: Sequence[AgentServer] | None = None,
 ) -> AgentDetails:
     """Fold one live agent plus this install's rows into `AgentDetails`.
 
@@ -168,8 +167,7 @@ def build_agent_details(
     reader connected, and listing it as an external connection invites
     removing it.
 
-    `servers` are the agent's servers as it has them (`agent_servers.usable_by`); without them,
-    only its definition's.
+    A person's connections are theirs, never listed as the agent's.
 
     Pure — no I/O, no clock.
     """
@@ -200,7 +198,7 @@ def build_agent_details(
         skills_listing_truncated=skills_truncated,
         mcp_servers=tuple(
             McpServerEntry(name=server.name, url=server.address)
-            for server in (definition_servers(agent) if servers is None else servers)
+            for server in definition_servers(agent)
             if public_mcp_url is None or server.address != public_mcp_url
         ),
         keys=tuple(
@@ -317,7 +315,6 @@ async def load_agent_details(
         public_mcp_url=public_mcp_url,
         is_admin=is_admin,
         channel_label=channel_label,
-        servers=await usable_by(session, tenant_id=tenant_id, agent=agent, person=None),
     )
     if web is None:
         return details

@@ -37,10 +37,15 @@ RETRY_AFTER: Final = timedelta(minutes=10)
 NOT_YOURS: Final = (
     "Only the person who added this connection, or an admin, can do this. Ask an admin."
 )
+#: What a refusal says of a connection that is not there, or not theirs to know of.
+GONE: Final = "This connection is gone. Ask an admin."
 #: What a refusal says where only an admin may act.
 ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 #: What a refusal says where this Daimon has no keys to seal a saved key or sign-in with.
 KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
+
+#: How a connection signs in that uses each person's own account.
+OWN_ACCOUNT: Final[frozenset[SignIn]] = frozenset({"person", "signed"})
 
 _CHANGE_PERMISSION: Final[dict[Changes, Permission]] = {
     "reads": "disabled",
@@ -58,14 +63,6 @@ class Person:
     platform: str
     platform_user_id: str
     workspace_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class GivenTo:
-    """An agent using a connection given to it, as itself: it has no account, so where people sign
-    in themselves it has no sign-in."""
-
-    tenant_id: uuid.UUID
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,23 +160,23 @@ def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
 class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
     it was shared with can use it: they try it out, and every tool is offered to them.
-    `shares` are the approved shares that name the person. `given` marks one an agent holds:
-    `called` is its own name for it, `outside` whether it may use it where people from outside
-    read, and `signer` the person whose own sign-in it may use, None for nobody's. The person who
-    gave it is a `tester` too."""
+    `shares` are the approved shares that name the person. `called` is an agent's older name
+    for it, where it had one."""
 
     connection: ConnectionRow
     tester: bool
     shares: tuple[ShareRow, ...] = ()
-    given: bool = False
     called: str | None = None
-    outside: bool = False
-    signer: Person | None = None
+
+    @property
+    def own_account(self) -> bool:
+        """Whether using it uses the person's own account on the server."""
+        return self.connection.sign_in in OWN_ACCOUNT
 
     @property
     def handle(self) -> str:
-        """The one name that is only its own for whoever reaches it: the agent's name for it, or
-        the key. Tool rules and call records go by it."""
+        """The one name that is only its own for whoever reaches it. Tool rules and call records
+        go by it."""
         return self.called or self.connection.key
 
     @property
@@ -233,10 +230,11 @@ __all__ = [
     "Decided",
     "Deps",
     "Done",
-    "GivenTo",
+    "GONE",
     "Held",
     "KEYS_OFF",
     "NOT_YOURS",
+    "OWN_ACCOUNT",
     "Offered",
     "Outcome",
     "RETRY_AFTER",

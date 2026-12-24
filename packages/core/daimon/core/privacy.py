@@ -124,7 +124,6 @@ class PurgePreview(BaseModel):
     connection_requests: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     connection_shares: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     connection_consents: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
-    connection_agent_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     artifacts: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     artifact_mentions: PurgePreviewRow = PurgePreviewRow(count=0, example=None)

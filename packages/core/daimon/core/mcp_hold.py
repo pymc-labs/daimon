@@ -82,9 +82,9 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         # Dynamic skills: only this session's recorded skills, the text On attaches.
         "list_loadable_skills": "lists only this conversation's own recorded skills",
         "load_skill": "reads only this conversation's own recorded skills, as On attaches them",
-        # Connections: only one given to the agent that an admin allowed in front of people from
-        # outside (`connections.agent_use`). The tools that manage connections stay out.
-        "what_can_i_use": "lists only the agent's connections an admin allowed in such a room",
+        # Connections: only what an admin allowed in front of people from outside
+        # (`connections.agent_use`). The tools that manage connections stay out.
+        "what_can_i_use": "lists only the connections an admin allowed in such a room",
         "find_tools": "searches only the tools of the connections above",
         "use_tool": "runs a tool that reads, on the connections above only",
         "make_change": "runs a change the connections above allow without asking; else refused",

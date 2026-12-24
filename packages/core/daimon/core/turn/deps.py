@@ -155,7 +155,7 @@ class TurnDeps:
     # `DAIMON_MCP_CONTEXT__ENABLED`: asks the agent's MCP servers about each chat
     # message (`daimon.core.turn.mcp_context`). None asks nothing.
     turn_context: TurnContextFetch | None = None
-    # The same for the connections given to an agent. None asks none.
+    # The same for connections named for an agent. None asks none.
     given_context: GivenContext | None = None
     # Each default agent's platform-limited skills, read from `defaults_root`
     # once (`load_platform_skills`); admission adds them on their platforms.

@@ -1,4 +1,4 @@
-"""The line that tells an agent which connections it was given, before it reads a message.
+"""The line that tells an agent which connections it can use, before it reads a message.
 
 Those tools are not in the agent's own list, so without it a prompt that says "file it in
 Linear" finds nothing. The line is made for each message, by the rule `what_can_i_use` lists
@@ -19,9 +19,8 @@ from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
     AgentTurn,
     AgentUse,
-    agent_chat_turn,
     agent_use,
-    routine_turn,
+    owner_turn,
 )
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.stores import connections as store
@@ -30,19 +29,23 @@ from daimon.core.stores.identity import find_platform_principal
 log = structlog.get_logger(__name__)
 
 _NAME_WIDTH = 80
+_NAMES = 8
 
 
 def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = None) -> str:
-    """The line, empty where nothing given can be used now. `only` is what a workflow step's
-    tool list leaves. Where nobody is there to approve a change, only reads are named."""
+    """The line, empty where nothing can be used now without a question. `only` is what a
+    workflow step's tool list leaves. Past `_NAMES` it counts the rest. Where nobody is there to
+    approve a change, only reads are named."""
     names = [
         card_words(reach.handle, limit=_NAME_WIDTH)
         for reach in use.usable
-        if reach.given and not reach.connection.paused and (only is None or reach.handle in only)
+        if not reach.connection.paused and (only is None or reach.handle in only)
     ]
     if not names:
         return ""
-    *head, last = names
+    *head, last = (
+        names if len(names) <= _NAMES else [*names[:_NAMES], f"{len(names) - _NAMES} more"]
+    )
     have = f"{', '.join(head)} and {last}" if head else last
     how = "use_tool to read, make_change to change" if attended else "use_tool to read"
     return f"<connections>\nYou have {have}: {how}.\n</connections>\n\n"
@@ -55,18 +58,15 @@ async def connections_line(
     turn the line, never its reply."""
     try:
         async with sessions() as session:
-            given = await store.agent_connections(
-                session, tenant_id=turn.place.tenant_id, agent_id=turn.agent_id
-            )
-        if not given:
-            return ""
+            if not await store.list_connections(session, tenant_id=turn.place.tenant_id):
+                return ""
         use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     except Exception:  # named boundary: the message goes out without the line
         log.warning("connections.line_unreadable", exc_info=True)
         return ""
     if not isinstance(use, AgentUse):
         return ""
-    return line_of(use, attended=turn.person is not None, only=only)
+    return line_of(use, attended=turn.asks, only=only)
 
 
 async def routine_line(
@@ -91,7 +91,7 @@ async def routine_line(
             else None
         )
         place = of_routine(row, platform=platform, owner=owner and owner.account_id, held=held)
-        turn = await routine_turn(session, place, agent_id)
+        turn = await owner_turn(session, place, agent_id)
     return await connections_line(sessions, settings, turn)
 
 
@@ -104,7 +104,6 @@ async def agent_chat_line(
     agent_id: str,
     platform: str,
     room: str | None,
-    by_key: bool,
 ) -> str:
     """`connections_line` for a message a person's own coding tool sends an agent: in the
     channel its key speaks in, else to that person alone."""
@@ -114,7 +113,7 @@ async def agent_chat_line(
         else of_bound_key(tenant_id, platform=platform, person=person, room=room, held=None)
     )
     async with sessions() as session:
-        turn = await agent_chat_turn(session, place, agent_id, by_key=by_key or room is not None)
+        turn = await owner_turn(session, place, agent_id)
     return await connections_line(sessions, settings, turn)
 
 

@@ -19,9 +19,7 @@ from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import chat_cards
 from daimon.core.connections.model import Actor, Person, Refused
-from daimon.core.posted_controls import PostedCard
 from daimon.core.stores import connection_requests as queue
-from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.web_links import WebAt
@@ -46,14 +44,6 @@ def follower(
 ) -> Callable[[], Awaitable[int]]:
     """One round of the workflow cards, then one of the connection requests."""
 
-    async def under(form: CredentialRequestRow, card: PostedCard) -> object | None:
-        if form.origin_thread_id is None or form.posted_message_id is None:
-            return None
-        channel = await channel_by_id(int(form.origin_thread_id))
-        if not isinstance(channel, discord.abc.Messageable):
-            return None
-        return await channel.send(view=build_card_view(card), allowed_mentions=_NONE)
-
     async def once() -> int:
         moved = await workflow_round()
         if runtime.connections is None:
@@ -63,7 +53,6 @@ def follower(
             runtime.settings,
             platform="discord",
             send=send,
-            under=under,
             links=links,
             now=datetime.now(UTC),
         )

@@ -22,13 +22,12 @@ from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.posted_controls import edit_posted_card
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.adapters.slack.workflow_cards import client_of
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.model import Actor, Person, Refused
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
-from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE, PostedCard
+from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.posted_controls.slack_blocks import build_card_blocks, card_notification_text
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores.credential_requests import peek_credential_request
@@ -129,7 +128,7 @@ async def answer(
         actor = await _presser(
             runtime, client, tenant_id=row.tenant_id, team_id=team_id, user=user_id
         )
-        step = await connect.press(deps, actor, row.token, key=key, located=True)
+        step = await connect.press(deps, actor, row.token, key=key)
     except Exception as err:
         # Boundary: class name only, as the exception may carry the submitted key.
         log.warning("connection_cards.press_failed", err_type=type(err).__name__)
@@ -273,18 +272,6 @@ def follower(
 ) -> Callable[[], Awaitable[int]]:
     """One round of the workflow cards, then one of the connection requests."""
 
-    async def under(form: CredentialRequestRow, card: PostedCard) -> object | None:
-        if form.origin_thread_id is None or form.posted_message_id is None:
-            return None
-        if (client := await client_of(runtime, form.tenant_id)) is None:
-            return None
-        return await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-            channel=form.parent_channel_id or form.channel_id,
-            thread_ts=_thread_of(form),
-            text=card_notification_text(card),
-            blocks=build_card_blocks(card),
-        )
-
     async def once() -> int:
         moved = await workflow_round()
         if runtime.connections is None:
@@ -294,7 +281,6 @@ def follower(
             runtime.settings,
             platform="slack",
             send=send,
-            under=under,
             links=links,
             now=datetime.now(UTC),
         )

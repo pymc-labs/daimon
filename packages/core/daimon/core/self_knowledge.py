@@ -39,12 +39,12 @@ CONNECTIONS_HINT: Final = (
     "People here can have connections: outside tools you can use for them. If a request needs "
     "one, run what_can_i_use with call_tool. Offer it once, do not push it."
 )
-GIVEN_CONNECTIONS_HINT: Final = (
-    "This agent may have been given connections: outside tools you can use. If the work needs "
-    "one, run what_can_i_use with call_tool."
+RUN_CONNECTIONS_HINT: Final = (
+    "Some connections may work here: outside tools you can use. If the work needs one, run "
+    "what_can_i_use with call_tool."
 )
-"""Where nobody asks (a routine, a helper) or people from outside read: only what the agent
-was given can be used."""
+"""Where nobody asks (a routine, a helper) or people from outside read: only what needs no
+question, or was allowed for it before, can be used."""
 
 
 def connections_hint(*, on: bool, held: bool, daimon_tools: bool, asked: bool) -> str | None:
@@ -53,7 +53,7 @@ def connections_hint(*, on: bool, held: bool, daimon_tools: bool, asked: bool) -
     that it is blocked. The line never depends on what anyone has."""
     if not on or not daimon_tools:
         return None
-    return CONNECTIONS_HINT if asked and not held else GIVEN_CONNECTIONS_HINT
+    return CONNECTIONS_HINT if asked and not held else RUN_CONNECTIONS_HINT
 
 
 OVERVIEW_PAGE: Final = "how-daimon-works.md"

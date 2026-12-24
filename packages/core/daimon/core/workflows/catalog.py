@@ -14,6 +14,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_servers import AgentServer, definition_servers
 from daimon.core.config import Settings
+from daimon.core.connections.agent_safety import connection_rule
 from daimon.core.defaults.loader import load_environment_specs
 from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
@@ -46,8 +47,8 @@ SkillLister = Callable[[], Awaitable[Mapping[str, SkillPin]]]
 EnvironmentLister = Callable[[], Awaitable[Collection[str]]]
 #: An agent's tool rules, as its runs read them (`agent_rule_lookup`).
 RulesOf = Callable[[BetaManagedAgentsAgent], RuleLookup]
-#: What each agent has, by agent id (`agent_servers.usable_by`); an agent not in it has its
-#: definition's servers.
+#: What each agent has for one person, by agent id (`agent_servers.usable_by`); an agent not in
+#: it has its definition's servers.
 Servers = Mapping[str, Sequence[AgentServer]]
 
 
@@ -145,7 +146,7 @@ async def tool_catalog(
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
     held_by = servers or {}
     tools = {agent_key(a): agent_tool_ids(a, held_by.get(a.id, ())) for a in listed}
-    rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
+    rules = {} if rules_of is None else await _rules(policy, listed, spec, rules_of, held_by)
     return catalog_of(
         policy,
         tools,
@@ -166,10 +167,15 @@ def _duplicates(servers: Sequence[AgentServer]) -> frozenset[str]:
 
 
 async def _rules(
-    policy: ToolSafetyPolicy, listed: Sequence[BetaManagedAgentsAgent], spec: object, of: RulesOf
+    policy: ToolSafetyPolicy,
+    listed: Sequence[BetaManagedAgentsAgent],
+    spec: object,
+    of: RulesOf,
+    servers: Servers,
 ) -> dict[str, dict[str, Literal["ask", "deny"]]]:
     """The agent-wide rules that refuse or ask about a tool a step names, read as its run
-    reads them (`rule_for`); a spec that does not parse names none."""
+    reads them (`rule_for`, for a connection `connection_rule`); a spec that does not parse
+    names none."""
     try:
         parsed = parse_spec(cast("JsonValue", spec))
     except ValidationError:
@@ -183,10 +189,12 @@ async def _rules(
     found: dict[str, dict[str, Literal["ask", "deny"]]] = {}
     for key, tools in named.items():
         lookup = of(agents[key])
+        theirs = {s.name for s in servers.get(agents[key].id, ()) if s.connection is not None}
         for tool in sorted(tools):
             server, _, name = tool.rpartition("/")
             call = ToolCall(tool_use_id="", server_name=server, tool_name=name)
-            rule, _ = await rule_for(policy, call, lookup)
+            read = connection_rule if server in theirs else rule_for
+            rule, _ = await read(policy, call, lookup)
             if rule is not None and rule.rule != "allow":
                 found.setdefault(key, {})[tool] = rule.rule
     return found

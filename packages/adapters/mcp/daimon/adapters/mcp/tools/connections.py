@@ -1,5 +1,4 @@
-"""Chat tools to manage connections: add one, share it, review its tools and skills, give it to
-an agent.
+"""Chat tools to manage connections: change one, share it, review its tools and skills.
 
 Each tool works out who asks (fresh on every call), calls the core in
 `daimon.core.connections` and words the outcome. The rules (who may share, what waits for an
@@ -25,11 +24,10 @@ from daimon.adapters.mcp.tools.agents import require_agent_setup_change
 from daimon.adapters.mcp.tools.setup_target import (
     get_chat_origin,
     origin_channel_id,
-    require_unsealed_agent,
     resolve_setup_agent,
 )
 from daimon.core.agent_github import agent_name_of
-from daimon.core.connections import agents, calls, inbox, requests, views, words
+from daimon.core.connections import calls, inbox, requests, views, words
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
     UNKNOWN,
@@ -162,7 +160,6 @@ class ConnectionDetail(BaseModel):
     tools: list[ToolLine]
     skills: list[SkillLine]
     knowledge: list[str]
-    agents: list[str]
 
 
 class CallLine(BaseModel):
@@ -222,7 +219,8 @@ async def _asker(
     if not may_own(auth):
         raise ToolError(_NOT_HERE)
     if (asking := await live_asker(runtime, auth)) is not None:
-        if asking.turn.person is None or asking.turn.person.account_id != auth.account_id:
+        person = asking.turn.person
+        if person is None or not asking.turn.asks or person.account_id != auth.account_id:
             raise ToolError(YOUR_OWN)
         if private and asking.turn.place.hide_personal:
             raise ToolError(PRIVATE_ONLY)
@@ -495,8 +493,10 @@ async def show_connection_impl(
         use = await agent_use(
             deps.upstream.sessions, deps.settings, asking.turn, now=deps.upstream.clock()
         )
-        reach = use if isinstance(use, Refused) else use.of(conn.id)
-        unasked = reach.text if isinstance(reach, Refused) else None
+        if isinstance(use, Refused):
+            unasked = use.text
+        elif all(reach.connection.id != conn.id for reach in use.usable):
+            unasked = use.missing
     in_room = only is not None
     detail = await views.detail(deps, actor, conn.id, in_room=in_room, unasked=unasked)
     if detail is None:
@@ -529,7 +529,6 @@ async def show_connection_impl(
         ],
         skills=[SkillLine(name=s.name, state=s.state) for s in detail.skills],
         knowledge=[name for name, _ in detail.knowledge],
-        agents=list(detail.agents),
     )
 
 
@@ -598,9 +597,10 @@ async def change_connection_impl(
     changes: Changes | None,
     skills: SkillsMode | None,
     paused: bool | None,
+    outside: bool | None = None,
 ) -> str:
     asked = deps, actor, _ = await _asker(runtime, auth, card="change_connection")
-    if changes is None and skills is None and paused is None:
+    if (changes, skills, paused, outside) == (None, None, None, None):
         raise ToolError(NOTHING_NAMED)
     conn = await _carded(runtime, auth, asked, connection, card="change_connection")
     done: list[tuple[str, Outcome]] = []
@@ -613,6 +613,9 @@ async def change_connection_impl(
     if paused is not None:
         act = requests.pause if paused else requests.resume
         done.append(("Paused" if paused else "Resumed", await act(deps.changes, actor, conn.id)))
+    if outside is not None:
+        let = await requests.set_outside(deps.changes, actor, conn.id, outside=outside)
+        done.append(("People from outside", let))
     return _said(done)
 
 
@@ -708,69 +711,6 @@ async def review_connection_impl(
     )
 
 
-async def _require_giver(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    actor: Actor,
-    target: BetaManagedAgentsAgent,
-    agent_name: str,
-) -> None:
-    """Who may give an agent connections: who may change it, and an admin for the built-in one."""
-    if agents.built_in_by_admin(actor, target):
-        await require_unsealed_agent(runtime, auth, target)
-        return
-    await require_agent_setup_change(
-        runtime, auth, target, agent_name=agent_name, connection_editor=True
-    )
-
-
-async def give_connection_to_agent_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    connection: str,
-    agent: str,
-    outside: bool = False,
-    expected_ma_agent_id: str | None = None,
-    origin_context_id: str | None = None,
-) -> str:
-    asked = deps, actor, _ = await _asker(runtime, auth, card="give_connection_to_agent")
-    if outside and not actor.admin:
-        raise ToolError(ADMIN_ONLY)
-    # The agent first: a private channel's own agent refuses before anything else is looked up.
-    target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
-    give = agents.give
-    try:
-        await _require_giver(runtime, auth, actor, target, agent)
-    except ToolError:
-        if actor.admin:
-            raise
-        give = requests.ask_for_agent
-    conn = await _carded(runtime, auth, asked, connection, card="give_connection_to_agent")
-    given = _say(await give(deps.changes, actor, conn.id, target))
-    if not outside:
-        return given
-    allowed = await agents.set_outside(deps.changes, actor, conn.id, target.id, outside=True)
-    return f"{given} {_say(allowed)}"
-
-
-async def take_connection_from_agent_impl(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    connection: str,
-    agent: str,
-    expected_ma_agent_id: str | None = None,
-    origin_context_id: str | None = None,
-) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
-    # The agent first, as for giving: a private channel's own agent refuses before a lookup.
-    target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
-    await _require_giver(runtime, auth, actor, target, agent)
-    conn = (await _entry(deps, actor, connection)).connection
-    return _say(await agents.take(deps.changes, actor, conn.id, target.id))
-
-
 async def decide_connection_request_impl(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -854,7 +794,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool()
     async def show_connection(ctx: Context, connection: Handle) -> ConnectionDetail:  # pyright: ignore[reportUnusedFunction]
         """Show one connection: its settings, tools, skills and knowledge, and, to whoever
-        manages it, who it is shared with and which agents hold it."""
+        manages it, who it is shared with."""
         return await show_connection_impl(runtime, await _auth(ctx), connection)
 
     @mcp.tool()
@@ -897,8 +837,16 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         paused: Annotated[
             bool | None, Field(description="True stops all use; false resumes.")
         ] = None,
+        outside: Annotated[
+            bool | None,
+            Field(
+                description="Admin only, and only when they ask for it: whether it also works in "
+                "rooms that people from outside read. Everyone here must have it."
+            ),
+        ] = None,
     ) -> str:
-        """Change what a connection may do, how its skills are handled, or pause or resume it.
+        """Change what a connection may do, how its skills are handled or where it works, or
+        pause or resume it.
         The person confirms on a card."""
         return await change_connection_impl(
             runtime,
@@ -907,12 +855,13 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             changes=changes,
             skills=skills,
             paused=paused,
+            outside=outside,
         )
 
     @mcp.tool()
     async def remove_connection(ctx: Context, connection: Handle) -> str:  # pyright: ignore[reportUnusedFunction]
-        """Remove a connection: it is taken from its agents and people's sign-ins to it are
-        deleted. The person confirms on a card."""
+        """Remove a connection for everyone, with people's sign-ins to it. The person
+        confirms on a card."""
         return await remove_connection_impl(runtime, await _auth(ctx), connection)
 
     @mcp.tool()
@@ -975,52 +924,6 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             changes=changes,
             off=off,
             skills=skills,
-        )
-
-    @mcp.tool()
-    async def give_connection_to_agent(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        connection: Handle,
-        agent: str,
-        outside: Annotated[
-            bool,
-            Field(
-                description="Admin only, and only when they ask for it: the agent may also use it "
-                "in rooms that people from outside read."
-            ),
-        ] = False,
-        expected_ma_agent_id: ExpectedAgent = None,
-        origin_context_id: OriginContext = None,
-    ) -> str:
-        """Give a connection to an agent, so the agent can use its approved tools. Only the
-        person who added the connection or an admin may, and they confirm on a card. Where they
-        may not change that agent, an admin is asked to give it."""
-        return await give_connection_to_agent_impl(
-            runtime,
-            await _auth(ctx),
-            connection=connection,
-            agent=agent,
-            outside=outside,
-            expected_ma_agent_id=expected_ma_agent_id,
-            origin_context_id=origin_context_id,
-        )
-
-    @mcp.tool()
-    async def take_connection_from_agent(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        connection: Handle,
-        agent: str,
-        expected_ma_agent_id: ExpectedAgent = None,
-        origin_context_id: OriginContext = None,
-    ) -> str:
-        """Take a connection from an agent."""
-        return await take_connection_from_agent_impl(
-            runtime,
-            await _auth(ctx),
-            connection=connection,
-            agent=agent,
-            expected_ma_agent_id=expected_ma_agent_id,
-            origin_context_id=origin_context_id,
         )
 
     @mcp.tool()

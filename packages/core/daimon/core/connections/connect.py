@@ -1,11 +1,10 @@
-"""One request card connects a server and gives it to the agent: what the card says, and every
-rule of its press.
+"""One request card connects a server for a person, enters a shared key or signs them in: what
+the card says, and every rule of its press.
 
 `propose` runs in the tool call: it contacts the server and works out the card. `press` runs
 when its person answers, in whichever adapter drew it, and says what to do next (`Step`). A
-press does what the card showed, no more: the person's standing and the agent are read again,
-only the tool wordings the card named are approved, and all it writes is one transaction. A
-sign-in in the browser ends the same way in `signed_in`.
+press does what the card showed, no more: the connection is theirs alone, and all it writes is
+one transaction. A sign-in in the browser ends the same way in `signed_in`.
 
 An adapter draws the card (`posted_controls.card_for_request`), and on a press opens the key
 form where `wants_key`, else answers the chat app first and then calls `press`. It never decides
@@ -21,23 +20,12 @@ from typing import Final, Literal
 
 import httpx
 import structlog
-from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.agent_editing import system_agent_rejection
-from daimon.core.agent_ownership import owns_agent
-from daimon.core.agent_pins import FormPinRefused, consume_form_unless_pinned, request_pin_refusal
-from daimon.core.connections import agents, calls, keys, look, requests, review, sign_in
+from daimon.core.connections import calls, keys, look, requests, review, sign_in
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.connect_card import (
-    CONNECT_KINDS,
-    Result,
-    Shown,
-    Standing,
-    plain,
-    shown_of,
-    shown_tools,
-)
+from daimon.core.connections.connect_card import CONNECT_KINDS, Shown, plain, shown_of
 from daimon.core.connections.model import (
+    GONE,
     Actor,
     Outcome,
     Person,
@@ -49,7 +37,6 @@ from daimon.core.connections.model import (
 from daimon.core.connections.review import Listed
 from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
-from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow, start_url
 from daimon.core.mcp_server_url import same_mcp_url
@@ -67,17 +54,18 @@ from daimon.core.stores import connection_consents
 from daimon.core.stores import connections as store
 from daimon.core.stores import credential_requests as forms
 from daimon.core.stores.connection_consents import ConsentKey
-from daimon.core.stores.connections import AgentNameTaken, ConnectionRow, ToolNote
+from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import CredentialRequestRow, McpOAuthFlowRow
-from daimon.core.workflows.publish_asks import names_of
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
 
 ELSEWHERE: Final = "This server is already added to Daimon. Ask an admin to share it with you."
-_AGENT_GONE: Final = "This agent is gone. Ask an admin which agent to use."
+HAVE_IT: Final = (
+    "They have this server already. Call what_can_i_use, or use_my_connections to ask them first."
+)
+_NO_KEY: Final = "This connection has no saved key yet. Ask who added it, or an admin."
 _ASK_AGAIN: Final = "Ask Daimon to connect it again."
-_CHANGED: Final = f"What you may do changed since this card was made. {_ASK_AGAIN}"
 _ADDED: Final = f"This server was added while the card was open. {_ASK_AGAIN}"
 _SETTLED: Final[dict[str | None, CardState]] = {
     None: "received",
@@ -87,18 +75,18 @@ _SETTLED: Final[dict[str | None, CardState]] = {
     "expired_card_pending": "expired",
     "expired_card_updated": "expired",
 }
-_RANK: Final[dict[Standing, int]] = {"member": 0, "owner": 1, "admin": 2}
 
 
 @dataclass(frozen=True, slots=True)
 class Proposed:
-    """A card to post: the server's name and address, the connection it is where one exists, and
-    what the card shows."""
+    """A card to post: the server's name and address, the connection it is where one exists, what
+    the card shows and its kind."""
 
     name: str
     url: str
     connection_id: uuid.UUID | None
     shown: Shown
+    kind: Literal["connect", "connection_sign_in"] = "connect"
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,24 +117,6 @@ class _Stop(Exception):
 # What the card says
 
 
-async def _standing(
-    session: AsyncSession, actor: Actor, agent: BetaManagedAgentsAgent, conn: ConnectionRow | None
-) -> Standing:
-    """What the asker may do now: a connection someone else added is theirs to ask for only."""
-    if actor.admin:
-        return "admin"
-    person = actor.person
-    own = (conn is None or manages(actor, conn)) and system_agent_rejection(agent) is None
-    if own and await owns_agent(
-        session,
-        tenant_id=person.tenant_id,
-        ma_agent_id=str(agent.id),
-        account_id=person.account_id,
-    ):
-        return "owner"
-    return "member"
-
-
 async def _known(deps: CallDeps, actor: Actor, url: str) -> tuple[bool, ConnectionRow | None, bool]:
     """Whether the address is added already, the connection the asker may use, and whether they
     manage it."""
@@ -165,31 +135,24 @@ async def _known(deps: CallDeps, actor: Actor, url: str) -> tuple[bool, Connecti
 
 
 async def propose(
-    deps: CallDeps,
-    actor: Actor,
-    agent: BetaManagedAgentsAgent,
-    *,
-    url: str,
-    name: str | None,
-    conversation: str | None,
+    deps: CallDeps, actor: Actor, *, url: str, name: str | None, conversation: str | None
 ) -> Proposed | Refused:
-    """The card that connects the server at `url` and gives it to `agent`. `conversation` is the
-    private chat the asker is in, None in a room. The server is contacted once every rule that
+    """The card that connects the server at `url` for the asker alone. `conversation` is the
+    private chat they are in, None in a room. The server is contacted once every rule that
     needs no answer from it has passed."""
-    if (refusal := agents.no_connections(agent)) is not None:
-        return refusal
     wanted = plain(name or "") or look.name_for(url)
     if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
         return refusal
     added, conn, managed = await _known(deps, actor, url)
     if conn is not None:
-        return await _propose_known(deps, actor, agent, conn, managed, conversation)
+        needs = await _needs(deps, actor.person, conn)
+        if needs is None:
+            return Refused(HAVE_IT)
+        if needs == "sign_in":
+            return await sign_in_card(deps, actor, conn, conversation=conversation)
+        return key_card(conn) if managed else Refused(_NO_KEY)
     if added:
         return Refused(ELSEWHERE)
-    async with deps.upstream.sessions() as session:
-        standing = await _standing(session, actor, agent, None)
-    if (refusal := await _channel_refusal(deps, actor, agent, standing)) is not None:
-        return refusal
     found = await look.look(deps, url)
     if isinstance(found, Refused):
         return found
@@ -197,19 +160,15 @@ async def propose(
         return Refused(missing)
     if found.sign_in == "person" and deps.app_root_url is None:
         return Refused(calls.SIGN_IN_NOT_SET_UP)
-    tools, count = shown_tools(review.tool_notes(found.listed))
     return Proposed(
         wanted,
         url,
         None,
         Shown(
             sign_in=found.sign_in,
-            standing=standing,
             address=url,
             needs={"key": "key", "person": "sign_in"}.get(found.sign_in),  # pyright: ignore[reportArgumentType]
-            tools=tools,
-            count=count,
-            conversation=conversation if standing == "member" else None,
+            conversation=conversation,
         ),
     )
 
@@ -226,15 +185,6 @@ async def add_alone(deps: CallDeps, actor: Actor, *, url: str, name: str | None)
     return await requests.add(deps.changes, actor, name=wanted, url=url, sign_in=found.sign_in)
 
 
-async def _channel_refusal(
-    deps: CallDeps, actor: Actor, agent: BetaManagedAgentsAgent, standing: Standing
-) -> Refused | None:
-    """Admins decide a request from anywhere, so none is made for a channel's own agent."""
-    if standing != "member":
-        return None
-    return await requests.channel_agent_refusal(deps.changes, actor.person.tenant_id, agent)
-
-
 async def _needs(
     deps: CallDeps, person: Person, conn: ConnectionRow
 ) -> Literal["key", "sign_in"] | None:
@@ -246,115 +196,27 @@ async def _needs(
     return "sign_in" if isinstance(plan, NeedsSignIn) else None
 
 
-async def _waiting(session: AsyncSession, conn: ConnectionRow) -> list[ToolNote]:
-    rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return [
-        ToolNote(r.name, r.digest, r.kind or r.suggested, {}) for r in rows if r.state == "waiting"
-    ]
-
-
-async def _account(session: AsyncSession, person: Person, conn: ConnectionRow) -> str | None:
-    """Whose account a signed connection uses, for the card."""
-    if conn.sign_in != "signed":
-        return None
-    (name,) = await names_of(session, person.tenant_id, [person.account_id])
-    return plain(name)
-
-
-async def _propose_known(
-    deps: CallDeps,
-    actor: Actor,
-    agent: BetaManagedAgentsAgent,
-    conn: ConnectionRow,
-    managed: bool,
-    conversation: str | None,
-) -> Proposed | Refused:
-    """The card that gives a connection the asker already uses."""
-    person = actor.person
-    needs = await _needs(deps, person, conn)
-    # A key its adder has yet to enter is asked for on the card.
-    ready = conn if needs != "key" or not managed else _with_key(conn)
-    if (refusal := agents.giving_refusal(deps.changes, ready, agent)) is not None:
-        return refusal
-    async with deps.upstream.sessions() as session:
-        held = await _agent_holds(session, conn, str(agent.id))
-        standing = await _standing(session, actor, agent, conn)
-        waiting = await _waiting(session, conn)
-        account = await _account(session, person, conn)
-    if held:
-        return Refused(
-            f"{agent.name} already has {conn.name}. Use it, and call sign_in_to_connection "
-            "first where it asks for the person's sign-in."
-        )
-    if (refusal := await _channel_refusal(deps, actor, agent, standing)) is not None:
-        return refusal
-    if needs == "sign_in" and deps.app_root_url is None:
-        return Refused(calls.SIGN_IN_NOT_SET_UP)
-    tools, count = shown_tools(waiting)
-    return Proposed(
-        conn.name,
-        conn.url,
-        conn.id,
-        Shown(
-            sign_in=conn.sign_in,
-            standing=standing,
-            address=shown_host(conn),
-            needs=needs,
-            ready=conn.reviewed and not waiting,
-            tools=tools,
-            count=count,
-            account=account,
-            conversation=conversation if standing == "member" else None,
-        ),
-    )
-
-
-def _with_key(conn: ConnectionRow) -> ConnectionRow:
-    """The connection as it is once the card's key is saved, to check everything else."""
-    return conn.model_copy(update={"key_ciphertext": b"-"})
-
-
-def key_card(conn: ConnectionRow) -> Shown:
-    """The card that asks for a new shared key and gives nothing to an agent."""
-    return Shown(
-        sign_in="key", standing="member", address=shown_host(conn), needs="key", gives=False
-    )
-
-
-async def _agent_holds(session: AsyncSession, conn: ConnectionRow, agent_id: str | None) -> bool:
-    held = await store.agent_connections(session, tenant_id=conn.tenant_id, agent_id=agent_id or "")
-    return conn.id in {given.id for given, _ in held}
-
-
-async def _own_account_refusal(
-    deps: CallDeps, actor: Actor, conn: ConnectionRow, agent_id: str | None
-) -> Refused | None:
-    """Why the asker has no account of their own to use here. A signed connection has no
-    sign-in page, so there is something to agree to only where the agent was given it."""
-    if conn.sign_in == "signed":
-        async with deps.upstream.sessions() as session:
-            if await _agent_holds(session, conn, agent_id):
-                return None
-    refusal = await calls.sign_in_refusal(deps, actor, conn.id, agent_id=agent_id)
-    return None if refusal is None else Refused(refusal.text)
+def key_card(conn: ConnectionRow) -> Proposed:
+    """The card that asks for a new shared key."""
+    shown = Shown(sign_in="key", address=shown_host(conn), needs="key", connects=False)
+    return Proposed(conn.name, conn.url, conn.id, shown)
 
 
 async def sign_in_card(
-    deps: CallDeps, actor: Actor, conn: ConnectionRow, agent_id: str | None
-) -> Shown | Refused:
+    deps: CallDeps, actor: Actor, conn: ConnectionRow, *, conversation: str | None
+) -> Proposed | Refused:
     """The card for a person's own account on a connection that is there."""
-    if (refusal := await _own_account_refusal(deps, actor, conn, agent_id)) is not None:
-        return refusal
-    needs = await _needs(deps, actor.person, conn)
-    async with deps.upstream.sessions() as session:
-        account = await _account(session, actor.person, conn)
-    return Shown(
+    if (refusal := await calls.sign_in_refusal(deps, actor, conn.id)) is not None:
+        return Refused(refusal.text)
+    if await _needs(deps, actor.person, conn) is None:
+        return Refused(HAVE_IT)
+    shown = Shown(
         sign_in=conn.sign_in,
-        standing="member",
         address=shown_host(conn),
-        needs=needs,
-        account=account,
+        needs="sign_in",
+        conversation=conversation,
     )
+    return Proposed(conn.name, conn.url, conn.id, shown, "connection_sign_in")
 
 
 async def opened(
@@ -397,12 +259,10 @@ async def press(
     token: str,
     *,
     key: str | None = None,
-    located: bool = False,
 ) -> Step:
     """Answer one press on a connection's card, as `actor` (who pressed, their admin standing
-    read now). `key` is what they typed into the form. `located`: the adapter checked that the
-    press came from the card's own conversation. It may contact the server, so the adapter
-    answers the chat app first."""
+    read now). `key` is what they typed into the form. It may contact the server, so the
+    adapter answers the chat app first."""
     now = deps.upstream.clock()
     async with deps.upstream.sessions() as session:
         row = await forms.peek_credential_request(session, token=token)
@@ -417,15 +277,11 @@ async def press(
     if wants_key(row) and key is None:
         return Step("form")
     try:
-        return await _answer(deps, actor, row, key=key, located=located)
+        return await _answer(deps, actor, row, key=key)
     except _Stop as stop:
         if not stop.settle:
             return Step("refused", stop.text)
         return await _end(deps, row, stop.text)
-    except FormPinRefused as err:
-        return await _end(deps, row, err.refusal)
-    except AgentNameTaken:  # another giving took the free name in this moment
-        return Step("refused", "The agent was just given another connection. Press again.")
 
 
 def _expired(row: CredentialRequestRow) -> str:
@@ -447,39 +303,13 @@ async def _end(deps: CallDeps, row: CredentialRequestRow, text: str) -> Step:
     return Step("refused", text, row=row, state="refused")
 
 
-async def _agent_of(deps: CallDeps, row: CredentialRequestRow) -> BetaManagedAgentsAgent:
-    agent = await find_agent_by_derived_uuid(
-        deps.changes.client,
-        tenant_id=row.tenant_id,
-        agent_id=row.agent_id,
-        records=deps.upstream.sessions,
-    )
-    if agent is None:
-        raise _Stop(_AGENT_GONE)
-    return agent
-
-
 async def _answer(
-    deps: CallDeps, actor: Actor, row: CredentialRequestRow, *, key: str | None, located: bool
+    deps: CallDeps, actor: Actor, row: CredentialRequestRow, *, key: str | None
 ) -> Step:
     shown = shown_of(row)
     assert shown is not None, "a connection's card is posted with what it shows"
-    person, sessions, now = actor.person, deps.upstream.sessions, deps.upstream.clock()
-    agent = await _agent_of(deps, row)
+    person, now = actor.person, deps.upstream.clock()
     conn = await _still(deps, actor, row, shown)
-    if row.kind == "connect" and shown.gives:
-        async with sessions() as session:
-            standing = await _standing(session, actor, agent, conn)
-        if _RANK[standing] < _RANK[shown.standing]:
-            raise _Stop(_CHANGED)
-        checked = None if conn is None else _with_key(conn) if key is not None else conn
-        refusal = (
-            agents.no_connections(agent)
-            if checked is None
-            else agents.giving_refusal(deps.changes, checked, agent)
-        ) or await _channel_refusal(deps, actor, agent, shown.standing)
-        if refusal is not None:
-            raise _Stop(refusal.text)
     if (missing := keys_missing(deps.upstream.fernet, shown.sign_in)) is not None:
         raise _Stop(missing)
     listed = await _heard(deps, row, conn, shown, key)
@@ -488,15 +318,8 @@ async def _answer(
     )
     if signs_in and deps.app_root_url is None:
         raise _Stop(calls.SIGN_IN_NOT_SET_UP)
-    changes_agent = row.kind == "connect" and shown.gives and shown.standing != "member"
-    async with sessions.begin() as session:
-        spent = (
-            await consume_form_unless_pinned(
-                session, row=row, agent=agent, now=now, location_verified=located
-            )
-            if changes_agent
-            else await forms.consume_credential_request(session, token=row.token, now=now)
-        )
+    async with deps.upstream.sessions.begin() as session:
+        spent = await forms.consume_credential_request(session, token=row.token, now=now)
         if spent is None:
             raise _Stop(ALREADY_USED_MESSAGE, settle=False)
         if conn is None:
@@ -553,20 +376,14 @@ async def _still(
             session, tenant_id=row.tenant_id, connection_id=row.connection_id
         )
     if conn is None or conn.sign_in != shown.sign_in:
-        raise _Stop(agents.GONE)
+        raise _Stop(GONE)
     if row.kind == "connection_sign_in":
-        refusal = await _own_account_refusal(deps, actor, conn, row.target_ma_agent_id)
+        refusal = await calls.sign_in_refusal(deps, actor, conn.id)
         if refusal is not None:
             raise _Stop(refusal.text)
         return conn
-    if shown.needs == "key":
-        if (refusal := keys.key_refusal(deps.changes, actor, conn)) is not None:
-            raise _Stop(refusal.text)
-    elif not manages(actor, conn) and conn.id not in {
-        r.connection.id
-        for r in await reachable(deps.upstream.sessions, actor.person, now=deps.upstream.clock())
-    }:
-        raise _Stop(agents.GONE)
+    if (refusal := keys.key_refusal(deps.changes, actor, conn)) is not None:
+        raise _Stop(refusal.text)
     return conn
 
 
@@ -613,83 +430,29 @@ async def _finish(
     listed: Sequence[Listed],
 ) -> CredentialRequestRow:
     """All that follows once the server lets the person in, in the caller's transaction."""
-    now, agent_id = deps.upstream.clock(), row.target_ma_agent_id or ""
-    result: Result | None = None
-    if row.kind == "connection_sign_in":
-        if await _agent_holds(session, conn, agent_id):
-            await requests.say_yes(session, conn, agent_id, person.account_id)
-    elif not shown.gives:
-        await review.note_listing(session, conn, listed)
-        result = "key_saved"
-    else:
-        await store.note_tools(
-            session,
-            tenant_id=conn.tenant_id,
-            connection_id=conn.id,
-            listed=review.tool_notes(listed),
-        )
-        result = await _give(session, deps, person, row, shown, conn)
+    await review.note_listing(session, conn, listed)
     row = await forms.record_press(
         session,
         token=row.token,
         connection_id=conn.id,
-        shown=shown.model_copy(update={"result": result}).model_dump(mode="json"),
+        shown=shown.model_dump(mode="json"),
         mcp_server_url=row.mcp_server_url,
         outcome="applied",
     )
-    if result != "admin_gives" or shown.conversation is not None:
-        await requests.go_on(session, row, now)
-    return row
-
-
-async def _give(
-    session: AsyncSession,
-    deps: CallDeps,
-    person: Person,
-    row: CredentialRequestRow,
-    shown: Shown,
-    conn: ConnectionRow,
-) -> Result:
-    """Give the connection to the agent as the card said, or ask an admin to. Whatever waits
-    for an admin is one request."""
-    now, agent_id = deps.upstream.clock(), row.target_ma_agent_id or ""
-    if shown.standing == "member":
-        await requests.ask_to_give(
+    if shown.conversation is not None:
+        await connection_consents.allow(
             session,
-            Actor(person, admin=False),
-            conn,
-            agent_id=agent_id,
-            agent_name=row.target_name or "The agent",
-            form_id=row.token,
+            ConsentKey(
+                conn.tenant_id,
+                person.account_id,
+                row.target_ma_agent_id or "",
+                row.platform or person.platform,
+                shown.conversation,
+                connection_id=conn.id,
+            ),
         )
-        if shown.conversation is not None:
-            await connection_consents.allow(
-                session,
-                ConsentKey(
-                    conn.tenant_id,
-                    person.account_id,
-                    agent_id,
-                    row.platform or person.platform,
-                    shown.conversation,
-                ),
-            )
-        return "admin_gives"
-    await agents.add_to_agent(session, conn, agent_id, by=person.account_id)
-    await requests.say_yes(session, conn, agent_id, person.account_id)
-    approved = conn.reviewed
-    if shown.approves:
-        named = {tool.digest for tool in shown.tools}
-        for tool in await store.list_tools(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id
-        ):
-            if tool.state == "waiting" and tool.digest in named:
-                await requests.approve_wording(session, conn, tool, person.account_id, now)
-                approved = True
-    admin = shown.standing == "admin"
-    asked = await review.ask_admins(session, conn, form_id=row.token if admin else None)
-    if approved and not asked:
-        return "everyone"
-    return "approve_next" if admin else "admin_asked"
+    await requests.go_on(session, row, deps.upstream.clock())
+    return row
 
 
 # After the browser
@@ -705,58 +468,43 @@ async def signed_in(
     configured_client: bool,
 ) -> Step:
     """The person came back from the server's own sign-in: their grant is stored and the press
-    is finished, in one transaction. The press checked who they are minutes ago; the agent is
-    looked up again. Raises what `sign_in.complete` raises."""
+    is finished, in one transaction. The press checked who they are minutes ago.
+    Raises what `sign_in.complete` raises."""
     shown = shown_of(row)
     assert shown is not None and deps.upstream.fernet is not None, "the press checked both"
     settled: list[CredentialRequestRow] = []
-    try:
-        agent = await _agent_of(deps, row)
 
-        async def prepare(token: str) -> sign_in.Work:
-            try:
-                listed = await look.listing(deps.upstream, flow.mcp_server_url, token)
-            except McpCallError as err:
-                log.info("connections.connect.not_listed", failure=err.kind)
-                listed = ()
+    async def prepare(token: str) -> sign_in.Work:
+        try:
+            listed = await look.listing(deps.upstream, flow.mcp_server_url, token)
+        except McpCallError as err:
+            log.info("connections.connect.not_listed", failure=err.kind)
+            listed = ()
 
-            async def finish(session: AsyncSession, conn: ConnectionRow) -> None:
-                if row.kind == "connect" and shown.standing != "member":
-                    # The press proved the place; nothing the browser sends could.
-                    refusal = await request_pin_refusal(
-                        session, row=row, agent=agent, location_verified=True
-                    )
-                    if refusal is not None:
-                        raise _Stop(refusal)
-                person = Person(
-                    row.tenant_id,
-                    row.account_id,
-                    row.platform or "",
-                    row.requester_platform_user_id,
-                )
-                settled.append(await _finish(session, deps, person, row, shown, conn, listed))
+        async def finish(session: AsyncSession, conn: ConnectionRow) -> None:
+            person = Person(
+                row.tenant_id, row.account_id, row.platform or "", row.requester_platform_user_id
+            )
+            settled.append(await _finish(session, deps, person, row, shown, conn, listed))
 
-            return finish
+        return finish
 
-        await sign_in.complete(
-            http,
-            flow=flow,
-            code=code,
-            fernet=deps.upstream.fernet,
-            now=deps.upstream.clock(),
-            session_factory=deps.upstream.sessions,
-            configured_client=configured_client,
-            prepare=prepare,
-        )
-    except _Stop as stop:
-        return await _end(deps, row, stop.text)
-    except AgentNameTaken:
-        return await _end(deps, row, f"The agent was just given another connection. {_ASK_AGAIN}")
+    await sign_in.complete(
+        http,
+        flow=flow,
+        code=code,
+        fernet=deps.upstream.fernet,
+        now=deps.upstream.clock(),
+        session_factory=deps.upstream.sessions,
+        configured_client=configured_client,
+        prepare=prepare,
+    )
     return Step("done", row=settled[0])
 
 
 __all__ = [
     "ELSEWHERE",
+    "HAVE_IT",
     "Proposed",
     "Step",
     "add_alone",

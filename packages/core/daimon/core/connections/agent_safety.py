@@ -3,8 +3,7 @@ and what the approval card says.
 
 A connection reaches an agent through Daimon's own tools, so the session's rules see only
 `use_tool` or `make_change`. `inner_verdict` judges the tool behind them as a server attached
-to the agent under the connection's handle would be judged: the agent's own name for a server it
-was given, so its rules hold whatever the connection is called. `connection_card` is what the carded
+to the agent under the connection's key would be judged. `connection_card` is what the carded
 tools show: names and sign-ins come from the database, and where they cannot be read there is
 no card.
 """
@@ -48,6 +47,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.approvals import (
     ConnectionCardFor,
+    RuleLookup,
     agent_rule_lookup,
     channel_for_tool_rules,
     read_error_verdict,
@@ -79,6 +79,18 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
     return verdict
 
 
+async def connection_rule(
+    policy: ToolSafetyPolicy, call: ToolCall, lookup: RuleLookup
+) -> tuple[ResolvedAgentToolRule | None, bool]:
+    """The agent's rule for a connection's tool, the stricter of the tool's own and
+    `<name>/*`, whatever the two switches say, and whether one could not be read."""
+    rule, unread = await rule_for(policy, call, lookup, always=True)
+    every, every_unread = await rule_for(
+        policy, call.model_copy(update={"tool_name": WILDCARD_TOOL}), lookup, always=True
+    )
+    return stricter_agent_tool_rule(rule, every), unread or every_unread
+
+
 async def safety_of(
     sessions: Sessions,
     policy: ToolSafetyPolicy,
@@ -101,10 +113,7 @@ async def safety_of(
             platform=place.platform, channel_id=place.room_id, private_dm_id=None
         ),
     )
-    rule, unread = await rule_for(policy, call, lookup, always=True)
-    every, every_unread = await rule_for(
-        policy, call.model_copy(update={"tool_name": WILDCARD_TOOL}), lookup, always=True
-    )
+    rule, unread = await connection_rule(policy, call, lookup)
     decided = decide_tool_call(
         policy,
         call,
@@ -112,9 +121,9 @@ async def safety_of(
         agent_rule=rule,
         annotations=ToolAnnotations(read_only_hint=reads),
     )
-    if unread or every_unread:
+    if unread:
         return read_error_verdict(decided, attended=place.attended)
-    return _tightened(decided, stricter_agent_tool_rule(rule, every), attended=place.attended)
+    return _tightened(decided, rule, attended=place.attended)
 
 
 def _tightened(
@@ -147,7 +156,7 @@ async def connection_card(
     now. A connection that cannot be used here is refused in the words its name alone gets, so
     no card names it."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
-        if turn.person is None:
+        if turn.person is None or not turn.asks:
             return Refused(YOUR_OWN)
         return await manage_card(sessions, client, Actor(turn.person, admin), call)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
@@ -223,6 +232,7 @@ __all__ = [
     "TOO_LONG",
     "connection_card",
     "connection_card_lookup",
+    "connection_rule",
     "inner_verdict",
     "safety_of",
 ]

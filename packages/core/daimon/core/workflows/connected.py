@@ -1,4 +1,4 @@
-"""The connections given to a run's agent, as the run uses them.
+"""The connections of the person a run runs as, as the run uses them.
 
 A step or an Action names a tool `server/tool`, wherever the server is kept. For a connection
 the run's record keeps `address_of` in place of a server's URL, and every call goes through
@@ -8,23 +8,23 @@ hold in a run as they do in chat.
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final, cast
 
-from daimon.core.agent_servers import Agent, named, usable_by
+from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace, of_routine
 from daimon.core.config import Settings
 from daimon.core.connections.agent_safety import safety_of
-from daimon.core.connections.agent_use import AgentTurn, agent_use, pick, routine_turn
+from daimon.core.connections.agent_use import AgentTurn, agent_use, owner_turn, pick
 from daimon.core.connections.decide import decide_call
 from daimon.core.connections.model import Held, Offered, Refused
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.stores import connections as store
 from daimon.core.stores import identity, tenants, workflows
 from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, ToolVerdict
 from daimon.core.workflows.place import workflow_subject
 from daimon.core.workflows.preflight import homed
@@ -50,30 +50,17 @@ def address_of(conn: ConnectionRow) -> str:
     return f"{_ADDRESS}{conn.id}"
 
 
-async def given_address(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    agent: Agent,
-    person: uuid.UUID | None,
-    server: str,
-) -> str | None:
-    """The address of the connection the agent calls `server`."""
-    found = await named(session, tenant_id=tenant_id, agent=agent, word=server, person=person)
-    return None if found is None or found.connection is None else address_of(found.connection)
+async def connection_address(sm: Sessions, run: RunRow, server: str) -> str | None:
+    """The address of the connection called `server` that the person the run runs as reaches."""
+    held = await reached_by(sm, tenant_id=run.tenant_id, account_id=run.run_as_account_id)
+    return next((address_of(s.connection) for s in held if s.connection and s.name == server), None)
 
 
-async def given_name(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    agent: Agent,
-    person: uuid.UUID | None,
-    address: str,
-) -> str | None:
-    """The agent's name for the connection at `address`: its own (`address_of`), or, for a call
-    approved while the server was still in the agent's definition, the server's URL."""
-    servers = await usable_by(session, tenant_id=tenant_id, agent=agent, person=person)
+async def connection_at(sm: Sessions, run: RunRow, address: str) -> str | None:
+    """The name of the connection at `address` that the person the run runs as reaches: its own
+    address (`address_of`), or, for a call approved while the server was still in the agent's
+    definition, the server's URL."""
+    servers = await reached_by(sm, tenant_id=run.tenant_id, account_id=run.run_as_account_id)
     held = [(s.name, s.connection) for s in servers if s.connection is not None]
     names = [name for name, conn in held if address_of(conn) == address] or [
         name for name, conn in held if same_ascii_mcp_url(conn.url, address)
@@ -114,7 +101,7 @@ async def turn_of_run(
         )
         place = of_routine(subject, platform=tenant.platform, owner=account, held=held)
         place = replace(place, kind=place.kind or "dm", routine_id=None)
-    return await routine_turn(session, place, agent_id)
+    return await owner_turn(session, place, agent_id, task=("workflow", str(run.workflow_id)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +173,7 @@ __all__ = [
     "BehindOf",
     "address_of",
     "behind_of",
-    "given_address",
-    "given_name",
+    "connection_address",
+    "connection_at",
     "turn_of_run",
 ]

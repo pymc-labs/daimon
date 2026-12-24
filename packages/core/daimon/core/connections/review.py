@@ -29,9 +29,7 @@ from daimon.core.stores.connections import (
     SkillNote,
     ToolNote,
 )
-from daimon.core.stores.credential_requests import admin_s_card
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
-from daimon.core.web_roles_rules import is_admin, role_of_account
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -221,37 +219,16 @@ def instructions(
 
 
 async def _asks_admins(session: AsyncSession, conn: ConnectionRow) -> bool:
-    """Whether admins are asked about what waits: once others rely on the connection, by an
-    approved share or because an agent was given it. While no tool or skill was ever decided, an
-    admin who gave it to the agent themself still has the whole list in front of them, so
-    another card is only for a giving by a member, or by a request that named no tools yet."""
-    tenant_id = conn.tenant_id
-    if any(
+    """Whether admins are asked about what waits: once others rely on the connection by an
+    approved share."""
+    return any(
         share.connection_id == conn.id and share.state == "approved"
-        for share in await store.list_shares(session, tenant_id=tenant_id)
-    ):
-        return True
-    ids = {"tenant_id": tenant_id, "connection_id": conn.id}
-    given = await store.list_agents(session, **ids)
-    skills = await store.list_skills(session, **ids)
-    if not given or conn.reviewed or any(skill.state != "waiting" for skill in skills):
-        return bool(given)
-    asked = await requests.approved_agents(session, **ids)
-    for row in given:
-        role = row.given_by and await role_of_account(
-            session, tenant_id=tenant_id, account_id=row.given_by, chat_admin=False
-        )
-        if row.agent_id in asked or not role or not is_admin(role):
-            return True
-    return False
+        for share in await store.list_shares(session, tenant_id=conn.tenant_id)
+    )
 
 
-async def ask_admins(
-    session: AsyncSession, conn: ConnectionRow, *, form_id: str | None = None
-) -> bool:
-    """Put every wording waiting for an admin's check into the connection's one open request.
-    False where none waits. `form_id` is the request card of an admin who connected it, who is
-    asked under that card."""
+async def _ask_admins(session: AsyncSession, conn: ConnectionRow) -> None:
+    """Put every wording waiting for an admin's check into the connection's one open request."""
     waiting = {
         row.digest: row.name
         for row in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
@@ -263,11 +240,9 @@ async def ask_admins(
             tenant_id=conn.tenant_id,
             kind="tools",
             connection_id=conn.id,
-            form_id=form_id,
             payload={"tools": waiting},
             requested_by=None,
         )
-    return bool(waiting)
 
 
 async def note_listing(
@@ -280,12 +255,8 @@ async def note_listing(
     changed = await store.note_tools(
         session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
     )
-    if not changed:
-        return changed
-    # An admin who connected it before its tools were known is still asked about them.
-    form_id = None if conn.reviewed else await admin_s_card(session, connection_id=conn.id)
-    if form_id is not None or await _asks_admins(session, conn):
-        await ask_admins(session, conn, form_id=form_id)
+    if changed and await _asks_admins(session, conn):
+        await _ask_admins(session, conn)
     return changed
 
 
@@ -336,7 +307,6 @@ __all__ = [
     "INSTRUCTIONS",
     "INSTRUCTIONS_LIMIT",
     "Listed",
-    "ask_admins",
     "digest",
     "instructions",
     "note_listing",

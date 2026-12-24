@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import datetime
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from functools import partial
 from typing import Annotated, Any, Final, Literal, cast
@@ -72,7 +72,7 @@ from daimon.core.agent_ownership import (
     lock_agent_names,
     lock_member_copies,
 )
-from daimon.core.agent_servers import AgentServer, usable_by
+from daimon.core.agent_servers import definition_servers
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
 from daimon.core.confirmation import agent_loss_word
@@ -192,9 +192,9 @@ class AgentInfo(BaseModel):
         *,
         sync_warnings: list[SyncRepoFailure] | None = None,
         skill_titles: Mapping[str, str] | None = None,
-        servers: Sequence[AgentServer],
     ) -> AgentInfo:
         titles = skill_titles or {}
+        servers = definition_servers(agent)
         return cls(
             name=agent.name,
             id=agent.id,
@@ -275,11 +275,7 @@ async def _build_agent_info(
     skill_titles, _truncated = await resolve_custom_skill_titles(
         runtime.client, agents=[agent], tenant_id=tenant_id, sessions=runtime.session_factory
     )
-    async with runtime.session_factory() as session:
-        servers = await usable_by(session, tenant_id=tenant_id, agent=agent, person=None)
-    return AgentInfo.from_ma(
-        agent, sync_warnings=sync_warnings, skill_titles=skill_titles, servers=servers
-    )
+    return AgentInfo.from_ma(agent, sync_warnings=sync_warnings, skill_titles=skill_titles)
 
 
 async def _with_web_url(
@@ -467,15 +463,8 @@ async def _list_agents_impl(
         runtime.client, agents=rows, tenant_id=auth.tenant_id, sessions=runtime.session_factory
     )
     owners = await owner_labels(runtime, auth, [a.id for a in rows])
-    async with runtime.session_factory() as session:
-        servers = {
-            a.id: await usable_by(
-                session, tenant_id=auth.tenant_id, agent=a, person=auth.account_id
-            )
-            for a in rows
-        }
     infos = [
-        AgentInfo.from_ma(a, skill_titles=skill_titles, servers=servers[a.id]).model_copy(
+        AgentInfo.from_ma(a, skill_titles=skill_titles).model_copy(
             update={"owned_by_you": owned_in(owned, auth, a.id), "owner": owners.get(a.id)}
         )
         for a in rows

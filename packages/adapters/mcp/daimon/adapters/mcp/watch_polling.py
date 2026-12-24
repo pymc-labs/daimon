@@ -44,7 +44,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     is_public_thread,
 )
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
-from daimon.core.agent_servers import AgentServer, usable_by
+from daimon.core.agent_servers import AgentServer, reached_by, usable_by
 from daimon.core.artifact_pages.access import can_edit
 from daimon.core.artifact_pages.documents import build_list_query, check_tool_read
 from daimon.core.artifact_pages.model import ArtifactError
@@ -54,8 +54,8 @@ from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_
 from daimon.core.call_place import CallPlace
 from daimon.core.config import load_watches_settings
 from daimon.core.connections import calls
-from daimon.core.connections.agent_safety import inner_verdict
-from daimon.core.connections.agent_use import routine_turn
+from daimon.core.connections.agent_safety import connection_rule, inner_verdict
+from daimon.core.connections.agent_use import owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.upstream import Refused
 from daimon.core.continuity.poll_tools import (
@@ -231,6 +231,8 @@ class Watching:
     parent_channel_id: str
     thread_id: str
     delivery: str
+    #: None while it is being set up, so nothing its owner allowed for it counts yet.
+    id: uuid.UUID | None = None
 
     @classmethod
     def of(cls, watch: WatchRow) -> Watching:
@@ -242,6 +244,7 @@ class Watching:
             watch.parent_channel_id,
             watch.thread_id,
             watch.delivery,
+            watch.id,
         )
 
     @property
@@ -251,8 +254,8 @@ class Watching:
 
 
 @dataclass(frozen=True, slots=True)
-class _Given:
-    """The watched tool of a connection given to the agent, read as a server of its definition
+class _Connection:
+    """The watched tool of a connection the owner reaches, read as a server of the definition
     is. `own` is the session a watch opened with its owner's own key."""
 
     deps: CallDeps
@@ -305,7 +308,7 @@ async def open_watched(
     credential: str,
     relay: RelayBinding,
     hold: TurnHold | None = None,
-) -> AsyncIterator[McpToolSession | _Given]:
+) -> AsyncIterator[McpToolSession | _Connection]:
     """The server a watch reads. A connection is used as itself, or as the watch's owner where
     they sign in to it, for nobody asks: `credential` counts there only as the owner's own key."""
     url = ascii_mcp_url(server.address)
@@ -340,14 +343,15 @@ async def open_watched(
         None if private else watching.thread_id,
     )
     async with runtime.session_factory() as db:
-        turn = await routine_turn(db, place, watching.agent_id)
+        task = None if watching.id is None else ("watch", str(watching.id))
+        turn = await owner_turn(db, place, watching.agent_id, task=task)
     verdict = inner_verdict(runtime.session_factory, runtime.settings.tool_safety, turn)
     caller = ByAgent(turn, verdict)
     if credential != "owner":
-        yield _Given(deps, caller, server, tool, None)
+        yield _Connection(deps, caller, server, tool, None)
         return
     async with open_source(url, token) as own:
-        yield _Given(deps, caller, server, tool, own)
+        yield _Connection(deps, caller, server, tool, own)
 
 
 async def poll_credential(
@@ -493,7 +497,7 @@ async def authorize_source(
     watch: WatchRow,
 ) -> tuple[AuthIdentity, ChannelReadPolicy, AgentServer | None, str]:
     """Recheck access for every poll, before and after the read. Also returns the server
-    the agent has at an MCP source now (None for a native source) and the agent's own
+    there is at an MCP source now (None for a native source) and the agent's own
     name now."""
     server: AgentServer | None = None
     if watch.source in ("poll", "mcp_poll"):
@@ -602,10 +606,10 @@ async def authorize_source(
     elif watch.source == "mcp_poll":
         server_url = str(watch.source_state["server_url"])
         tool = str(watch.source_state.get("tool"))
-        async with runtime.session_factory() as db:
-            held = await usable_by(
-                db, tenant_id=watch.tenant_id, agent=agent, person=watch.owner_account_id
-            )
+        reached = await reached_by(
+            runtime.session_factory, tenant_id=watch.tenant_id, account_id=watch.owner_account_id
+        )
+        held = usable_by(agent, reached)
         server = attached_server(
             held, server_url, tool, name=str(watch.source_state.get("server_name_at_enrollment"))
         )
@@ -622,9 +626,13 @@ async def authorize_source(
             channel_id=watch.parent_channel_id,
             server_urls={server.name: server.address},
         )
-        current = await rules(
-            ToolCall(tool_use_id="poll", server_name=server.name, tool_name=tool, input={})
-        )
+        call = ToolCall(tool_use_id="poll", server_name=server.name, tool_name=tool, input={})
+        if server.connection is None:
+            current = await rules(call)
+        else:
+            current, unread = await connection_rule(runtime.settings.tool_safety, call, rules)
+            if unread:
+                raise ToolFailedForNow("Daimon couldn't check the agent's tool rules. Try again.")
         if current is not None and current.rule != "allow":
             raise PollAccessRevoked("Poll tool requires approval or is denied")
     # Policy is read after all native/provider lookups, immediately before the
@@ -841,7 +849,7 @@ async def read_mcp(
 
 async def listed_read_tool(
     runtime: McpRuntime,
-    source: McpToolSession | _Given,
+    source: McpToolSession | _Connection,
     *,
     server_name: str,
     tool: str,

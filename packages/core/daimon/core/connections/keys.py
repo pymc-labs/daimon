@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import uuid
 
-from daimon.core.connections import agents
 from daimon.core.connections.model import (
+    GONE,
     KEYS_OFF,
     NOT_YOURS,
     Actor,
@@ -42,7 +42,7 @@ async def set_key(deps: Deps, actor: Actor, connection_id: uuid.UUID, value: str
             session, tenant_id=actor.person.tenant_id, connection_id=connection_id
         )
         if conn is None:
-            return Refused(agents.GONE)
+            return Refused(GONE)
         if (refusal := key_refusal(deps, actor, conn)) is not None:
             return refusal
         assert deps.fernet is not None, "refused above"
