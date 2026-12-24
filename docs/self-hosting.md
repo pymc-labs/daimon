@@ -213,7 +213,7 @@ Who may use the connection follows from who could ask the agent on that day:
 | Named people, a role, or the readers of a channel it is kept to | The team members among them on that day, by name |
 | Nobody can tell, as where a list of people cannot be read to its end | Nobody until an admin picks |
 
-Admins get one message that lists what went where, and a card for each connection where they pick. On Teams Daimon sends neither yet.
+Admins get one message that lists what went where, and a card for each connection where they pick.
 
 <!-- knowledge: web -->
 In the web app, admins also decide on the Connections tab.
