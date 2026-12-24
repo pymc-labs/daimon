@@ -497,7 +497,8 @@ def test_staging_reuses_each_existing_commit_tag_before_any_build(
         for package in tagged
     )
     # Observed gcloud 589 response for a never-pushed package on a public registry;
-    # only the project, repository and package names differ in this test.
+    # its response headers and filter query are trimmed, and the project, repository
+    # and package names differ in this test.
     missing_package = (
         "ERROR: (gcloud.artifacts.tags.list) HttpError accessing "
         "<https://artifactregistry.googleapis.com/v1/projects/test-project/locations/region-a/"
