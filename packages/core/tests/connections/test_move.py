@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 
 import httpx
 import pytest
@@ -16,11 +17,15 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core._models import Routine, Tenant
 from daimon.core.authz import Subject
 from daimon.core.config import McpSettings
-from daimon.core.connections import access, move, move_sweep, review
+from daimon.core.connections import access, move, move_sweep, moved, review
 from daimon.core.connections.deps import build
 from daimon.core.connections.model import Person
+from daimon.core.defaults.reconcile_agents import reconcile_agent
+from daimon.core.defaults.report import Action
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
+from daimon.core.specs import AgentSpec
 from daimon.core.stores import (
     agent_backends,
     agent_mcp_credentials,
@@ -35,6 +40,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionAgentRow, ConnectionRow
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
     make_account,
@@ -44,6 +50,9 @@ from daimon.testing.factories import (
 )
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec as RecordSpec
+from mux.contracts.resources import MCPConnection, ToolSpec
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl
 from sqlalchemy import select, update
@@ -545,3 +554,84 @@ async def test_two_processes_move_an_agent_once(install: Install) -> None:
         *(move.move_agent(install.deps, install.tenant_id, AGENT_ID) for _ in range(2))
     )
     assert len(await install.held()) == 1
+
+
+async def test_a_start_puts_no_moved_server_back(install: Install) -> None:
+    install.agent()
+    toolset = {"type": "mcp_toolset", "mcp_server_name": "docs"}
+    spec = AgentSpec.model_validate(
+        {
+            "name": AGENT_ID,
+            "model": "claude-sonnet-4-6",
+            "mcp_servers": [{"type": "url", "name": "docs", "url": URL}],
+            "tools": [{"type": "agent_toolset_20260401"}, toolset],
+        }
+    )
+    start = partial(
+        reconcile_agent,
+        install.deps.changes.client,
+        spec,
+        tenant_id=install.tenant_id,
+        dry_run=False,
+        door_names=frozenset(),
+        sessions=install.sessions,
+    )
+    await start()
+    assert len(install.servers()) == 1, "not moved yet"
+    await install.sweep()
+
+    await start()
+    assert install.servers() == [], "it is a connection now"
+    assert (await start()).action == Action.SKIPPED, "and the next start changes nothing"
+
+
+@pytest.mark.parametrize("provider", ["selfhosted", "openai"])
+async def test_an_agent_daimon_keeps_itself_moves_too(install: Install, provider: str) -> None:
+    owner = str(install.people[0].account_id)
+    scope = resource_scope(tenant_id=str(install.tenant_id), account_id=owner)
+    records = SelfHostedAgents(install.sessions)
+    harness = provider == "selfhosted"
+    docs = MCPConnection(name="docs", url=URL, tool_policy={"wipe": "deny"} if harness else {})
+    keyed = MCPConnection(
+        name="keyed", url="https://keyed.example.com/mcp", credential_ref="HARNESS_MCP_CRED_KEYED"
+    )
+    spec = RecordSpec(
+        name="helper",
+        model=ModelRef(provider=provider, id="m"),
+        mcp_servers=(docs, keyed),
+        tools=None if harness else (ToolSpec(name="docs", kind="mcp_toolset", permission="ask"),),
+    )
+    agent_id = (await records.create(scope, spec, key="helper")).ref.id
+    await install.sweep()
+
+    [(conn, given)] = await install.held(agent_id)
+    assert (await install.states(conn))["search"] == "approved"
+    assert (await install.states(conn))["wipe"] == ("off" if harness else "approved")
+    assert (given.outside, given.asks) == (False, () if harness else (store.EVERY_TOOL,))
+    after = (await records.resolve(scope, agent_id)).spec
+    assert after.mcp_servers == (keyed,), "only the harness has the key of that one"
+
+    await move.undo(install.deps, install.tenant_id)
+    back = (await records.resolve(scope, agent_id)).spec
+    assert (back.mcp_servers, back.tools) == ((keyed, docs), spec.tools)
+
+
+@pytest.mark.parametrize("began", ["before", "after"])
+async def test_a_relayed_turn_keeps_its_servers_until_it_ends(install: Install, began: str) -> None:
+    ana, _ = install.people
+    install.agent(tools={"wipe": OFF, "delete": ASK})
+    await install.own(ana)
+    await install.sweep()
+    since = NOW + timedelta(minutes=-1 if began == "before" else 1)
+
+    async with install.sessions() as session:
+        served = await moved.still_served(
+            session, {}, tenant_id=install.tenant_id, agent_id=AGENT_ID, since=since
+        )
+    if began == "after":
+        assert served == {}, "a new turn has it as a connection"
+        return
+    [(conn, _)] = await install.held()
+    assert (served["docs"].url, served["docs"].moved_to) == (URL, (conn.id,))
+    said = [served["docs"].permission(tool) for tool in ("search", "delete", "wipe")]
+    assert said == ["auto", "ask", "disabled"]

@@ -8,11 +8,17 @@ tools are off once the server lists them (`review`).
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
+from daimon.core.connector_relay import Connector, Permission
+from daimon.core.stores import connection_moves
 from daimon.core.stores.connections import EVERY_TOOL, Changes
+from sqlalchemy.ext.asyncio import AsyncSession
 
 Level = Literal["off", "ask", "run"]
 """Turned off, always asks (`always_ask`), or runs as the other rules let it (`always_allow`)."""
@@ -67,12 +73,45 @@ def terms(what: Said, *, late: bool, asked: bool) -> tuple[Changes, tuple[str, .
     return changes, ((EVERY_TOOL, *named) if every else tuple(named))
 
 
+def over_https(url: str) -> str:
+    """The address over `https`, the only kind a connection has."""
+    parts = urlsplit(url)
+    if parts.scheme != "http":
+        return url
+    return parts._replace(scheme="https", netloc=parts.netloc.removesuffix(":80")).geturl()
+
+
 def same_tools(one: Said, other: Said) -> bool:
     """Whether both leave the same tools on, whichever the server lists."""
     return one.trusted_hints == other.trusted_hints and all(
         (one.level(tool) == "off") == (other.level(tool) == "off")
         for tool in ("", *one.tools, *other.tools)
     )
+
+
+async def still_served(
+    session: AsyncSession,
+    connectors: Mapping[str, Connector],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    since: datetime,
+) -> dict[str, Connector]:
+    """The servers Daimon's relay serves a turn that began at `since`: those of the definition,
+    and those that left it while the turn ran, as they were. People's sign-ins went along."""
+    found = dict(connectors)
+    levels: dict[Level, Permission] = {"off": "disabled", "ask": "ask", "run": "auto"}
+    for row in await connection_moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id):
+        if row.undone_at is not None:
+            continue
+        if (server := found.get(row.name)) is None and row.moved_at > since:
+            what = said(row.entry)
+            tools: dict[str, Permission] = {t: levels[level] for t, level in what.tools.items()}
+            server = Connector(row.name, row.url, levels[what.others], tools)
+        if server is not None and server.url == row.url:
+            ids = (row.own_connection_id, row.connection_id)
+            found[row.name] = replace(server, moved_to=tuple(i for i in ids if i is not None))
+    return found
 
 
 def switched_off(entries: Iterable[Mapping[str, Any]], tool: str) -> bool:

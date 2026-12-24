@@ -15,35 +15,26 @@ import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from typing import Any, Final
-from urllib.parse import urlsplit
+from typing import Final
 
-import anthropic
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken, MultiFernet
-from daimon.core.agent_editing import ma_tool_to_param
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
-from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.agent_servers import definition_may_hold
 from daimon.core.channel_backend import agent_native_provider
 from daimon.core.config import Settings
-from daimon.core.connections import moved, review
+from daimon.core.connections import definitions, moved, review
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.definitions import Server, is_record, outside_servers
 from daimon.core.connections.deps import build
-from daimon.core.connections.requests import free_key, is_door
-from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
-from daimon.core.features.model_input import is_isolated
+from daimon.core.connections.moved import over_https
+from daimon.core.connections.requests import free_key
 from daimon.core.github_credentials import decrypt_token
-from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
-from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_oauth.connector_tokens import REFRESH_LEASE
 from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import retrieve_agent, update_agent
 from daimon.core.owner_notices import OwnerNotice
 from daimon.core.stores import (
     agent_mcp_credentials,
@@ -60,7 +51,6 @@ from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_moves import MoveRow
 from daimon.core.stores.connections import ConnectionAgentRow, ConnectionRow, SignIn
 from daimon.core.stores.domain import AgentMcpCredentialRow, ConnectorTokenRow
-from daimon.core.tool_safety import get_mcp_server_name_rejection
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -68,57 +58,6 @@ log = structlog.get_logger(__name__)
 
 #: How long a server that does not answer has until an admin reviews its tools.
 APPROVE_FOR: Final = timedelta(days=7)
-_GONE: Final = (anthropic.NotFoundError,)
-
-
-@dataclass(frozen=True, slots=True)
-class Server:
-    """An outside server as a definition holds it. `entry` is all of it, to put it back."""
-
-    name: str
-    url: str
-    entry: dict[str, Any]
-
-
-def outside_servers(agent: BetaManagedAgentsAgent, settings: Settings) -> list[Server]:
-    """The servers that move out of the agent's definition. None where Daimon has no public
-    address, as nothing could reach a connection there, nor for an isolated agent, which has
-    none of Daimon's tools."""
-    public = settings.mcp.public_url
-    if public is None or is_isolated(agent):
-        return []
-    found: list[Server] = []
-    for server in agent.mcp_servers:
-        name, url = str(server.name), str(server.url)
-        if definition_may_hold(url, settings) or _reserved(name, url, settings, str(public)):
-            continue
-        toolsets = [
-            dict(ma_tool_to_param(tool))
-            for tool in agent.tools
-            if tool.type == "mcp_toolset" and tool.mcp_server_name == name
-        ]
-        entry: dict[str, Any] = {
-            "server": server.model_dump(mode="json", exclude_none=True),
-            "toolsets": toolsets,
-            "trusted_hints": name in settings.tool_safety.trusted_annotations,
-        }
-        found.append(Server(name, url, entry))
-    return found
-
-
-def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
-    """A name or address that is Daimon's or the operator's, though the definition holds it
-    wrongly: Daimon's own server, a door, or a relay of a public address used before."""
-    path = urlsplit(url).path.rstrip("/")
-    return (
-        get_mcp_server_name_rejection(name) is not None
-        or get_reserved_mcp_rejection(server_name=name, url=url, public_url=public_url) is not None
-        or is_door(settings.mcp_identity, public_url, name, url)
-        or any(
-            path == urlsplit(relay_url(public_url, server.name)).path
-            for server in settings.mcp_identity.ordinary_servers
-        )
-    )
 
 
 async def before_turn(
@@ -153,17 +92,15 @@ async def move_agent(
 ) -> BetaManagedAgentsAgent | None:
     """Move every outside server of one agent, and answer with the agent as it is then; None when
     it is gone. One that `undo` put back is moved again only with `again`."""
-    sessions, client = deps.upstream.sessions, deps.changes.client
-    scope = resource_scope(tenant_id=str(tenant_id))
+    sessions = deps.upstream.sessions
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     try:
+        # Read before the lock, which holds a database connection this may need too.
+        agent, servers = await definitions.read(deps, tenant_id, agent_id)
+        if not servers:
+            return agent
         async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
-            agent = await retrieve_agent(client, agent_id, scope=scope, records=sessions)
-            if agent.archived_at is not None:
-                await store.forget_agent(session, tenant_id=tenant_id, agent_id=agent_id)
-                return None
-            servers = outside_servers(agent, deps.settings)
-            if servers and not again:
+            if not again:
                 rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
                 back = {row.name for row in rows if row.undone_at is not None}
                 servers = [server for server in servers if server.name not in back]
@@ -175,72 +112,18 @@ async def move_agent(
                 for person in await place.connect(server):
                     lost.setdefault(person, []).append(server.name)
             await _tell_routine_owners(session, tenant_id, agent_id, lost)
-        updated = await _take_out(deps, tenant_id, agent_id, servers)
-    except _GONE:
+
+        def still_there(_: BetaManagedAgentsAgent, now: list[Server]) -> definitions.Change:
+            """Only those as they were moved: one edited since is moved the next time."""
+            return {server.name for server in now if server in servers}, ()
+
+        updated = await definitions.change(deps, tenant_id, agent_id, still_there)
+    except definitions.AgentGone:
         async with sessions.begin() as session:
             await store.forget_agent(session, tenant_id=tenant_id, agent_id=agent_id)
         return None
     log.info("connections.moved", agent_id=agent_id, servers=len(servers))
     return updated
-
-
-async def _take_out(
-    deps: CallDeps, tenant_id: uuid.UUID, agent_id: str, servers: Sequence[Server]
-) -> BetaManagedAgentsAgent:
-    """Take the servers out of the definition: only those that are still as they were moved, as
-    someone may have edited the agent since. An edited one is moved the next time."""
-    wanted = {server.name: server for server in servers}
-    sessions, client = deps.upstream.sessions, deps.changes.client
-    scope = resource_scope(tenant_id=str(tenant_id))
-
-    async def apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
-        out = {s.name for s in outside_servers(fresh, deps.settings) if wanted.get(s.name) == s}
-        if not out:
-            return fresh
-        return await update_agent(
-            client,
-            str(fresh.id),
-            version=fresh.version,
-            payload=_definition(fresh, without=out),
-            scope=scope,
-            records=sessions,
-        )
-
-    return await update_agent_with_version_retry(
-        client, agent_id, apply, scope=scope, records=sessions
-    )
-
-
-def _definition(
-    agent: BetaManagedAgentsAgent, *, without: Collection[str], plus: Sequence[MoveRow] = ()
-) -> dict[str, object]:
-    """The agent's servers and tools, without some servers and with some put back."""
-    return {
-        "mcp_servers": [
-            *(
-                s.model_dump(mode="json", exclude_none=True)
-                for s in agent.mcp_servers
-                if s.name not in without
-            ),
-            *(row.entry["server"] for row in plus),
-        ],
-        "tools": [
-            *(
-                ma_tool_to_param(tool)
-                for tool in agent.tools
-                if tool.type != "mcp_toolset" or tool.mcp_server_name not in without
-            ),
-            *(toolset for row in plus for toolset in row.entry["toolsets"]),
-        ],
-    }
-
-
-def over_https(url: str) -> str:
-    """The address over `https`, the only kind a connection has."""
-    parts = urlsplit(url)
-    if parts.scheme != "http":
-        return url
-    return parts._replace(scheme="https", netloc=parts.netloc.removesuffix(":80")).geturl()
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,7 +210,7 @@ class Place:
             ours,
             manager,
             until is None or until <= now,
-            provider is None and not agent_id.startswith(DAIMON_ID_PREFIXES),
+            provider is None and not is_record(agent_id),
             deps.upstream.fernet,
             now,
         )
@@ -633,9 +516,8 @@ async def undo(deps: CallDeps, tenant_id: uuid.UUID) -> list[Undone]:
 
 
 async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Undone | None:
-    sessions, client, now = deps.upstream.sessions, deps.changes.client, deps.upstream.clock()
+    sessions, now = deps.upstream.sessions, deps.upstream.clock()
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
-    scope = resource_scope(tenant_id=str(tenant_id))
     async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
         found = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
         rows = [row for row in found if row.undone_at is None]
@@ -643,30 +525,17 @@ async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Un
             return None
         left: set[str] = set()
 
-        async def apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
+        def put_back(fresh: BetaManagedAgentsAgent, _: list[Server]) -> definitions.Change:
             held = {server.name: str(server.url) for server in fresh.mcp_servers}
             left.clear()
             left.update(row.name for row in rows if held.get(row.name, row.url) != row.url)
-            plus = [row for row in rows if row.name not in held]
-            if not plus:
-                return fresh
-            payload = _definition(fresh, without=(), plus=plus)
-            return await update_agent(
-                client,
-                str(fresh.id),
-                version=fresh.version,
-                payload=payload,
-                scope=scope,
-                records=sessions,
-            )
+            return (), [row.entry for row in rows if row.name not in held]
 
         fernet = deps.upstream.fernet
         new_keys = [row.name for row in rows if await _hand_back(session, fernet, ours, row, now)]
         try:
-            await update_agent_with_version_retry(
-                client, agent_id, apply, scope=scope, records=sessions
-            )
-        except _GONE:
+            await definitions.change(deps, tenant_id, agent_id, put_back)
+        except definitions.AgentGone:
             return None
         names = [row.name for row in rows]
         await moves.mark_undone(

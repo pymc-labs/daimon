@@ -81,7 +81,7 @@ from daimon.core.mcp_tool_call import (
     mcp_tool_session,
     pinned_http_client,
 )
-from daimon.core.stores import agent_tool_rules
+from daimon.core.stores import agent_tool_rules, connection_moves, connections
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import FeatureTarget, Role, TenantRow
@@ -1036,6 +1036,7 @@ async def _seed_token(
     account_id: uuid.UUID | None,
     access: str,
     expires_in: dt.timedelta = dt.timedelta(hours=1),
+    holder: uuid.UUID | None = None,
 ) -> None:
     now = dt.datetime.now(dt.UTC)
     async with rig.sessions.begin() as session:
@@ -1043,7 +1044,7 @@ async def _seed_token(
             session,
             tenant_id=rig.tenant_id,
             account_id=account_id,
-            agent_id=rig.agent_id,
+            agent_id=holder or rig.agent_id,
             server_url=_UP,
             access_token_encrypted=encrypt_token(fernet, access),
             refresh_token_encrypted=encrypt_token(fernet, "rt-1"),
@@ -1089,6 +1090,50 @@ async def test_a_shared_threads_credential_hides_even_the_askers_personal_sign_i
     assert turn is not None and turn.shared, f"the signed asker marks a shared thread: {turn}"
     token = await relay_token(rig.sessions, fernet, turn, rig.connectors[_KEY])
     assert token is None, f"no personal sign-in reaches a shared thread: {token}"
+
+
+async def test_a_running_turn_keeps_a_server_that_became_a_connection(rig: Rig) -> None:
+    now = dt.datetime.now(dt.UTC)
+    toolset = {
+        "default_config": {"permission_policy": {"type": "always_ask"}},
+        "configs": [{"name": "read", "permission_policy": {"type": "always_allow"}}],
+    }
+    async with rig.sessions.begin() as session:
+        conn = await connections.create_connection(
+            session,
+            tenant_id=rig.tenant_id,
+            key=_KEY,
+            name=_KEY,
+            url=_UP,
+            sign_in="person",
+            signed_server=None,
+            changes="allowed",
+            added_by=None,
+            for_agents=True,
+            approve_until=now,
+        )
+        await connection_moves.save(
+            session,
+            tenant_id=rig.tenant_id,
+            agent_id=_MA_AGENT,
+            agent_name="Researcher",
+            name=_KEY,
+            url=_UP,
+            entry={"toolsets": [toolset]},
+            connection_id=conn.id,
+            own_connection_id=None,
+            now=now + dt.timedelta(seconds=5),
+        )
+    rig.connectors = {}  # it left the definition
+    assert _result(await rig.send("tools/list"))["tools"], "the turn finishes with what it had"
+
+    fernet = make_fernet()
+    moved = replace(Connector(_KEY, _UP, "ask"), moved_to=(conn.id,))
+    await _seed_token(rig, fernet, account_id=None, access="agent-at")
+    assert await relay_token(rig.sessions, fernet, _turn(rig, None), moved) == "agent-at"
+    await _seed_token(rig, fernet, account_id=rig.account_id, access="person-at", holder=conn.id)
+    own = await relay_token(rig.sessions, fernet, _turn(rig, None), moved)
+    assert own == "person-at", "their sign-in is found where it went"
 
 
 async def test_concurrent_relay_calls_refresh_the_token_once(rig: Rig) -> None:

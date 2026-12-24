@@ -15,18 +15,17 @@ import httpx
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken
-from daimon.core.connections import moved, review
+from daimon.core.connections import definitions, moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
+from daimon.core.connections.definitions import AgentGone, Server, outside_servers
 from daimon.core.connections.model import Changes, GivenTo, Person, SignIn, ToolKind
 from daimon.core.connections.move import (
     APPROVE_FOR,
     Place,
-    Server,
     move_agent,
-    outside_servers,
-    over_https,
     read_saved,
 )
+from daimon.core.connections.moved import over_https
 from daimon.core.connections.upstream import NeedsSignIn, Refused, open_upstream
 from daimon.core.db import allow_provider_transaction_idle
 from daimon.core.defaults.ma_index import list_agents_by_tenants
@@ -265,18 +264,23 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
     )
     slots = asyncio.Semaphore(_AT_ONCE)
 
-    async def one(tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, server: Server) -> Planned:
+    async def one(tenant_id: uuid.UUID, agent_id: str) -> list[Planned]:
         async with slots:
-            return await _planned(deps, tenant_id, agent, server)
+            try:
+                agent, servers = await definitions.read(deps, tenant_id, agent_id)
+            except AgentGone:
+                return []
+            return [await _planned(deps, tenant_id, agent, server) for server in servers]
 
-    return await asyncio.gather(
+    found = await asyncio.gather(
         *(
-            one(tenant_id, agent, server)
+            one(tenant_id, str(agent.id))
             for tenant_id, agents in by_tenant.items()
             for agent in agents
-            for server in outside_servers(agent, deps.settings)
+            if outside_servers(agent, deps.settings)
         )
     )
+    return [each for planned in found for each in planned]
 
 
 async def _planned(
