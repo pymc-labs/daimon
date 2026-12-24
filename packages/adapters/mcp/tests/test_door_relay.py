@@ -814,16 +814,23 @@ async def _running(awaitable):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def _arrive(event):
-    # This watchdog only fails a test whose expected step is never reached.
+async def _arrive(event: asyncio.Event, request: asyncio.Task) -> None:
+    """Wait for the step, not for a clock: the request ending first reports its own error.
+
+    A real-time timer on another thread (some tests freeze the loop's clock) ends a run in
+    which neither happens. Its 30 seconds are never reached otherwise.
+    """
     loop = asyncio.get_running_loop()
-    watchdog = asyncio.Event()
-    timer = Timer(3, loop.call_soon_threadsafe, args=(watchdog.set,))
+    wedged = asyncio.Event()
+    timer = Timer(30, loop.call_soon_threadsafe, args=(wedged.set,))
     timer.start()
     try:
-        async with _running(event.wait()) as observation, _running(watchdog.wait()) as failed:
-            await asyncio.wait((observation, failed), return_when=asyncio.FIRST_COMPLETED)
-            assert event.is_set(), "the request did not reach the expected operation"
+        async with _running(event.wait()) as observation, _running(wedged.wait()) as stuck:
+            await asyncio.wait((observation, request, stuck), return_when=asyncio.FIRST_COMPLETED)
+            if not event.is_set():
+                if request.done():
+                    await request
+                pytest.fail("the request did not reach the expected operation")
     finally:
         timer.cancel()
 
@@ -1454,7 +1461,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL)) as task:
-                await _arrive(committing)
+                await _arrive(committing, task)
                 assert not wire.signatures and not wire.calls
                 assert not task.done()
                 finish_commit.set()
@@ -1470,7 +1477,7 @@ async def test_signed_read_commits_dispatch_before_one_exchange(
                     _refusal(logs, 200, "unavailable")
                     return
 
-                await _arrive(receiving)
+                await _arrive(receiving, task)
                 assert not setup.checkouts
                 assert await setup.stored() == (None, None)
                 assert len(wire.signatures) == len(wire.calls) == 1
@@ -1804,9 +1811,9 @@ async def test_signed_read_keeps_each_exchange_with_its_own_dispatch(signed_call
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL)) as first_answer:
-                await _arrive(first_receiving)
+                await _arrive(first_receiving, first_answer)
                 async with _running(signed_call.request(second_call)) as second_answer:
-                    await _arrive(second_receiving)
+                    await _arrive(second_receiving, second_answer)
                     release_second.set()
                     later = await second_answer
                     assert not first_answer.done()
@@ -1898,7 +1905,7 @@ async def test_signed_read_cancellation_discards_private_material(
     try:
         with capture_logs() as logs:
             async with _running(signed_call.request(CALL, content=content)) as task:
-                await _arrive(reached)
+                await _arrive(reached, task)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
@@ -2005,7 +2012,7 @@ async def test_door_handler_bounds_the_entire_request(
         with capture_logs() as logs:
             async with _running(request) as task:
                 if case == "exchange":
-                    await _arrive(blocked)
+                    await _arrive(blocked, task)
                     assert not task.done()
                     now = 119.0
                     for _ in range(3):

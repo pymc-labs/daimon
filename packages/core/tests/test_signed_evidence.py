@@ -409,7 +409,9 @@ async def _install(sessions: Sessions, owner_key: int, raw: RawFacts) -> Certifi
 
 
 @pytest.fixture
-async def certified_room(sessions: Sessions) -> AsyncIterator[CertifiedRoom]:
+async def certified_room(
+    sessions: Sessions, room_admission_db_budget: None
+) -> AsyncIterator[CertifiedRoom]:
     owner_key = randbits(62)
     async with sessions.begin() as writer:
         await writer.execute(
