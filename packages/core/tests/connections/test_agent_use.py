@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from daimon.core import agent_ownership
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.connections import agent_use as rule
@@ -540,6 +541,56 @@ async def test_on_set_for_a_members_agent_never_counts_for_their_going(
     await purge_account(sm=world.sessions, account_id=who, doors=(), confirmation=None)
     use = await world.ready()
     assert (use.allowed, use.note) == (False, rule.ASK_FIRST)
+
+
+async def test_an_owner_whose_account_is_gone_leaves_an_agent_that_asks_until_an_admin_names_one(
+    world: World,
+) -> None:
+    """Claim 9: no owner yet is not "no owner at all". The row stays with no account, On does
+    not count, every reader sees no owner, and an admin gives it a new one or none."""
+    gone = await _own(world, "owner", Role.ADMIN)
+    await world.set("agent_connections", "on")
+    assert (await world.ready()).allowed, "its owner is an admin"
+    await purge_account(sm=world.sessions, account_id=gone, doors=(), confirmation=None)
+    await world.set("agent_connections", "on")
+    use = await world.ready()
+    assert (use.allowed, use.note) == (False, rule.ASK_FIRST), "an admin has to name an owner"
+
+    async with world.sessions() as s:
+        ids = (world.tenant.id, world.agent_id)
+        assert await agent_owners.ownerless(s, *ids)
+        assert await agent_owners.owner_of(s, *ids) is None
+        assert await agent_owners.owners_of_many(s, ids[0], [ids[1]]) == {}
+        assert await agent_owners.owner_identities(s, ids[0], [ids[1]], platform="discord") == {}
+        assert await agent_owners.with_owners(s, ids[0], [ids[1]]) == {ids[1]}, "it has a row"
+        assert not await agent_owners.is_owner(s, *ids, world.asker.id)
+
+    async with world.sessions.begin() as s:
+        await set_role(s, world.asker.id, Role.ADMIN)
+        await agent_ownership.replace_agent_owners(
+            s, tenant_id=world.tenant.id, agent_id=world.agent_id, owner_account_id=world.asker.id,
+            co_owner_account_ids=[], by_account_id=world.asker.id,
+        )  # fmt: skip
+    assert (await world.ready()).allowed, "named an admin"
+    async with world.sessions() as s:
+        assert not await agent_owners.ownerless(s, world.tenant.id, world.agent_id)
+        assert await agent_owners.is_owner(s, world.tenant.id, world.agent_id, world.asker.id)
+
+
+async def test_an_admin_who_names_no_owner_returns_the_agent_to_the_admins(world: World) -> None:
+    gone = await _own(world, "owner", Role.USER)
+    await purge_account(sm=world.sessions, account_id=gone, doors=(), confirmation=None)
+    await world.set("agent_connections", "on")
+    assert not (await world.ready()).allowed
+    async with world.sessions.begin() as s:
+        changed = await agent_ownership.replace_agent_owners(
+            s, tenant_id=world.tenant.id, agent_id=world.agent_id, owner_account_id=None,
+            co_owner_account_ids=[], by_account_id=None,
+        )  # fmt: skip
+    assert changed
+    async with world.sessions() as s:
+        assert not await agent_owners.ownerless(s, world.tenant.id, world.agent_id)
+    assert (await world.ready()).allowed, "no row at all is the admins' own"
 
 
 async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(

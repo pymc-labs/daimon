@@ -596,12 +596,15 @@ async def _room(sessions: Sessions, place: CallPlace, now: datetime) -> Room:
 
 async def owners_are_admins(sessions: Sessions, *, tenant_id: uuid.UUID, agent_id: str) -> bool:
     """Whether On counts: the agent's owner and co-owners, if any, are all admins now, in the
-    chat workspace or the web app. An owner or role that can't be read counts as no admin.
-    It does not look at Daimon admins, who can change any agent."""
+    chat workspace or the web app. An owner or role that can't be read counts as no admin, and
+    an owner whose account is gone counts as a member until an admin names a new one. It does
+    not look at Daimon admins, who can change any agent."""
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     try:
         async with sessions() as session:
             owners = set(await agent_owners.co_owners_of(session, tenant_id, ours))
+            if await agent_owners.ownerless(session, tenant_id, ours):
+                return False
             if (owner := await agent_owners.owner_of(session, tenant_id, ours)) is not None:
                 owners.add(owner)
             for account_id in owners:
@@ -617,8 +620,9 @@ async def owners_are_admins(sessions: Sessions, *, tenant_id: uuid.UUID, agent_i
 
 
 async def end_on_for_owner(session: AsyncSession, *, account_id: uuid.UUID) -> None:
-    """Before an owner's account goes: an agent they own asks first again. Their going would
-    make On count, for an agent with no owner is only admins' to change."""
+    """Before an owner's account goes: an agent they own asks first again. A co-owner's going
+    could leave only admins, and a primary owner's leaves the agent with no owner yet, which
+    `owners_are_admins` refuses; this makes either wait for a new decision."""
     account = await get_account_with_tenant(session, account_id=account_id)
     if account is None:
         return
