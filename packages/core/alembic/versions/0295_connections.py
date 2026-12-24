@@ -115,6 +115,14 @@ def _proof_states(posted: str) -> None:
     )
 
 
+def allow_by_rule() -> None:
+    op.add_column("write_proofs", sa.Column("allowed_by", sa.Text(), nullable=True))
+    op.create_check_constraint(
+        "ck_write_proofs_allowed_by", "write_proofs", "allowed_by IS NULL OR allowed_by IN ('rule')"
+    )
+    _proof_states(f"({_POSTED} OR allowed_by IS NOT NULL)")
+
+
 def upgrade() -> None:
     # The foreign keys lock `tenants`, `accounts` and `spaces`: wait at most 5 s for them.
     op.execute("SET LOCAL lock_timeout = '5s'")
@@ -413,11 +421,7 @@ def upgrade() -> None:
         )
     op.add_column("workspace_members", sa.Column("is_guest", sa.Boolean(), nullable=True))
 
-    op.add_column("write_proofs", sa.Column("allowed_by", sa.Text(), nullable=True))
-    op.create_check_constraint(
-        "ck_write_proofs_allowed_by", "write_proofs", "allowed_by IS NULL OR allowed_by IN ('rule')"
-    )
-    _proof_states(f"({_POSTED} OR allowed_by IS NOT NULL)")
+    allow_by_rule()
     for table, column in _BY_AGENT:
         op.alter_column(table, column, nullable=True)
 
