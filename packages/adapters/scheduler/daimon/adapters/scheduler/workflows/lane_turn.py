@@ -19,6 +19,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.authz import build_agent_ref
+from daimon.core.call_place import of_routine
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
@@ -86,6 +87,7 @@ from daimon.core.workflows.spec import (
     parse_spec,
     slug,
 )
+from daimon.core.workflows.step_data import uses_data_servers
 from daimon.core.workflows.step_errors import Restart, classify_step_error
 from daimon.core.workflows.waits import step_title
 from mux.contracts.config import DEFAULT_BACKEND
@@ -471,6 +473,15 @@ class HeadlessLaneTurn:
                 session_id=session_id,
                 step=step,
                 step_dm_channel=place.dm_channel,
+                unattended_room=(
+                    of_routine(subject, platform="discord", owner=None, run_id=run.id)
+                    if subject is not None
+                    and admitted is not None
+                    and admitted.platform == "discord"
+                    and subject.destination_kind in ("channel", "thread")
+                    and uses_data_servers(settings, work)
+                    else None
+                ),
             )
         posted = (
             await posted_places(
