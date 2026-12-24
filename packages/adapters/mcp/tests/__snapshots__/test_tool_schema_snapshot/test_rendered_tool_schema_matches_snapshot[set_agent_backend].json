@@ -11,7 +11,7 @@
     "expected_revision refuses a setting changed since it was read.",
     "preview_only returns the compatibility and cost preview without applying it.",
     "model picks one of the provider's selectable models (Gemini: gemini-3.8-flash or",
-    "gemini-4-argon); omit it for the provider's default."
+    "gemini-4-carbon); omit it for the provider's default."
   ],
   "parameters": {
     "additionalProperties": false,

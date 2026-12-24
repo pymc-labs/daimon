@@ -22,8 +22,9 @@ def test_list_models_names_every_enabled_model_with_its_price_and_every_name_res
     listed = _list_models_impl(_offer("anthropic", "openai", "gemini"))
     by_id = {row["id"]: row for row in listed if isinstance(row, dict)}
     assert by_id["gpt-6-luna"]["name"] == "GPT-6 Luna" and "$" in str(by_id["gpt-6-luna"]["price"])
-    for model_id in ("claude-opus-5-5", "gpt-6-astra", "gemini-4-argon"):
+    for model_id in ("claude-opus-5-5", "gpt-6-astra", "gemini-4-carbon"):
         assert model_id in by_id
+    assert "gemini-4-argon" not in by_id, "Google retired it"
     # The fast preset is a local key, not a model an agent or worker is set to by id.
     assert "claude-opus-5-5-fast" not in by_id
     for row in by_id.values():

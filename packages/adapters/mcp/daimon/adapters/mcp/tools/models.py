@@ -35,7 +35,7 @@ def register_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Use it to answer "what models can I use?" or "what does luna cost?", and
         to pick a name for an agent's model. Only providers this server has turned
-        on are listed, and every listed name (e.g. "Opus 5.5", "Astra", "Argon")
+        on are listed, and every listed name (e.g. "Opus 5.5", "Astra", "Carbon")
         is accepted wherever a model is named. Prices are list prices per million
         tokens, before this server's markup; a model that can search says so.
         """

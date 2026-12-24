@@ -25,7 +25,7 @@ from mux.contracts.ids import Provider
 from mux.contracts.profile import SUPPORTED, AccountingMode, Profile
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, NetworkPolicy, ToolSpec
 from mux.profiles.anthropic import MANAGED_AGENTS
-from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS
+from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS, RETIRED_MODELS
 from mux.profiles.openai import (
     ASTRA_6_2_MODEL,
     ASTRA_6_3_MODEL,
@@ -348,8 +348,13 @@ def fixed_default_model(backend: Provider) -> str | None:
     return None if declared.open_models else resolve_default(declared.config).model
 
 
+def offered_models(backend: Provider) -> tuple[str, ...]:
+    """The models a new pick on `backend` may name: `selectable_models` less the retired."""
+    return tuple(model for model in selectable_models(backend) if model not in RETIRED_MODELS)
+
+
 def selectable_models(backend: Provider) -> tuple[str, ...]:
-    """The models an admin may select for an agent on `backend`, its default first.
+    """The models an agent may run on `backend`, its default first.
 
     None for an open backend: its models are the host's offer."""
     declared = _BACKEND_SELECTIONS[backend]
