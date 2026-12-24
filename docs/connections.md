@@ -4,7 +4,7 @@ A connection is an outside server that people in a workspace reach through Daimo
 
 ## Turn Connections on
 
-Connections is off by default and works in Discord. A workspace admin turns it on for the workspace, or an operator for the whole deployment:
+Connections is off by default. A workspace admin turns it on for the workspace, or an operator for the whole deployment:
 
 ```bash
 daimon features set connections on --tier workspace
@@ -51,7 +51,7 @@ Until a connection is shared, only the person who added it can use it. That is h
 
 ## Share a connection
 
-The person who added a connection, or an admin, shares it with named people, a Space or everyone. An admin approves each share, and an admin's own share applies at once.
+The person who added a connection, or an admin, shares it with named people, a Space or everyone. Spaces exist where the chat app has them, as in Discord. An admin approves each share, and an admin's own share applies at once.
 
 A member's share waits as a request. Daimon sends up to three admins a card by private message, to approve or decline. Daimon tells the member the decision by private message. A person a share names gets a private message that says where to use it.
 
@@ -129,7 +129,7 @@ A person who may change an agent shares it with named people, a Space or everyon
 
 ## Use connections from a coding tool
 
-Add Daimon to a coding tool once, with the address of the hub's Discord login, `<origin>/discord/mcp`, then sign in with Discord. For example, in Claude Code:
+Add Daimon to a coding tool once, with the address of the hub's login for your chat app, `<origin>/discord/mcp` or `<origin>/slack/mcp`, then sign in with that app. For example, in Claude Code:
 
 ```bash
 claude mcp add --transport http daimon "https://mcp.example.com/discord/mcp"

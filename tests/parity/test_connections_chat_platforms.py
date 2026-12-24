@@ -1,31 +1,39 @@
-"""Executable record: Connections works on Discord only.
+"""Executable record: Connections is on every chat platform, and Teams has no cards yet.
 
-A share names a person by their Discord user id, a request reaches admins as a card in a
-Discord private message, and the forms for a key and a sign-in are Discord's. Slack and
-Teams have no port of these, so the feature and every chat tool of it are Discord's alone,
-and each web route of it says so in `web_chat_parity.json`. If another platform gains
-Connections, update this record rather than delete it.
+The feature and every chat tool of it are served on Discord, Slack and Teams, and no web route
+of it names a platform it is not on. Teams has the tools, but not yet the request card, the key
+form or the member sync: that gap is recorded here, to be deleted with the port.
 """
 
 from __future__ import annotations
 
+import importlib.util
+
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.features.registry import FEATURES
+from daimon.core.stores.domain import CHAT_PLATFORMS
 
 from .test_web_chat_parity import (
     _load,  # pyright: ignore[reportPrivateUsage]
     _tools,  # pyright: ignore[reportPrivateUsage]
 )
 
+#: The modules a platform has when it has a port of Connections.
+_PORT = {
+    "discord": "daimon.adapters.discord.connection_cards",
+    "slack": "daimon.adapters.slack.connection_cards",
+}
 
-def test_the_feature_and_every_chat_tool_of_it_are_discords_alone() -> None:
-    assert FEATURES["connections"].platforms == frozenset({"discord"})
+
+def test_the_feature_and_every_chat_tool_of_it_cover_every_chat_platform() -> None:
+    assert FEATURES["connections"].platforms == frozenset(CHAT_PLATFORMS)
+    assert FEATURES["agent_connections"].platforms == frozenset(CHAT_PLATFORMS)
     served = _tools()
     for name in sorted(CAPABILITY_TOOLS["connections"]):
-        assert served[name] == {"discord"}, f"{name} is served on {sorted(served[name])}"
+        assert served[name] == set(CHAT_PLATFORMS), f"{name} is served on {sorted(served[name])}"
 
 
-def test_every_web_route_of_it_names_the_platforms_it_is_not_on() -> None:
+def test_no_web_route_of_it_names_a_platform_it_is_not_on() -> None:
     rows = {
         route: row
         for route, row in _load()["routes"].items()
@@ -33,4 +41,10 @@ def test_every_web_route_of_it_names_the_platforms_it_is_not_on() -> None:
     }
     assert rows, "the web routes of Connections map to its chat tools"
     for route, row in rows.items():
-        assert set(row.get("not_on", {})) == {"slack", "teams"}, route
+        assert "not_on" not in row, route
+
+
+def test_teams_has_no_cards_of_it_yet() -> None:
+    ported = {p for p, module in _PORT.items() if importlib.util.find_spec(module) is not None}
+    assert ported == set(_PORT), "Discord and Slack each have their cards"
+    assert importlib.util.find_spec("daimon.adapters.teams.connection_cards") is None
