@@ -20,6 +20,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.model_input import is_isolated
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
@@ -59,13 +60,18 @@ class IsolationCheck:
         key = (tenant_id, agent_id)
         if key in self._ordinary:
             return False
+        records = self._runtime.session_factory
         try:
-            agent = await find_agent_by_derived_uuid_cached(
+            # One Daimon keeps itself is read without Anthropic, which a self-hosted reply
+            # may not have.
+            agent = await find_agent_by_derived_uuid(
+                None, tenant_id=tenant_id, agent_id=agent_id, records=records
+            ) or await find_agent_by_derived_uuid_cached(
                 self._runtime.client,
                 self._runtime.resolver_cache,
                 tenant_id=tenant_id,
                 agent_id=agent_id,
-                records=self._runtime.session_factory,
+                records=records,
             )
         except (AnthropicError, AnthropicDisabled) as error:
             # Every agent's calls pass here, so a provider that is down must not stop them

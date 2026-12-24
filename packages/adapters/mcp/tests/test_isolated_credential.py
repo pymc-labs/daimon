@@ -7,14 +7,16 @@ import datetime as dt
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.middleware.held_tools import HELD_TOOL_ALLOWLIST
 from daimon.adapters.mcp.middleware.isolated_tools import REFUSAL
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.capability_tools import CONNECTION_USE_TOOLS, ISOLATED_AGENT_TOOLS
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
@@ -22,10 +24,13 @@ from daimon.core.own_tools import hidden_for_set
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -53,10 +58,11 @@ class Box:
     admin: uuid.UUID
     marks: dict[str, str]
     """The agent's metadata at the provider, read afresh by each request."""
+    agent_id: str = AGENT
 
     @property
     def agent(self) -> uuid.UUID:
-        return derive_agent_uuid(tenant_id=self.tenant, ma_agent_id=AGENT)
+        return derive_agent_uuid(tenant_id=self.tenant, ma_agent_id=self.agent_id)
 
     async def chat(self, **kwargs: Any) -> str:
         """What a Claude session's vault and a self-hosted turn carry."""
@@ -174,6 +180,30 @@ async def test_a_credential_from_before_the_claim_is_held_to_the_agent(
     assert await box.refused(old, ["list_agents", "create_routine", "call_tool"]) == {
         "list_agents", "create_routine", "call_tool",
     }  # fmt: skip
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+async def test_an_agent_daimon_keeps_is_read_without_anthropic(box: Box, isolated: bool) -> None:
+    class NoAnthropic:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"a self-hosted reply reached Anthropic: {name}")
+
+    spec = AgentSpec(
+        name="own",
+        model=ModelRef(provider="selfhosted", id="m"),
+        metadata={"daimon_isolated": "true"} if isolated else {},
+    )
+    kept = await SelfHostedAgents(box.sessions).create(
+        owned_scope(box.tenant, None), spec, key="own"
+    )
+    box.app = create_mcp_app(
+        settings=_fully_configured_settings(),
+        sessionmaker=box.sessions,
+        anthropic=cast("AsyncAnthropic", NoAnthropic()),
+    )
+    box.agent_id = kept.ref.id
+    listed = await box.listed(await box.chat())
+    assert listed == ISOLATED_AGENT_TOOLS if isolated else {"search_tools", "call_tool"} <= listed
 
 
 async def test_only_the_claim_narrows_an_agent_that_is_not_isolated(box: Box) -> None:
