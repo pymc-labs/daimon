@@ -41,12 +41,16 @@ your workspaces, or the deployment may have no mount for that platform.
 ## Confirm changes and edit Google files
 
 With a Discord sign-in, your app can change company data through its
-[connection](connections.md) with `make_change`, in one step. The change is made as
-soon as your app calls it, so your app is what asks you. The same change is made
-once: another answers for five minutes with what happened. When you ask an agent
-from your app, it prepares the change and your app asks you to confirm it. To edit a Google file, approve the request for that file in your
-app. Daimon can read its outline and make up to 100 edits in that conversation
-for 30 minutes. To end the permission early, ask your app to stop editing
+[connection](connections.md) with `make_change`, in one step. The change is made
+as soon as your app calls it, so your app is what asks you. The same change sent
+again within five minutes is not made twice: it answers with what happened.
+
+When you ask an agent from your app, it prepares the change and your app asks
+you to confirm it.
+
+To edit a Google file, approve the request for that file in your app. Daimon can
+read its outline and make up to 100 edits in that conversation for 30 minutes.
+To end the permission early, ask your app to stop editing
 (`stop_document_edits`).
 
 Keep confirmation on for these tools. Apps that offer "always allow" remember

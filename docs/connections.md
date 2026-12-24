@@ -51,9 +51,9 @@ Daimon shows a connection's full address only to the person who added it and to 
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until admins review its tools and share it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Without its entry nobody reaches it, and its shares and reviews stay. Nobody can add another connection with its name or address.
 
-A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere. No agent gets the server's tools as its own: it uses the connection.
+A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere.
 
-A change to company data shows the server's own card, where every value is read, or runs without one at Full access. A tool the operator marked `needs_a_person` or `file_edit` asks at any level. Routines, and rooms a guest reads, change nothing. A coding tool sends the change in one call, so keep its own question on. The operator can keep a tool to Daimon chats.
+A change shows the server's own card, or runs without one at Full access. A tool the operator marked `needs_a_person` or `file_edit` always asks. Routines, and rooms a guest reads, change nothing. A coding tool changes data in one call: keep its question on.
 
 A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place.
 
@@ -121,7 +121,7 @@ Who reads the room also counts:
 | That Space | Works | Works | Works after your yes |
 | You alone, named people or another Space | Works | Works after your yes | Works after your yes |
 
-In a room the agent never says that you have a connection others there do not: name it to use it.
+In a room the agent lists only what works there, and never a connection others there do not have: name it to use it.
 
 Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin opens it by asking an agent in chat. Anyone there can then use it, with nobody's own account.
 
@@ -151,9 +151,7 @@ The setting `agent_connections` says whether an agent may use the connections of
 In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
 <!-- /knowledge -->
 
-Whatever this setting says, a tool set to Ask first shows a card before each use, with the tool, the connection and what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask. It runs a change set to Ask first only where the operator lists it in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes). A workflow also runs one that an admin granted it or its reviewer approved.
-
-In a room, it lists and names only what works there.
+A tool set to Ask first always shows a card before each use, with the tool, the connection and what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask. It runs a change set to Ask first only where the operator lists it in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes). A workflow also runs one that an admin granted it or its reviewer approved.
 
 An admin or the agent's owner chooses Ask first or Blocked. An operator sets it with `daimon features set agent_connections ask --tier agent --agent NAME`.
 
