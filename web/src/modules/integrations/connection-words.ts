@@ -32,5 +32,14 @@ export function useWrite<V = void, R = unknown>(fn: (v: V) => Promise<R>, done?:
   return useMutation({ mutationFn: fn, onSuccess: (r) => { void refresh(); done?.(r) }, meta: { inline } })
 }
 
+/** Opens a tab for a link that is still being made: inside the click, so a pop-up blocker allows it. */
+export function linkTab() {
+  const tab = window.open("", "_blank")
+  return (link: string | null) => {
+    if (!link) tab?.close()
+    else if (tab) { tab.opener = null; tab.location.href = link } else window.location.assign(link)
+  }
+}
+
 /** The requests waiting for an admin. */
 export const useRequests = () => useQuery({ queryKey: [...KEY, "requests"], queryFn: () => api.get<ConnectionRequest[]>(`${BASE}/requests`) })

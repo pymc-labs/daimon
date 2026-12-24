@@ -19,7 +19,7 @@ import { ENTITY_FALLBACK } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useAgents } from "../agents/api"
 import { Pill } from "../agents/bits"
-import { BASE, CHANGES, KEY, REQUEST_KIND, SIGN_IN, SKILLS, useRequests, useWrite } from "./connection-words"
+import { BASE, CHANGES, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, useRequests, useWrite } from "./connection-words"
 import { ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
 import { RequestActions } from "./Requests"
 import type { Changes, Connection, ConnectionCall, ConnectionSkill, ConnectionTool, Share, ShareBody, SkillsMode, ToolKind } from "./types"
@@ -256,16 +256,12 @@ function Agents({ c }: { c: Connection }) {
   )
 }
 
-/** The tab opens inside the click, so a pop-up blocker allows it; the link is put in once it is known. */
 function SignInRow({ c }: { c: Connection }) {
   const start = useWrite(() => api.post<{ link: string }>(path(c, "/sign-in")))
   const out = useWrite(() => api.del(path(c, "/sign-in")), () => toast("Signed out"))
   const signIn = () => {
-    const tab = window.open("", "_blank")
-    start.mutate(undefined, {
-      onSuccess: ({ link }) => { if (tab) { tab.opener = null; tab.location.href = link } else window.location.assign(link) },
-      onError: () => tab?.close(),
-    })
+    const go = linkTab()
+    start.mutate(undefined, { onSuccess: ({ link }) => go(link), onError: () => go(null) })
   }
   return c.signed_in ? (
     <span className="flex items-center gap-2">Signed in<Button variant="ghost" size="xs" disabled={out.isPending} onClick={() => out.mutate()}>Sign out</Button></span>

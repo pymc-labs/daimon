@@ -98,6 +98,9 @@ export type Connection = ConnectionRow & {
 export type NewConnection = { name: string; url?: string; sign_in: SignIn; signed_server?: string }
 export type ConnectionPatch = { changes?: Changes; skills?: SkillsMode }
 
+/** `GET /asked/{id}`: the reader's own request from a chat, as it stands. No button once it is settled or waits for an admin. */
+export type Asked = { headline: string; facts: string[]; button: string | null; needs: "key" | "sign_in" | null; chat: string | null }
+
 export type ShareBody = { audience: Audience; person_id?: string; space_id?: string }
 /** `GET /audience?q=`: who a share can name. */
 export type AudienceOptions = { people: Ref[]; spaces: Ref[] }

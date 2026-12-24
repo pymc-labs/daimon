@@ -59,6 +59,8 @@ from daimon.core.posted_controls.cards import (
     NO_LONGER_VALID_MESSAGE,
     WRONG_REQUESTER_MESSAGE,
     CardState,
+    PostedCard,
+    card_for_request,
     expired_message,
 )
 from daimon.core.stores import connection_consents
@@ -77,6 +79,14 @@ _AGENT_GONE: Final = "This agent is gone. Ask an admin which agent to use."
 _ASK_AGAIN: Final = "Ask Daimon to connect it again."
 _CHANGED: Final = f"What you may do changed since this card was made. {_ASK_AGAIN}"
 _ADDED: Final = f"This server was added while the card was open. {_ASK_AGAIN}"
+_SETTLED: Final[dict[str | None, CardState]] = {
+    None: "received",
+    "applied": "applied",
+    "replaced_by_newer": "replaced",
+    "expired": "expired",
+    "expired_card_pending": "expired",
+    "expired_card_updated": "expired",
+}
 _RANK: Final[dict[Standing, int]] = {"member": 0, "owner": 1, "admin": 2}
 
 
@@ -345,6 +355,30 @@ async def sign_in_card(
         needs=needs,
         account=account,
     )
+
+
+async def opened(
+    deps: CallDeps, actor: Actor, request_id: uuid.UUID
+) -> tuple[CredentialRequestRow, PostedCard] | None:
+    """The person's own request and its card as it stands now, for a page that shows it where a
+    chat shows no card. `request_id` is the one in its link."""
+    async with deps.upstream.sessions() as session:
+        row = await forms.get_credential_request_by_idempotency_key(
+            session, idempotency_key=request_id
+        )
+    if (
+        row is None
+        or row.kind not in CONNECT_KINDS
+        or row.tenant_id != actor.person.tenant_id
+        or row.account_id != actor.person.account_id
+    ):
+        return None
+    if row.used_at is None:
+        state = "expired" if row.expires_at <= deps.upstream.clock() else "requested"
+    else:
+        state = _SETTLED.get(row.outcome, "refused")
+    declined = "sign_in_declined" if row.outcome == "declined" else None
+    return row, card_for_request(row, state=state, refusal=declined)
 
 
 # The press
@@ -727,6 +761,7 @@ __all__ = [
     "Step",
     "add_alone",
     "key_card",
+    "opened",
     "press",
     "propose",
     "sign_in_card",

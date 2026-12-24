@@ -18,6 +18,7 @@ import { ConnectionPanel } from "./ConnectionPanel"
 import { BASE, CHANGES, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
 import { StatusPill } from "./connection-bits"
 import { Mcp } from "./Mcp"
+import { RequestPanel } from "./RequestPanel"
 import { Requests } from "./Requests"
 import { Section } from "./shared"
 import type { ConnectionRow, Connections as Data } from "./types"
@@ -33,6 +34,7 @@ export function Connections() {
         <QueryState query={q}>{(d) => <List d={d} />}</QueryState>
       </Section>
       {can("integrations.view") && <Section title="Agent servers"><Mcp /></Section>}
+      <Drawer param="request" title="Connection">{(id) => <RequestPanel key={id} id={id} />}</Drawer>
     </>
   )
 }

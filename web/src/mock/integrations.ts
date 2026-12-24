@@ -2,7 +2,7 @@
 import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type {
-  AgentShares, ApiToken, Audience, AudienceOptions, Changes, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
+  AgentShares, ApiToken, Asked, Audience, AudienceOptions, Changes, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
   Decision, Github, Mcp, McpExpiry, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
 } from "@/modules/integrations/types"
 import { forbidden, notFound, wait } from "./util"
@@ -266,7 +266,25 @@ const ADMIN_ONLY = "Only an admin can do this. Ask an admin."
 const gone = () => HttpResponse.json({ detail: GONE }, { status: 404 })
 const off = () => connectionsMode() === "off" || !entitled()
 
+/** A request the chat asked for: `new` wants nothing, `key` a key; one press settles it. */
+const asked: Record<string, Asked> = {
+  new: { headline: "Connect Linear to Daimon", facts: ["Address: mcp.linear.app", "You can use it at once.", "An admin is asked to allow it for others."], button: "Connect", needs: null, chat: null },
+  key: { headline: "Connect Notion to Daimon", facts: ["Address: mcp.notion.com", "You can use it at once."], button: "Connect", needs: "key", chat: null },
+}
+
 export const connectionsHandlers: HttpHandler[] = [
+  http.get(`${BASE}/asked/:id`, async ({ params }) => {
+    await wait()
+    const a = asked[String(params.id)]
+    return a ? HttpResponse.json(a) : HttpResponse.json({ detail: "This request is no longer valid." }, { status: 404 })
+  }),
+  http.post(`${BASE}/asked/:id`, async ({ params }) => {
+    await wait(350)
+    const a = asked[String(params.id)]
+    if (!a?.button) return invalid("This request is no longer valid.")
+    asked[String(params.id)] = { ...a, headline: `${a.headline.split(" ")[1]} is connected to Daimon.`, facts: [], button: null }
+    return HttpResponse.json({ link: null })
+  }),
   http.get(BASE, async () => {
     await wait()
     if (off()) return forbidden()

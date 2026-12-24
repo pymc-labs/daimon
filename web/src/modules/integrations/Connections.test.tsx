@@ -25,11 +25,11 @@ const open: Connection = {
 
 const people = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
 
-function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open, calls: ConnectionCall[] = []) {
+function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open, calls: ConnectionCall[] = [], asked?: object) {
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
-      : path.endsWith("/requests") ? requests : path.includes("/calls") ? calls : path.includes("/audience") ? people : path === "/api/agents" ? []
+      : path.includes("/asked/") ? { ...asked } : path.endsWith("/requests") ? requests : path.includes("/calls") ? calls : path.includes("/audience") ? people : path === "/api/agents" ? []
         : path.endsWith("/connections/docs") ? one
           : path.endsWith("/connections") ? data : { servers: [] }) as never)
   renderAt(at, "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
@@ -73,6 +73,34 @@ describe("Connections", () => {
     show(["connections.use"], [], { ...list, hub_address: null })
     expect(await screen.findByText("Docs search")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Use from a coding tool" })).not.toBeInTheDocument()
+  })
+
+  it("takes the key for a request from a chat once, and shows a refusal beside it", async () => {
+    const asked = { headline: "Connect Bugs to helper", facts: ["Address: bugs.example.com"], button: "Connect", needs: "key", chat: "c1" }
+    const at = "/integrations/mcp?request=q1"
+    show(["connections.use"], [], list, at, open, [], asked)
+    const panel = await screen.findByRole("dialog")
+    expect(await within(panel).findByText("Address: bugs.example.com")).toBeInTheDocument()
+    vi.mocked(api.post).mockRejectedValueOnce(new Error("The server did not take this key."))
+    await userEvent.type(within(panel).getByLabelText("Key"), "k-1{Enter}")
+    expect(await within(panel).findByRole("alert")).toHaveTextContent("The server did not take this key.")
+    vi.mocked(api.post).mockImplementationOnce(async () => {
+      Object.assign(asked, { headline: "Bugs is connected to helper.", facts: [], button: null })
+      return { link: null } as never
+    })
+    await userEvent.click(within(panel).getByRole("button", { name: "Save key" }))
+    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/asked/q1", { key: "k-1" })
+    expect(await within(panel).findByRole("link", { name: "Back to chat" })).toHaveAttribute("href", "/chat/c1")
+    expect(within(panel).queryByLabelText("Key")).not.toBeInTheDocument()
+  })
+
+  it("opens the sign-in for a request from a chat in its own tab", async () => {
+    const tab = { opener: {}, location: { href: "" }, close: vi.fn() }
+    vi.spyOn(window, "open").mockReturnValueOnce(tab as never)
+    vi.mocked(api.post).mockResolvedValueOnce({ link: "https://daimon.example.com/sign-in" } as never)
+    show(["connections.use"], [], list, "/integrations/mcp?request=q1", open, [], { headline: "Connect Bugs to helper", facts: [], button: "Connect", needs: "sign_in", chat: null })
+    await userEvent.click(await screen.findByRole("button", { name: "Connect" }))
+    expect(tab.location.href).toBe("https://daimon.example.com/sign-in")
   })
 
   it("approves a request from the open connection", async () => {

@@ -8,6 +8,7 @@ core's own words. No answer holds a key: a saved key is only ever reported as sa
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from functools import cache
@@ -21,9 +22,10 @@ from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_admin, agent_editing
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.connections import agents, calls, inbox, keys, requests, views
+from daimon.core.connections import agents, calls, connect, inbox, keys, requests, views
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.connect_card import shown_of
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     NOT_YOURS,
@@ -48,6 +50,7 @@ from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.panel_audit import record_panel_write
+from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import tenants as tenants_store
@@ -240,6 +243,25 @@ class Link(BaseModel):
     link: str
 
 
+class Asked(BaseModel):
+    """A person's own request card from a chat that shows none. `needs` is what its press takes,
+    `chat` the web chat that goes on after it."""
+
+    headline: str
+    facts: list[str]
+    button: str | None
+    needs: Literal["key", "sign_in"] | None
+    chat: str | None
+
+
+class PressBody(BaseModel):
+    key: str | None = None
+
+
+class Pressed(BaseModel):
+    link: str | None
+
+
 def _status(text: str) -> int:
     """A refusal's status: gone is 404, one that names who may act 403, the rest a request to
     change what was sent."""
@@ -250,6 +272,11 @@ def _status(text: str) -> int:
 
 def _refusal(text: str) -> HTTPException:
     return HTTPException(status_code=_status(text), detail=text)
+
+
+def _bare(text: str) -> str:
+    """A card's words without the emoji they start with in chat."""
+    return re.sub(r"^\W+", "", text)
 
 
 def _agent_name(agent: BetaManagedAgentsAgent) -> str:
@@ -487,6 +514,34 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         )
         assert isinstance(done, Done) and done.connection is not None, "an add makes a connection"
         return await connection_doc(actor, done.connection.id)
+
+    @router.get(f"{base}/asked/{{request_id}}")
+    async def asked(request_id: uuid.UUID, caller: User) -> Asked:  # pyright: ignore[reportUnusedFunction]
+        found = await connect.opened(deps(), await asker(caller), request_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=NO_LONGER_VALID_MESSAGE)
+        row, card = found
+        shown = shown_of(row)
+        chat = row.origin_thread_id or ""
+        facts = [*card.facts, *([card.footer] if card.footer and not card.buttons else [])]
+        return Asked(
+            headline=_bare(card.headline),
+            facts=["Use the newer link in your chat."] if card.state == "replaced" else facts,
+            button=_bare(card.buttons[0].label) if card.buttons else None,
+            needs=None if shown is None else shown.needs,
+            chat=chat.removeprefix("web:") if chat.startswith("web:") else None,
+        )
+
+    @router.post(f"{base}/asked/{{request_id}}")
+    async def press(request_id: uuid.UUID, body: PressBody, caller: User) -> Pressed:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        found = await connect.opened(deps(), actor, request_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=NO_LONGER_VALID_MESSAGE)
+        step = await connect.press(deps(), actor, found[0].token, key=body.key)
+        text = "Enter the key." if step.kind == "form" else step.text
+        await settle(actor, "connect", Refused(text) if text else Done())
+        return Pressed(link=step.link)
 
     @router.get(f"{base}/requests")
     async def open_requests(caller: Manager) -> list[Request]:  # pyright: ignore[reportUnusedFunction]
