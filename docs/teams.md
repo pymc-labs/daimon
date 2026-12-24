@@ -274,9 +274,8 @@ as one follow-up per author, unless a self-hosted reply takes them. **Ask a pers
 ### Commands
 
 In a channel or group chat, most commands answer privately in the thread, while
-`setup` and `support` move to your 1:1 chat. A message is a command only when it
-is the bare word, with or without a leading `/`. Anything longer goes to the
-agent.
+`setup` and `support` move to your 1:1 chat. Only the bare word, with or
+without a leading `/`, is a command.
 
 | Command | Does |
 | --- | --- |
@@ -295,7 +294,7 @@ agent.
 Platform admins are the owners of the admin team. The app must be
 installed in that team so Daimon can read its owners. See
 [admins](admins.md) for granted admins. Channel rules, budgets
-and environments work as on Discord and Slack.
+and environments work as elsewhere.
 
 ### Files
 
@@ -309,16 +308,20 @@ and environments work as on Discord and Slack.
 | Group chats | Files are skipped. |
 
 The agent can save an edited channel file as a new version with
-`replace_channel_file`. If SharePoint refuses (a locked file, or a retention
-policy or label that blocks app writes), the agent posts a new file instead.
+`replace_channel_file`. If SharePoint refuses (a locked file, or a
+policy or label that blocks app writes), the agent posts a new file.
 
 ### Keys and sign-ins
 
 When an agent needs an API key, `.env` file or MCP token, it posts a card that
 only the asker can open. The secret goes into a Teams dialog, never the chat.
-Paste `.env` contents into the multi-line field, since dialogs have no file
-input. For an MCP sign-in the agent sends a private link the same way. Once
-the value is saved, the card shows the outcome and waiting work resumes.
+Paste `.env` contents into the multi-line field. For an MCP sign-in the agent
+sends a private link the same way. Once the value is saved, the card shows the outcome and waiting work resumes.
+
+### Connections
+
+[Connections](connections.md) work through an agent in chat. Outsiders are taken to
+read group chats, shared channels and channels of unknown kind.
 
 ### Microsoft account (optional)
 

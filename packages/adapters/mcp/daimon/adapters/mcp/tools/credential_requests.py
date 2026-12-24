@@ -115,7 +115,7 @@ log = structlog.get_logger(__name__)
 
 #: Platforms whose private chat shows a connection's card and goes on once it is answered
 #: (`continuity.private_chats`). Anywhere else the person gets a link and writes again.
-PRIVATE_CHAT_CARDS: Final = frozenset({"discord", "slack"})
+PRIVATE_CHAT_CARDS: Final = frozenset({"discord", "slack", "teams"})
 
 # Mirrors packages/adapters/discord/daimon/adapters/discord/agent_setup/credentials.py's
 # _POSIX_KEY_RE. Duplicated rather than imported: the Discord adapter and the

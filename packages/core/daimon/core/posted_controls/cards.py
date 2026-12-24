@@ -183,7 +183,8 @@ class CardButton(BaseModel):
     A `primary` button opens the private form and carries the request token in
     its `custom_id`; a `link` button just sends the person to a URL. On a card
     answered in place (a call or switch), `primary` is its one filled action and
-    `secondary` the plain one beside it.
+    `secondary` the plain one beside it. `in_place` marks a button that answers in place on a
+    card whose other buttons may open a form.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -192,6 +193,7 @@ class CardButton(BaseModel):
     style: Literal["primary", "secondary", "link"]
     custom_id: str | None = None
     url: str | None = None
+    in_place: bool = False
 
     @model_validator(mode="after")
     def _check_style_matches_target(self) -> Self:
@@ -555,6 +557,7 @@ def build_posted_card(
                 label=action.label,
                 style="secondary" if at else "primary",
                 custom_id=build_custom_id(token, action.choice),
+                in_place=action.in_place,
             )
             for at, action in enumerate(actions)
         )

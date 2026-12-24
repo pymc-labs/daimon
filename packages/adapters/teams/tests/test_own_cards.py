@@ -30,7 +30,12 @@ def cards(monkeypatch: pytest.MonkeyPatch) -> module.TeamsOwnCards:
     monkeypatch.setattr(module, "card_actor", AsyncMock(return_value=_ACTOR))
     monkeypatch.setattr(module, "deployment_on", lambda *_args: True)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     runtime = SimpleNamespace(sessionmaker=None, settings=None)
-    return module.TeamsOwnCards(runtime, sender=AsyncMock(), spawn=AsyncMock())  # pyright: ignore[reportArgumentType]
+    return module.TeamsOwnCards(
+        runtime,  # pyright: ignore[reportArgumentType]
+        sender=AsyncMock(),
+        spawn=AsyncMock(),
+        credentials=AsyncMock(),
+    )
 
 
 async def test_a_closing_press_names_the_clicker_message_and_tenant_and_replaces_the_card(

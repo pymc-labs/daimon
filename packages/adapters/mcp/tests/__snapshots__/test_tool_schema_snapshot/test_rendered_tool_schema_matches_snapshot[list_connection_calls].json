@@ -29,7 +29,7 @@
           }
         ],
         "default": null,
-        "description": "Only this person's user id."
+        "description": "Only this person, named as in share_connection."
       }
     },
     "type": "object"

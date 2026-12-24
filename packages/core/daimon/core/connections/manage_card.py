@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Annotated, Final
+from typing import Final
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -28,7 +28,7 @@ from daimon.core.connections.model import (
     Refused,
     manages,
 )
-from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
+from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS, can_name, is_id
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.host_calls import headline_words
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow, Level, SkillsMode
@@ -77,7 +77,7 @@ class _Remove(_Input):
 
 
 class _Audience(_Input):
-    people: tuple[Annotated[str, Field(pattern=r"^[0-9]{1,20}$")], ...] = ()
+    people: tuple[str, ...] = ()
     everyone: bool = False
     space: str | None = None
 
@@ -133,15 +133,23 @@ class _Reading:
         return next((a for a in found if a.id == ma_agent_id), Refused(WHICH_AGENT))
 
     async def people(self, user_ids: Sequence[str]) -> list[str]:
-        """Each person by the names Daimon knows them by; anyone it has not met, by their id."""
+        """Each person by the names Daimon knows them by; anyone it has not met, by their id.
+        One named by a name stays that name: the tool finds the one person who has it."""
         async with self.sessions() as session:
             names = await get_user_names(
                 session, tenant_id=self.tenant_id, platform=self.platform, user_ids=set(user_ids)
             )
-        return [_person(user_id, names.get(user_id)) for user_id in dict.fromkeys(user_ids)]
+        return [
+            _person(user_id, names.get(user_id))
+            if is_id(self.platform, user_id)
+            else _words(user_id)
+            for user_id in dict.fromkeys(user_ids)
+        ]
 
     async def audience(self, sent: _Audience) -> list[str] | Refused:
         """The new audience of a share, in words."""
+        if not all(can_name(self.platform, person) for person in sent.people):
+            return Refused(UNREADABLE)
         said = await self.people(sent.people)
         if sent.everyone:
             said.append("everyone here")

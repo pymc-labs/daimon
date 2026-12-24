@@ -298,3 +298,6 @@ async def test_the_person_a_share_names_is_told_once_and_nobody_else(world: Worl
         "Use it from your coding tool.",
         "Address to add to it: https://h.example.com/mcp",
     )
+    for agent, facts in ((False, ("Ask an agent here to use it.",)), (True, ())):
+        there = chat_cards.shared_card("Docs", agent=agent, address=None, platform="teams")
+        assert there.facts == facts, "Teams has no sign-in for coding tools"

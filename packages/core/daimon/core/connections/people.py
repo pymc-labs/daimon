@@ -1,22 +1,24 @@
 """How a person is named on each chat platform, for the one table sharing and lists read.
 
-A tool takes a person by the id their platform gives them and writes one back the way that
-platform shows a person. A platform that shows a name and not a mention writes none here: the
-list says "One person" until it has a name to give. `person_of` is the other way round: the one
-person an account of the workspace is.
+A tool takes a person by the id their platform gives them and writes one back as a mention.
+Nobody on Teams sees anyone's id, so there a person is taken by the name Teams shows or their
+work email address, matched against everyone Teams lists (`named`), and written back by name.
+`person_of` is the other way round: the one person an account of the workspace is.
 """
 
 from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Final
 
 import structlog
-from daimon.core.connections.model import Person
+from daimon.core.connections.model import Person, Refused
 from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.stores.platform_names import get_user_names
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,30 +27,33 @@ log = structlog.get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PersonIds:
-    """What an id looks like and how a person is written."""
+    """What an id looks like, and whether people go by name there."""
 
     pattern: re.Pattern[str]
-    #: How to ask for an id, ending the sentence "Name a person by their ...".
+    #: What to give, ending the sentence "Name a person by their ...".
     ask: str
-    write: Callable[[str], str | None]
+    by_name: bool = False
 
 
-def _mention(user_id: str) -> str | None:
-    return f"<@{user_id}>"
+@dataclass(frozen=True, slots=True)
+class Listed:
+    """Someone the platform lists: what it shows them as, and the addresses that are theirs."""
+
+    user_id: str
+    name: str | None = None
+    emails: tuple[str, ...] = ()
 
 
 PEOPLE: Mapping[str, PersonIds] = MappingProxyType(
     {
-        "discord": PersonIds(re.compile(r"[0-9]{1,20}"), "Discord user id, digits only", _mention),
-        "slack": PersonIds(
-            re.compile(r"[UW][A-Z0-9]{2,20}"), "Slack member id, such as U0123ABCD", _mention
-        ),
+        "discord": PersonIds(re.compile(r"[0-9]{1,20}"), "Discord user id, digits only"),
+        "slack": PersonIds(re.compile(r"[UW][A-Z0-9]{2,20}"), "Slack member id, such as U0123ABCD"),
         "teams": PersonIds(
             re.compile(
                 r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
             ),
-            "Teams user id",
-            lambda _: None,
+            "full name as Teams shows it, or their work email address",
+            by_name=True,
         ),
     }
 )
@@ -60,14 +65,52 @@ SPACE_MEMBERS: frozenset[str] = frozenset({"discord"})
 #: What a share for a Space is told where Spaces have no members.
 NO_SPACE_MEMBERS = "Spaces have no members here, so share with a person or with everyone."
 
+#: A person whose name is not known, or is not this reader's to see.
+ONE_PERSON: Final = "One person"
+
 
 def is_id(platform: str, user_id: str) -> bool:
     return PEOPLE[platform].pattern.fullmatch(user_id) is not None
 
 
-def written(platform: str, user_id: str | None) -> str | None:
-    """The person as `platform` shows them, or None when it has no way to without a name."""
-    return None if user_id is None else PEOPLE[platform].write(user_id)
+def can_name(platform: str, said: str) -> bool:
+    """Whether `said` is a way to name a person there. A name may still be nobody's."""
+    return is_id(platform, said) or (PEOPLE[platform].by_name and bool(said.strip()))
+
+
+def named(platform: str, said: str, listed: Iterable[Listed]) -> Listed | Refused:
+    """The one person `said` names, by their whole name or an email address of theirs. Two
+    people with one name are asked about, never guessed."""
+    wanted = " ".join(said.split()).removeprefix("@").casefold()
+    found = {
+        person.user_id: person
+        for person in listed
+        if wanted
+        in (" ".join((person.name or "").split()).casefold(), *map(str.casefold, person.emails))
+    }
+    if len(found) > 1:
+        return Refused(
+            f"{len(found)} people here are called {said}, so nothing was done. Ask which one is "
+            "meant, and name them by their work email address."
+        )
+    if not found:
+        return Refused(
+            f"Nobody here is called {said}, so nothing was done. "
+            f"Check their {PEOPLE[platform].ask}."
+        )
+    return next(iter(found.values()))
+
+
+async def shown(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, user_ids: Collection[str | None]
+) -> dict[str, str]:
+    """Each person as `platform` shows them: a mention, or their name where people go by name.
+    Someone whose name is not known is left out."""
+    ids = {user_id for user_id in user_ids if user_id is not None}
+    if not PEOPLE[platform].by_name:
+        return {user_id: f"<@{user_id}>" for user_id in ids}
+    names = await get_user_names(session, tenant_id=tenant_id, platform=platform, user_ids=ids)
+    return {user_id: name.label for user_id, name in names.items() if name.label}
 
 
 async def person_of(

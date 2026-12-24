@@ -18,6 +18,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
+from daimon.core.connections.people import Listed
 from daimon.core.native_admins import GroupLookupFailed, GroupMembers
 from daimon.core.stores.domain import TeamsInstallationRow
 from daimon.core.stores.teams_installations import list_teams_installations
@@ -85,6 +86,26 @@ def team_rosters(client: TeamsBotClient) -> GroupMembers:
 async def installed_teams(runtime: McpRuntime, auth: AuthIdentity) -> list[TeamsInstallationRow]:
     async with runtime.session_factory() as session:
         return await list_teams_installations(session, tenant_id=auth.tenant_id)
+
+
+async def people_here(runtime: McpRuntime, auth: AuthIdentity) -> list[Listed]:
+    """Everyone in the teams daimon is in, with their names and work addresses. A team that
+    can't be read raises (`httpx.HTTPError`, `ValueError`): without it nobody can say that a
+    name is one person's."""
+    if runtime.teams_client is None:
+        raise ValueError("no Teams client")
+    found: list[Listed] = []
+    for team in await installed_teams(runtime, auth):
+        found += [
+            Listed(
+                member.aad_object_id.lower(),
+                member.name,
+                tuple(a for a in (member.email, member.user_principal_name) if a),
+            )
+            for member in await runtime.teams_client.list_members(team.team_id)
+            if member.aad_object_id
+        ]
+    return found
 
 
 async def channels_of(

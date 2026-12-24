@@ -6873,8 +6873,8 @@ class WorkspaceMember(Base):
     # The member's role ids, where the platform has roles (Discord). None: not recorded
     # (a Slack member, or a row written before roles were kept), so it says nothing.
     role_ids: Mapped[list[str] | None]
-    # Whether the platform lists the member as a guest of the workspace (Slack). None: not
-    # recorded (another platform, or a row written before guests were kept), so it says nothing.
+    # Whether the platform lists the member as a guest of the workspace (Slack, Teams). None:
+    # not recorded (another platform, or a row written before guests were kept), so it says nothing.
     is_guest: Mapped[bool | None]
 
 

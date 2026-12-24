@@ -311,7 +311,7 @@ async def upsert_channel_names(
     """Store each channel's name and when it was seen.
 
     A part a sighting lacks (kind, parent) keeps the stored one. A sighting with no name
-    stores nothing new: it only fills in the parent of a channel already stored.
+    keeps the stored name, and adds a channel, unnamed, only when it says what kind it is.
     """
     now = datetime.now(UTC)
     values: list[dict[str, object]] = []
@@ -371,12 +371,26 @@ async def _fill_parent(
     channel_id: str,
     sighting: ChannelSighting,
 ) -> None:
-    """Give a stored channel the kind and parent a nameless sighting carries, leaving its
-    name and status as they are. A channel not stored is not created."""
+    """Give a channel the kind and parent a nameless sighting carries, leaving the name and
+    status of a stored one as they are."""
     kind = _clean(sighting.kind)
     parent_id, parent_name = _clean(sighting.parent_id), _clean(sighting.parent_name)
-    if parent_id is None and parent_name is None:
+    if kind is None and parent_id is None and parent_name is None:
         return
+    if kind is not None:
+        now = datetime.now(UTC)
+        await session.execute(
+            pg_insert(PlatformChannelName)
+            .values(
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                name="",
+                updated_at=now,
+                last_seen_at=now,
+            )
+            .on_conflict_do_nothing()
+        )
     await session.execute(
         update(PlatformChannelName)
         .where(

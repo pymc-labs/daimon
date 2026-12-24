@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Final, Literal, cast
 
 from daimon.core.connections import review
+from daimon.core.connections.people import ONE_PERSON
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
@@ -160,7 +161,7 @@ def audience(entry: Asked, *, who: str | None = None) -> str:
         case "space":
             return entry.space or "A Space"
         case "person":
-            return who or "One person"
+            return who or ONE_PERSON
 
 
 def detail(entry: Asked, *, who: str | None = None) -> str:
