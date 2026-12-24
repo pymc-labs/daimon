@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
@@ -285,18 +284,16 @@ async def test_a_prepared_change_is_not_a_call_yet(on: Setup) -> None:
     assert await _calls(on) == []
 
 
-async def test_switched_off_prepares_and_lists_nothing(chat: Setup) -> None:
+async def test_switched_off_prepares_nothing(chat: Setup) -> None:
     assert await prepare(chat) == (True, OFF)
-    listed = (await chat.call("find_company_data", await chat.token()))[1]
-    assert [tool["name"] for tool in json.loads(listed)] == ["summary"]
 
 
 @pytest.mark.parametrize("chat", ["cardless"], indirect=True)
 async def test_the_list_names_the_changes_an_app_may_confirm(on: Setup) -> None:
     bearer = await on.token()
-    listed = (await on.call("find_company_data", bearer))[1]
-    assert [tool["name"] for tool in json.loads(listed)] == ["summary", "edit", "share"]
-    assert "inputSchema" in (await on.call("find_company_data", bearer, names=["edit"]))[1]
+    listed = (await on.call("what_can_i_use", bearer))[1]
+    assert "Tools: edit (changes things), share (changes things), summary (reads)\n" in listed
+    assert "Takes: " in (await on.call("find_tools", bearer, query="edit"))[1]
 
 
 def _reply(chat: Setup, start: datetime, end: datetime, *, idle: bool = True) -> None:

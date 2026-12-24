@@ -875,6 +875,14 @@ async def test_installed_write_is_never_signed(signed_call, read_setup, wire):
         "parallel",
         "unscoped-relay",
         "scoped-relay",
+        # The same turns' calls through the server's connection: the same answers and records.
+        *(
+            f"{case} by connection"
+            for case in (
+                *("room", "private", "stopped", "shared", "held", "sealed", "routine"),
+                *("source-unavailable", "missing-mention", "withdrawn-room", "parallel"),
+            )
+        ),
     ],
 )
 async def test_hosted_company_reads_through_the_connector_relay(
@@ -896,6 +904,7 @@ async def test_hosted_company_reads_through_the_connector_relay(
     from mux.state.lease import Slot
     from structlog.testing import capture_logs
 
+    case, _, connection = case.partition(" by ")
     setup = read_setup
     slot, origin, lease = setup.lease.slot, setup.origin, setup.lease
     settings = signed_call.settings.model_copy(update={"features": {"mcp_connector_relay": "on"}})
@@ -1228,6 +1237,11 @@ async def test_hosted_company_reads_through_the_connector_relay(
         async def send(body):
             nonlocal tool_calls
             tool_calls += body["method"] == "tools/call"
+            if connection and body["method"] == "tools/call":
+                access = await verifier.verify_token(token)
+                raw = json.dumps(body).encode()
+                answer = await relay.answer("tools", access.claims, body, raw, connection=True)
+                return json.loads(answer.body)["result"]
             response = await client.post(
                 "/mcp" + CONNECTOR_ROUTE.format(server_key="tools"),
                 json=body,

@@ -94,12 +94,13 @@ class AgentChatDriver:
 
 @dataclass(frozen=True, slots=True, weakref_slot=True, repr=False)
 class HubPerson:
-    """The person signed in to the hub, confirming a change one agent prepared for them."""
+    """The person signed in to the hub, confirming a change one agent prepared for them, or
+    calling from their own app (no agent)."""
 
     tenant_id: UUID
     account_id: UUID
     platform_user_id: str
-    agent_id: UUID
+    agent_id: UUID | None
     expires_at: datetime
 
 
@@ -147,19 +148,6 @@ class PersonalDecision:
     audience: str | None
     credential_deadline: float
     deadline: float
-
-    @property
-    def changes(self) -> tuple[str, ...]:
-        """The changes and opened-file tools this person's own app may use."""
-        return tuple(
-            name
-            for name, use in self.server.door.from_apps.items()
-            if (
-                use == "file"
-                or (use in ("everyday", "sensitive") and name in self.server.door.cards)
-            )
-            and name not in self.scope.tools.denied
-        )
 
     @property
     def admitted(self) -> DoorRequest:
@@ -300,6 +288,7 @@ async def _observe(
     approved: CardWrite | FileGrantWrite | None,
     step: Step | None,
     file_use: FileUse | None,
+    any_agent: bool,
 ) -> PersonalDecision:
     request, body = _normalize(admitted)
     protocol = request.protocol
@@ -356,6 +345,14 @@ async def _observe(
             tool,
             arguments,
             observed,
+            callers=frozenset(
+                agent.id
+                for agent in agents[identity.tenant_id]
+                if derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=agent.id)
+                == entrance.agent_id
+            )
+            if any_agent
+            else None,
         )
         _require_live(limit)
         outcome: PersonalDecision | None = None
@@ -376,7 +373,7 @@ async def _observe(
                 confirmed_end = result.credential_deadline
                 if confirmed_end is None or not finite_number(confirmed_end):
                     raise PersonalRefused("unavailable")
-                if entrance.agent_id not in {
+                if entrance.agent_id is not None and entrance.agent_id not in {
                     derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=agent)
                     for agent in result.scope.tools.agents
                 }:
@@ -430,9 +427,12 @@ async def decide_personal(
     approved: CardWrite | FileGrantWrite | None = None,
     step: Step | None = None,
     file_use: FileUse | None = None,
+    any_agent: bool = False,
 ) -> PersonalDecision:
     """Decide one request. `step` is written in the same transaction, under the same locks, as
-    the last check, so it commits only if everything still holds."""
+    the last check, so it commits only if everything still holds. `any_agent` is a call through
+    the connection: the declaration's list of agents does not count, and only the entrance's own
+    agent's rules do."""
     started = asyncio.get_running_loop().time()
     ready_by = started + FACTS_WAIT_S
     try:
@@ -453,6 +453,7 @@ async def decide_personal(
                 approved,
                 step,
                 file_use,
+                any_agent,
             )
     except PersonalRefused:
         raise

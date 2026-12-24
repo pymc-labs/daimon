@@ -38,7 +38,7 @@ from daimon.core.connections.decide import (
     decide_call,
     decide_read,
 )
-from daimon.core.connections.declared import within
+from daimon.core.connections.declared import fit, within
 from daimon.core.connections.model import (
     GONE,
     Actor,
@@ -61,6 +61,7 @@ from daimon.core.connections.upstream import (
     signed_out,
 )
 from daimon.core.connector_relay import ToolsCache
+from daimon.core.door_selection import CallWhere
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import McpStatusError
 from daimon.core.mcp_skills.install import ServerSkill
@@ -77,7 +78,7 @@ from daimon.core.mcp_skills.protocol import (
     fetch_serves_skills,
     fetch_skill_listing,
 )
-from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError, McpToolSession
+from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.security_audit import append_event, list_recent
@@ -168,6 +169,27 @@ Caller = Person | ByAgent
 """Who uses a connection: a person from their coding tool or the web app, or an agent."""
 
 
+def _turn(caller: Caller) -> AgentTurn | None:
+    return None if isinstance(caller, Person) else caller.turn
+
+
+def _where(caller: Caller) -> CallWhere:
+    return "own_app" if isinstance(caller, Person) else caller.turn.where
+
+
+def _check_place(deps: CallDeps, caller: Caller, conn: ConnectionRow, tool: Offered | None) -> None:
+    """End a call of a tool that does not work where it is called."""
+    if tool is None:
+        return
+    match fit(deps.upstream.identity, conn, tool.name, _where(caller)):
+        case "runs":
+            return
+        case "prepared":
+            raise _Stop("not_here", PREPARE_FIRST)
+        case "no":
+            raise _Stop("not_here", NOT_IN_THIS_PLACE.format(name=conn.name))
+
+
 def _access(caller: Caller) -> Person | None:
     """Whose access the use has."""
     return caller if isinstance(caller, Person) else caller.turn.person
@@ -184,6 +206,12 @@ ASK_ME: Final = (
     "{name} needs your own sign-in, which I can't get here. Ask me directly in a private chat."
 )
 SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoever runs Daimon."
+
+NOT_IN_THIS_PLACE: Final = "This tool of {name} does not work here. Ask an admin where it does."
+PREPARE_FIRST: Final = (
+    "Nothing changed. The person confirms this change in their own app: use "
+    "prepare_company_data_change, or prepare_file_access and then edit_open_file for a file."
+)
 
 CallReason = Reason | Literal["failed"]
 """`ran`, a refusal code, or `failed`: the gate let it through and the server did not answer."""
@@ -359,7 +387,7 @@ def _unreached(outcome: NeedsSignIn | Refused) -> _Stop:
             f"Sign in to {outcome.connection.name} first.",
             sign_in=outcome.connection,
         )
-    return _Stop("not_set_up", outcome.text)
+    return _Stop("not_set_up", outcome.text, again=outcome.again)
 
 
 def _no_answer(conn: ConnectionRow) -> _Stop:
@@ -598,7 +626,7 @@ async def _listed(
     `_Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
     call itself may, whatever a listing just found."""
     conn, user = reach.connection, _access(caller)
-    plan = await plan_upstream(deps.upstream, user, conn)
+    plan = await plan_upstream(deps.upstream, user, conn, turn=_turn(caller))
     if isinstance(plan, NeedsSignIn | Refused):
         raise _unreached(plan)
     requester: uuid.UUID | None = None
@@ -654,8 +682,11 @@ async def list_tools(
         if stop.sign_in is not None:
             return NeedsSignIn(stop.sign_in)
         return Refused(stop.text)
-    rows = await _tool_rows(deps, reach.connection)
-    return review.offered(reach, listed, rows, app=isinstance(caller, Person))
+    rows, where = await _tool_rows(deps, reach.connection), _where(caller)
+    offered = review.offered(reach, listed, rows, app=isinstance(caller, Person))
+    return [
+        t for t in offered if fit(deps.upstream.identity, reach.connection, t.name, where) != "no"
+    ]
 
 
 async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | None:
@@ -690,6 +721,7 @@ async def readable(
             listed = await _listed(deps, caller, reach, patient=True)
         rows = await _tool_rows(deps, reach.connection)
         standing = review.tool_standing(reach, listed, rows, tool)
+        _check_place(deps, caller, reach.connection, standing)
         if (decision := decide_call(reach, standing, "read", app=False)).verdict == "refuse":
             raise _Stop(decision.code, decision.text)
     except _Stop as stop:
@@ -722,6 +754,7 @@ async def call(
         conn = reach.connection
         listed = await _listed(deps, caller, reach, patient=True)
         standing = review.tool_standing(reach, listed, await _tool_rows(deps, conn), tool)
+        _check_place(deps, caller, conn, standing)
         rule: Rule = "allow"
         attended = True
         if isinstance(caller, ByAgent):
@@ -738,9 +771,14 @@ async def call(
         try:
             async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
                 opened = await open_upstream(
-                    deps.upstream, _access(caller), conn, stack=stack, limits=limits
+                    deps.upstream,
+                    _access(caller),
+                    conn,
+                    stack=stack,
+                    turn=_turn(caller),
+                    limits=limits,
                 )
-                if not isinstance(opened, McpToolSession):
+                if isinstance(opened, NeedsSignIn | Refused):
                     raise _unreached(opened)
                 if sending is not None:
                     await sending()
@@ -763,20 +801,26 @@ async def call(
 # --- skills and knowledge ---------------------------------------------------------
 
 
-async def _shown[T](reach: Reach, work: Callable[[], Awaitable[T]]) -> T | NeedsSignIn | Refused:
-    """What a listing gives for `reach` when the gate lets it: `work`'s result, or why not.
-    Nothing is recorded."""
+async def _shown[T](
+    reach: Reach, work: Callable[[], Awaitable[list[T]]]
+) -> list[T] | NeedsSignIn | Refused:
+    """What a listing gives for `reach` when the gate lets it: `work`'s result, none where the
+    server has only tools, or why not. Nothing is recorded."""
     try:
         if (gate := decide_read(reach)).verdict == "refuse":
             raise _Stop(gate.code, gate.text)
         return await work()
     except _Stop as stop:
+        if stop.code == "no_such_tool":
+            return []
         return NeedsSignIn(stop.sign_in) if stop.sign_in is not None else Refused(stop.text)
 
 
 async def _channel(deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack) -> Channel:
     conn = reach.connection
     opened = await open_channel(deps.upstream, _access(caller), conn, stack=stack)
+    if opened is None:
+        raise _Stop("no_such_tool", f"{conn.name} has only tools.")
     if isinstance(opened, Channel):
         return opened
     raise _unreached(opened)

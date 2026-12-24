@@ -31,7 +31,7 @@ from daimon.core.db import read_only_snapshot
 from daimon.core.discord_admission import DiscordAdmission
 from daimon.core.door_arguments import edit_words, prepare_arguments, prepare_edit_arguments
 from daimon.core.door_comparison import (
-    installed_door_registration,
+    called_door_registration,
     installed_read_present,
     installed_write_present,
     ordinary_connections_clear,
@@ -364,9 +364,10 @@ async def decide_private_read(
             or agent_id != origin.responder_ma_agent_id
             or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id) != credential.agent_id
             or mapping.seal_ids is None
-            or not snapshot.uses_receiver_session_credentials
+            or not (credential.connection or snapshot.uses_receiver_session_credentials)
             or (edits and (snapshot.mcp_hold is not None or snapshot.memory_scope is not None))
-            or (installed := installed_door_registration(settings, snapshot, registration)) is None
+            or (installed := called_door_registration(settings, snapshot, registration, credential))
+            is None
         ):
             raise ReadRefused("access")
         facts = await session_door_facts(
@@ -417,18 +418,23 @@ async def decide_private_read(
     if not private_session_matches(provider_session, pin, mapping):
         raise ReadRefused("access")
     installed_tool_present = installed_write_present if draft or edits else installed_read_present
-    if not installed_tool_present(
-        provider_session,
-        declaration,
-        installed,
-        tool_name,
+    if not (
+        credential.connection
+        or installed_tool_present(provider_session, declaration, installed, tool_name)
     ):
         raise ReadRefused("access")
     choice = replace(
         declared_door_choice(registration, declaration, private=claim is None),
         registration=installed,
     )
-    if not ordinary_connections_clear(provider_session, saved, choice, tool_name, connections):
+    if not ordinary_connections_clear(
+        provider_session,
+        saved,
+        choice,
+        tool_name,
+        connections,
+        installed=not credential.connection,
+    ):
         raise ReadRefused("access")
 
     if not relay_scope_clear(settings, snapshot, saved, provider_session):
@@ -718,7 +724,7 @@ async def _decide_room_routine_read(
         raise ReadRefused("unavailable") from None
     except ValueError:
         raise ReadRefused("invalid") from None
-    if agent.name not in declaration.agents or not saved_agent_matches(
+    if not (credential.connection or agent.name in declaration.agents) or not saved_agent_matches(
         agent, tenant_id=tenant_id, ma_agent_id=routine.agent_id, agent_name=agent.name
     ):
         raise ReadRefused("access")

@@ -11,7 +11,7 @@ from cryptography.fernet import MultiFernet
 from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
-from daimon.core.connections.upstream import UpstreamDeps
+from daimon.core.connections.upstream import Sender, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -36,10 +36,12 @@ def build(
     fernet: MultiFernet | None,
     settings: Settings,
     clock: Callable[[], datetime] = _now,
+    sender: Sender | None = None,
 ) -> CallDeps:
     """Deps for one process. Make it once: its listing cache is shared by every request.
     Without a `fernet` only connections that keep no key or sign-in work. Sign-in links use the
-    MCP server's own root (`app_root_url`, None where none is set)."""
+    MCP server's own root (`app_root_url`, None where none is set). Only the MCP service has a
+    `sender`."""
     mcp = settings.mcp
     return CallDeps(
         upstream=UpstreamDeps(
@@ -47,6 +49,7 @@ def build(
             fernet=fernet,
             identity=settings.mcp_identity,
             clock=clock,
+            sender=sender,
         ),
         settings=settings,
         tools=ToolsCache(),

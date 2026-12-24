@@ -19,7 +19,7 @@ from typing import Annotated, Any, Final, Protocol
 
 from daimon.core.capability_tools import CONNECTION_USE_TOOLS
 from daimon.core.connections import calls
-from daimon.core.connections.agent_use import UNKNOWN, Named, pick
+from daimon.core.connections.agent_use import UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps, Caller, Result
 from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered, Reach
@@ -69,27 +69,6 @@ _CHANGE_AGENT: Final = (
 _FOUND_AT_MOST: Final = 10
 
 
-class Source(Named, Protocol):
-    """One server in the list. `Connection` is the only kind."""
-
-    @property
-    def workspace(self) -> str:
-        """The heading it is listed under; empty where the caller is in one workspace."""
-        ...
-
-    async def overview(self) -> str: ...
-
-    async def tools(self) -> list[Offered]:
-        """The tools the caller may run now; none where the server cannot be asked."""
-        ...
-
-    async def call(self, tool: str, arguments: Mapping[str, JsonValue], via: Via) -> Result: ...
-
-    async def read_skill(self, skill: str, path: str | None) -> str: ...
-
-    async def read_knowledge(self, uri: str) -> str: ...
-
-
 class Lacked(Protocol):
     """A connection a run would use with its owner's yes, which it does not have. A search that
     matches it asks the owner; the agent never sees it."""
@@ -109,7 +88,7 @@ class Found:
     same for one hidden here and one that does not exist; `empty` is said where there are none,
     `notes` end every list, whatever was found, and `lacking` is what a search may ask for."""
 
-    sources: Sequence[Source]
+    sources: Sequence[Connection]
     missing: str = UNKNOWN
     empty: str = NONE
     notes: tuple[str, ...] = ()
@@ -218,7 +197,7 @@ def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
     return f"{name} ({description})" if isinstance(description, str) and description else name
 
 
-def _pick(found: Found, wanted: str) -> Source:
+def _pick(found: Found, wanted: str) -> Connection:
     picked = pick(found.sources, wanted, missing=found.missing)
     if isinstance(picked, NotPicked):
         raise ToolError(picked.text)
@@ -239,7 +218,7 @@ class _Verbatim(ToolResult):
 
 
 async def run(
-    source: Source, tool: str, arguments: Mapping[str, JsonValue], via: Via
+    source: Connection, tool: str, arguments: Mapping[str, JsonValue], via: Via
 ) -> ToolResult:
     """Call a connection's tool and send its answer on as it came."""
     done = await source.call(tool, arguments, via)
@@ -346,7 +325,7 @@ async def _ask_for_matches(lacking: Sequence[Lacked], query: str) -> None:
         await lacking[i].note()
 
 
-def _described(source: Source, tool: Offered) -> str:
+def _described(source: Connection, tool: Offered) -> str:
     return (
         f"{tool.name} on {source.names[0]} ({source.handle}): {_kind(tool)}\n"
         f"{tool.description}\nTakes: {json.dumps(tool.schema)}"
@@ -364,7 +343,6 @@ __all__ = [
     "Found",
     "Lacked",
     "Look",
-    "Source",
     "overview",
     "register_connection_tools",
     "run",

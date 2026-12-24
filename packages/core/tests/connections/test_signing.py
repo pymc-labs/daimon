@@ -191,7 +191,8 @@ async def test_nothing_is_sent_while_the_settings_and_the_row_differ(row: dict[s
     assert operator.requests == 0
 
 
-async def test_a_data_server_is_not_called_as_a_connection() -> None:
+async def test_a_process_without_the_sender_sends_a_data_server_nothing() -> None:
+    """Only the MCP service has the key its calls are signed with."""
     operator = Operator()
     door = DoorServer.model_validate(
         {
@@ -208,7 +209,7 @@ async def test_a_data_server_is_not_called_as_a_connection() -> None:
             _deps(operator, door), PERSON, _conn(kept_to_spaces=True), stack=stack
         )
     assert isinstance(refused, Refused) and refused.text.startswith(
-        "Records cannot be used as a connection yet."
+        "Records can only be used in a chat with Daimon or from a coding tool, not here."
     ), refused
     assert operator.requests == 0
 

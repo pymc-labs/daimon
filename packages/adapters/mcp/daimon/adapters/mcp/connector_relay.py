@@ -462,14 +462,8 @@ class ConnectorRelay:
                 return Response(status_code=403)
             if request.method != "POST" or not declared:
                 return Response(status_code=401 if access is None else 403)
-        relay_off = False
-        if turn is not None or provider_turn:
-            platform = turn.platform if turn is not None else claims.get("platform")
-            relay_off = not isinstance(platform, str) or not deployment_on(
-                self._settings, FEATURE, platform
-            )
-            if relay_off and (not provider_turn or request.method != "POST"):
-                return Response(status_code=404)
+        if self._switched_off(turn, claims) and (not provider_turn or request.method != "POST"):
+            return Response(status_code=404)
         if request.method != "POST":
             return Response(status_code=405)
         parsed = await _read_message(request)
@@ -491,7 +485,32 @@ class ConnectorRelay:
                     )
                 },
             )
-        hosted_request = provider_turn and "id" in message
+        return await self.answer(key, claims, message, raw_body)
+
+    def _switched_off(self, turn: RelayTurn | None, claims: Mapping[str, object]) -> bool:
+        """Whether the relay's feature is off for a turn it serves."""
+        if turn is None and claims.get("no_confirmation_surface") is not True:
+            return False
+        platform = turn.platform if turn is not None else claims.get("platform")
+        return not isinstance(platform, str) or not deployment_on(self._settings, FEATURE, platform)
+
+    async def answer(
+        self,
+        key: str,
+        claims: Mapping[str, object],
+        message: dict[str, JsonValue],
+        raw_body: bytes,
+        *,
+        connection: bool = False,
+    ) -> Response:
+        """Answer one message of a verified turn. `connection` is a call through the declared
+        server's connection, whose own gate has let it through."""
+        method = str(message["method"])
+        turn, credential = relay_turn(claims), session_credential(claims)
+        if connection and credential is not None:
+            credential = replace(credential, connection=True)
+        declared = any(door.name == key for door in self._settings.mcp_identity.doors)
+        hosted_request = claims.get("no_confirmation_surface") is True and "id" in message
         # Unsupported probes are protocol answers and need no discovery or alert.
         if (
             hosted_request
@@ -501,7 +520,16 @@ class ConnectorRelay:
             return unsupported
         progress = _RelayProgress()
         pending = self._handle_message(
-            key, claims, turn, credential, message, raw_body, declared, relay_off, progress
+            key,
+            claims,
+            turn,
+            credential,
+            message,
+            raw_body,
+            declared,
+            self._switched_off(turn, claims),
+            progress,
+            connection,
         )
         who = turn or _chat_turn(claims)
         with self._recorded(key, who, claims, message) if declared else nullcontext():
@@ -648,6 +676,7 @@ class ConnectorRelay:
         declared: bool,
         relay_off: bool,
         progress: _RelayProgress,
+        connection: bool,
     ) -> Response:
         method = str(message["method"])
         request_id = message.get("id")
@@ -715,7 +744,8 @@ class ConnectorRelay:
                     connectors, saved = loaded
                 else:
                     connectors = await self._turn_connectors(turn, origin)
-                connector = connectors.get(key)
+                # Through the connection, a server of the agent's own never takes the call.
+                connector = None if connection else connectors.get(key)
         progress.lookup = None
         if hosted_receiver and connector is None:
             served = served_receiver(self._settings, key)
@@ -765,6 +795,7 @@ class ConnectorRelay:
                     turn.token_jti,
                     turn.expires_at,
                     asker,
+                    connection,
                 )
                 return await self._signed_door(
                     SessionRequest(hosted, *served, message, saved_agent=saved, ready_by=ready_by)

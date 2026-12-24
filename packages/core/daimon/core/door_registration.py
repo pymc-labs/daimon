@@ -119,7 +119,7 @@ def eligible_door_registrations(settings: Settings) -> tuple[DoorRegistration, .
         *(relay_url(str(root), server.name) for server in servers),
     )
     eligible: list[DoorRegistration] = []
-    for declaration, registration in registrations:
+    for _, registration in registrations:
         local, upstream = registration.local_url, registration.upstream_url
         other_addresses = [
             address
@@ -127,14 +127,10 @@ def eligible_door_registrations(settings: Settings) -> tuple[DoorRegistration, .
             if other != registration
             for address in (other.local_url, other.upstream_url)
         ]
-        if (
-            same_receiver_endpoint(local, upstream) is False
-            and all(
-                same_receiver_endpoint(address, other) is False
-                for address in (local, upstream)
-                for other in (*ordinary, *other_addresses)
-            )
-            and declaration.agents
+        if same_receiver_endpoint(local, upstream) is False and all(
+            same_receiver_endpoint(address, other) is False
+            for address in (local, upstream)
+            for other in (*ordinary, *other_addresses)
         ):
             eligible.append(registration)
     return tuple(eligible)
@@ -263,7 +259,6 @@ def _personal_workspace(door: DoorServer) -> str | None:
     if (
         door.door.personal_claims is not True
         or door.channel_scoped is not False
-        or not door.agents
         or not any(kind == "read" for _, kind in door.door.tools)
         or door.workspaces is None
         or len(door.workspaces) != 1
@@ -286,20 +281,9 @@ def _personal_addresses(candidate: PersonalRegistration) -> tuple[str, ...]:
     return candidate.key_url, candidate.hub_url
 
 
-def agent_reads_company_data(
-    settings: Settings, *, workspace_id: str | None, agent_name: str
-) -> bool:
-    """Whether a person asking this agent in this workspace may read company data as
-    themselves: a server that takes personal reads there names the agent."""
-    names = {
-        target.registration.name
-        for target in personal_registrations(settings)
-        if target.workspace_id == workspace_id
-    }
-    return any(
-        door.name in names and agent_name in (door.agents or ())
-        for door in settings.mcp_identity.doors
-    )
+def takes_personal_reads(settings: Settings, *, workspace_id: str | None) -> bool:
+    """Whether a person of this workspace may read company data as themselves from an app."""
+    return any(t.workspace_id == workspace_id for t in personal_registrations(settings))
 
 
 def personal_registrations(

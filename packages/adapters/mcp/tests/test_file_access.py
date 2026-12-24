@@ -100,7 +100,7 @@ class App:
         return await self.ask("edit_open_file", tool="doc_edit", arguments=arguments)
 
     async def read(self, file: str = FILE) -> tuple[bool, str]:
-        return await self.ask("read_company_data", tool="doc_outline", arguments={"file": file})
+        return await self.on.read(await self.on.token(), "doc_outline", file=file)
 
     async def has_read(self) -> bool:
         seen = "SELECT agent_chat_company_data_read_at AS at FROM usage_reconcile_progress"
@@ -412,11 +412,12 @@ async def test_a_file_the_person_may_only_view_is_not_asked_about(app: App) -> N
     assert await app.has_read(), "a refusal says something of the file too"
 
 
-async def test_the_agent_is_told_which_tools_need_an_open_file(app: App) -> None:
-    listed = json.loads((await app.ask("find_company_data"))[1])
-    by_name = {one["name"]: one for one in (listed if isinstance(listed, list) else [listed])}
-    assert "doc_facts" not in by_name
-    assert "prepare_file_access" in str(by_name["doc_edit"])
+async def test_the_agent_sees_the_file_tools_and_never_the_one_that_reads_its_facts(
+    app: App,
+) -> None:
+    listed = (await app.ask("what_can_i_use"))[1]
+    assert "doc_outline (reads)" in listed and "doc_edit (" in listed
+    assert "doc_facts" not in listed
 
 
 def public_pem(key: Ed25519PrivateKey) -> str:

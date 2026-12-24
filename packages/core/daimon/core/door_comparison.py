@@ -55,7 +55,7 @@ from daimon.core.ma_metadata_keys import (
     MA_METADATA_KEY_CHAT_SESSION,
     MA_METADATA_KEY_TENANT,
 )
-from daimon.core.mcp_auth import DoorAuthority
+from daimon.core.mcp_auth import DoorAuthority, SessionCredential
 from daimon.core.mcp_identity import session_kind_for_thread
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
@@ -129,6 +129,20 @@ def installed_door_registration(
     """Resolve the live declaration at the receiver address installed in this session."""
     binding = _installed_door_binding(settings, snapshot, registration)
     return binding[0] if binding is not None else None
+
+
+def called_door_registration(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    registration: DoorRegistration,
+    credential: SessionCredential,
+) -> DoorRegistration | None:
+    """The registration at the address a session's call has: through the server's connection,
+    nothing needs to be installed for it."""
+    root = settings.mcp.public_url
+    if credential.connection and root is not None:
+        return registration.for_session(str(root))
+    return installed_door_registration(settings, snapshot, registration)
 
 
 def recorded_door_registration(
@@ -470,13 +484,17 @@ def ordinary_connections_clear(
     choice: DoorChoice,
     tool_name: str,
     connections: DoorConnections,
+    *,
+    installed: bool = True,
 ) -> bool:
     try:
         agent_arrays(saved)
         servers, tools = _effective_arrays(session)
     except ValueError:
         return False
-    if not door_pair_present(choice, servers=servers, tools=tools, tool_name=tool_name):
+    if installed and not door_pair_present(
+        choice, servers=servers, tools=tools, tool_name=tool_name
+    ):
         return False
     name = choice.registration.name
     return not door_conflicts(

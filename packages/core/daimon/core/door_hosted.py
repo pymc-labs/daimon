@@ -87,6 +87,8 @@ class HostedCredential:
     expires_at: datetime
     asker_user_id: str
     hold: ClassVar[None] = None
+    connection: bool = False
+    """As `SessionCredential.connection`."""
 
 
 async def _classify(
@@ -134,7 +136,7 @@ async def _offered_reads(
     ):
         return (), "saved_agent_mismatch"
     if (registration, declaration) not in eligible_agent_doors(
-        settings, saved, provider=pin.binding.provider
+        settings, saved, provider=pin.binding.provider, any_agent=credential.connection
     ):
         return (), "receiver_not_offered"
     connections = await door_connections(

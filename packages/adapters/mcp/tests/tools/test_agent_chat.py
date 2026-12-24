@@ -4041,11 +4041,11 @@ async def test_start_turn_opens_a_bound_keys_session_in_its_channel(
     ("signed_in", "agents", "bound", "private"),
     [
         (True, ["test-agent"], None, True),
-        (True, ["other"], None, False),
+        (True, ["other"], None, True),
         (False, ["test-agent"], None, False),
         (False, ["test-agent"], "c-2", False),
     ],
-    ids=["can-read-company-data", "another-agent", "a-key", "a-channels-key"],
+    ids=["can-read-company-data", "not-in-its-list", "a-key", "a-channels-key"],
 )
 async def test_a_chat_that_can_read_company_data_starts_private_to_its_person(
     db_session_factory: async_sessionmaker[AsyncSession],

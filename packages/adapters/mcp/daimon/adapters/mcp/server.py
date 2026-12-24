@@ -624,6 +624,11 @@ def create_mcp_app(
                        eval_settings.simulator_effort, effective_settings.billing.markup),
         git_root=Path(tempfile.gettempdir()) / "daimon-eval-git", objects=artifact_store,
     )  # fmt: skip
+    sender = None
+    if signer is not None and effective_settings.mcp_identity.doors:
+        from daimon.adapters.mcp.door_sender import DoorSender
+
+        sender = DoorSender(effective_settings, signer, calls)
     runtime = McpRuntime(
         session_factory=effective_sessionmaker,
         client=effective_anthropic,
@@ -644,6 +649,7 @@ def create_mcp_app(
             client=effective_anthropic,
             fernet=fernet,
             settings=effective_settings,
+            sender=sender,
         ),
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
@@ -841,7 +847,7 @@ def create_mcp_app(
         methods=["POST"],
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
-    signed_room = None
+    signed_room = app_read = None
     if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
             RELAY_METHODS,
@@ -912,7 +918,7 @@ def create_mcp_app(
                     changes=desk,
                 )
                 app.state.file_desk = files
-                register_agent_company_data_tools(
+                app_read = register_agent_company_data_tools(
                     mcp,
                     runtime,
                     decide=app.state.decide_personal,
@@ -960,6 +966,10 @@ def create_mcp_app(
         relay = build_connector_relay(
             runtime, effective_auth, public_url, signed_door=signed_room, calls=calls
         )
+        if sender is not None and app_read is not None:
+            from daimon.adapters.mcp.door_sender import Routes
+
+            sender.routes = Routes(relay, app_read, app.state.decide_personal)
         # Served where relay_url points: under the public URL's path (/mcp/connectors/...).
         prefix = urlsplit(public_url).path.rstrip("/")
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])

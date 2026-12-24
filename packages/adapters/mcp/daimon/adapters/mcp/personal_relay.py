@@ -33,6 +33,13 @@ def refusal_answer(reason: Reason) -> tuple[int, str]:
     return _REFUSALS.get(reason, (503, _UNAVAILABLE))
 
 
+def refusal_text(refused: PersonalRefused) -> str:
+    """What the person or their agent is told: a refused tool's own words, else the reason's."""
+    error = refused.detail.get("error") if refused.reason == "tool" and refused.detail else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return message if isinstance(message, str) else refusal_answer(refused.reason)[1]
+
+
 def note_refused(refused: PersonalRefused) -> None:
     """Record why this call never left. A check that could not run is a failure, not a no."""
     note("failed" if refused.reason == "unavailable" else "refused", refused.reason)
@@ -43,7 +50,6 @@ async def exchange_personal(
     *,
     signer: IdentitySigner,
     transport: httpx.AsyncBaseTransport | None = None,
-    changes: bool = False,
     edit: str | None = None,
     signing_at: datetime | None = None,
     on_write_exchange: Callable[[], None] | None = None,
@@ -79,7 +85,6 @@ async def exchange_personal(
             decision.document,
             transport=transport,
             sign_by=decision.deadline,
-            app_changes=decision.changes if changes else (),
             signed_arguments=edit,
             on_write_exchange=leaving if edit is not None else on_write_exchange,
             origin="app",
@@ -108,7 +113,6 @@ async def exchange_personal(
             reply,
             declaration=server.door,
             permitted_reads=decision.reads,
-            permitted_changes=decision.changes if changes else (),
         )
     except (ValueError, RecursionError):
         if edit is not None:

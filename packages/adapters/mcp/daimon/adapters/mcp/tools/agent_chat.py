@@ -144,7 +144,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SPEC_HASH,
     private_person_stamp,
 )
-from daimon.core.door_registration import agent_reads_company_data
+from daimon.core.door_registration import takes_personal_reads
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import close_headless_app_session
@@ -1083,9 +1083,7 @@ async def _start_turn_impl(
             if auth.signed_in_person
             and auth.platform == "discord"
             and channel_id is None
-            and agent_reads_company_data(
-                runtime.settings, workspace_id=auth.external_id, agent_name=ma_agent.name
-            )
+            and takes_personal_reads(runtime.settings, workspace_id=auth.external_id)
             else None
         )
         session = await create_session(

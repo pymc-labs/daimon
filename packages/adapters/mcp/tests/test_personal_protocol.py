@@ -289,8 +289,7 @@ async def test_personal_listing_shows_only_the_tools_both_sides_know():
         reply,
         declaration=declaration,
         permitted_reads=("summary", "later"),
-        permitted_changes=("rewrite", "newer"),
-    ) == {"jsonrpc": "2.0", "id": 9, "result": {"tools": [READ, change]}}
+    ) == {"jsonrpc": "2.0", "id": 9, "result": {"tools": [READ]}}
 
 
 async def test_personal_listing_contains_only_effective_reviewed_reads():

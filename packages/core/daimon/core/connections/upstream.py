@@ -1,7 +1,7 @@
 """Open a session to a connection's server for one person, by the connection's sign-in kind; or
 for nobody, where an agent answers a person from outside (`agent_use`).
 
-This only dials, as a tool session (`open_upstream`) or as a plain http client for skills and
+This only dials, as a session for tools (`open_upstream`) or as a plain http client for skills and
 knowledge (`open_channel`); both apply the same rules (`plan_upstream`). Whether the person
 may reach the connection or call a tool is decided before (`decide`), and this never decides
 it again, except that a connection of another workspace is never dialled.
@@ -12,6 +12,7 @@ it again, except that a connection of another workspace is never dialled.
 | key | the connection's, public https, pinned | the connection's key |
 | person | the connection's, public https, pinned | this person's own token for this connection |
 | signed | the declaration's | a token signed for this person, fresh per request |
+| signed, kept to its Spaces | the declaration's | the `Sender`'s: signed for each call's turn |
 
 Addresses members add (none, key, person) never leave public https, and a credential goes only
 to the address it was stored for. A person's token is looked up by workspace, person,
@@ -21,15 +22,16 @@ sign-in of its own, and nobody's is never one.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import assert_never
+from typing import Final, Protocol, assert_never
 
 import httpx
 from cryptography.fernet import MultiFernet
 from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.declared import agrees, server_of
 from daimon.core.connections.model import KEYS_OFF, Person
 from daimon.core.connections.signing import (
@@ -50,7 +52,6 @@ from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
     Limits,
     McpCallError,
-    McpToolSession,
     Resolver,
     check_public_target,
     mcp_tool_session,
@@ -59,12 +60,37 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.stores import connector_tokens as token_store
 from daimon.core.stores.connections import ConnectionRow
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+NOT_FROM_HERE: Final = (
+    "{name} can only be used in a chat with Daimon or from a coding tool, not here. Ask an admin."
+)
+
+
+class Opened(Protocol):
+    """An open session with a server: what it says about its tools, and calls of them."""
+
+    @property
+    def instructions(self) -> str | None: ...
+    async def list_tools(self) -> Sequence[dict[str, JsonValue]]: ...
+    async def call_tool_result(
+        self, name: str, arguments: Mapping[str, JsonValue]
+    ) -> dict[str, JsonValue]: ...
+
+
+class Sender(Protocol):
+    """Opens a session with a server that wants the whole turn signed with each call: who asks,
+    where, and which Spaces read the answer. Only the MCP service has one, as only it holds the
+    key. It decides no access."""
+
+    def open(self, server: DoorServer, caller: Person | AgentTurn, limits: Limits) -> Opened: ...
 
 
 @dataclass(frozen=True, slots=True)
 class UpstreamDeps:
-    """What dialling needs. `resolve` and `wire` are the network seams, for tests."""
+    """What dialling needs. `resolve` and `wire` are the network seams, for tests; `sender` is
+    None in every process but the MCP service."""
 
     sessions: async_sessionmaker[AsyncSession]
     fernet: MultiFernet | None
@@ -72,6 +98,7 @@ class UpstreamDeps:
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     resolve: Resolver = resolve_public_address
     wire: httpx.AsyncBaseTransport | None = None
+    sender: Sender | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +131,14 @@ class _Signed:
     person: Person
 
 
-Plan = _Public | _Signed
+@dataclass(frozen=True, slots=True)
+class _Sent:
+    server: DoorServer
+    sender: Sender
+    caller: Person | AgentTurn
+
+
+Plan = _Public | _Signed | _Sent
 """How one person reaches one connection, once the sign-in rules have been applied."""
 
 
@@ -118,10 +152,11 @@ class Channel:
 
 
 async def plan_upstream(
-    deps: UpstreamDeps, user: Person | None, conn: ConnectionRow
+    deps: UpstreamDeps, user: Person | None, conn: ConnectionRow, *, turn: AgentTurn | None = None
 ) -> Plan | NeedsSignIn | Refused:
     """Apply the sign-in rules of `conn` for `user`; nothing is dialled yet. The one place
-    that decides which address and which credential a call uses."""
+    that decides which address and which credential a call uses. `turn` is an agent's, whose
+    call is signed for its place too; without one the person uses their own app."""
     if user is not None and conn.tenant_id != user.tenant_id:
         return Refused(f"{conn.name} is not available here.")
     fernet = deps.fernet
@@ -132,8 +167,14 @@ async def plan_upstream(
             case "signed":
                 if user is None:
                     return NeedsSignIn(conn)
-                server = _operator_server(deps.identity, conn)
-                return server if isinstance(server, Refused) else _Signed(server, user)
+                server = _operator_server(deps.identity, conn, user)
+                if isinstance(server, Refused):
+                    return server
+                if not isinstance(server, DoorServer):
+                    return _Signed(server, user)
+                if deps.sender is None:
+                    return Refused(NOT_FROM_HERE.format(name=conn.name))
+                return _Sent(server, deps.sender, turn or user)
             case "key":
                 if fernet is None:
                     return Refused(KEYS_OFF)
@@ -165,6 +206,8 @@ def fingerprint(plan: Plan) -> str:
             return token or ""
         case _Signed(server, person):
             return f"{server.name}:{person.account_id}"
+        case _Sent(server):
+            return server.name
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -189,20 +232,24 @@ async def open_upstream(
     *,
     stack: AsyncExitStack,
     plan: Plan | None = None,
+    turn: AgentTurn | None = None,
     limits: Limits = INTERACTIVE_LIMITS,
-) -> McpToolSession | NeedsSignIn | Refused:
+) -> Opened | NeedsSignIn | Refused:
     """An initialised session, closed when `stack` closes; or why there is none. `plan` is
-    what `plan_upstream` gave, when the caller already has it; `limits` bound each request
+    what `plan_upstream` gave, when the caller already has it; `limits` bound each request,
+    except a call through a `Sender`, which has its own.
 
     A network failure raises `McpCallError`, as a call on the session would.
     """
     if plan is None:
-        planned = await plan_upstream(deps, user, conn)
+        planned = await plan_upstream(deps, user, conn, turn=turn)
         if isinstance(planned, NeedsSignIn | Refused):
             return planned
         plan = planned
     try:
         match plan:
+            case _Sent(server, sender, caller):
+                return sender.open(server, caller, limits)
             case _Public(token):
                 opened = mcp_tool_session(
                     conn.url,
@@ -237,9 +284,10 @@ async def open_channel(
     *,
     stack: AsyncExitStack,
     plan: Plan | None = None,
-) -> Channel | NeedsSignIn | Refused:
+) -> Channel | NeedsSignIn | Refused | None:
     """`open_upstream` for what is read over plain http (skills and knowledge): the same
-    address, pinning, credential and signing, but no tool session is opened."""
+    address, pinning, credential and signing, but no tool session is opened. None for a
+    server reached through a `Sender`, which has only tools."""
     if plan is None:
         planned = await plan_upstream(deps, user, conn)
         if isinstance(planned, NeedsSignIn | Refused):
@@ -247,6 +295,8 @@ async def open_channel(
         plan = planned
     try:
         match plan:
+            case _Sent():
+                return None
             case _Public(token):
                 check_public_target(conn.url)
                 http = await stack.enter_async_context(
@@ -276,18 +326,17 @@ async def open_channel(
 
 
 def _operator_server(
-    identity: McpIdentitySettings, conn: ConnectionRow
+    identity: McpIdentitySettings, conn: ConnectionRow, person: Person
 ) -> SignedIdentityServer | Refused:
-    """The declaration a signed connection is dialled by. Where this process's settings and the
+    """The declaration a signed connection is dialled by, where it names the person's workspace
+    now, whether or not the row was withdrawn yet. Where this process's settings and the
     row differ (a deploy is on), nothing is sent: the row says the rules others apply."""
     server = server_of(identity, conn)
-    if server is None or conn.withdrawn:
+    workspace = f"{person.platform}:{person.workspace_id}"
+    if server is None or conn.withdrawn or workspace not in (server.workspaces or ()):
         return Refused(NO_DIRECT_CALLS)
     if not agrees(server, conn):
         return Refused(f"{conn.name} is being set up. Try again in a moment.", again=True)
-    if isinstance(server, DoorServer):
-        # A data server takes each call with a signed document of its own.
-        return Refused(f"{conn.name} cannot be used as a connection yet. Ask whoever runs Daimon.")
     return server
 
 
