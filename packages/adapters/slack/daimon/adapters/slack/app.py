@@ -25,7 +25,7 @@ import aiohttp
 import anthropic
 import structlog
 from cryptography.fernet import InvalidToken
-from daimon.adapters.slack import workflow_asks, workflow_cards
+from daimon.adapters.slack import connection_cards, workflow_asks, workflow_cards
 from daimon.adapters.slack.admin import WorkspaceWebClient, resolve_requester
 from daimon.adapters.slack.agent_setup.actions import (
     handle_agent_setup_action,
@@ -92,6 +92,7 @@ from daimon.adapters.slack.continuation_dispatch import dispatch_pending_continu
 from daimon.adapters.slack.credential_requests import (
     evaluate_credential_submission,
     handle_credential_request_click,
+    run_connect_submission,
     run_env_credential_submission,
     run_env_file_credential_submission,
     run_mcp_credential_submission,
@@ -749,6 +750,16 @@ class SlackApp:
                 await run_env_file_credential_submission(
                     self.runtime, file_id=decision.file_id or "", **common
                 )
+            elif decision.kind == "connect":
+                await run_connect_submission(
+                    self.runtime,
+                    team_id=team_id,
+                    user_id=user_id,
+                    channel_id=decision.channel_id,
+                    message_ts=decision.message_ts,
+                    token=decision.token,
+                    value=decision.value,
+                )
             elif decision.kind == "mcp":
                 await run_mcp_credential_submission(self.runtime, value=decision.value, **common)
             elif decision.kind == "skill_repo":
@@ -1010,13 +1021,18 @@ class SlackApp:
                 platform="slack",
                 post=routine_poster(sm, results, platform="slack", settings=settings),
                 workflow=make_slack_workflow_poster(self.runtime),
-                run_cards=chat_cards.follower(
-                    sm,
-                    settings,
-                    platform="slack",
-                    links=web_at(self.runtime),
+                run_cards=connection_cards.follower(
+                    self.runtime,
                     send=card_sender(self.runtime),
-                    edit=card_editor(self.runtime),
+                    links=web_at(self.runtime),
+                    workflow_round=chat_cards.follower(
+                        sm,
+                        settings,
+                        platform="slack",
+                        links=web_at(self.runtime),
+                        send=card_sender(self.runtime),
+                        edit=card_editor(self.runtime),
+                    ),
                 ),
                 should_stop=lambda: self.draining,
                 owner_dm=make_slack_owner_dm(self.runtime),
@@ -1631,6 +1647,8 @@ class SlackApp:
             self._spawn(self._confirmations.handle_click(payload))
         elif is_workflow_action(action_id):
             self._spawn(handle_workflow_click(self.runtime, payload))
+        elif connection_cards.is_request_card_action(action_id):
+            self._spawn(connection_cards.press_request_card(self.runtime, payload))
         elif is_own_card_action(action_id):
             self._spawn(handle_own_card_click(self.runtime, payload))
         elif action_id == HAND_OVER_ACTION_ID:
