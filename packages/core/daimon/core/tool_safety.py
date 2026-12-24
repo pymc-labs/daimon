@@ -211,12 +211,10 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "approve_server_skill_update": "skill_id",
     "use_my_connections": "origin_context_id",
     "make_change": "tool",
-    "add_connection": "name",
     "change_connection": "connection",
     "remove_connection": "connection",
     "share_connection": "connection",
     "review_connection": "connection",
-    "give_connection_to_agent": "connection",
     "decide_connection_request": "requests",
     "share_agent": "agent",
 }
@@ -224,12 +222,10 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
 #: The carded tools that widen who reaches a connection or what it may do, or delete one.
 CONNECTION_MANAGE_TOOLS: Final[frozenset[str]] = frozenset(
     {
-        "add_connection",
         "change_connection",
         "remove_connection",
         "share_connection",
         "review_connection",
-        "give_connection_to_agent",
         "decide_connection_request",
         "share_agent",
     }
@@ -439,11 +435,10 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "attach_mcp_server",
         "detach_mcp_server",
-        "give_connection_to_agent",
-        "take_connection_from_agent",
         "share_connection",
         "change_connection",
         "review_connection",
+        "add_connection",
         "set_connection_key",
         "decide_connection_request",
         "share_agent",
@@ -728,7 +723,8 @@ class ToolSafetyPolicy(BaseModel):
         description=(
             "Apply workspace-admin tool rules for individual agents and MCP tools: third-party "
             "tools, and Daimon's own daimon-mcp/<tool> (ask and deny). "
-            "Off by default; stored rules remain editable but inactive until enabled."
+            "Off by default; stored rules remain editable but inactive until enabled, "
+            "except for a connection's tools, whose ask and deny rules always count."
         ),
     )
     effects: dict[str, ToolEffect] = Field(

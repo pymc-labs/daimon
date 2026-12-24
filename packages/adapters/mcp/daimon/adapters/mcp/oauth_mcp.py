@@ -42,7 +42,9 @@ from daimon.core.authz import (
     build_subject,
 )
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.connections import connect
 from daimon.core.connections import sign_in as connection_sign_in
+from daimon.core.connections.connect_card import CONNECT_KINDS
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.errors import DaimonError
@@ -55,6 +57,7 @@ from daimon.core.mcp_oauth import (
     prepare_authorization,
 )
 from daimon.core.mcp_oauth.complete import McpOAuthWriteRefusedError
+from daimon.core.posted_controls import CardState, RefusalReason
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
@@ -149,7 +152,10 @@ class _DoorRefused(ValueError):
 
 
 def _error_page(kind: _ErrorKind) -> HTMLResponse:
-    headline, body_text, status = _ERROR_COPY[kind]
+    return _refusal_page(*_ERROR_COPY[kind])
+
+
+def _refusal_page(headline: str, body_text: str, status: int) -> HTMLResponse:
     body = (
         f'<div class="gh-status-icon">{icon("triangle-alert")}</div>'
         f"<h1>{html.escape(headline, quote=False)}</h1><p>{html.escape(body_text, quote=False)}</p>"
@@ -183,11 +189,11 @@ def _success_page(
     return render_page(title=f"Connected {server_name}", context="Connection", body_html=body)
 
 
-def _signed_in_page(*, name: str) -> HTMLResponse:
+def _signed_in_page(*, name: str, back: str) -> HTMLResponse:
     body = (
         f'<div class="gh-status-icon">{icon("circle-check")}</div>'
         f"<h1>Signed in to {html.escape(name, quote=False)}</h1>"
-        "<p>You can close this page and use it again.</p>"
+        f"<p>You can close this page and {back}.</p>"
     )
     return render_page(title=f"Signed in to {name}", context="Connection", body_html=body)
 
@@ -264,10 +270,11 @@ def build_oauth_mcp_routes(
             return _error_page("door")
         if flow is None:
             return _error_page("expired")
-        # A connection's flow has no agent: no pin to check and no card to settle.
+        # A connection's flow has no agent here: `connect` checks the pin of a card's. One begun
+        # on the connection's page has no card to settle.
         request_row = await _load_request(flow)
         of_connection = connection_sign_in.is_connection_flow(request_row, flow)
-        if of_connection:
+        if of_connection and request_row is not None and request_row.kind not in CONNECT_KINDS:
             request_row = None
         configured = flow_uses_configured_client(settings.mcp_oauth.clients, flow)
         authorize_error = request.query_params.get("error", "")
@@ -293,6 +300,21 @@ def build_oauth_mcp_routes(
             return _error_page("pinned")
         try:
             async with http_client_factory() as http:
+                if of_connection and request_row is not None:
+                    assert runtime.connections is not None, "its card was posted with them"
+                    step = await connect.signed_in(
+                        runtime.connections,
+                        http,
+                        flow=flow,
+                        row=request_row,
+                        code=code,
+                        configured_client=configured,
+                    )
+                    if step.row is not None:
+                        await _draw(step.row, state=step.state)
+                    if step.kind == "refused":
+                        return _refusal_page("Nothing was connected", step.text, 200)
+                    return _signed_in_page(name=request_row.target, back="go back to your chat")
                 if of_connection:
                     connection = await connection_sign_in.complete(
                         http,
@@ -303,7 +325,7 @@ def build_oauth_mcp_routes(
                         session_factory=runtime.session_factory,
                         configured_client=configured,
                     )
-                    return _signed_in_page(name=connection.name)
+                    return _signed_in_page(name=connection.name, back="use it again")
                 completion = await complete_mcp_oauth_flow(
                     http,
                     runtime.client,
@@ -320,6 +342,8 @@ def build_oauth_mcp_routes(
                     configured_client=configured,
                 )
         except connection_sign_in.ConnectionSignInRefusedError:
+            if request_row is not None:
+                await _settle(request_row, outcome="declined", state="refused")
             return _error_page("connection_gone")
         except DoorConnectionRefused:
             return _error_page("door")
@@ -424,6 +448,10 @@ def build_oauth_mcp_routes(
                 await requests_store.set_credential_request_outcome(
                     session, token=row.token, outcome=outcome
                 )
+            if row.kind in CONNECT_KINDS:
+                refused = "sign_in_declined" if outcome == "declined" else None
+                await _draw(row, state="refused", refusal=refused)
+                return
             change: ConfigurationChange | None = None
             refusal: Literal["sign_in_declined"] | None = None
             if state == "refused":
@@ -435,18 +463,7 @@ def build_oauth_mcp_routes(
                     availability="next_message" if state == "applied" else "preparation_failed",
                     detail=row.target,
                 )
-            if row.platform == "slack":
-                await edit_slack_card_state(
-                    runtime, row=row, state=state, outcome=change, refusal=refusal
-                )
-            elif row.platform == "teams":
-                await edit_teams_card_state(
-                    runtime, row=row, state=state, outcome=change, refusal=refusal
-                )
-            else:
-                await edit_discord_card_state(
-                    runtime, row=row, state=state, outcome=change, refusal=refusal
-                )
+            await _draw(row, state=state, outcome=change, refusal=refusal)
         except Exception as err:
             log.warning(
                 "mcp_oauth.settle_failed",
@@ -454,5 +471,18 @@ def build_oauth_mcp_routes(
                 outcome=outcome,
                 error=str(err)[:200],
             )
+
+    async def _draw(
+        row: CredentialRequestRow,
+        *,
+        state: CardState,
+        outcome: ConfigurationChange | None = None,
+        refusal: RefusalReason | None = None,
+    ) -> None:
+        """Put the card in this state, where a chat shows it. Never raises."""
+        edit = {"slack": edit_slack_card_state, "teams": edit_teams_card_state}.get(
+            row.platform or "", edit_discord_card_state
+        )
+        await edit(runtime, row=row, state=state, outcome=outcome, refusal=refusal)
 
     return start_handler, callback_handler

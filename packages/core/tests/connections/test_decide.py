@@ -6,26 +6,61 @@ exactly the tools the gate lets run, so a listing and a call can never disagree.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from typing import cast
 
 import pytest
-from daimon.core.connections.decide import Rule, Via, decide_call, decide_read, decide_via
-from daimon.core.connections.model import Held, Offered, Reach, tool_permission
+from daimon.core.connections.decide import Rule, Via, decide_call, decide_level, decide_read
+from daimon.core.connections.model import Offered, Reach
 from daimon.core.connections.review import (
     ASK_FIRST,
+    ASK_FIRST_CHANGE,
     digest,
     offered,
     skills_visible,
     tool_standing,
+    usable,
 )
 from daimon.core.mcp_skills.manifest import SkillEntry
-from daimon.core.stores.connections import Changes, ConnectionToolRow, ToolKind, ToolState
+from daimon.core.stores.connections import ConnectionToolRow, Level, ToolKind
+from daimon.testing.shared_connections import LEVEL_TABLE, WAYS
 from pydantic import JsonValue
 
 from .support import NOW, connection, reach
 
-READ = Offered("get", "reads", {}, "read")
-CHANGE = Offered("set", "changes", {}, "change")
+READ = Offered("get", "reads", {}, "read", "full")
+CHANGE = Offered("set", "changes", {}, "change", "full")
+
+
+def _code(way: str, level: Level | None, kind: ToolKind, rule: Rule = "allow") -> str:
+    who, via = way.split()
+    return decide_level(
+        level, rule, read=kind == "read", via=cast("Via", via), app=who == "app",
+        attended=who != "alone",
+    ).code  # fmt: skip
+
+
+@pytest.mark.parametrize(("level", "kind"), LEVEL_TABLE)
+def test_a_tool_s_level_decides_for_every_caller(level: Level | None, kind: ToolKind) -> None:
+    assert {way: _code(way, level, kind) for way in WAYS} == LEVEL_TABLE[level, kind]
+
+
+@pytest.mark.parametrize(("level", "kind"), LEVEL_TABLE)
+def test_a_rule_only_ever_tightens_the_level(level: Level | None, kind: ToolKind) -> None:
+    """Tool safety with the agent's and the channel's rules, on top of each level."""
+    asked = LEVEL_TABLE["ask" if level == "full" else level, kind]
+    agents = [way for way in WAYS if not way.startswith("app")]
+    for way in agents:
+        assert _code(way, level, kind, "ask") == asked[way], way
+        denied = _code(way, level, kind, "deny")
+        assert denied == ("rule_denied" if level in ("ask", "full") else asked[way]), way
+
+
+def test_where_nobody_can_say_yes_the_refusal_says_who_can_help() -> None:
+    def text(level: Level, rule: Rule) -> str:
+        return decide_level(level, rule, read=False, via="use_tool", app=False, attended=False).text
+
+    assert text("ask", "allow").endswith("An admin can give this tool full access.")
+    assert text("full", "ask").endswith("Ask an admin."), "the level is not what stops it"
 
 
 @pytest.mark.parametrize(
@@ -33,60 +68,20 @@ CHANGE = Offered("set", "changes", {}, "change")
     [
         (None, READ, "not_shared"),
         (reach(paused=True), READ, "paused"),
-        (reach(), None, "no_such_tool"),
-        (reach(), Held("get", "waiting"), "tool_waiting"),
-        (reach(), Held("get", "off"), "tool_off"),
-        (reach(changes="reads"), READ, "ran"),
-        (reach(changes="reads"), CHANGE, "reads_only"),
-        (reach(changes="ask"), CHANGE, "ran"),
-        (reach(changes="allowed"), CHANGE, "ran"),
-        (reach(changes="allowed", tester=True), CHANGE, "ran"),
-        (reach(changes="reads", tester=True), CHANGE, "reads_only"),
         (reach(paused=True, tester=True), READ, "paused"),
+        (reach(), None, "no_such_tool"),
+        (reach(), READ, "ran"),
+        (reach(), CHANGE, "ran"),
     ],
 )
 def test_a_call_runs_only_when_every_rule_lets_it(
-    reach_: Reach | None, tool: Offered | Held | None, code: str
+    reach_: Reach | None, tool: Offered | None, code: str
 ) -> None:
-    decision = decide_call(reach_, tool)
+    decision = decide_call(reach_, tool, "direct", app=True)
 
     assert decision.code == code, decision
     assert (decision.verdict == "run") == (code == "ran"), "only a ran call runs"
     assert (decision.text == "") == (code == "ran"), "a refusal says why, a run says nothing"
-
-
-GUESSED = replace(READ, known=False)
-GIVEN = {changes: replace(reach(changes=changes), given=True) for changes in ("ask", "allowed")}
-
-
-@pytest.mark.parametrize(
-    ("reach_", "tool", "rule", "use_tool", "make_change"),
-    [
-        (reach(), READ, "allow", "ran", "needs_use_tool"),
-        (reach(), READ, "ask", "needs_make_change", "ran"),
-        (reach(), READ, "deny", "rule_denied", "rule_denied"),
-        (reach(tester=True), GUESSED, "allow", "needs_make_change", "ran"),
-        (reach(changes="ask"), CHANGE, "allow", "needs_make_change", "ran"),
-        (reach(changes="allowed"), CHANGE, "allow", "needs_make_change", "ran"),
-        (reach(changes="allowed"), CHANGE, "deny", "rule_denied", "rule_denied"),
-        (GIVEN["ask"], READ, "allow", "ran", "needs_use_tool"),
-        (GIVEN["ask"], CHANGE, "allow", "needs_make_change", "ran"),
-        (GIVEN["allowed"], CHANGE, "allow", "ran", "ran"),
-        (GIVEN["allowed"], CHANGE, "ask", "needs_make_change", "ran"),
-        (GIVEN["allowed"], CHANGE, "deny", "rule_denied", "rule_denied"),
-    ],
-)
-def test_use_tool_runs_what_needs_no_approval_and_make_change_the_rest(
-    reach_: Reach, tool: Offered, rule: Rule, use_tool: str, make_change: str
-) -> None:
-    def code(via: Via, *, attended: bool = True) -> str:
-        return decide_via(reach_, tool, via, rule=rule, attended=attended).code
-
-    assert (code("use_tool"), code("make_change")) == (use_tool, make_change)
-    assert code("make_change", attended=False) != "ran", "nobody is there to approve it"
-    alone = code("use_tool", attended=False)
-    assert alone == ("nobody_here" if use_tool == "needs_make_change" else use_tool)
-    assert code("direct") == ("rule_denied" if rule == "deny" else "ran"), "only by a person"
 
 
 @pytest.mark.parametrize(
@@ -104,82 +99,69 @@ def test_a_read_of_a_skill_or_knowledge_meets_the_same_gate(
     assert decide_read(reach_, skill_approved=approved).code == code
 
 
-@pytest.mark.parametrize("changes", ["reads", "ask", "allowed"])
-@pytest.mark.parametrize("kind", ["read", "change"])
-def test_a_tool_s_permission_follows_its_kind_and_the_changes_setting(
-    changes: Changes, kind: ToolKind
-) -> None:
-    expected = {
-        ("reads", "read"): "auto",
-        ("ask", "read"): "auto",
-        ("allowed", "read"): "auto",
-        ("reads", "change"): "disabled",
-        ("ask", "change"): "ask",
-        ("allowed", "change"): "auto",
-    }
-    assert tool_permission(changes, kind) == expected[(changes, kind)]
+def _tool(name: str, description: str = "d", **hints: bool) -> dict[str, JsonValue]:
+    tool: dict[str, JsonValue] = {
+        "name": name, "description": description, "inputSchema": {"type": "object"},
+    }  # fmt: skip
+    return tool | ({"annotations": {**hints}} if hints else {})
 
 
-def _tool(name: str, description: str = "d") -> dict[str, JsonValue]:
-    return {"name": name, "description": description, "inputSchema": {"type": "object"}}
-
-
-def _row(tool: dict[str, JsonValue], state: ToolState, kind: ToolKind | None) -> ConnectionToolRow:
+def _row(tool: dict[str, JsonValue], level: Level | None) -> ConnectionToolRow:
     conn = connection()
     return ConnectionToolRow(
         tenant_id=conn.tenant_id,
         connection_id=conn.id,
         name=str(tool["name"]),
         digest=digest(tool),
-        suggested="read",
-        kind=kind,
-        state=state,
-        snapshot={},
+        kind="read" if str(tool["name"]).startswith("get") else "change",
+        level=level,
+        snapshot=tool,
         reviewed_by=None,
-        reviewed_at=NOW if state != "waiting" else None,
+        reviewed_at=None if level is None else NOW,
         noted_at=NOW,
     )
 
 
-def test_a_person_is_offered_only_the_tools_approved_as_they_are_now() -> None:
+def test_a_person_is_offered_only_the_tools_with_a_level_as_they_are_now() -> None:
     listed = [
         _tool("get_a"),
         _tool("put_b"),
         _tool("get_waiting"),
-        _tool("get_off"),
+        _tool("get_none"),
         _tool("get_unseen"),
         _tool("get_edited", "now says something else"),
+        _tool("get_gone", "now says something else"),
         _tool("remove_c"),
     ]
     rows = [
-        _row(_tool("get_a"), "approved", "read"),
-        _row(_tool("put_b"), "approved", "change"),
-        _row(_tool("get_waiting"), "waiting", None),
-        _row(_tool("get_off"), "off", "read"),
-        _row(_tool("get_edited", "approved text"), "approved", "read"),
-        _row(_tool("remove_c"), "approved", "read"),
+        _row(_tool("get_a"), "full"),
+        _row(_tool("put_b"), "ask"),
+        _row(_tool("get_waiting"), None),
+        _row(_tool("get_none"), "none"),
+        _row(_tool("get_edited", "approved text"), "full"),
+        _row(_tool("get_gone", "other text"), "none"),
+        _row(_tool("get_gone", "now says something else"), "full"),
+        _row(_tool("remove_c"), "full"),
     ]
-    by_changes = {
-        changes: [t.name for t in offered(reach(changes=changes), listed, rows)]
-        for changes in ("reads", "ask", "allowed")
-    }
 
-    assert by_changes["reads"] == ["get_a", "remove_c"], "a change waits for `ask` or `allowed`"
-    assert by_changes["ask"] == by_changes["allowed"] == ["get_a", "put_b", "remove_c"]
+    for app in (True, False):
+        found = [t.name for t in offered(reach(), listed, rows, app=app)]
+        assert found == ["get_a", "put_b", "remove_c"], "no access holds for every wording"
 
 
-def _marked(name: str, **hints: bool) -> dict[str, JsonValue]:
-    return {**_tool(name), "annotations": {**hints}}
+def test_the_tester_has_every_tool_but_one_an_admin_gave_no_access() -> None:
+    listed = [_tool("get_a"), _tool("delete_b"), _tool("get_none")]
+    rows = [_row(_tool("get_none"), "none")]
 
+    found = offered(reach(tester=True), listed, rows, app=False)
 
-def test_the_tester_is_offered_every_tool_but_one_an_admin_turned_off() -> None:
-    listed = [_tool("get_a"), _tool("delete_b"), _tool("get_off")]
-    rows = [_row(_tool("get_off"), "off", "read")]
-
-    found = offered(reach(changes="allowed", tester=True), listed, rows)
-
-    assert [(t.name, t.kind) for t in found] == [("get_a", "read"), ("delete_b", "change")]
-    assert not any(t.reads for t in found), "a name alone is no read"
+    assert [(t.name, t.kind, t.level) for t in found] == [
+        ("get_a", "change", "ask"),
+        ("delete_b", "change", "ask"),
+    ], "a name alone is no read"
+    decided = [_row(listed[0], "full")]
+    (get_a, _, _) = offered(reach(tester=True), listed, decided, app=False)
+    assert (get_a.kind, get_a.level) == ("read", "full"), "an admin's level counts first"
 
 
 @pytest.mark.parametrize(
@@ -194,50 +176,52 @@ def test_the_tester_is_offered_every_tool_but_one_an_admin_turned_off() -> None:
 def test_a_server_s_own_mark_makes_a_read_for_the_tester_alone(
     hints: dict[str, bool], reads: bool
 ) -> None:
-    tool = _marked("get_a", **hints)
+    tool = _tool("get_a", **hints)
 
-    (tried,) = offered(reach(changes="allowed", tester=True), [tool], [])
+    (tried,) = offered(reach(tester=True), [tool], [], app=False)
 
-    assert tried.reads is reads, f"the tester gets it as {tried}"
-    assert offered(reach(changes="allowed"), [tool], []) == [], "once shared an admin decides"
+    assert (tried.reads, tried.level) == ((True, "full") if reads else (False, "ask"))
+    assert offered(reach(), [tool], [], app=False) == [], "once shared an admin decides"
 
 
 def test_a_paused_connection_offers_no_tool_and_no_skill() -> None:
     paused = reach(paused=True, tester=True, skills="free")
     skill = SkillEntry(uri="skill://a", name="a", frontmatter={}, files=())
 
-    assert offered(paused, [_tool("get_a")], []) == []
+    assert offered(paused, [_tool("get_a")], [], app=True) == []
     assert skills_visible(paused, [skill], []) == []
 
 
-def test_under_ask_a_change_tool_says_to_get_the_person_s_ok_first() -> None:
-    listed = [_tool("get_a"), _tool("put_b")]
-    rows = [_row(listed[0], "approved", "read"), _row(listed[1], "approved", "change")]
+def test_only_a_coding_tool_is_told_to_ask_and_only_where_the_level_is_ask() -> None:
+    listed = [_tool("get_a"), _tool("put_b"), _tool("get_c"), _tool("put_d")]
+    rows = [_row(t, level) for t, level in zip(listed, ("full", "full", "ask", "ask"), strict=True)]
 
-    found = {t.name: t.description for t in offered(reach(changes="ask"), listed, rows)}
+    def told(*, app: bool) -> list[str]:
+        return [t.description for t in offered(reach(), listed, rows, app=app)]
 
-    assert found["put_b"].startswith(ASK_FIRST), found
-    assert found["get_a"] == "d", "a read is offered as the server wrote it"
+    assert told(app=False) == ["d"] * 4, "an agent's person is asked by Daimon itself"
+    assert told(app=True) == ["d", "d", f"{ASK_FIRST} d", f"{ASK_FIRST_CHANGE} d"]
+    assert ASK_FIRST == "Ask the user before using this."
+    assert ASK_FIRST_CHANGE.endswith("It may change things outside this app.")
 
 
-@pytest.mark.parametrize("changes", ["reads", "ask", "allowed"])
 @pytest.mark.parametrize("tester", [False, True])
-def test_the_list_and_a_call_by_name_never_disagree(changes: Changes, tester: bool) -> None:
+@pytest.mark.parametrize("app", [False, True])
+def test_the_lists_and_a_call_by_name_never_disagree(tester: bool, app: bool) -> None:
     """A hidden tool called by its guessed name is refused; a listed one runs."""
-    r = reach(changes=changes, tester=tester)
-    listed = [_tool("get_a"), _tool("put_b"), _tool("get_new"), _tool("get_off")]
+    r = reach(tester=tester)
+    listed = [_tool("get_a"), _tool("put_b"), _tool("put_c"), _tool("get_new"), _tool("get_none")]
     rows = [
-        _row(listed[0], "approved", "read"),
-        _row(listed[1], "approved", "change"),
-        _row(listed[3], "off", "read"),
+        _row(t, level)
+        for t, level in zip(listed, ("full", "ask", "full", None, "none"), strict=True)
     ]
 
-    shown = {t.name for t in offered(r, listed, rows)}
-    ran = {
-        str(tool["name"])
-        for tool in listed
-        if decide_call(r, tool_standing(r, listed, rows, str(tool["name"]))).verdict == "run"
-    }
+    def runs(name: str) -> bool:
+        standing = tool_standing(r, listed, rows, name)
+        return decide_call(r, standing, "make_change", app=app).verdict == "run"
 
-    assert shown == ran, "one rule decides both"
-    assert decide_call(r, tool_standing(r, listed, rows, "unlisted")).code == "no_such_tool"
+    shown = {t.name for t in offered(r, listed, rows, app=app)}
+    assert shown == {str(t["name"]) for t in listed if runs(str(t["name"]))}, "one rule"
+    assert shown == {row.name for row in usable(r, rows)}, "also where the server is not asked"
+    missing = tool_standing(r, listed, rows, "unlisted")
+    assert decide_call(r, missing, "make_change", app=app).code == "no_such_tool"

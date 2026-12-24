@@ -167,8 +167,8 @@ async def test_a_card_cuts_a_list_too_long_to_send(
     request_id = await _share_request(world)
     entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
     assert entry is not None
-    entry = dataclasses.replace(entry, request=entry.request.model_copy(update={"kind": "tools"}))
-    monkeypatch.setattr(inbox, "detail", lambda *_, **__: "search (read), " * 400)
+    entry = dataclasses.replace(entry, request=entry.request.model_copy(update={"kind": "skills"}))
+    monkeypatch.setattr(inbox, "detail", lambda *_, **__: "search, " * 400)
 
     card = chat_cards.request_card(entry, asker=None, who=None, owner=None, web=None)
 

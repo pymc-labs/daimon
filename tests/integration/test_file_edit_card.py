@@ -24,9 +24,11 @@ from daimon.core.caller_proof import (
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
 )
 from daimon.core.door_approval import REFUSE_WRITE_NEEDS_PERSON
+from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.stores import file_grants as grants
 from daimon.core.stores import workspace_members
 from daimon.core.stores.discord_admission_kv import mark_material_change
+from daimon.core.stores.spaces import named_space_id
 from daimon.core.turn import run
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.file_edits import UNANSWERED
@@ -34,7 +36,7 @@ from daimon_door import FileFacts, FileGrantWrite, write_result
 from sqlalchemy import text
 from structlog.testing import capture_logs
 
-from packages.core.tests.test_signed_evidence import ASKER, GUILD, OTHER
+from packages.core.tests.test_signed_evidence import ASKER, GUILD, OTHER, _set_tool
 from packages.core.tests.turn.conftest import (
     make_agent_message,
     make_end_turn,
@@ -56,7 +58,13 @@ from .test_private_write import (
     _start,
 )
 from .test_private_write import private_chat as private_chat
-from .test_signed_read import World, _verified_dm_credential, relay, session_turn_sse
+from .test_signed_read import (
+    World,
+    _stale_discord_facts,
+    _verified_dm_credential,
+    relay,
+    session_turn_sse,
+)
 from .test_signed_read import db_committing_engine as db_committing_engine
 from .test_signed_read import db_committing_pool as db_committing_pool
 from .test_signed_read import wire as wire
@@ -305,8 +313,12 @@ async def test_one_press_allows_one_file_and_the_card_counts(chat):
     assert words.startswith('**Daimon can edit "Q4 plan"**\nUntil <t:')
     assert words.endswith(":t>\n3 edits so far") and list(buttons) == ["stop"]
 
-    # A later message needs no new card either.
-    assert await chat.turn([EDIT], read=()) == ["allowed"]
+    # A later message needs no new card even when the cached Discord facts have expired.
+    async with _stale_discord_facts(chat.world):
+        bot_reads = chat.world.discord.bot_reads
+        assert await chat.turn([EDIT], read=()) == ["allowed"]
+        assert chat.edits() == ["plan"] * 4
+        assert chat.world.discord.bot_reads > bot_reads
     # Discord can lose either answer after the press has been handled.
     chat.http.callback_error = _refused(404)
     assert await chat.press(buttons["stop"]) is None
@@ -646,7 +658,7 @@ async def test_leaving_waits_for_a_persons_own_request_without_a_deadlock(chat, 
 
 
 @pytest.mark.parametrize(
-    "detected_by", ["member_event", "card_watch", "signed_edit", "bot_removed"]
+    "detected_by", ["member_event", "card_watch", "signed_edit", "bot_removed", "deny_rule"]
 )
 async def test_leaving_the_workspace_ends_file_permissions(chat, detected_by):
     async with asyncio.TaskGroup() as tasks:
@@ -684,6 +696,26 @@ async def test_leaving_the_workspace_ends_file_permissions(chat, detected_by):
             if offset:
                 await chat.cards.look()
                 assert await chat.rows() == [("live", None)]
+    elif detected_by == "deny_rule":
+        (registration,) = eligible_door_registrations(world.settings)
+
+        async def edit_after_rule_change():
+            await _set_tool(
+                world.room,
+                "tools/doc_edit",
+                "deny",
+                space=named_space_id(world.room.tenant_id, "member"),
+                url=registration.local_url,
+            )
+            async with _stale_discord_facts(world):
+                reads = world.discord.bot_reads
+                answer = await _send(world, *EDIT)
+                assert (
+                    answer["isError"] and answer["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
+                )
+                assert world.discord.bot_reads > reads
+
+        await _during_a_turn(world, chat.conversation, edit_after_rule_change, suffix=2)
     else:
 
         async def edit_after_departure():

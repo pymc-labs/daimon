@@ -281,6 +281,84 @@ async def test_native_validation_details_keep_the_cause_but_redact_wire_credenti
     assert "[redacted]" in error.native_message and secret not in str(error)
 
 
+@pytest.mark.parametrize(
+    "secret",
+    ["0Amsk-m468opaque", "ab/cd.sk-1234+xyz==", "eyJaa.bb.cc.dd12opaque", "user:sk-12345678"],
+)
+@pytest.mark.parametrize("before", [0, 508])
+async def test_an_mcp_secret_that_looks_like_a_key_is_masked_whole(
+    secret: str, before: int
+) -> None:
+    """Neither a key pattern inside the secret nor the length limit leaves a piece of it."""
+    from mux.drivers.openai.transport import suppress_mcp_error_details
+
+    message = "x" * before + secret + " refused: disk-full"
+
+    def handle(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"message": message, "param": secret}})
+
+    async with build_async_openai(
+        transport=httpx.MockTransport(handle),
+        api_key="offline-placeholder",
+        base_url="https://openai.invalid/v1",
+    ) as sdk:
+        with pytest.raises(ProviderError) as caught, suppress_mcp_error_details([secret]):
+            await SDKTransport(sdk).request("POST", "/agents/sessions", body={})
+    full = "x" * before + "[redacted] refused: di[redacted]"
+    assert caught.value.native_message == full[:512]
+    assert caught.value.native_param == "[redacted]"
+
+
+async def test_an_mcp_secret_is_known_only_inside_its_flow() -> None:
+    from mux.drivers.openai.transport import suppress_mcp_error_details
+
+    outer, inner = "outer-0123456789", "second-token-zyxwvut"
+
+    def handle(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"message": f"{outer} {inner}"}})
+
+    async with build_async_openai(
+        transport=httpx.MockTransport(handle),
+        api_key="offline-placeholder",
+        base_url="https://openai.invalid/v1",
+    ) as sdk:
+
+        async def refusal() -> str | None:
+            with pytest.raises(ProviderError) as caught:
+                await SDKTransport(sdk).request("POST", "/agents/sessions", body={})
+            return caught.value.native_message
+
+        with suppress_mcp_error_details([outer]):
+            with suppress_mcp_error_details([inner]):
+                assert await refusal() == "[redacted] [redacted]"
+            with pytest.raises(ProviderError) as raised, suppress_mcp_error_details([inner]):
+                raise ProviderError("upstream", retryable=False, native_message=f"{outer} {inner}")
+            assert raised.value.native_message == "[redacted] [redacted]"
+            assert await refusal() == f"[redacted] {inner}", "the inner flow's secret is gone"
+        assert await refusal() == f"{outer} {inner}", "no secret outlives its flow"
+
+
+@pytest.mark.parametrize(
+    ("known", "other", "shown"),
+    [
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJtY3AifQ.sigA",
+            "eyJhbGciOiJFZERTQSJ9.eyJpc3MiOiJvdGhlciJ9.sigB",
+            "[redacted]",
+        ),
+        ("sk-proj-aaaabbbbccccdddd", "sk-proj-xxxx9999yyyy8888", "[redacted]"),
+        ("https://other.example", "https://internal.example/x?k=1", "[redacted]"),
+        ("opaque-0123456789", "https://internal.example/x?k=1", "[redacted URL]"),
+    ],
+)
+def test_another_token_that_starts_like_the_known_one_is_masked_whole(
+    known: str, other: str, shown: str
+) -> None:
+    from mux.contracts.errors import redact_native_text
+
+    assert redact_native_text(f"near {other} failed", [known]) == f"near {shown} failed"
+
+
 def test_mcp_error_details_mask_known_secrets_fragments_and_bearers() -> None:
     """MCP flows keep the provider's reason but never a known credential or part of one."""
     from mux.drivers.openai.transport import suppress_mcp_error_details

@@ -1,15 +1,13 @@
-"""A connection's shared key and a person's sign-in, from a card only the asker can use.
+"""A connection's request card: the press, and the private form for its shared key.
 
-The key is typed into a private form (`ConnectionKeyModal`); the sign-in link is shown to the
-presser alone (`start_sign_in_from_click`). Both spend the card, work out afresh who presses
-and whether they act as an admin, then call the core as them. The connection is found again
-by workspace and the exact address the card row holds, never by anything typed. A key or a
-link is never logged, echoed or put in an error.
+The core holds every rule (`connections.connect`). Here a press opens the key form or is passed
+on, and what comes back is drawn: the card again, a sign-in link for the presser alone, or a
+word to them. A key or a link is never logged, echoed or put in an error.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from contextlib import suppress
 
 import structlog
 from daimon.adapters.discord.card import notice_card
@@ -21,14 +19,9 @@ from daimon.adapters.discord.credential_oauth import build_invite_card
 from daimon.adapters.discord.credential_origin import is_credential_interaction_valid
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core.connections import calls, keys
-from daimon.core.connections.model import Actor, Person, Refused
-from daimon.core.constants import MAX_SECRET_VALUE_BYTES
-from daimon.core.continuity.messages import ConfigurationChange
+from daimon.core.connections import connect
+from daimon.core.connections.model import Actor, Person
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
-from daimon.core.stores import connections as store
-from daimon.core.stores import credential_requests
-from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 
@@ -38,7 +31,6 @@ _log = structlog.get_logger()
 
 _UNAVAILABLE = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
 _FAILED = "Something went wrong. Nothing was saved. Try again."
-_GONE = "That connection is gone. Ask an admin."
 
 
 async def _say(interaction: discord.Interaction, text: str) -> None:
@@ -59,43 +51,8 @@ async def _presser(
     return Actor(person, is_platform_admin(interaction) and principal.foreign_home_id is None)
 
 
-async def _spend(
-    runtime: DiscordRuntime, row: CredentialRequestRow
-) -> tuple[CredentialRequestRow, ConnectionRow | None] | None:
-    """Spend the card, and find the connection it is for. None when the card is no longer
-    usable."""
-    async with runtime.sessionmaker.begin() as session:
-        consumed = await credential_requests.consume_credential_request(
-            session, token=row.token, now=datetime.now(UTC)
-        )
-        if consumed is None:
-            return None
-        if consumed.connection_id is None:
-            return consumed, None
-        return consumed, await store.get_connection(
-            session, tenant_id=consumed.tenant_id, connection_id=consumed.connection_id
-        )
-
-
-async def _refused(
-    interaction: discord.Interaction, runtime: DiscordRuntime, row: CredentialRequestRow, text: str
-) -> None:
-    async with runtime.sessionmaker.begin() as session:
-        await credential_requests.set_credential_request_outcome(
-            session, token=row.token, outcome="policy_refused"
-        )
-    await edit_posted_card(
-        interaction.client, row=row, state="refused", refusal="connection_refused"
-    )
-    await _say(interaction, text)
-
-
 class ConnectionKeyModal(discord.ui.Modal):
-    """The shared key of one connection, typed by the person who asked for the form.
-
-    Submitting spends the card, then sets the key as whoever submits, so a person who has
-    stopped managing the connection since is refused. The key is never logged or echoed.
-    """
+    """The shared key of one server, typed by the person who asked for the form."""
 
     def __init__(self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow) -> None:
         super().__init__(title=f"Shared key for {request_row.target}"[:45])
@@ -114,100 +71,48 @@ class ConnectionKeyModal(discord.ui.Modal):
         self.add_item(key_label)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True)
-        if not is_credential_interaction_valid(interaction, self._row):
-            await _say(interaction, NO_LONGER_VALID_MESSAGE)
-            return
-        value = str(self.key_input.value or "").strip()
-        if not value:
-            await _say(interaction, "The key cannot be empty. Try again.")
-            return
-        if len(value.encode()) > MAX_SECRET_VALUE_BYTES:
-            await _say(
-                interaction, f"That key is too long. The most is {MAX_SECRET_VALUE_BYTES} bytes."
-            )
-            return
-        deps = self._runtime.connections
-        if deps is None:
-            await _say(interaction, _UNAVAILABLE)
-            return
-        try:
-            actor = await _presser(interaction, self._runtime, self._row)
-            spent = await _spend(self._runtime, self._row)
-            if spent is None:
-                await _say(interaction, NO_LONGER_VALID_MESSAGE)
-                return
-            row, conn = spent
-            if conn is None:
-                await _refused(interaction, self._runtime, row, _GONE)
-                return
-            outcome = await keys.set_key(deps.changes, actor, conn.id, value)
-        except Exception as err:
-            # Class name only: the exception may carry the submitted key.
-            _log.warning("connection_forms.key_failed", err_type=type(err).__name__)
-            await _say(interaction, _FAILED)
-            return
-        if isinstance(outcome, Refused):
-            await _refused(interaction, self._runtime, row, outcome.text)
-            return
-        async with self._runtime.sessionmaker.begin() as session:
-            await credential_requests.set_credential_request_outcome(
-                session, token=row.token, outcome="applied"
-            )
-        _log.info("connection_forms.key_saved", connection_id=str(conn.id))
-        await edit_posted_card(
-            interaction.client,
-            row=row,
-            state="applied",
-            outcome=ConfigurationChange(
-                target_name=row.target_name or "Daimon",
-                kind="connection_key",
-                availability="saved",
-                detail=conn.name,
-            ),
-        )
+        await _answer(interaction, self._runtime, self._row, key=str(self.key_input.value or ""))
 
 
-async def start_sign_in_from_click(
+async def press_connection_card(
     interaction: discord.Interaction, *, runtime: DiscordRuntime, row: CredentialRequestRow
 ) -> None:
-    """Answer the press with the presser's own sign-in link, shown to them alone."""
+    """The press on a connection's card."""
+    if connect.wants_key(row):
+        await interaction.response.send_modal(ConnectionKeyModal(runtime=runtime, request_row=row))
+        return
+    await _answer(interaction, runtime, row)
+
+
+async def _answer(
+    interaction: discord.Interaction,
+    runtime: DiscordRuntime,
+    row: CredentialRequestRow,
+    *,
+    key: str | None = None,
+) -> None:
     await interaction.response.defer(ephemeral=True, thinking=True)
     if not is_credential_interaction_valid(interaction, row):
         await _say(interaction, NO_LONGER_VALID_MESSAGE)
         return
-    deps = runtime.connections
-    if deps is None:
+    if (deps := runtime.connections) is None:
         await _say(interaction, _UNAVAILABLE)
         return
     try:
         actor = await _presser(interaction, runtime, row)
-        spent = await _spend(runtime, row)
-        if spent is None:
-            await _say(interaction, NO_LONGER_VALID_MESSAGE)
-            return
-        consumed, conn = spent
-        if conn is None:
-            await _refused(interaction, runtime, consumed, _GONE)
-            return
-        link = await calls.start_sign_in(deps, actor, conn.id, agent_id=consumed.target_ma_agent_id)
+        step = await connect.press(deps, actor, row.token, key=key)
     except Exception as err:
-        _log.warning("connection_forms.sign_in_failed", err_type=type(err).__name__)
+        # Class name only: the exception may carry the submitted key.
+        _log.warning("connection_forms.press_failed", err_type=type(err).__name__)
         await _say(interaction, _FAILED)
         return
-    if not isinstance(link, str):
-        await _refused(interaction, runtime, consumed, link.text)
-        return
-    await edit_posted_card(
-        interaction.client,
-        row=consumed,
-        state="received",
-        saving_notice="Your sign-in link was sent to you privately.",
-    )
-    _log.info("connection_forms.sign_in_started", connection_id=str(conn.id))
-    await interaction.followup.send(
-        view=build_invite_card(
-            f"Sign in to {conn.name}. This link is yours alone and works for ten minutes.", link
-        ),
-        ephemeral=True,
-    )
+    if step.row is not None:
+        await edit_posted_card(interaction.client, row=step.row, state=step.state)
+    if step.link is not None:
+        text = f"Sign in to {row.target}. This link is yours alone and works for ten minutes."
+        await interaction.followup.send(view=build_invite_card(text, step.link), ephemeral=True)
+    elif step.text:
+        await _say(interaction, step.text)
+    else:
+        with suppress(discord.HTTPException):
+            await interaction.delete_original_response()

@@ -1150,7 +1150,6 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "connection_requests": "connection_requests",
         "connection_shares": "connection_shares",
         "connection_consents": "connection_consents",
-        "connection_agent_people": "connection_agent_people",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1241,6 +1240,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "accounts.id FKs; workflows.erase_for_account",
         ),
         "company_data_calls": "account_id FK -> accounts.id, SET NULL: usage counts keep the row",
+        "connection_run_asks": "account_id FK -> accounts.id, SET NULL: a task and a connection id",
         "company_data_changes": "account_id FK -> accounts.id",
         "ops_events": "account_id FK -> accounts.id; ops_events.delete_for_account",
         "gemini_records": "account_id with no FK; gemini.delete_records_for_account",
@@ -1455,7 +1455,6 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "connections",
             "connection_tools",
             "connection_skills",
-            "connection_agents",
         }
     )
     assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"

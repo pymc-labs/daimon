@@ -6,12 +6,16 @@ import uuid
 
 import pytest
 from daimon.core.connections.model import Reach
-from daimon.core.connections.review import digest, note_listing, offered, one_per_name
+from daimon.core.connections.review import (
+    digest,
+    note_listing,
+    offered,
+    one_per_name,
+    waiting,
+)
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
-from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connections import ConnectionRow
-from daimon.core.stores.domain import Role
+from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -71,52 +75,6 @@ async def test_tools_waiting_on_a_shared_connection_are_one_request_for_an_admin
     assert await requests.count_pending(db_session, tenant_id=tenant.id) == 1, "a new tool does"
 
 
-@pytest.mark.parametrize(
-    ("giver", "first"),
-    [("admin", False), ("member", True), ("request", True)],
-)
-async def test_tools_waiting_on_a_given_connection_are_one_request_too(
-    db_session: AsyncSession, giver: str, first: bool
-) -> None:
-    """An admin who gives it has its list in front of them; a reworded tool asks either way."""
-    tenant = await make_tenant(db_session)
-    conn = await _connection(db_session, tenant.id, "given")
-    ids = {"tenant_id": tenant.id, "connection_id": conn.id}
-    by = await make_account(db_session, tenant=tenant)
-    if giver != "member":
-        await set_role(db_session, by.id, Role.ADMIN)
-
-    async def asked() -> list[tuple[str, dict[str, object]]]:
-        open_ = await requests.list_open(db_session, tenant_id=tenant.id)
-        return [(r.kind, r.payload) for r in open_]
-
-    if giver == "request":
-        wanted = await requests.open_request(
-            db_session, **ids, kind="agent", agent_id="agent_1", payload={"tools": {}},
-            requested_by=by.id,
-        )  # fmt: skip
-        await note_listing(db_session, conn, [_tool("a")])
-        assert await asked() == [("agent", {"tools": {}})], "no second card beside the giving's"
-        await requests.decide_request(
-            db_session, tenant_id=tenant.id, request_id=wanted.id, state="approved", by=by.id,
-            now=NOW,
-        )  # fmt: skip
-    await store.give_agent(db_session, **ids, agent_id="agent_1", name="given", given_by=by.id)
-
-    await note_listing(db_session, conn, [_tool("b")])
-    waits = {digest(_tool(n)): n for n in ("ab" if giver == "request" else "b")}
-    assert await asked() == ([("tools", {"tools": waits})] if first else [])
-
-    await store.set_tool(
-        db_session, **ids, name="b", state="approved", kind="read", by=by.id, now=NOW
-    )
-    conn = await store.get_connection(db_session, **ids)
-    assert conn is not None
-    await note_listing(db_session, conn, [reworded := {**_tool("b"), "description": "new"}])
-    waits = {k: n for k, n in waits.items() if n != "b"} | {digest(reworded): "b"}
-    assert await asked() == [("tools", {"tools": waits})]
-
-
 async def test_each_wording_of_a_tool_is_reviewed_once_and_stays_offered_once_approved(
     db_session: AsyncSession,
 ) -> None:
@@ -138,7 +96,7 @@ async def test_each_wording_of_a_tool_is_reviewed_once_and_stays_offered_once_ap
     assert asked.payload == {"tools": {digest(ana): "a", digest(ben): "a"}}, "one request"
     for wording in (ana, ben):
         await store.set_tool(
-            db_session, **ids, name="a", state="approved", kind="read", by=admin.id, now=NOW,
+            db_session, **ids, name="a", level="full", by=admin.id, now=NOW,
             digest=digest(wording),
         )  # fmt: skip
     await requests.decide_request(
@@ -150,12 +108,68 @@ async def test_each_wording_of_a_tool_is_reviewed_once_and_stays_offered_once_ap
     assert await note_listing(db_session, conn, [cy]) == ["a"], "a new wording waits"
     rows = await store.list_tools(db_session, **ids)
     reach = Reach(conn, tester=False)
-    assert [t.description for w in (ana, ben, cy) for t in offered(reach, [w], rows)] == [
+    assert [
+        t.description for w in (ana, ben, cy) for t in offered(reach, [w], rows, app=False)
+    ] == [
         "Search A's files",
         "Search B's files",
     ], "both approved wordings stay offered; the new one is offered to nobody"
     (again,) = await requests.list_open(db_session, tenant_id=tenant.id)
     assert again.payload == {"tools": {digest(cy): "a"}}, "the new wording opens one request"
+
+
+@pytest.mark.parametrize(
+    ("was", "level", "now", "proposed"),
+    [
+        (True, "ask", True, "ask"),
+        (True, "full", False, "ask"),
+        (True, "ask", False, "ask"),
+        (False, "full", False, "full"),
+        (False, "full", True, "full"),
+        (False, "ask", True, "ask"),
+    ],
+)
+async def test_a_reworded_tool_waits_again_with_the_level_it_had(
+    db_session: AsyncSession, was: bool, level: Level, now: bool, proposed: Level
+) -> None:
+    """`was` and `now` say whether the server marks the tool as a read. A tool that turns from a
+    read into a change waits again though its words stay the same, and never keeps full access
+    without an admin."""
+    tenant = await make_tenant(db_session)
+    admin = await make_account(db_session, tenant=tenant)
+    conn = await _connection(db_session, tenant.id, "worded")
+    ids = {"tenant_id": tenant.id, "connection_id": conn.id}
+
+    def tool(reads: bool, text: str) -> dict[str, JsonValue]:
+        return {**_tool("page"), "description": text, "annotations": {"readOnlyHint": reads}}
+
+    first = tool(was, "d")
+    second = tool(now, "other words" if was == now else "d")
+    await note_listing(db_session, conn, [first])
+    await store.set_tool(db_session, **ids, name="page", level=level, by=admin.id, now=NOW)
+
+    assert await note_listing(db_session, conn, [second]) == ["page"], "it waits"
+    rows = await store.list_tools(db_session, **ids)
+    assert offered(Reach(conn, tester=False), [second], rows, app=False) == [], "nobody has it"
+    assert [(t.kind, t.level) for t in waiting(rows)] == [("read" if now else "change", proposed)]
+
+
+async def test_a_tool_with_no_access_keeps_none_however_it_is_worded(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    admin = await make_account(db_session, tenant=tenant)
+    conn = await _connection(db_session, tenant.id, "worded")
+    ids = {"tenant_id": tenant.id, "connection_id": conn.id}
+    other = {**_tool("a"), "description": "other"}
+    await note_listing(db_session, conn, [_tool("a")])
+    await store.set_tool(db_session, **ids, name="a", level="none", by=admin.id, now=NOW)
+
+    assert await note_listing(db_session, conn, [other]) == [], "nothing waits for an admin"
+    rows = await store.list_tools(db_session, **ids)
+    assert {row.level for row in rows} == {"none"} and len(rows) == 2
+    for tester in (False, True):
+        assert offered(Reach(conn, tester=tester), [other], rows, app=True) == []
 
 
 async def test_a_listing_that_repeats_a_name_is_noted_once_and_offers_one_tool(

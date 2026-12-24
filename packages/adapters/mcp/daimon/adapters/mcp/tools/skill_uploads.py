@@ -52,6 +52,7 @@ from daimon.adapters.mcp.tools._words import admin_noun, setup_instruction
 from daimon.adapters.mcp.tools.agents import (
     _system_agent_rejection,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools.connection_use import copy_connection_skill
 from daimon.adapters.mcp.tools.github_connect import (
     _github_connect_impl,  # pyright: ignore[reportPrivateUsage]
 )
@@ -69,6 +70,7 @@ from daimon.adapters.mcp.tools.slack._leak_policy import get_destination, is_dm_
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names
+from daimon.core.agent_servers import reached_by
 from daimon.core.config import SignedIdentityServer
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
@@ -485,14 +487,23 @@ async def _load_mcp_skill(
     server: str,
     skill: str,
 ) -> tuple[SkillBundle, str]:
-    """The skill `server` (one of the agent's MCP servers) serves, checked, and its origin.
+    """The skill `server` serves, checked, and its origin. `server` is one of the agent's own, or
+    a connection of the asker.
 
     A relay server gets the relay's signed identity for the person asking: the
     agent, the workspace, the person and, from a chat turn, the channel.
     """
     url = next((s.url for s in agent.mcp_servers if s.name == server), None)
     if url is None:
-        raise ToolError(f"'{agent_name}' has no connection named '{server}'.")
+        reached = await reached_by(
+            runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
+        )
+        if all(held.name != server for held in reached):
+            raise ToolError(f"'{agent_name}' has no connection named '{server}'.")
+        copied = await copy_connection_skill(
+            runtime, auth, agent_id=agent.id, connection=server, skill=skill
+        )
+        return await asyncio.to_thread(bundle_from_files, copied.files), copied.origin(server)
     ledger_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id)
     credentials = (
         await resolve_agent_mcp_credentials(

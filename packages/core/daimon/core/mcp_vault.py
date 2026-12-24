@@ -104,6 +104,8 @@ def shared_vault_name(owner: uuid.UUID, agent_id: uuid.UUID) -> str:
 HOLD_METADATA_KEY = "daimon_chat_hold"
 #: Credential metadata key that records the seals a credential signs (`SEAL_CLAIM`).
 SEAL_METADATA_KEY = "daimon_chat_seals"
+#: Credential metadata key that marks an isolated agent's credential (`ISOLATED_CLAIM`).
+ISOLATED_METADATA_KEY: Final = "daimon_chat_isolated"
 DOOR_METADATA_KEY: Final = "daimon_door"
 _SESSION_RECEIVER = "daimon_receiver_name"
 _MANAGED_CHAT_METADATA: Final = frozenset(
@@ -111,6 +113,7 @@ _MANAGED_CHAT_METADATA: Final = frozenset(
         "daimon_chat_context",
         HOLD_METADATA_KEY,
         SEAL_METADATA_KEY,
+        ISOLATED_METADATA_KEY,
         "daimon_chat_session",
         "daimon_session_kind",
         _SESSION_RECEIVER,
@@ -267,12 +270,13 @@ async def chat_mcp_credential(
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     seal_ids: Collection[str] = (),
+    isolated: bool = False,
 ) -> dict[str, Any]:
     """Build one vault payload and register its individually revocable JWT.
 
-    A ``hold`` or ``relay`` binding, or the ``seal_ids`` of an unattended run that
-    reads inside its room, is signed into the JWT and recorded in the
-    credential's metadata, where a refresh finds it again.
+    A ``hold`` or ``relay`` binding, the ``seal_ids`` of an unattended run that
+    reads inside its room, or an agent's ``isolated`` mark is signed into the JWT and
+    recorded in the credential's metadata, where a refresh finds it again.
     """
     execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
     token, jti, expires_at = await mint_chat_mcp_token(
@@ -289,6 +293,7 @@ async def chat_mcp_credential(
         hold=hold,
         relay=relay,
         seal_ids=seal_ids,
+        isolated=isolated,
     )
     metadata = {
         "daimon_chat_identity": str(agent_id),
@@ -310,6 +315,8 @@ async def chat_mcp_credential(
         metadata[HOLD_METADATA_KEY] = hold_metadata_value(hold)
     if seal_ids:
         metadata[SEAL_METADATA_KEY] = format_seal_ids(seal_ids)
+    if isolated:
+        metadata[ISOLATED_METADATA_KEY] = "true"
     if relay is not None:
         metadata[RELAY_METADATA_KEY] = "true"
         metadata[RELAY_AGENT_NAME_METADATA_KEY] = relay.agent_name
@@ -518,6 +525,7 @@ async def _refresh_chat_credential_locked(
             routine_execution=execution,
             hold=hold,
             seal_ids=seal_ids,
+            isolated=ISOLATED_METADATA_KEY in metadata,
         )
         # A running session can observe the provider write before its response
         # returns. Commit first, then re-lock and re-read so another refresh or
@@ -785,6 +793,7 @@ async def _ensure_agent_mcp_vault_locked(
     session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
+    isolated: bool = False,
     scope: Scope,
     initialize: bool = True,
 ) -> str:
@@ -830,6 +839,7 @@ async def _ensure_agent_mcp_vault_locked(
         session_kind=session_kind,
         hold=hold,
         seal_ids=seal_ids,
+        isolated=isolated,
     )
     await store_credential(client, vault.id, payload, scope=scope)
     return vault.id
@@ -1375,6 +1385,7 @@ async def ensure_agent_mcp_vault(
     session_kind: SessionKind | None = None,
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
+    isolated: bool = False,
     scope: Scope | None = None,
     initialize: bool = True,
 ) -> str:
@@ -1385,7 +1396,8 @@ async def ensure_agent_mcp_vault(
     room and no other limited one. Pass them with ``chat_session_id`` only: the
     session's own vault carries them, and the ordinary vault never does. A refresh
     of a mounted session credential keeps them (`SEAL_METADATA_KEY`). A ``hold``
-    outranks them: pass one or the other.
+    outranks them: pass one or the other. ``isolated`` signs `ISOLATED_CLAIM` the same
+    way, on a new session's own vault only.
 
     `chat_session_id` selects an isolated identity vault and signed session grant.
     Its URL has a distinct session selector; personal OAuth stays in the shared
@@ -1456,6 +1468,7 @@ async def ensure_agent_mcp_vault(
             session_kind=session_kind,
             hold=hold,
             seal_ids=seal_ids,
+            isolated=isolated,
             scope=scope,
             initialize=initialize,
         )

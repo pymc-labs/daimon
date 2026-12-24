@@ -13,6 +13,7 @@ from uuid import UUID
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import build_agent_ref
 from daimon.core.call_place import of_turn
 from daimon.core.caller_proof import (
@@ -25,7 +26,14 @@ from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission
-from daimon.core.door_approval import REFUSE_WRITE_RETRY, WRITE_CHECK_FIRST, Decision, run_id
+from daimon.core.dm_access import source_is_sealed
+from daimon.core.door_approval import (
+    NO_COMPANY_EMAIL,
+    REFUSE_WRITE_RETRY,
+    WRITE_CHECK_FIRST,
+    Decision,
+    run_id,
+)
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.door_comparison import (
     installed_door_registration,
@@ -84,7 +92,6 @@ from daimon.core.door_write_face import (
     Facts,
     PrivateApproval,
     Refusal,
-    Requester,
     ThreadApproval,
     render_stored_approval,
     render_write_face,
@@ -95,6 +102,7 @@ from daimon.core.mcp_auth import (
     confirm_door_token_in,
     session_door_facts,
 )
+from daimon.core.permissions import facts_missing
 from daimon.core.place_decision import Operation
 from daimon.core.session_snapshot import SessionSnapshot, canonical_json
 from daimon.core.signed_evidence import (
@@ -117,7 +125,6 @@ from daimon.core.stores.domain import (
     ProofSource,
     WriteProofRow,
 )
-from daimon.core.stores.platform_names import KnownName, get_user_names
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import CardWrite, Document, JsonValue, digest
@@ -151,16 +158,10 @@ class IssuedApproval:
     hold_until: datetime | None = None
 
 
-#: Private writes stay shut until the offer ships. Issue, claim and the relay all read this,
-#: so a session that already holds the tools gets a refusal and no row.
-PRIVATE_WRITES_OPEN: bool = False
-
-
 #: Build the audience document of the confirmed evidence around the approved card.
 type WriteDocument = Callable[[CardWrite], Document]
 
 
-NO_COMPANY_EMAIL: Final = "unverified_company_email"
 _SAID: Final = {
     "unavailable": REFUSE_WRITE_RETRY,
     NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
@@ -173,6 +174,9 @@ class WriteAuthorityRefused(Exception):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(reason)
+
+
+WRITE_EXECUTION_REFUSALS = (ExecutionRefused, WriteAuthorityRefused)
 
 
 def _refuse(reason: str, message: str | None = None) -> Refusal:
@@ -300,31 +304,6 @@ def write_subject(
     )
 
 
-def _showable_facts(
-    name: KnownName,
-    *,
-    author_id: str,
-    server: DoorServer,
-    tool: str,
-    arguments: ExactArguments,
-    expires_at: int,
-    private: bool,
-) -> Facts | None:
-    for label in (name.display_name, name.handle):
-        if label:
-            facts = Facts(Requester(author_id, label), "pending", expires_at)
-            face = render_write_face(
-                server=server,
-                tool=tool,
-                arguments=arguments.ordered,
-                facts=facts,
-                private=private,
-            )
-            if not isinstance(face, Refusal):
-                return facts
-    return None
-
-
 async def issue_approval(
     sessions: Sessions,
     *,
@@ -338,13 +317,12 @@ async def issue_approval(
     registration: DoorRegistration,
     call: ToolCall,
     turn_ends_at: float,
-    requester: KnownName | None = None,
 ) -> IssuedApproval | Refusal:
     """Return a first card only after the pending row's commit is acknowledged.
 
     Pass the base receiver registration, as for a signed read. The proof
     records the shared relay address from the session's installed binding.
-    Pass the turn's end on the event loop clock and the asker's current name.
+    Pass the turn's end on the event loop clock.
     """
     loop = asyncio.get_running_loop()
     if not isfinite(turn_ends_at):
@@ -367,13 +345,12 @@ async def issue_approval(
                 registration=registration,
                 call=call,
                 turn_ends_at=turn_ends_at,
-                requester=requester,
                 deadline=deadline,
             )
             if isinstance(result, IssuedApproval) and turn_ends_at <= loop.time():
                 raise ExecutionRefused("expired")
             return result
-    except (ExecutionRefused, ReadRefused, AdmissionDenied, WriteAuthorityRefused) as refused:
+    except (*WRITE_EXECUTION_REFUSALS, ReadRefused, AdmissionDenied) as refused:
         return _refuse("expired" if turn_ends_at <= loop.time() else refused.reason)
     except TimeoutError:
         return _refuse("expired" if turn_ends_at <= loop.time() else "unavailable")
@@ -398,7 +375,6 @@ async def _issue(
     registration: DoorRegistration,
     call: ToolCall,
     turn_ends_at: float,
-    requester: KnownName | None,
     deadline: float,
 ) -> IssuedApproval | Refusal:
     tool = call.tool_name
@@ -440,29 +416,11 @@ async def _issue(
         execution = target.subject.evidence.execution
         author_id = pin.stamp.author_id
         expires_at = int(execution.recovery_deadline.timestamp())
-        display = _showable_facts(
-            requester or KnownName(),
-            author_id=author_id,
-            server=server,
-            tool=tool,
-            arguments=arguments,
-            expires_at=expires_at,
-            private=p.private,
+        facts = Facts(author_id, "pending", expires_at)
+        face = render_write_face(
+            server=server, tool=tool, arguments=arguments.ordered, facts=facts, private=p.private
         )
-        if display is None:
-            names = await get_user_names(
-                db, tenant_id=p.tenant_id, platform="discord", user_ids=(author_id,)
-            )
-            display = _showable_facts(
-                names.get(author_id, KnownName()),
-                author_id=author_id,
-                server=server,
-                tool=tool,
-                arguments=arguments,
-                expires_at=expires_at,
-                private=p.private,
-            )
-    if display is None:
+    if isinstance(face, Refusal):
         return _refuse("card_unshowable")
 
     observe, confirm = await write_comparison(
@@ -520,7 +478,7 @@ async def _issue(
 
     # A lost commit acknowledgement can leave a pending row counting against the request
     # until it expires.
-    approval = render_stored_approval(row, server=server, facts=display)
+    approval = render_stored_approval(row, server=server, facts=facts)
     if isinstance(approval, Refusal):
         return _refuse("card_unshowable")
 
@@ -551,9 +509,8 @@ async def _issue(
                 observe=observe,
                 confirm=confirm,
             )
-        except (ReadRefused, AdmissionDenied, WriteAuthorityRefused) as refused:
-            log.info("door.approval_refused", reason=refused.reason)
-            raise ExecutionRefused("changed") from refused
+        except (ReadRefused, AdmissionDenied) as refused:
+            raise WriteAuthorityRefused(refused.reason) from refused
 
     hold_until = min(credential.expires_at, now + timedelta(seconds=turn_ends_at - sampled_at))
     return IssuedApproval(row, approval, apply_live, hold_until)
@@ -609,8 +566,6 @@ async def identify_write(
     guild_id = workspace.removeprefix("discord:")
     pin, original = await identify_read(db, facts=credential)
     p = pin.execution
-    if p.private and not PRIVATE_WRITES_OPEN:
-        raise WriteAuthorityRefused("policy_denied")
     if tool not in declared_door_choice(registration, server, private=p.private).writes:
         raise WriteAuthorityRefused("policy_denied")
     if p.agent_name not in server.agents:
@@ -897,10 +852,16 @@ async def _private_write_comparison(
         try:
             access = await load_access_policy(db, tenant_id=p.tenant_id, report_shadow=False)
         except AccessPolicyUnreadable as error:
-            raise WriteAuthorityRefused("policy_denied") from error
+            raise WriteAuthorityRefused("unavailable") from error
         reason = await live_private_access_refusal(
             db, settings, access, conversation=conversation, grant=grant, ma_agent_id=p.ma_agent_id
         )
+        if reason == "source_sealed" and facts_missing(access):
+            # Missing Discord facts close the source for now. Only a written
+            # rule can establish that it is sealed while those facts are absent.
+            authored = TenantAccessPolicy.model_validate(access.model_dump())
+            if not source_is_sealed(authored, conversation):
+                raise WriteAuthorityRefused("stale")
         if reason is not None:
             raise WriteAuthorityRefused(reason)
         read_pin = private_pin(current)

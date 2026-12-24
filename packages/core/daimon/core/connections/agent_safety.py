@@ -3,8 +3,7 @@ and what the approval card says.
 
 A connection reaches an agent through Daimon's own tools, so the session's rules see only
 `use_tool` or `make_change`. `inner_verdict` judges the tool behind them as a server attached
-to the agent under the connection's handle would be judged: the agent's own name for a server it
-was given, so its rules hold whatever the connection is called. `connection_card` is what the carded
+to the agent under the connection's key would be judged. `connection_card` is what the carded
 tools show: names and sign-ins come from the database, and where they cannot be read there is
 no card.
 """
@@ -18,7 +17,6 @@ from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.call_place import of_turn
 from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
 from daimon.core.connections.access import Sessions
@@ -29,24 +27,28 @@ from daimon.core.connections.agent_use import (
     AgentTurn,
     agent_use,
     pick,
-    turn_of,
+    turn_on_record,
 )
 from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
+from daimon.core.connections.standing import routine_yes
 from daimon.core.connections.words import USES
-from daimon.core.stores.connections import asks_for
-from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
+    WILDCARD_TOOL,
+    ResolvedAgentToolRule,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
+    ToolVerdict,
     decide_tool_call,
+    stricter_agent_tool_rule,
 )
 from daimon.core.turn.approvals import (
     ConnectionCardFor,
+    RuleLookup,
     agent_rule_lookup,
     channel_for_tool_rules,
     read_error_verdict,
@@ -63,45 +65,84 @@ _NAME_WIDTH: Final = 80
 
 def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn) -> Verdict:
     """Tool safety for the tools behind `use_tool` and `make_change` in this turn: the
-    operator's lists, the agent's and the channel's rules, read for each call, and what asks
-    first on the connection (`Reach.asks`). Whether the tool reads is what an admin approved,
-    never what its server says now."""
+    operator's lists and the agent's and the channel's rules, read for each call."""
 
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
-        place = turn.place
         call = ToolCall(
             tool_use_id="connection",
             server_name=reach.handle,
             tool_name=tool.name,
             input=dict(arguments),
         )
-        rule, unread = await rule_for(
-            policy,
-            call,
-            agent_rule_lookup(
-                sessions,
-                tenant_id=place.tenant_id,
-                agent_id=turn.agent_id,
-                server_urls={reach.handle: reach.connection.url},
-                channel_id=channel_for_tool_rules(
-                    platform=place.platform, channel_id=place.room_id, private_dm_id=None
-                ),
-            ),
-        )
-        decided = decide_tool_call(
-            policy,
-            call,
-            attended=place.attended,
-            agent_rule=rule,
-            annotations=ToolAnnotations(read_only_hint=tool.reads),
-        )
-        if unread:
-            decided = read_error_verdict(decided, attended=place.attended)
-        if decided.outcome == "allow" and asks_for(reach.asks, tool.name):
-            return "ask"
-        return decided.outcome
+        return (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
 
     return verdict
+
+
+async def connection_rule(
+    policy: ToolSafetyPolicy, call: ToolCall, lookup: RuleLookup
+) -> tuple[ResolvedAgentToolRule | None, bool]:
+    """The agent's rule for a connection's tool, the stricter of the tool's own and
+    `<name>/*`, whatever the two switches say, and whether one could not be read."""
+    rule, unread = await rule_for(policy, call, lookup, always=True)
+    every, every_unread = await rule_for(
+        policy, call.model_copy(update={"tool_name": WILDCARD_TOOL}), lookup, always=True
+    )
+    return stricter_agent_tool_rule(rule, every), unread or every_unread
+
+
+async def safety_of(
+    sessions: Sessions,
+    policy: ToolSafetyPolicy,
+    turn: AgentTurn,
+    reach: Reach,
+    call: ToolCall,
+    *,
+    reads: bool,
+) -> ToolVerdict:
+    """What `inner_verdict` finds for one call, with its reason. The agent's rule for the tool
+    and for `<name>/*` counts whatever the two switches say: with them off, only an "ask" or a
+    "deny" does, and the stricter of the rule and tool safety's own answer wins. Tool safety
+    judges a change as a read, as the tool's level already says whether a change asks first: only
+    a tool the operator lists or names as a write is tightened. The verdict's effect stays true."""
+    place = turn.place
+    lookup = agent_rule_lookup(
+        sessions,
+        tenant_id=place.tenant_id,
+        agent_id=turn.agent_id,
+        server_urls={reach.handle: reach.connection.url},
+        channel_id=channel_for_tool_rules(
+            platform=place.platform, channel_id=place.room_id, private_dm_id=None
+        ),
+    )
+    rule, unread = await connection_rule(policy, call, lookup)
+    decided = decide_tool_call(
+        policy,
+        call,
+        attended=place.attended,
+        agent_rule=rule,
+        annotations=ToolAnnotations(read_only_hint=True),
+    )
+    if not reads:
+        decided = decided.model_copy(update={"effect": "write"})
+    if unread:
+        return read_error_verdict(decided, attended=place.attended)
+    return _tightened(decided, rule, attended=place.attended)
+
+
+def _tightened(
+    decided: ToolVerdict, rule: ResolvedAgentToolRule | None, *, attended: bool
+) -> ToolVerdict:
+    """`decided`, or what an "ask" or "deny" rule makes of it; a stored "allow" never loosens."""
+    if rule is None or decided.outcome == "deny":
+        return decided
+    if rule.rule == "deny":
+        return ToolVerdict(outcome="deny", effect=decided.effect, reason="agent_rule_deny")
+    if rule.rule == "ask" and decided.outcome == "allow":
+        return ToolVerdict(
+            outcome="ask" if attended else "deny", effect=decided.effect, reason="agent_rule_ask"
+        )
+    return decided
 
 
 async def connection_card(
@@ -119,9 +160,13 @@ async def connection_card(
     now. A connection that cannot be used here is refused in the words its name alone gets, so
     no card names it."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
-        if turn.person is None:
+        if turn.person is None or not turn.asks:
             return Refused(YOUR_OWN)
-        return await manage_card(sessions, client, Actor(turn.person, admin), call)
+        return await manage_card(
+            sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
+        )
+    if call.tool_name == "use_my_connections" and call.input.get("routine"):
+        return await _routine_card(sessions, settings, turn, call)
     use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
     if isinstance(use, Refused):
         return use
@@ -131,8 +176,8 @@ async def connection_card(
         name = card_words(agent, limit=_NAME_WIDTH)
         return ConnectionCard(
             title=f"Let {name} use your connections in this conversation?",
-            note="It can look things up with your access until tomorrow. "
-            "Changes ask you each time.",
+            note="It can use your connections until tomorrow. "
+            "Tools an admin set to ask first ask you each time.",
             denied=f"{name} cannot use your connections here",
         )
     found = pick(use.usable, str(call.input.get("connection") or ""), missing=use.missing)
@@ -150,6 +195,29 @@ async def connection_card(
         note=USES[conn.sign_in],
         denied=f"{action} not completed",
         values=True,
+    )
+
+
+async def _routine_card(
+    sessions: Sessions, settings: Settings, turn: AgentTurn, call: ToolCall
+) -> ConnectionCard | Refused:
+    """The card that asks to let one routine use one connection of the person's."""
+    found = await routine_yes(
+        sessions,
+        settings,
+        turn,
+        connection=str(call.input.get("connection") or ""),
+        routine=str(call.input.get("routine")),
+        now=datetime.now(UTC),
+    )
+    if isinstance(found, Refused):
+        return found
+    routine = card_words(found.name, limit=_NAME_WIDTH)
+    conn = card_words(found.reach.connection.name, limit=_NAME_WIDTH)
+    return ConnectionCard(
+        title=f"Let {routine} use your {conn}?",
+        note=f"Its answers go to {found.where}.",
+        denied=f"{routine} cannot use your {conn}",
     )
 
 
@@ -171,13 +239,17 @@ def connection_card_lookup(
             return UNCHECKED
         now = datetime.now(UTC)
         async with sessions() as session:
-            origin = await get_live_origin(
-                session, origin_id=origin_id, tenant_id=tenant_id, platform=platform, now=now
+            found = await turn_on_record(
+                session,
+                origin_id=origin_id,
+                tenant_id=tenant_id,
+                platform=platform,
+                held=held,
+                now=now,
             )
-            if origin is None:
-                return UNCHECKED
-            place = of_turn(origin, person=origin.account_id, asker_user_id=None, held=held)
-            turn = await turn_of(session, origin, place, now=now)
+        if found is None:
+            return UNCHECKED
+        origin, turn = found
         card = await connection_card(
             sessions, settings, turn, origin.responder_name, call, client=client, admin=admin
         )
@@ -191,5 +263,7 @@ __all__ = [
     "TOO_LONG",
     "connection_card",
     "connection_card_lookup",
+    "connection_rule",
     "inner_verdict",
+    "safety_of",
 ]

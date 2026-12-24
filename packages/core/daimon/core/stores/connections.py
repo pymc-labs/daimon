@@ -1,7 +1,7 @@
 """Store for connections: outside servers of tools, skills and knowledge, reached through Daimon.
 
-A connection has shares (who reaches it, or an agent), the tools and skills it lists with
-their review state, and the agents it was given to. Every function runs in the caller's
+A connection has shares (who reaches it, or an agent) and the tools and skills it lists with
+their review state. Every function runs in the caller's
 session and transaction and takes the tenant, so one workspace never reads another's rows.
 
 The vocabularies here are the one definition: the rules that read these rows import them.
@@ -17,18 +17,16 @@ from typing import Any, Final, Literal, cast
 
 from daimon.core._models import (
     Connection,
-    ConnectionAgent,
     ConnectionShare,
     ConnectionSkill,
     ConnectionTool,
     Tenant,
 )
 from daimon.core.errors import StoreError
-from daimon.core.stores import connection_agent_people as people
-from daimon.core.stores import locked_batch_ids
-from daimon.core.stores.connection_requests import TELL_FOR, drop_for_agent
+from daimon.core.stores import connection_consents, locked_batch_ids
+from daimon.core.stores.connection_requests import TELL_FOR
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,16 +35,13 @@ TABLES: Final[tuple[str, ...]] = ("connection_shares",)
 """The modelled tables erasure covers here, for the privacy guard (`test_privacy`)."""
 
 SignIn = Literal["none", "key", "person", "signed"]
-Changes = Literal["reads", "ask", "allowed"]
 SkillsMode = Literal["review", "free"]
 ToolKind = Literal["read", "change"]
-ToolState = Literal["waiting", "approved", "off"]
+Level = Literal["none", "ask", "full"]
+"""What a tool may do: nothing, run after a person's yes, or run."""
 SkillState = Literal["waiting", "approved"]
 Audience = Literal["person", "everyone", "space"]
 ShareState = Literal["pending", "approved"]
-
-EVERY_TOOL: Final = "*"
-"""First in `ConnectionAgentRow.asks`: every tool asks but those named after it (`asks_for`)."""
 
 WORDINGS: Final = 8
 """The most wordings a tool keeps, so a server that words a tool anew each time cannot fill
@@ -55,10 +50,6 @@ the store."""
 
 class ConnectionTaken(StoreError):
     """The workspace already has a connection with this key."""
-
-
-class AgentNameTaken(StoreError):
-    """The agent already uses this name for another connection."""
 
 
 class ConnectionRow(BaseModel):
@@ -72,13 +63,14 @@ class ConnectionRow(BaseModel):
     sign_in: SignIn
     signed_server: str | None
     key_ciphertext: bytes | None = Field(repr=False)
-    changes: Changes
     skills: SkillsMode
     paused: bool
     reviewed: bool = False
+    outside: bool = False
+    answers_per_person: bool = False
+    kept_to_spaces: bool = False
+    withdrawn: bool = False
     added_by: uuid.UUID | None
-    for_agents: bool = False
-    approve_until: datetime | None = None
     created_at: datetime
 
 
@@ -109,9 +101,8 @@ class ConnectionToolRow(BaseModel):
     connection_id: uuid.UUID
     name: str
     digest: str
-    suggested: ToolKind
-    kind: ToolKind | None
-    state: ToolState
+    kind: ToolKind
+    level: Level | None
     snapshot: dict[str, Any]
     reviewed_by: uuid.UUID | None
     reviewed_at: datetime | None
@@ -130,51 +121,13 @@ class ConnectionSkillRow(BaseModel):
     noted_at: datetime
 
 
-class ConnectionAgentRow(BaseModel):
-    """A connection an agent was given. `name` is what the agent calls it, `outside` whether it
-    may be used where people from outside read. Of two with one name, `own_first` is for whoever
-    lets the agent use their own sign-in to it, the other for everyone else (`answering`)."""
-
-    model_config = ConfigDict(from_attributes=True, frozen=True)
-
-    tenant_id: uuid.UUID
-    connection_id: uuid.UUID
-    agent_id: str
-    name: str
-    outside: bool = False
-    own_first: bool = False
-    asks: tuple[str, ...] = ()
-    given_by: uuid.UUID | None
-    given_at: datetime
-
-
-def asks_for(asks: Sequence[str], tool: str) -> bool:
-    """Whether `tool` asks before each call, by `ConnectionAgentRow.asks`."""
-    if EVERY_TOOL in asks[:1]:
-        return tool not in asks[1:]
-    return tool in asks
-
-
-def answering(
-    held: Sequence[tuple[ConnectionRow, ConnectionAgentRow]], signed_in: Collection[uuid.UUID] = ()
-) -> list[tuple[ConnectionRow, ConnectionAgentRow]]:
-    """One connection for each name the agent has: the `own_first` one where whoever the agent
-    works for signed in to it (`signed_in`) or there is no other, else the other. The one place
-    that decides it."""
-    chosen: dict[str, tuple[ConnectionRow, ConnectionAgentRow]] = {}
-    for conn, row in sorted(held, key=lambda pair: pair[1].own_first):
-        if row.name not in chosen or conn.id in signed_in:
-            chosen[row.name] = (conn, row)
-    return [chosen[name] for name in sorted(chosen)]
-
-
 @dataclass(frozen=True)
 class ToolNote:
     """A tool as the server lists it now: what `note_tools` compares and stores."""
 
     name: str
     digest: str
-    suggested: ToolKind
+    kind: ToolKind
     snapshot: dict[str, Any]
 
 
@@ -200,15 +153,11 @@ async def create_connection(
     url: str,
     sign_in: SignIn,
     signed_server: str | None,
-    changes: Changes = "reads",
     skills: SkillsMode = "review",
     added_by: uuid.UUID | None,
-    for_agents: bool = False,
-    approve_until: datetime | None = None,
 ) -> ConnectionRow:
     """Add a connection. Raises `ConnectionTaken` when the key is in use; an address may have
-    any number of connections. `for_agents` and `approve_until` are the move's
-    (`connections.move`)."""
+    any number of connections."""
     orm = Connection(
         tenant_id=tenant_id,
         key=key,
@@ -216,11 +165,8 @@ async def create_connection(
         url=url,
         sign_in=sign_in,
         signed_server=signed_server,
-        changes=changes,
         skills=skills,
         added_by=added_by,
-        for_agents=for_agents,
-        approve_until=approve_until,
     )
     try:
         async with session.begin_nested():
@@ -283,6 +229,58 @@ async def _update_connection(
     return _changed(result)
 
 
+async def rename_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, key: str
+) -> bool:
+    """Give the connection another key: the operator's settings need the one it has."""
+    return await _update_connection(session, tenant_id, connection_id, key=key)
+
+
+async def upsert_signed(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    server: str,
+    url: str,
+    answers_per_person: bool,
+    kept_to_spaces: bool,
+) -> None:
+    """The connection of an operator's `server`, which nobody added: made, or put back as the
+    settings say. What admins decided about it stays."""
+    says = {
+        "url": url,
+        "answers_per_person": answers_per_person,
+        "kept_to_spaces": kept_to_spaces,
+        "withdrawn": False,
+    }
+    await session.execute(
+        insert(Connection)
+        .values(
+            tenant_id=tenant_id, key=server, name=server, sign_in="signed", signed_server=server,
+            **says,
+        )
+        .on_conflict_do_update(constraint="uq_connections_signed_server", set_=says)
+    )  # fmt: skip
+
+
+async def withdraw_signed(session: AsyncSession, *, declared: Collection[tuple[str, str]]) -> int:
+    """Withdraw each signed connection, in every workspace, whose server is not `declared` for
+    it: pairs of a workspace (`<platform>:<its id there>`) and a server. Returns how many."""
+    result = await session.execute(
+        update(Connection)
+        .where(
+            Connection.sign_in == "signed",
+            Connection.withdrawn.is_(False),
+            Connection.tenant_id == Tenant.id,
+            tuple_(Tenant.platform + ":" + Tenant.external_id, Connection.signed_server).not_in(
+                declared
+            ),
+        )
+        .values(withdrawn=True)
+    )
+    return cast(CursorResult[Any], result).rowcount
+
+
 async def set_key(
     session: AsyncSession,
     *,
@@ -292,33 +290,6 @@ async def set_key(
 ) -> bool:
     """Store the connection's key, already encrypted (`encrypt_token`); None removes it."""
     return await _update_connection(session, tenant_id, connection_id, key_ciphertext=ciphertext)
-
-
-async def set_sign_in(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, sign_in: SignIn
-) -> bool:
-    return await _update_connection(session, tenant_id, connection_id, sign_in=sign_in)
-
-
-async def end_approve_until(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
-) -> datetime | None:
-    """Take a moved connection's `approve_until`, so one listing alone is approved by it. None
-    when another took it."""
-    until = await session.scalar(
-        select(Connection.approve_until)
-        .where(Connection.tenant_id == tenant_id, Connection.id == connection_id)
-        .with_for_update()
-    )
-    if until is not None:
-        await _update_connection(session, tenant_id, connection_id, approve_until=None)
-    return until
-
-
-async def set_changes(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, changes: Changes
-) -> bool:
-    return await _update_connection(session, tenant_id, connection_id, changes=changes)
 
 
 async def set_skills_mode(
@@ -331,6 +302,17 @@ async def set_paused(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, paused: bool
 ) -> bool:
     return await _update_connection(session, tenant_id, connection_id, paused=paused)
+
+
+async def set_outside(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, outside: bool
+) -> bool:
+    """Let people from outside the team use the connection (or not). Checks nothing: the
+    admin's request does, and the move writes it for less. Off ends the channel yeses with no
+    person."""
+    if not outside:
+        await connection_consents.end_for_outside(session, connection_id=connection_id)
+    return await _update_connection(session, tenant_id, connection_id, outside=outside)
 
 
 async def mark_reviewed(
@@ -423,12 +405,36 @@ async def approve_share(
 
 
 async def drop_share(session: AsyncSession, *, tenant_id: uuid.UUID, share_id: uuid.UUID) -> bool:
-    result = await session.execute(
-        delete(ConnectionShare).where(
-            ConnectionShare.tenant_id == tenant_id, ConnectionShare.id == share_id
+    """Delete a share. The yeses it let people give end with it, and the outside switch of a
+    connection with no share to everyone is off."""
+    dropped = (
+        await session.execute(
+            delete(ConnectionShare)
+            .where(ConnectionShare.tenant_id == tenant_id, ConnectionShare.id == share_id)
+            .returning(
+                ConnectionShare.connection_id,
+                ConnectionShare.audience,
+                ConnectionShare.person_id,
+                ConnectionShare.state,
+            )
         )
-    )
-    return _changed(result)
+    ).first()
+    if dropped is None:
+        return False
+    connection_id, audience, person_id, state = dropped
+    if connection_id is not None and state == "approved":
+        await connection_consents.end_for_share(
+            session,
+            tenant_id=tenant_id,
+            connection_id=connection_id,
+            audience=audience,
+            person_id=person_id,
+        )
+        if audience == "everyone":
+            await set_outside(
+                session, tenant_id=tenant_id, connection_id=connection_id, outside=False
+            )
+    return True
 
 
 async def list_shares(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[ShareRow]:
@@ -511,8 +517,8 @@ async def note_tools(
     listed: Sequence[ToolNote],
 ) -> list[str]:
     """Record what the server lists now. Each wording (digest) of a tool is kept apart and
-    reviewed once: a new one waits, or is off where an admin turned the tool off, and takes
-    the tool's kind; one already kept stays as it is, so another person's wording never takes
+    reviewed once: a new one waits, or has no access where an admin gave the tool none; one
+    already kept stays as it is, so another person's wording never takes
     an approved one away. Returns the names with a new waiting wording. A tool keeps at most
     `WORDINGS` wordings: past that the oldest go, waiting ones first. A tool the server no
     longer lists keeps its rows."""
@@ -525,8 +531,8 @@ async def note_tools(
     for row in rows:
         by_name.setdefault(row.name, []).append(row)
 
-    def state(name: str) -> ToolState:
-        return "off" if any(r.state == "off" for r in by_name.get(name, ())) else "waiting"
+    def level(name: str) -> Level | None:
+        return "none" if any(r.level == "none" for r in by_name.get(name, ())) else None
 
     stmt = (
         insert(ConnectionTool)
@@ -537,20 +543,19 @@ async def note_tools(
                     "connection_id": connection_id,
                     "name": tool.name,
                     "digest": tool.digest,
-                    "suggested": tool.suggested,
-                    "kind": next((r.kind for r in by_name.get(tool.name, ()) if r.kind), None),
-                    "state": state(tool.name),
+                    "kind": tool.kind,
+                    "level": level(tool.name),
                     "snapshot": tool.snapshot,
                 }
                 for tool in new
             ]
         )
         .on_conflict_do_nothing(index_elements=["connection_id", "name", "digest"])
-        .returning(ConnectionTool.name, ConnectionTool.state)
+        .returning(ConnectionTool.name, ConnectionTool.level)
     )
     added = list(await session.execute(stmt))
     for name, _ in added:
-        kept = sorted(by_name.get(name, ()), key=lambda r: (r.state == "approved", r.noted_at))
+        kept = sorted(by_name.get(name, ()), key=lambda r: (r.level is not None, r.noted_at))
         for row in kept[: max(0, len(kept) + 1 - WORDINGS)]:
             await session.execute(
                 delete(ConnectionTool).where(
@@ -559,7 +564,7 @@ async def note_tools(
                     ConnectionTool.digest == row.digest,
                 )
             )
-    return list(dict.fromkeys(name for name, state in added if state == "waiting"))
+    return list(dict.fromkeys(name for name, given in added if given is None))
 
 
 async def set_tool(
@@ -568,27 +573,22 @@ async def set_tool(
     tenant_id: uuid.UUID,
     connection_id: uuid.UUID,
     name: str,
-    state: ToolState,
-    kind: ToolKind | None,
-    by: uuid.UUID | None,
+    level: Level,
+    by: uuid.UUID,
     now: datetime,
     digest: str | None = None,
 ) -> bool:
-    """A decision on a tool by an admin, or by the move (`by` None): for every wording, or `digest`
-    (its kind still goes to every wording: a tool has one kind). `approved` needs a kind;
-    `off` and `waiting` may keep or drop it. False when the tool is not listed."""
+    """An admin's decision on a tool, for every wording of it, or only the wording `digest`; no
+    access holds for every wording. False when the tool is not listed."""
     named = (
         ConnectionTool.tenant_id == tenant_id,
         ConnectionTool.connection_id == connection_id,
         ConnectionTool.name == name,
     )
-    if digest is not None:
-        await session.execute(update(ConnectionTool).where(*named).values(kind=kind))
+    if digest is not None and level != "none":
         named = (*named, ConnectionTool.digest == digest)
     result = await session.execute(
-        update(ConnectionTool)
-        .where(*named)
-        .values(state=state, kind=kind, reviewed_by=by, reviewed_at=now)
+        update(ConnectionTool).where(*named).values(level=level, reviewed_by=by, reviewed_at=now)
     )
     if not _changed(result):
         return False
@@ -673,140 +673,3 @@ async def list_skills(
         .order_by(ConnectionSkill.uri)
     )
     return [ConnectionSkillRow.model_validate(r) for r in rows]
-
-
-async def give_agent(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    connection_id: uuid.UUID,
-    agent_id: str,
-    name: str,
-    given_by: uuid.UUID | None,
-    outside: bool = False,
-    own_first: bool = False,
-    asks: Sequence[str] = (),
-) -> bool:
-    """Record that the connection was given to a Managed Agents agent, which calls it `name`.
-    False when it already was: nothing changes then. Raises `AgentNameTaken` when the agent calls
-    another connection so."""
-    stmt = (
-        insert(ConnectionAgent)
-        .values(
-            tenant_id=tenant_id,
-            connection_id=connection_id,
-            agent_id=agent_id,
-            name=name,
-            given_by=given_by,
-            outside=outside,
-            own_first=own_first,
-            asks=list(asks),
-        )
-        .on_conflict_do_nothing(index_elements=["connection_id", "agent_id"])
-    )
-    try:
-        async with session.begin_nested():
-            return _changed(await session.execute(stmt))
-    except IntegrityError as exc:
-        if "uq_connection_agents_name" in str(exc.orig):
-            raise AgentNameTaken("the agent uses this name for another connection") from exc
-        raise
-
-
-async def set_agent_outside(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    connection_id: uuid.UUID,
-    agent_id: str,
-    outside: bool,
-) -> bool:
-    """Whether the agent may use the connection where people from outside read. False when it was
-    not given the connection."""
-    result = await session.execute(
-        update(ConnectionAgent)
-        .where(
-            ConnectionAgent.tenant_id == tenant_id,
-            ConnectionAgent.connection_id == connection_id,
-            ConnectionAgent.agent_id == agent_id,
-        )
-        .values(outside=outside)
-    )
-    return _changed(result)
-
-
-async def set_agent_asks(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    connection_id: uuid.UUID,
-    agent_id: str,
-    asks: Sequence[str],
-) -> None:
-    """What asks before each call for this agent (`ConnectionAgentRow.asks`)."""
-    await session.execute(
-        update(ConnectionAgent)
-        .where(
-            ConnectionAgent.tenant_id == tenant_id,
-            ConnectionAgent.connection_id == connection_id,
-            ConnectionAgent.agent_id == agent_id,
-        )
-        .values(asks=list(asks))
-    )
-
-
-async def ungive_agent(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, agent_id: str
-) -> bool:
-    """Take the connection from the agent, with the yes of everyone who let it use theirs."""
-    await people.end_for_agent(
-        session, tenant_id=tenant_id, agent_id=agent_id, connection_id=connection_id
-    )
-    result = await session.execute(
-        delete(ConnectionAgent).where(
-            ConnectionAgent.tenant_id == tenant_id,
-            ConnectionAgent.connection_id == connection_id,
-            ConnectionAgent.agent_id == agent_id,
-        )
-    )
-    return _changed(result)
-
-
-async def forget_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> None:
-    """Drop every connection given to an agent that is archived, and what was asked for it."""
-    await people.end_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
-    await drop_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
-    await session.execute(
-        delete(ConnectionAgent).where(
-            ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id
-        )
-    )
-
-
-async def list_agents(
-    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
-) -> list[ConnectionAgentRow]:
-    rows = await session.scalars(
-        select(ConnectionAgent)
-        .where(
-            ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.connection_id == connection_id
-        )
-        .order_by(ConnectionAgent.agent_id)
-    )
-    return [ConnectionAgentRow.model_validate(r) for r in rows]
-
-
-async def agent_connections(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
-) -> list[tuple[ConnectionRow, ConnectionAgentRow]]:
-    """The connections given to a Managed Agents agent, by the agent's name for each."""
-    rows = await session.execute(
-        select(Connection, ConnectionAgent)
-        .join(ConnectionAgent, ConnectionAgent.connection_id == Connection.id)
-        .where(ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id)
-        .order_by(ConnectionAgent.name, ConnectionAgent.own_first)
-    )
-    return [
-        (ConnectionRow.model_validate(conn), ConnectionAgentRow.model_validate(held))
-        for conn, held in rows
-    ]

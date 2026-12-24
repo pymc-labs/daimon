@@ -130,18 +130,18 @@ export const agentSetupHandlers = [
     await wait()
     if (!isAdmin()) return forbidden("Tool rules are for admins.")
     if (!roster.find(String(params.id))) return notFound()
-    return HttpResponse.json({ active: true, rules: RULES.get(String(params.id)) ?? [] })
+    return HttpResponse.json({ active: true, connection_urls: [], rules: RULES.get(String(params.id)) ?? [] })
   }),
   http.put("/api/agents/:id/tool-rules", async ({ params, request }) => {
     await wait()
     const id = String(params.id)
     if (!isAdmin()) return forbidden("Tool rules are for admins.")
     if (!roster.find(id)) return notFound()
-    const { expected_revision, ...b } = (await request.json()) as Omit<AgentToolRule, "revision"> & { expected_revision: number }
+    const { expected_revision, ...b } = (await request.json()) as Omit<AgentToolRule, "revision" | "active"> & { expected_revision: number }
     const rows = RULES.get(id) ?? []
     const prior = rows.find((r) => r.tool === b.tool)
     if ((prior?.revision ?? 0) !== expected_revision) return HttpResponse.json({ detail: "This rule changed since you opened it. Reload and try again." }, { status: 409 })
-    const next = { ...b, revision: expected_revision + 1 }
+    const next = { ...b, revision: expected_revision + 1, active: true }
     RULES.set(id, [...rows.filter((r) => r !== prior), next])
     return HttpResponse.json(next)
   }),

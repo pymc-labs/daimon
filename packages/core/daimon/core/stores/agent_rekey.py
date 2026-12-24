@@ -57,10 +57,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("coding_key_claims", "agent_id"),
         ("coding_key_claims", "ma_agent_id"),
         ("compute_sessions", "agent_id"),
-        ("connection_agent_people", "agent_id"),
-        ("connection_agents", "agent_id"),
-        ("connection_moves", "agent_id"),
-        ("connection_requests", "agent_id"),
+        ("connection_consents", "agent_id"),
         ("connection_shares", "agent_id"),
         ("connector_tokens", "agent_id"),
         ("context_provider_bindings", "agent_id"),
@@ -134,7 +131,6 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ("company_data_changes", "agent_id"): "a change that waits is refused; ask again",
     ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
-    ("connection_consents", "agent_id"): "people are asked again after a move",
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",
     ("selfhosted_agent_versions", "agent_id"): "the Daimon record's own history",
@@ -178,7 +174,6 @@ _NOT_AGENT_PRINCIPALS: Final = frozenset(
 # still checked.
 _NOT_ID_COLUMNS: Final = frozenset(
     {
-        ("connections", "for_agents"),
         ("usage_reconcile_progress", "agent_chat_signed_in"),
         ("usage_reconcile_progress", "agent_chat_sends"),
         ("usage_reconcile_progress", "agent_chat_recorded_send"),

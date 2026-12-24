@@ -2122,6 +2122,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
     from daimon.adapters.mcp import door_send, door_write_protocol
     from daimon.core import door_execution
     from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
+    from daimon.core.door_approval import APPROVAL_ACCESS_CHANGED
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.stores.turn_origins import revoke_origin_read_stamp
     from daimon_door import CardWrite
@@ -2407,7 +2408,7 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         result = json.loads(response.body)["result"]
         (row,) = await _rows(read_setup)
         assert ended[-1] == {
-            "private": ("refused", "ineligible_session"),
+            "private": ("refused", "changed"),
             "held": ("refused", "ineligible_session"),
             "invalid_number": ("refused", "invalid"),
             "removed_agent": ("refused", "access"),
@@ -2424,10 +2425,16 @@ async def test_approved_write_at_the_first_send_boundary(read_setup, tmp_path, c
         }.get(case, ("answered", None))
         if case in {"private", "held", "invalid_number"}:
             assert row.status == "approved" and calls == []
-            assert result["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
+            # A private credential reaches the claim, where a room's row is not its own.
+            assert result["content"][0]["text"] == (
+                "A person needs to request and confirm this in chat."
+                if case == "private"
+                else REFUSE_WRITE_NEEDS_PERSON
+            )
         elif case == "removed_agent":
             assert row.status == "approved" and row.claimed_at is None and calls == []
             assert result["isError"]
+            assert result["content"][0]["text"] == APPROVAL_ACCESS_CHANGED
         elif case == "lost_commit":
             assert row.status == "claimed" and calls == []
             assert result["isError"]
@@ -2493,7 +2500,6 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     from daimon.core.door_approval import WRITE_ALREADY_DONE
     from daimon.core.ops_events import drain_ops_events
     from daimon.core.stores.domain import Role
-    from daimon.core.stores.platform_names import KnownName
     from daimon.core.turn import persistence, run
     from daimon.core.turn.approvals import RoomWriteHost, not_approved_message
     from daimon.core.turn.outcomes import drain_outcomes
@@ -2821,7 +2827,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
                     user_message="@Daimon Save this change",
                     direct_mention_message_id=MESSAGE,
                     mention_check=lambda: True,
-                    room_write=RoomWriteHost(setup.discord.reader, KnownName("Garden"), show),
+                    room_write=RoomWriteHost(setup.discord.reader, show),
                     cancel=cancel,
                     now=setup.clock.now,
                     lifecycle=Lifecycle(),
@@ -2876,7 +2882,7 @@ async def test_room_write_from_mention_to_relay(read_setup, wire, action, own_to
     notice = _text(transport.edits[-1])
     if action in {"approve", "repeat"}:
         assert results[0].get("isError") is not True
-        assert "Approved." not in notice and "at" in notice
+        assert "Approved." not in notice and ":F>" in notice
     if action == "repeat":
         assert results[1]["isError"] and results[1]["content"][0]["text"] == WRITE_ALREADY_DONE
         assert decisions[1]["result"] == "deny"

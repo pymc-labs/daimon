@@ -28,6 +28,8 @@ Each server gets its own keyed id for the thread, so two servers cannot match
 up threads; rotating the first crypto key changes them. A turn waits at most
 `timeout_s` for each server's answer, and Stop ends the wait; a server that
 failed rests for a minute.
+
+Connections named for the agent are asked too (`connections.given_context`).
 """
 
 from __future__ import annotations
@@ -180,6 +182,12 @@ class CredentialsLoader(Protocol):
     async def __call__(
         self, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
     ) -> tuple[ResolvedMcpCredential, ...]: ...
+
+
+class AskGiven(Protocol):
+    """`connections.given_context.GivenContext`, for one turn."""
+
+    async def __call__(self, *, thread_scope: str, prompt: str) -> str: ...
 
 
 class TurnContextFetch(Protocol):
@@ -571,6 +579,7 @@ async def mcp_context_prefix(
     permitted: ToolPermitted,
     cancel: asyncio.Event,
     mounted: Collection[str] | None = None,
+    given: AskGiven | None = None,
 ) -> str:
     """The servers' answers about this turn's message, else ``""``.
 
@@ -579,6 +588,7 @@ async def mcp_context_prefix(
     or a turn held to a shared channel or in a sealed one. Only the connectors the
     reply mounts are asked (`mounted`, by name; None: all of the agent's, as on
     Claude), so a provider is never sent answers from a server it cannot call.
+    `given` asks the connections named for the agent.
     Returns ``""`` as soon as `cancel` is set.
     """
     if fetch is None or origin != "chat" or request_text is None or cancel.is_set():
@@ -593,23 +603,28 @@ async def mcp_context_prefix(
     prompt = plain_text(request_text)
     if not prompt or admission.hold is not None or admission.shared_channel:
         return ""
-    if admission.origin_seal_ids or not servers:
+    if admission.origin_seal_ids:
         return ""
-    work = asyncio.create_task(
-        fetch(
+    scope = plan_thread_scope_id(platform, admission.origin_channel_id, thread_id)
+    asks = [given(thread_scope=scope, prompt=prompt)] if given is not None else []
+    if servers:
+        fetched = fetch(
             tenant_id=tenant_id,
             ma_agent_id=admission.agent.id,
             servers=servers,
             platform=platform,
-            thread_scope=plan_thread_scope_id(platform, admission.origin_channel_id, thread_id),
+            thread_scope=scope,
             prompt=prompt,
             permitted=permitted,
         )
-    )
+        asks.insert(0, fetched)
+    if not asks:
+        return ""
+    work = asyncio.gather(*asks)
     stop = asyncio.create_task(cancel.wait())
     try:
         done, _ = await asyncio.wait({work, stop}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         stop.cancel()
         work.cancel()
-    return work.result() if work in done else ""
+    return "".join(work.result()) if work in done else ""

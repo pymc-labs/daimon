@@ -1524,6 +1524,13 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"door": {"tools": [["x", "read"], ["x", "read"]]}}, "tools"),
         ({"door": {"tools": [["x", "write"]], "cannot_undo": ["x", "x"]}}, "cannot_undo"),
         ({"door": {"tools": [["x", "read"]], "cannot_undo": ["x"]}}, "cannot_undo"),
+        ({"door": {"tools": [["x", "read"]], "titles": {"y": "Find a book"}}}, "titles"),
+        ({"door": {"tools": [["x", "read"]], "titles": {"x": ""}}}, "titles"),
+        ({"door": {"tools": [["x", "read"]], "titles": {"x": "y" * 41}}}, "titles"),
+        ({"door": {"tools": [["x", "read"]], "titles": {"x": "Find\nit"}}}, "titles"),
+        ({"door": {"tools": [["x", "read"]], "titles": {"x": "Find \u202eit"}}}, "titles"),
+        ({"door": {"tools": [["x", "read"]], "titles": {"x": "<@1> *now*"}}}, "titles"),
+        ({"door": {"tools": [["x", "read"]], "titles": {"x": 1}}}, "titles"),
         ({"door": {"tools": [], "extra": True}}, "tools"),
         ({"door": {"tools": [["x", "read"]], "from_apps": []}}, "from_apps"),
         ({"door": {"tools": [["x", "read"]], "from_apps": {"x": "other"}}}, "from_apps"),
@@ -1541,7 +1548,8 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"requester_meta": True}, "registration"),
         ({"agent_chat_requester": True}, "registration"),
         ({"wake_tools": ["x"]}, "registration"),
-        ({"direct_calls": True}, "registration"),
+        ({"connection": True}, "registration"),
+        ({"answers_per_person": False}, "registration"),
         ({"routine_claims": True}, "registration"),
         *[
             pytest.param({"door": {"tools": [], field: value}}, field, id=f"{field}-{value!r}")

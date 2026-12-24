@@ -7,20 +7,27 @@ from datetime import timedelta
 from typing import Any, cast
 
 import pytest
-from daimon.core._models import FeatureValue, Space
+from daimon.core._models import FeatureValue, Space, Tenant, WebPerson
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.connections.access import agents_shared, reachable, shareable_agent
 from daimon.core.connections.decide import decide_read
 from daimon.core.connections.model import Person
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import audience_facts
+from daimon.core.stores import audience_facts, workspace_members
 from daimon.core.stores import connections as store
 from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import Audience, ConnectionRow, ShareRow
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.testing import ma_agent
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    make_web_person,
+    mark_principal_foreign,
+)
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..stores.test_discord_raw_facts import FACTS
@@ -191,6 +198,151 @@ async def test_a_space_share_reaches_only_its_members_and_only_where_spaces_can_
 
     assert bool(await _reached(s, w, w.member)) is member_reaches
     assert await _reached(s, w, w.outsider) == [], "someone outside every Space never"
+
+
+async def _guest(
+    sessions: Sessions, world: Workspace, how: str, discord: str = "730000000000000077"
+) -> Person:
+    """A person the workspace's team does not include, as Daimon came to know them."""
+    async with sessions.begin() as s:
+        tenant = await s.get(Tenant, world.tenant_id)
+        account = await make_account(s, tenant=tenant)
+        await make_platform_principal(
+            s, platform="discord", external_id=discord, tenant=tenant, account=account
+        )
+        if how == "other organisation":
+            await mark_principal_foreign(s, account_id=account.id)
+        if how == "visitor":
+            person = await make_web_person(s, tenant=tenant, account=account)
+            await s.execute(
+                update(WebPerson).where(WebPerson.id == person.id).values(kind="visitor")
+            )
+        if how in ("no internal role", "not listed"):
+            await _internal_roles(s, world, discord if how == "no internal role" else None)
+    return Person(world.tenant_id, account.id, "discord", discord)
+
+
+async def _internal_roles(s: AsyncSession, world: Workspace, listed: str | None) -> None:
+    """The server names its internal roles; the mirror lists the team member and `listed`."""
+    await set_access_policy(
+        s, tenant_id=world.tenant_id,
+        policy=TenantAccessPolicy.model_validate({"internal_role_ids": ["710000000000000001"]}),
+    )  # fmt: skip
+    await workspace_members.upsert_member(
+        s, tenant_id=world.tenant_id, platform_user_id=TEAM_MEMBER, is_admin=False, now=NOW,
+        role_ids=["710000000000000001"],
+    )  # fmt: skip
+    if listed is not None:
+        await workspace_members.upsert_member(
+            s, tenant_id=world.tenant_id, platform_user_id=listed, is_admin=False, now=NOW,
+            role_ids=[OTHER_ROLE],
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("how", ["other organisation", "visitor", "no internal role", "not listed"])
+async def test_everyone_here_is_the_team_and_not_a_guest(
+    committing_sessionmaker: Sessions, workspace: Workspace, how: str
+) -> None:
+    """A guest reaches nothing through an everyone share, and what is shared with them by name
+    still reaches them. `not listed`: the server names internal roles and cannot say."""
+    w, s = workspace, committing_sessionmaker
+    shared_agent = uuid.uuid4()
+    await w.share(s, "everyone")
+    await w.share(s, "everyone", agent=shared_agent)
+    guest = await _guest(s, w, how)
+
+    assert await _reached(s, w, guest) == [], "the guest is not the team"
+    assert await agents_shared(s, guest, now=NOW) == frozenset()
+    await w.share(s, "person", to=guest)
+    assert await _reached(s, w, guest) == [("docs", False)], "by name, a guest too"
+
+    async with s.begin() as session:
+        await _internal_roles(session, w, None)
+    assert await _reached(s, w, w.member) == [("docs", False)], "the team member still reaches it"
+    assert await agents_shared(s, w.member, now=NOW) == {shared_agent}
+
+
+SLACK_GUESTS = [("member", False), ("guest", True), ("not listed", None), ("row from before", None)]
+
+
+@pytest.mark.parametrize(("who", "recorded"), SLACK_GUESTS)
+async def test_on_slack_everyone_here_is_what_the_member_list_says_is_not_a_guest(
+    committing_sessionmaker: Sessions, who: str, recorded: bool | None
+) -> None:
+    """A guest of the workspace, in one channel or several, and a person the list does not
+    know or does not say about, reach nothing through an everyone share; one named still does."""
+    s = committing_sessionmaker
+    async with s.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id="T_ACCESS")
+        adder = await _person(session, tenant.id, tenant, None)
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="slack", external_id="U_PERSON", tenant=tenant, account=account
+        )
+        if who != "not listed":
+            await workspace_members.upsert_member(
+                session, tenant_id=tenant.id, platform_user_id="U_PERSON", is_admin=False,
+                now=NOW, is_guest=recorded,
+            )  # fmt: skip
+        connection = await store.create_connection(
+            session, tenant_id=tenant.id, key="docs", name="Docs", url="https://docs.example.com/mcp",
+            sign_in="none", signed_server=None, added_by=adder.account_id,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=tenant.id, connection_id=connection.id, audience="everyone",
+            state="approved", requested_by=adder.account_id,
+        )  # fmt: skip
+        shared_agent = uuid.uuid4()
+        await store.add_share(
+            session, tenant_id=tenant.id, agent_id=shared_agent, audience="everyone",
+            state="approved", requested_by=adder.account_id,
+        )  # fmt: skip
+    person = Person(tenant.id, account.id, "slack", "U_PERSON", None)
+    team = who == "member"
+
+    reached = [r.connection.key for r in await reachable(s, person, now=NOW)]
+    assert reached == (["docs"] if team else []), f"{who}: got {reached}"
+    assert await agents_shared(s, person, now=NOW) == ({shared_agent} if team else frozenset())
+
+    async with s.begin() as session:
+        await store.add_share(
+            session, tenant_id=tenant.id, connection_id=connection.id, audience="person",
+            person_id=account.id, state="approved", requested_by=adder.account_id,
+        )  # fmt: skip
+    named = [r.connection.key for r in await reachable(s, person, now=NOW)]
+    assert named == ["docs"], f"{who}: by name, a guest too"
+
+
+async def test_a_slack_member_who_becomes_a_guest_and_back_follows_the_list(
+    committing_sessionmaker: Sessions,
+) -> None:
+    s = committing_sessionmaker
+    async with s.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id="T_FLIP")
+        adder = await _person(session, tenant.id, tenant, None)
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="slack", external_id="U_FLIP", tenant=tenant, account=account
+        )
+        connection = await store.create_connection(
+            session, tenant_id=tenant.id, key="docs", name="Docs", url="https://docs.example.com/mcp",
+            sign_in="none", signed_server=None, added_by=adder.account_id,
+        )  # fmt: skip
+        await store.add_share(
+            session, tenant_id=tenant.id, connection_id=connection.id, audience="everyone",
+            state="approved", requested_by=adder.account_id,
+        )  # fmt: skip
+    person = Person(tenant.id, account.id, "slack", "U_FLIP", None)
+    found: list[bool | None] = []
+    for guest in (False, True, False, None):  # None: an event that says nothing about it
+        async with s.begin() as session:
+            await workspace_members.upsert_member(
+                session, tenant_id=tenant.id, platform_user_id="U_FLIP", is_admin=False,
+                now=NOW, is_guest=guest,
+            )  # fmt: skip
+        found.append(bool(await reachable(s, person, now=NOW)))
+
+    assert found == [True, False, True, True], "an event that says nothing leaves the last answer"
 
 
 async def test_an_agent_share_reaches_the_same_people_by_the_same_rule(

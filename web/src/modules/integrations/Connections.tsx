@@ -15,9 +15,10 @@ import { plural } from "@/lib/format"
 import { useCan } from "@/lib/hooks"
 import { AddConnection } from "./AddConnection"
 import { ConnectionPanel } from "./ConnectionPanel"
-import { BASE, CHANGES, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
+import { BASE, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
 import { StatusPill } from "./connection-bits"
 import { Mcp } from "./Mcp"
+import { RequestPanel } from "./RequestPanel"
 import { Requests } from "./Requests"
 import { Section } from "./shared"
 import type { ConnectionRow, Connections as Data } from "./types"
@@ -33,6 +34,7 @@ export function Connections() {
         <QueryState query={q}>{(d) => <List d={d} />}</QueryState>
       </Section>
       {can("integrations.view") && <Section title="Agent servers"><Mcp /></Section>}
+      <Drawer param="request" title="Connection">{(id) => <RequestPanel key={id} id={id} />}</Drawer>
     </>
   )
 }
@@ -80,7 +82,7 @@ function List({ d }: { d: Data }) {
         <Empty className="flex flex-col items-center gap-3">No connections yet<Button variant="outline" size="sm" onClick={() => open("new")}>Add connection</Button></Empty>
       ) : !shown.length ? <Empty>Nothing matches</Empty> : <Rows rows={shown} onOpen={open} />}
       <Drawer param="connection" title="Connection" ids={d.connections.map((c) => c.id)} unlinked="new">
-        {(id) => (id === "new" ? <AddConnection signedServers={d.signed_servers} /> : <ConnectionPanel key={id} id={id} />)}
+        {(id) => (id === "new" ? <AddConnection /> : <ConnectionPanel key={id} id={id} />)}
       </Drawer>
     </>
   )
@@ -96,7 +98,7 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
       <TableHeader>
         <TableRow className="hover:bg-transparent">
           <TableHead>Name</TableHead><TableHead className="max-md:hidden">Sign-in</TableHead>{shares && <TableHead className="max-sm:hidden">Shared with</TableHead>}
-          <TableHead className="max-lg:hidden">Changes</TableHead><TableHead className="text-right">Status</TableHead>
+          <TableHead className="text-right">Status</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -108,7 +110,6 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
             </TableCell>
             <TableCell className="max-md:hidden">{SIGN_IN[c.sign_in]}</TableCell>
             {shares && <TableCell className="max-w-52 truncate max-sm:hidden">{sharedWith(c.shares) ?? (manages(c) && <span className="text-faint">Not shared</span>)}</TableCell>}
-            <TableCell className="max-lg:hidden">{CHANGES[c.changes]}</TableCell>
             <TableCell className="text-right"><StatusPill status={c.status} /></TableCell>
           </TableRow>
         ))}

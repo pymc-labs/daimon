@@ -1688,7 +1688,8 @@ INVALID_SKEW_FIELDS = {
     "requester_meta": {"requester_meta": True},
     "wake_tools": {"wake_tools": ["read"], "requester_meta": True},
     "agent_chat_requester": {"agent_chat_requester": True, "requester_meta": True},
-    "direct_calls": {"direct_calls": True},
+    "connection": {"connection": True},
+    "answers_per_person": {"answers_per_person": False},
 }
 READ_COMPATIBLE_FIELDS = {
     "ca_certificate",
@@ -1696,6 +1697,7 @@ READ_COMPATIBLE_FIELDS = {
     "door.from_apps",
     "door.personal_claims",
     "door.private_answers",
+    "door.titles",
 }
 
 
@@ -1770,7 +1772,10 @@ async def test_room_read_survives_other_declaration_changes(api, read_setup, fie
         ca, _ = _public_ca()
         settings = changed_declaration(settings, ca_certificate=ca)
     else:
-        value = {"revise": "everyday"} if field == "door.from_apps" else True
+        value = {
+            "door.from_apps": {"revise": "everyday"},
+            "door.titles": {"read": "Read a record"},
+        }.get(field, True)
         door = server.door.model_dump(mode="json") | {field.removeprefix("door."): value}
         settings = changed_declaration(settings, door=door)
     (registration,) = eligible_door_registrations(settings)

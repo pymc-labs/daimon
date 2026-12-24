@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from daimon.core._models import TurnOrigin
+from daimon.core._models import PlatformChannelName, TurnOrigin
 from daimon.core.authz import Subject
 from daimon.core.confirmation import (
     ConfirmationPrompt,
@@ -18,17 +19,20 @@ from daimon.core.confirmation import (
     card_words,
     prompt_for_tool_call,
 )
-from daimon.core.connections import agent_safety, agent_use
+from daimon.core.connections import agent_safety, agent_use, standing
 from daimon.core.connections.agent_safety import (
     connection_card,
     connection_card_lookup,
     inner_verdict,
 )
+from daimon.core.connections.agent_use import AgentTurn
+from daimon.core.connections.decide import Via, decide_call
 from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connections as store
-from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.routines import create_routine
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
     APPROVAL_SKIPPABLE_TOOLS,
@@ -42,6 +46,7 @@ from daimon.core.turn.approvals import interactive_decider
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import NOW, connection
@@ -74,6 +79,7 @@ def _prompt(call: ToolCall, card: ConnectionCard | None) -> ConfirmationPrompt:
 @pytest.fixture
 async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> World:
     """An asker whose own Tracker has the workspace's key and whose Calendar asks a sign-in."""
+    ids: dict[str, uuid.UUID] = {}
     async with committing_sessionmaker.begin() as s:
         tenant = await make_tenant(s)
         asker = await make_account(s, tenant=tenant)
@@ -90,7 +96,8 @@ async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> W
                     s, tenant_id=tenant.id, connection_id=made.id, audience="everyone",
                     state="approved", requested_by=None,
                 )  # fmt: skip
-    world = World(committing_sessionmaker, tenant, asker)
+            ids[key] = made.id
+    world = World(committing_sessionmaker, tenant, asker, ids)
     await world.set("connections", "on")
     return world
 
@@ -111,10 +118,62 @@ async def test_the_first_question_says_what_the_yes_allows(asking: World) -> Non
     card = await _card(asking, call)
     assert isinstance(card, ConnectionCard), card
     prompt = _prompt(call, card)
-    note = "It can look things up with your access until tomorrow. Changes ask you each time."
+    note = (
+        "It can use your connections until tomorrow. "
+        "Tools an admin set to ask first ask you each time."
+    )
     assert prompt.title == "Let Analyst use your connections in this conversation?"
     assert prompt.consequence == note, "one line, the same on every provider"
     assert "anything" not in str(prompt), "the model's words are not on it"
+
+
+async def _routine(world: World, **fields: Any) -> uuid.UUID:
+    """The asker's routine called "Weekly report", with this agent, answering in a channel."""
+    made: dict[str, Any] = {
+        "tenant_id": world.tenant.id, "created_by_user_id": "u1", "agent_id": AGENT,
+        "agent_name": "Analyst", "cron_expr": "0 9 * * 1", "timezone_": "UTC",
+        "trigger_message": "Write it", "name": "Weekly report", "destination_kind": "channel",
+        "destination_id": "100", "channel_id": "100",
+    }  # fmt: skip
+    async with world.sessions.begin() as session:
+        row = await create_routine(session, **(made | fields))
+        await session.execute(
+            insert(PlatformChannelName)
+            .values(tenant_id=world.tenant.id, platform="discord", channel_id="100", name="growth")
+            .on_conflict_do_nothing()
+        )
+    return row.id
+
+
+async def test_a_routine_card_names_the_routine_the_connection_and_where_answers_go(
+    asking: World,
+) -> None:
+    """Claim 3: the yes is for this routine and this connection, from the database."""
+    await _routine(asking)
+    call = _call(FIRST, connection="Tracker", routine="weekly REPORT", origin_context_id="x")
+    card = await _card(asking, call)
+    assert isinstance(card, ConnectionCard), card
+    assert card.title == "Let Weekly report use your Tracker?"
+    assert card.note == "Its answers go to #growth."
+    assert card.denied == "Weekly report cannot use your Tracker"
+
+
+async def test_a_routine_card_is_only_for_their_own_routine_and_a_connection_they_have(
+    asking: World,
+) -> None:
+    """Claim 3 and 7: another person's routine, another agent's, none by that name and a name
+    that is not a connection of theirs are each refused, none telling which is which."""
+    await _routine(asking, created_by_user_id="u9")
+    await _routine(asking, agent_id="agent_other", name="Other agent's")
+    ask = {"connection": "Tracker", "origin_context_id": "x"}
+    for routine in ("Weekly report", "Other agent's", "None"):
+        card = await _card(asking, _call(FIRST, routine=routine, **ask))
+        assert card == Refused(standing.NO_ROUTINE), routine
+    await _routine(asking)
+    nothing = _call(FIRST, connection="Nothing", routine="Weekly report")
+    assert await _card(asking, nothing) == Refused(agent_use.UNKNOWN)
+    room = await _card(asking, _call(FIRST, routine="Weekly report", **ask), room=True)
+    assert room == Refused(agent_use.UNKNOWN), "a room is never told of one that is theirs alone"
 
 
 @pytest.mark.parametrize(
@@ -314,21 +373,25 @@ async def test_the_card_of_a_turn_is_read_from_that_turn_s_record(asking: World)
     assert await card(uuid.uuid4()) == agent_use.UNCHECKED, "nor for one that ended"
     assert await card(origin.id, held="C9") == agent_use.OUTSIDERS, "outsiders read it"
     unattended = await _origin(asking, attended=False, chat_session_id="grant-2")
-    assert await card(unattended.id) == agent_use.NOBODY, "claim 2: nobody asks"
+    assert await card(unattended.id) == agent_use.YOUR_OWN, "nobody is there to press"
 
 
 # --- The tool behind the call ---------------------------------------------------------
 
 
-READ = Offered("list_issues", "", {}, "read")
-WRITE = Offered("create_issue", "", {}, "change")
-GUESS = Offered("get_issue", "", {}, "read", known=False)
+READ = Offered("list_issues", "", {}, "read", "full")
+WRITE = Offered("create_issue", "", {}, "change", "full")
 ON = ToolSafetyPolicy(enabled=True)
+PINNED = ToolSafetyPolicy(enabled=True, effects={"tracker": "write"})
+
+
+def _turn(asking: World, attended: bool) -> AgentTurn:
+    return asking.turn() if attended else asking.run()
 
 
 def _tracker(conn: ConnectionRow) -> Reach:
-    """A connection the agent was given and calls `tracker`, whatever its own key is."""
-    return Reach(conn, tester=False, given=True, called="tracker")
+    """A connection an agent calls `tracker` by an older name, whatever its own key is."""
+    return Reach(conn, tester=False, called="tracker")
 
 
 @pytest.mark.parametrize(
@@ -337,21 +400,24 @@ def _tracker(conn: ConnectionRow) -> Reach:
         (ToolSafetyPolicy(enabled=False), WRITE, False, "allow"),
         (ON, READ, True, "allow"),
         (ON, READ, False, "allow"),
-        (ON, WRITE, True, "ask"),
-        (ON, WRITE, False, "deny"),
-        (ToolSafetyPolicy(enabled=True, unattended_writes=("tracker",)), WRITE, False, "allow"),
-        (ToolSafetyPolicy(enabled=True, effects={"tracker": "write"}), READ, True, "ask"),
+        (ON, WRITE, True, "allow"),
+        (ON, WRITE, False, "allow"),
+        (PINNED, WRITE, True, "ask"),
+        (PINNED, WRITE, False, "deny"),
+        (PINNED.model_copy(update={"unattended_writes": ("tracker",)}), WRITE, False, "allow"),
+        (PINNED, READ, True, "ask"),
     ],
     ids=[
-        "safety_off", "read", "routine_read", "change", "routine_change", "routine_listed",
-        "operator_pin",
+        "safety_off", "read", "routine_read", "change", "routine_change", "pinned_change",
+        "routine_pinned_change", "routine_listed", "pinned_read",
     ],
 )  # fmt: skip
 async def test_the_tool_behind_the_call_meets_tool_safety(
     asking: World, policy: ToolSafetyPolicy, tool: Offered, attended: bool, verdict: str
 ) -> None:
-    """Claim 5: judged as the same tool on a server attached to the agent would be."""
-    decide = inner_verdict(asking.sessions, policy, asking.turn(asked=attended))
+    """Claim 5: the tool's level says whether a change asks first, so tool safety asks only for
+    what the operator pinned as a write."""
+    decide = inner_verdict(asking.sessions, policy, _turn(asking, attended))
     assert await decide(_tracker(connection()), tool, {}) == verdict
 
 
@@ -373,10 +439,142 @@ async def test_an_agent_rule_holds_for_the_tool_behind_the_call(
             )  # fmt: skip
     renamed = _tracker(conn.model_copy(update={"key": "issues", "name": "Issues"}))
     assert await decide(renamed, READ, {}) == "deny", "the agent's rule refuses a read"
-    assert await decide(renamed, WRITE, {}) == "allow", "and lets a change run after its own card"
+    assert await decide(renamed, WRITE, {}) == "allow"
     moved = conn.model_copy(update={"url": "https://other.example.com/mcp"})
-    assert await decide(_tracker(moved), WRITE, {}) == "ask", "a rule is for one address"
+    assert await decide(_tracker(moved), READ, {}) == "allow", "a rule is for one address"
     monkeypatch.setattr(
         agent_tool_rules, "get_for_call", AsyncMock(side_effect=RuntimeError("down"))
     )
     assert await decide(renamed, READ, {}) != "allow", "a rule nobody can read does not allow"
+
+
+# --- The agent's rules for a connection hold with the switches off -------------------------
+
+OFF = ToolSafetyPolicy(enabled=False)
+RULES_OFF = ToolSafetyPolicy(enabled=True, agent_rules=False)
+PINNED_OFF = RULES_OFF.model_copy(update={"effects": {"tracker": "write"}})
+RULES_ON = ToolSafetyPolicy(enabled=True, agent_rules=True)
+
+
+async def _keep(
+    asking: World, key: str, rule: str, *, url: str | None = None, room: str | None = None
+) -> None:
+    async with asking.sessions.begin() as session:
+        await agent_tool_rules.set_rule(
+            session, tenant_id=asking.tenant.id, agent_id=AGENT, agent_name="Analyst",
+            tool_key=key, server_url=url or connection().url, rule=rule,  # type: ignore[arg-type]
+            channel_id=room,
+            set_by="admin", actor=Subject(is_admin=True),
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("policy", [OFF, RULES_OFF], ids=["safety_off", "agent_rules_off"])
+@pytest.mark.parametrize(
+    ("key", "rule", "attended", "verdict"),
+    [
+        ("tracker/list_issues", "deny", True, "deny"),
+        ("tracker/list_issues", "ask", True, "ask"),
+        ("tracker/list_issues", "ask", False, "deny"),
+        ("tracker/*", "deny", True, "deny"),
+        ("tracker/*", "ask", True, "ask"),
+        ("tracker/*", "ask", False, "deny"),
+        ("tracker/list_issues", "allow", True, "allow"),
+        ("tracker/*", "allow", True, "allow"),
+    ],
+    ids=["deny", "ask", "ask_unattended", "all_deny", "all_ask", "all_ask_unattended",
+         "allow", "all_allow"],
+)  # fmt: skip
+async def test_an_agent_rule_for_a_connection_counts_with_both_switches_off(
+    asking: World, policy: ToolSafetyPolicy, key: str, rule: str, attended: bool, verdict: str
+) -> None:
+    """Claim 6: "ask" and "deny" for the tool or for all of the connection hold at once."""
+    await _keep(asking, key, rule)
+    decide = inner_verdict(asking.sessions, policy, _turn(asking, attended))
+    assert await decide(_tracker(connection()), READ, {}) == verdict
+
+
+@pytest.mark.parametrize(("policy", "verdict"), [(OFF, "allow"), (PINNED_OFF, "ask")])
+async def test_a_stored_allow_takes_no_card_away_while_the_switches_are_off(
+    asking: World, policy: ToolSafetyPolicy, verdict: str
+) -> None:
+    """Claim 6: an "allow" that never counted does not start to; what the operator pinned still
+    has its card."""
+    await _keep(asking, "tracker/create_issue", "allow")
+    decide = inner_verdict(asking.sessions, policy, asking.turn())
+    assert await decide(_tracker(connection()), WRITE, {}) == verdict
+
+
+@pytest.mark.parametrize(
+    ("tool", "every", "verdict"),
+    [("allow", "deny", "deny"), ("ask", "deny", "deny"), ("deny", "ask", "deny"),
+     ("allow", "ask", "ask"), ("deny", "allow", "deny")],
+)  # fmt: skip
+@pytest.mark.parametrize("policy", [OFF, RULES_ON], ids=["switches_off", "switches_on"])
+async def test_the_stricter_of_the_tool_s_and_the_connection_s_rule_wins(
+    asking: World, policy: ToolSafetyPolicy, tool: str, every: str, verdict: str
+) -> None:
+    """Claim 6: a rule for the tool and one for `tracker/*` at once."""
+    await _keep(asking, "tracker/list_issues", tool)
+    await _keep(asking, "tracker/*", every)
+    decide = inner_verdict(asking.sessions, policy, asking.turn())
+    assert await decide(_tracker(connection()), READ, {}) == verdict
+
+
+async def test_a_rule_for_another_address_does_not_count_while_the_switches_are_off(
+    asking: World,
+) -> None:
+    """Claim 6: the name alone is not enough; the rule is for one address."""
+    await _keep(asking, "tracker/*", "deny", url="https://other.example.com/mcp")
+    decide = inner_verdict(asking.sessions, OFF, asking.turn())
+    assert await decide(_tracker(connection()), READ, {}) == "allow"
+
+
+class _Down:
+    """A session source whose database cannot be reached."""
+
+    def __call__(self) -> Any:
+        raise RuntimeError("down")
+
+
+@pytest.mark.parametrize("policy", [OFF, RULES_OFF], ids=["safety_off", "agent_rules_off"])
+@pytest.mark.parametrize(("attended", "verdict"), [(True, "ask"), (False, "deny")])
+async def test_a_rule_nobody_can_read_refuses_with_the_switches_off(
+    asking: World, policy: ToolSafetyPolicy, attended: bool, verdict: str
+) -> None:
+    """Claim 6: an unreadable rule never lets a call through."""
+    decide = inner_verdict(_Down(), policy, _turn(asking, attended))  # type: ignore[arg-type]
+    assert await decide(_tracker(connection()), READ, {}) == verdict
+
+
+@pytest.mark.parametrize("scope", ["agent", "channel"])
+@pytest.mark.parametrize(
+    ("level", "rule", "use", "change", "alone"),
+    [
+        ("full", None, "ran", "ran", "ran"),
+        ("full", "ask", "needs_make_change", "ran", "rule_denied"),
+        ("full", "deny", "rule_denied", "rule_denied", "rule_denied"),
+        ("ask", None, "needs_make_change", "ran", "nobody_here"),
+        ("ask", "allow", "needs_make_change", "ran", "nobody_here"),
+        ("ask", "deny", "rule_denied", "rule_denied", "rule_denied"),
+        ("none", "allow", "tool_off", "tool_off", "tool_off"),
+        (None, "allow", "tool_waiting", "tool_waiting", "tool_waiting"),
+    ],
+)
+async def test_a_stored_rule_on_top_of_each_level_only_tightens_it(
+    asking: World, scope: str, level: Level | None, rule: str | None, use: str, change: str,
+    alone: str,
+) -> None:  # fmt: skip
+    """Claim 6: the agent's or the channel's own rule, through the whole way a call goes."""
+    if rule is not None:
+        room = ROOM.room_id if scope == "channel" else None
+        await _keep(asking, "tracker/create_issue", rule, room=room)
+    tracker, tool = _tracker(connection()), replace(WRITE, level=level)
+
+    async def code(turn: AgentTurn, via: Via) -> str:
+        said = await inner_verdict(asking.sessions, RULES_ON, turn)(tracker, tool, {})
+        attended = turn.place.attended
+        return decide_call(tracker, tool, via, app=False, rule=said, attended=attended).code
+
+    here = asking.turn(ROOM)
+    assert (await code(here, "use_tool"), await code(here, "make_change")) == (use, change)
+    assert await code(asking.run(ROOM), "use_tool") == alone

@@ -8,7 +8,9 @@ core's own words. No answer holds a key: a saved key is only ever reported as sa
 
 from __future__ import annotations
 
+import re
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from functools import cache
 from typing import Annotated, Literal
@@ -19,19 +21,21 @@ from daimon.adapters.web.agent_access import actor_of, agents_client, change_dep
 from daimon.adapters.web.caller import WebCaller, requires
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core import agent_admin, agent_editing
+from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.connections import agents, calls, inbox, keys, requests, views
+from daimon.core.connections import calls, connect, inbox, keys, requests, review, views
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.connect_card import shown_of
 from daimon.core.connections.model import (
     ADMIN_ONLY,
+    GONE,
     NOT_YOURS,
     Actor,
     Audience,
-    Changes,
     Decided,
     Done,
+    Level,
     Outcome,
     Person,
     Refused,
@@ -43,16 +47,16 @@ from daimon.core.connections.model import (
     shown_host,
 )
 from daimon.core.connections.requests import ConnectionStatus
-from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.panel_audit import record_panel_write
+from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores.connection_requests import RequestKind
-from daimon.core.stores.connections import ShareRow
+from daimon.core.stores.connections import ConnectionToolRow, ShareRow
 from daimon.core.stores.platform_names import account_names
 from daimon.core.stores.spaces import space_ids
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -90,14 +94,26 @@ class Share(BaseModel):
 
 
 class Tool(BaseModel):
-    """One wording of a tool, or the server's instructions (`instructions`), which have no kind."""
+    """One wording of a tool, or the server's instructions (`instructions`). `level` is null
+    while it waits for an admin; `suggested` is then the level an approval gives it."""
 
     name: str
     description: str
-    suggested: ToolKind | None
-    kind: ToolKind | None
-    state: Literal["waiting", "approved", "off"]
+    kind: ToolKind
+    level: Level | None
+    suggested: Level | None
     instructions: bool
+
+
+def _tool(row: ConnectionToolRow, rows: Sequence[ConnectionToolRow]) -> Tool:
+    return Tool(
+        name=row.name,
+        description=str(row.snapshot.get("description") or ""),
+        kind=row.kind,
+        level=row.level,
+        suggested=review.proposed(row, rows) if row.level is None else None,
+        instructions=row.name == review.INSTRUCTIONS,
+    )
 
 
 class Skill(BaseModel):
@@ -118,14 +134,16 @@ class Held(BaseModel):
 
 
 class Row(BaseModel):
+    """`spaces_only`: only a Space can have it, never everyone or one person."""
+
     id: str
     name: str
     host: str
     sign_in: SignIn
-    changes: Changes
     paused: bool
     status: ConnectionStatus
     shares: list[Share]
+    spaces_only: bool
     added_by: Ref | None
     mine: bool
 
@@ -133,7 +151,6 @@ class Row(BaseModel):
 class Listing(BaseModel):
     connections: list[Row]
     pending: int
-    signed_servers: list[str]
     hub_address: str | None
 
 
@@ -148,13 +165,11 @@ class Connection(Row):
     signed_server: str | None
     skills: SkillsMode
     created_at: datetime
-    requested_changes: Changes | None
     has_key: bool
     signed_in: bool
     tools: list[Tool]
     skill_list: list[Skill]
     knowledge: list[Knowledge]
-    agents: list[Held]
     can: Can
     note: str | None
 
@@ -198,13 +213,11 @@ class AgentShares(BaseModel):
 
 class NewBody(BaseModel):
     name: str
-    url: str | None = None
+    url: str
     sign_in: SignIn
-    signed_server: str | None = None
 
 
 class PatchBody(BaseModel):
-    changes: Changes | None = None
     skills: SkillsMode | None = None
 
 
@@ -224,32 +237,51 @@ class DecisionBody(BaseModel):
 
 
 class ToolBody(BaseModel):
-    kind: ToolKind | None = None
-    state: Literal["approved", "off"]
+    level: Level
 
 
 class SkillBody(BaseModel):
     state: Literal["approved"]
 
 
-class GiveBody(BaseModel):
-    agent_id: str
-
-
 class Link(BaseModel):
     link: str
+
+
+class Asked(BaseModel):
+    """A person's own request card from a chat that shows none. `needs` is what its press takes,
+    `chat` the web chat that goes on after it."""
+
+    headline: str
+    facts: list[str]
+    button: str | None
+    needs: Literal["key", "sign_in"] | None
+    chat: str | None
+
+
+class PressBody(BaseModel):
+    key: str | None = None
+
+
+class Pressed(BaseModel):
+    link: str | None
 
 
 def _status(text: str) -> int:
     """A refusal's status: gone is 404, one that names who may act 403, the rest a request to
     change what was sent."""
-    if text == agents.GONE:
+    if text == GONE:
         return 404
     return 403 if text in (NOT_YOURS, ADMIN_ONLY) else 422
 
 
 def _refusal(text: str) -> HTTPException:
     return HTTPException(status_code=_status(text), detail=text)
+
+
+def _bare(text: str) -> str:
+    """A card's words without the emoji they start with in chat."""
+    return re.sub(r"^\W+", "", text)
 
 
 def _agent_name(agent: BetaManagedAgentsAgent) -> str:
@@ -285,19 +317,18 @@ class _Names:
             name=conn.name,
             host=shown_host(conn),
             sign_in=conn.sign_in,
-            changes=conn.changes,
             paused=conn.paused,
             status=entry.status,
             shares=[self.share(s) for s in entry.shares],
+            spaces_only=conn.kept_to_spaces,
             added_by=self.person(conn.added_by),
             mine=entry.mine,
         )
 
 
 def connections_router(runtime: WebRuntime) -> APIRouter:
-    """The routes. Giving a connection to an agent and the rules of a share need the agents
-    client, so the deps are built on first use and a route that needs them answers 503
-    where this process reads none."""
+    """The routes. The rules of a share need the agents client, so the deps are built on first use
+    and a route that needs them answers 503 where this process reads none."""
     router = APIRouter()
 
     @cache
@@ -367,36 +398,21 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
         found = await views.detail(deps(), actor, connection_id)
         if found is None:
-            raise HTTPException(status_code=404, detail=agents.GONE)
+            raise HTTPException(status_code=404, detail=GONE)
         tenant_id = actor.person.tenant_id
         conn = found.entry.connection
         known = await names(tenant_id, conn.added_by, *(s.person_id for s in found.entry.shares))
-        listed = {a.id: a for a in await listed_agents(runtime, tenant_id)}
-        held = [listed[a] for a in found.agents if a in listed]
-        faces = await avatars_of(runtime, tenant_id, held)
         return Connection(
             **known.row(found.entry).model_dump(),
             url=shown_address(actor, conn),
             signed_server=conn.signed_server,
             skills=conn.skills,
             created_at=conn.created_at,
-            requested_changes=found.requested_changes,
             has_key=conn.key_ciphertext is not None,
             signed_in=found.signed_in,
-            tools=[
-                Tool(
-                    name=t.name,
-                    description=str(t.snapshot.get("description") or ""),
-                    suggested=t.suggested,
-                    kind=t.kind,
-                    state=t.state,
-                    instructions=t.name == INSTRUCTIONS,
-                )
-                for t in found.tools
-            ],
+            tools=[_tool(t, found.tools) for t in found.tools],
             skill_list=[Skill(uri=s.uri, name=s.name, state=s.state) for s in found.skills],
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
-            agents=[Held(id=a.id, name=_agent_name(a), avatar=faces.get(a.id)) for a in held],
             can=Can(edit=found.can_edit, resume=found.can_resume, review=found.can_review),
             note=found.note,
         )
@@ -420,22 +436,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-
-    async def givable(caller: WebCaller, actor: Actor, agent_id: str) -> BetaManagedAgentsAgent:
-        """The agent, if this person may give it a connection or take one from it."""
-        if actor.admin:
-            try:
-                target = await agent_admin.load_admin_target(
-                    change_deps(runtime).edit,
-                    actor=actor_of(caller),
-                    ma_agent_id=agent_id,
-                    what="Giving a connection",
-                )
-            except AgentEditError as exc:
-                raise edit_refusal(exc) from exc
-            if agents.built_in_by_admin(actor, target.agent):
-                return target.agent
-        return await editable(caller, agent_id)
 
     async def _shared(actor: Actor, done: Done | Waiting | Decided, response: Response) -> Share:
         """The share a change made or asked for; 202 when an admin has yet to decide."""
@@ -462,12 +462,10 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         if actor.admin:
             async with runtime.sessionmaker() as db:
                 pending = await queue.count_pending(db, tenant_id=actor.person.tenant_id)
-        call_deps = deps()
         return Listing(
             connections=[known.row(e) for e in entries],
             pending=pending,
-            signed_servers=list(views.signed_servers(call_deps, actor)),
-            hub_address=call_deps.hub_address,
+            hub_address=connection_deps.hub_address(deps().settings, actor.person.platform),
         )
 
     @router.post(base, status_code=201)
@@ -482,11 +480,38 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 name=body.name,
                 url=body.url,
                 sign_in=body.sign_in,
-                signed_server=body.signed_server,
             ),
         )
         assert isinstance(done, Done) and done.connection is not None, "an add makes a connection"
         return await connection_doc(actor, done.connection.id)
+
+    @router.get(f"{base}/asked/{{request_id}}")
+    async def asked(request_id: uuid.UUID, caller: User) -> Asked:  # pyright: ignore[reportUnusedFunction]
+        found = await connect.opened(deps(), await asker(caller), request_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=NO_LONGER_VALID_MESSAGE)
+        row, card = found
+        shown = shown_of(row)
+        chat = row.origin_thread_id or ""
+        facts = [*card.facts, *([card.footer] if card.footer and not card.buttons else [])]
+        return Asked(
+            headline=_bare(card.headline),
+            facts=["Use the newer link in your chat."] if card.state == "replaced" else facts,
+            button=_bare(card.buttons[0].label) if card.buttons else None,
+            needs=None if shown is None else shown.needs,
+            chat=chat.removeprefix("web:") if chat.startswith("web:") else None,
+        )
+
+    @router.post(f"{base}/asked/{{request_id}}")
+    async def press(request_id: uuid.UUID, body: PressBody, caller: User) -> Pressed:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        found = await connect.opened(deps(), actor, request_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=NO_LONGER_VALID_MESSAGE)
+        step = await connect.press(deps(), actor, found[0].token, key=body.key)
+        text = "Enter the key." if step.kind == "form" else step.text
+        await settle(actor, "connect", Refused(text) if text else Done())
+        return Pressed(link=step.link)
 
     @router.get(f"{base}/requests")
     async def open_requests(caller: Manager) -> list[Request]:  # pyright: ignore[reportUnusedFunction]
@@ -513,9 +538,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                     connection=None
                     if conn is None
                     else Mentioned(id=str(conn.id), name=conn.name, host=shown_host(conn)),
-                    agent=Ref(id=row.agent_id, name=entry.agent or "")
-                    if row.agent_id is not None
-                    else None
+                    agent=None
                     if conn is not None
                     else Ref(
                         id=agent.id if agent else str(share.agent_id if share else ""),
@@ -617,7 +640,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.patch(f"{base}/{{connection_id}}")
     async def change(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: PatchBody, caller: User, response: Response
+        connection_id: uuid.UUID, body: PatchBody, caller: User
     ) -> Connection:
         actor = await asker(caller)
         if body.skills is not None:
@@ -626,14 +649,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 "skills",
                 await requests.set_skills_mode(deps().changes, actor, connection_id, body.skills),
             )
-        if body.changes is not None:
-            done = await settle(
-                actor,
-                "changes",
-                await requests.set_changes(deps().changes, actor, connection_id, body.changes),
-            )
-            if isinstance(done, Waiting):
-                response.status_code = 202
         return await connection_doc(actor, connection_id)
 
     @router.delete(f"{base}/{{connection_id}}", status_code=204)
@@ -716,20 +731,10 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         caller: Manager,
     ) -> Tool:
         actor = await asker(caller)
-        off, kind = body.state == "off", body.kind
         await settle(
             actor,
             "tool",
-            await requests.review(
-                deps().changes,
-                actor,
-                connection_id,
-                reads=(name,) if kind == "read" and not off else (),
-                changes=(name,) if kind == "change" and not off else (),
-                off=(name,) if off else (),
-            )
-            if off or kind is not None
-            else Refused("Choose whether this tool reads or changes."),
+            await requests.review(deps().changes, actor, connection_id, tools={name: body.level}),
         )
         async with runtime.sessionmaker() as db:
             rows = await store.list_tools(
@@ -737,15 +742,8 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
         row = next((t for t in rows if t.name == name), None)
         if row is None:
-            raise HTTPException(status_code=404, detail=agents.GONE)
-        return Tool(
-            name=row.name,
-            description=str(row.snapshot.get("description") or ""),
-            suggested=row.suggested,
-            kind=row.kind,
-            state=row.state,
-            instructions=row.name == INSTRUCTIONS,
-        )
+            raise HTTPException(status_code=404, detail=GONE)
+        return _tool(row, rows)
 
     @router.put(f"{base}/{{connection_id}}/skills/{{uri:path}}")
     async def approve_skill(  # pyright: ignore[reportUnusedFunction]
@@ -766,33 +764,8 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
         row = next((s for s in rows if s.uri == uri), None)
         if row is None:
-            raise HTTPException(status_code=404, detail=agents.GONE)
+            raise HTTPException(status_code=404, detail=GONE)
         return Skill(uri=row.uri, name=row.name, state=row.state)
-
-    @router.post(f"{base}/{{connection_id}}/agents", status_code=201)
-    async def give(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID, body: GiveBody, caller: User
-    ) -> Held:
-        actor = await asker(caller)
-        agent = await givable(caller, actor, body.agent_id)
-        await settle(
-            actor,
-            "give",
-            await agents.give(deps().changes, actor, connection_id, agent),
-        )
-        faces = await avatars_of(runtime, actor.person.tenant_id, [agent])
-        return Held(id=agent.id, name=_agent_name(agent), avatar=faces.get(agent.id))
-
-    @router.delete(f"{base}/{{connection_id}}/agents/{{agent_id}}", status_code=204)
-    async def take(connection_id: uuid.UUID, agent_id: str, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
-        actor = await asker(caller)
-        agent = await givable(caller, actor, agent_id)
-        await settle(
-            actor,
-            "take",
-            await agents.take(deps().changes, actor, connection_id, agent.id),
-        )
-        return Response(status_code=204)
 
     @router.get("/api/agents/{agent_id}/shares")
     async def agent_shares(agent_id: str, caller: User) -> AgentShares:  # pyright: ignore[reportUnusedFunction]

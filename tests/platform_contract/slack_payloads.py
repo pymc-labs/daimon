@@ -226,6 +226,7 @@ def _credential_modal(kind: CredentialRequestKind) -> Any:
     targets = {
         "env": "OPENAI_API_KEY",
         "env_file": ENV_FILE_TARGET,
+        "connect": "Tracker",
         "mcp": "my-server",
         "repo": build_skill_repo_target("https://github.com/owner/repo", "main", ""),
         "skill_repo": build_skill_repo_target("https://github.com/owner/skills", "main", "skills"),
@@ -244,12 +245,61 @@ def _credential_modal(kind: CredentialRequestKind) -> Any:
 _CREDENTIAL_KINDS: tuple[CredentialRequestKind, ...] = (
     "env",
     "env_file",
+    "connect",
     "mcp",
     "repo",
     "skill_repo",
 )
 for _kind in _CREDENTIAL_KINDS:
     entry(f"credential_modal_{_kind}", "slack", "view")(lambda kind=_kind: _credential_modal(kind))
+
+
+def _connection_card(state: Any) -> Any:
+    from daimon.core.connections.connect_card import Shown
+    from daimon.core.posted_controls import card_for_request
+    from daimon.core.posted_controls.slack_blocks import build_card_blocks
+    from daimon.core.stores.domain import CredentialRequestRow
+
+    now = datetime.now(UTC)
+    shown = Shown(sign_in="key", standing="admin", address="tracker.example.com", needs="key")
+    row = CredentialRequestRow(
+        token="tok_test",
+        kind="connect",
+        tenant_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        account_id=uuid.uuid4(),
+        target="Tracker",
+        mcp_server_url="https://tracker.example.com/mcp",
+        requester_platform_user_id="U1",
+        channel_id="C1",
+        platform="slack",
+        parent_channel_id="C1",
+        origin_thread_id="1.1",
+        posted_message_id="1.2",
+        idempotency_key=uuid.uuid4(),
+        target_name="research-bot",
+        responder_name="Daimon",
+        created_at=now,
+        expires_at=now,
+        used_at=None,
+        shown=shown.model_dump(mode="json"),
+    )
+    return build_card_blocks(card_for_request(row, state=state), token=row.token)
+
+
+entry("connection_card_requested", "slack", "blocks")(lambda: _connection_card("requested"))
+entry("connection_card_expired", "slack", "blocks")(lambda: _connection_card("expired"))
+
+
+@entry("connection_sign_in_link_ephemeral", "slack", "blocks")
+def connection_sign_in_link_ephemeral() -> Any:
+    from daimon.adapters.slack.connection_cards import (
+        _link_blocks,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    return _link_blocks(
+        "Sign in to Tracker.", "https://daimon.example.com/oauth/mcp/start?state=x"
+    )["blocks"]
 
 
 @entry("notice_modal", "slack", "view")
@@ -809,7 +859,7 @@ def turn_card_working_with_cancel() -> Any:
 
     state = _card_state(
         "TOOL_RUNNING",
-        plan_lines=("☑️ Load the data", "⏳ Fit the model", "\u2007\u2007\u2007Write it up"),
+        plan_lines=("☑️ Load the data", "⏳ Fit the model", "☐ Write it up"),
         tool_lines=("+3 earlier", "☑️ Read a file", "⏳ Running a command"),
         text_preview="Preview text.",
     )

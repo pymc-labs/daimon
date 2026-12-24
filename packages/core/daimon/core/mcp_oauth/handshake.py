@@ -69,16 +69,17 @@ async def begin_mcp_oauth_flow(
     state: str | None = None,
     code_verifier: str | None = None,
 ) -> McpOAuthFlowRow:
-    """Mint the flow row for a consumed `mcp_oauth` request; return it.
+    """Mint the flow row for a consumed sign-in request; return it.
 
     The caller has already spent the request row for its requester, so the
     identity on the flow (tenant, account, agent) is the requester's and the
-    credential the callback writes lands in that person's vault only.
+    credential the callback writes lands in that person's vault only. A request for a
+    connection holds the grant under the connection, not the agent.
     """
-    if request.kind != "mcp_oauth":
+    if request.kind not in ("mcp_oauth", "connect", "connection_sign_in"):
         raise ValueError(f"kind={request.kind!r} does not start an OAuth flow")
     if request.mcp_server_url is None:
-        raise ValueError("an mcp_oauth request must name its server URL")
+        raise ValueError("a sign-in request must name its server URL")
     pkce = generate_pkce(verifier=code_verifier)
     return await flows_store.create_flow(
         session,
@@ -86,7 +87,7 @@ async def begin_mcp_oauth_flow(
         request_token=request.token,
         tenant_id=request.tenant_id,
         account_id=request.account_id,
-        agent_id=request.agent_id,
+        agent_id=request.connection_id or request.agent_id,
         server_name=request.target,
         mcp_server_url=request.mcp_server_url,
         redirect_uri=callback_url(app_root_url),

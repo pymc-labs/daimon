@@ -18,9 +18,9 @@ from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.file_edit_card import FileEditCards
 from daimon.adapters.discord.room_write_approval import RoomWriteApprovals
-from daimon.adapters.mcp import door_relay
+from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.scheduler.main import _build_fire
-from daimon.core import door_issue, door_send
+from daimon.core import door_issue
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
 from daimon.core.caller_proof import (
@@ -29,7 +29,7 @@ from daimon.core.caller_proof import (
     REFUSE_WRITE_NEEDS_PERSON,
     CallerRefused,
 )
-from daimon.core.config import DirectMessagePolicy
+from daimon.core.config import DirectMessagePolicy, McpIdentitySettings
 from daimon.core.direct_messages import (
     DirectMessageAccessRevoked,
     admit_cold_dm,
@@ -38,11 +38,20 @@ from daimon.core.direct_messages import (
     start_cold_dm,
     start_dm,
 )
-from daimon.core.door_approval import REFUSE_WRITE_RETRY, WRITE_ALREADY_DONE
+from daimon.core.door_approval import (
+    APPROVAL_ACCESS_CHANGED,
+    APPROVAL_ENDED,
+    APPROVAL_EXPIRED,
+    APPROVAL_UNAVAILABLE,
+    REFUSE_WRITE_RETRY,
+    WRITE_ALREADY_DONE,
+    approval_refusal_message,
+)
 from daimon.core.door_arguments import prepare_arguments
 from daimon.core.door_comparison import (
     effective_session_matches,
     installed_door_pairs,
+    recorded_door_registration,
     same_installation,
 )
 from daimon.core.door_execution import (
@@ -53,7 +62,7 @@ from daimon.core.door_execution import (
 )
 from daimon.core.door_issue import IssuedApproval, issue_approval
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import PRIVATE_DRAFT, DoorChoice
+from daimon.core.door_selection import PRIVATE_DRAFT
 from daimon.core.door_send import claim_write
 from daimon.core.door_write_face import PrivateApproval, Refusal, ThreadApproval
 from daimon.core.features.service import FeatureActor, change_feature
@@ -62,18 +71,19 @@ from daimon.core.membership import Membership
 from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_snapshot import fingerprint_identity, fingerprint_mutable
 from daimon.core.stores import dm_access
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import find_platform_principal, mark_principal_foreign
-from daimon.core.stores.platform_names import KnownName
+from daimon.core.stores.mux_state import fixed_clock
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.spaces import named_space_id
 from daimon.core.stores.tenants import get_tenant, set_provision_status
-from daimon.core.stores.thread_sessions import get_live_thread_session
+from daimon.core.stores.thread_sessions import get_live_thread_session, record_snapshot
 from daimon.core.stores.turn_origins import revoke_origin_read_stamp
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import RoomWriteHost
@@ -88,6 +98,7 @@ from daimon.testing.ma_sessions import session_turn_sse
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_door import CardWrite, Document, History, LiveCaller, Placed, UnattendedCaller
+from sqlalchemy import event as sql_event
 from sqlalchemy import text
 
 from packages.core.tests.test_door_decision import MESSAGE
@@ -157,31 +168,6 @@ def outputs_settle_immediately(monkeypatch):
     monkeypatch.setattr("daimon.core.output_delivery._MIN_SETTLE_S", 0)
 
 
-@pytest.fixture
-def offered(monkeypatch):
-    """Install the private writes as the offer will. No server offers them yet."""
-    from daimon.core import door_selection
-
-    placed = door_selection.placed_doors
-
-    async def with_private_writes(sessions, request, **options):
-        choices = await placed(sessions, request, **options)
-        if request.caller.kind != "dm" or not request.caller.attended:
-            return choices
-        return tuple(
-            DoorChoice(choice.registration, choice.reads, (PRIVATE_DRAFT, *WRITES))
-            for choice in choices
-        )
-
-    monkeypatch.setattr(door_selection, "placed_doors", with_private_writes)
-
-
-@pytest.fixture
-def opened(offered, monkeypatch):
-    """The offer, and the switch that keeps private writes shut until it ships."""
-    monkeypatch.setattr("daimon.core.door_issue.PRIVATE_WRITES_OPEN", True)
-
-
 async def _start(world: World, *, management=True, file_edits=()):
     writes = (PRIVATE_DRAFT, *WRITES)
     reads = ("read", "report") if file_edits else ("read",)
@@ -211,6 +197,7 @@ async def _start(world: World, *, management=True, file_edits=()):
         await make_tenant_config(db, tenant=tenant, agent_name="reader", environment_name="default")
         await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
         await set_dm_enabled(db, tenant_id=tenant_id, enabled=True)
+        await _switch(db, tenant_id, "0", key="dm_debounce_seconds")
     await _set_spaces(world.room, {"member": _space()})
     await _tie_address(world.room)
 
@@ -359,7 +346,6 @@ def _installed(world):
     return [config["name"] for config in toolset["configs"]]
 
 
-@pytest.mark.usefixtures("offered")
 @pytest.mark.parametrize("management", [True, False], ids=["with-daimon", "receiver-only"])
 async def test_a_chat_that_holds_private_writes_still_reads_and_drafts(world, management):
     """A newer server may have prepared this chat. Every check must expect its tools."""
@@ -405,41 +391,6 @@ async def test_a_chat_that_holds_private_writes_still_reads_and_drafts(world, ma
     assert [config.name for config in toolset.configs] == ["read", PRIVATE_DRAFT, *WRITES]
 
 
-@pytest.mark.parametrize("tool", WRITES)
-async def test_private_writes_stay_shut(world, offered, tool, monkeypatch):
-    """Nothing lists, asks about or sends one, even in a chat that already holds the tools."""
-    await _start(world)
-    chat = await _open(world)
-    results = []
-    send_approved_write = AsyncMock(wraps=door_relay.send_approved_write)
-    monkeypatch.setattr(door_relay, "send_approved_write", send_approved_write)
-
-    async def send_directly():
-        issued = await _issue(world, tool)
-        assert isinstance(issued, Refusal)
-        results.append(await _send(world, tool))
-
-    await _during_a_turn(world, chat, send_directly)
-    listed = json.loads(world.discovered[3][2])["result"]["tools"]
-    assert [item["name"] for item in listed] == ["read", PRIVATE_DRAFT]
-    assert results[0]["isError"]
-    assert results[0]["content"][0]["text"] == REFUSE_WRITE_NEEDS_PERSON
-    send_approved_write.assert_not_awaited()
-
-    world.next_stream = _asks(tool)
-    await _say(world, chat, 2)
-    refused = _decisions(world)[-1]
-    assert refused["result"] == "deny" and refused["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
-    assert not await _rows(world) and not _sent(world)
-
-
-async def test_no_server_offers_a_private_write_yet(world):
-    await _start(world)
-    await _say(world, await _open(world), 1)
-    assert _installed(world) == ["read", PRIVATE_DRAFT]
-
-
-@pytest.mark.usefixtures("offered")
 @pytest.mark.parametrize("sourced", [False, True], ids=["cold", "dm-me"])
 async def test_a_private_turn_is_pinned_and_stop_ends_it(world, sourced):
     await _start(world)
@@ -519,7 +470,6 @@ async def _issue(world: World, tool, arguments=ARGUMENTS, *, tool_use_id="ask"):
             tool_use_id=tool_use_id, server_name="tools", tool_name=tool, input=arguments
         ),
         turn_ends_at=asyncio.get_running_loop().time() + 30,
-        requester=KnownName("Garden"),
     )
 
 
@@ -557,7 +507,6 @@ async def _approve(world: World, chat, tool, relay_calls, *, suffix=1, arguments
     await _during_a_turn(world, chat, press_then_call, suffix=suffix)
 
 
-@pytest.mark.usefixtures("opened")
 @pytest.mark.parametrize("sourced", [False, True], ids=["cold", "dm-me"])
 @pytest.mark.parametrize("tool", WRITES)
 async def test_an_approved_private_write_is_sent_once_with_a_private_document(world, tool, sourced):
@@ -588,7 +537,6 @@ async def test_an_approved_private_write_is_sent_once_with_a_private_document(wo
     assert (await _send(world, tool))["isError"] and len(_sent(world)) == 1
 
 
-@pytest.mark.usefixtures("opened")
 @pytest.mark.parametrize("imported", [True, False], ids=["imported", "missing"])
 async def test_a_personal_google_write_needs_a_company_email(world, monkeypatch, imported):
     monkeypatch.setattr(door_issue, "PERSONAL_GOOGLE_TOOLS", frozenset({"share"}))
@@ -612,7 +560,6 @@ async def test_a_personal_google_write_needs_a_company_email(world, monkeypatch,
     assert [row.tool for row in await _rows(world)] == ["revise"]
 
 
-@pytest.mark.usefixtures("opened")
 async def test_a_company_email_taken_away_after_the_press_sends_nothing(world, monkeypatch):
     await _start(world)
     chat = await _open(world)
@@ -629,55 +576,40 @@ async def test_a_company_email_taken_away_after_the_press_sends_nothing(world, m
     assert results[0]["content"][0]["text"] == REFUSE_UNVERIFIED_COMPANY_EMAIL
 
 
-@pytest.mark.usefixtures("opened")
-async def test_a_second_claim_of_the_same_approval_sends_nothing(world):
+@pytest.mark.parametrize("after_send", ["same", "stop", "lost_email", "lookup_unavailable"])
+async def test_a_second_claim_of_the_same_approval_sends_nothing(world, after_send):
     await _start(world)
     chat = await _open(world)
     results = []
 
+    def fail_lookup(_connection, _cursor, statement, *_):
+        if "FROM write_proofs" in statement and "write_proofs.answered_at IS NOT NULL" in statement:
+            raise OSError("database unavailable")
+
     async def send_twice():
         world.wire.replies.append(relay._json_reply(relay.RESULT))
         results.extend(await asyncio.gather(_send(world, "share"), _send(world, "share")))
-        results.append(await _send(world, "share"))
+        if after_send in ("stop", "lookup_unavailable"):
+            await _stop(world, chat)
+        elif after_send == "lost_email":
+            async with world.sessions.begin() as db:
+                await db.execute(text("DELETE FROM account_external_ids WHERE kind = 'email'"))
+        engine = world.sessions.kw["bind"].sync_engine
+        if after_send == "lookup_unavailable":
+            sql_event.listen(engine, "before_cursor_execute", fail_lookup)
+        try:
+            results.append(await _send(world, "share"))
+        finally:
+            if after_send == "lookup_unavailable":
+                sql_event.remove(engine, "before_cursor_execute", fail_lookup)
 
     await _approve(world, chat, "share", send_twice)
     assert sum(result.get("isError") is not True for result in results) == 1
-    assert results[2]["content"][0]["text"] == WRITE_ALREADY_DONE
+    expected = APPROVAL_UNAVAILABLE if after_send == "lookup_unavailable" else WRITE_ALREADY_DONE
+    assert results[2]["content"][0]["text"] == expected
     assert len(_sent(world)) == 1 and len(await _rows(world)) == 1
 
 
-@pytest.mark.usefixtures("opened")
-async def test_closing_private_writes_refuses_an_existing_approval(world, monkeypatch):
-    await _start(world)
-    chat = await _open(world)
-
-    async def claim_after_closing():
-        monkeypatch.setattr(door_issue, "PRIVATE_WRITES_OPEN", False)
-        identify_write = AsyncMock(wraps=door_send.identify_write)
-        monkeypatch.setattr(door_send, "identify_write", identify_write)
-        credential = await _verified_dm_credential(world)
-        (registration,) = eligible_door_registrations(world.settings)
-        claim = await claim_write(
-            world.sessions,
-            settings=world.settings,
-            discord=world.discord.reader,
-            client=world.deps.anthropic,
-            credential=credential,
-            registration=registration,
-            tool="share",
-            arguments=prepare_arguments("tools", "share", ARGUMENTS),
-            deadline=asyncio.get_running_loop().time() + 10,
-        )
-        assert isinstance(claim, Refusal)
-        identify_write.assert_not_awaited()
-        (row,) = await _rows(world)
-        assert row.status == "approved"
-
-    await _approve(world, chat, "share", claim_after_closing)
-    assert not _sent(world)
-
-
-@pytest.mark.usefixtures("opened")
 async def test_changed_arguments_are_not_the_approved_write(world):
     await _start(world)
     chat = await _open(world)
@@ -695,9 +627,11 @@ async def test_changed_arguments_are_not_the_approved_write(world):
     assert (await _send(world, "share"))["isError"] and not _sent(world)
 
 
-@pytest.mark.usefixtures("opened")
-@pytest.mark.parametrize("change", ["stop", "space", "rule"])
-async def test_a_change_after_the_press_sends_nothing(world, change):
+@pytest.mark.parametrize(
+    ("change", "approved"),
+    [("stop", False), ("stop", True), ("space", True), ("rule", True), ("expired", True)],
+)
+async def test_access_lost_before_send(world, change, approved):
     await _start(world)
     chat = await _open(world)
     results = []
@@ -707,6 +641,17 @@ async def test_a_change_after_the_press_sends_nothing(world, change):
             await _stop(world, chat)
         elif change == "space":
             await _set_spaces(world.room, {"member": _space("799")})
+        elif change == "expired":
+            (row,) = await _rows(world)
+            async with world.sessions.begin() as db:
+                expired = await proofs.apply(
+                    db,
+                    tenant=row.tenant_id,
+                    run=row.run_id,
+                    event=proofs.Expire(row.id),
+                    clock=fixed_clock(row.expires_at),
+                )
+            assert expired.outcome is proofs.Outcome.EXPIRED
         else:
             tenant_id = world.room.tenant_id
             (registration,) = eligible_door_registrations(world.settings)
@@ -723,11 +668,22 @@ async def test_a_change_after_the_press_sends_nothing(world, change):
                 )
         results.append(await _send(world, "share"))
 
-    await _approve(world, chat, "share", change_then_send)
+    if approved:
+        await _approve(world, chat, "share", change_then_send)
+    else:
+        await _during_a_turn(world, chat, change_then_send)
     assert results[0]["isError"] and not _sent(world)
+    expected = {
+        "stop": APPROVAL_ENDED,
+        "space": APPROVAL_ACCESS_CHANGED,
+        "rule": APPROVAL_ACCESS_CHANGED,
+        "expired": APPROVAL_EXPIRED,
+    }[change]
+    assert results[0]["content"][0]["text"] == (
+        expected if approved else "A person needs to request and confirm this in chat."
+    )
 
 
-@pytest.mark.usefixtures("opened")
 @pytest.mark.parametrize(
     ("change", "sourced", "audience_on", "reply_refusal"),
     [
@@ -892,10 +848,6 @@ async def test_private_chat_checks_current_access(
                 assert denied.value.reason == reply_refusal
         return
 
-    world.monkeypatch.setattr(
-        "daimon.adapters.discord.commands.direct_messages.debounce_seconds",
-        AsyncMock(return_value=0),
-    )
     http, bot, cog = private_chat()
     # Progress updates also check delivery and can quarantine the chat while
     # the provider is claiming the approval. Exercise that guard in the reply cases.
@@ -951,23 +903,32 @@ async def test_private_chat_checks_current_access(
         return
     if when == "before_press":
         assert decision["result"] == "deny"
-        assert decision["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
-        assert "Nothing changed." in http.text(http.messages[message["id"]])
+        refusal = {
+            "workspace_archived": REFUSE_WRITE_RETRY,
+            "source_facts_expired": REFUSE_WRITE_RETRY,
+            "foreign_home": APPROVAL_ACCESS_CHANGED,
+        }.get(change, approval_refusal_message(reply_refusal))
+        assert decision["deny_message"] == refusal
+        assert any(
+            refusal in item["content"]
+            for container in http.messages[message["id"]]["components"]
+            for item in container["components"]
+            if item["type"] == 10
+        )
         assert not results
     else:
         assert decision["result"] == "allow"
         (result,) = results
         assert result.get("isError") is True
         refusal = (
-            REFUSE_WRITE_RETRY if change == "workspace_archived" else REFUSE_WRITE_NEEDS_PERSON
+            REFUSE_WRITE_RETRY
+            if change in ("workspace_archived", "source_facts_expired")
+            else approval_refusal_message(reply_refusal)
         )
-        assert result["content"] == [
-            {"type": "text", "text": refusal.removeprefix("Nothing changed. ")}
-        ]
+        assert result["content"] == [{"type": "text", "text": refusal}]
     assert not _sent(world)
 
 
-@pytest.mark.usefixtures("opened")
 async def test_a_passing_failure_says_to_try_again(world, monkeypatch):
     await _start(world)
     chat = await _open(world)
@@ -988,11 +949,10 @@ async def test_a_passing_failure_says_to_try_again(world, monkeypatch):
     await _approve(world, chat, "share", fail_then_send, suffix=2)
     asked, sent = answers
     assert isinstance(asked, Refusal) and asked.title == REFUSE_WRITE_RETRY
-    assert sent["isError"] and REFUSE_DISCORD_ACCESS_UNAVAILABLE in sent["content"][0]["text"]
+    assert sent["isError"] and sent["content"][0]["text"] == REFUSE_WRITE_RETRY
     assert not _sent(world)
 
 
-@pytest.mark.usefixtures("opened")
 async def test_a_private_write_carries_every_space_of_the_person(world):
     await _start(world)
     await _set_spaces(world.room, {name: _space() for name in ("member", "second")})
@@ -1067,7 +1027,6 @@ async def _run_private_routine(world: World, during_the_fire, stream):
     assert checked
 
 
-@pytest.mark.usefixtures("opened")
 async def test_a_routine_in_a_private_chat_can_ask_for_no_write(world):
     await _start(world)
 
@@ -1149,7 +1108,7 @@ async def test_a_private_card_is_refused_in_a_room(world):
                 cancel=asyncio.Event(),
                 recovery_lifecycle=lambda _: RecordingLifecycle(),
                 attended=True,
-                room_write=RoomWriteHost(world.discord.reader, KnownName("Garden"), wait),
+                room_write=RoomWriteHost(world.discord.reader, wait),
                 **mention,
             )
         return _decisions(world)[-1]
@@ -1162,6 +1121,60 @@ async def test_a_private_card_is_refused_in_a_room(world):
     assert refused["result"] == "deny" and refused["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
     assert len(issued) == 1 and [row.tool for row in await _rows(world)] == ["revise"]
     assert (await _send(world, "share"))["isError"] and not _sent(world)
+
+
+async def test_an_open_private_chat_is_replaced_once_to_offer_writes(world):
+    await _start(world)
+    chat = await _open(world)
+    identity = world.settings.mcp_identity
+    (server,) = identity.doors
+    old_server = server.model_dump(mode="json")
+    old_server["door"]["tools"] = [entry for entry in server.door.tools if entry[0] not in WRITES]
+    old_server["door"]["cards"] = {}
+    world.settings.mcp_identity = McpIdentitySettings(
+        servers=[old_server], signing_key=identity.signing_key
+    )
+    app = world.app
+    world.app = create_mcp_app(
+        settings=world.settings, sessionmaker=world.sessions, anthropic=world.deps.anthropic
+    )
+    await _say(world, chat, 1)
+    old_tools = json.loads(world.discovered[3][2])["result"]["tools"]
+    assert [item["name"] for item in old_tools] == ["read", PRIVATE_DRAFT]
+    world.settings.mcp_identity = identity
+    world.app = app
+    (registration,) = eligible_door_registrations(world.settings)
+    # Seed the previous release's catalogue with the current declaration digest.
+    async with world.sessions.begin() as db:
+        row = await get_live_thread_session(
+            db,
+            tenant_id=world.room.tenant_id,
+            platform="discord",
+            thread_id=chat.scope_id,
+            account_id=chat.account_id,
+        )
+        assert row is not None and row.effective_config is not None
+        (slot,) = row.effective_config.declared_receivers
+        assert slot.writes == (PRIVATE_DRAFT,)
+        installed = registration.for_session(str(world.settings.mcp.public_url))
+        snapshot = row.effective_config.model_copy(
+            update={"declared_receivers": (slot.model_copy(update={"digest": installed.digest}),)}
+        )
+        await record_snapshot(
+            db,
+            id=row.id,
+            snapshot=snapshot,
+            identity_fingerprint=fingerprint_identity(snapshot),
+            mutable_fingerprint=fingerprint_mutable(snapshot),
+        )
+        assert recorded_door_registration(world.settings, snapshot, registration) == installed
+    assert len(world.creates) == 1 and _installed(world) == ["read", PRIVATE_DRAFT]
+    await _say(world, chat, 2)
+    assert len(world.creates) == 2 and _installed(world) == ["read", PRIVATE_DRAFT, *WRITES]
+    await _say(world, chat, 3)
+    assert len(world.creates) == 2
+    listed = json.loads(world.discovered[-2][2])["result"]["tools"]
+    assert [item["name"] for item in listed] == ["read", PRIVATE_DRAFT, *WRITES]
 
 
 class DiscordHTTP:
@@ -1319,7 +1332,6 @@ async def private_chat(world, monkeypatch) -> Callable:
         await cog.cog_unload()
 
 
-@pytest.mark.usefixtures("opened")
 @pytest.mark.parametrize("answer", ["approve", "deny"])
 @pytest.mark.parametrize("tool", WRITES)
 async def test_a_private_message_becomes_a_card_a_press_and_one_write(
@@ -1349,7 +1361,10 @@ async def test_a_private_message_becomes_a_card_a_press_and_one_write(
         (row,) = await _rows(world)
         assert row.status == "pending" and row.evidence.source.thread_id == chat.scope_id
         message, _ = http.button(answer)
-        assert "Save this change?" in http.text(message) and "First" in http.text(message)
+        face = http.text(message)
+        assert "Save this change?" in face and "First" in face
+        assert "Expires" in face
+        assert "Requester" not in face and "Only the person who asked" not in face
         for refused in (
             http.press(answer, user=OTHER),
             http.press(answer, guild_id=GUILD, member=http.member(ASKER)),
@@ -1380,18 +1395,3 @@ async def test_a_private_message_becomes_a_card_a_press_and_one_write(
         assert verified.document.place.kind == "private"
         assert CARDS[tool]["done"] in http.text(http.messages[row.card.message_ids[-1]])
     assert http.button("approve") is None and http.button("deny") is None
-
-
-async def test_the_private_chat_entry_shows_no_card_before_the_offer(
-    world, private_chat, offered, monkeypatch
-):
-    looked_up = AsyncMock(side_effect=ConnectionError("the vault is down"))
-    monkeypatch.setattr("daimon.core.mcp_vault.mounted_room_credential", looked_up)
-    await _start(world)
-    await _open(world)
-    http, _, cog = private_chat()
-    world.next_stream = _asks("share")
-    await cog.on_message(http.says("Save this change", 730000000000000091))
-    assert _decisions(world)[-1]["deny_message"] == REFUSE_WRITE_NEEDS_PERSON
-    assert not http.enabled.is_set() and not await _rows(world) and not _sent(world)
-    looked_up.assert_not_awaited()

@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import anthropic
+from daimon.adapters.slack.connection_cards import press_connection_card, run_connect_submission
 from daimon.adapters.slack.credential_forms import (
     CRED_CALLBACK_PREFIX,
     CredentialSubmissionDecision,
@@ -52,6 +53,7 @@ from daimon.core.agent_pins import (
     FormPinRefused,
     request_pin_refusal,
 )
+from daimon.core.connections.connect_card import CONNECT_KINDS
 from daimon.core.credential_requests import (
     CredentialRequestKind,
 )
@@ -75,6 +77,7 @@ __all__ = [
     "build_credential_modal",
     "evaluate_credential_submission",
     "handle_credential_request_click",
+    "run_connect_submission",
     "run_env_credential_submission",
     "run_env_file_credential_submission",
     "run_mcp_credential_submission",
@@ -281,8 +284,22 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
             await edit_posted_card(client, row=row, state="expired")
         return
 
-    if row.kind in ("watch_credential", "connection_key", "connection_sign_in"):
-        # Watches and connections' forms are Discord only; Slack never opens them.
+    if row.kind in CONNECT_KINDS:
+        # The key form opens first of all, within the trigger's three seconds.
+        await press_connection_card(
+            runtime,
+            client,
+            row=row,
+            team_id=team_id,
+            user_id=user_id,
+            channel_id=channel_id,
+            message_ts=message_ts,
+            trigger_id=trigger_id,
+        )
+        return
+
+    if row.kind == "watch_credential":
+        # A watch's key form is Discord only; Slack never opens it.
         await post_ephemeral(
             client, channel_id=channel_id, user_id=user_id, text=NO_LONGER_VALID_MESSAGE
         )

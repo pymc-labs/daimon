@@ -37,12 +37,10 @@ _TOOLS = {
     "approve_server_skill_update",
     "use_my_connections",
     "make_change",
-    "add_connection",
     "change_connection",
     "remove_connection",
     "share_connection",
     "review_connection",
-    "give_connection_to_agent",
     "decide_connection_request",
     "share_agent",
 }

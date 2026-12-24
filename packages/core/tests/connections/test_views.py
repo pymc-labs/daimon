@@ -1,17 +1,14 @@
 """What a list and one connection's screen show each reader: who sees which connection, who
-sees its shares, every tool and the agents that hold it, and what the server is asked."""
+sees its shares and every tool, and what the server is asked."""
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import replace
 
 import pytest
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import views
 from daimon.core.connections.model import Actor, Person, shown_address, shown_host
 from daimon.core.connections.views import detail, listing
-from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.spaces import put_named_spaces, space_ids
@@ -90,7 +87,7 @@ async def test_a_reader_who_only_reaches_a_connection_sees_it_ready_unless_pause
 ) -> None:
     await scene.build()
     await scene.share_with_everyone()
-    await scene.approve("search", "read")  # "delete" still waits
+    await scene.approve("search", "full")  # "delete" still waits
     reader = Actor(scene.colleague, admin=False)
 
     (adder,) = await listing(scene.sessions, Actor(scene.adder, admin=False), now=NOW)
@@ -109,26 +106,18 @@ async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_
 ) -> None:
     await scene.build()
     await scene.share_with_everyone()
-    await scene.approve("search", "read")
-    async with scene.sessions.begin() as session:
-        await store.give_agent(
-            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
-            agent_id="agent_1", name="docs", given_by=scene.adder.account_id,
-        )  # fmt: skip
+    await scene.approve("search", "full")
 
     owner = await detail(scene.deps, Actor(scene.adder, admin=False), scene.conn.id)
     member = await detail(scene.deps, Actor(scene.colleague, admin=False), scene.conn.id)
 
     assert owner is not None and member is not None
-    assert [(t.name, t.state) for t in owner.tools] == [
-        ("delete", "waiting"),
-        ("search", "approved"),
-    ]
-    assert [s.uri for s in owner.skills] == [SKILL_URI] and owner.agents == ("agent_1",)
+    assert [(t.name, t.level) for t in owner.tools] == [("delete", None), ("search", "full")]
+    assert [s.uri for s in owner.skills] == [SKILL_URI]
     assert owner.knowledge == member.knowledge == (("FAQ", "docs://faq"),)
     assert (owner.can_edit, owner.can_review) == (True, False)
     assert [t.name for t in member.tools] == ["search"], "only what they may use now"
-    assert member.skills == () and member.agents == ()
+    assert member.skills == ()
     assert (member.can_edit, member.can_resume, member.entry.shares) == (False, False, ())
     assert scene.server.methods.count("tools/list") == 1, "the listing was asked once"
 
@@ -148,16 +137,10 @@ async def test_a_connection_the_reader_does_not_reach_is_hidden_or_shown_without
     assert scene.server.methods == [], "an admin who does not reach it does not ask the server"
 
 
-async def test_a_missing_sign_in_is_noted_and_an_open_request_and_a_pause_are_shown(
+async def test_a_missing_sign_in_is_noted_and_a_pause_is_shown(
     scene: Scene,
 ) -> None:
     await scene.build(sign_in="person")
-    async with scene.sessions.begin() as session:
-        await requests.open_request(
-            session, tenant_id=scene.conn.tenant_id, kind="changes",
-            connection_id=scene.conn.id, payload={"changes": "allowed"},
-            requested_by=scene.adder.account_id,
-        )  # fmt: skip
     actor = Actor(scene.adder, admin=False)
 
     signed_out = await detail(scene.deps, actor, scene.conn.id)
@@ -168,42 +151,33 @@ async def test_a_missing_sign_in_is_noted_and_an_open_request_and_a_pause_are_sh
     paused = await detail(scene.deps, actor, scene.conn.id)
 
     assert signed_out is not None and paused is not None
-    assert (signed_out.signed_in, signed_out.requested_changes) == (False, "allowed")
+    assert signed_out.signed_in is False
     assert signed_out.note == "Sign in to Docs first." and not signed_out.can_resume
     assert paused.note is not None and "paused" in paused.note, "the refusal is told in words"
     assert paused.can_resume and paused.entry.status == "paused"
 
 
-async def test_an_admin_is_offered_the_signed_servers_open_to_their_workspace(
+async def test_an_admin_sees_the_tools_of_a_connection_nobody_added_before_anyone_has_it(
     scene: Scene,
 ) -> None:
+    """Nobody tries it out, so the server is asked as the admin who opens it: its tools show, and
+    wait for an admin."""
     await scene.build()
-    servers = [
-        SignedIdentityServer(
-            name=name,
-            url="https://data.example.com/mcp",
-            issuer="i",
-            audience="a",
-            direct_calls=direct,
-            workspaces=frozenset({workspace}),
+    async with scene.sessions.begin() as session:
+        nobodys = await store.create_connection(
+            session, tenant_id=scene.conn.tenant_id, key="pack", name="Pack",
+            url="https://pack.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
         )  # fmt: skip
-        for name, direct, workspace in (
-            ("open", True, "discord:g-1"),
-            ("closed", False, "discord:g-1"),
-            ("elsewhere", True, "discord:g-2"),
-        )
-    ]
-    door = {
-        "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "i",
-        "audience": "ledger", "agents": ["helper"], "workspaces": ["discord:g-1"],
-        "door": {"tools": [["summary", "read"]]},
-    }  # fmt: skip
-    identity = McpIdentitySettings(servers=[*servers, door])  # pyright: ignore[reportArgumentType]
-    deps = replace(scene.deps, upstream=replace(scene.deps.upstream, identity=identity))
-    person = replace(scene.adder, workspace_id="g-1")
 
-    assert views.signed_servers(deps, Actor(person, admin=True)) == ("open",), "no door is offered"
-    assert views.signed_servers(deps, Actor(person, admin=False)) == (), "members pick none"
+    member = await detail(scene.deps, Actor(scene.adder, admin=False), nobodys.id)
+    assert member is None and scene.server.methods == [], "a member neither sees nor asks it"
+    admin = await detail(scene.deps, Actor(scene.adder, admin=True), nobodys.id)
+
+    assert admin is not None and admin.entry.status == "review"
+    assert [(t.name, t.level) for t in admin.tools] == [("delete", None), ("search", None)]
+    assert "tools/call" not in scene.server.methods
+    member = await detail(scene.deps, Actor(scene.adder, admin=False), nobodys.id)
+    assert member is None, "looking opened nothing"
 
 
 async def test_a_share_may_name_people_met_in_chat_and_a_member_only_the_spaces_they_are_in(

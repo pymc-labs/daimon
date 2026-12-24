@@ -102,7 +102,6 @@ if TYPE_CHECKING:
     from daimon.core.place_decision import Restriction
     from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
-    from daimon.core.stores.platform_names import KnownName
     from daimon.core.turn.file_edits import FileEditCards
     from daimon_door import ToolKind
     from mux.contracts.ids import Scope
@@ -477,7 +476,6 @@ DOOR_WRITE_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRIT
 @dataclass(frozen=True)
 class RoomWriteHost:
     discord: DiscordAdmission
-    requester: KnownName
     wait: Callable[[IssuedApproval, DoorServer, asyncio.Event], Awaitable[ToolConfirmationResult]]
     file_edits: FileEditCards | None = None
     """Set in a private chat: the cards that ask once before edits to one file."""
@@ -521,7 +519,6 @@ async def decide_room_write(
     turn_ends_at: float,
     clock: Callable[[], datetime],
 ) -> ToolConfirmationResult:
-    from daimon.core import door_issue
     from daimon.core.door_comparison import installed_door_registration
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.door_selection import declared_door_choice
@@ -529,8 +526,7 @@ async def decide_room_write(
     from daimon.core.stores.audience_facts import FACTS_WAIT_S
 
     if (
-        (pin.private and not door_issue.PRIVATE_WRITES_OPEN)
-        or snapshot.receiver_vault_id is None
+        snapshot.receiver_vault_id is None
         or not snapshot.declared_receivers
         or call.tool_name
         not in declared_door_choice(registration, declaration, private=pin.private).writes
@@ -577,7 +573,6 @@ async def decide_room_write(
             registration=registration,
             call=call,
             turn_ends_at=turn_ends_at,
-            requester=host.requester,
         )
         if not isinstance(issued, IssuedApproval):
             return ToolConfirmationResult(allow=False, deny_message=issued.title)

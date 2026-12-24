@@ -748,7 +748,7 @@ def _features(**values: str) -> FeatureSnapshot:
 
 @pytest.mark.parametrize("setting", ["on", "ask"])
 def test_connections_on_says_who_may_have_some(setting: str) -> None:
-    from daimon.core.self_knowledge import CONNECTIONS_HINT, GIVEN_CONNECTIONS_HINT
+    from daimon.core.self_knowledge import CONNECTIONS_HINT, RUN_CONNECTIONS_HINT
 
     features = _features(connections="on", agent_connections=setting)
 
@@ -764,20 +764,20 @@ def test_connections_on_says_who_may_have_some(setting: str) -> None:
         {"sender_foreign": True},
         {"shared_channel": True},
     ):
-        assert line(**given) == GIVEN_CONNECTIONS_HINT, f"only what was given: {given}"
+        assert line(**given) == RUN_CONNECTIONS_HINT, f"only what was given: {given}"
 
 
 @pytest.mark.parametrize(
-    ("values", "origin", "daimon_tools"),
+    ("values", "origin"),
     [
-        ({"connections": "off"}, {}, True),
-        ({"agent_connections": "off"}, {"shared_channel": True}, True),
-        ({}, {}, False),
+        ({"connections": "off"}, {}),
+        ({"agent_connections": "off"}, {"shared_channel": True}),
     ],
-    ids=["connections_off", "agent_blocked", "no_tools"],
+    ids=["connections_off", "agent_blocked"],
 )
+@pytest.mark.parametrize("daimon_tools", [True, False], ids=["ordinary", "isolated"])
 def test_a_turn_that_cannot_use_connections_reads_nothing_about_them(
-    values: dict[str, str], origin: dict[str, object], daimon_tools: bool
+    daimon_tools: bool, values: dict[str, str], origin: dict[str, object]
 ) -> None:
     """Claim 10: a blocked agent is not told of connections, nor that it is blocked."""
     features = _features(**({"connections": "on", "agent_connections": "on"} | values))
@@ -786,6 +786,16 @@ def test_a_turn_that_cannot_use_connections_reads_nothing_about_them(
         row, effective_is_admin=False, features=features, daimon_tools=daimon_tools
     )
     assert "onnection" not in text, "no word of connections in the controls"
+
+
+def test_an_isolated_agent_reads_of_connections_by_the_tools_it_has() -> None:
+    row = _origin(attended=True)
+    features = _features(connections="on", agent_connections="on", self_knowledge="on")
+    text = render_turn_origin(row, effective_is_admin=False, features=features, daimon_tools=False)
+    controls = _controls(text)
+    assert "what_can_i_use" in str(controls["connections"])
+    assert "call_tool" not in text, "its few tools are in its own list, not behind call_tool"
+    assert "self_knowledge" not in controls, "it has no docs tools"
 
 
 def test_connections_are_unmentioned_by_default() -> None:

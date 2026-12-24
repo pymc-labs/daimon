@@ -37,17 +37,19 @@ from daimon.adapters.mcp.tools.setup_target import (
 from daimon.adapters.mcp.watch_polling import (
     CredentialMissing,
     PollAccessRevoked,
+    SourceRefused,
     attached_server,
     authorize_poll,
     listed_read_tool,
     operator_denied,
-    poll_credential,
 )
 from daimon.core import channel_backend
-from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+from daimon.core.agent_servers import reached_by, usable_by
 from daimon.core.artifact_pages.events import describe_where
+from daimon.core.call_place import of_turn
 from daimon.core.config import Settings, env_dm_policy, load_watches_settings
 from daimon.core.confirmation import watch_card_skipped
+from daimon.core.connections import standing
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.poll_tools import (
     PAGE_DATA_TOOL,
@@ -60,14 +62,20 @@ from daimon.core.dm_access import member_roles, roles_by_membership
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.features.surface import ask_to_turn_on
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.mcp_server_url import ascii_mcp_url, same_ascii_mcp_url
 from daimon.core.mcp_tool_call import McpCallError
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
-from daimon.core.stores import artifact_pages, mux_state, turn_origins, watches, web_people
+from daimon.core.stores import (
+    artifact_pages,
+    connection_consents,
+    mux_state,
+    turn_origins,
+    watches,
+    web_people,
+)
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX, dm_enabled
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
@@ -650,6 +658,7 @@ async def create_watch_impl(
             delivery=delivery,
             max_turns_per_day=daily,
             permanent_approved_by=approved_by,
+            origin=origin,
         )
     try:
         async with runtime.session_factory.begin() as db:
@@ -767,6 +776,26 @@ async def create_callback_watch(
     return summary(watch)
 
 
+async def require_owner_asked(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, *, now: datetime
+) -> None:
+    """The watch's yes is written only in a turn the owner began themselves."""
+    held = None if auth.hold is None else auth.hold.channel_id
+    shared = auth.requester_account_id is not None
+    place = of_turn(
+        origin,
+        person=auth.requester_account_id or origin.account_id,
+        asker_user_id=None if origin.platform == "web" else auth.platform_user_id,
+        held=held,
+    )
+    async with runtime.session_factory() as db:
+        mine = await standing.asked_by_owner(
+            db, origin, place, owner=auth.account_id, shared=shared, now=now
+        )
+    if not mine:
+        raise ValueError(standing.NOT_YOUR_OWN)
+
+
 async def create_mcp_watch(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -786,13 +815,16 @@ async def create_mcp_watch(
     delivery: WatchDelivery = "thread",
     max_turns_per_day: int = watches.DEFAULT_WATCH_CAP,
     permanent_approved_by: uuid.UUID | None = None,
+    origin: TurnOriginRow,
 ) -> WatchSummary:
     """A watch on a listed read tool of a server this agent attaches.
 
     `server` is the server's URL or its name on this agent; the canonical URL is
     what gets stored and checked, never the name. The tool's live listing is read
-    with the poll's own credential before anything is saved.
+    with the poll's own credential before anything is saved. Where the server is a connection,
+    making the watch in the owner's own turn is their yes to it for this watch alone.
     """
+    watch_id, yes, kept = uuid.uuid4(), False, False
     try:
         agent = await retrieve_agent(
             runtime.client,
@@ -800,13 +832,22 @@ async def create_mcp_watch(
             scope=resource_scope(tenant_id=str(auth.tenant_id)),
             records=runtime.session_factory,
         )
+        reached = await reached_by(
+            runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
+        )
+        held = usable_by(agent, reached)
         if server.lower().startswith("https://"):
-            attached = [item for item in agent.mcp_servers if same_ascii_mcp_url(item.url, server)]
+            named = [item for item in held if same_ascii_mcp_url(item.address, server)]
         else:
-            attached = [item for item in agent.mcp_servers if item.name == server]
-        if len(attached) != 1 or attached[0].name == DAIMON_SERVER_NAME:
+            named = [
+                item
+                for item in held
+                if item.name == server
+                or (item.connection is not None and item.connection.name == server)
+            ]
+        if len(named) != 1 or named[0].name == DAIMON_SERVER_NAME:
             raise ValueError("This agent has no such server. Ask me to list its servers.")
-        server_url = ascii_mcp_url(attached[0].url)
+        server_url = ascii_mcp_url(named[0].address)
         listed = require_listed(server_url, tool)
         args = TypeAdapter(dict[str, JsonValue]).validate_python(arguments)
         validate_mcp_poll(
@@ -817,49 +858,76 @@ async def create_mcp_watch(
             key=key,
             evidence=evidence or (),
         )
-        server_name = attached_server(agent, server_url, tool)
-        hidden = await resolve_hidden_mcp_server_names(
-            runtime.session_factory,
-            tenant_id=auth.tenant_id,
-            agent_id=derive_agent_uuid(
-                tenant_id=auth.tenant_id, ma_agent_id=binding.target_ma_agent_id
-            ),
-            account_id=auth.account_id,
-            server_urls={str(item.name): str(item.url) for item in agent.mcp_servers},
-        )
-        if server_name in hidden:
+        source_server = attached_server(held, server_url, tool, name=named[0].name)
+        server_name = source_server.name
+        if await polling.needs_own_sign_in(
+            runtime,
+            held,
+            source_server,
+            auth.tenant_id,
+            binding.target_ma_agent_id,
+            auth.account_id,
+        ):
             raise ValueError(
                 "That server needs each person's own sign-in, which watches cannot use yet"
             )
         if operator_denied(runtime.settings.tool_safety, server_name=server_name, tool=tool):
             raise ValueError("Whoever runs this Daimon has blocked that tool")
+        connection = source_server.connection
+        if connection is not None:
+            await require_owner_asked(runtime, auth, origin, now=now)
+            if server not in (connection.name, source_server.name):
+                raise ValueError(
+                    f"Name this connection by its name, {connection.name}, so its owner sees "
+                    "what they agree to."
+                )
+            async with runtime.session_factory.begin() as db:
+                await standing.allow(
+                    db,
+                    tenant_id=auth.tenant_id,
+                    account_id=auth.account_id,
+                    agent_id=binding.target_ma_agent_id,
+                    kind="watch",
+                    place_id=str(watch_id),
+                    connection_ids=[connection.id],
+                )
+            yes = True
+        watching = polling.Watching(
+            auth.tenant_id,
+            binding.target_ma_agent_id,
+            auth.account_id,
+            binding.platform,
+            binding.parent_channel_id,
+            binding.thread_id,
+            delivery,
+            watch_id if yes else None,
+        )
         try:
-            token = await poll_credential(
-                runtime,
-                tenant_id=auth.tenant_id,
-                agent_id=binding.target_ma_agent_id,
-                owner_account_id=auth.account_id,
-                server_url=server_url,
-                credential=listed.credential,
-                # No watch yet: the listing names nobody, as no tool is called.
-                relay=RelayBinding(str(agent.name)),
-            )
+            # The same overall bound a poll has, so a slow server cannot hold the turn.
+            async with (
+                asyncio.timeout(25),
+                polling.open_watched(
+                    runtime,
+                    watching,
+                    source_server,
+                    tool,
+                    credential=listed.credential,
+                    # No watch yet: the listing names nobody, as no tool is called.
+                    relay=RelayBinding(str(agent.name)),
+                ) as source,
+            ):
+                entry = await listed_read_tool(
+                    runtime, source, server_name=server_name, tool=tool, arguments=args
+                )
+                digest = catalogue_digest(entry)
         except CredentialMissing:
             raise ToolError(
                 "This tool reads with your own key, and no read-only key of yours is saved. "
                 "Call request_watch_credential for this server so they can send it privately, "
                 "then make the watch again. Never ask for the key in chat."
             ) from None
-        try:
-            # The same overall bound a poll has, so a slow server cannot hold the turn.
-            async with (
-                asyncio.timeout(25),
-                polling.open_source(server_url, token) as source,
-            ):
-                entry = await listed_read_tool(
-                    runtime, source, server_name=server_name, tool=tool, arguments=args
-                )
-                digest = catalogue_digest(entry)
+        except SourceRefused as exc:
+            raise ValueError(str(exc)) from None
         except (McpCallError, TimeoutError, RecursionError):
             raise ValueError("Could not read that server's tool list. Try again later.") from None
         async with runtime.session_factory.begin() as db:
@@ -882,9 +950,11 @@ async def create_mcp_watch(
                 delivery=delivery,
                 max_turns_per_day=max_turns_per_day,
                 permanent_approved_by=permanent_approved_by,
+                watch_id=watch_id,
             )
             # Current owner/agent/seal policy, independently of the origin grant.
             await authorize_poll(runtime, watch)
+        kept = True
         return summary(watch)
     except PollAccessRevoked:
         raise ToolError(
@@ -892,6 +962,10 @@ async def create_mcp_watch(
         ) from None
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
+    finally:
+        if yes and not kept:  # no watch was made: its yes goes too
+            async with runtime.session_factory.begin() as db:
+                await connection_consents.end_for_place(db, kind="watch", place_id=str(watch_id))
 
 
 async def rotate_watch_impl(
@@ -1181,24 +1255,25 @@ async def check_edited_mcp_arguments(
 ) -> None:
     """New arguments for an MCP server poll must fit the tool the owner approved, as its
     server lists it now with the poll's own credential."""
-    _, _, server_name, agent_name = await polling.authorize_source(runtime, row)
-    server_url = str(row.source_state.get("server_url"))
+    _, _, server, agent_name = await polling.authorize_source(runtime, row)
+    assert server is not None, "a poll of an MCP server"
     tool = str(row.source_state.get("tool"))
-    token = await poll_credential(
+    opening = polling.open_watched(
         runtime,
-        tenant_id=row.tenant_id,
-        agent_id=row.agent_id,
-        owner_account_id=row.owner_account_id,
-        server_url=server_url,
+        polling.Watching.of(row),
+        server,
+        tool,
         credential=str(row.source_state.get("credential")),
         # Unbound, as at create: a listing names nobody and is no poll of this watch.
         relay=RelayBinding(agent_name),
     )
     try:
-        async with asyncio.timeout(25), polling.open_source(server_url, token) as source:
+        async with asyncio.timeout(25), opening as source:
             entry = await listed_read_tool(
-                runtime, source, server_name=str(server_name), tool=tool, arguments=arguments
+                runtime, source, server_name=server.name, tool=tool, arguments=arguments
             )
+    except SourceRefused as exc:
+        raise ValueError(str(exc)) from None
     except (McpCallError, TimeoutError, RecursionError):
         raise ValueError("Could not read that server's tool list. Try again later.") from None
     if catalogue_digest(entry) != row.source_state.get("catalogue_digest"):

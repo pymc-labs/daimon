@@ -544,7 +544,7 @@ async def test_drain_keeps_live_approval_edits_until_close(drain_poll, card_case
             click.response.defer.assert_awaited_once()
             assert not (await running).allow
             assert (await card.stored()).status == "denied"
-            assert _text(card.transport.edits[-1]).endswith("\n\nCancelled")
+            assert _text(card.transport.edits[-1]).endswith("\n-# Asked by <@55>\n**Cancelled**")
             assert not _buttons(card.transport.edits[-1])
             bot._processing.clear()
             drain_poll.release.set()

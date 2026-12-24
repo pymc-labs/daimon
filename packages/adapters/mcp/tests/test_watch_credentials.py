@@ -39,7 +39,7 @@ from daimon.core.credential_requests import mint_request_token
 from daimon.core.credential_submit import apply_watch_credential_submit
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_tool_call import mcp_tool_session
-from daimon.core.stores import watch_credentials, watches
+from daimon.core.stores import connections, watch_credentials, watches
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -317,6 +317,25 @@ async def test_the_form_is_posted_only_for_a_server_listed_with_owner_keys(
             fx.runtime, fx.auth, server="fixture-bridge", origin_context_id=fx.origin
         )
     assert posted.await_count == 1
+
+
+async def test_a_connection_its_owner_reaches_is_found_by_its_name(owner_server, monkeypatch):
+    fx = owner_server
+    posted = AsyncMock(return_value="sentinel")
+    monkeypatch.setattr("daimon.adapters.mcp.tools.credential_requests._mint_and_post", posted)
+    async with fx.runtime.session_factory.begin() as db:
+        made = await connections.create_connection(
+            db, tenant_id=fx.native.tenant_id, key="tracker", name="Tracker", url=BRIDGE,
+            sign_in="none", signed_server=None, added_by=None,
+        )  # fmt: skip
+        await connections.add_share(
+            db, tenant_id=made.tenant_id, connection_id=made.id, audience="everyone",
+            state="approved", requested_by=fx.native.owner_account_id,
+        )  # fmt: skip
+    await _request_watch_credential_impl(
+        fx.runtime, fx.auth, server="tracker", origin_context_id=fx.origin
+    )
+    assert posted.await_args.kwargs["mcp_server_url"] == BRIDGE
 
 
 async def test_a_historical_attachment_under_a_door_name_posts_no_watch_key(

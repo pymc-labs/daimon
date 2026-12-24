@@ -133,6 +133,7 @@ from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.billing import BillingConfig
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.connections.move import before_turn
+from daimon.core.connections.turn_line import agent_chat_line
 from daimon.core.defaults.ma_index import find_environment_by_daimon_tag
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_BUDGET_CHANNEL,
@@ -176,6 +177,7 @@ from daimon.core.stores import session_settle_state
 from daimon.core.stores.github_access import list_live_grant_repositories
 from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.outcomes import current_outcome
@@ -224,6 +226,25 @@ def _turn_boundary(sent: BetaManagedAgentsSendSessionEvents) -> str:
     if not sent.data:
         raise ToolError("send returned no accepted event")
     return sent.data[0].id
+
+
+async def _connections(
+    runtime: McpRuntime, auth: AuthIdentity, session: BetaManagedAgentsSession
+) -> str:
+    """The line naming the connections the session's agent was given, where it can reach them:
+    a conversation started with a bundle has no credential for Daimon's server."""
+    reaches = any(server.name == DAIMON_SERVER_NAME for server in session.agent.mcp_servers)
+    if auth.hold is not None or not reaches or not session.vault_ids:
+        return ""
+    return await agent_chat_line(
+        runtime.session_factory,
+        runtime.settings,
+        tenant_id=auth.tenant_id,
+        person=auth.account_id,
+        agent_id=session.agent.id,
+        platform=auth.platform or "",
+        room=rules_channel(auth, session),
+    )
 
 
 async def _send_billed(
@@ -1136,7 +1157,8 @@ async def _start_turn_impl(
             new_session=True,
         )
         turn_started_at = now()
-        turn_event_id = await _send_billed(runtime, session, message, scope=mcp_scope(auth))
+        told = await _connections(runtime, auth, session) + message
+        turn_event_id = await _send_billed(runtime, session, told, scope=mcp_scope(auth))
         await _keep_question(runtime, auth, session, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, session)
         await record_turn(
@@ -1295,7 +1317,8 @@ async def _continue_turn_impl(
         )
         turn_started_at = now()
         # Inside the fence, so settle requests follow the order of the sends.
-        turn_event_id = await _send_billed(runtime, current, message, scope=mcp_scope(auth))
+        told = await _connections(runtime, auth, current) + message
+        turn_event_id = await _send_billed(runtime, current, told, scope=mcp_scope(auth))
         await _keep_question(runtime, auth, current, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, current)
         await record_turn(

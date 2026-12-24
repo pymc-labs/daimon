@@ -72,6 +72,7 @@ from daimon.core.agent_ownership import (
     lock_agent_names,
     lock_member_copies,
 )
+from daimon.core.agent_servers import definition_servers
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
 from daimon.core.confirmation import agent_loss_word
@@ -193,14 +194,15 @@ class AgentInfo(BaseModel):
         skill_titles: Mapping[str, str] | None = None,
     ) -> AgentInfo:
         titles = skill_titles or {}
+        servers = definition_servers(agent)
         return cls(
             name=agent.name,
             id=agent.id,
             description=agent.description,
             model=model_choice_id(agent.model),
             created_at=agent.created_at,
-            mcp_servers=[AgentMcpServerInfo(name=s.name, url=s.url) for s in agent.mcp_servers],
-            mcp_server_names=[s.name for s in agent.mcp_servers],
+            mcp_servers=[AgentMcpServerInfo(name=s.name, url=s.address) for s in servers],
+            mcp_server_names=[s.name for s in servers],
             skills=[
                 AgentSkillInfo(
                     type=sk.type,

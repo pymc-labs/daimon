@@ -33,24 +33,31 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
+from daimon.core.connections import connect
 from daimon.core.connections import sign_in as connection_sign_in
-from daimon.core.connections.model import Person
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.model import Actor, Deps, Person
+from daimon.core.connections.upstream import UpstreamDeps
+from daimon.core.connector_relay import ToolsCache
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connection_consents
 from daimon.core.stores import connections as connections_store
 from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.accounts import set_role
+from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import (
     ConnectorTokenRow,
     CredentialRequestRow,
     McpOAuthFlowRow,
     Role,
 )
+from daimon.testing.connection_server import public_address, ready_turns
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -327,6 +334,7 @@ def _app(
     deployment_default: DeploymentDefault | None = None,
     clients: list[McpOAuthClientSettings] | None = None,
     identity: McpIdentitySettings | None = None,
+    connections: CallDeps | None = None,
 ) -> Starlette:
     runtime = McpRuntime(
         session_factory=sessionmaker,
@@ -334,6 +342,7 @@ def _app(
         settings=_settings(clients, identity),
         deployment_default=deployment_default or DeploymentDefault(),
         fernet=make_fernet(),
+        connections=connections,
     )
     assert runtime.fernet is not None
     start, callback = build_oauth_mcp_routes(
@@ -918,3 +927,64 @@ async def test_a_connection_removed_while_signing_in_stores_no_grant(
 
     assert "Nothing was signed in" in done.text, done.text
     assert not await _grants(db_session_factory, flow), "no grant is stored"
+
+
+@pytest.mark.parametrize("answer", ["code=code123", "error=access_denied"])
+async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], answer: str
+) -> None:
+    """The agent may use it there, and the work starts, when they come back; neither when they
+    decline."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    anthropic, _, _ = _fake_ma(tenant.id, account_id=account.id, agent_id=uuid.uuid4())
+    changes = Deps(
+        sessions=db_session_factory, client=anthropic, fernet=make_fernet(),
+        identity=McpIdentitySettings(), public_url=None, clock=lambda: _NOW,
+    )  # fmt: skip
+    upstream = UpstreamDeps(
+        sessions=db_session_factory, fernet=changes.fernet, identity=changes.identity,
+        clock=lambda: _NOW, resolve=public_address, wire=_notion([]),
+    )  # fmt: skip
+    deps = CallDeps(
+        upstream=upstream, settings=_settings(), tools=ToolsCache(), app_root_url=_ROOT,
+        changes=changes,
+    )  # fmt: skip
+    asker = Actor(Person(tenant.id, account.id, "discord", "requester-1", "g-1"), admin=True)
+    agent = await anthropic.beta.agents.retrieve("ag_oauth")
+    card = await connect.propose(deps, asker, url=_MCP_URL, name=None, conversation="dm:1")
+    assert isinstance(card, connect.Proposed), card
+    async with db_session_factory.begin() as session:
+        row = await requests_store.create_credential_request(
+            session, token=mint_request_token(), kind="connect", tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id),
+            account_id=account.id, target=card.name, mcp_server_url=card.url,
+            shown=card.shown.model_dump(mode="json"), own_turn=True,
+            requester_platform_user_id="requester-1", channel_id="thread-1", platform="discord",
+            parent_channel_id="chan-1", origin_thread_id="thread-1",
+            expires_at=_NOW + timedelta(minutes=30), idempotency_key=uuid.uuid4(),
+            target_ma_agent_id=agent.id, target_name="daimon", requested_work="file this bug",
+        )  # fmt: skip
+    pressed = await connect.press(deps, asker, row.token)
+    assert pressed.kind == "link" and pressed.link is not None
+    state = parse_qs(urlparse(pressed.link).query)["state"][0]
+    app = _app(db_session_factory, anthropic=anthropic, transport=_notion([]), connections=deps)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get(f"/oauth/mcp/start?state={state}")
+        page = await client.get(f"/oauth/mcp/callback?{answer}&state={state}")
+
+    async with db_session_factory() as session:
+        yes = ConsentKey(tenant.id, account.id, agent.id, "discord", "dm:1")
+        allowed = await connection_consents.held(session, yes, now=datetime.now(UTC))
+        works = [work for _, _, work in await ready_turns(session)]
+        after = await requests_store.peek_credential_request(session, token=row.token)
+    assert after is not None
+    if answer.startswith("code"):
+        assert "Signed in to" in page.text and "go back to your chat" in page.text, page.text
+        assert len(allowed) == 1 and works == ["file this bug"] and after.outcome == "applied"
+    else:
+        assert "cancelled" in page.text and (allowed, works, after.outcome) == ({}, [], "declined")

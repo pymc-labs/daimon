@@ -501,6 +501,7 @@ class TaskContinuationRow(BaseModel):
     id: uuid.UUID
     tenant_id: uuid.UUID
     attended: bool = False
+    own_turn: bool = False
     platform: str
     thread_id: str
     parent_channel_id: str
@@ -1090,6 +1091,8 @@ class CredentialRequestRow(BaseModel):
     target: str
     mcp_server_url: str | None
     connection_id: uuid.UUID | None = None
+    shown: dict[str, Any] | None = None
+    own_turn: bool = False
     requester_platform_user_id: str
     channel_id: str
     platform: str | None = None

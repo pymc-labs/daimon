@@ -2,29 +2,28 @@
 
 from __future__ import annotations
 
+import re
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Final, Literal
+from typing import Final
 from urllib.parse import urlsplit
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connector_relay import Permission
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
     Audience,
-    Changes,
     ConnectionRow,
+    Level,
     ShareRow,
     ShareState,
     SignIn,
     SkillsMode,
     SkillState,
     ToolKind,
-    ToolState,
 )
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -37,16 +36,12 @@ RETRY_AFTER: Final = timedelta(minutes=10)
 NOT_YOURS: Final = (
     "Only the person who added this connection, or an admin, can do this. Ask an admin."
 )
+#: What a refusal says of a connection that is not there, or not theirs to know of.
+GONE: Final = "This connection is gone. Ask an admin."
 #: What a refusal says where only an admin may act.
 ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 #: What a refusal says where this Daimon has no keys to seal a saved key or sign-in with.
 KEYS_OFF: Final = "Keys are not set up. Ask whoever runs Daimon."
-
-_CHANGE_PERMISSION: Final[dict[Changes, Permission]] = {
-    "reads": "disabled",
-    "ask": "ask",
-    "allowed": "auto",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,14 +53,6 @@ class Person:
     platform: str
     platform_user_id: str
     workspace_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class GivenTo:
-    """An agent using a connection given to it, as itself: it has no account, so where people sign
-    in themselves it has no sign-in."""
-
-    tenant_id: uuid.UUID
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +134,21 @@ def may_resume(actor: Actor, conn: ConnectionRow, *, shared: bool) -> bool:
     return actor.admin or (conn.added_by == actor.person.account_id and not shared)
 
 
+def own_account(conn: ConnectionRow) -> bool:
+    """Whether a connection answers with what the person who asks may see: they sign in
+    themselves, or the operator's server is told who asks and answers by it."""
+    return conn.sign_in == "person" or conn.answers_per_person
+
+
+def free_key(name: str, taken: Collection[str]) -> str:
+    """The key for a connection called `name`, with a number where it is `taken`."""
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:58].strip("-") or "connection"
+    key, number = base, 2
+    while key in taken:
+        key, number = f"{base}-{number}", number + 1
+    return key
+
+
 def shown_host(conn: ConnectionRow) -> str:
     """Where a connection lives, as everyone who sees it reads it: the host of its address, or
     the name an operator gave their own server, whose address is the operator's to know."""
@@ -162,26 +164,25 @@ def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
 @dataclass(frozen=True, slots=True)
 class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
-    it was shared with can use it: they try it out, and every tool is offered to them.
-    `shares` are the approved shares that name the person. `given` marks one an agent holds:
-    `called` is its own name for it, `outside` whether it may use it where people from outside
-    read, `asks` the tools that ask before each call (`stores.connections.asks_for`), and `signer`
-    the person whose own sign-in it may use, None for nobody's. The person who gave it is a
-    `tester` too."""
+    it was shared with can use it: they try it out, with the tools no admin has checked yet.
+    `shares` are the approved shares that name the person. `called` is an agent's older name
+    for it, where it had one. `reads_only`: guests read the answer, so nothing is changed."""
 
     connection: ConnectionRow
     tester: bool
     shares: tuple[ShareRow, ...] = ()
-    given: bool = False
     called: str | None = None
-    outside: bool = False
-    asks: tuple[str, ...] = ()
-    signer: Person | None = None
+    reads_only: bool = False
+
+    @property
+    def own_account(self) -> bool:
+        """Whether using it uses the person's own account on the server."""
+        return own_account(self.connection)
 
     @property
     def handle(self) -> str:
-        """The one name that is only its own for whoever reaches it: the agent's name for it, or
-        the key. Tool rules and call records go by it."""
+        """The one name that is only its own for whoever reaches it. Tool rules and call records
+        go by it."""
         return self.called or self.connection.key
 
     @property
@@ -192,52 +193,33 @@ class Reach:
 
 @dataclass(frozen=True, slots=True)
 class Offered:
-    """A tool a person may be given: what the server lists, and whether it changes anything.
-    `digest` names the wording it was offered as. `known` is False where `kind` is only a guess
-    from the name: no admin reviewed the tool and its server does not mark it as a read, so it
-    never counts as one."""
+    """A tool the server lists, as one person finds it: whether it changes anything, and its
+    level for them, None while it waits for an admin. `digest` names the wording it was offered
+    as, `hints` are what its server says of it, as sent."""
 
     name: str
     description: str
     schema: dict[str, JsonValue]
     kind: ToolKind
+    level: Level | None
     digest: str = ""
-    known: bool = True
+    hints: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
 
     @property
     def reads(self) -> bool:
-        """It is a read, by an admin's review or, for the tester, by the server's mark."""
-        return self.known and self.kind == "read"
-
-
-@dataclass(frozen=True, slots=True)
-class Held:
-    """A tool the server lists that an admin has not approved, or turned off."""
-
-    name: str
-    why: Literal["waiting", "off"]
-
-
-def tool_permission(changes: Changes, kind: ToolKind) -> Permission:
-    """What a connection's `changes` setting allows for a tool of this kind: a read runs;
-    a change is refused under `reads`, needs the person's OK under `ask`, runs under
-    `allowed`."""
-    if kind == "read":
-        return "auto"
-    return _CHANGE_PERMISSION[changes]
+        return self.kind == "read"
 
 
 __all__ = [
     "ADMIN_ONLY",
     "Actor",
     "Audience",
-    "Changes",
     "Decided",
     "Deps",
     "Done",
-    "GivenTo",
-    "Held",
+    "GONE",
     "KEYS_OFF",
+    "Level",
     "NOT_YOURS",
     "Offered",
     "Outcome",
@@ -250,12 +232,12 @@ __all__ = [
     "SkillState",
     "SkillsMode",
     "ToolKind",
-    "ToolState",
     "Waiting",
+    "free_key",
     "keys_missing",
     "manages",
     "may_resume",
+    "own_account",
     "shown_address",
     "shown_host",
-    "tool_permission",
 ]

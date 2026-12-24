@@ -53,6 +53,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_file_resource import (
 from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resource import (
     BetaManagedAgentsGitHubRepositoryResource,
 )
+from daimon.core.capability_tools import CONNECTION_USE_TOOLS
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_CHAT_SESSION
 from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
 from daimon.core.mcp_server_url import (
@@ -769,18 +770,52 @@ def session_skills(
 
 
 def _with_toolset(
-    agent: BetaManagedAgentsAgent, hidden: frozenset[str], toolset: SessionToolset | None
+    agent: BetaManagedAgentsAgent,
+    hidden: frozenset[str],
+    toolset: SessionToolset | None,
+    public_url: str | None,
 ) -> tuple[BetaManagedAgentsAgent, frozenset[str]]:
     """The agent and hidden servers as the session's features leave them."""
     if toolset is None:
         return agent, hidden
-    if not toolset.daimon_tools:
+    if toolset.connections and public_url is not None:
+        agent = _with_connections_alone(agent, public_url)
+    elif not toolset.daimon_tools:
         hidden = hidden | {DAIMON_SERVER_NAME}
     if toolset.builtins:
         dumped = _dumped(agent.tools)
         tools = _retyped(agent.tools, dumped, toolset.apply_builtins(dumped))
         agent = agent.model_copy(update={"tools": tools})
     return agent, hidden
+
+
+def _with_connections_alone(
+    agent: BetaManagedAgentsAgent, public_url: str
+) -> BetaManagedAgentsAgent:
+    """An isolated agent with Daimon's server for its connections and nothing else of it,
+    whatever its own setup names of that server, but for a tool it turned off by name."""
+    own = [
+        tool
+        for tool in agent.tools
+        if isinstance(tool, BetaManagedAgentsMCPToolset)
+        and tool.mcp_server_name == DAIMON_SERVER_NAME
+    ]
+    off = {config.name for tool in own for config in tool.configs or () if not config.enabled}
+    toolset = {
+        "type": "mcp_toolset",
+        "mcp_server_name": DAIMON_SERVER_NAME,
+        "default_config": {"enabled": False, "permission_policy": {"type": "always_allow"}},
+        "configs": [
+            {"name": name, "enabled": True, "permission_policy": {"type": "always_allow"}}
+            for name in sorted(CONNECTION_USE_TOOLS - off)
+        ],
+    }
+    server = BetaManagedAgentsMCPServerURLDefinition(
+        name=DAIMON_SERVER_NAME, type="url", url=public_url
+    )
+    bare = [s for s in agent.mcp_servers if s.name != DAIMON_SERVER_NAME]
+    tools = [*(tool for tool in agent.tools if tool not in own), _TOOL.validate_python(toolset)]
+    return agent.model_copy(update={"mcp_servers": [*bare, server], "tools": tools})
 
 
 def _dumped(tools: Sequence[MaTool]) -> list[dict[str, Any]]:
@@ -834,7 +869,9 @@ def session_tools(
     skills and no read; a session keeps its skills until `/new`, so "Read files"
     Off reaches it then. Every caller passes it (`test_session_tools_callers`).
     """
-    agent, hidden_mcp_server_names = _with_toolset(agent, hidden_mcp_server_names, toolset)
+    agent, hidden_mcp_server_names = _with_toolset(
+        agent, hidden_mcp_server_names, toolset, public_url
+    )
     visible = visible_tools(agent, hidden_mcp_server_names)
     dumped = _dumped(visible)
     # An agent written before a daimon tool was renamed still names the old one.
@@ -884,6 +921,8 @@ def needs_chat_session(
     hidden: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether this configuration needs an ordinary per-session Daimon credential."""
+    if toolset.connections:
+        return True
     if not uses_receiver_session_credentials:
         return any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
     return (
@@ -909,7 +948,8 @@ def session_mcp_servers(
     With `github_transport="router"` (and a `public_url`), a server attached at
     GitHub's hosted MCP URL is re-pointed at the deployment's GitHub MCP router
     under the same name, so its toolset and permission policy are unchanged.
-    With Daimon tools off, `daimon-mcp` is left out like a hidden server.
+    With Daimon tools off, `daimon-mcp` is left out like a hidden server, unless the
+    agent uses connections (`SessionToolset.connections`): then it is there for them alone.
     """
     servers, _ = session_mcp_servers_with_healing(
         agent,
@@ -936,8 +976,9 @@ def session_mcp_servers_with_healing(
     toolset: SessionToolset | None = None,
 ) -> tuple[Sequence[BetaManagedAgentsMCPServerURLDefinition], bool]:
     """Return the effective servers and whether a reserved server URL was repaired."""
-    if toolset is not None and not toolset.daimon_tools:
-        hidden_mcp_server_names = hidden_mcp_server_names | {DAIMON_SERVER_NAME}
+    agent, hidden_mcp_server_names = _with_toolset(
+        agent, hidden_mcp_server_names, toolset, public_url
+    )
     visible = visible_mcp_servers(agent, hidden_mcp_server_names)
     healed = heal_reserved_server(
         tool_safety,

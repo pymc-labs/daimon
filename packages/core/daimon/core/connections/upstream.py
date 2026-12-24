@@ -1,5 +1,5 @@
-"""Open a session to a connection's server for one person, or for an agent it was given to, by
-the connection's sign-in kind.
+"""Open a session to a connection's server for one person, by the connection's sign-in kind; or
+for nobody, where an agent answers a person from outside (`agent_use`).
 
 This only dials, as a tool session (`open_upstream`) or as a plain http client for skills and
 knowledge (`open_channel`); both apply the same rules (`plan_upstream`). Whether the person
@@ -11,27 +11,27 @@ it again, except that a connection of another workspace is never dialled.
 | none | the connection's, public https, pinned | none |
 | key | the connection's, public https, pinned | the connection's key |
 | person | the connection's, public https, pinned | this person's own token for this connection |
-| signed | the operator entry's | a token signed for this person, fresh per request |
+| signed | the declaration's | a token signed for this person, fresh per request |
 
 Addresses members add (none, key, person) never leave public https, and a credential goes only
 to the address it was stored for. A person's token is looked up by workspace, person,
 connection and address together, and nothing falls back to another holder's. An agent has no
-sign-in of its own: what it was given is used with the connection's key, with none, or as the
-one person who let it (`agent_use`).
+sign-in of its own, and nobody's is never one.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import assert_never
 
 import httpx
 from cryptography.fernet import MultiFernet
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-from daimon.core.connections.model import KEYS_OFF, GivenTo, Person
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.connections.declared import agrees, server_of
+from daimon.core.connections.model import KEYS_OFF, Person
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
     DirectCallRefused,
@@ -83,9 +83,12 @@ class NeedsSignIn:
 
 @dataclass(frozen=True, slots=True)
 class Refused:
-    """`text` is the plain reason, for the person."""
+    """`text` is the plain reason, for the person. `again` says a later try may get past it, `sent`
+    that a change went out and may have happened."""
 
     text: str
+    again: bool = field(default=False, compare=False)
+    sent: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +105,7 @@ class _Signed:
 
 
 Plan = _Public | _Signed
-"""How one person or agent reaches one connection, once the sign-in rules have been applied."""
+"""How one person reaches one connection, once the sign-in rules have been applied."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,11 +118,11 @@ class Channel:
 
 
 async def plan_upstream(
-    deps: UpstreamDeps, user: Person | GivenTo, conn: ConnectionRow
+    deps: UpstreamDeps, user: Person | None, conn: ConnectionRow
 ) -> Plan | NeedsSignIn | Refused:
     """Apply the sign-in rules of `conn` for `user`; nothing is dialled yet. The one place
     that decides which address and which credential a call uses."""
-    if conn.tenant_id != user.tenant_id:
+    if user is not None and conn.tenant_id != user.tenant_id:
         return Refused(f"{conn.name} is not available here.")
     fernet = deps.fernet
     try:
@@ -127,21 +130,22 @@ async def plan_upstream(
             case "none":
                 return _Public(None)
             case "signed":
-                if isinstance(user, GivenTo):
+                if user is None:
                     return NeedsSignIn(conn)
-                return _Signed(_operator_server(deps.identity, conn), user)
+                server = _operator_server(deps.identity, conn)
+                return server if isinstance(server, Refused) else _Signed(server, user)
             case "key":
                 if fernet is None:
                     return Refused(KEYS_OFF)
                 if conn.key_ciphertext is None:
                     return Refused(
                         f"{conn.name} has no key yet. Save its key first."
-                        if isinstance(user, Person) and conn.added_by == user.account_id
+                        if user is not None and conn.added_by == user.account_id
                         else f"{conn.name} has no key yet. Ask whoever added it."
                     )
                 return _Public(decrypt_token(fernet, conn.key_ciphertext))
             case "person":
-                if isinstance(user, GivenTo):
+                if user is None:
                     return NeedsSignIn(conn)
                 if fernet is None:
                     return Refused(KEYS_OFF)
@@ -180,7 +184,7 @@ def signed_out(conn: ConnectionRow, status: int | None) -> NeedsSignIn | Refused
 
 async def open_upstream(
     deps: UpstreamDeps,
-    user: Person | GivenTo,
+    user: Person | None,
     conn: ConnectionRow,
     *,
     stack: AsyncExitStack,
@@ -228,7 +232,7 @@ async def open_upstream(
 
 async def open_channel(
     deps: UpstreamDeps,
-    user: Person | GivenTo,
+    user: Person | None,
     conn: ConnectionRow,
     *,
     stack: AsyncExitStack,
@@ -271,10 +275,19 @@ async def open_channel(
         return Refused(str(refusal))
 
 
-def _operator_server(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdentityServer:
-    server = next((s for s in identity.ordinary_servers if s.name == conn.signed_server), None)
-    if server is None:
-        raise DirectCallRefused(NO_DIRECT_CALLS)
+def _operator_server(
+    identity: McpIdentitySettings, conn: ConnectionRow
+) -> SignedIdentityServer | Refused:
+    """The declaration a signed connection is dialled by. Where this process's settings and the
+    row differ (a deploy is on), nothing is sent: the row says the rules others apply."""
+    server = server_of(identity, conn)
+    if server is None or conn.withdrawn:
+        return Refused(NO_DIRECT_CALLS)
+    if not agrees(server, conn):
+        return Refused(f"{conn.name} is being set up. Try again in a moment.", again=True)
+    if isinstance(server, DoorServer):
+        # A data server takes each call with a signed document of its own.
+        return Refused(f"{conn.name} cannot be used as a connection yet. Ask whoever runs Daimon.")
     return server
 
 

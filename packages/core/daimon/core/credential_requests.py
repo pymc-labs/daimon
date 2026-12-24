@@ -59,7 +59,7 @@ CredentialRequestKind = Literal[
     "repo",
     "skill_repo",
     "watch_credential",
-    "connection_key",
+    "connect",
     "connection_sign_in",
 ]
 
@@ -124,7 +124,7 @@ _KIND_LABEL_PREFIX: Final[dict[CredentialRequestKind, str]] = {
     "repo": "Set working repo: ",
     "skill_repo": "Import skills from: ",
     "watch_credential": "Your watch key for: ",
-    "connection_key": "Shared key for: ",
+    "connect": "Connect: ",
     "connection_sign_in": "Sign in to: ",
 }
 

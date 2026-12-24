@@ -154,17 +154,17 @@ def test_routine_controls_carry_the_knows_daimon_hint_unless_held() -> None:
     assert "self_knowledge" not in isolated, "an isolated agent has no Daimon tools"
 
 
-def test_routine_controls_say_only_that_the_agent_may_have_been_given_connections() -> None:
-    """Claim 2: nobody asks in a routine, so nothing says a person's connections can be used."""
-    from daimon.core.self_knowledge import GIVEN_CONNECTIONS_HINT
+def test_routine_controls_say_only_that_some_connections_may_work() -> None:
+    """Nobody asks in a routine, so nothing says that all of a person's connections work."""
+    from daimon.core.self_knowledge import RUN_CONNECTIONS_HINT
 
     row = _row()
     for held in (False, True):
         text = render_routine_controls(row, platform="discord", connects=True, held=held)
-        assert GIVEN_CONNECTIONS_HINT in text, "the agent learns it may have been given some"
-    for absent in ({}, {"connects": True, "daimon_tools": False}):
-        text = render_routine_controls(row, platform="discord", **absent)
-        assert "onnection" not in text, f"no line where the tools cannot run: {absent}"
+        assert RUN_CONNECTIONS_HINT in text, "the agent learns that some may work"
+    assert "onnection" not in render_routine_controls(row, platform="discord")
+    isolated = render_routine_controls(row, platform="discord", connects=True, daimon_tools=False)
+    assert "what_can_i_use" in isolated and "call_tool" not in isolated, "by the tools it has"
 
 
 @pytest.mark.parametrize(

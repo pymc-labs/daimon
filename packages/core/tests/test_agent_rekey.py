@@ -9,7 +9,7 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_convert
-from daimon.core._models import ThreadLease, WriteProof
+from daimon.core._models import ConnectionConsent, ThreadLease, WriteProof
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.agent_ownership import record_agent_creator
@@ -23,9 +23,7 @@ from daimon.core.ops_events import OpsEvent, record_of
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.stores import (
     agent_owners,
-    connection_agent_people,
-    connection_requests,
-    connections,
+    connection_consents,
     ops_events,
     routines,
     thread_sessions,
@@ -38,6 +36,7 @@ from daimon.core.stores.agent_rekey import (
     open_agent_work,
     rekey_agent,
 )
+from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import (
     make_account,
@@ -151,46 +150,24 @@ async def test_rekey_moves_only_this_agent_and_is_repeatable(
     assert owner == account.id, "owner follows"
 
 
-async def test_a_connection_given_to_the_agent_follows_it(
+async def test_a_standing_yes_follows_the_agent_it_was_given_to(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session)
-    conn = await connections.create_connection(
-        db_session,
-        tenant_id=tenant.id,
-        key="docs",
-        name="Docs",
-        url="https://docs.example.com/mcp",
-        sign_in="none",
-        signed_server=None,
-        added_by=None,
-    )
-    for agent_id in ("agent_old", "agent_other"):
-        await connections.give_agent(
-            db_session, tenant_id=tenant.id, connection_id=conn.id, agent_id=agent_id, name="docs",
-            given_by=None,
-        )  # fmt: skip
     person = await make_account(db_session, tenant=tenant)
-    ids = {"tenant_id": tenant.id, "connection_id": conn.id, "agent_id": "agent_old"}
-    await connection_agent_people.allow(db_session, **ids, account_id=person.id)
-    asked = await connection_requests.open_request(
-        db_session, **ids, kind="agent", payload={}, requested_by=person.id
-    )
+    for agent_id in ("agent_old", "agent_other"):
+        await connection_consents.allow(
+            db_session,
+            ConsentKey(tenant.id, person.id, agent_id, "", "routine-1", "routine"),
+        )
     await db_session.commit()
 
     async with db_session_factory() as session, session.begin():
         await rekey_agent(session, tenant_id=tenant.id, old_id="agent_old", new_id="dm_x")
 
     async with db_session_factory() as session:
-        held = await connections.list_agents(session, tenant_id=tenant.id, connection_id=conn.id)
-        yes = await connection_agent_people.allowed(
-            session, tenant_id=tenant.id, agent_id="dm_x", account_id=person.id
-        )
-        moved = await connection_requests.get_request(
-            session, tenant_id=tenant.id, request_id=asked.id
-        )
-    assert [row.agent_id for row in held] == ["agent_other", "dm_x"]
-    assert yes == {conn.id} and moved is not None and moved.agent_id == "dm_x"
+        agents = set(await session.scalars(select(ConnectionConsent.agent_id)))
+    assert agents == {"dm_x", "agent_other"}
 
 
 async def test_an_agent_chat_follows_the_agent_on_what_it_started(

@@ -1,20 +1,26 @@
 """Connections: outside servers of tools, skills and knowledge, reached through Daimon.
 
-`connections` is one server (its sign-in kind, its stored key, the changes people may make
-through it); `connection_shares` says who reaches a connection or an agent, and waits for an
-admin's approval; `connection_tools` (one row per wording of a tool) and `connection_skills`
-hold what a server lists, each with a digest so a changed one goes back to waiting;
-`connection_agents` records the agents a connection was given to, each with its own name for it;
-`connection_agent_people` who lets such an agent use their own sign-in; `connection_requests`
-holds the decisions admins are asked for; `connection_consents` records that a person let an
-agent use their connections in one conversation; `connection_moves` keeps each server taken out
-of an agent's definition and made a connection, exact enough to put back.
-`tenants.servers_open_until` is until when a server found in a definition is moved with its tools
-approved as they are: a week for the workspaces that exist now, never for later ones.
-The credential form gains the `connection_key` and `connection_sign_in` kinds, and the
-`connection_id` they are for. Contract only for
-the replaced check on `credential_requests.kind`: it accepts every kind the release still
-running writes.
+`connections` is one server (its sign-in kind, its stored key); `connection_shares` says who
+reaches a connection or an agent, and waits for an admin's approval; `connection_tools` (one
+row per wording of a tool) and `connection_skills` hold what a server lists, each with a digest
+so a changed one goes back to waiting, a tool with what it may do (`level`, empty while an
+admin has not said);
+`connection_requests` holds the decisions admins are asked for; `connection_run_asks` records
+that a routine, watch or workflow was refused a connection for want of its owner's yes, so the
+owner is asked once and told if they cannot use it any more; `connection_consents` records
+that a person let an agent use their connections in one place: a conversation, a routine, a
+watch, a workflow or a channel. `connections.outside` lets one be used where people from
+outside read; a signed connection copies what the operator's settings say of its server
+(`answers_per_person`, `kept_to_spaces`, `withdrawn`). `workspace_members.is_guest` records
+whether Slack lists a member as a guest (empty: not recorded), so "everyone here" can leave out
+a guest of the same workspace.
+`agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
+without an owner instead of an admin-only one.
+The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
+they are for and what a `connect` card showed. It and `task_continuations` record whether the
+person's own turn began them (`own_turn`). Contract only for the replaced check on
+`credential_requests.kind`, which accepts every kind the release still running writes, and the
+owner column that may now be empty, which the release still running reads as no owner.
 
 downgrade: destructive
 schema: contract
@@ -34,6 +40,7 @@ depends_on: str | None = None
 
 _UUID = postgresql.UUID(as_uuid=True)
 _KINDS = "'env', 'env_file', 'mcp', 'mcp_oauth', 'repo', 'skill_repo', 'watch_credential'"
+_OWN_TURN = ("credential_requests", "task_continuations")
 
 
 def _now(name: str) -> sa.Column[datetime]:
@@ -51,6 +58,10 @@ def _tenant(table: str) -> tuple[sa.Column[uuid.UUID], sa.ForeignKeyConstraint]:
             ["tenant_id"], ["tenants.id"], ondelete="CASCADE", name=f"fk_{table}_tenants"
         ),
     )
+
+
+def _flag(name: str) -> sa.Column[bool]:
+    return sa.Column(name, sa.Boolean(), server_default=sa.text("false"), nullable=False)
 
 
 def _account(table: str, column: str, ondelete: str = "SET NULL") -> sa.ForeignKeyConstraint:
@@ -89,21 +100,22 @@ def upgrade() -> None:
         sa.Column("sign_in", sa.Text(), nullable=False),
         sa.Column("signed_server", sa.Text(), nullable=True),
         sa.Column("key_ciphertext", sa.LargeBinary(), nullable=True),
-        sa.Column("changes", sa.Text(), server_default="reads", nullable=False),
         sa.Column("skills", sa.Text(), server_default="review", nullable=False),
         sa.Column("paused", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("reviewed", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        sa.Column("outside", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        _flag("answers_per_person"),
+        _flag("kept_to_spaces"),
+        _flag("withdrawn"),
         sa.Column("added_by", _UUID, nullable=True),
-        sa.Column("for_agents", sa.Boolean(), server_default=sa.text("false"), nullable=False),
-        sa.Column("approve_until", sa.DateTime(timezone=True), nullable=True),
         _now("created_at"),
         sa.PrimaryKeyConstraint("id", name="pk_connections"),
         tenant_key,
         _account("connections", "added_by"),
         sa.UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
-        sa.CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,30}$'", name="ck_connections_key"),
+        sa.UniqueConstraint("tenant_id", "signed_server", name="uq_connections_signed_server"),
+        sa.CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,62}$'", name="ck_connections_key"),
         _one_of("connections", "sign_in", "'none', 'key', 'person', 'signed'"),
-        _one_of("connections", "changes", "'reads', 'ask', 'allowed'"),
         _one_of("connections", "skills", "'review', 'free'"),
         sa.CheckConstraint(
             "sign_in != 'signed' OR signed_server IS NOT NULL",
@@ -163,9 +175,8 @@ def upgrade() -> None:
         sa.Column("connection_id", _UUID, nullable=False),
         sa.Column("name", sa.Text(), nullable=False),
         sa.Column("digest", sa.Text(), nullable=False),
-        sa.Column("suggested", sa.Text(), nullable=False),
-        sa.Column("kind", sa.Text(), nullable=True),
-        sa.Column("state", sa.Text(), server_default="waiting", nullable=False),
+        sa.Column("kind", sa.Text(), nullable=False),
+        sa.Column("level", sa.Text(), nullable=True),
         sa.Column("snapshot", postgresql.JSONB(), nullable=False),
         sa.Column("reviewed_by", _UUID, nullable=True),
         sa.Column("reviewed_at", sa.DateTime(timezone=True), nullable=True),
@@ -174,12 +185,8 @@ def upgrade() -> None:
         tenant_key,
         _connection("connection_tools"),
         _account("connection_tools", "reviewed_by"),
-        _one_of("connection_tools", "suggested", "'read', 'change'"),
-        _one_of("connection_tools", "kind", "'read', 'change'", nullable=True),
-        _one_of("connection_tools", "state", "'waiting', 'approved', 'off'"),
-        sa.CheckConstraint(
-            "state <> 'approved' OR kind IS NOT NULL", name="ck_connection_tools_approved_kind"
-        ),
+        _one_of("connection_tools", "kind", "'read', 'change'"),
+        _one_of("connection_tools", "level", "'none', 'ask', 'full'", nullable=True),
     )
 
     tenant_column, tenant_key = _tenant("connection_skills")
@@ -198,45 +205,6 @@ def upgrade() -> None:
         _one_of("connection_skills", "state", "'waiting', 'approved'"),
     )
 
-    tenant_column, tenant_key = _tenant("connection_agents")
-    op.create_table(
-        "connection_agents",
-        tenant_column,
-        sa.Column("connection_id", _UUID, nullable=False),
-        sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("name", sa.Text(), nullable=False),
-        sa.Column("outside", sa.Boolean(), server_default=sa.text("false"), nullable=False),
-        sa.Column("own_first", sa.Boolean(), server_default=sa.text("false"), nullable=False),
-        sa.Column(
-            "asks", postgresql.ARRAY(sa.Text()), server_default=sa.text("'{}'"), nullable=False
-        ),
-        sa.Column("given_by", _UUID, nullable=True),
-        _now("given_at"),
-        sa.PrimaryKeyConstraint("connection_id", "agent_id", name="pk_connection_agents"),
-        tenant_key,
-        _connection("connection_agents"),
-        _account("connection_agents", "given_by"),
-        sa.UniqueConstraint(
-            "tenant_id", "agent_id", "name", "own_first", name="uq_connection_agents_name"
-        ),
-    )
-
-    tenant_column, tenant_key = _tenant("connection_agent_people")
-    op.create_table(
-        "connection_agent_people",
-        tenant_column,
-        sa.Column("connection_id", _UUID, nullable=False),
-        sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("account_id", _UUID, nullable=False),
-        _now("allowed_at"),
-        sa.PrimaryKeyConstraint(
-            "connection_id", "agent_id", "account_id", name="pk_connection_agent_people"
-        ),
-        tenant_key,
-        _connection("connection_agent_people"),
-        _account("connection_agent_people", "account_id", "CASCADE"),
-    )
-
     tenant_column, tenant_key = _tenant("connection_requests")
     op.create_table(
         "connection_requests",
@@ -245,8 +213,6 @@ def upgrade() -> None:
         sa.Column("kind", sa.Text(), nullable=False),
         sa.Column("connection_id", _UUID, nullable=True),
         sa.Column("share_id", _UUID, nullable=True),
-        sa.Column("agent_id", sa.Text(), nullable=True),
-        sa.Column("form_id", sa.Text(), nullable=True),
         sa.Column(
             "payload", postgresql.JSONB(), server_default=sa.text("'{}'::jsonb"), nullable=False
         ),
@@ -270,21 +236,14 @@ def upgrade() -> None:
             ondelete="CASCADE",
             name="fk_connection_requests_connection_shares",
         ),
-        sa.ForeignKeyConstraint(
-            ["form_id"],
-            ["credential_requests.token"],
-            ondelete="SET NULL",
-            name="fk_connection_requests_credential_requests",
-        ),
         _account("connection_requests", "requested_by"),
         _account("connection_requests", "decided_by"),
-        _one_of("connection_requests", "kind", "'share', 'changes', 'tools', 'skills', 'agent'"),
+        _one_of("connection_requests", "kind", "'share', 'tools', 'skills'"),
         _one_of("connection_requests", "state", "'open', 'approved', 'declined'"),
         sa.CheckConstraint(
             "(kind = 'share' OR share_id IS NULL)"
             " AND (kind <> 'share' OR share_id IS NOT NULL OR state = 'declined')"
-            " AND (kind = 'share' OR connection_id IS NOT NULL)"
-            " AND (kind = 'agent') = (agent_id IS NOT NULL)",
+            " AND (kind = 'share' OR connection_id IS NOT NULL)",
             name="ck_connection_requests_subject",
         ),
     )
@@ -293,95 +252,124 @@ def upgrade() -> None:
         "connection_requests",
         ["connection_id", "kind", "share_id"],
         unique=True,
-        postgresql_where=sa.text("state = 'open' AND kind <> 'agent'"),
+        postgresql_where=sa.text("state = 'open'"),
         postgresql_nulls_not_distinct=True,
     )
-    op.create_index(
-        "uq_connection_requests_agent",
-        "connection_requests",
-        ["connection_id", "agent_id", "requested_by"],
-        unique=True,
-        postgresql_where=sa.text("state = 'open' AND kind = 'agent'"),
-    )
     op.create_index("ix_connection_requests_state", "connection_requests", ["tenant_id", "state"])
+
+    tenant_column, tenant_key = _tenant("connection_run_asks")
+    op.create_table(
+        "connection_run_asks",
+        _id(),
+        tenant_column,
+        sa.Column("account_id", _UUID, nullable=True),
+        sa.Column("agent_id", sa.Text(), nullable=False),
+        sa.Column("kind", sa.Text(), nullable=False),
+        sa.Column("place_id", sa.Text(), nullable=False),
+        sa.Column("connection_id", _UUID, nullable=False),
+        sa.Column("state", sa.Text(), server_default="pending", nullable=False),
+        _now("created_at"),
+        sa.Column("carded_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("retry_at", sa.DateTime(timezone=True), nullable=True),
+        sa.PrimaryKeyConstraint("id", name="pk_connection_run_asks"),
+        tenant_key,
+        _account("connection_run_asks", "account_id"),
+        _connection("connection_run_asks"),
+        sa.UniqueConstraint(
+            "tenant_id", "agent_id", "kind", "place_id", "connection_id",
+            name="uq_connection_run_asks_task",
+        ),
+        _one_of("connection_run_asks", "kind", "'routine', 'watch', 'workflow'"),
+        _one_of("connection_run_asks", "state", "'pending', 'allowed', 'declined', 'failed'"),
+    )  # fmt: skip
+    op.create_index("ix_connection_run_asks_place", "connection_run_asks", ["kind", "place_id"])
 
     tenant_column, tenant_key = _tenant("connection_consents")
     op.create_table(
         "connection_consents",
+        _id(),
         tenant_column,
-        sa.Column("account_id", _UUID, nullable=False),
+        sa.Column("account_id", _UUID, nullable=True),
         sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("platform", sa.Text(), nullable=False),
-        sa.Column("thread_id", sa.Text(), nullable=False),
+        sa.Column("connection_id", _UUID, nullable=True),
+        sa.Column("kind", sa.Text(), nullable=False),
+        sa.Column("platform", sa.Text(), server_default="", nullable=False),
+        sa.Column("place_id", sa.Text(), nullable=False),
         _now("allowed_at"),
-        sa.PrimaryKeyConstraint(
+        sa.PrimaryKeyConstraint("id", name="pk_connection_consents"),
+        tenant_key,
+        _account("connection_consents", "account_id", "CASCADE"),
+        _connection("connection_consents"),
+        sa.UniqueConstraint(
             "tenant_id",
             "account_id",
             "agent_id",
+            "connection_id",
+            "kind",
             "platform",
-            "thread_id",
-            name="pk_connection_consents",
+            "place_id",
+            name="uq_connection_consents_place",
+            postgresql_nulls_not_distinct=True,
         ),
-        tenant_key,
-        _account("connection_consents", "account_id", "CASCADE"),
+        _one_of(
+            "connection_consents",
+            "kind",
+            "'conversation', 'routine', 'watch', 'workflow', 'channel'",
+        ),
+        sa.CheckConstraint(
+            "account_id IS NOT NULL OR (kind = 'channel' AND connection_id IS NOT NULL)",
+            name="ck_connection_consents_person",
+        ),
+        sa.CheckConstraint(
+            "(kind IN ('conversation', 'channel')) = (platform <> '')",
+            name="ck_connection_consents_platform",
+        ),
     )
 
-    tenant_column, tenant_key = _tenant("connection_moves")
-    op.create_table(
-        "connection_moves",
-        tenant_column,
-        sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("name", sa.Text(), nullable=False),
-        sa.Column("agent_name", sa.Text(), nullable=False),
-        sa.Column("url", sa.Text(), nullable=False),
-        sa.Column("entry", postgresql.JSONB(), nullable=False),
-        sa.Column("connection_id", _UUID, nullable=True),
-        sa.Column("own_connection_id", _UUID, nullable=True),
-        sa.Column("needs", sa.Text(), nullable=True),
-        sa.Column("told_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("undone_at", sa.DateTime(timezone=True), nullable=True),
-        _now("moved_at"),
-        sa.PrimaryKeyConstraint("tenant_id", "agent_id", "name", name="pk_connection_moves"),
-        tenant_key,
-        *(
-            sa.ForeignKeyConstraint(
-                [column], ["connections.id"], ondelete="SET NULL", name=f"fk_connection_moves_{to}"
-            )
-            for column, to in (("connection_id", "shared"), ("own_connection_id", "own"))
-        ),
-        _one_of("connection_moves", "needs", "'https', 'key'", nullable=True),
-    )
-    # The default fills only the workspaces that exist now, without rewriting the table.
-    op.execute(
-        "ALTER TABLE tenants ADD COLUMN servers_open_until timestamptz "
-        "DEFAULT (now() + interval '7 days')"
-    )
-    op.execute("ALTER TABLE tenants ALTER COLUMN servers_open_until DROP DEFAULT")
+    op.alter_column("agent_owner", "owner_account_id", nullable=True)
+    op.drop_constraint("fk_agent_owner_accounts", "agent_owner", type_="foreignkey")
+    op.create_foreign_key(
+        "fk_agent_owner_accounts", "agent_owner", "accounts", ["owner_account_id"], ["id"],
+        ondelete="SET NULL",
+    )  # fmt: skip
 
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
-        f"CHECK (kind IN ({_KINDS}, 'connection_key', 'connection_sign_in'))"
+        f"CHECK (kind IN ({_KINDS}, 'connect', 'connection_sign_in'))"
     )
     op.add_column("credential_requests", sa.Column("connection_id", _UUID, nullable=True))
+    op.add_column("credential_requests", sa.Column("shown", postgresql.JSONB(), nullable=True))
+    for table in _OWN_TURN:
+        op.add_column(
+            table,
+            sa.Column("own_turn", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        )
+    op.add_column("workspace_members", sa.Column("is_guest", sa.Boolean(), nullable=True))
 
 
 def downgrade() -> None:
-    op.execute(
-        "DELETE FROM credential_requests WHERE kind IN ('connection_key', 'connection_sign_in')"
-    )
+    op.drop_column("workspace_members", "is_guest")
+    op.execute("DELETE FROM agent_owner WHERE owner_account_id IS NULL")
+    op.drop_constraint("fk_agent_owner_accounts", "agent_owner", type_="foreignkey")
+    op.create_foreign_key(
+        "fk_agent_owner_accounts", "agent_owner", "accounts", ["owner_account_id"], ["id"],
+        ondelete="CASCADE",
+    )  # fmt: skip
+    op.alter_column("agent_owner", "owner_account_id", nullable=False)
+    op.execute("DELETE FROM credential_requests WHERE kind IN ('connect', 'connection_sign_in')")
+    for table in _OWN_TURN:
+        op.drop_column(table, "own_turn")
+    op.drop_column("credential_requests", "shown")
     op.drop_column("credential_requests", "connection_id")
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
         f"CHECK (kind IN ({_KINDS}))"
     )
-    op.drop_column("tenants", "servers_open_until")
-    op.drop_table("connection_moves")
+    op.drop_table("connection_run_asks")
     op.drop_table("connection_consents")
     op.drop_table("connection_requests")
-    op.drop_table("connection_agent_people")
-    op.drop_table("connection_agents")
     op.drop_table("connection_skills")
     op.drop_table("connection_tools")
     op.drop_table("connection_shares")

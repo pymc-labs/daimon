@@ -32,7 +32,7 @@ from daimon.adapters.discord.attachments import (
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
 from daimon.adapters.discord.button_message import ButtonMessage
-from daimon.adapters.discord.card import card_edit, card_view, notice_card
+from daimon.adapters.discord.card import TURN_RESTARTED_TITLE, card_edit, card_view, notice_card
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin, member_role_ids
 from daimon.adapters.discord.context import (
@@ -221,7 +221,6 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.github_access_requests import AccessRequest
 from daimon.core.stores.github_connect_notices import ConnectNotice
 from daimon.core.stores.pending_skill_adds import is_affirmative
-from daimon.core.stores.platform_names import KnownName
 from daimon.core.stores.promo_codes import has_redeemable_promo_code
 from daimon.core.stores.tenant_ledger import get_prepaid_balance
 from daimon.core.stores.tenants import (
@@ -1954,6 +1953,7 @@ class DaimonBot(commands.Bot):
                 platform="discord",
                 workspace_id=guild_id,
                 signup_credit=self.runtime.settings.billing.signup_credit,
+                identity=self.runtime.settings.mcp_identity,
             )
             await set_provision_status(
                 self.runtime.sessionmaker,
@@ -1970,10 +1970,8 @@ class DaimonBot(commands.Bot):
             return
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
 
-    def write_host(
-        self, place: discord.Thread | discord.DMChannel, author: discord.User | discord.Member
-    ) -> RoomWriteHost:
-        """Ask `author` about a data-server write with a card in the place they wrote in."""
+    def write_host(self, place: discord.Thread | discord.DMChannel) -> RoomWriteHost:
+        """Ask about a data-server write in the place the requester wrote in."""
         from daimon.core.config import DoorServer
         from daimon.core.door_issue import IssuedApproval
         from daimon.core.turn.posture import ToolConfirmationResult
@@ -1993,7 +1991,6 @@ class DaimonBot(commands.Bot):
 
         return RoomWriteHost(
             self._room_write_admission,
-            KnownName(author.display_name, author.name),
             wait,
             file_edits=self._file_edit_cards if isinstance(place, discord.DMChannel) else None,
         )
@@ -2157,7 +2154,7 @@ class DaimonBot(commands.Bot):
                             restarted = notice_card(
                                 "This request was interrupted by a restart; reply to retry "
                                 "or @mention Daimon to try again.",
-                                title="Daimon restarted before this request finished.",
+                                title=TURN_RESTARTED_TITLE,
                             )
                             # A single idempotent edit also covers a crash after
                             # Discord accepted it but before the DB commit.
@@ -4675,7 +4672,10 @@ class DaimonBot(commands.Bot):
         if self.runtime.connections is None:
             return workflows
         return connection_cards.follower(
-            self.runtime, send=send, links=links, workflow_round=workflows
+            self.runtime,
+            send=send,
+            links=links,
+            workflow_round=workflows,
         )
 
     async def _human_member_present(self, guild_id: int, user_id: int) -> bool:
@@ -7325,9 +7325,7 @@ class DaimonBot(commands.Bot):
                     ),
                     active_turn_message_id=marked_message_id,
                     room_write=(
-                        self.write_host(thread, message.author)
-                        if direct_mention_message_id is not None
-                        else None
+                        self.write_host(thread) if direct_mention_message_id is not None else None
                     ),
                     direct_mention_message_id=origin.direct_mention_message_id,
                     mention_check=still_original,

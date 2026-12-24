@@ -8,48 +8,42 @@ says what its requester hears once it is decided.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, cast
 
-from daimon.core.connections.review import INSTRUCTIONS
+from daimon.core.connections import review
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
-    Changes,
     ConnectionRow,
     ConnectionSkillRow,
     ConnectionToolRow,
+    Level,
     ShareRow,
 )
 from daimon.core.stores.spaces import space_ids
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-#: The words for each changes setting, in a list and on a card.
-CHANGES_LABEL: Final[dict[str, str]] = {
-    "reads": "Reads only",
-    "ask": "Changes ask first",
-    "allowed": "Changes allowed",
-}
+#: The words for each level a tool can have, in a list and on a card.
+LEVEL: Final[dict[Level, str]] = {"none": "No access", "ask": "Ask first", "full": "Full access"}
+_TOOLS_WITH: Final[tuple[tuple[Level, str], ...]] = (
+    ("full", "with full access"),
+    ("ask", "that ask first"),
+    ("none", "with no access"),
+)
 #: Before the tools a first share approves.
 TOOLS_IT_APPROVES: Final = "Tools it approves"
-#: What a connection does under each setting, for "<name> can now ...".
-CHANGES_WORDS: Final[dict[Changes, str]] = {
-    "reads": "only read",
-    "ask": "change things after asking",
-    "allowed": "change things",
-}
 
 
 @dataclass(frozen=True, slots=True)
 class Asked:
     """A request with what a decision needs. `name` is the connection's name, or the agent's
-    for an agent share. `agent` names the agent a connection is asked for, `space` the Space a
-    share is for. `first_share` is true while no tool of the connection was reviewed: approving
-    also approves the tools it names. `tools`
-    and `skills` are the waiting ones a `tools`, `skills`, `agent` or first share request names,
-    as it named them."""
+    for an agent share. `space` names the Space a share is for. `first_share` is true while no
+    tool of the connection was reviewed: approving also approves the tools it names. `tools` and
+    `skills` are the waiting ones a `tools`, `skills` or first share request names, as it named
+    them, each tool with the level an approval gives it."""
 
     request: ConnectionRequestRow
     connection: ConnectionRow | None
@@ -59,11 +53,6 @@ class Asked:
     first_share: bool
     tools: tuple[ConnectionToolRow, ...]
     skills: tuple[ConnectionSkillRow, ...]
-
-    @property
-    def agent(self) -> str | None:
-        """The agent an `agent` request is for, as its asker knew it."""
-        return str(self.request.payload.get("agent")) if self.request.agent_id else None
 
 
 def named(request: ConnectionRequestRow, key: Literal["tools", "skills"]) -> dict[str, str]:
@@ -119,13 +108,10 @@ async def _asked(
         )
         tools: tuple[ConnectionToolRow, ...] = ()
         skills: tuple[ConnectionSkillRow, ...] = ()
-        if conn is not None and (request.kind in ("tools", "agent") or first_share):
+        if conn is not None and (request.kind == "tools" or first_share):
             shown = named(request, "tools")
-            tools = tuple(
-                t
-                for t in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-                if t.state == "waiting" and t.digest in shown
-            )
+            rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+            tools = tuple(t for t in review.waiting(rows) if t.digest in shown)
         if conn is not None and request.kind == "skills":
             shown = named(request, "skills")
             skills = tuple(
@@ -150,11 +136,18 @@ async def _asked(
     return out
 
 
-def tool_list(tools: Iterable[ConnectionToolRow]) -> str:
-    """Each tool with the kind an approval gives it; the server's instructions have none."""
-    return ", ".join(
-        t.name if t.name == INSTRUCTIONS else f"{t.name} ({t.kind or t.suggested})" for t in tools
-    )
+def tool_lines(label: str, tools: Sequence[ConnectionToolRow]) -> list[str]:
+    """`label` with the tools of each level on a line of its own. A change that gets full access
+    comes first and says so, so no cut or long list hides it."""
+    lines: list[str] = []
+    for level, words in _TOOLS_WITH:
+        mine = [t for t in tools if t.level == level]
+        alone = [t.name for t in mine if level == "full" and t.kind == "change"]
+        names = [f"{name} (changes things)" for name in alone]
+        names += [t.name for t in mine if t.name not in alone]
+        if names:
+            lines.append(f"{label} {words}: {', '.join(dict.fromkeys(names))}")
+    return lines
 
 
 def audience(entry: Asked, *, who: str | None = None) -> str:
@@ -176,17 +169,13 @@ def detail(entry: Asked, *, who: str | None = None) -> str:
     request = entry.request
     match request.kind:
         case "share":
-            said = audience(entry, who=who)
-            return f"{said}\n{TOOLS_IT_APPROVES}: {tool_list(entry.tools)}" if entry.tools else said
-        case "changes":
-            return CHANGES_LABEL.get(str(request.payload.get("changes")), "")
+            return "\n".join(
+                [audience(entry, who=who), *tool_lines(TOOLS_IT_APPROVES, entry.tools)]
+            )
         case "tools":
-            return tool_list(entry.tools)
+            return "\n".join(tool_lines("New tools", entry.tools))
         case "skills":
             return ", ".join(s.name for s in entry.skills)
-        case "agent":
-            said = f"{entry.agent}"
-            return f"{said}\n{TOOLS_IT_APPROVES}: {tool_list(entry.tools)}" if entry.tools else said
     return ""
 
 
@@ -198,11 +187,6 @@ def told(request: ConnectionRequestRow, name: str) -> str:
             if approved:
                 return f"Your request to share {name} was approved."
             return f"Your request to share {name} was declined. Ask an admin."
-        case "changes":
-            wanted = request.payload.get("changes")
-            if approved and wanted in CHANGES_WORDS:
-                return f"{name} can now {CHANGES_WORDS[wanted]}."
-            return f"Your request to change {name} was declined. Ask an admin."
         case "tools":
             if approved:
                 return f"The new tools of {name} were approved."
@@ -211,17 +195,11 @@ def told(request: ConnectionRequestRow, name: str) -> str:
             if approved:
                 return f"The new skills of {name} were approved."
             return f"The new skills of {name} stay hidden until an admin approves them."
-        case "agent":
-            to = request.payload.get("agent")
-            if approved:
-                return f"{to} can use {name} now."
-            return f"Your request to give {name} to {to} was declined. Ask an admin."
     return ""
 
 
 __all__ = [
-    "CHANGES_LABEL",
-    "CHANGES_WORDS",
+    "LEVEL",
     "TOOLS_IT_APPROVES",
     "Asked",
     "asked",
@@ -231,5 +209,5 @@ __all__ = [
     "named",
     "open_requests",
     "told",
-    "tool_list",
+    "tool_lines",
 ]

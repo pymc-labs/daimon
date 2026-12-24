@@ -141,14 +141,6 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
         {"agent_name": NAME, "server_name": "n", **_EXP},
         SEALED_REFUSAL,
     ),
-    "give_connection_to_agent": (
-        {"connection": "docs", "agent": NAME, **_EXP},
-        SEALED_REFUSAL,
-    ),
-    "take_connection_from_agent": (
-        {"connection": "docs", "agent": NAME, **_EXP},
-        SEALED_REFUSAL,
-    ),
     "share_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
     "unshare_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
     "list_agent_shares": ({"agent": NAME, **_EXP}, "I can only do that in a private chat"),

@@ -397,7 +397,8 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         else {name for name in TABLES if not name.startswith("lead_")}
     )
     if expected != HEAD:
-        compared_tables = compared_tables - {"web_logins", "web_login_accounts"}
+        # 0295 lets `agent_owner` outlive its owner's account.
+        compared_tables = compared_tables - {"web_logins", "web_login_accounts", "agent_owner"}
     else:
         # 0187 folds progress_plan_scopes (no longer modelled) into feature_values.
         compared_tables = compared_tables | {

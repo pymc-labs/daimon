@@ -2,8 +2,8 @@
 
 Every path (a tool call, a skill or knowledge read, by a person or an agent) decides here
 before anything leaves Daimon, so a guessed name, a paused connection or a tool nobody
-approved is refused the same way on each. `decide_call` says whether the tool may run at all,
-`decide_via` whether it may run by the tool it was called with. Pure.
+approved is refused the same way on each. `decide_level` alone says what a tool's level lets
+it do; `decide_call` puts the connection before it. Pure.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from daimon.core.connections.model import Held, Offered, Reach, tool_permission
+from daimon.core.connections.model import Level, Offered, Reach
 
 Code = Literal[
     "not_shared",
@@ -19,25 +19,25 @@ Code = Literal[
     "paused",
     "tool_waiting",
     "tool_off",
-    "reads_only",
     "no_such_tool",
     "skill_waiting",
     "not_set_up",
     "needs_make_change",
-    "needs_use_tool",
+    "needs_own_name",
     "nobody_here",
     "rule_denied",
     "sign_in_needed",
 ]
-"""Why a call is refused. `not_here` comes from `agent_use`, `not_set_up` and `sign_in_needed`
+"""Why a call is refused. `not_here` comes from `agent_use` too; `not_set_up` and `sign_in_needed`
 from dialing the server (no key yet, no sign-in yet), not from this gate; they share the
 vocabulary the call record uses."""
 
 Reason = Literal["ran"] | Code
 
-Via = Literal["use_tool", "make_change", "direct"]
-"""How a tool was called: with `use_tool`, which only reads; with `make_change`, which a person
-approves first; or by its own name, which only a coding tool can."""
+Via = Literal["use_tool", "make_change", "direct", "run", "read"]
+"""How a tool was called: with `use_tool`; with `make_change`, which an agent's person approves
+first; by its own name, which only a coding tool can; or by Daimon itself, in a
+workflow's run (`run`), or where it only reads (`read`: a poll, a watch, a briefing)."""
 Rule = Literal["allow", "ask", "deny"]
 """What tool safety says of one call an agent makes."""
 
@@ -75,71 +75,94 @@ def _reach_refusal(reach: Reach | None) -> Decision | None:
     return None
 
 
-def decide_call(reach: Reach | None, tool: Offered | Held | None) -> Decision:
-    """Whether `tool` (as `review` found it for this person) may be called through `reach`.
-    `None` for `reach` is a connection the person does not reach; for `tool`, one the server
-    does not list."""
+def decide_level(
+    level: Level | None,
+    rule: Rule,
+    *,
+    read: bool,
+    via: Via,
+    app: bool,
+    attended: bool = True,
+) -> Decision:
+    """Whether a tool with this `level` (None: no admin has said yet) may run `via` the way it
+    was called, by a coding tool (`app`) or by an agent or Daimon. `read` says it changes
+    nothing. `rule` can only tighten the level: tool safety with the agent's and the channel's
+    rules. `attended` is False where nobody is there to approve; for a `run`, it says a person
+    approved this very call.
+
+    A coding tool runs changes only by their own name or with `make_change`, as its `use_tool`
+    is marked as a read. An agent runs with `use_tool` whatever has full access, and with
+    `make_change`, which shows the person a card, what asks first."""
+    if level is None:
+        return _refuse(
+            "tool_waiting", f"This tool is waiting for an admin to say what it may do. {_HELP}"
+        )
+    if level == "none":
+        return _refuse(
+            "tool_off", "An admin gave this tool no access. Ask an admin if you need it."
+        )
+    if rule == "deny":
+        return _refuse("rule_denied", f"A rule stops this tool here. {_HELP}")
+    asks = level == "ask" or rule == "ask"
+    if app:
+        if via != "use_tool" or read:
+            return RUN
+        if asks:
+            return _refuse(
+                "needs_make_change",
+                "This changes something. Call make_change with the same values.",
+            )
+        return _refuse(
+            "needs_own_name",
+            "This changes something. Call it by its own name, or with make_change.",
+        )
+    if via == "read" and not read:
+        return _refuse("nobody_here", f"This may change something. {_HELP}")
+    if not asks:
+        return RUN
+    if attended and via in ("make_change", "run"):
+        return RUN
+    if attended and via == "use_tool":
+        return _refuse(
+            "needs_make_change",
+            "This asks the person first. Call make_change with the same values.",
+        )
+    if level == "ask":
+        return _refuse(
+            "nobody_here",
+            "This tool asks a person first and nobody is here to say yes. "
+            "An admin can give this tool full access.",
+        )
+    return _refuse(
+        "nobody_here",
+        f"A rule asks a person before this tool runs and nobody is here to say yes. {_HELP}",
+    )
+
+
+def decide_call(
+    reach: Reach | None,
+    tool: Offered | None,
+    via: Via,
+    *,
+    app: bool,
+    rule: Rule = "allow",
+    attended: bool = True,
+) -> Decision:
+    """Whether `tool` (as `review` found it for this person) runs through `reach`: the
+    connection first, then `decide_level`. `None` for `reach` is a connection the person does not
+    reach; for `tool`, one the server does not list."""
     refused = _reach_refusal(reach)
     if refused is not None:
         return refused
     assert reach is not None, "a missing reach was refused above"
-    name = reach.connection.name
-    match tool:
-        case None:
-            return _refuse("no_such_tool", f"{name} has no tool with that name.")
-        case Held(why="waiting"):
-            return _refuse(
-                "tool_waiting",
-                f"This tool on {name} is waiting for an admin to check it. {_HELP}",
-            )
-        case Held():
-            return _refuse(
-                "tool_off", f"An admin turned this tool off on {name}. Ask an admin if you need it."
-            )
-        case Offered(kind=kind):
-            if tool_permission(reach.connection.changes, kind) == "disabled":
-                return _refuse(
-                    "reads_only",
-                    f"{name} only lets people read, and this tool would change something. "
-                    "An admin can let it make changes.",
-                )
-            return RUN
-
-
-def decide_via(
-    reach: Reach, tool: Offered, via: Via, *, rule: Rule = "allow", attended: bool = True
-) -> Decision:
-    """Whether a tool `decide_call` lets run may run `via` the tool it was called with. A known
-    read (`Offered.reads`) needs no approval, nor does a change on a connection given to the agent
-    that allows changes, once its tools were reviewed; `rule` can only tighten that. `attended` is
-    False where nobody is there to approve. Every change with a person's own access is approved."""
-    if rule == "deny":
-        return _refuse("rule_denied", f"A rule stops this tool here. {_HELP}")
-    if via == "direct":
-        return RUN
-    reads = tool.reads and rule == "allow"
-    allowed = reach.given and not reach.tester and reach.connection.changes == "allowed"
-    free = reads or (rule == "allow" and allowed)
-    if via == "use_tool" and free:
-        return RUN
-    if reads or (free and not attended):
+    if tool is None:
+        return _refuse("no_such_tool", f"{reach.connection.name} has no tool with that name.")
+    if reach.reads_only and not tool.reads:
         return _refuse(
-            "needs_use_tool", "This needs no approval. Call use_tool with the same values."
+            "not_here",
+            "Guests read this room, so nothing can be changed from here. Ask me in a private chat.",
         )
-    if not attended:
-        return _refuse(
-            "nobody_here", f"This needs a person's approval and nobody is here to give it. {_HELP}"
-        )
-    if via == "make_change":
-        return RUN
-    why = (
-        "A rule asks for approval first."
-        if tool.reads
-        else "This changes something."
-        if tool.kind == "change"
-        else "This may change something."
-    )
-    return _refuse("needs_make_change", f"{why} Call make_change with the same values.")
+    return decide_level(tool.level, rule, read=tool.reads, via=via, app=app, attended=attended)
 
 
 def decide_read(reach: Reach | None, *, skill_approved: bool = True) -> Decision:
@@ -165,6 +188,6 @@ __all__ = [
     "Rule",
     "Via",
     "decide_call",
+    "decide_level",
     "decide_read",
-    "decide_via",
 ]

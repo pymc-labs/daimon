@@ -7542,6 +7542,8 @@ async def test_turn_uses_executing_door(
         "stop",
         "outside-own-chat",
         "draft",
+        "draft-stale",
+        "draft-unattached",
         "draft-routine",
         "draft-operator-denied",
         "draft-operator-ask",
@@ -7592,7 +7594,13 @@ async def test_private_receiver_provider_pause(
         await places._switch(db, tenant.id, "on")
         settings = places._receiver_settings(writes=("revise", "google_mail_draft"))
         (registration,) = eligible_door_registrations(settings)
-        if case in ("draft", "draft-space-ask", "draft-space-deny"):
+        if case in (
+            "draft",
+            "draft-stale",
+            "draft-unattached",
+            "draft-space-ask",
+            "draft-space-deny",
+        ):
             db.add(
                 Space(
                     id=workspace_space_id(tenant.id),
@@ -7601,8 +7609,11 @@ async def test_private_receiver_provider_pause(
                     label="workspace",
                 )
             )
-            await places._name_spaces(db, tenant.id)
-            await places._facts(db, tenant.id, at=datetime.now(UTC))
+            await places._name_spaces(
+                db, tenant.id, servers=() if case == "draft-unattached" else ("reports",)
+            )
+            at = datetime.now(UTC) - (timedelta(days=1) if case == "draft-stale" else timedelta())
+            await places._facts(db, tenant.id, at=at)
         if case.startswith("draft-space"):
             db.add(
                 places._rule(
@@ -7849,7 +7860,92 @@ async def test_private_receiver_provider_pause(
         ]
     elif case in ("draft-place-raised", "draft-place-unreadable"):
         assert decisions == [("tu_read", "deny", DOOR_CHECK_UNAVAILABLE.deny_message)]
-    elif case in ("routine", "chat", "draft", "new-declaration"):
+    elif case in ("routine", "chat", "draft", "draft-stale", "new-declaration"):
         assert decisions == [("tu_read", "allow", None)]
     else:
         assert decisions == [("tu_read", "deny", refusal)]
+
+
+async def test_a_turn_draws_an_attached_servers_tools_by_their_reviewed_titles(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.config import Settings
+    from daimon.core.turn.status_lines import format_tool_lines
+    from daimon.testing.turn_router import build_turn_router
+
+    from .conftest import make_mcp_tool_result, make_mcp_tool_use
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    row = await make_thread_session(
+        db_session,
+        tenant=tenant,
+        account=account,
+        platform="discord",
+        thread_id="thread-titles",
+        ma_session_id="sess_titles",
+    )
+    await db_session.commit()
+    events = [
+        make_mcp_tool_use(
+            event_id="tu_1", name="records_find", mcp_server_name="library"
+        ).model_dump(mode="json"),
+        make_mcp_tool_result(event_id="result_1", mcp_tool_use_id="tu_1").model_dump(mode="json"),
+        *turn_events(usage_event_id=None),
+    ]
+    router = MARouter()
+    router.add(
+        "GET", r"/v1/sessions/sess_titles/events/stream", lambda _r, _m: sse_response(events)
+    )
+    build_turn_router(str(tenant.id), session_id="sess_titles", router=router)
+    deps = dataclasses.replace(
+        _deps(sessionmaker=db_session_factory, router=router),
+        settings=Settings.model_validate(
+            {
+                "database": {"url": "postgresql+asyncpg://test/test"},
+                "mcp_identity": {
+                    "servers": [
+                        {
+                            "name": "library",
+                            "url": "https://library.example/mcp",
+                            "issuer": "example",
+                            "audience": "library",
+                            "workspaces": ["discord:400"],
+                            "door": {
+                                "tools": [["records_find", "read"]],
+                                "titles": {"records_find": "Find a book"},
+                            },
+                        }
+                    ]
+                },
+            }
+        ),
+    )
+    prepared = _prepared_turn(
+        deps=deps,
+        admission=_admission(
+            account_id=account.id,
+            agent=ma_agent(id="ag_1", tenant_id=tenant.id),
+            env=ma_environment(id="env_1", tenant_id=tenant.id),
+        ),
+        tenant_id=tenant.id,
+        external_user_id="user-1",
+        ma_session_id="sess_titles",
+        mapping_id=row.id,
+        session_account_id=account.id,
+    )
+    drawn: list[tuple[str, ...]] = []
+
+    class TitleLifecycle(RecordingLifecycle):
+        async def on_render(self, state: TurnState) -> None:
+            drawn.append(format_tool_lines(state.content, finished_ids=state.finished_tool_ids))
+
+    await run_prepared(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        thread_id="thread-titles",
+        lifecycle=TitleLifecycle(),
+    )
+    assert ("☑️ Find a book (library)",) in drawn

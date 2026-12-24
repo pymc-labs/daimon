@@ -1,5 +1,6 @@
-"""Watches on the web: a fired watch runs an unattended turn in its owner's chat, or in a
-new chat per report, and its notices land in the chat it was made in.
+"""Queued turns on the web: a fired watch runs an unattended turn in its owner's chat, or in a
+new chat per report, and its notices land in the chat it was made in; work that waited for a
+connection goes on as its person's own turn, in the chat they asked in.
 
 Each wake is the owner's again at run time: an active member of the workspace, still
 in the chat workspace, owning the chat. Anything else settles the wake unrun.
@@ -64,11 +65,13 @@ class WebWatchRunner:
         self.turns = turns
         self.sessionmaker = turns.sessionmaker
 
-    def pollers(self, should_stop: Callable[[], bool]) -> list[Coroutine[Any, Any, None]]:
+    def wakes(self, should_stop: Callable[[], bool]) -> Coroutine[Any, Any, None]:
+        return run_wake_poller(
+            self.sessionmaker, platform="web", open_thread=self._open, should_stop=should_stop
+        )
+
+    def reports(self, should_stop: Callable[[], bool]) -> list[Coroutine[Any, Any, None]]:
         return [
-            run_wake_poller(
-                self.sessionmaker, platform="web", open_thread=self._open, should_stop=should_stop
-            ),
             run_watch_report_poller(
                 self.sessionmaker, platform="web", open_report=self._report, should_stop=should_stop
             ),
@@ -87,6 +90,7 @@ class WebWatchRunner:
                 thread_id=wake.thread_id,
                 run_follow_up=self.run,
                 latest_user_message_at=self._latest,
+                notice=self._not_run,
             )
         )
         return True
@@ -106,8 +110,8 @@ class WebWatchRunner:
         return max((m.created_at for m in messages if m.role == "user"), default=None)
 
     async def run(self, row: TaskContinuationRow, seed: str) -> None:
-        """One watch turn in the chat `row` names, as its owner now stands."""
-        if row.reason not in ("watch_fired", "watch_report"):
+        """One queued turn in the chat `row` names, as its person now stands."""
+        if row.reason not in ("watch_fired", "watch_report", "private_input_applied"):
             raise AdmissionDenied(reason="runs_elsewhere")
         async with self.sessionmaker() as db:
             person, principal = await _owner(db, row)
@@ -119,7 +123,7 @@ class WebWatchRunner:
             )
         if thread is None:
             raise AdmissionDenied(reason="runs_elsewhere")
-        await self.turns.run_watch(row, seed, person=person, principal=principal, thread=thread)
+        await self.turns.run_wake(row, seed, person=person, principal=principal, thread=thread)
 
     async def run_report(self, row: TaskContinuationRow, seed: str) -> None:
         """A new-chat report: in the chat this firing made, or a new one."""
@@ -144,20 +148,32 @@ class WebWatchRunner:
         chat = _chat_id(watch.thread_id)
         if chat is None:
             return REFUSED
+        shown = await self._card(watch.tenant_id, chat, attempt.nonce, "Watch", text)
+        return shown or REFUSED
+
+    async def _not_run(self, row: TaskContinuationRow, text: str, _reason: str) -> None:
+        """Say in the chat why its queued turn did not run."""
+        if (chat := _chat_id(row.thread_id)) is not None:
+            await self._card(row.tenant_id, chat, str(row.id), "This did not go on.", text)
+
+    async def _card(
+        self, tenant_id: uuid.UUID, chat: uuid.UUID, key: str, title: str, text: str
+    ) -> bool:
+        """Daimon's own card in a chat, one per `key`; False where the chat is gone."""
         what, _, todo = text.partition("\n")
-        card = WebRefusalCard(id=attempt.nonce, title="Watch", body=what, help=todo)
+        card = WebRefusalCard(id=key, title=title, body=what, help=todo)
         async with self.sessionmaker.begin() as db:
             row = await chat_store.upsert_assistant_message(
                 db,
-                tenant_id=watch.tenant_id,
+                tenant_id=tenant_id,
                 thread_id=chat,
-                message_id=uuid.uuid5(uuid.NAMESPACE_URL, attempt.nonce),
+                message_id=uuid.uuid5(uuid.NAMESPACE_URL, key),
                 turn_id=uuid.uuid4(),
                 content="",
                 blocks=WebMessageBlocks(card=card),
                 status="done",
             )
-        return REFUSED if row is None else True
+        return row is not None
 
 
 async def _owner(db: AsyncSession, row: TaskContinuationRow) -> tuple[WebPersonRow, WebPrincipal]:

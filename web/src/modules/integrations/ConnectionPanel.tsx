@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { ChevronDown, ChevronUp, Pause, Play, Plug, Trash2, TriangleAlert, X } from "lucide-react"
+import { ChevronDown, ChevronUp, Pause, Play, Plug, Trash2, TriangleAlert } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
@@ -11,21 +11,17 @@ import { QueryState, Rows } from "@/components/QueryState"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { Switch } from "@/components/ui/switch"
 import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
-import { ENTITY_FALLBACK } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { useAgents } from "../agents/api"
 import { Pill } from "../agents/bits"
-import { BASE, CHANGES, KEY, REQUEST_KIND, SIGN_IN, SKILLS, useRequests, useWrite } from "./connection-words"
+import { BASE, KEY, KIND, LEVEL, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, useRequests, useWrite } from "./connection-words"
 import { ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
 import { RequestActions } from "./Requests"
-import type { Changes, Connection, ConnectionCall, ConnectionSkill, ConnectionTool, Share, ShareBody, SkillsMode, ToolKind } from "./types"
+import type { Connection, ConnectionCall, ConnectionSkill, ConnectionTool, Level, Share, ShareBody, SkillsMode } from "./types"
 
 const path = (c: Pick<Connection, "id">, rest = "") => `${BASE}/${c.id}${rest}`
-const KIND: Record<ToolKind, string> = { read: "Read", change: "Change" }
 
 /** A titled block of the drawer with room for one control at the title's right. */
 function Block({ title, action, children }: { title: string; action?: React.ReactNode; children: React.ReactNode }) {
@@ -53,7 +49,7 @@ function Body({ c }: { c: Connection }) {
   const [, open] = useParam("connection")
   const pause = useWrite(() => api.post(path(c, c.paused ? "/resume" : "/pause")), () => toast(c.paused ? "Resumed" : "Paused"))
   const remove = useWrite(() => api.del(path(c)), () => { open(null); toast("Connection removed") })
-  const reviewing = c.tools.some((t) => t.state === "waiting") || c.skill_list.some((s) => s.state === "waiting")
+  const reviewing = c.tools.some((t) => t.level === null) || c.skill_list.some((s) => s.state === "waiting")
   const tools = c.tools.filter((t) => !t.instructions)
   const notes = c.tools.filter((t) => t.instructions)
   return (
@@ -67,7 +63,7 @@ function Body({ c }: { c: Connection }) {
         )}
         menu={c.can.edit ? [{
           label: "Remove", icon: <Trash2 />, destructive: true, disabled: remove.isPending,
-          onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "Agents lose it and people stop seeing it.", action: "Remove", destructive: true })) remove.mutate() },
+          onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "People and agents can no longer use it.", action: "Remove", destructive: true })) remove.mutate() },
         }] : undefined}
       />
       {c.note && !(c.sign_in === "person" && !c.signed_in) && (
@@ -88,17 +84,13 @@ function Body({ c }: { c: Connection }) {
           </ul>
         </Block>
       )}
-      {c.can.edit && <Agents c={c} />}
       {c.can.review && <Calls c={c} />}
     </div>
   )
 }
 
 function Details({ c }: { c: Connection }) {
-  const change = useWrite((b: { changes?: Changes; skills?: SkillsMode }) => api.patch(path(c), b))
-  const save = (b: { changes?: Changes; skills?: SkillsMode }) => change.mutate(b, {
-    onSuccess: () => toast(b.changes && !c.can.review && RANK[b.changes] > RANK[c.changes] ? "Waiting for an admin" : "Saved"),
-  })
+  const change = useWrite((skills: SkillsMode) => api.patch(path(c), { skills }), () => toast("Saved"))
   return (
     <div className="space-y-1 max-sm:space-y-3">
       {c.url && (
@@ -109,27 +101,16 @@ function Details({ c }: { c: Connection }) {
       <Row label="Sign-in">{SIGN_IN[c.sign_in]}</Row>
       {c.sign_in === "person" && <Row label="Your sign-in"><SignInRow c={c} /></Row>}
       {c.signed_server && <Row label="Server">{c.signed_server}</Row>}
-      <Row label="Changes">
-        {c.can.edit ? (
-          <span className="flex flex-wrap items-center gap-2">
-            <Select value={c.changes} onValueChange={(v) => save({ changes: v as Changes })} disabled={change.isPending}>
-              <SelectTrigger size="sm" aria-label="Changes" className="w-44"><SelectValue /></SelectTrigger>
-              <SelectContent>{(Object.keys(CHANGES) as Changes[]).map((k) => <SelectItem key={k} value={k}>{CHANGES[k]}</SelectItem>)}</SelectContent>
-            </Select>
-            {c.requested_changes && <WaitingPill>Waiting: {CHANGES[c.requested_changes]}</WaitingPill>}
-          </span>
-        ) : CHANGES[c.changes]}
-      </Row>
       {c.can.review && (
         <Row label="Skills">
-          <Select value={c.skills} onValueChange={(v) => save({ skills: v as SkillsMode })} disabled={change.isPending}>
+          <Select value={c.skills} onValueChange={(v) => change.mutate(v as SkillsMode)} disabled={change.isPending}>
             <SelectTrigger size="sm" aria-label="Skills" className="w-44"><SelectValue /></SelectTrigger>
             <SelectContent>{(Object.keys(SKILLS) as SkillsMode[]).map((k) => <SelectItem key={k} value={k}>{SKILLS[k]}</SelectItem>)}</SelectContent>
           </Select>
         </Row>
       )}
       {c.sign_in === "key" && c.can.edit && <Row label="Key"><KeyRow c={c} /></Row>}
-      <Row label="Added by">{c.mine ? "You" : c.added_by?.name ?? ENTITY_FALLBACK.person}</Row>
+      {c.added_by && <Row label="Added by">{c.mine ? "You" : c.added_by.name}</Row>}
     </div>
   )
 }
@@ -138,7 +119,6 @@ const Row = ({ label, children }: { label: string; children: React.ReactNode }) 
     <span className="text-muted-foreground">{label}</span><div className="min-w-0 break-words">{children}</div>
   </div>
 )
-const RANK: Record<Changes, number> = { reads: 0, ask: 1, allowed: 2 }
 
 /** The shared key is write-only: it shows whether one is saved, and takes a new one. */
 function KeyRow({ c }: { c: Connection }) {
@@ -168,21 +148,19 @@ function KeyRow({ c }: { c: Connection }) {
 function Shares({ c }: { c: Connection }) {
   const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
   const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
+  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
 }
 
+/** One tool and what it may do. A waiting one shows the level Approve gives it. */
 function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
-  const [kind, setKind] = useState<ToolKind>(t.kind ?? t.suggested ?? "read")
-  const set = useWrite((b: { kind?: ToolKind; state: "approved" | "off" }) => api.put(path(c, `/tools/${encodeURIComponent(t.name)}`), b))
-  const waiting = t.state === "waiting"
-  const choose = c.can.review && !t.instructions && (
-    <Select value={kind} onValueChange={(v) => { setKind(v as ToolKind); if (!waiting) set.mutate({ kind: v as ToolKind, state: "approved" }) }} disabled={t.state === "off" || set.isPending}>
-      <SelectTrigger size="sm" aria-label={`${t.name} kind`} className="w-24"><SelectValue /></SelectTrigger>
-      <SelectContent>{(Object.keys(KIND) as ToolKind[]).map((k) => <SelectItem key={k} value={k}>{KIND[k]}</SelectItem>)}</SelectContent>
-    </Select>
-  )
+  const [picked, setPicked] = useState<Level | null>(null)
+  const set = useWrite((level: Level) => api.put(path(c, `/tools/${encodeURIComponent(t.name)}`), { level }))
+  const waiting = t.level === null
+  const level = (set.isPending ? set.variables : t.level ?? picked ?? t.suggested) ?? "ask"
+  // The instructions run nothing, so there is nothing to ask before.
+  const levels = (Object.keys(LEVEL) as Level[]).filter((k) => !(t.instructions && k === "ask"))
   return (
-    <div className={cn("flex flex-wrap gap-x-3 gap-y-1.5 px-2 py-2", t.instructions ? "items-start" : "items-center", t.state === "off" && "opacity-60")}>
+    <div className={cn("flex flex-wrap gap-x-3 gap-y-1.5 px-2 py-2", t.instructions ? "items-start" : "items-center", t.level === "none" && "opacity-60")}>
       {t.instructions ? <Notes text={t.description} /> : (
         <div className="min-w-0 flex-1 basis-40">
           <div className="truncate font-mono text-[12.5px] font-medium">{t.name}</div>
@@ -191,14 +169,16 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
       )}
       <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
         {waiting && (c.can.review || c.shares.length > 0) && <WaitingPill />}
+        {!t.instructions && <Pill>{KIND[t.kind]}</Pill>}
         {c.can.review ? (
           <>
-            {choose}
-            {waiting
-              ? <Button size="sm" variant="outline" disabled={set.isPending} onClick={() => set.mutate({ kind, state: "approved" })}>Approve</Button>
-              : <Switch checked={t.state === "approved"} disabled={set.isPending} aria-label={`${t.name} on`} onCheckedChange={(on) => set.mutate({ kind, state: on ? "approved" : "off" })} />}
+            <Select value={level} onValueChange={(v) => (waiting ? setPicked(v as Level) : set.mutate(v as Level))} disabled={set.isPending}>
+              <SelectTrigger size="sm" aria-label={`${t.name} level`} className="w-28"><SelectValue /></SelectTrigger>
+              <SelectContent>{levels.map((k) => <SelectItem key={k} value={k}>{LEVEL[k]}</SelectItem>)}</SelectContent>
+            </Select>
+            {waiting && <Button size="sm" variant="outline" disabled={set.isPending} onClick={() => set.mutate(level)}>Approve</Button>}
           </>
-        ) : !t.instructions && (t.kind ?? t.suggested) && <Pill>{KIND[(t.kind ?? t.suggested)!]}</Pill>}
+        ) : !t.instructions && t.level && <span className="text-xs text-muted-foreground">{LEVEL[t.level]}</span>}
       </div>
     </div>
   )
@@ -227,45 +207,12 @@ function Skill({ c, s }: { c: Connection; s: ConnectionSkill }) {
   )
 }
 
-function Agents({ c }: { c: Connection }) {
-  const agents = useAgents()
-  const give = useWrite((agent_id: string) => api.post(path(c, "/agents"), { agent_id }), () => toast("Given to the agent"))
-  const take = useWrite((id: string) => api.del(path(c, `/agents/${id}`)))
-  const free = (agents.data ?? []).filter((a) => !c.agents.some((x) => x.id === a.id))
-  return (
-    <Block
-      title="Agents"
-      action={!c.paused && free.length > 0 && (
-        <Select value="" onValueChange={(v) => give.mutate(v)} disabled={give.isPending}>
-          <SelectTrigger size="sm" className="h-7 text-xs" aria-label="Give to an agent"><SelectValue placeholder="Give to an agent" /></SelectTrigger>
-          <SelectContent>{free.map((a) => <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>)}</SelectContent>
-        </Select>
-      )}
-    >
-      {!c.agents.length ? <None>None</None> : (
-        <ul className="-my-1">
-          {c.agents.map((a) => (
-            <li key={a.id} className="flex h-9 items-center gap-2 text-sm">
-              <AgentLink id={a.id} name={a.name} avatar={a.avatar} />
-              <Button variant="ghost" size="icon-sm" className="ml-auto" aria-label={`Take from ${a.name}`} disabled={take.isPending} onClick={() => take.mutate(a.id)}><X /></Button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Block>
-  )
-}
-
-/** The tab opens inside the click, so a pop-up blocker allows it; the link is put in once it is known. */
 function SignInRow({ c }: { c: Connection }) {
   const start = useWrite(() => api.post<{ link: string }>(path(c, "/sign-in")))
   const out = useWrite(() => api.del(path(c, "/sign-in")), () => toast("Signed out"))
   const signIn = () => {
-    const tab = window.open("", "_blank")
-    start.mutate(undefined, {
-      onSuccess: ({ link }) => { if (tab) { tab.opener = null; tab.location.href = link } else window.location.assign(link) },
-      onError: () => tab?.close(),
-    })
+    const go = linkTab()
+    start.mutate(undefined, { onSuccess: ({ link }) => go(link), onError: () => go(null) })
   }
   return c.signed_in ? (
     <span className="flex items-center gap-2">Signed in<Button variant="ghost" size="xs" disabled={out.isPending} onClick={() => out.mutate()}>Sign out</Button></span>

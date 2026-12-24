@@ -52,6 +52,8 @@ from fastmcp.tools.base import Tool, ToolResult
 from fastmcp.utilities.versions import VersionSpec
 from pydantic import PrivateAttr
 
+from mcp.types import ToolAnnotations
+
 #: Above this many offered tools a connection's own are not listed by name.
 SEARCH_AFTER: Final = 40
 #: A coding tool adds its own prefix and many cap the whole name at 64.
@@ -213,6 +215,22 @@ class ConnectionsHub:
         return _direct(spelled, name, name[len(spelled.handle) + len(_SEPARATOR) :], None)
 
 
+def _labels(offered: Offered | None) -> ToolAnnotations:
+    """How an app is told to treat the tool. A change always says it is one; with full access it
+    carries beside that only what its own server said, and one that asks first is marked so an
+    app asks."""
+    if offered is None or (not offered.reads and offered.level != "full"):
+        return CHANGES
+    if offered.reads:
+        return READS
+    said = {
+        key: hint
+        for key in ("destructiveHint", "idempotentHint", "openWorldHint")
+        if isinstance(hint := offered.hints.get(key), bool)
+    }
+    return ToolAnnotations.model_validate({**said, "readOnlyHint": False})
+
+
 def _direct(connection: Connection, name: str, tool: str, offered: Offered | None) -> Tool:
     async def work(arguments: dict[str, Any]) -> ToolResult:
         return await run(connection, tool, arguments, "direct")
@@ -222,7 +240,7 @@ def _direct(connection: Connection, name: str, tool: str, offered: Offered | Non
         name=name,
         description=offered.description if offered else "",
         parameters=offered.schema if offered else {"type": "object"},
-        annotations=READS if offered and offered.reads else CHANGES,
+        annotations=_labels(offered),
     )
 
 
@@ -266,7 +284,7 @@ class ConnectionsListMiddleware(Middleware):
 
 def register_hub_connections(mcp: FastMCP, hub: ConnectionsHub) -> None:
     """The shared tools for whoever logged in, and each connection's own."""
-    register_connection_tools(mcp, hub.look)
+    register_connection_tools(mcp, hub.look, app=True)
     mcp.add_provider(ConnectionsProvider(hub))
     mcp.add_middleware(ConnectionsListMiddleware(hub))
 

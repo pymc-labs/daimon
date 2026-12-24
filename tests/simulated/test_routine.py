@@ -296,6 +296,7 @@ async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
     (turn,) = w.gemini.interactions.values()
     (receiver,) = [tool for tool in turn.raw["tools"] if tool.get("name") == "records"]
     assert receiver["url"] == HOSTED_RECEIVER_URL
+    assert not w.api.seen, "the agent is Daimon's own record: nothing asks Anthropic for it"
     w.network.assert_clean()
 
 

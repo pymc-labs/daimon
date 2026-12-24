@@ -166,7 +166,7 @@ from daimon.core.turn.lifecycle import (
     TurnLifecycle,
     acknowledge,
 )
-from daimon.core.turn.mcp_context import mcp_context_prefix, tool_permission
+from daimon.core.turn.mcp_context import AskGiven, mcp_context_prefix, tool_permission
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
     OutputAuthorization,
@@ -753,6 +753,64 @@ def _web_search_sources(prepared: PreparedTurn, *, unattended: bool, builtins: b
             return search_off_block("unattended")
         return sources_block()
     return sources_prefix(on=native_searches(native) if native is not None else wanted)
+
+
+async def _connections(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    origin_id: uuid.UUID | None,
+    tenant_id: uuid.UUID,
+    platform: str,
+    attended: bool,
+    recheck: Callable[[], Awaitable[None]],
+) -> tuple[str, AskGiven | None]:
+    """What this message is told of the connections the agent can use (`connections_line`), and
+    how to ask some of them about it. Nothing for a turn whose caller registered no record: a
+    routine, a workflow step and an agent chat say it in the message they send. What cannot be
+    read costs the turn this line, never the turn."""
+    # Deferred: the connection rules import the turn's own machinery.
+    from daimon.core.connections.agent_use import turn_on_record
+    from daimon.core.connections.turn_line import connections_line
+
+    settings, ask = deps.settings, deps.given_context
+    if origin_id is None or settings is None:
+        return "", None
+    human = admission.grant is not None and admission.grant.human_invocation
+    try:
+        async with deps.sessionmaker() as session:
+            found = await turn_on_record(
+                session,
+                origin_id=origin_id,
+                tenant_id=tenant_id,
+                platform=platform,
+                held=admission.hold and admission.hold.channel_id,
+                now=datetime.now(UTC),
+                shared=admission.shared_owner is not None,
+                starts=(human, attended),
+            )
+    except Exception:  # named boundary: the message goes out without the line
+        log.warning("connections.line_unreadable", exc_info=True)
+        return "", None
+    if found is None:
+        return "", None
+    turn = found[1]
+
+    async def asked(*, thread_scope: str, prompt: str) -> str:
+        assert ask is not None, "passed only with it"
+        try:
+            await recheck()
+            # None named yet: the move writes which of an agent's servers gave context.
+            return await ask(
+                turn, deps.tool_safety, connections=(), thread_scope=thread_scope, prompt=prompt
+            )
+        # Boundary, as in `mcp_context`: a read that fails costs the turn its context only.
+        except Exception as err:
+            log.warning("mcp_context.failed", server=None, error=type(err).__name__)
+            return ""
+
+    line = await connections_line(deps.sessionmaker, settings, turn)
+    return line, None if ask is None else asked
 
 
 def _install_audience_gate(
@@ -2052,6 +2110,8 @@ async def run_prepared_turn_impl(
     )
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
+        if deps.settings is not None:
+            observation.tool_titles = deps.settings.mcp_identity.tool_titles
     entry = _unattended_entry(origin, watch_row=watch_row, job_row=job_row)
     entry_policy = capability_policy(
         entry, routine_sandbox_tools=prepared.admission.routine_sandbox_tools
@@ -2172,12 +2232,23 @@ async def run_prepared_turn_impl(
         else None
     )
     briefing_cell: list[tuple[Admission, str]] = []
+    # Read before a provider turn with no record is given one (`provider_origin`).
+    callers_origin = current_origin_id.get()
 
     async def briefing(admission: Admission, attempt_cancel: asyncio.Event) -> str:
         # Asked just before a send, past its lease wait and under the ceiling; a
         # recovery on the same admission re-sends the same answer.
         if briefing_cell and briefing_cell[0][0] is admission:
             return briefing_cell[0][1]
+        line, given = await _connections(
+            deps,
+            admission,
+            origin_id=callers_origin,
+            tenant_id=tenant_id,
+            platform=platform,
+            attended=not unattended,
+            recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
+        )
         text = await mcp_context_prefix(
             deps.turn_context,
             admission,
@@ -2195,7 +2266,11 @@ async def run_prepared_turn_impl(
             ),
             cancel=attempt_cancel,
             mounted=_mounted_connectors(prepared),
+            given=given,
         )
+        # A watch's report and a finished job's turn may call no tool of a connection.
+        if watch_row is None and job_row is None:
+            text = line + text
         briefing_cell[:] = [(admission, text)]
         return text
 
@@ -2419,6 +2494,7 @@ async def run_prepared_turn_impl(
                             registration,
                             agent_id=admission.agent.id,
                             tool=call.tool_name,
+                            clock=now,
                         )
                         if isinstance(placed, Unreadable) and (asks_first or placed.retryable):
                             return DOOR_CHECK_UNAVAILABLE
@@ -3073,6 +3149,7 @@ async def run_prepared_turn_impl(
                 tool_safety=deps.tool_safety,
                 public_url=deps.public_url,
                 confirmed_tools=confirmed_tools,
+                toolset=prepared.admission.toolset,
             )
         }
         trusted_servers = trusted_servers_for(deps.public_url, server_urls)

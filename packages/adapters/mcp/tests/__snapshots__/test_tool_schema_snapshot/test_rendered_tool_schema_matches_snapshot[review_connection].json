@@ -1,39 +1,15 @@
 {
   "description": [
-    "Admin only: approve a connection's tools as reads or as changes, turn tools off and",
-    "approve skills. The person confirms the whole review on one card, so put all of it in",
-    "one call."
+    "Admin only: set what each tool of a connection may do, and approve its skills. A",
+    "tool that waits has a suggested level. The person confirms the whole review on one card,",
+    "so put all of it in one call."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
-      "changes": {
-        "default": [],
-        "description": "Tools that change something.",
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
       "connection": {
         "description": "The connection's handle from list_connections, or its name.",
         "type": "string"
-      },
-      "off": {
-        "default": [],
-        "description": "Tools nobody may use.",
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
-      },
-      "reads": {
-        "default": [],
-        "description": "Tools that only read, or the connection's Server instructions.",
-        "items": {
-          "type": "string"
-        },
-        "type": "array"
       },
       "skills": {
         "default": [],
@@ -42,6 +18,26 @@
           "type": "string"
         },
         "type": "array"
+      },
+      "tools": {
+        "anyOf": [
+          {
+            "additionalProperties": {
+              "enum": [
+                "none",
+                "ask",
+                "full"
+              ],
+              "type": "string"
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Each tool's name with its level: none (no access), ask (a person is asked before each use) or full (never asks). Server instructions take full or none."
       }
     },
     "required": [

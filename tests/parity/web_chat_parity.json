@@ -38,11 +38,7 @@
    "gap": "data-server node token revoke; move nodes.data_server to core first"
   },
   "DELETE /api/agents/{agent_id}/shares/{share_id}": {
-   "tool": "unshare_agent",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "unshare_agent"
   },
   "DELETE /api/artifacts/{artifact_id}": {
    "tool": "artifact_delete"
@@ -66,32 +62,13 @@
    "exempt": "evals are web-only for now"
   },
   "DELETE /api/integrations/connections/{connection_id}": {
-   "tool": "remove_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
-  },
-  "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": {
-   "tool": "take_connection_from_agent",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "remove_connection"
   },
   "DELETE /api/integrations/connections/{connection_id}/shares/{share_id}": {
-   "tool": "unshare_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "unshare_connection"
   },
   "DELETE /api/integrations/connections/{connection_id}/sign-in": {
-   "tool": "sign_in_to_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "sign_in_to_connection"
   },
   "DELETE /api/integrations/tokens/{jti}": {
    "panel": {
@@ -164,11 +141,7 @@
    "exempt": "evals are web-only for now"
   },
   "PATCH /api/integrations/connections/{connection_id}": {
-   "tool": "change_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "change_connection"
   },
   "PATCH /api/routines/{routine_id}": {
    "tool": "update_routine"
@@ -271,11 +244,7 @@
    "tool": "revert_agent"
   },
   "POST /api/agents/{agent_id}/shares": {
-   "tool": "share_agent",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "share_agent"
   },
   "POST /api/agents/{agent_id}/skill-follows/{skill_id}/apply": {
    "tool": "apply_server_skill_update"
@@ -394,53 +363,25 @@
    "exempt": "the GitHub connect pages every platform's link opens; the invitation is the authority"
   },
   "POST /api/integrations/connections": {
-   "tool": "add_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "add_connection"
+  },
+  "POST /api/integrations/connections/asked/{request_id}": {
+   "tool": "add_connection"
   },
   "POST /api/integrations/connections/requests/{request_id}/decision": {
-   "tool": "decide_connection_request",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
-  },
-  "POST /api/integrations/connections/{connection_id}/agents": {
-   "tool": "give_connection_to_agent",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "decide_connection_request"
   },
   "POST /api/integrations/connections/{connection_id}/pause": {
-   "tool": "change_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "change_connection"
   },
   "POST /api/integrations/connections/{connection_id}/resume": {
-   "tool": "change_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "change_connection"
   },
   "POST /api/integrations/connections/{connection_id}/shares": {
-   "tool": "share_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "share_connection"
   },
   "POST /api/integrations/connections/{connection_id}/sign-in": {
-   "tool": "sign_in_to_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "sign_in_to_connection"
   },
   "POST /api/integrations/tokens": {
    "panel": {
@@ -486,6 +427,9 @@
   },
   "POST /api/routines/{routine_id}/run": {
    "tool": "run_routine"
+  },
+  "POST /api/routines/{routine_id}/uses/{connection_id}/stop": {
+   "tool": "update_routine"
   },
   "POST /api/support/requests/{request_id}/decline": {
    "tool": "support_requests_settle"
@@ -554,6 +498,9 @@
   },
   "POST /api/workflows/{workflow_id}/triggers/{key}/rotate": {
    "gap": "rotating a trigger's webhook secret; no chat tool yet"
+  },
+  "POST /api/workflows/{workflow_id}/uses/{connection_id}/stop": {
+   "tool": "set_workflow_paused"
   },
   "POST /api/workflows/{workflow_id}/validate": {
    "tool": "validate_workflow"
@@ -657,25 +604,13 @@
    }
   },
   "PUT /api/integrations/connections/{connection_id}/key": {
-   "tool": "set_connection_key",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "set_connection_key"
   },
   "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": {
-   "tool": "review_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "review_connection"
   },
   "PUT /api/integrations/connections/{connection_id}/tools/{name:path}": {
-   "tool": "review_connection",
-   "not_on": {
-    "slack": "Connections works on Discord only",
-    "teams": "Connections works on Discord only"
-   }
+   "tool": "review_connection"
   },
   "PUT /api/support/channel": {
    "tool": "support_channel_set"

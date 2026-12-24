@@ -417,19 +417,17 @@ async def test_mcp_oauth_click_refuses_when_the_deployment_has_no_crypto_keys(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["watch_credential", "connection_key", "connection_sign_in"])
 async def test_watch_key_click_never_opens_a_form_on_slack(
-    kind: str,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
 ) -> None:
-    """Watches and connections' forms are Discord only; such a row on Slack fails closed."""
+    """A watch's form is Discord only; such a row on Slack fails closed."""
     tenant_id, fernet_key = await _seed_team(db_session)
     token = await _seed_request(
         db_session,
         tenant_id=tenant_id,
-        kind=kind,
+        kind="watch_credential",
         target="tools.example.com",
         mcp_server_url="https://tools.example.com/mcp",
     )

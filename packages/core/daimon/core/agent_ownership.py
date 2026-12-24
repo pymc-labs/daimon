@@ -220,15 +220,17 @@ async def replace_agent_owners(
 ) -> bool:
     """Make the owner and co-owners exactly these, in the caller's transaction.
 
-    An admin's change: a new owner is assigned, none clears it, co-owners are added
-    and removed to match. Whether anything changed. Raises LookupError for an
+    An admin's change: a new owner is assigned, none clears it (also the row of an owner whose
+    account is gone, so the agent is the admins' again), co-owners are added and removed to
+    match. Whether anything changed. Raises LookupError for an
     account outside the tenant, `ForeignOwnerError` for a person from another
     organisation and `InactiveOwnerError` for a new owner who is not an active
     member; an owner who stays the same is not checked.
     """
     changed = False
     current = await agent_owners.owner_of(session, tenant_id, agent_id)
-    if owner_account_id != current:
+    gone = owner_account_id is None and await agent_owners.ownerless(session, tenant_id, agent_id)
+    if owner_account_id != current or gone:
         if owner_account_id is None:
             await agent_owners.clear_owner(session, tenant_id=tenant_id, agent_id=agent_id)
             await _audit(session, tenant_id, agent_id, by_account_id, "clear")

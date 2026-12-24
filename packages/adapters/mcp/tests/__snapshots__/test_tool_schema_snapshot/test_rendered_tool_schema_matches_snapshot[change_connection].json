@@ -1,31 +1,27 @@
 {
   "description": [
-    "Change what a connection may do, how its skills are handled, or pause or resume it.",
-    "The person confirms on a card."
+    "Change how a connection's skills are handled or where it works, or pause or resume",
+    "it. What its tools may do is set with review_connection. The person confirms on a",
+    "card."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
-      "changes": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "outside": {
         "anyOf": [
           {
-            "enum": [
-              "reads",
-              "ask",
-              "allowed"
-            ],
-            "type": "string"
+            "type": "boolean"
           },
           {
             "type": "null"
           }
         ],
         "default": null,
-        "description": "reads, ask (changes ask first) or allowed. Looser waits for an admin."
-      },
-      "connection": {
-        "description": "The connection's handle from list_connections, or its name.",
-        "type": "string"
+        "description": "Admin only, and only when they ask for it: whether it also works in rooms that people from outside read. Everyone here must have it."
       },
       "paused": {
         "anyOf": [

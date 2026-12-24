@@ -60,6 +60,7 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_google_binding import get_agent_google_binding
 from daimon.core.stores.agent_tool_rules import get_rule
+from daimon.core.stores.connections import create_connection
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
@@ -91,7 +92,7 @@ class _FakeSettings:
     cli = _FakeCli()
     mcp = _FakeMcp()
     mcp_identity = McpIdentitySettings()
-    tool_safety = SimpleNamespace(agent_rules=True)
+    tool_safety = SimpleNamespace(enabled=True, agent_rules=True)
 
 
 def _agent_json(
@@ -1603,9 +1604,13 @@ def _install_agents_runtime(
     *,
     anthropic: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession],
+    safety_on: bool = True,
 ) -> None:
+    class Fake(_FakeSettings):
+        tool_safety = SimpleNamespace(enabled=safety_on, agent_rules=safety_on)
+
     rt = object.__new__(CliRuntime)
-    object.__setattr__(rt, "settings", cast(Settings, _FakeSettings()))
+    object.__setattr__(rt, "settings", cast(Settings, Fake()))
     object.__setattr__(rt, "anthropic", anthropic)
     object.__setattr__(rt, "sessionmaker", sessionmaker)
     object.__setattr__(rt, "deployment_default", DeploymentDefault())
@@ -1616,7 +1621,7 @@ def _install_agents_runtime(
         yield rt
 
     monkeypatch.setattr(agents_cmd, "build_runtime", fake_build_runtime)
-    monkeypatch.setattr(agents_cmd, "load_settings", lambda: cast(Settings, _FakeSettings()))
+    monkeypatch.setattr(agents_cmd, "load_settings", lambda: cast(Settings, Fake()))
 
 
 def test_tool_rules_set_channel_persists_through_the_cli(
@@ -1656,6 +1661,50 @@ def test_tool_rules_set_channel_persists_through_the_cli(
 
     row = asyncio.run(read())
     assert row is not None and row.rule == "allow" and row.channel_id == "C1"
+
+
+def test_a_connections_rules_are_set_listed_and_cleared_with_tool_safety_off(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claim 6: the notice that a rule is inactive is for rules of other servers only."""
+
+    async def seed() -> uuid.UUID:
+        async with schema_sessionmaker.begin() as session:
+            tenant = await make_tenant(session, platform="cli", workspace_id="local")
+            await create_connection(
+                session, tenant_id=tenant.id, key="remote", name="Remote", sign_in="none",
+                url="https://example.test/mcp", signed_server=None, added_by=None,
+            )  # fmt: skip
+            return tenant.id
+
+    tenant_id = asyncio.run(seed())
+    agent = _agent_json(agent_id="ag_helper", name="helper", tenant_id=tenant_id)
+    agent["mcp_servers"] = [
+        {"name": "remote", "type": "url", "url": "https://example.test/mcp"},
+        {"name": "plain", "type": "url", "url": "https://plain.example.test/mcp"},
+    ]
+    router = MARouter()
+    router.add("GET", r"/v1/agents", lambda req, m: list_response([agent]))
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(router.dispatch), base_url="https://api.anthropic.com"
+    )
+    anthropic = AsyncAnthropic(api_key="test", http_client=http_client)
+    _install_agents_runtime(
+        monkeypatch, anthropic=anthropic, sessionmaker=schema_sessionmaker, safety_on=False
+    )
+
+    def run(*args: str) -> str:
+        result = CliRunner().invoke(main_mod.app, ["agents", "tool-rules", *args])
+        assert result.exit_code == 0, result.stdout
+        return result.stdout
+
+    assert "Inactive" not in run("set", "helper", "remote/*", "ask")
+    assert "Inactive" not in run("set", "helper", "remote/append_note", "deny")
+    assert "inactive" not in run("list", "helper")
+    assert "Inactive" in run("set", "helper", "plain/append_note", "deny"), "another server"
+    assert "inactive" in run("list", "helper")
+    assert "cleared" in run("clear", "helper", "remote/*")
 
 
 def test_tool_rules_set_saves_the_daimon_mcp_wildcard_deny_through_the_cli(

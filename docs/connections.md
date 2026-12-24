@@ -1,10 +1,10 @@
 # Connections
 
-A connection is an outside server that people in a workspace reach through Daimon. It carries tools, skills and knowledge. People use it from their coding tool or through an agent in chat, and an agent can be given it. Admins decide who reaches each connection and what it may do.
+A connection is an outside server that people in a workspace reach through Daimon. It carries tools, skills and knowledge. People use it from their coding tool or through an agent in chat, which reaches what the person it works for reaches. Admins decide who reaches each connection and what it may do.
 
 ## Turn Connections on
 
-Connections is off by default and works in Discord. A workspace admin turns it on for the workspace, or an operator for the whole deployment:
+Connections is off by default. A workspace admin turns it on for the workspace, or an operator for the whole deployment:
 
 ```bash
 daimon features set connections on --tier workspace
@@ -14,28 +14,36 @@ While it is off, Daimon offers nobody a connection or a connection tool.
 
 ## Add a connection
 
-Anyone in the workspace can add a connection. Ask Daimon in chat, with the server's name and address.
+Anyone in the workspace can add a connection. Ask an agent in chat, with the server's address and what you want done.
+
+Daimon asks the server how people sign in, then posts one card. The card shows the server's name and address and who can use it. Only the person who asked can press it. The press adds the connection for that person alone, and opens the key form or the sign-in page if the server needs one. In a private chat it also lets the agent use the connection there. The agent then goes on with the work by itself.
+
+If someone already added the address, Daimon says so to those who have the connection, and asks for a sign-in or a key where one is missing. Everyone else learns only that an admin can share it.
+
+A coding tool adds a connection for the person alone, without a card.
 
 <!-- knowledge: web -->
-In the web app, open Integrations, then Connections, and press **Add connection**.
+In the web app, open Integrations, then Connections, press **Add connection** and choose the sign-in.
 <!-- /knowledge -->
 
-In chat, a card asks the person before the agent manages connections: before it adds, changes, removes, shares, reviews or gives one, decides requests, or shares an agent. The card says all that Approve sets off, such as the tools a first share approves. One press covers one request, with everything it names. Taking a share or an agent's connection back asks nothing. If the connection was replaced after the card was shown, nothing is done.
+In chat, a card asks the person before the agent manages connections: before it changes, removes, shares or reviews one, decides requests, or shares an agent. The card says all that Approve sets off, such as the tools a first share approves. One press covers one request, with everything it names. Taking a share back asks nothing. If the connection was replaced after the card was shown, nothing is done.
 
-Choose how people sign in to the server:
+People sign in to a server in one of these ways:
 
 | Sign-in | What it means | Who adds it |
 | --- | --- | --- |
 | None | The server asks for nothing. | Anyone |
 | Shared key | Everyone uses one key, saved with the connection. | Anyone |
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
-| Signed by Daimon | Daimon signs each call with the person who makes it. | An admin |
+| Signed by Daimon | Daimon signs each call with the person who makes it. | An operator |
 
-A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and in chat opens that form as soon as a shared-key connection is added. It shows the saved key to nobody. While the operator has set no [encryption keys](configuration.md#daimon_crypto__keys), Daimon can keep no key or sign-in, so connections with a shared key or a sign-in for each person are refused.
+A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation. It shows the saved key to nobody. While the operator has set no [encryption keys](configuration.md#daimon_crypto__keys), Daimon can keep no key or sign-in, so connections with a shared key or a sign-in for each person are refused.
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
-An admin picks a signed server from those an operator opened to people's coding tools. An operator opens one with `direct_calls` in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). Set `workspaces` on the entry too: without it, an admin of any workspace can add the server. [Let a server verify who is calling](mcp-servers.md#let-a-server-verify-who-is-calling) explains signed servers.
+An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names, at the next start of the MCP service. A company data server always is one. Admins review its tools and share it: until then nobody can use it. Without its entry nobody reaches it, and its shares and reviews stay for when the entry returns. Nobody can add another connection with such a server's name or address.
+
+A company data server is shared only with Spaces. It cannot be used as a connection yet: people reach company data through the agents it is set up for.
 
 A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place.
 
@@ -43,7 +51,9 @@ Until a connection is shared, only the person who added it can use it. That is h
 
 ## Share a connection
 
-The person who added a connection, or an admin, shares it with named people, a Space or everyone. An admin approves each share, and an admin's own share applies at once.
+The person who added a connection, or an admin, shares it with named people, a Space or everyone. Spaces exist where the chat app has them, as in Discord. An admin approves each share, and an admin's own share applies at once.
+
+Everyone means the team: not someone from another organisation, a web guest, a Slack guest, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them.
 
 A member's share waits as a request. Daimon sends up to three admins a card by private message, to approve or decline. Daimon tells the member the decision by private message. A person a share names gets a private message that says where to use it.
 
@@ -53,23 +63,25 @@ In the web app, admins also decide requests on the Connections tab.
 
 Taking a share back applies at once.
 
-## Decide what a connection may change
+## Say what each tool may do
 
-Each connection has one changes setting. It starts at Reads only.
+Each tool of a connection has one level, for agents and coding tools alike:
 
-| Setting | What it allows |
+| Level | What happens |
 | --- | --- |
-| Reads only | Tools reviewed as reads. Daimon refuses a tool that changes something. |
-| Changes ask first | Every reviewed tool. Daimon tells the coding tool to get the person's OK before a change. |
-| Changes allowed | Every reviewed tool, with no extra step. |
+| No access | Nobody can use the tool. |
+| Ask first | An agent asks the person on a card before each use. A coding tool is told to ask the person. |
+| Full access | The tool runs without a question. |
 
-A looser setting needs an admin, and a member's request for one waits like a share. A tighter setting applies at once.
+Only an admin sets a level, higher or lower. A tool waits until an admin does, and nobody can use it before. A tool that only reads starts with Full access, and one that changes things with Ask first. Daimon goes by what the server says, else by the tool's name.
 
-## Review tools and skills
+A tool whose text changes waits again, with its old level proposed. So does one that turns from a read into a change, with the stricter level. No access holds for every wording. The first approved share approves the tools its card names, with the levels it shows. A later share approves none.
 
-Daimon hides each tool a server lists until an admin reviews it as a read or a change, or turns it off. A server may word a tool differently for each person: each wording is reviewed once, a new or changed one waits, and approved ones stay offered. A tool turned off stays off in every wording. The first approved share approves the tools its card names, each as the kind its server suggests. A later share approves none.
+An agent's or a channel's [tool rule](permissions.md) can only make a level stricter.
 
-A server's instructions, its notes on using its tools, are reviewed like a tool. Once approved, the coding tool reads them in `what_can_i_use`.
+## Review instructions and skills
+
+A server's instructions, its notes on using its tools, wait like a tool. Once approved, the coding tool reads them in `what_can_i_use`.
 
 Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. An admin picks the setting when approving a connection's first share, and can change it after. Knowledge is not reviewed.
 
@@ -77,37 +89,51 @@ Skills follow the connection's skills setting. With Wait for review, each skill 
 
 Pausing stops every use of a connection at once and keeps its shares and reviews. The person who added it, or an admin, pauses it. An admin resumes it; the person who added it can while it is not shared.
 
-Removing a connection deletes it with the agents it was given to, its shares, reviews, saved key and people's sign-ins.
+Removing a connection deletes it with its shares, reviews, saved key and people's sign-ins.
 
-## Give a connection to an agent
+## Use connections through an agent
 
-The person who added a connection, or an admin, gives it to an agent they may change. In chat, someone who may not change the agent asks an admin instead: approving gives the connection and approves the tools the request names. An admin can also give connections to the built-in agent. An agent without Daimon's tools cannot be given one. Giving saves one record: the agent keeps no copy of the connection's address or key.
+An agent uses the connections of the person it works for, and only the tools an admin allowed. While a connection is yours alone, the agent can use all its tools for you. No agent is given a connection, and none keeps its address or key.
 
-The agent uses the tools an admin approved. Whoever gave the connection can also try the tools that wait, when they ask the agent themselves.
+The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
 
-Where each person signs in, the agent uses the sign-in of the person it answers, once they signed in from the agent's card. A routine or a timer uses its owner's. A task from another agent uses nobody's.
+The agent asks the person first, once in each conversation. It does not ask for a shared connection that uses nobody's own account, where only admins can change the agent or all its owners have the connection too. The answer lasts 24 hours.
 
-Anyone who may change the agent takes a connection from it in chat. Archiving an agent takes its connections from it. An agent moved to OpenAI or Gemini keeps its connections, and an agent on the [self-hosted harness](self-hosted-harness.md) can be given one.
+Who reads the room also counts:
+
+| Who has the connection | Private chat | A public thread of one Space | Other rooms of the workspace |
+| --- | --- | --- | --- |
+| Everyone here | Works | Works | Works |
+| That Space | Works | Works | Does not work yet |
+| You alone, named people or another Space | Works | Does not work yet | Does not work yet |
+
+Where people from outside read, or where Daimon cannot check who reads, a connection works only if everyone here has it and an admin opened it. An admin asks an agent in chat to let a connection work in rooms that people from outside read. Anyone there can then use it. Such a room uses nobody's own account.
+
+A routine, a watch or a workflow has nobody there to ask. It asks its owner once, privately, for each connection of theirs it needs. That yes lasts until the owner stops it, in chat or on the task's page, and a change to the task asks again. A watch is made on a connection only in its owner's own message, a workflow gets its yes when published, and a timer you set yourself keeps your answer. If the owner loses the connection or leaves, the task stops using it and the owner, or the admins, are told once.
 
 <!-- knowledge: web -->
-In the web app, give and take are under Agents in the connection's panel.
+A routine's or a workflow's page lists what it uses, with **Stop**. The owner's own change on the web keeps the yes.
 <!-- /knowledge -->
+
+In a thread several people share on OpenAI, Gemini or OpenRouter, and in a page's question to an agent, nobody's own account is used.
+
+Before each message Daimon tells the agent which connections it can use there. The short context Daimon asks a server for before a message follows the same rules. Pausing a connection, or a tool that waits for review, stops every use until an admin acts. While a connection's tool runs, the chat shows the connection's name and the tool. The agent can also [add a skill](mcp-skills.md) from a shared connection.
 
 ## Choose how an agent uses connections
 
 The setting `agent_connections` says whether an agent may use the connections of the person it answers:
 
-- **Ask first** (default): the agent asks that person once in each conversation. The answer lasts 24 hours.
+- **Ask first** (default): the agent asks that person as above.
 - **Blocked**: the agent has no connection tools. Blocking also ends the answers people gave.
-- **On**: the agent does not ask. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. Daimon admins can still change such an agent. People who can push to a repository the agent reads can still influence it.
+- **On**: the agent does not ask in a person's own conversation with it. Only a server admin sets it. It counts while the agent has no owner, or its owner and co-owners are all admins; otherwise the agent asks first. Daimon admins can still change such an agent. People who can push to a repository the agent reads can still influence it.
 
 <!-- knowledge: web -->
 In the web app, a server admin sets On the same way, and an owner who is an admin of the web app counts as an admin.
 <!-- /knowledge -->
 
-In a conversation the agent looks things up with the access of the person it answers. A task another agent hands over asks that person first, also with On. Each change asks that person on a card that names the tool and the connection and shows what will be sent, whatever this setting says. On OpenAI and Gemini this needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on.
+Whatever this setting says, a tool set to Ask first shows the person a card before each use. The card names the tool and the connection and shows what will be sent. On OpenAI and Gemini the card needs [approval cards](providers.md#what-daimon-adds-on-other-providers) on. A routine or a workflow has nobody to ask, so it runs only tools with Full access. A workflow can also run a change its reviewer approved.
 
-In a room, the agent uses, lists and names only connections that everyone there has. Connections for one person work in a private chat with it. What the agent was given works in every room, except where people from outside read. With the person's own sign-in, it also waits where Daimon cannot check who reads. A page's question to an agent uses nobody's connections. A routine uses only connections given to the agent, and [tool safety](permissions.md) decides what it may change.
+In a room, the agent lists and names only the connections that work there.
 
 Company data an operator set up for the agent is already in its conversation as tools of their own.
 
@@ -119,7 +145,7 @@ A person who may change an agent shares it with named people, a Space or everyon
 
 ## Use connections from a coding tool
 
-Add Daimon to a coding tool once, with the address of the hub's Discord login, `<origin>/discord/mcp`, then sign in with Discord. For example, in Claude Code:
+Add Daimon to a coding tool once, with the address of the hub's login for your chat app, `<origin>/discord/mcp` or `<origin>/slack/mcp`, then sign in with that app. For example, in Claude Code:
 
 ```bash
 claude mcp add --transport http daimon "https://mcp.example.com/discord/mcp"
@@ -131,7 +157,7 @@ In the web app, the **Use from a coding tool** button on the Connections tab sho
 
 The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. For company data, ask an agent from the coding tool. [The hub](plugin.md) page says how.
 
-`find_tools` searches their tools. `use_tool` runs a tool an admin reviewed as a read, or one the server marks as a read while only you reach the connection. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
+`find_tools` searches their tools. `use_tool` runs a tool that only reads. `make_change` runs any other, so the coding tool can ask the person before a change. Each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
 
 ## Sign in to a connection
 
@@ -140,7 +166,7 @@ Some connections ask each person to sign in with their own account. The first us
 In chat, a person asks Daimon to sign them in or out. Daimon posts a button that only they can use.
 
 <!-- knowledge: web -->
-In the web app's chat there is no button. Daimon names the connection's page, with a link, and the person presses Sign in or sets the shared key there.
+In the web app's chat there is no card. Daimon gives a link that opens the request on the Connections tab. The person finishes it there, and the chat goes on.
 <!-- /knowledge -->
 
 ## See who used what

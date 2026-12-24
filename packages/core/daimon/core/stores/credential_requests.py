@@ -50,6 +50,8 @@ async def create_credential_request(
     origin_thread_id: str | None = None,
     posted_message_id: str | None = None,
     connection_id: uuid.UUID | None = None,
+    shown: dict[str, Any] | None = None,
+    own_turn: bool = False,
 ) -> CredentialRequestRow:
     """Insert a fresh, unused credential-request row and return it.
 
@@ -83,6 +85,8 @@ async def create_credential_request(
         origin_thread_id=origin_thread_id,
         posted_message_id=posted_message_id,
         connection_id=connection_id,
+        shown=shown,
+        own_turn=own_turn,
     )
     session.add(orm)
     await session.flush()
@@ -263,6 +267,33 @@ async def set_credential_request_outcome(
     await session.execute(
         update(CredentialRequest).where(CredentialRequest.token == token).values(outcome=outcome)
     )
+
+
+async def record_press(
+    session: AsyncSession,
+    *,
+    token: str,
+    connection_id: uuid.UUID,
+    shown: dict[str, Any],
+    mcp_server_url: str | None = None,
+    outcome: CredentialRequestOutcome | None = None,
+) -> CredentialRequestRow:
+    """What the press on a connection's card did: the connection it saved, what the card shows
+    from now on, and the address its person signs in at."""
+    orm = await session.scalar(
+        update(CredentialRequest)
+        .where(CredentialRequest.token == token)
+        .values(
+            connection_id=connection_id,
+            shown=shown,
+            mcp_server_url=mcp_server_url,
+            outcome=outcome,
+        )
+        .returning(CredentialRequest)
+        .execution_options(populate_existing=True)
+    )
+    assert orm is not None, "the caller spent this row in this transaction"
+    return CredentialRequestRow.model_validate(orm)
 
 
 async def delete_credential_requests_for_platform_user(

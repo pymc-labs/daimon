@@ -73,7 +73,7 @@ def stop_button_view() -> Any:
 def turn_card_working_with_stop() -> Any:
     text = _turn_text(
         "TOOL_RUNNING",
-        plan_lines=("☑️ Load the data", "⏳ Fit the model", "\u2007\u2007\u2007Write it up"),
+        plan_lines=("☑️ Load the data", "⏳ Fit the model", "☐ Write it up"),
         tool_lines=("+3 earlier", "☑️ Read a file", "⏳ Running a command"),
         text_preview="Preview text.",
         cost_str="$0.04",

@@ -1333,7 +1333,12 @@ class DirectMessageCog(commands.Cog):
 
                             async def answer(group: list[discord.Message]) -> None:
                                 nonlocal scope_id
-                                answered_scope = await self._answer(group, scope_id, tenant_id)
+                                answered_scope = await self._answer(
+                                    group,
+                                    scope_id,
+                                    tenant_id,
+                                    on_interrupted=partial(burst.discard_started, group),
+                                )
                                 if pending is None:
                                     scope_id = answered_scope
 
@@ -1353,9 +1358,9 @@ class DirectMessageCog(commands.Cog):
                     )
             finally:
                 # An error no turn handled, or a cancellation: nothing left goes unheard.
-                if await self._bursts.end(burst_key, burst):
+                if left := await self._bursts.end(burst_key, burst):
                     await self._tell_dropped(
-                        message,
+                        left[0],
                         reason="burst_interrupted",
                         tenant_id=found.tenant_id if found is not None else None,
                         notice=pending.drop_notice if pending is not None else _DROPPED_NOTICE,
@@ -1415,12 +1420,19 @@ class DirectMessageCog(commands.Cog):
                 await message.remove_reaction(_SEEN_REACTION, self.bot.user)
 
     async def _answer(
-        self, group: list[discord.Message], scope_id: str | None, tenant_id: uuid.UUID
+        self,
+        group: list[discord.Message],
+        scope_id: str | None,
+        tenant_id: uuid.UUID,
+        *,
+        on_interrupted: Callable[[], None],
     ) -> str | None:
         """One turn for `group`, sent into `scope_id`; the conversation the next one goes to."""
         first = group[0]
         try:
-            return await self._reply(first, expected_scope_id=scope_id, batch=tuple(group))
+            return await self._reply(
+                first, expected_scope_id=scope_id, batch=tuple(group), on_interrupted=on_interrupted
+            )
         except _DM_FAILURES as exc:
             log.warning(
                 "discord.dm.reply_failed",
@@ -1663,6 +1675,7 @@ class DirectMessageCog(commands.Cog):
         *,
         expected_scope_id: str | None,
         batch: tuple[discord.Message, ...],
+        on_interrupted: Callable[[], None],
     ) -> str | None:
         """Answer the held `batch` `message` opens, in one turn, in `expected_scope_id`.
 
@@ -1678,7 +1691,7 @@ class DirectMessageCog(commands.Cog):
                 tenant_id=conversation.tenant_id if conversation is not None else None,
             )
             return None if conversation is None else conversation.scope_id
-        await self._turn(message, conversation, batch)
+        await self._turn(message, conversation, batch, on_interrupted=on_interrupted)
         return conversation.scope_id
 
     async def _turn(
@@ -1686,6 +1699,8 @@ class DirectMessageCog(commands.Cog):
         message: discord.Message | _DmRequest,
         conversation: DirectMessageRow,
         batch: tuple[discord.Message, ...],
+        *,
+        on_interrupted: Callable[[], None] | None = None,
     ) -> None:
         assert isinstance(message.channel, discord.DMChannel), "a DM turn runs in a DM"
         runtime = self.bot.runtime
@@ -1837,7 +1852,7 @@ class DirectMessageCog(commands.Cog):
                             admission=admission,
                         ),
                         approval_host_for=lambda _claimed, channel=message.channel: (
-                            self.bot.write_host(channel, message.author)
+                            self.bot.write_host(channel)
                         ),
                         card_for=lambda claimed: self._turn_card(message, claimed, cards, feedback),
                         platform_channel_id=str(message.channel.id),
@@ -1880,6 +1895,18 @@ class DirectMessageCog(commands.Cog):
                     )
             if reply is not None:
                 self._deliver_files(message, reply, cards[-1] if cards else None)
+        except asyncio.CancelledError:
+            if runtime.turn_deps.running_turns.is_drain_cancel():
+                card = cards[-1] if cards else None
+                if card is not None and (card.message_ref is not None or card.ended):
+                    if on_interrupted is not None:
+                        on_interrupted()
+                    card.close_after_restart()
+                elif on_interrupted is None:
+                    await self._tell_dropped(
+                        message, reason="burst_interrupted", tenant_id=conversation.tenant_id
+                    )
+            raise
         except _DM_FAILURES as exc:
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
                 current = cards[-1] if cards else None

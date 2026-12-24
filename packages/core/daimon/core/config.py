@@ -35,6 +35,7 @@ from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_d
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
+from daimon.core.tool_titles import TITLE_MAX_CHARS
 from daimon_door import ToolKind, is_write, may_run_under_sitting, needs_exact_card, validate_tools
 from pydantic import (
     AwareDatetime,
@@ -2556,10 +2557,13 @@ class SignedIdentityServer(BaseModel):
     # requester kind `agent_chat`. Off by default: a server that does not know the kind
     # may refuse every call that carries it.
     agent_chat_requester: bool = False
-    # True: people's coding tools may call this server through Daimon, each call signed for
-    # that person (`daimon.core.connections.signing`). Off by default; a signed server only.
+    # True: this server is a connection in each workspace it names
+    # (`daimon.core.connections.declared`), its calls signed for the person who asks
+    # (`daimon.core.connections.signing`). A signed server only. A door always is one.
     # Left out of a dump while off, so a door's registration digest keeps its bytes.
-    direct_calls: bool = Field(default=False, exclude_if=lambda value: value is False)
+    connection: bool = Field(default=False, exclude_if=lambda value: value is False)
+    # False: the connection answers everyone it is shared with alike.
+    answers_per_person: bool = Field(default=True, exclude_if=lambda value: value is True)
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2567,8 +2571,10 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("wake_tools needs requester_meta")
         if self.agent_chat_requester and not self.requester_meta:
             raise ValueError("agent_chat_requester needs requester_meta")
-        if self.direct_calls and self.auth != "signed":
-            raise ValueError("direct_calls needs a signed server")
+        if self.connection and (self.auth != "signed" or not self.workspaces):
+            raise ValueError("connection needs a signed server and its workspaces")
+        if not self.answers_per_person and not self.connection:
+            raise ValueError("answers_per_person needs connection")
         return self
 
     @model_validator(mode="after")
@@ -2635,11 +2641,44 @@ def _plain_letter(char: str) -> str | None:
     return next(filter(None, plain), char).casefold()
 
 
+def card_reading(words: str, *, allow_unnamed: bool = False) -> str | None:
+    """Fold card words to comparable letters, keeping word boundaries and punctuation.
+
+    Unnamed and punctuation-like letters have no safe reading for plain values.
+    Declared wording retains its existing comparisons with allow_unnamed.
+    """
+    if words.isascii():
+        return words.lower().translate(_LOOK_ALIKES)
+    # Check before case folding turns long s into s, despite its resemblance to f.
+    if not allow_unnamed and any(" LONG S " in f"{unicodedata.name(char, '')} " for char in words):
+        return None
+
+    plain: list[str] = []
+    for char in words.replace("’", "'").casefold():
+        if char.isalpha():
+            letter = _plain_letter(char)
+            if not allow_unnamed and (
+                letter is None
+                or not letter.isascii()
+                or "CLICK" in unicodedata.name(char, "")
+                # A compatibility spelling can expose embedded punctuation, as in ŀ.
+                or any(
+                    unicodedata.category(part).startswith(("P", "S", "Z", "Lm"))
+                    for part in unicodedata.normalize("NFKD", char)
+                )
+            ):
+                return None
+            plain.append(letter or char)
+        elif not unicodedata.category(char).startswith("M"):
+            # Case folding can decompose a letter, such as a dotted capital I.
+            plain.append(char)
+    return "".join(plain).translate(_LOOK_ALIKES)
+
+
 def _card_readings(words: str) -> set[str]:
     """The letters a person may read: with `{n}` as `1`, and without any number."""
-    plain = "".join(_plain_letter(char) or char for char in words.casefold())
-    forms = (plain.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", plain))
-    return {re.sub(r"[^a-z]", "", form.translate(_LOOK_ALIKES)) for form in forms}
+    forms = (words.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", words))
+    return {re.sub(r"[^a-z]", "", card_reading(form, allow_unnamed=True) or "") for form in forms}
 
 
 type AppUse = Literal["everyday", "sensitive", "file", "facts", "chat_only"]
@@ -2743,6 +2782,10 @@ class DoorSettings(BaseModel):
     from_apps: dict[str, AppUse] = Field(
         default_factory=dict[str, AppUse], exclude_if=lambda tools: not tools
     )
+    titles: dict[str, str] = Field(
+        default_factory=dict[str, str], exclude_if=lambda titles: not titles
+    )
+    """What a person reads for a tool while it runs; one left out is named from its code."""
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2810,6 +2853,19 @@ class DoorSettings(BaseModel):
             raise ValueError("invalid door from_apps")
         return self
 
+    @field_validator("titles")
+    @classmethod
+    def _titles_for_tools(cls, titles: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        for name, title in titles.items():
+            if (
+                name not in declared
+                or len(title) > TITLE_MAX_CHARS
+                or not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in title))
+            ):
+                raise ValueError("invalid door titles")
+        return titles
+
     def public_card(self, tool: str) -> DoorCard | None:
         """The words for a card that anyone in the thread may read."""
         card = self.cards.get(tool)
@@ -2874,7 +2930,7 @@ class DoorServer(SignedIdentityServer):
             raise ValueError("invalid door audience")
         if self.workspaces is None or len(self.workspaces) != 1:
             raise ValueError("invalid door workspace")
-        if self.requester_meta or self.agent_chat_requester or self.wake_tools or self.direct_calls:
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools or self.connection:
             raise ValueError("invalid door registration")
         return self
 
@@ -2901,6 +2957,8 @@ def _identity_server_item(raw: object) -> object:
             category = "private_answers"
         elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
             category = "from_apps"
+        elif location[:2] == ("door", "titles"):
+            category = "titles"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):
@@ -2979,8 +3037,10 @@ class McpIdentitySettings(BaseModel):
             "each POST of the work's outcome to it wakes the conversation once. Each call "
             "gets its own link to one watch per conversation, which lasts a day after the "
             "latest call. Needs the watches feature and DAIMON_WATCHES__CALLBACK_BASE_URL. "
-            "Set direct_calls to true on a signed server so people's coding tools may call it "
-            "through Daimon, each call signed for that person with no agent. "
+            "Set connection to true on a signed server to make it a connection in each of its "
+            "workspaces, which it must then name: admins check its tools and share it, and each "
+            "call is signed for the person who asks. Set answers_per_person to false as well if "
+            "it answers everyone alike. "
             "The MCP service requires DAIMON_MCP_IDENTITY__SIGNING_KEY when any server is "
             "signed; chat workers use the same server policy without the signing key. "
             "Default: [] (off)."
@@ -3020,6 +3080,11 @@ class McpIdentitySettings(BaseModel):
     @property
     def doors(self) -> tuple[DoorServer, ...]:
         return tuple(server for _, server in self._door_entries)
+
+    @property
+    def tool_titles(self) -> dict[str, dict[str, str]]:
+        """Each attached server's reviewed tool titles, by server name."""
+        return {server.name: server.door.titles for server in self.doors if server.door.titles}
 
     @property
     def door_names(self) -> frozenset[str]:

@@ -14,13 +14,12 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.tools import connections as tool
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import HubSettings, McpIdentitySettings
 from daimon.core.connections import calls
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_MANAGED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
@@ -32,11 +31,12 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 URL = "https://docs.example.com/mcp"
-HUB = "https://daimon.example.com/discord/mcp"
+HUB = "https://daimon.example.com/{platform}/mcp"
 
 
 @dataclass
@@ -163,63 +163,6 @@ async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> 
     assert managed.address == "https://docs.example.com/mcp"
 
 
-async def test_who_may_not_change_an_agent_asks_an_admin_to_give_and_takes_nothing(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    handle = await _added_by(scene, scene.member)
-    agent = ma_agent(
-        id="agent_01Helper",
-        name="helper",
-        tenant_id=scene.tenant_id,
-        metadata={MA_METADATA_KEY_ACCOUNT: str(scene.admin.account_id)},
-    )
-
-    async def named(*_args: object, **_kwargs: object) -> object:
-        return agent
-
-    monkeypatch.setattr(tool, "_agent", named)
-    asked = await tool.give_connection_to_agent_impl(
-        scene.runtime, scene.member, connection=handle, agent="helper"
-    )
-    assert asked.startswith("Waiting for an admin.")
-    async with scene.runtime.session_factory() as session:
-        (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
-        held = await store.list_agents(session, tenant_id=scene.tenant_id, connection_id=conn.id)
-    assert held == [], "asking gives nothing"
-
-    async with scene.runtime.session_factory.begin() as session:
-        await store.give_agent(
-            session, tenant_id=scene.tenant_id, connection_id=conn.id, agent_id=agent.id,
-            name="docs", given_by=None,
-        )  # fmt: skip
-    with pytest.raises(ToolError, match="platform admin or this agent's owner"):
-        await tool.take_connection_from_agent_impl(
-            scene.runtime, scene.member, connection=handle, agent="helper"
-        )
-    async with scene.runtime.session_factory() as session:
-        held = await store.list_agents(session, tenant_id=scene.tenant_id, connection_id=conn.id)
-    assert [row.agent_id for row in held] == [agent.id], "a refused take changes nothing"
-
-
-async def test_only_an_admin_gives_the_built_in_agent_a_connection(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    handle = await _added_by(scene, scene.member)
-    agent = ma_agent(
-        id="agent_01BuiltIn", name="daimon", tenant_id=scene.tenant_id,
-        metadata={MA_METADATA_KEY_MANAGED: "true"},
-    )  # fmt: skip
-    monkeypatch.setattr(tool, "_agent", AsyncMock(return_value=agent))
-    sent: dict[str, Any] = {"connection": handle, "agent": "daimon"}
-    asked = await tool.give_connection_to_agent_impl(scene.runtime, scene.member, **sent)
-    assert asked.startswith("Waiting for an admin.")
-    given = await tool.give_connection_to_agent_impl(scene.runtime, scene.admin, **sent)
-    assert "Waiting" not in given
-    with pytest.raises(ToolError):
-        await tool.take_connection_from_agent_impl(scene.runtime, scene.member, **sent)
-    await tool.take_connection_from_agent_impl(scene.runtime, scene.admin, **sent)
-
-
 async def test_a_review_is_refused_for_a_skill_changed_after_its_card(
     scene: Scene, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -249,10 +192,30 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
     handle = await _added_by(scene, scene.member)
     with pytest.raises(ToolError, match="Only an admin"):
         await tool.list_connection_calls_impl(scene.runtime, scene.member, None, None)
+    async with scene.runtime.session_factory.begin() as session:
+        (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
+        await store.note_tools(
+            session, tenant_id=scene.tenant_id, connection_id=conn.id,
+            listed=[store.ToolNote("search", "d1", "read", {})],
+        )  # fmt: skip
+    asked = await tool.share_connection_impl(
+        scene.runtime, scene.member, connection=handle, people=(), everyone=True, space=None
+    )
+    assert asked.startswith("Waiting for an admin.")
+    (request,) = (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests
+    levels: tuple[store.Level, ...] = ("none", "ask", "full")
+    for level in levels:
+        with pytest.raises(ToolError, match="Only an admin"):
+            await tool.review_connection_impl(
+                scene.runtime, scene.member, connection=handle, tools={"search": level}
+            )
     with pytest.raises(ToolError, match="Only an admin"):
-        await tool.review_connection_impl(
-            scene.runtime, scene.member, connection=handle, reads=["search"]
+        await tool.decide_connection_request_impl(
+            scene.runtime, scene.member, request_ids=[request.id], approve=True, skills=None
         )
+    async with scene.runtime.session_factory() as session:
+        (row,) = await store.list_tools(session, tenant_id=scene.tenant_id, connection_id=conn.id)
+    assert row.level is None, "who added it did not set it by any of these"
 
 
 async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
@@ -279,31 +242,43 @@ async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
         await tool.unshare_connection_impl(scene.runtime, scene.admin, people=("998",), **kwargs)
     nobody = _auth(scene.tenant_id, scene.admin.account_id, "1", admin=True)
     object.__setattr__(nobody, "platform_user_id", None)
-    with pytest.raises(ToolError, match="from Discord by a person"):
+    with pytest.raises(ToolError, match="from a chat by a person"):
         await tool.list_connections_impl(scene.runtime, nobody)
 
 
-async def test_the_list_says_where_to_connect_and_which_signed_servers_an_admin_may_pick(
-    scene: Scene,
-) -> None:
-    assert (await tool.list_connections_impl(scene.runtime, scene.member)).coding_tool is None
-    scene.runtime.connections = replace(scene.runtime.connections, hub_address=HUB)
-    server = SignedIdentityServer(
-        name="data", url=URL, issuer="i", audience="a", direct_calls=True,
-        workspaces=frozenset({"discord:g-1"}),
-    )  # fmt: skip
-    upstream = replace(
-        scene.runtime.connections.upstream,
-        identity=McpIdentitySettings(servers=[server]),
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_the_list_says_where_to_connect(scene: Scene, platform: str) -> None:
+    member = replace(scene.member, platform=platform)
+    assert (await tool.list_connections_impl(scene.runtime, member)).coding_tool is None
+    hub = HubSettings(
+        public_url="https://daimon.example.com",  # pyright: ignore[reportArgumentType]
+        discord_client_id="id",
+        discord_client_secret=SecretStr("secret"),
+        slack_client_id="id",
+        slack_client_secret=SecretStr("secret"),
     )
-    scene.runtime.connections = replace(scene.runtime.connections, upstream=upstream)
+    deps = scene.runtime.connections
+    scene.runtime.connections = replace(
+        deps, settings=deps.settings.model_copy(update={"hub": hub})
+    )
+    listed = await tool.list_connections_impl(scene.runtime, member)
+    assert listed.coding_tool is not None
+    assert listed.coding_tool.address == HUB.format(platform=platform), "the platform's own mount"
+    assert "coding tool" in listed.coding_tool.say, "the model is given words to repeat"
 
-    member = await tool.list_connections_impl(scene.runtime, scene.member)
-    admin = await tool.list_connections_impl(scene.runtime, scene.admin)
 
-    assert member.coding_tool is not None and member.coding_tool.address == HUB
-    assert "coding tool" in member.coding_tool.say, "the model is given words to repeat"
-    assert (member.signed_servers, admin.signed_servers) == ([], ["data"])
+async def test_the_list_offers_no_address_for_a_platform_without_a_mount(scene: Scene) -> None:
+    hub = HubSettings(
+        public_url="https://daimon.example.com",  # pyright: ignore[reportArgumentType]
+        discord_client_id="id",
+        discord_client_secret=SecretStr("secret"),
+    )
+    deps = scene.runtime.connections
+    scene.runtime.connections = replace(
+        deps, settings=deps.settings.model_copy(update={"hub": hub})
+    )
+    slack = replace(scene.member, platform="slack")
+    assert (await tool.list_connections_impl(scene.runtime, slack)).coding_tool is None
 
 
 async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
@@ -318,7 +293,7 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
                 store.ToolNote(
                     name="search",
                     digest="d1",
-                    suggested="read",
+                    kind="read",
                     snapshot={"description": "Find a page."},
                 )
             ],
@@ -326,8 +301,8 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
 
     shown = await tool.show_connection_impl(scene.runtime, scene.admin, handle)
 
-    assert [(t.name, t.description, t.suggested) for t in shown.tools] == [
-        ("search", "Find a page.", "read")
+    assert [(t.name, t.description, t.does, t.level, t.suggested) for t in shown.tools] == [
+        ("search", "Find a page.", "Reads", "Waiting for an admin", "Full access")
     ]
 
 

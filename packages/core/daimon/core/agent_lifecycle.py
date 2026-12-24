@@ -49,7 +49,7 @@ from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_mcp_credentials as mcp_credentials_store
 from daimon.core.stores import (
-    connections,
+    connection_consents,
     connector_tokens,
     host_call_cards,
     neutral_catalog,
@@ -551,7 +551,7 @@ async def _clear_references(
     await connector_tokens.delete_connector_tokens_for_agent(session, agent_id=agent_uuid)
     await thread_models.delete_consents_for_agent(session, agent_id=agent_uuid)
     await host_call_cards.delete_for_agent(session, agent_id=agent_uuid)
-    await connections.forget_agent(session, tenant_id=tenant_id, agent_id=agent.id)
+    await connection_consents.end_for_agent(session, tenant_id=tenant_id, agent_id=agent.id)
     # A shared thread's copy of the agent has no account to cascade from either.
     await neutral_catalog.delete_shared_agent_copies(
         session, tenant_id=tenant_id, agent_id=agent_uuid

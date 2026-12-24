@@ -39,21 +39,23 @@ CONNECTIONS_HINT: Final = (
     "People here can have connections: outside tools you can use for them. If a request needs "
     "one, run what_can_i_use with call_tool. Offer it once, do not push it."
 )
-GIVEN_CONNECTIONS_HINT: Final = (
-    "This agent may have been given connections: outside tools you can use. If the work needs "
-    "one, run what_can_i_use with call_tool."
+RUN_CONNECTIONS_HINT: Final = (
+    "Some connections may work here: outside tools you can use. If the work needs one, run "
+    "what_can_i_use with call_tool."
 )
-"""Where nobody asks (a routine, a helper) or people from outside read: only what the agent
-was given can be used."""
+"""Where nobody asks (a routine, a helper) or people from outside read: only what needs no
+question, or was allowed for it before, can be used."""
 
 
 def connections_hint(*, on: bool, held: bool, daimon_tools: bool, asked: bool) -> str | None:
     """The one line about connections in a turn's controls, called where `controls_hint` is.
     `on` is `tool_gate.connections_open`, so a blocked agent reads nothing about them, not even
-    that it is blocked. The line never depends on what anyone has."""
-    if not on or not daimon_tools:
+    that it is blocked. The line never depends on what anyone has. An isolated agent
+    (`daimon_tools` False) has the tools it names in its own list, not behind `call_tool`."""
+    if not on:
         return None
-    return CONNECTIONS_HINT if asked and not held else GIVEN_CONNECTIONS_HINT
+    hint = CONNECTIONS_HINT if asked and not held else RUN_CONNECTIONS_HINT
+    return hint if daimon_tools else hint.replace(" with call_tool", "")
 
 
 OVERVIEW_PAGE: Final = "how-daimon-works.md"

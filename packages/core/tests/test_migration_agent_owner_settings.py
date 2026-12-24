@@ -12,8 +12,12 @@ from daimon.core._models import Base
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-# Later revisions that add agent_backend_revision columns, oldest first.
-_LATER = ("0198_agent_backend_effort", "0202_agent_backend_environment")
+# Later revisions that change agent_backend_revision or agent_owner, oldest first.
+_LATER = (
+    "0198_agent_backend_effort",
+    "0202_agent_backend_environment",
+    "0295_connections",
+)
 
 
 def migration(name: str = "0119_agent_owner_settings") -> ModuleType:
@@ -35,7 +39,7 @@ async def test_agent_owner_settings_migration_down_up_matches_the_model(
 ) -> None:
     connection = await db_session.connection()
     module = migration()
-    # Later revisions add columns after this one; cycle them too so column order is the model's.
+    # Later revisions change its tables after this one; cycle them too, so they end as the model's.
     later = [migration(name) for name in _LATER]
     revisions = "agent_backend_revision"
 

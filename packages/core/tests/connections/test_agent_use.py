@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 import pytest
-from daimon.core.call_place import CallPlace
+from daimon.core import agent_ownership
+from daimon.core._models import TaskContinuation, Watch, WatchFiring, WebPerson
+from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, RoomKind
@@ -30,19 +32,28 @@ from daimon.core.place_decision import (
 )
 from daimon.core.purge import purge_account
 from daimon.core.spaces import WORKSPACE
-from daimon.core.stores import agent_owners, connection_consents, web_roles
-from daimon.core.stores import connection_agent_people as agent_people
+from daimon.core.stores import agent_owners, connection_consents, connector_tokens, web_roles
 from daimon.core.stores import connections as store
-from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connections import Audience, ShareRow, SignIn
+from daimon.core.stores.accounts import get_account, set_role
+from daimon.core.stores.connection_consents import ConsentKey
+from daimon.core.stores.connections import ShareRow, SignIn
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import mark_channel_shared
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.core.stores.turn_origins import create_origin
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_task_continuation,
+    make_tenant,
+    make_web_person,
+    mark_principal_foreign,
+)
 from daimon.testing.shared_helpers import settings as make_settings
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .support import NOW, connection
+from .support import connection, share
 
 Sessions = async_sessionmaker[AsyncSession]
 HERE, ELSEWHERE = uuid.uuid4(), uuid.uuid4()
@@ -50,73 +61,61 @@ AGENT = "agent_01Helper"
 OPERATION = Operation("", "reports", "", listing=True)
 
 
-def _share(audience: Audience, space: uuid.UUID | None = None) -> ShareRow:
-    return ShareRow(
-        id=uuid.uuid4(), tenant_id=uuid.uuid4(), connection_id=uuid.uuid4(), agent_id=None,
-        audience=audience, person_id=None, space_id=space, state="approved", requested_by=None,
-        decided_by=None, decided_at=None, created_at=NOW,
-    )  # fmt: skip
+def _reach(*shares: ShareRow, sign_in: SignIn = "key", **fields: object) -> Reach:
+    conn = connection(sign_in=sign_in, **fields)
+    return Reach(conn, tester=not shares, shares=shares)
 
 
-def _reach(*shares: ShareRow, sign_in: SignIn = "key", given: bool = False, **more: Any) -> Reach:
-    conn = connection().model_copy(update={"sign_in": sign_in})
-    return Reach(conn, tester=not shares, shares=shares, given=given, **more)
-
-
-EVERYONE, THIS_SPACE = _share("everyone"), _share("space", HERE)
+EVERYONE, THIS_SPACE = share("everyone"), share("space", HERE)
 ROOMS: tuple[RoomKind, ...] = ("private", "space", "open", "outsiders", "unreadable")
-PRIVATE = ("run", "private", "private", "refuse", "try_again")
-GIVEN = ("run", "run", "run", "refuse", "run")
-GIVEN_OWN = ("run", "run", "run", "refuse", "try_again")
-SIGNER = Person(uuid.uuid4(), uuid.uuid4(), "discord", "u1")
+SOME = ("run", "press", "press", "channel", "never")
+EVERYBODY = ("run", "run", "run", "switch", "switch")
+OF_THE_SPACE = ("run", "run", "press", "never", "never")
 
 
 @pytest.mark.parametrize(
     ("reach", "answers"),
     [
-        (_reach(), PRIVATE),
-        (_reach(_share("person")), PRIVATE),
-        (_reach(THIS_SPACE), ("run", "run", "private", "refuse", "try_again")),
-        (_reach(_share("space", ELSEWHERE)), PRIVATE),
-        (_reach(EVERYONE), ("run", "run", "run", "refuse", "try_again")),
-        (_reach(_share("person"), THIS_SPACE), ("run", "run", "private", "refuse", "try_again")),
-        (_reach(EVERYONE, THIS_SPACE, sign_in="person"), PRIVATE),
-        (_reach(EVERYONE, sign_in="signed"), PRIVATE),
-        (_reach(given=True), GIVEN),
-        (_reach(sign_in="person", given=True, signer=SIGNER), GIVEN_OWN),
-        (_reach(given=True, outside=True), ("run",) * 5),
-        (
-            _reach(sign_in="signed", given=True, outside=True, signer=SIGNER),
-            ("run", "run", "run", "run", "try_again"),
-        ),
-        (_reach(sign_in="person", given=True, outside=True), GIVEN_OWN),
+        (_reach(), SOME),
+        (_reach(share("person")), SOME),
+        (_reach(THIS_SPACE), OF_THE_SPACE),
+        (_reach(share("space", ELSEWHERE)), SOME),
+        (_reach(EVERYONE), EVERYBODY),
+        (_reach(share("person"), THIS_SPACE), OF_THE_SPACE),
+        (_reach(EVERYONE, THIS_SPACE, sign_in="person"), EVERYBODY),
+        (_reach(sign_in="signed"), SOME),
     ],
     ids=[
         "only me", "named people", "that Space", "another Space", "everyone", "two shares",
-        "own sign-in", "signed", "given", "given, own sign-in", "given, outside",
-        "given, outside, a member's sign-in", "given, outside, no sign-in for the agent",
+        "everyone, own sign-in", "only me, signed",
     ],
 )  # fmt: skip
 def test_every_connection_in_every_room(reach: Reach, answers: tuple[str, ...]) -> None:
-    """Claims 6 and 7: the table of who may read what an agent looks up."""
-    rooms = [Room(kind, HERE if kind == "space" else None) for kind in ROOMS]
-    assert tuple(rule.room_answer(reach, room) for room in rooms) == answers
+    """The widest share decides, and whose account it uses does not. A Space's connection is
+    `some` in a room that is not that Space's, but for a press, which a room outsiders read
+    never offers."""
+    rooms = [Room(kind, HERE if kind != "private" else None) for kind in ROOMS]
+    assert tuple(rule.ROOM_RULE[rule.who_has(reach, room)][room.kind] for room in rooms) == answers
 
 
 @pytest.mark.parametrize(
-    ("sign_in", "by_key", "signs"),
+    ("reach", "asks", "asks_of_a_member_s_agent"),
     [
-        ("person", True, True),
-        ("signed", False, True),
-        ("signed", True, False),
-        ("key", False, False),
+        (_reach(EVERYONE), False, False),
+        (_reach(THIS_SPACE), False, True),
+        (_reach(share("person")), False, True),
+        (_reach(), True, True),
+        (_reach(EVERYONE, sign_in="person"), True, True),
+        (_reach(THIS_SPACE, sign_in="signed", answers_per_person=True), True, True),
+        (_reach(EVERYONE, sign_in="signed"), False, False),
     ],
 )
-def test_whose_sign_in_an_agent_chat_may_use(sign_in: SignIn, by_key: bool, signs: bool) -> None:
-    """An agent key is not proof of one person, so it names nobody to a signed server."""
-    place = CallPlace(SIGNER.tenant_id, "handle", "mcp", "personal", SIGNER.account_id, None, None)
-    turn = AgentTurn(place, AGENT, signer=SIGNER, by_key=by_key)
-    assert turn.signs_in(_reach(sign_in=sign_in).connection) == (SIGNER if signs else None)
+def test_what_needs_the_person_s_yes(
+    reach: Reach, asks: bool, asks_of_a_member_s_agent: bool
+) -> None:
+    """`shared_by_changers` is False where a member who can change the agent does not reach it."""
+    assert rule.asks_first(reach, shared_by_changers=True) is asks
+    assert rule.asks_first(reach, shared_by_changers=False) is asks_of_a_member_s_agent
 
 
 NORTH = OpenSpace("north", ("reports",))
@@ -187,46 +186,92 @@ def test_a_room_is_a_space_only_where_its_members_alone_read(decision: PlaceDeci
     assert rule.room_of(ROOM, OPEN, decision, {"north": HERE}) == Room("open")
 
 
+GUESTS = _placed(all_readers_internal=False, fits=True, thread_confirmed=True)
+
+
 @pytest.mark.parametrize(
-    "change",
+    ("decision", "held", "named"),
     [
-        {"entry": "routine"},
-        {"entry": "handle"},
-        {"attended": False},
-        {"person": uuid.uuid4()},
-        {"person": None},
-        {"tenant_id": uuid.uuid4()},
+        (GUESTS, False, True),
+        (GUESTS, True, True),
+        (_placed(fits=True, thread_confirmed=True), False, False),
+        (replace(GUESTS, room_claim="contained"), True, False),
+        (replace(GUESTS, standing="guest"), False, False),
+        (replace(GUESTS, fits=False), False, False),
+        (replace(GUESTS, thread_confirmed=False), False, False),
+        (replace(GUESTS, spaces=(NORTH, NORTH)), False, False),
+        (replace(GUESTS, spaces=(OpenSpace("gone", ()),)), False, False),
+        (Unplaced(ROOM, OPERATION, "", False, ()), True, False),
     ],
-)
-def test_only_the_person_asking_in_the_turn_is_named(change: dict[str, Any]) -> None:
-    """Claim 1: not the agent's owner, the session's owner or an earlier asker."""
+    ids=[
+        "guests read it", "guests read it, held", "members alone", "contained", "a guest asks",
+        "does not fit", "thread not confirmed", "two Spaces", "Space gone", "no place",
+    ],
+)  # fmt: skip
+def test_a_room_guests_read_names_its_space_apart(
+    decision: PlaceDecision, held: bool, named: bool
+) -> None:
+    """The Space is in a field of its own, so what everyone else may do there stays the same."""
+    audience = _audience(contained=True, known=True) if held else OPEN
+    room = rule.room_of(ROOM, audience, decision, {"north": HERE})
+    assert room.guest_space_id == (HERE if named else None)
+    if named:
+        assert (room.kind, room.space_id) == ("outsiders" if held else "open", None)
+
+
+def test_a_turn_runs_only_for_the_person_of_its_place() -> None:
+    """Claim 1: not the agent's owner, the session's owner or an earlier asker; and a yes is
+    only read where that person is there."""
     assert ROOM.person is not None
     person = Person(ROOM.tenant_id, ROOM.person, "discord", "u1")
-    assert AgentTurn(ROOM, AGENT, person, "t").consent is not None, "the asker is"
-    with pytest.raises(ValueError, match="only the person"):
-        AgentTurn(replace(ROOM, **change), AGENT, person, "t")
-    with pytest.raises(ValueError, match="only the person"):
-        AgentTurn(ROOM, AGENT, person, "")
+    turn = AgentTurn(ROOM, AGENT, person, "t", asked=True)
+    assert turn.consent is not None and turn.asks, "the asker is"
+    for change in ({"person": uuid.uuid4()}, {"person": None}, {"tenant_id": uuid.uuid4()}):
+        with pytest.raises(ValueError, match="only for the person"):
+            AgentTurn(replace(ROOM, **change), AGENT, person)
+    for change in ({"entry": "routine"}, {"entry": "handle"}):
+        with pytest.raises(ValueError, match="a day's yes"):
+            AgentTurn(replace(ROOM, **change), AGENT, person, "t")
+    with pytest.raises(ValueError, match="a day's yes"):
+        AgentTurn(ROOM, AGENT, person, "t", common=True)
+    for nobody_there in (replace(turn, conversation=""), replace(turn, asked=False)):
+        assert not nobody_there.asks
+        with pytest.raises(ValueError, match="own turn"):
+            replace(nobody_there, own=True)
 
 
 @dataclass
 class World:
-    """An asker who added `mine`, with `all` shared with everyone and `held` given to the agent."""
+    """An asker who added `mine`, with `all` shared with everyone and `named` with them by name;
+    `mail` is everyone's too, but each person signs in to it."""
 
     sessions: Sessions
     tenant: Any
     asker: Any
+    ids: dict[str, uuid.UUID]
+    platform: str = "discord"
 
     @property
     def agent_id(self) -> uuid.UUID:
         return derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT)
 
-    def turn(self, place: CallPlace = DM, *, asked: bool = True, own: bool = True) -> AgentTurn:
-        place = replace(place, tenant_id=self.tenant.id, person=self.asker.id)
-        person = Person(self.tenant.id, self.asker.id, "discord", "u1")
-        if not asked:
-            return AgentTurn(replace(place, entry="routine", attended=False), AGENT, signer=person)
-        return AgentTurn(place, AGENT, person, "t", own=own, signer=person)
+    @property
+    def person(self) -> Person:
+        return Person(self.tenant.id, self.asker.id, self.platform, "u1")
+
+    def turn(self, place: CallPlace = DM, *, own: bool = True, **more: Any) -> AgentTurn:
+        """A turn the asker began, in their own conversation."""
+        place = replace(
+            place, tenant_id=self.tenant.id, person=self.asker.id, platform=self.platform
+        )
+        fields: dict[str, Any] = {"conversation": "t", "asked": True} | more
+        fields["own"] = own and fields["asked"]
+        return AgentTurn(place, AGENT, self.person, **fields)
+
+    def run(self, place: CallPlace = DM, **more: Any) -> AgentTurn:
+        """A run for the asker that nobody attends."""
+        place = replace(place, entry="routine", attended=False)
+        return self.turn(place, own=False, conversation="", asked=False, **more)
 
     async def use(self, turn: AgentTurn | None = None) -> AgentUse | Refused:
         return await rule.agent_use(
@@ -247,37 +292,65 @@ class World:
                 else FeatureTarget("workspace"), surface="cli",
             )  # fmt: skip
 
-    async def allow(self) -> None:
-        consent = self.turn().consent
+    async def allow(self, *keys: str, place: ConsentKey | None = None, **change: Any) -> None:
+        """The asker's yes in this conversation, for each connection of `keys` or for all."""
+        consent = place or self.turn().consent
         assert consent is not None
         async with self.sessions.begin() as session:
-            await connection_consents.allow(session, consent)
+            for each in [self.ids[key] for key in keys] or [None]:
+                await connection_consents.allow(
+                    session, replace(consent, connection_id=each, **change)
+                )
+
+    async def outside(self, *keys: str, on: bool = True) -> None:
+        async with self.sessions.begin() as session:
+            for key in keys:
+                await store.set_outside(
+                    session, tenant_id=self.tenant.id, connection_id=self.ids[key], outside=on
+                )
+
+    async def outsiders_read(self, channel: str = "100") -> None:
+        async with self.sessions.begin() as s:
+            await mark_channel_shared(
+                s, tenant_id=self.tenant.id, platform=self.platform, channel_id=channel,
+                source="platform",
+            )  # fmt: skip
 
 
 @pytest.fixture
 async def world(committing_sessionmaker: Sessions) -> World:
+    return await _world(committing_sessionmaker, "discord")
+
+
+@pytest.fixture(params=["discord", "slack"])
+async def any_world(committing_sessionmaker: Sessions, request: pytest.FixtureRequest) -> World:
+    return await _world(committing_sessionmaker, request.param)
+
+
+async def _world(sessions: Sessions, platform: str) -> World:
+    committing_sessionmaker = sessions
     async with committing_sessionmaker.begin() as s:
         tenant = await make_tenant(s)
         asker = await make_account(s, tenant=tenant)
         await make_platform_principal(
-            s, platform="discord", external_id="u1", tenant=tenant, account=asker
+            s, platform=platform, external_id="u1", tenant=tenant, account=asker
         )
         made = {
             key: await store.create_connection(
                 s, tenant_id=tenant.id, key=key, name=key, url=f"https://{key}.example.com/mcp",
-                sign_in="none", signed_server=None, added_by=asker.id if key == "mine" else None,
+                sign_in="person" if key == "mail" else "none", signed_server=None,
+                added_by=asker.id if key == "mine" else None,
             )
-            for key in ("mine", "all", "held")
+            for key in ("mine", "all", "named", "mail")
         }  # fmt: skip
-        await store.add_share(
-            s, tenant_id=tenant.id, connection_id=made["all"].id, audience="everyone",
-            state="approved", requested_by=None,
-        )  # fmt: skip
-        await store.give_agent(
-            s, tenant_id=tenant.id, connection_id=made["held"].id, agent_id=AGENT, name="held",
-            given_by=None,
-        )  # fmt: skip
-    world = World(committing_sessionmaker, tenant, asker)
+        for key in ("all", "named", "mail"):
+            await store.add_share(
+                s, tenant_id=tenant.id, connection_id=made[key].id, state="approved",
+                audience="person" if key == "named" else "everyone", requested_by=None,
+                person_id=asker.id if key == "named" else None,
+            )  # fmt: skip
+    ids = {key: conn.id for key, conn in made.items()}
+    world = World(committing_sessionmaker, tenant, asker, ids, platform)
     await world.set("connections", "on")
     return world
 
@@ -292,140 +365,251 @@ def _says(use: AgentUse, key: str) -> str:
     return found.text
 
 
+def _open(use: AgentUse) -> bool:
+    """Whether the question is answered: `mine` needs it wherever it is asked."""
+    return "mine" in _keys(use)
+
+
+def _unreadable() -> Sessions:
+    """A database that cannot be read."""
+
+    def broken() -> AsyncSession:
+        raise RuntimeError("database")
+
+    return cast("Sessions", broken)
+
+
+async def _guest(world: World) -> None:
+    """The asker turns out to be of another organisation."""
+    async with world.sessions.begin() as s:
+        await mark_principal_foreign(s, account_id=world.asker.id)
+
+
 async def test_before_the_yes_every_name_gets_the_same_answer(world: World) -> None:
     use = await world.ready()
-    assert (_keys(use), use.note) == (["held"], rule.ASK_FIRST), "what was given needs no yes"
-    assert {_says(use, key) for key in ("mine", "all", "nothing")} == {rule.ASK_FIRST}
+    assert (_keys(use), use.note) == (["all", "named"], rule.ASK_FIRST), "these need no yes"
+    assert {_says(use, key) for key in ("mine", "mail", "nothing")} == {rule.ASK_FIRST}
     await world.allow()
     use = await world.ready()
-    assert (_keys(use), use.note) == (["all", "held", "mine"], None)
+    assert (_keys(use), use.note) == (["all", "mail", "mine", "named"], None)
+    assert {r.handle for r in use.usable} == set(_keys(use)), "each goes by its key"
     assert _says(use, "nothing") == rule.UNKNOWN
 
 
-async def test_a_room_never_names_what_only_the_person_has(world: World) -> None:
-    """Claim 6: the list, its note and a guess by name say nothing about `mine`."""
+async def test_a_member_s_agent_asks_before_it_uses_what_its_writer_does_not_have(
+    world: World,
+) -> None:
+    writer = await _own(world, "owner", Role.USER)
+    assert _keys(await world.ready()) == ["all"], "its owner could not read `named` themselves"
+    async with world.sessions.begin() as s:
+        await store.add_share(
+            s, tenant_id=world.tenant.id, connection_id=world.ids["named"], audience="person",
+            person_id=writer, state="approved", requested_by=None,
+        )  # fmt: skip
+    assert _keys(await world.ready()) == ["all", "named"]
+
+
+async def test_a_guest_of_another_organisation_gets_nothing_shared_with_everyone(
+    any_world: World,
+) -> None:
+    """Claim 2 in chat: what is shared with everyone here is the team's, not a guest's."""
+    world = any_world
+    await world.allow()
+    assert "all" in _keys(await world.ready()), "the team asks"
+    await _guest(world)
+    use = await world.ready()
+    assert _keys(use) == ["mine", "named"], "their own and what names them, not the team's"
+    assert _says(use, "all") == rule.UNKNOWN, "nor is its name known to them"
+
+
+async def test_a_room_never_names_what_only_the_person_has(any_world: World) -> None:
+    """Claim 7: the list, its note and a guess by name say nothing about `mine`. A shared
+    channel (a Slack Connect channel on Slack) is read by outsiders."""
+    world = any_world
     await world.allow()
     use = await world.ready(world.turn(ROOM))
-    assert (_keys(use), use.note) == (["all", "held"], rule.ROOM_NOTE)
+    assert (_keys(use), use.note) == (["all", "mail"], rule.ROOM_NOTE)
     assert _says(use, "mine") == _says(use, "nothing") == rule.PRIVATE_ONLY
     assert "mine" not in repr(use), "nor does a log line of it"
-    async with world.sessions.begin() as s:
-        await mark_channel_shared(
-            s, tenant_id=world.tenant.id, platform="discord", channel_id="100", source="platform"
-        )
+    await world.outsiders_read()
     use = await world.ready(world.turn(ROOM))
     assert (_keys(use), use.note) == ([], rule.OUTSIDERS), "people from outside read it"
+    await world.outside("all", "mine")
+    use = await world.ready(world.turn(ROOM))
+    assert _keys(use) == ["all"], "the switch opens what everyone has, and only that"
+    assert _says(use, "mine") == _says(use, "nothing") == rule.OUTSIDERS
+    use = await world.ready(world.turn(DM))
+    assert use.note is None and "mine" in _keys(use), "a direct message is private"
 
 
 async def test_a_room_that_cannot_be_read_is_not_open(world: World) -> None:
-    """Claim 8: mode On with no room facts. Only what the agent was given runs."""
+    """Mode On with no room facts: only what has the switch on runs."""
     await world.allow()
+    await world.allow("mine")
     await world.set("audience_hold", "on")
     use = await world.ready(world.turn(ROOM))
-    assert (_keys(use), use.note) == (["held"], rule.TRY_AGAIN)
+    assert (_keys(use), use.note) == ([], rule.TRY_AGAIN)
     assert _says(use, "all") == rule.TRY_AGAIN
+    await world.outside("all", "mine")
+    assert _keys(await world.ready(world.turn(ROOM))) == ["all"]
 
 
-async def test_with_nobody_asking_only_given_connections_run(world: World) -> None:
-    """Claim 1: a routine never uses its owner's connections, with On or an old yes."""
+async def test_a_run_uses_its_owner_s_only_with_a_standing_yes(world: World) -> None:
+    """What needs no question runs in it. On and a yes given in a conversation never count."""
     await world.allow()
+    await world.allow("mine")
     await world.set("agent_connections", "on")
-    use = await world.ready(world.turn(ROOM, asked=False))
-    assert (_keys(use), use.note) == (["held"], rule.NOBODY)
+    run = world.run(task=("routine", "r1"))
+    use = await world.ready(run)
+    assert (_keys(use), use.note) == (["all", "named"], rule.IN_A_RUN)
+    assert _says(use, "mine") == _says(use, "nothing") == rule.IN_A_RUN
+    task = run.standing[0]
+    assert task is not None and task.kind == "routine"
+    await world.allow("mine", place=task)
+    assert _keys(await world.ready(run)) == ["all", "mine", "named"]
+    assert not _open(await world.ready(replace(run, task=("routine", "r2")))), "another routine"
+    assert not _open(await world.ready(replace(run, task=("watch", "r1")))), "nor a watch"
 
 
-async def _give(world: World, key: str, name: str, **more: Any) -> uuid.UUID:
-    """One more connection the agent was given, which it calls `name`."""
-    given_by = more.pop("given_by", None)
-    values = {"sign_in": "none", "url": f"https://{key}.example.com/mcp"} | more
-    async with world.sessions.begin() as s:
-        conn = await store.create_connection(
-            s, tenant_id=world.tenant.id, key=key, name=key, signed_server=None, added_by=None,
-            **values,
-        )  # fmt: skip
-        await store.give_agent(
-            s, tenant_id=world.tenant.id, connection_id=conn.id, agent_id=AGENT, name=name,
-            given_by=given_by,
-        )  # fmt: skip
-    return conn.id
+async def test_with_nobody_known_nothing_runs(world: World) -> None:
+    await world.allow()
+    nobody = AgentTurn(replace(world.run().place, person=None), AGENT)
+    use = await world.ready(nobody)
+    assert (_keys(use), use.note) == ([], rule.NOBODY), "not even what everyone has"
 
 
-async def test_a_given_own_sign_in_is_only_that_of_who_the_turn_runs_for(world: World) -> None:
-    """A person's yes is for one agent and themselves; another's never stands in."""
-    mail = await _give(world, "mail", "mail", sign_in="person")
-
-    async def signer(turn: AgentTurn) -> uuid.UUID | None:
-        found = (await world.ready(turn)).find("mail")
-        assert isinstance(found, Reach), "listed, so that the agent can say to sign in"
-        return found.signer and found.signer.account_id
-
-    async def yes(agent_id: str, account_id: uuid.UUID) -> None:
-        async with world.sessions.begin() as s:
-            await agent_people.allow(
-                s, tenant_id=world.tenant.id, connection_id=mail, agent_id=agent_id,
-                account_id=account_id,
-            )  # fmt: skip
-
+async def test_a_yes_for_one_connection_in_one_conversation_opens_nothing_else(
+    world: World,
+) -> None:
+    """Claim 3: not another connection, thread, person, agent or day; nor `mail`, which
+    needs only the question."""
+    await world.allow("mine")
+    here = world.turn(ROOM)
+    assert _keys(await world.ready(here)) == ["all", "mine"], "it is the press, too"
+    assert _keys(await world.ready()) == ["all", "mine", "named"]
+    assert not _open(await world.ready(replace(here, conversation="other")))
+    assert not _open(await world.ready(replace(here, agent_id="agent_other")))
     async with world.sessions.begin() as s:
         other = await make_account(s, tenant=world.tenant)
-    await yes(AGENT, other.id)
-    await yes("agent_other", world.asker.id)
-    assert await signer(world.turn(ROOM)) is None, "a yes of someone else, or to another agent"
-    await yes(AGENT, world.asker.id)
-    assert await signer(world.turn(ROOM)) == world.asker.id
-    assert await signer(world.turn(ROOM, asked=False)) == world.asker.id, "a routine's owner"
-    assert await signer(replace(world.turn(ROOM), signer=None)) is None, "a shared hosted thread"
-    async with world.sessions.begin() as s:
-        await store.ungive_agent(s, tenant_id=world.tenant.id, connection_id=mail, agent_id=AGENT)
-        await store.give_agent(
-            s, tenant_id=world.tenant.id, connection_id=mail, agent_id=AGENT, name="mail",
-            given_by=None,
+        await make_platform_principal(
+            s, platform="discord", external_id="u9", tenant=world.tenant, account=other
+        )
+        await store.add_share(
+            s, tenant_id=world.tenant.id, connection_id=world.ids["mine"], audience="person",
+            person_id=other.id, state="approved", requested_by=None,
         )  # fmt: skip
-    assert await signer(world.turn(ROOM)) is None, "taking it back ended every yes"
+    person = replace(world.person, account_id=other.id, platform_user_id="u9")
+    theirs = replace(here, place=replace(here.place, person=other.id), person=person)
+    assert not _open(await world.ready(theirs)), "another person in the same thread"
+    tomorrow = datetime.now(UTC) + timedelta(hours=25)
+    use = await rule.agent_use(world.sessions, make_settings(), here, now=tomorrow)
+    assert isinstance(use, AgentUse) and not _open(use)
 
 
-async def test_who_gave_a_connection_tries_it_only_in_a_turn_they_began(world: World) -> None:
-    await _give(world, "wiki", "wiki", given_by=world.asker.id)
-
-    async def tester(turn: AgentTurn, name: str = "wiki") -> bool:
-        found = (await world.ready(turn)).find(name)
-        assert isinstance(found, Reach)
-        return found.tester
-
-    assert await tester(world.turn())
-    assert not await tester(world.turn(), "held"), "someone else gave this one"
-    assert not await tester(world.turn(own=False)), "a hand-off or a page's question"
-    assert not await tester(world.turn(asked=False)), "their own routine"
+async def _sign_in(world: World, at: datetime) -> None:
+    async with world.sessions.begin() as s:
+        await connector_tokens.upsert_connector_token(
+            s, tenant_id=world.tenant.id, account_id=world.asker.id, agent_id=world.ids["mail"],
+            server_url="https://mail.example.com/mcp", access_token_encrypted=b"t",
+            refresh_token_encrypted=None, token_endpoint="https://auth.example.com/token",
+            client_id="client", client_secret_encrypted=None, token_endpoint_auth_method="none",
+            scope=None, resource=None, expires_at=None, refresh_owner="daimon", now=at,
+        )  # fmt: skip
 
 
-async def test_the_agent_s_name_for_a_server_is_its_handle(world: World) -> None:
-    """Also where two have one address, and where the person has another by that name."""
-    await _give(world, "tracker-a", "tracker", url="https://tracker.example.com/mcp")
-    await _give(world, "tracker-b", "mine", url="https://tracker.example.com/mcp")
+async def test_a_channel_yes_covers_that_channel_and_its_threads_alone(world: World) -> None:
+    """Claim 3: also where outsiders read, there only with the switch, and never an account
+    its person signed in to after it."""
+    channel = world.turn(ROOM).channel
+    assert channel is not None
+    await world.allow("mine", "named", "mail", place=channel)
+    everywhere = ["all", "mine", "named"]
+    assert _keys(await world.ready(world.turn(ROOM))) == everywhere, "`mail` has no sign-in yet"
+    thread = replace(ROOM, thread_id="t9")
+    assert _keys(await world.ready(world.turn(thread, conversation="t9"))) == everywhere
+    assert _keys(await world.ready(world.run(ROOM))) == everywhere, "their routine posts there"
+    assert _keys(await world.ready(world.turn(replace(ROOM, room_id="200")))) == ["all"]
+    assert not _open(await world.ready(world.turn(DM)))
+    in_a_page = world.turn(ROOM, own=False, conversation="", common=True, page="open")
+    from_a_tool = replace(world.run(ROOM), place=replace(world.run(ROOM).place, entry="handle"))
+    assert not _open(await world.ready(in_a_page))
+    assert not _open(await world.ready(from_a_tool))
+
+    await _sign_in(world, datetime.now(UTC) - timedelta(days=1))
+    assert "mail" in _keys(await world.ready(world.turn(ROOM))), "signed in before the yes"
+    async with world.sessions.begin() as s:
+        await connector_tokens.delete_connector_tokens_for_agent(s, agent_id=world.ids["mail"])
+    await _sign_in(world, datetime.now(UTC) + timedelta(minutes=1))
+    assert "mail" not in _keys(await world.ready(world.turn(ROOM))), "and after it"
+
+    await world.outsiders_read()
+    assert _keys(await world.ready(world.turn(ROOM))) == []
+    await world.outside("mine")
+    assert _keys(await world.ready(world.turn(ROOM))) == ["mine"]
+
+
+async def test_a_yes_with_no_person_serves_only_who_asks_there_from_outside(world: World) -> None:
+    """Claim 1's one exception: only in its channel, through its agent, with the switch on."""
+    channel = world.turn(ROOM).channel
+    assert channel is not None
+    await world.outside("mine", "mail")
+    await world.allow("mine", "mail", place=replace(channel, account_id=None))
+    await world.outsiders_read()
+    await world.outsiders_read("200")
+    asker = AgentTurn(replace(world.turn(ROOM).place, person=None), AGENT, person=None, asked=True)
+    assert _keys(await world.ready(asker)) == ["mine"], "never one that uses an own account"
+    assert _keys(await world.ready(world.turn(ROOM))) == [], "a team member needs their own yes"
+    for change in (
+        {"asked": False},
+        {"agent_id": "agent_other"},
+        {"place": replace(asker.place, room_id="200")},
+        {"place": replace(asker.place, entry="handle")},
+        {"page": "outsiders", "common": True, "place": replace(asker.place, entry="handle")},
+    ):
+        assert _keys(await world.ready(replace(asker, **change))) == [], change
+    await _guest(world)
+    assert _keys(await world.ready(world.turn(ROOM, own=False))) == ["mine"], "a guest"
+    await world.outside("mine", on=False)
+    assert _keys(await world.ready(asker)) == []
+
+
+async def test_a_thread_people_share_never_uses_anyone_s_own_account(world: World) -> None:
+    """Claim 9: the next person goes on in the same session, so no day's yes counts either."""
     await world.allow()
-    use = await world.ready()
-    assert {r.handle: r.connection.key for r in use.usable} == {
-        "held": "held", "tracker": "tracker-a", "mine": "tracker-b", "mine-yours": "mine",
-        "all": "all",
-    }  # fmt: skip
+    await world.set("agent_connections", "on")
+    shared = world.turn(ROOM, own=False, conversation="", common=True)
+    use = await world.ready(shared)
+    assert (_keys(use), use.note) == (["all"], rule.YOUR_OWN)
+    channel = shared.channel
+    assert channel is not None
+    await _sign_in(world, datetime.now(UTC) - timedelta(days=1))
+    await world.allow("mail", "mine", place=channel)
+    assert _keys(await world.ready(shared)) == ["all", "mine"]
 
 
-async def test_outside_lets_a_given_connection_run_where_outsiders_read(world: World) -> None:
-    ids = {"tenant_id": world.tenant.id, "agent_id": AGENT}
-    wiki = await _give(world, "wiki", "wiki")
-    held = replace(world.turn(replace(ROOM, held="100")), person=None, own=False)
-    for outside, listed in ((True, ["wiki"]), (False, [])):
-        async with world.sessions.begin() as s:
-            await store.set_agent_outside(s, **ids, connection_id=wiki, outside=outside)
-        use = await world.ready(held)
-        assert _keys(use) == listed, "and never the one no admin allowed"
-        assert use.note == (rule.OUTSIDE_ONLY if outside else rule.OUTSIDERS)
+async def test_a_page_uses_only_what_everyone_who_opens_it_has(world: World) -> None:
+    """Claim 9: also for its publisher, whose yes and account never count there."""
+    await world.allow()
+    await world.allow("mine", "mail")
+    await world.set("agent_connections", "on")
+
+    def asks(page: RoomKind) -> AgentTurn:
+        return world.turn(own=False, conversation="", common=True, page=page)
+
+    assert _keys(await world.ready(asks("open"))) == ["all"], "a page for the team"
+    assert _keys(await world.ready(asks("outsiders"))) == [], "one people outside can open"
+    await world.outside("all", "mine", "mail")
+    assert _keys(await world.ready(asks("outsiders"))) == ["all"]
+    await world.outside("all", on=False)
+    async with world.sessions.begin() as s:
+        await make_web_person(s, tenant=world.tenant, account=world.asker)
+        await s.execute(update(WebPerson).values(kind="visitor"))
+    use = await world.ready(asks("open"))
+    assert (_keys(use), use.note) == ([], rule.OUTSIDERS), "a visitor asks"
 
 
-async def test_blocked_or_off_or_unreadable_uses_nothing(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Claim 10: also what the agent was given. A yes does not outlive the block."""
+async def test_blocked_or_off_or_unreadable_uses_nothing(world: World) -> None:
+    """Also what everyone has. A yes does not outlive the block."""
     await world.allow()
     await world.set("agent_connections", "off")
     assert await world.use() == Refused(rule.OFF)
@@ -433,12 +617,10 @@ async def test_blocked_or_off_or_unreadable_uses_nothing(
     assert (await world.ready()).note == rule.ASK_FIRST, "people are asked again"
     await world.set("connections", "off")
     assert await world.use() == Refused(rule.OFF)
-
-    async def broken(*_: object, **__: object) -> None:
-        raise RuntimeError("database")
-
-    monkeypatch.setattr(rule, "resolve_features", broken)
-    assert await world.use() == Refused(rule.UNCHECKED)
+    unread = await rule.agent_use(
+        _unreadable(), make_settings(), world.turn(), now=datetime.now(UTC)
+    )
+    assert unread == Refused(rule.UNCHECKED)
 
 
 async def _own(world: World, how: str, role: Role, *, web_admin: bool = False) -> uuid.UUID:
@@ -472,10 +654,10 @@ async def test_on_counts_only_while_every_owner_is_an_admin(
 ) -> None:
     """Claim 9: otherwise the agent asks first."""
     await world.set("agent_connections", "on")
-    assert (await world.ready()).allowed, "an agent with no owner is only admins' to change"
+    assert _open(await world.ready()), "an agent with no owner is only admins' to change"
     await _own(world, how, role, web_admin=web_admin)
     use = await world.ready()
-    assert (use.allowed, use.note) == ((True, None) if counts else (False, rule.ASK_FIRST))
+    assert (_open(use), use.note) == ((True, None) if counts else (False, rule.ASK_FIRST))
 
 
 async def test_on_acts_as_ask_first_in_a_turn_another_agent_s_text_began(world: World) -> None:
@@ -484,7 +666,7 @@ async def test_on_acts_as_ask_first_in_a_turn_another_agent_s_text_began(world: 
     handed = world.turn(own=False)
     assert (await world.ready(handed)).note == rule.ASK_FIRST
     await world.allow()
-    assert (await world.ready(handed)).allowed
+    assert _open(await world.ready(handed))
 
 
 @pytest.mark.parametrize("how", ["owner", "co-owner"])
@@ -496,15 +678,63 @@ async def test_on_set_for_a_members_agent_never_counts_for_their_going(
     who = await _own(world, how, Role.USER)
     async with world.sessions.begin() as s:
         await forget_left(s, tenant_id=world.tenant.id, platform="discord", user_ids=["u2"])
-    assert not (await world.ready()).allowed, "who left is its owner still, and no admin"
+    assert not _open(await world.ready()), "who left is its owner still, and no admin"
     await purge_account(sm=world.sessions, account_id=who, doors=(), confirmation=None)
     use = await world.ready()
-    assert (use.allowed, use.note) == (False, rule.ASK_FIRST)
+    assert (_open(use), use.note) == (False, rule.ASK_FIRST)
 
 
-async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(
-    world: World, monkeypatch: pytest.MonkeyPatch
+async def test_an_owner_whose_account_is_gone_leaves_an_agent_that_asks_until_an_admin_names_one(
+    world: World,
 ) -> None:
+    """Claim 9: no owner yet is not "no owner at all". The row stays with no account, On does
+    not count, every reader sees no owner, and an admin gives it a new one or none."""
+    gone = await _own(world, "owner", Role.ADMIN)
+    await world.set("agent_connections", "on")
+    assert _open(await world.ready()), "its owner is an admin"
+    await purge_account(sm=world.sessions, account_id=gone, doors=(), confirmation=None)
+    await world.set("agent_connections", "on")
+    use = await world.ready()
+    assert (_open(use), use.note) == (False, rule.ASK_FIRST), "an admin has to name an owner"
+
+    async with world.sessions() as s:
+        ids = (world.tenant.id, world.agent_id)
+        assert await agent_owners.ownerless(s, *ids)
+        assert await agent_owners.owner_of(s, *ids) is None
+        assert await agent_owners.owners_of_many(s, ids[0], [ids[1]]) == {}
+        assert await agent_owners.owner_identities(s, ids[0], [ids[1]], platform="discord") == {}
+        assert await agent_owners.with_owners(s, ids[0], [ids[1]]) == {ids[1]}, "it has a row"
+        assert not await agent_owners.is_owner(s, *ids, world.asker.id)
+
+    async with world.sessions.begin() as s:
+        await set_role(s, world.asker.id, Role.ADMIN)
+        await agent_ownership.replace_agent_owners(
+            s, tenant_id=world.tenant.id, agent_id=world.agent_id, owner_account_id=world.asker.id,
+            co_owner_account_ids=[], by_account_id=world.asker.id,
+        )  # fmt: skip
+    assert _open(await world.ready()), "named an admin"
+    async with world.sessions() as s:
+        assert not await agent_owners.ownerless(s, world.tenant.id, world.agent_id)
+        assert await agent_owners.is_owner(s, world.tenant.id, world.agent_id, world.asker.id)
+
+
+async def test_an_admin_who_names_no_owner_returns_the_agent_to_the_admins(world: World) -> None:
+    gone = await _own(world, "owner", Role.USER)
+    await purge_account(sm=world.sessions, account_id=gone, doors=(), confirmation=None)
+    await world.set("agent_connections", "on")
+    assert not _open(await world.ready())
+    async with world.sessions.begin() as s:
+        changed = await agent_ownership.replace_agent_owners(
+            s, tenant_id=world.tenant.id, agent_id=world.agent_id, owner_account_id=None,
+            co_owner_account_ids=[], by_account_id=None,
+        )  # fmt: skip
+    assert changed
+    async with world.sessions() as s:
+        assert not await agent_owners.ownerless(s, world.tenant.id, world.agent_id)
+    assert _open(await world.ready()), "no row at all is the admins' own"
+
+
+async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(world: World) -> None:
     """Claim 9, at the next use, whatever the owner is."""
     await world.set("agent_connections", "on")
     async with world.sessions.begin() as s:
@@ -513,15 +743,153 @@ async def test_on_ends_when_a_co_owner_stops_being_an_admin_or_cannot_be_read(
         )
         await set_role(s, world.asker.id, Role.ADMIN)
     co_owner = await _own(world, "co-owner", Role.ADMIN)
-    assert (await world.ready()).allowed
+    assert _open(await world.ready())
     async with world.sessions.begin() as s:
         await set_role(s, co_owner, Role.USER)
-    assert not (await world.ready()).allowed, "demoted"
-
-    async def broken(*_: object, **__: object) -> None:
-        raise RuntimeError("database")
+    assert not _open(await world.ready()), "demoted"
 
     async with world.sessions.begin() as s:
         await set_role(s, co_owner, Role.ADMIN)
-    monkeypatch.setattr(rule, "role_of_account", broken)
-    assert (await world.ready()).note == rule.ASK_FIRST, "unreadable"
+    ids = {"tenant_id": world.tenant.id, "agent_id": AGENT}
+    assert await rule.member_owners(world.sessions, **ids) == frozenset()
+    assert await rule.member_owners(_unreadable(), **ids) is None, "nobody can say, so it asks"
+
+
+async def test_an_owner_with_two_logins_on_the_platform_still_ends_on(world: World) -> None:
+    """Their going ends On for their agents, however many logins they had."""
+    who = await _own(world, "owner", Role.ADMIN)
+    async with world.sessions.begin() as s:
+        account = await get_account(s, who)
+        assert account is not None
+        await make_platform_principal(
+            s, platform="discord", external_id="u3", tenant=world.tenant, account=account
+        )
+    await world.set("agent_connections", "on")
+    assert _open(await world.ready())
+    async with world.sessions.begin() as s:
+        await rule.end_on_for_owner(s, account_id=who)
+    assert not _open(await world.ready()), "On was cleared, so the agent asks first"
+
+
+SETTING = "dm:setting"
+
+
+async def _timer_turn(world: World, *, own_turn: bool, running_in: str = "dm:fresh") -> AgentTurn:
+    """The turn of a timer that was set in the thread `SETTING` and runs in a new scope."""
+    now = datetime.now(UTC)
+    async with world.sessions.begin() as s:
+        made = await create_origin(
+            s, tenant_id=world.tenant.id, account_id=world.asker.id, platform=world.platform,
+            parent_channel_id=running_in, thread_id=running_in, responder_ma_agent_id=AGENT,
+            responder_name="Analyst", configuration_target_ma_agent_id=None,
+            configuration_target_name=None, role=Role.USER, expires_at=now + timedelta(days=1),
+            now=now, sender_foreign=False, shared_channel=False, attended=False,
+        )  # fmt: skip
+        row = await make_task_continuation(
+            s, tenant_id=world.tenant.id, platform=world.platform, parent_channel_id=SETTING,
+            thread_id=SETTING, requester_account_id=world.asker.id,
+            requester_external_user_id="u1", target_ma_agent_id=AGENT, target_name="Analyst",
+            reason="timer", idempotency_key=uuid.uuid4(),
+        )  # fmt: skip
+        await s.execute(
+            update(TaskContinuation)
+            .where(TaskContinuation.id == row.id)
+            .values(
+                status="claimed",
+                lease_owner=made.id.hex,
+                started_at=now,
+                lease_expires_at=now + timedelta(minutes=5),
+                own_turn=own_turn,
+            )
+        )
+        place = of_turn(made, person=world.asker.id, asker_user_id=None, held=None)
+        return await rule.turn_of(s, made, place, now=now)
+
+
+async def test_a_timer_keeps_the_yes_of_the_turn_that_set_it(world: World) -> None:
+    """Claim 3: a timer runs in a new scope, and still has the yes of the conversation that set
+    it, but only if its person set it in a turn of their own."""
+    await world.set("agent_connections", "on")
+    setting = world.turn(conversation=SETTING).consent
+    assert setting is not None
+    await world.allow("mine", place=setting)
+    kept = await _timer_turn(world, own_turn=True)
+    assert _open(await world.ready(kept)), "the yes of the turn that set it"
+    handed_over = await _timer_turn(world, own_turn=False)
+    assert not _open(await world.ready(handed_over)), "a task another agent handed over"
+
+
+async def _report_turn(
+    world: World, *, owner: Any = None, agent: str = AGENT, reason: str = "watch_report"
+) -> tuple[AgentTurn, uuid.UUID]:
+    """The turn that reports what a watch found, run by nobody's message, and the watch's id."""
+    now = datetime.now(UTC)
+    async with world.sessions.begin() as s:
+        watch = Watch(
+            tenant_id=world.tenant.id, owner_account_id=(owner or world.asker).id,
+            owner_external_id="u1", platform=world.platform, parent_channel_id="c1",
+            thread_id="t1", agent_id=agent, agent_name="Analyst", session_id="sesn_t1",
+            instructions="watch", producer=f"p-{uuid.uuid4()}", page_id=uuid.uuid4(),
+            status="active", expires_at=now + timedelta(days=7),
+        )  # fmt: skip
+        s.add(watch)
+        await s.flush()
+        made = await create_origin(
+            s, tenant_id=world.tenant.id, account_id=world.asker.id, platform=world.platform,
+            parent_channel_id="dm:report", thread_id="dm:report", responder_ma_agent_id=AGENT,
+            responder_name="Analyst", configuration_target_ma_agent_id=None,
+            configuration_target_name=None, role=Role.USER, expires_at=now + timedelta(days=1),
+            now=now, sender_foreign=False, shared_channel=False, attended=False,
+        )  # fmt: skip
+        key = uuid.uuid4()
+        row = await make_task_continuation(
+            s, tenant_id=world.tenant.id, platform=world.platform, parent_channel_id="c1",
+            thread_id="t1", requester_account_id=world.asker.id, requester_external_user_id="u1",
+            target_ma_agent_id=AGENT, target_name="Analyst", reason=reason, idempotency_key=key,
+        )  # fmt: skip
+        await s.execute(
+            update(TaskContinuation)
+            .where(TaskContinuation.id == row.id)
+            .values(
+                status="claimed", lease_owner=made.id.hex, started_at=now,
+                lease_expires_at=now + timedelta(minutes=5),
+            )
+        )  # fmt: skip
+        s.add(WatchFiring(wake_key=key, watch_id=watch.id, revision=1, generation=1))
+        await s.flush()
+        place = of_turn(made, person=world.asker.id, asker_user_id=None, held=None)
+        return await rule.turn_of(s, made, place, now=now), watch.id
+
+
+async def test_a_watch_report_has_its_owner_s_yes_for_the_watch_and_nothing_more(
+    world: World,
+) -> None:
+    """Claim 3: the turn that reports a watch's finding runs for the watch's owner, and only a
+    yes they gave this watch counts: not another connection, another watch or another person's."""
+    await world.set("agent_connections", "on")
+    turn, watch_id = await _report_turn(world)
+    assert turn.task == ("watch", str(watch_id))
+    assert turn.person is not None and turn.person.account_id == world.asker.id
+    assert not (turn.conversation or turn.own or turn.asked)
+    assert _keys(await world.ready(turn)) == ["all", "named"], "what is shared, before a yes"
+
+    key = turn.standing[0]
+    assert key is not None
+    await world.allow("mine", place=key)
+    assert _keys(await world.ready(turn)) == ["all", "mine", "named"], "the one it was given"
+
+    other_turn, _ = await _report_turn(world)
+    assert other_turn.task != turn.task
+    assert not _open(await world.ready(other_turn)), "another watch has its own"
+
+
+async def test_only_the_watch_of_the_turn_s_person_and_agent_gives_a_task(world: World) -> None:
+    async with world.sessions.begin() as s:
+        other = await make_account(s, tenant=world.tenant)
+    for kwargs in (
+        {"owner": other},
+        {"agent": "agent_other"},
+        {"reason": "timer"},
+    ):
+        turn, _ = await _report_turn(world, **kwargs)
+        assert turn.task is None, kwargs

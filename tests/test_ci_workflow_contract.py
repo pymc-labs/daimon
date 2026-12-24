@@ -1398,3 +1398,28 @@ def test_anti_pattern_lint_finds_a_new_app_test_folder(tmp_path: Path) -> None:
     )
     assert result.returncode == 1, result.stdout
     assert "apps/x/tests/test_shape.py:1:" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("title", "accepted"),
+    [
+        ("fix: keep the reply", True),
+        ("feat(core)!: drop it", True),
+        ("chore: bump the vendor-sdks group with 5 updates", True),
+        ("Enforce room access", False),
+        ("feature: add it", False),
+        ("fix(core: add it", False),
+        ("fix: ", False),
+        ("plain\nfix: second line", False),
+        ('"; exit 0; #', False),
+    ],
+)
+def test_the_title_check_accepts_only_conventional_commits(title: str, accepted: bool) -> None:
+    [step] = _workflow("pr-title.yml")["jobs"]["pr-title"]["steps"]
+    # The title reaches the script only as a variable, so it can never run as code.
+    assert step["env"] == {"TITLE": "${{ github.event.pull_request.title }}"}
+    assert "${{" not in step["run"]
+    ran = subprocess.run(
+        ["bash", "-e", "-c", step["run"]], env={"TITLE": title}, capture_output=True, text=True
+    )
+    assert (ran.returncode == 0) is accepted, ran.stdout

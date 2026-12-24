@@ -1,0 +1,1 @@
+- **Links in Discord tables.** Answers with tables include clickable links alongside the table image.

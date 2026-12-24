@@ -2,12 +2,26 @@
   "description": [
     "Ask the person to let you use their own connections in this conversation, then show",
     "them. They answer on a card, and their yes lasts a day at most. Call it when a tool",
-    "says to ask first and the request needs one; each change still asks them."
+    "says to ask first and the request needs one; a tool that asks first still asks each",
+    "time.",
+    "",
+    "To let one of their routines use one connection, send both: `routine` is its name and",
+    "`connection` the connection's name. Their yes then stands for that routine until they",
+    "stop it. A routine that runs with nobody there cannot ask, so call this right after you",
+    "made a routine that needs one of their connections."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
+      "connection": {
+        "default": "",
+        "type": "string"
+      },
       "origin_context_id": {
+        "type": "string"
+      },
+      "routine": {
+        "default": "",
         "type": "string"
       }
     },

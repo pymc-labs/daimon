@@ -10,7 +10,6 @@ import pytest
 from daimon.core._models import Tenant
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
-from daimon.core.stores import connection_agent_people as agent_people
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ConnectionTaken, ToolNote
@@ -96,46 +95,34 @@ async def test_a_new_wording_waits_and_a_known_one_keeps_its_decision(
     def note(name: str, digest: str) -> ToolNote:
         return ToolNote(name, digest, "read", {"description": name})
 
-    def of(tools: list[store.ConnectionToolRow], name: str) -> dict[str, tuple[str, str | None]]:
-        return {t.digest: (t.state, t.kind) for t in tools if t.name == name}
+    def of(tools: list[store.ConnectionToolRow], name: str) -> dict[str, str | None]:
+        return {t.digest: t.level for t in tools if t.name == name}
 
     assert await store.note_tools(
         db_session, **ids, listed=[note("find", "a"), note("save", "a")]
     ) == ["find", "save"], "both are new"
     for name in ("find", "save"):
-        await store.set_tool(
-            db_session, **ids, name=name, state="approved", kind="change", by=admin.id, now=NOW
-        )
+        await store.set_tool(db_session, **ids, name=name, level="ask", by=admin.id, now=NOW)
     assert await store.note_tools(
         db_session, **ids, listed=[note("find", "a"), note("save", "b")]
     ) == ["save"], "only the new wording waits"
     assert await store.note_tools(db_session, **ids, listed=[note("save", "a")]) == []
     tools = await store.list_tools(db_session, **ids)
-    assert of(tools, "find") == {"a": ("approved", "change")}
-    assert of(tools, "save") == {"a": ("approved", "change"), "b": ("waiting", "change")}, (
-        "the approved wording stays; the new one takes the tool's kind"
-    )
+    assert of(tools, "find") == {"a": "ask"}
+    assert of(tools, "save") == {"a": "ask", "b": None}, "the decided wording stays"
 
-    await store.set_tool(
-        db_session, **ids, name="save", state="off", kind=None, by=admin.id, now=NOW
-    )
+    await store.set_tool(db_session, **ids, name="save", level="none", by=admin.id, now=NOW)
     assert await store.note_tools(db_session, **ids, listed=[note("save", "c")]) == []
-    assert set(of(await store.list_tools(db_session, **ids), "save").values()) == {("off", None)}, (
-        "off turns every wording off, and a new one arrives off"
+    assert set(of(await store.list_tools(db_session, **ids), "save").values()) == {"none"}, (
+        "no access holds for every wording, and a new one arrives with none"
     )
 
     for n in range(store.WORDINGS + 2):
         await store.note_tools(db_session, **ids, listed=[note("find", f"f{n}")])
     kept = of(await store.list_tools(db_session, **ids), "find")
-    assert len(kept) == store.WORDINGS and kept["a"] == ("approved", "change"), (
+    assert len(kept) == store.WORDINGS and kept["a"] == "ask", (
         "a tool keeps at most WORDINGS wordings, the waiting ones going first"
     )
-
-    with pytest.raises(Exception, match="ck_connection_tools_approved_kind"):
-        async with db_session.begin_nested():
-            await store.set_tool(
-                db_session, **ids, name="find", state="approved", kind=None, by=admin.id, now=NOW
-            )
 
 
 async def test_one_request_is_open_per_subject_and_decided_once(db_session: AsyncSession) -> None:
@@ -222,9 +209,9 @@ async def test_erasing_an_account_removes_what_names_it_and_keeps_the_workspace_
     open_one = await requests.open_request(
         db_session,
         tenant_id=tenant.id,
-        kind="changes",
+        kind="tools",
         connection_id=connection.id,
-        payload={"changes": "allowed"},
+        payload={"tools": {}},
         requester_platform_user_id="730000000000000021",
         **by_ana,
     )
@@ -314,21 +301,6 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         state="pending",
         requested_by=admin.id,
     )
-    await store.give_agent(
-        db_session,
-        tenant_id=tenant.id,
-        connection_id=connection.id,
-        agent_id="agent_1",
-        name="docs",
-        given_by=admin.id,
-    )
-    await agent_people.allow(
-        db_session,
-        tenant_id=tenant.id,
-        connection_id=connection.id,
-        agent_id="agent_1",
-        account_id=admin.id,
-    )
     await store.note_skills(
         db_session,
         tenant_id=tenant.id,
@@ -358,8 +330,6 @@ async def test_deleting_a_workspace_removes_its_connections(db_session: AsyncSes
         "connection_shares",
         "connection_tools",
         "connection_skills",
-        "connection_agents",
-        "connection_agent_people",
         "connection_requests",
         "connection_consents",
     ):

@@ -109,9 +109,7 @@ SWEPT: dict[str, object] = {
     "POST /api/channels/{channel_id}/threads/clear": {"thread_id": "t1", "kind": "progress_plans"},
     # Archiving clears every channel's pick of the environment; `SHARED_ENV` is picked by SEAL and OPEN.
     "DELETE /api/agents/environments/{environment_id}": None,
-    # Giving and taking a connection, and sharing an agent, change the agent's settings.
-    "POST /api/integrations/connections/{connection_id}/agents": {"agent_id": AGENT},
-    "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": None,
+    # Sharing an agent changes the agent's settings.
     "POST /api/agents/{agent_id}/shares": {"audience": "everyone"},
     "DELETE /api/agents/{agent_id}/shares/{share_id}": None,
 }
@@ -319,6 +317,9 @@ EXEMPT: dict[str, str] = {
         "workspace level: no channel and no agent (API tokens; MANAGE_INTEGRATIONS)"
     ),
     "POST /api/integrations/connections": _CONNECTION,
+    "POST /api/integrations/connections/asked/{request_id}": (
+        "the reader's own request, whose agent and channel the chat fixed when it asked"
+    ),
     "POST /api/integrations/connections/requests/{request_id}/decision": _CONNECTION,
     "PATCH /api/integrations/connections/{connection_id}": _CONNECTION,
     "DELETE /api/integrations/connections/{connection_id}": _CONNECTION,

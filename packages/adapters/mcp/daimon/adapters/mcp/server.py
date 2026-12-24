@@ -61,6 +61,7 @@ from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransfo
 from daimon.adapters.mcp.skill_files import build_skill_files_route
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.staged import mount_staged_routes, register_staged_tools
+from daimon.adapters.mcp.tool_titles import ToolTitles
 from daimon.adapters.mcp.tools import (
     agent_chat,
     agents,
@@ -160,6 +161,7 @@ from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.company_data_calls import CallLog
 from daimon.core.config import Settings, load_settings
+from daimon.core.connections import declared
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory, build_writer_engine
@@ -181,6 +183,7 @@ from daimon.core.ops_events import drain_ops_events
 from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 from daimon.core.workflows.agent_step import running_step_tools
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
@@ -525,6 +528,7 @@ def create_mcp_app(
                 if engine is not None
                 else nullcontext()
             ):
+                await declared.refresh(effective_sessionmaker, effective_settings.mcp_identity)
                 yield
         finally:
             mark_shutting_down()
@@ -580,6 +584,8 @@ def create_mcp_app(
             running_step=partial(running_step_tools, effective_sessionmaker),
         )
     )
+    # Last, so the search tools the transform above adds get theirs too.
+    mcp.add_transform(ToolTitles(DAIMON_TOOL_TITLES))
 
     # The file store is independent of Gemini: it backs upload_file (below)
     # and the three generation tools alike, so it is always constructed.
@@ -641,7 +647,9 @@ def create_mcp_app(
         ),
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
+    from daimon.adapters.mcp.middleware.isolated_tools import IsolationCheck
 
+    identity_middleware.attach_isolation_check(IsolationCheck(runtime))
     identity_middleware.attach_host_call_gate(
         HostCallGate(runtime, public_url=str(effective_settings.mcp.public_url or ""))
     )

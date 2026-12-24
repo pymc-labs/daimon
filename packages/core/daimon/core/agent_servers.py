@@ -1,9 +1,10 @@
-"""An agent's tool servers, wherever they are kept.
+"""The tool servers an agent works with, wherever they are kept.
 
 A server is in the agent's definition (Daimon's own, GitHub's and the operator's, plus those
-not yet moved) or is a connection given to the agent. Whatever shows, checks or calls "the
-agent's servers" reads `servers_of`; only provider sync, session building and the operator's
-own code read the definition's servers alone.
+not yet moved) or is a connection that the person the agent works for reaches. A page or list
+about the agent alone shows `definition_servers`; whatever works for a person asks `usable_by`
+with what they reach (`reached_by`, read once for many agents); a rule names any connection of
+the workspace (`server_url`).
 """
 
 from __future__ import annotations
@@ -11,10 +12,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from daimon.core.config import Settings
-from daimon.core.connections.model import tool_permission
+from daimon.core.connections import review
+from daimon.core.connections.access import Sessions, reachable
+from daimon.core.connections.people import person_of
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import (
     GITHUB_COPILOT_MCP_URL,
@@ -23,7 +27,7 @@ from daimon.core.mcp_server_url import (
     same_ascii_mcp_url,
 )
 from daimon.core.stores import connections as store
-from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
+from daimon.core.stores.connections import ConnectionRow
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
@@ -32,15 +36,17 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class AgentServer:
-    """One server of an agent, under the agent's name for it. `connection` is the connection it
-    was given, None for a server in its definition. `tools` says for each tool known by name
-    whether it is on, `others` whether the rest are."""
+    """One server, under the agent's name for it. `connection` is the connection of the person
+    it works for, None for a server in the agent's definition. `tools` says for each
+    tool known by name whether it is on, `others` whether the rest are. `listed` is each tool of
+    a connection that is on, as its server last listed it."""
 
     name: str
     address: str
     connection: ConnectionRow | None
     tools: Mapping[str, bool]
     others: bool
+    listed: tuple[review.Listed, ...] = ()
 
     def allows(self, tool: str) -> bool:
         return self.tools.get(tool, self.others)
@@ -74,64 +80,71 @@ def definition_servers(agent: BetaManagedAgentsAgent) -> list[AgentServer]:
         others = False
         if len(toolsets) == 1:
             others = bool(toolsets[0].default_config.enabled)
-            names = [config.name for config in toolsets[0].configs]
+            configs = toolsets[0].configs or ()
+            names = [config.name for config in configs]
             # A tool configured twice follows the default, as neither entry is the one meant.
             tools = {
                 config.name: bool(config.enabled)
-                for config in toolsets[0].configs
+                for config in configs
                 if names.count(config.name) == 1
             }
         found.append(AgentServer(str(server.name), str(server.url), None, tools, others))
     return found
 
 
-def _on(conn: ConnectionRow, rows: Sequence[ConnectionToolRow]) -> dict[str, bool]:
-    """The tools an admin let through, as `decide_call` finds them: none turned off, and a
-    change only where the connection takes changes."""
-    off = {row.name for row in rows if row.state == "off"}
-    return {
-        row.name: True
-        for row in rows
-        if row.state == "approved"
-        and row.kind is not None
-        and row.name not in off
-        and tool_permission(conn.changes, row.kind) != "disabled"
-    }
-
-
-async def given_servers(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
+async def reached_by(
+    sessions: Sessions, *, tenant_id: uuid.UUID, account_id: uuid.UUID | None
 ) -> list[AgentServer]:
-    """The connections given to an agent, paused ones too: the gate refuses those, in words."""
-    return [
-        AgentServer(
-            held.name,
-            conn.url,
-            conn,
-            _on(
+    """The connections the person reaches, under their keys, paused ones too, as the gate refuses
+    those in words. None for nobody. What may run in one turn is `agent_use`'s to say."""
+    async with sessions() as session:
+        person = await person_of(session, tenant_id, account_id)
+    if person is None:
+        return []
+    found: list[AgentServer] = []
+    for reach in await reachable(sessions, person, now=datetime.now(UTC)):
+        conn = reach.connection
+        async with sessions() as session:
+            rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+        on = review.usable(reach, rows)
+        found.append(
+            AgentServer(
+                reach.handle,
+                conn.url,
                 conn,
-                await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id),
-            ),
-            False,
+                {row.name: True for row in on},
+                False,
+                tuple(row.snapshot for row in on),
+            )
         )
-        for conn, held in store.answering(
-            await store.agent_connections(session, tenant_id=tenant_id, agent_id=agent_id)
-        )
-    ]
+    return found
 
 
-async def servers_of(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
-) -> list[AgentServer]:
-    """Every server of an agent: its definition's, then its given connections."""
-    given = await given_servers(session, tenant_id=tenant_id, agent_id=str(agent.id))
-    return [*definition_servers(agent), *given]
+def usable_by(agent: BetaManagedAgentsAgent, reached: Sequence[AgentServer]) -> list[AgentServer]:
+    """Every server the agent has for a person who reaches `reached`: its definition's, then
+    their connections. A name the definition uses means its server."""
+    own = definition_servers(agent)
+    names = {server.name for server in own}
+    return [*own, *(server for server in reached if server.name not in names)]
+
+
+async def server_url(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, name: str
+) -> str | None:
+    """The address a rule for `name` on this agent is about: the definition's server, else any
+    connection of the workspace by its key, whoever reaches it."""
+    for server in definition_servers(agent):
+        if server.name == name:
+            return server.address
+    conn = await store.get_connection_by_key(session, tenant_id=tenant_id, key=name)
+    return None if conn is None else conn.url
 
 
 __all__ = [
     "AgentServer",
     "definition_may_hold",
     "definition_servers",
-    "given_servers",
-    "servers_of",
+    "reached_by",
+    "server_url",
+    "usable_by",
 ]

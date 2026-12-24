@@ -296,11 +296,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
         )
         if not toolset.daimon_tools:
-            from daimon.core.host_memory import HOST_MEMORY_TOOLS
-
-            # An agent marked isolated has no Daimon tools, as Claude hides its server; its
-            # own memory stays, as Claude mounts the store (`SessionToolset`).
-            own = {f"daimon-mcp/{name}" for name in HOST_MEMORY_TOOLS}
+            # Of Daimon's tools an agent marked isolated has these alone (`SessionToolset`).
+            own = {f"daimon-mcp/{name}" for name in toolset.isolated_tools}
             for key in {*host_policy, "daimon-mcp/*"} - own:
                 if key.startswith("daimon-mcp/"):
                     host_policy[key] = "deny"
@@ -463,6 +460,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             answering_agent_id=request.admission.agent.id if agent_origin else None,
             host_builtins=host_builtins_allowed(),
             workflow_execution=current_workflow_step(),
+            isolated=not request.admission.toolset.daimon_tools,
         )
 
     async def abilities(session: ResourceRef, turn_id: str) -> ModelAbilities:

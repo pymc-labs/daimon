@@ -7,27 +7,42 @@ import dataclasses
 import uuid
 
 import pytest
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-from daimon.core.connections import agents, inbox, requests, views
-from daimon.core.connections.model import NOT_YOURS, Actor, Decided, Done, Refused, Waiting
-from daimon.core.connections.review import digest, note_listing
+from daimon.core.config import McpIdentitySettings
+from daimon.core.connections import inbox, keys, requests, views
+from daimon.core.connections.model import (
+    ADMIN_ONLY,
+    GONE,
+    KEYS_OFF,
+    Actor,
+    Decided,
+    Done,
+    Person,
+    Refused,
+    Waiting,
+)
+from daimon.core.connections.people import NO_SPACE_MEMBERS, SPACE_MEMBERS
+from daimon.core.connections.review import (
+    INSTRUCTIONS,
+    digest,
+    note_listing,
+    with_instructions,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
-from daimon.core.permissions import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens
-from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import (
     Audience,
     ConnectionRow,
     ConnectionToolRow,
+    Level,
     ShareRow,
     ToolNote,
 )
+from daimon.core.stores.security_audit import list_events
 from daimon.testing.factories import make_account, make_tenant
-from daimon.testing.ma_models import ma_agent
 from pydantic import JsonValue
 
 from .conftest import AGENT_ID, NOW, World
@@ -42,10 +57,10 @@ async def _add(world: World, actor: Actor, name: str = "Docs", url: str = URL) -
     return done.connection
 
 
-async def _tools(world: World, conn: ConnectionRow) -> dict[str, tuple[str, str | None]]:
+async def _tools(world: World, conn: ConnectionRow) -> dict[str, Level | None]:
     async with world.deps.sessions() as session:
         rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return {r.name: (r.state, r.kind) for r in rows}
+    return {r.name: r.level for r in rows}
 
 
 async def _note_tools(world: World, conn: ConnectionRow) -> None:
@@ -74,18 +89,53 @@ async def test_an_admins_share_applies_at_once_and_a_members_waits(world: World)
     assert shared.share.state == "approved", "an admin's own share needs no request"
 
 
-async def test_a_looser_changes_setting_waits_and_a_tighter_one_applies(world: World) -> None:
+@pytest.mark.parametrize("level", ["none", "ask", "full"])
+async def test_only_an_admin_sets_a_tool_s_level_whichever_way(world: World, level: Level) -> None:
     conn = await _add(world, world.member)
+    await _note_tools(world, conn)
+    before = {"look": "full", "edit": "ask"}
+    done = await requests.review(world.deps, world.admin, conn.id, tools=before)
+    assert done == Done("Saved.") and await _tools(world, conn) == before
 
-    looser = await requests.set_changes(world.deps, world.member, conn.id, "ask")
-    assert isinstance(looser, Waiting) and looser.request.payload == {"changes": "ask"}
-    assert (await _stored(world, conn)).changes == "reads", "nothing changed while it waits"
+    refused = await requests.review(world.deps, world.member, conn.id, tools={"edit": level})
+    assert refused == Refused(ADMIN_ONLY), "who added it may not, not even to tighten it"
+    assert await _tools(world, conn) == before
 
-    assert isinstance(await requests.set_changes(world.deps, world.admin, conn.id, "allowed"), Done)
-    assert (await _stored(world, conn)).changes == "allowed"
+    both = {"look": level, "edit": level}
+    assert isinstance(await requests.review(world.deps, world.admin, conn.id, tools=both), Done)
+    assert await _tools(world, conn) == both
 
-    assert isinstance(await requests.set_changes(world.deps, world.member, conn.id, "reads"), Done)
-    assert (await _stored(world, conn)).changes == "reads", "tighter applies at once, for the adder"
+
+async def test_admins_review_and_share_a_connection_nobody_added(world: World) -> None:
+    async with world.deps.sessions.begin() as session:
+        conn = await store.create_connection(
+            session, tenant_id=world.tenant_id, key="k" * 63, name="Docs", url=URL, sign_in="none",
+            signed_server=None, added_by=None,
+        )  # fmt: skip
+    await _note_tools(world, conn)
+    both = {"look": "full", "edit": "ask"}
+
+    member = await requests.review(world.deps, world.member, conn.id, tools=both)
+    assert member == Refused(ADMIN_ONLY)
+    assert isinstance(await requests.review(world.deps, world.admin, conn.id, tools=both), Done)
+    shared = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(shared, Done) and await _tools(world, conn) == both
+
+
+async def test_a_long_name_makes_a_key_that_fits_also_when_it_is_taken(world: World) -> None:
+    first, second = [await _add(world, world.member, "a" * 80) for _ in range(2)]
+    assert (first.key, second.key) == ("a" * 58, "a" * 58 + "-2")
+
+
+async def test_a_review_is_all_or_nothing_and_gives_instructions_no_ask(world: World) -> None:
+    conn = await _add(world, world.member)
+    async with world.deps.sessions.begin() as session:
+        await note_listing(session, conn, with_instructions([{"name": "look"}], "Be kind."))
+    waits = {"look": None, INSTRUCTIONS: None}
+
+    for tools in ({"look": "full", "gone": "full"}, {"look": "full", INSTRUCTIONS: "ask"}):
+        refused = await requests.review(world.deps, world.admin, conn.id, tools=tools)  # type: ignore[arg-type]
+        assert isinstance(refused, Refused) and await _tools(world, conn) == waits, tools
 
 
 async def _stored(world: World, conn: ConnectionRow) -> ConnectionRow:
@@ -95,7 +145,7 @@ async def _stored(world: World, conn: ConnectionRow) -> ConnectionRow:
     return found
 
 
-async def test_the_first_approved_share_applies_tool_kinds_and_the_skills_mode(
+async def test_the_first_approved_share_applies_tool_levels_and_the_skills_mode(
     world: World,
 ) -> None:
     conn = await _add(world, world.member)
@@ -113,11 +163,9 @@ async def test_the_first_approved_share_applies_tool_kinds_and_the_skills_mode(
     decided = [r for r in (first, second) if isinstance(r, Decided)]
     assert len(decided) == 1, "two admins pressing together give one decision"
     assert "approved" in decided[0].told
-    assert await _tools(world, conn) == {
-        "look": ("approved", "read"),
-        "edit": ("approved", "change"),
-    }
-    assert (await _stored(world, conn)).skills == "free"
+    assert await _tools(world, conn) == {"look": "full", "edit": "ask"}
+    chosen = "free" if isinstance(first, Decided) else "review"
+    assert (await _stored(world, conn)).skills == chosen, "the choice of the admin who decided"
 
 
 async def test_only_the_first_share_approves_tools_and_only_those_it_named(world: World) -> None:
@@ -132,10 +180,9 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
         )  # fmt: skip
     decided = await requests.decide(world.deps, world.admin, asked.request.id, approve=True)
     assert isinstance(decided, Decided) and decided.request.share_id is not None
-    assert await _tools(world, conn) == {
-        "look": ("approved", "read"),
-        "edit": ("waiting", "change"),
-    }, "a wording that came after the request was named stays waiting"
+    assert await _tools(world, conn) == {"look": "full", "edit": None}, (
+        "a wording that came after the request was named stays waiting"
+    )
     async with world.deps.sessions() as session:
         asks = await queue.list_open(session, tenant_id=conn.tenant_id)
     assert [r.payload for r in asks if r.kind == "tools"] == [{"tools": {"d-edit-2": "edit"}}], (
@@ -147,7 +194,7 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
     )
     again = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
     assert isinstance(again, Done) and again.text == "Shared.", "after a review, no share approves"
-    assert (await _tools(world, conn))["edit"] == ("waiting", "change")
+    assert (await _tools(world, conn))["edit"] is None
 
 
 async def test_an_admins_own_first_share_says_which_tools_it_approved(world: World) -> None:
@@ -155,7 +202,9 @@ async def test_an_admins_own_first_share_says_which_tools_it_approved(world: Wor
     await _note_tools(world, conn)
     done = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
     assert isinstance(done, Done)
-    assert done.text == "Shared. Tools approved: edit (change), look (read)."
+    assert done.text == (
+        "Shared. Tools it approves with full access: look. Tools it approves that ask first: edit."
+    )
 
 
 async def test_a_declined_share_is_dropped_but_its_request_stays_to_tell_the_requester(
@@ -176,7 +225,7 @@ async def test_a_declined_share_is_dropped_but_its_request_stays_to_tell_the_req
         untold = await queue.claim_untold(session, platform="discord", now=NOW)
     assert kept is not None and kept.state == "declined" and kept.share_id is None
     assert [r.id for r in untold] == [asked.request.id], "the requester is still told"
-    assert (await _tools(world, conn))["edit"] == ("waiting", None)
+    assert (await _tools(world, conn))["edit"] is None
 
 
 async def _open_ids(world: World) -> list[uuid.UUID]:
@@ -186,22 +235,20 @@ async def _open_ids(world: World) -> list[uuid.UUID]:
 async def test_an_admin_who_does_what_an_open_request_asks_settles_it(world: World) -> None:
     conn = await _add(world, world.member)
     wait = await requests.share(world.deps, world.member, conn.id, audience="everyone")
-    loose = await requests.set_changes(world.deps, world.member, conn.id, "allowed")
-    assert isinstance(wait, Waiting) and isinstance(loose, Waiting)
+    assert isinstance(wait, Waiting)
+    person = world.other_member.person.account_id
 
-    await requests.set_changes(world.deps, world.admin, conn.id, "ask")
-    assert await _open_ids(world) == [wait.request.id, loose.request.id], "another value asks on"
-    await requests.set_changes(world.deps, world.admin, conn.id, "allowed")
+    await requests.share(world.deps, world.admin, conn.id, audience="person", person_id=person)
+    assert await _open_ids(world) == [wait.request.id], "another share asks on"
     await requests.share(world.deps, world.admin, conn.id, audience="everyone")
 
     assert await _open_ids(world) == []
-    for request in (wait.request, loose.request):
-        async with world.deps.sessions() as session:
-            settled = await queue.get_request(
-                session, tenant_id=world.tenant_id, request_id=request.id
-            )
-        assert settled is not None and settled.state == "approved"
-        assert settled.decided_by == world.admin.person.account_id and settled.decided_at == NOW
+    async with world.deps.sessions() as session:
+        settled = await queue.get_request(
+            session, tenant_id=world.tenant_id, request_id=wait.request.id
+        )
+    assert settled is not None and settled.state == "approved"
+    assert settled.decided_by == world.admin.person.account_id and settled.decided_at == NOW
 
 
 async def test_an_admins_agent_share_settles_the_members_waiting_one(world: World) -> None:
@@ -252,6 +299,25 @@ async def test_a_share_names_someone_of_this_workspace(world: World, who: str) -
     ), "so is a named Space of it"
 
 
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_space_is_an_audience_only_where_spaces_have_members(
+    world: World, platform: str
+) -> None:
+    async with world.deps.sessions.begin() as session:
+        tenant = await make_tenant(session, platform=platform)  # pyright: ignore[reportArgumentType]
+        account = await make_account(session, tenant=tenant)
+    admin = Actor(Person(tenant.id, account.id, platform, "u9"), admin=True)
+    conn = await _add(world, admin)
+    space = await named_space(world.deps.sessions, tenant.id, "Research")
+
+    shared = await requests.share(world.deps, admin, conn.id, audience="space", space_id=space)
+
+    if platform in SPACE_MEMBERS:
+        assert isinstance(shared, Done)
+    else:
+        assert shared == Refused(NO_SPACE_MEMBERS), "Spaces have no members to share with here"
+
+
 async def test_the_adder_is_not_offered_a_share(world: World) -> None:
     conn = await _add(world, world.member)
     adder = world.member.person.account_id
@@ -276,61 +342,61 @@ async def test_an_admin_is_not_offered_a_share_of_an_agent(world: World) -> None
         assert await store.list_shares(session, tenant_id=world.tenant_id) == []
 
 
-async def test_a_member_cannot_add_a_signed_connection(world: World) -> None:
-    entry = SignedIdentityServer(
-        name="records",
-        url="https://records.example.com/mcp",
-        issuer="daimon",
-        audience="https://records.example.com",
-        direct_calls=True,
-    )
-    deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[entry]))
-    outcome = await requests.add(
-        deps, world.member, name="Records", url="", sign_in="signed", signed_server="records"
-    )
-    assert isinstance(outcome, Refused) and "Ask an admin" in outcome.text
+async def test_nobody_adds_a_signed_connection_by_hand(world: World) -> None:
+    for actor in (world.member, world.admin):
+        refused = await requests.add(world.deps, actor, name="Records", url=URL, sign_in="signed")
+        assert isinstance(refused, Refused) and "whoever runs Daimon" in refused.text
     plain = await requests.add(
-        deps, world.member, name="Plain", url="http://docs.example.com", sign_in="none"
+        world.deps, world.member, name="Plain", url="http://docs.example.com", sign_in="none"
     )
     assert isinstance(plain, Refused), "an address must be public https"
-    bad_entry = await requests.add(
-        deps, world.admin, name="Records", url="", sign_in="signed", signed_server="nope"
-    )
-    assert isinstance(bad_entry, Refused), "a signed connection names an operator entry"
-
-    person = dataclasses.replace(world.admin.person, workspace_id="g-1")
-    added = await requests.add(
-        deps, Actor(person, admin=True), name="Records", url="", sign_in="signed",
-        signed_server="records",
-    )  # fmt: skip
-    assert isinstance(added, Done) and added.connection is not None
-    assert added.connection.url == entry.url, "the address is the operator entry's"
+    async with world.deps.sessions() as session:
+        assert await store.list_connections(session, tenant_id=world.tenant_id) == []
 
 
-DOOR = {
-    "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "daimon",
-    "audience": "ledger", "agents": ["helper"], "workspaces": ["discord:g-1"],
+ROOT = "https://daimon.example.com"
+SIGNED = {"issuer": "daimon", "workspaces": ["discord:g-1"]}
+LEDGER = SIGNED | {
+    "name": "ledger", "url": "https://ledger.example.com/mcp", "audience": "ledger",
     "door": {"tools": [["summary", "read"]]},
 }  # fmt: skip
+PACK = SIGNED | {
+    "name": "team-pack", "url": "https://pack.example.com/mcp", "audience": "pack",
+    "connection": True, "answers_per_person": False,
+}  # fmt: skip
+PLAIN = SIGNED | {"name": "records", "url": "https://records.example.com/mcp", "audience": "r"}
 
 
-async def test_no_connection_is_added_under_a_doors_name_or_at_its_address(world: World) -> None:
-    deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[DOOR]))  # pyright: ignore[reportArgumentType]
-    admin = Actor(dataclasses.replace(world.admin.person, workspace_id="g-1"), admin=True)
-    for name, url in (
-        ("Ledger", URL),
-        ("Books", "https://ledger.example.com/mcp"),
-        ("Books", "https://daimon.example.com/mcp-identity/ledger"),
-        ("Books", "https://daimon.example.com/mcp/connectors/ledger"),
-    ):
-        refused = await requests.add(deps, admin, name=name, url=url, sign_in="none")
-        assert refused == Refused("This connection isn’t ready yet. Nothing was changed."), url
-    signed = await requests.add(
-        deps, admin, name="Books", url="", sign_in="signed", signed_server="ledger"
-    )
-    assert isinstance(signed, Refused), "a door is never taken as a signed server"
+@pytest.mark.parametrize("declared", [LEDGER, PACK, PLAIN])
+async def test_nobody_adds_a_look_alike_of_a_server_the_operator_declared(
+    world: World, declared: dict[str, JsonValue]
+) -> None:
+    """By the name people read, by its address, or by either address Daimon relays it at; a data
+    server, a pack, and one that is no connection. The workspace here is none of theirs."""
+    identity = McpIdentitySettings.model_validate({"servers": [declared]})
+    deps = dataclasses.replace(world.deps, identity=identity)
+    name, url = str(declared["name"]), str(declared["url"])
+    alike = [
+        (name, URL),
+        (name.upper(), URL),
+        (name.replace("-", " ").title(), URL),
+        (" ".join(name), URL),
+        (f"{name}\u0301!", URL),
+        ("Books", url),
+        ("Books", f"{url}/"),
+        ("Books", f"{ROOT}/mcp-identity/{name}"),
+        ("Books", f"{ROOT}/mcp/connectors/{name}"),
+    ]
+    for shown, address in alike:
+        refused = await requests.add(deps, world.admin, name=shown, url=address, sign_in="none")
+        assert refused == Refused(
+            "This name or address is kept for Daimon itself. Choose another."
+        ), (shown, address)
     async with deps.sessions() as session:
         assert await store.list_connections(session, tenant_id=world.tenant_id) == []
+    assert isinstance(
+        await requests.add(deps, world.admin, name=f"{name} notes", url=URL, sign_in="none"), Done
+    ), "another name at another address is a person's to add"
 
 
 async def test_a_name_that_is_taken_gets_a_number(world: World) -> None:
@@ -353,15 +419,11 @@ async def test_resume_is_for_an_admin_or_the_adder_while_nothing_is_shared(world
     assert isinstance(await requests.pause(world.deps, world.other_member, conn.id), Refused)
 
 
-async def test_remove_deletes_the_connections_agents_and_sign_ins(
-    world: World,
-) -> None:
+async def test_remove_deletes_the_connection_and_the_sign_ins_to_it(world: World) -> None:
     conn = await _add(world, world.member)
     assert isinstance(
         await requests.share(world.deps, world.admin, conn.id, audience="everyone"), Done
     )
-    given = ma_agent(id=AGENT_ID, name="helper", tenant_id=world.tenant_id)
-    assert isinstance(await agents.give(world.deps, world.member, conn.id, given), Done)
     async with world.deps.sessions.begin() as session:
         await connector_tokens.upsert_connector_token(
             session,
@@ -387,9 +449,6 @@ async def test_remove_deletes_the_connections_agents_and_sign_ins(
 
     async with world.deps.sessions() as session:
         assert (
-            await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id) == []
-        ), "the agent no longer holds it"
-        assert (
             await store.get_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
             is None
         )
@@ -400,10 +459,11 @@ async def test_remove_deletes_the_connections_agents_and_sign_ins(
             account_id=world.member.person.account_id,
         )
     assert left == (), "people's sign-ins to it are deleted"
+    assert await requests.remove(world.deps, world.member, conn.id) == Refused(GONE)
 
 
 def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
-    conn = connection()
+    conn = connection(added_by=uuid.uuid4())
 
     def share(state: str) -> ShareRow:
         return ShareRow.model_validate(
@@ -427,9 +487,8 @@ def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
             "connection_id": conn.id,
             "name": "look",
             "digest": "d",
-            "suggested": "read",
-            "kind": None,
-            "state": "waiting",
+            "kind": "read",
+            "level": None,
             "snapshot": {},
             "reviewed_by": None,
             "reviewed_at": None,
@@ -444,6 +503,14 @@ def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
     assert requests.status(conn, [approved, pending], [waiting_tool], []) == "waiting"
     paused = conn.model_copy(update={"paused": True})
     assert requests.status(paused, [pending], [waiting_tool], []) == "paused"
+
+    nobodys = connection()
+    assert requests.status(nobodys, [], [waiting_tool], []) == "review", (
+        "nobody tries out what nobody added, so its tools wait for an admin"
+    )
+    assert requests.status(nobodys, [], [], []) == "ready"
+    withdrawn = paused.model_copy(update={"withdrawn": True})
+    assert requests.status(withdrawn, [pending], [waiting_tool], []) == "withdrawn"
 
 
 async def test_an_agent_share_applies_at_once_for_an_admin_and_waits_for_a_member(
@@ -462,65 +529,28 @@ async def test_an_agent_share_applies_at_once_for_an_admin_and_waits_for_a_membe
     )
 
 
-@pytest.mark.parametrize("approve", [True, False])
-async def test_an_admin_gives_a_connection_a_member_asked_for(world: World, approve: bool) -> None:
-    conn = await _add(world, world.member)
-    await _note_tools(world, conn)
-    agent = ma_agent(id=AGENT_ID, name="helper", tenant_id=world.tenant_id)
-    refused = await requests.ask_for_agent(world.deps, world.other_member, conn.id, agent)
-    assert refused == Refused(NOT_YOURS)
-    waiting = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
-    again = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
-    assert isinstance(waiting, Waiting) and isinstance(again, Waiting)
-    assert waiting.request.id == again.request.id, "one open request a person"
-    entry = await inbox.asked(world.deps.sessions, world.tenant_id, waiting.request.id)
-    assert entry is not None and entry.agent == "helper"
-    assert [t.name for t in entry.tools] == ["edit", "look"]
-    assert inbox.detail(entry).startswith("helper\n")
-    async with world.deps.sessions.begin() as session:
-        await store.note_tools(
-            session, tenant_id=conn.tenant_id, connection_id=conn.id,
-            listed=[ToolNote("look", "d-look", "read", {}), ToolNote("edit", "new", "change", {})],
-        )  # fmt: skip
-
-    decided = await requests.decide(world.deps, world.admin, waiting.request.id, approve=approve)
-
-    assert isinstance(decided, Decided)
-    async with world.deps.sessions() as session:
-        held = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    if approve:
-        assert [(h.agent_id, h.given_by) for h in held] == [
-            (AGENT_ID, world.admin.person.account_id)
-        ], "an admin gave it, so the member tries no tool that waits"
-        assert await _tools(world, conn) == {
-            "look": ("approved", "read"),
-            "edit": ("waiting", "change"),
-        }
-        assert decided.told == "helper can use Docs now."
-    else:
-        assert not held and (await _tools(world, conn))["look"] == ("waiting", None)
-        assert decided.told.endswith("was declined. Ask an admin.")
+async def test_without_keys_only_a_connection_that_keeps_none_works(world: World) -> None:
+    off = dataclasses.replace(world.deps, fernet=None)
+    keyed = await requests.add(world.deps, world.member, name="Wiki", url=URL, sign_in="key")
+    assert isinstance(keyed, Done) and keyed.connection is not None
+    refused = Refused(KEYS_OFF)
+    assert await keys.set_key(off, world.member, keyed.connection.id, "s3cret") == refused
+    for sign_in in ("key", "person"):
+        added = await requests.add(off, world.member, name="New", url=URL, sign_in=sign_in)
+        assert added == refused, sign_in
+    assert isinstance(
+        await requests.add(off, world.member, name="New", url=URL, sign_in="none"), Done
+    )
 
 
-async def test_no_request_gives_a_connection_to_a_channel_s_own_agent(world: World) -> None:
-    """It changes only inside its channel, and an admin decides a request anywhere."""
-    conn = await _add(world, world.member)
-    agent = ma_agent(id=AGENT_ID, name="helper", tenant_id=world.tenant_id)
-    before = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
-    assert isinstance(before, Waiting)
-    async with world.deps.sessions.begin() as session:
-        await set_access_policy(
-            session,
-            tenant_id=world.tenant_id,
-            policy=TenantAccessPolicy(
-                channel_rules={"C9": ChannelRule(readers="own", writers="own")},
-                agent_rules={"helper": AgentRule(runs_in=("C9",))},
-            ),
-        )
-    approved = await requests.decide(world.deps, world.admin, before.request.id, approve=True)
-    asked = await requests.ask_for_agent(world.deps, world.member, conn.id, agent)
-    for refused in (approved, asked):
-        assert isinstance(refused, Refused) and "belongs to one channel" in refused.text
+async def test_a_shared_key_is_stored_sealed_and_an_admin_can_change_it(world: World) -> None:
+    keyed = await requests.add(world.deps, world.member, name="Wiki", url=URL, sign_in="key")
+    assert isinstance(keyed, Done) and (conn := keyed.connection) is not None
+    assert isinstance(await keys.set_key(world.deps, world.member, conn.id, "s3cret"), Done)
+    assert isinstance(await keys.set_key(world.deps, world.admin, conn.id, "rotated"), Done)
+    sealed = (await _stored(world, conn)).key_ciphertext
+    assert sealed is not None and world.deps.fernet is not None
+    assert b"rotated" not in sealed and world.deps.fernet.decrypt(sealed) == b"rotated"
 
 
 async def test_an_approval_covers_only_what_its_card_showed(world: World) -> None:
@@ -542,7 +572,7 @@ async def test_an_approval_covers_only_what_its_card_showed(world: World) -> Non
     assert new.id != old.id, "a changed ask is a new request"
     gone = await requests.decide(world.deps, world.admin, old.id, approve=True)
     assert isinstance(gone, Refused) and "gone" in gone.text
-    assert await _tools(world, conn) == {"look": ("waiting", None), "edit": ("waiting", None)}
+    assert await _tools(world, conn) == {"look": None, "edit": None}
 
     async with world.deps.sessions.begin() as session:
         stale = await queue.open_request(
@@ -552,4 +582,47 @@ async def test_an_approval_covers_only_what_its_card_showed(world: World) -> Non
         )  # fmt: skip
     decided = await requests.decide(world.deps, world.admin, stale.id, approve=True)
     assert isinstance(decided, Decided)
-    assert await _tools(world, conn) == {"look": ("waiting", None), "edit": ("approved", "change")}
+    assert await _tools(world, conn) == {"look": None, "edit": "ask"}
+
+
+async def test_only_an_admin_opens_a_connection_to_outsiders_and_only_while_everyone_has_it(
+    world: World,
+) -> None:
+    conn = await _add(world, world.member)
+    assert not (await _stored(world, conn)).outside, "off to begin with"
+
+    unshared = await requests.set_outside(world.deps, world.admin, conn.id, outside=True)
+    assert unshared == Refused(requests.NOT_TEAM_WIDE), "nobody here has it yet"
+    shared = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(shared, Done) and shared.share is not None
+    refused = await requests.set_outside(world.deps, world.member, conn.id, outside=True)
+    assert refused == Refused(ADMIN_ONLY), "who added it may not"
+    assert not (await _stored(world, conn)).outside
+
+    opened = await requests.set_outside(world.deps, world.admin, conn.id, outside=True)
+    assert isinstance(opened, Done) and opened.connection is not None and opened.connection.outside
+    assert (await _stored(world, conn)).outside
+
+    assert isinstance(await requests.unshare(world.deps, world.admin, shared.share.id), Done)
+    assert not (await _stored(world, conn)).outside, "it ends with the share to everyone"
+    async with world.deps.sessions() as session:
+        events = await list_events(session, tenant_id=conn.tenant_id)
+    assert sorted((e.outcome, e.reason) for e in events) == [
+        ("allowed", "on"), ("denied", "not_admin"), ("denied", "not_team_wide"),
+    ], "each try is in the audit"  # fmt: skip
+
+
+async def test_a_share_to_one_person_does_not_let_outsiders_in(world: World) -> None:
+    conn = await _add(world, world.member)
+    done = await requests.share(
+        world.deps,
+        world.admin,
+        conn.id,
+        audience="person",
+        person_id=world.other_member.person.account_id,
+    )
+    assert isinstance(done, Done)
+    refused = await requests.set_outside(world.deps, world.admin, conn.id, outside=True)
+    assert refused == Refused(requests.NOT_TEAM_WIDE)
+    off = await requests.set_outside(world.deps, world.admin, conn.id, outside=False)
+    assert isinstance(off, Done), "turning it off needs no share"

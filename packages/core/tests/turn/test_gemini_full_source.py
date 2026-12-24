@@ -61,6 +61,7 @@ from mux.errors import ScopeViolation, UnsupportedCapability
 from mux.testing.drivers.anthropic.ma import MARouter
 
 from ..test_agent_backend import owned as owned
+from .test_declared_drop_preparation import isolated_tools_of
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_codec import interaction
 from .test_gemini_runtime_transport import clients_for
@@ -206,7 +207,7 @@ UNREPRESENTED = ("mcp", "memory", "sandbox", "skills", "tools")
 
 
 @pytest.fixture
-async def source_mcp(switched_request):
+async def source_mcp(switched_request, request):
     """Actual verifier, identity narrowing and search collapse at the HTTP edge."""
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
     from daimon.adapters.mcp.middleware.mcp_identity import (
@@ -221,7 +222,7 @@ async def source_mcp(switched_request):
     from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
     from fastmcp import FastMCP
 
-    request = switched_request[0]
+    added, request = isolated_tools_of(request), switched_request[0]
     mcp = FastMCP(
         "source-catalogue",
         auth=DaimonJWTVerifier(
@@ -240,7 +241,7 @@ async def source_mcp(switched_request):
     )
     mcp.add_middleware(identity)
     # The step tools are no chat tools: only a step's credential lists them, by name.
-    for name in ("describe_agent", "list_my_sessions", *sorted(WORKFLOW_STEP_TOOLS)):
+    for name in ("describe_agent", "list_my_sessions", *sorted(WORKFLOW_STEP_TOOLS), *added):
 
         async def read_tool() -> str:
             return "offline"

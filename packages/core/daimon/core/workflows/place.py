@@ -21,7 +21,7 @@ from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.workflows.delivery import target_for
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import lane_step, node_of, run_spec
-from daimon.core.workflows.spec import AgentNode
+from daimon.core.workflows.spec import ActionNode, AgentNode
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -72,7 +72,7 @@ def step_place(at: str | None, *, home: str | None, origin: Mapping[str, Any] | 
 
 def workflow_subject(
     workflow: WorkflowRow,
-    node: AgentNode,
+    node: AgentNode | ActionNode,
     *,
     home: str | None,
     run_as: str | None,
@@ -88,9 +88,11 @@ def workflow_subject(
     moved from is placed as that routine saved it: a channel as itself, a thread under its
     saved channel, which the routine fire admits it at. Any other Discord id is taken as a
     thread under home (the stricter reading), else a channel. No `at`: no place, so no
-    origin stamp and no hold.
+    origin stamp and no hold. An Action works where its run started.
     """
-    place = step_place(node.at, home=home, origin=origin)
+    agent_step = isinstance(node, AgentNode)
+    at = node.at if agent_step else ("origin" if origin else None)
+    place = step_place(at, home=home, origin=origin)
     kind: RoutineDestinationKind | None = None
     channel: str | None = None
     if place is not None:
@@ -107,7 +109,7 @@ def workflow_subject(
         agent_name=agent_name,
         cron_expr="",
         timezone="UTC",
-        trigger_message=node.instructions,
+        trigger_message=node.instructions if agent_step else "",
         name=workflow.name,
         destination_kind=kind,
         destination_id=place,

@@ -361,7 +361,10 @@ async def test_private_catalogue_only_lists_receivers_for_its_workspace(
                     ["summary", "read"],
                     ["google_mail_draft", "write"],
                     ["rewrite", "write"],
-                ]
+                    ["revise", "write"],
+                    ["share", "write"],
+                ],
+                "cards": {"revise": REVISE, "share": REVISE | {"private": True}},
             }
         }
     )
@@ -379,7 +382,22 @@ async def test_private_catalogue_only_lists_receivers_for_its_workspace(
     if choices:
         (choice,) = choices
         assert choice.reads == ("summary",)
-        assert choice.writes == (("google_mail_draft",) if routine_id is None else ())
+        # A write with no card is never offered, and a routine is offered no write.
+        offered = ("google_mail_draft", "revise", "share")
+        assert choice.writes == (offered if routine_id is None else ())
+
+    for provider in ("openai", "gemini"):
+        agent = ma_agent(id="dm_agent_reader", name="reader")
+        agent = agent.model_copy(
+            update={"model": agent.model.model_copy(update={"provider": provider})}
+        )
+        assert not await placed_doors(
+            committing_sessionmaker,
+            DoorRequest(settings, eligible_door_registrations(settings), caller),
+            agent=agent,
+            policy=ToolSafetyPolicy(),
+            clock=_unexpected_io,
+        )
 
 
 @pytest.mark.parametrize(

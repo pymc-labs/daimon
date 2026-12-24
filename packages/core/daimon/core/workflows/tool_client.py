@@ -1,17 +1,27 @@
 """The tool client Actions and approved proposals call through: the step agent's attached
-MCP server, with the agent's own credential for that exact URL, as the watch poller does."""
+MCP server, with the agent's own credential for that exact URL, as the watch poller does, or a
+connection of the person the run runs as, through `connections.calls`."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
 import anthropic
-from daimon.core.config import Settings
+from daimon.core.agent_servers import reached_by
+from daimon.core.call_place import CallPlace
+from daimon.core.config import PollableTool, Settings
+from daimon.core.connections import calls
+from daimon.core.connections.agent_safety import connection_rule, inner_verdict
+from daimon.core.connections.agent_use import AgentTurn, owner_turn
+from daimon.core.connections.calls import ByAgent, CallDeps
+from daimon.core.connections.decide import Rule
+from daimon.core.connections.model import Offered, Reach
+from daimon.core.connections.upstream import Refused
 from daimon.core.continuity.poll_tools import (
     SourceChanged,
     ToolUnlisted,
@@ -32,21 +42,23 @@ from daimon.core.mcp_tool_call import (
     WATCH_LIMITS,
     Limits,
     McpCallError,
-    McpToolSession,
     mcp_tool_session,
+    result_value,
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.own_tools import ACTION_STEP_TOOLS, RETRY_HINT
 from daimon.core.stores import agent_mcp_credentials as credential_store
+from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.core.turn.approvals import agent_rule_lookup, rule_for
 from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
-from daimon.core.workflows.code_worker import Targets
+from daimon.core.workflows.connected import connection_address, connection_at, turn_of_run
 from daimon.core.workflows.polls import Polled, PollFailed, PollPaused
-from daimon.core.workflows.runs import Sessions, StepWork
+from daimon.core.workflows.runs import Sessions, StepWork, Targets
 from daimon.core.workflows.unattended import Call, decide_unattended_call
 from pydantic import JsonValue
 
@@ -134,6 +146,8 @@ class McpToolClient:
     sm: Sessions
     settings: Settings
     targets: Targets
+    #: For the connections of the person; None leaves only what the agent's definition attaches.
+    connections: CallDeps | None = None
 
     async def _agent(self, work: StepWork) -> tuple[str, Any]:
         agent_id, _ = await self.targets(work)
@@ -148,7 +162,9 @@ class McpToolClient:
             return self._own_url()
         _, agent = await self._agent(work)
         urls = [str(s.url) for s in agent.mcp_servers if s.name == server]
-        return urls[0] if len(urls) == 1 else None
+        if urls or self.connections is None:
+            return urls[0] if len(urls) == 1 else None
+        return await connection_address(self.sm, work.run, server)
 
     async def call(
         self,
@@ -175,6 +191,21 @@ class McpToolClient:
                     "Daimon couldn't load the step's agent.", sent=False, transient=True
                 ) from None
             names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
+            if not names and self.connections is not None:
+                held = await connection_at(self.sm, work.run, url)
+                if held is not None:
+                    return await self._call_connection(
+                        self.connections,
+                        work,
+                        agent_id,
+                        held,
+                        tool,
+                        args,
+                        timeout_s=timeout_s,
+                        asked=asked,
+                        channel=channel,
+                        claim=claim,
+                    )
             if (
                 len(names) != 1
                 or names[0] == DAIMON_SERVER_NAME
@@ -221,6 +252,81 @@ class McpToolClient:
                 async with self.sm.begin() as s:
                     await revoke_mcp_token(s, jti=jti, now=datetime.now(UTC))
 
+    async def _call_connection(
+        self,
+        deps: CallDeps,
+        work: StepWork,
+        agent_id: str,
+        name: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        *,
+        timeout_s: float | None,
+        asked: bool,
+        channel: str | None,
+        claim: Claim | None,
+    ) -> JsonValue:
+        """`tool` of the person's connection `name`, by the connection's own rules and the agent's
+        for it. A change that waits for a person runs only where one approved it (`asked`)."""
+
+        async def verdict(reach: Reach, offered: Offered, _: object) -> Rule:
+            url, name = reach.connection.url, offered.name
+            return await self._rule(work, agent_id, reach.handle, name, url, channel, held=True)
+
+        async def sending() -> None:
+            if claim is not None and not await claim():
+                raise NotClaimed
+
+        async with self.sm() as s:
+            turn = await turn_of_run(s, work, agent_id)
+        result = await calls.call(
+            deps,
+            ByAgent(turn, verdict, approved=asked),
+            name,
+            tool,
+            args,
+            via="run",
+            timeout_s=timeout_s,
+            sending=sending,
+        )
+        if isinstance(result, Refused):
+            raise ToolFailed(result.text, sent=result.sent, transient=result.again)
+        try:
+            return result_value(result)
+        except McpCallError as err:
+            text, step = failure_text(failure_kind(err), name)
+            raise ToolFailed(text, sent=True, step=step) from err
+
+    async def _rule(
+        self,
+        work: StepWork,
+        agent_id: str,
+        server: str,
+        tool: str,
+        url: str,
+        channel: str | None,
+        *,
+        held: bool = False,
+    ) -> Rule:
+        """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`; `held`
+        for a connection's tool, whose rules always count. The step's own `writes` were decided
+        before the call."""
+        lookup = agent_rule_lookup(
+            self.sm,
+            tenant_id=work.run.tenant_id,
+            agent_id=agent_id,
+            server_urls={server: url},
+            channel_id=channel,
+        )
+        call = ToolCall(tool_use_id="", server_name=server, tool_name=tool)
+        read = connection_rule if held else rule_for
+        rule, read_error = await read(self.settings.tool_safety, call, lookup)
+        if read_error:
+            raise ToolFailed(
+                "Daimon couldn't check the agent's tool rules.", sent=False, transient=True
+            )
+        return "allow" if rule is None else rule.rule
+
     async def _check_rule(
         self,
         work: StepWork,
@@ -232,24 +338,11 @@ class McpToolClient:
         channel: str | None,
         asked: bool,
     ) -> None:
-        """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`: a deny
-        refuses, and an ask refuses unless a person approved this exact call (`asked`)."""
-        lookup = agent_rule_lookup(
-            self.sm,
-            tenant_id=work.run.tenant_id,
-            agent_id=agent_id,
-            server_urls={server: url},
-            channel_id=channel,
-        )
-        call = ToolCall(tool_use_id="", server_name=server, tool_name=tool)
-        rule, read_error = await rule_for(self.settings.tool_safety, call, lookup)
-        if read_error:
-            raise ToolFailed(
-                "Daimon couldn't check the agent's tool rules.", sent=False, transient=True
-            )
-        if rule is None or rule.rule == "allow" or (rule.rule == "ask" and asked):
+        """A deny refuses, and an ask refuses unless a person approved this exact call (`asked`)."""
+        rule = await self._rule(work, agent_id, server, tool, url, channel)
+        if rule == "allow" or (rule == "ask" and asked):
             return
-        deny = rule.rule == "deny"
+        deny = rule == "deny"
         raise ToolFailed(
             "The agent's tool rules refuse this tool."
             if deny
@@ -337,29 +430,79 @@ class McpPollClient:
     settings: Settings
     #: The Managed Agents id of a workspace agent by its spec key.
     agent_id: Callable[[uuid.UUID, str], Awaitable[str]]
+    #: For the connections of the person; None leaves only what the agent's definition attaches.
+    connections: CallDeps | None = None
 
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        workflow_id: uuid.UUID,
+        person: uuid.UUID | None,
     ) -> Polled:
         server, _, name = tool.partition("/")
         agent_id = await self.agent_id(tenant_id, agent)
         scope = resource_scope(tenant_id=str(tenant_id))
         record = await retrieve_agent(self.client, agent_id, scope=scope, records=self.sm)
         urls = [str(s.url) for s in record.mcp_servers if s.name == server]
+        if not urls and self.connections is not None:
+            held = await reached_by(self.sm, tenant_id=tenant_id, account_id=person)
+            conn = next((s.connection for s in held if s.name == server), None)
+            if conn is not None:
+                async with self.sm() as s:
+                    tenant = await get_tenant(s, tenant_id)
+                    platform = "" if tenant is None else tenant.platform
+                    place = CallPlace(tenant_id, "routine", platform, "dm", person, None, None)
+                    task = ("workflow", str(workflow_id))
+                    turn = await owner_turn(s, place, agent_id, task=task)
+                return await self._read_connection(self.connections, turn, conn, server, name, args)
         if len(urls) != 1 or not _enabled(record, server, name):
             raise PollPaused("tool_unlisted")
         url = urls[0]
+        listed = self._on_list(url, name)
+        token = await self._credential(tenant_id, agent_id, url, listed.credential)
+        try:
+            async with mcp_tool_session(ascii_mcp_url(url), token, limits=WATCH_LIMITS) as s:
+                entry = self._checked(await s.list_tools(), server, name, args)
+                return Polled(await s.call_tool(name, args), catalogue_digest(entry))
+        except McpCallError as err:
+            raise PollFailed(f"The read failed ({err.kind})") from err
+
+    def _on_list(self, url: str, name: str) -> PollableTool:
         try:
             listed = require_listed(url, name)
         except ToolUnlisted as err:
             raise PollPaused("tool_unlisted") from err
         if listed.credential == "owner":
             raise PollPaused("tool_unlisted")  # a workflow has no owner key to read with
-        token = await self._credential(tenant_id, agent_id, url, listed.credential)
+        return listed
+
+    async def _read_connection(
+        self,
+        deps: CallDeps,
+        turn: AgentTurn,
+        conn: ConnectionRow,
+        server: str,
+        name: str,
+        args: dict[str, JsonValue],
+    ) -> Polled:
+        """The same read through the person's connection: only the workflow reads the answer.
+        While the connection refuses, the next interval tries again."""
+        self._on_list(conn.url, name)
+        caller = ByAgent(turn, inner_verdict(self.sm, self.settings.tool_safety, turn))
+        entry = await calls.readable(deps, caller, server, name)
+        if isinstance(entry, Refused):
+            raise PollFailed(entry.text)
+        checked = self._checked([entry], server, name, args)
+        result = await calls.call(deps, caller, server, name, args, via="read")
+        if isinstance(result, Refused):
+            raise PollFailed(result.text)
         try:
-            async with mcp_tool_session(ascii_mcp_url(url), token, limits=WATCH_LIMITS) as s:
-                entry = await self._listing(s, server, name, args)
-                return Polled(await s.call_tool(name, args), catalogue_digest(entry))
+            return Polled(result_value(result), catalogue_digest(checked))
         except McpCallError as err:
             raise PollFailed(f"The read failed ({err.kind})") from err
 
@@ -376,11 +519,15 @@ class McpPollClient:
             raise PollPaused("credential_missing")
         return token
 
-    async def _listing(
-        self, session: McpToolSession, server: str, name: str, args: dict[str, JsonValue]
-    ) -> dict[str, JsonValue]:
-        """The tool's live listing; it must still say it only reads and fit `args`."""
-        listed = [e for e in await session.list_tools() if e.get("name") == name]
+    def _checked(
+        self,
+        tools: Iterable[Mapping[str, JsonValue]],
+        server: str,
+        name: str,
+        args: dict[str, JsonValue],
+    ) -> Mapping[str, JsonValue]:
+        """The tool as listed now; it must still say it only reads and fit `args`."""
+        listed = [e for e in tools if e.get("name") == name]
         if len(listed) != 1:
             raise PollPaused("source_changed")
         entry = listed[0]

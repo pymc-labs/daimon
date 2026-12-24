@@ -27,6 +27,7 @@ from daimon.core import context_provider
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.agent_chat_turns import AgentChats, conversation_of, personless_caller
 from daimon.core.authz import Subject
+from daimon.core.capability_tools import CONNECTION_USE_TOOLS
 from daimon.core.channel_backend import channel_ref, current_backend, set_channel_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.context_provider import (
@@ -640,6 +641,38 @@ async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_mem
         assert {name for name in tools if name.startswith("daimon")} == own, tools
     assert row.isolated is bundle, "only a bundle makes the conversation isolated"
     assert await e2e.ledger() == [], "an operator's run bills nobody"
+
+
+@pytest.mark.parametrize("connections", ["off", "on"])
+async def test_a_persons_chat_with_an_isolated_agent_reaches_connections_where_they_are_on(
+    e2e: E2E, connections: str
+) -> None:
+    agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
+    agent = await agents.resolve(scope, "e2e")
+    marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
+    await agents.update(scope, agent.ref, marked, expected=agent.revision, key="isolate")
+    async with e2e.sessionmaker.begin() as db:
+        await set_feature_value(
+            db,
+            tenant_id=e2e.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="connections",
+            value=connections,
+            set_by=None,
+            surface="cli",
+        )
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
+
+    reply = await e2e.reply("Hi")
+
+    assert reply.outcome.state.error is None
+    [start] = e2e.pi.records("start")
+    tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
+    kept = {*HOST_MEMORY_TOOLS} | (CONNECTION_USE_TOOLS if connections == "on" else set())
+    assert {name for name in tools if name.startswith("daimon")} == {
+        f"daimon-mcp__{name}" for name in kept
+    }
 
 
 async def test_the_clis_sessions_create_and_run_reach_a_self_hosted_reply(

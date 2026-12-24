@@ -6,18 +6,24 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 
 import httpx
 import pytest
 from daimon.adapters.web import connections as connections_module
 from daimon.core.config import Settings
 from daimon.core.connections import calls
+from daimon.core.connections.connect_card import Shown
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
+from daimon.core.stores.credential_requests import create_credential_request
+from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.tenants import get_tenant
+from daimon.testing.connection_server import ready_turns
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -27,12 +33,14 @@ from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_
 BASE = "/api/integrations/connections"
 URL = "https://docs.example.com/mcp"
 KEY = "s3cret-key-value"
+ROOT = "https://daimon.example.com"
 _DB = {"url": "postgresql+asyncpg://u:p@h/db"}
 
 
 def _settings(*, on: bool = True) -> Settings:
     features = {"connections": "on"} if on else {}
-    return Settings(_env_file=None, database=_DB, features=features)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    mcp = {"public_url": f"{ROOT}/mcp"}
+    return Settings(_env_file=None, database=_DB, features=features, mcp=mcp)  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 @pytest.fixture(autouse=True)
@@ -115,6 +123,43 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_applies(
     assert listed["pending"] == 0, "the admin's own share settled the request"
 
 
+async def test_only_an_admin_sets_a_tool_s_level(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        conn = await _add(member)
+        async with db_session_factory.begin() as session:
+            await store.note_tools(
+                session, tenant_id=owner.tenant_id, connection_id=uuid.UUID(conn["id"]),
+                listed=[
+                    store.ToolNote("get_page", "d1", "read", {"description": "Read a page"}),
+                    store.ToolNote("delete_page", "d2", "change", {}),
+                ],
+            )  # fmt: skip
+        path = f"{BASE}/{conn['id']}"
+
+        async def tools() -> dict[str, tuple[str, str | None, str | None]]:
+            shown = (await member.get(path)).json()["tools"]
+            return {t["name"]: (t["kind"], t["level"], t["suggested"]) for t in shown}
+
+        waiting = await tools()
+        for level in ("none", "ask", "full"):
+            refused = await member.put(f"{path}/tools/get_page", json={"level": level}, headers=OWN)
+            assert refused.status_code == 403, f"{level}: who added it is no admin"
+        assert await tools() == waiting
+        for name, level in (("get_page", "ask"), ("delete_page", "full"), ("get_page", "none")):
+            saved = await admin.put(f"{path}/tools/{name}", json={"level": level}, headers=OWN)
+            assert (saved.status_code, saved.json()["level"]) == (200, level), saved.text
+        odd = await admin.put(f"{path}/tools/get_page", json={"level": "allowed"}, headers=OWN)
+        after = await tools()
+    assert waiting == {
+        "get_page": ("read", None, "full"),
+        "delete_page": ("change", None, "ask"),
+    }, "each waits, with the level an approval gives it"
+    assert odd.status_code == 422, odd.text
+    assert after == {"get_page": ("read", "none", None), "delete_page": ("change", "full", None)}
+
+
 async def test_a_member_cannot_read_a_connection_they_neither_added_nor_reach(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -126,19 +171,14 @@ async def test_a_member_cannot_read_a_connection_they_neither_added_nor_reach(
     assert listed["connections"] == [], "a member lists only what they reach"
 
 
-async def test_giving_a_connection_is_refused_for_an_agent_the_caller_may_not_edit(
+async def test_sharing_is_refused_for_an_agent_the_caller_may_not_edit(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     async with _two_clients(db_session, db_session_factory) as (_, member, _admin):
-        conn = await _add(member)
-        refused = await member.post(
-            f"{BASE}/{conn['id']}/agents", json={"agent_id": "ag_w"}, headers=OWN
-        )
         shared = await member.post(
             "/api/agents/ag_w/shares", json={"audience": "everyone"}, headers=OWN
         )
-    assert refused.status_code == 403, refused.text
-    assert shared.status_code == 403, "an agent's shares ask the same question"
+    assert shared.status_code == 403, shared.text
 
 
 async def test_a_saved_key_appears_in_no_answer(
@@ -210,7 +250,7 @@ async def test_a_share_may_name_a_person_met_in_chat_and_shows_the_name_chat_kno
         listed = (await admin.get(BASE)).json()
     assert [p["name"] for p in options["people"]] == ["Chat Only"], options
     assert shared.json()["person"]["name"] == "Chat Only", shared.text
-    assert listed["signed_servers"] == [], "nothing is set up here"
+    assert [c["spaces_only"] for c in listed["connections"]] == [False], listed
 
 
 async def test_the_record_names_the_agent_beside_the_person(
@@ -257,3 +297,87 @@ async def test_the_record_names_the_agent_beside_the_person(
         "alone": ("helper", None),
         "removed": ("Deleted agent", None),
     }, seen
+
+
+async def _asked(
+    factory: async_sessionmaker[AsyncSession],
+    who: WebPersonRow,
+    conn: dict[str, Any],
+    kind: Literal["connect", "connection_sign_in"] = "connect",
+    **shown: Any,
+) -> tuple[str, uuid.UUID, str]:
+    """The request the chat tool made in `who`'s web chat: its address, the chat and its token."""
+    chat, request = uuid.uuid4(), uuid.uuid4()
+    card = Shown(sign_in=conn["sign_in"], address="docs.example.com", **shown)
+    async with factory.begin() as session:
+        row = await create_credential_request(
+            session,
+            token=uuid.uuid4().hex,
+            kind=kind,
+            tenant_id=who.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=who.tenant_id, ma_agent_id="ag_w"),
+            account_id=who.account_id,
+            target=conn["name"],
+            mcp_server_url=conn["url"],
+            connection_id=uuid.UUID(conn["id"]) if "id" in conn else None,
+            shown=card.model_dump(mode="json"),
+            own_turn=True,
+            requester_platform_user_id=str(who.id),
+            channel_id="web",
+            platform="web",
+            parent_channel_id="web",
+            origin_thread_id=f"web:{chat}",
+            expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            idempotency_key=request,
+            target_ma_agent_id="ag_w",
+            target_name="helper",
+            requested_work="file this bug",
+        )
+    return f"{BASE}/asked/{request}", chat, row.token
+
+
+async def test_a_request_from_a_web_chat_is_answered_on_the_page_and_the_chat_goes_on(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        # A server that cannot be reached holds nothing up: its tools are read later.
+        new = {"name": "Docs", "url": "https://docs.invalid/mcp", "sign_in": "none"}
+        address, chat, token = await _asked(db_session_factory, owner, new)
+        card = await admin.get(address)
+        theirs = [(await member.get(address)), (await member.post(address, json={}, headers=OWN))]
+        pressed = await admin.post(address, json={}, headers=OWN)
+        after = (await admin.get(address)).json()
+        again = await admin.post(address, json={}, headers=OWN)
+        async with db_session_factory() as session:
+            next_turns = await ready_turns(session)
+    shown = card.json()
+    assert (shown["headline"], shown["button"]) == ("Connect Docs", "Connect"), shown
+    assert shown["facts"][0] == "Address: docs.example.com" and shown["chat"] == str(chat), shown
+    assert token not in card.text, "the page never needs the card's own secret"
+    assert [r.status_code for r in theirs] == [404, 404], "a request is its person's alone"
+    assert pressed.json() == {"link": None}, pressed.text
+    assert (after["headline"], after["button"]) == ("Docs is connected.", None), after
+    assert again.status_code == 422, "a second press does nothing"
+    assert next_turns == [(owner.account_id, f"web:{chat}", "file this bug")]
+
+
+async def test_a_request_on_the_page_takes_a_key_or_gives_the_sign_in_link(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, _, owner):
+        shared = await _add(admin, sign_in="key")
+        address, _, _ = await _asked(db_session_factory, owner, shared, needs="key")
+        empty = await admin.post(address, json={}, headers=OWN)
+        wants_key = (await admin.get(address)).json()
+        own = await _add(admin, name="Bugs", url="https://bugs.example.com/mcp", sign_in="person")
+        address, _, _ = await _asked(
+            db_session_factory, owner, own, "connection_sign_in", needs="sign_in"
+        )
+        signs_in = await admin.post(address, json={}, headers=OWN)
+        waiting = (await admin.get(address)).json()
+        async with db_session_factory() as session:
+            assert await ready_turns(session) == [], "nothing goes on before they are done"
+    assert (empty.status_code, empty.json()["detail"]) == (422, "Enter the key.")
+    assert wants_key["needs"] == "key" and wants_key["button"], "the card can still be answered"
+    assert signs_in.json()["link"].startswith(ROOT), signs_in.text
+    assert waiting["button"] is None and waiting["facts"][-1] == "Waiting for the sign-in."
