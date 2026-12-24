@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Final, Literal, Protocol
@@ -27,6 +27,7 @@ from daimon.core.connections.move_notices import tell_admins
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.posted_controls import CardButton, PostedCard
+from daimon.core.stores import connection_moves as moves
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as store
@@ -130,11 +131,23 @@ def request_card(
     who: str | None,
     owner: str | None,
     web: TenantLinks | None,
+    used_by: Sequence[str] = (),
 ) -> PostedCard:
     """An admin's card: what is asked and the facts a decision needs. `asker` is None for a
     review Daimon raised, `who` names the person a share is for, `owner` is whose key a `key`
-    connection holds. A first share offers both approvals; they differ in what skills do."""
+    connection holds. A first share offers both approvals; they differ in what skills do.
+    `used_by` are the agents that used a server nobody can say who could use
+    (`connections.move`): the admin lets everyone here use it, or picks people in the web app."""
     rid = entry.request.id
+    if used_by:
+        url = None if web is None else web.mcp_server()
+        choose = () if url is None else (CardButton(label="Choose", style="link", url=url),)
+        everyone = CardButton(label="Everyone here", style="primary", custom_id=_id(rid, "approve"))
+        return _card(
+            f"{' and '.join(used_by)} used {entry.name}. Who may use it?",
+            tuple(map(_fit, inbox.tool_lines(inbox.TOOLS_IT_APPROVES, entry.tools))),
+            (*choose, everyone),
+        )
     approve = (
         tuple(
             CardButton(
@@ -349,8 +362,14 @@ async def _send_request(
                 session, request.tenant_id, [entry.connection.added_by]
             )
         who = await _who(session, entry)
+        used_by = await _used_by(session, request)
     card = request_card(
-        entry, asker=asker, who=who, owner=owner, web=await links(request.tenant_id, None, None)
+        entry,
+        asker=asker,
+        who=who,
+        owner=owner,
+        web=await links(request.tenant_id, None, None),
+        used_by=used_by,
     )
     sent = 0
     for admin in admins:
@@ -374,6 +393,16 @@ async def _send_request(
             async with sm.begin() as session:  # the send failed: tell them on a later try
                 await queue.unmark_no_admin(session, request.id)
     return None
+
+
+async def _used_by(session: AsyncSession, request: ConnectionRequestRow) -> list[str]:
+    """The agents whose server became the connection, where the move asks who may use it."""
+    if not request.payload.get("moved") or request.connection_id is None:
+        return []
+    rows = await moves.list_moves(
+        session, tenant_id=request.tenant_id, connection_id=request.connection_id
+    )
+    return sorted({row.agent_name for row in rows})
 
 
 async def _tell_outcome(
