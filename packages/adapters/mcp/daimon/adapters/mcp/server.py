@@ -882,11 +882,27 @@ def create_mcp_app(
                 from daimon.adapters.mcp.personal_decision import decide_personal
                 from daimon.core.connections.calls import refusal
                 from daimon.core.discord_admission import DiscordAdmission
+                from daimon.core.door_hosted import HostedCredential
+                from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
+                from daimon.core.mcp_auth import SessionCredential
 
                 # The session relay and personal tools share one Discord reader.
                 discord = DiscordAdmission(effective_settings, effective_sessionmaker)
                 assert runtime.connections is not None, "built above"
                 allowed = partial(refusal, runtime.connections)
+
+                async def agent_behind(credential: SessionCredential | HostedCredential) -> str:
+                    agent = await find_agent_by_derived_uuid_cached(
+                        runtime.client,
+                        runtime.resolver_cache,
+                        tenant_id=credential.tenant_id,
+                        agent_id=credential.agent_id,
+                        records=runtime.session_factory,
+                    )
+                    if agent is None:
+                        raise LookupError("the agent of this session wasn't found")
+                    return agent.id
+
                 signed_room = at_its_level(
                     build_door_handler(
                         settings=effective_settings,
@@ -897,6 +913,7 @@ def create_mcp_app(
                     ),
                     settings=effective_settings,
                     sessions=effective_sessionmaker,
+                    agent_id=agent_behind,
                     refused=partial(allowed, attached=True),
                 )
                 app.state.decide_personal = partial(

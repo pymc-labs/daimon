@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Final
+from typing import Final, Literal
 
 from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS
 from daimon.core.features.resolver import ResolvedFeature
@@ -74,6 +74,15 @@ def connections_open(features: Mapping[str, ResolvedFeature]) -> bool:
     that was not read counts as Off."""
     found = [features.get(key) for key in CONNECTION_KEYS]
     return all(each is not None and each.on for each in found)
+
+
+def connections_told(features: Mapping[str, ResolvedFeature]) -> Literal["on", "off"] | None:
+    """What a turn's controls say of connections: open here, off for the whole workspace, or
+    nothing, for a blocked agent and where the setting was not read."""
+    whole = features.get("connections")
+    if whole is not None and not whole.on:
+        return "off"
+    return "on" if connections_open(features) else None
 
 
 def hides_tools(found: ResolvedFeature) -> bool:
