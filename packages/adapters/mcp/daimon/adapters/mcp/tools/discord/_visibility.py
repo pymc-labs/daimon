@@ -71,20 +71,47 @@ async def _bot_lacks_read_permission(  # pyright: ignore[reportUnusedFunction]
     guild: discord.Guild, channel: discord.abc.GuildChannel | discord.Thread
 ) -> str | None:
     """Check the bot's actual role permissions after an empty read."""
-    me = guild._state.user  # pyright: ignore[reportPrivateUsage]
-    if me is None:
-        return None
-    bot = await guild.fetch_member(me.id)
-    if isinstance(channel, discord.Thread):
-        parent = await _ensure_thread_parent_cached(channel)
-        perms = parent.permissions_for(bot)
-    else:
-        perms = channel.permissions_for(bot)
-    if not perms.view_channel:
-        return "view"
-    if not perms.read_message_history:
-        return "history"
-    return None
+    return await _BotReadPermissionCheck(guild).missing(channel)
+
+
+class _BotReadPermissionCheck:
+    """One bot member and one permission decision per parent room in a window."""
+
+    def __init__(self, guild: discord.Guild) -> None:
+        self.guild = guild
+        self.bot: discord.Member | None = None
+        self.rooms: dict[int, str | None] = {}
+
+    async def missing(
+        self,
+        channel: discord.abc.GuildChannel | discord.Thread,
+        parent: discord.abc.GuildChannel | None = None,
+    ) -> str | None:
+        room_id = (
+            parent.id
+            if parent is not None
+            else (channel.parent_id if isinstance(channel, discord.Thread) else channel.id)
+        )
+        if room_id in self.rooms:
+            return self.rooms[room_id]
+        me = self.guild._state.user  # pyright: ignore[reportPrivateUsage]
+        if me is None:
+            return None
+        if self.bot is None:
+            self.bot = await self.guild.fetch_member(me.id)
+        room = parent or (
+            await _ensure_thread_parent_cached(channel)
+            if isinstance(channel, discord.Thread)
+            else channel
+        )
+        perms = room.permissions_for(self.bot)
+        missing = (
+            "view"
+            if not perms.view_channel
+            else ("history" if not perms.read_message_history else None)
+        )
+        self.rooms[room.id] = missing
+        return missing
 
 
 def _check_send_permission(  # pyright: ignore[reportUnusedFunction]

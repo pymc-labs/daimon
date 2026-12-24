@@ -11,7 +11,7 @@ from typing import Any, cast
 import discord
 import pytest
 from daimon.adapters.mcp.tools._channel_policy import OPEN_READ_POLICY, ChannelReadPolicy
-from daimon.adapters.mcp.tools.discord import _window
+from daimon.adapters.mcp.tools.discord import _visibility, _window
 from daimon.adapters.mcp.tools.discord._window import NO_INTENT, walk_window
 from daimon.core.permissions import TenantAccessPolicy
 from discord.utils import time_snowflake
@@ -62,7 +62,7 @@ async def _walk(
     exclude: frozenset[str] = frozenset(),
     *,
     read_policy: ChannelReadPolicy = OPEN_READ_POLICY,
-    bot_read_status: Callable[[_Place], Awaitable[str | None]] | None = None,
+    bot_read_status: Callable[[_Place, _Place | None], Awaitable[str | None]] | None = None,
 ) -> _window.Window:
     async def listed() -> tuple[_Place, ...]:
         return active
@@ -130,7 +130,7 @@ async def test_a_forwarded_message_has_no_snapshot_text() -> None:
 async def test_an_empty_unreadable_room_fails_but_an_empty_readable_room_succeeds() -> None:
     readable, unreadable = _place(1), _place(2)
 
-    async def status(place: _Place) -> str | None:
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
         return "history" if place.id == unreadable.id else None
 
     assert (await _walk([readable], bot_read_status=status)).messages == []
@@ -142,11 +142,66 @@ async def test_an_empty_unreadable_public_thread_fails_the_window() -> None:
     parent = _place(1, SINCE)
     thread = _place(2, parent=parent.id)
 
-    async def status(place: _Place) -> str | None:
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
         return "view" if place.id == thread.id else None
 
     with pytest.raises(ToolError, match="can't view #p2"):
         await _walk([parent], active=(thread,), bot_read_status=status)
+
+
+async def test_quiet_threads_reuse_each_parent_bot_permission_check() -> None:
+    parents = [_place(1), _place(2)]
+    threads = tuple(_place(n, parent=parents[n % 2].id) for n in range(100, 1500))
+    checked: list[int] = []
+    fetched: list[int] = []
+
+    def permissions(place: _Place) -> SimpleNamespace:
+        checked.append(place.id)
+        return SimpleNamespace(view_channel=True, read_message_history=True)
+
+    for parent in parents:
+        parent.permissions_for = lambda _bot, place=parent: permissions(place)
+
+    async def fetch_member(user_id: int) -> SimpleNamespace:
+        fetched.append(user_id)
+        return SimpleNamespace(id=user_id)
+
+    guild = cast(
+        Any,
+        SimpleNamespace(
+            _state=SimpleNamespace(user=SimpleNamespace(id=17)),
+            fetch_member=fetch_member,
+        ),
+    )
+    checker = _visibility._BotReadPermissionCheck(guild)  # pyright: ignore[reportPrivateUsage]
+    window = await _walk(parents, active=threads, bot_read_status=checker.missing)
+
+    assert len(window.threads) == 1400
+    assert fetched == [17]
+    assert sorted(checked) == sorted(parent.id for parent in parents)
+
+
+async def test_quiet_unreadable_parent_still_fails_the_window() -> None:
+    parent = _place(1)
+    parent.permissions_for = lambda _bot: SimpleNamespace(
+        view_channel=True,
+        read_message_history=False,
+    )
+
+    async def fetch_member(user_id: int) -> SimpleNamespace:
+        return SimpleNamespace(id=user_id)
+
+    guild = cast(
+        Any,
+        SimpleNamespace(
+            _state=SimpleNamespace(user=SimpleNamespace(id=17)),
+            fetch_member=fetch_member,
+        ),
+    )
+    checker = _visibility._BotReadPermissionCheck(guild)  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(ToolError, match="can't read #p1"):
+        await _walk([parent], bot_read_status=checker.missing)
 
 
 async def test_a_withheld_notice_still_counts_toward_the_message_limit(

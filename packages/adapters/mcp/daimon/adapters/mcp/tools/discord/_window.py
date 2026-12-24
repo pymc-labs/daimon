@@ -24,8 +24,8 @@ from daimon.adapters.mcp.tools.discord._read import (
     _sealed_thread_named,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._visibility import (
-    _bot_lacks_read_permission,  # pyright: ignore[reportPrivateUsage]
     _bot_read_error,  # pyright: ignore[reportPrivateUsage]
+    _BotReadPermissionCheck,  # pyright: ignore[reportPrivateUsage]
     _check_history_permission,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
@@ -108,7 +108,7 @@ async def walk_window(
     exclude: frozenset[str],
     threads: bool,
     read_policy: ChannelReadPolicy,
-    bot_read_status: Callable[[Any], Awaitable[str | None]] | None = None,
+    bot_read_status: Callable[[Any, Any | None], Awaitable[str | None]] | None = None,
 ) -> Window:
     """Permitted messages in `parents` and, with `threads`, their public threads that `may_read`
     allows, in `[since, until)`, oldest first. An excluded channel's threads are left out too.
@@ -141,6 +141,7 @@ async def walk_window(
     size = 0
     count = 0
     places = [(p, None) for p in parents if str(p.id) not in exclude]
+    parents_by_id = {str(p.id): p for p in parents}
     for place, parent in [*places, *((t, str(t.parent_id)) for t in kept)]:
         saw_message = False
         async for m in place.history(limit=None, after=since, before=until, oldest_first=True):
@@ -160,7 +161,11 @@ async def walk_window(
         if (
             not saw_message
             and bot_read_status is not None
-            and (missing := await bot_read_status(place))
+            and (
+                missing := await bot_read_status(
+                    place, parents_by_id[parent] if parent is not None else None
+                )
+            )
         ):
             raise _bot_read_error(place, missing_history=missing == "history")
     messages.sort(key=lambda r: (r.at, int(r.id)))
@@ -224,9 +229,6 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
             raise ToolError(NO_INTENT)
         guild, member = await _resolve_member(c, guild_id, user)
 
-        async def bot_read_status(place: Any) -> str | None:  # noqa: ANN401 - a Discord channel or thread
-            return await _bot_lacks_read_permission(guild, place)
-
         parents: list[Any] = []
         for channel_id in dict.fromkeys(channels):
             channel = _require_guild_channel(await _resolve_channel(c, channel_id), guild_id)
@@ -249,7 +251,7 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
                 exclude=frozenset(exclude),
                 threads=threads,
                 read_policy=read_policy,
-                bot_read_status=bot_read_status,
+                bot_read_status=_BotReadPermissionCheck(guild).missing,
             )
         except discord.Forbidden as exc:
             raise _bot_read_error(channels[0]) from exc
