@@ -334,7 +334,7 @@ DAIMON_TOOL_TITLES: Final[Mapping[str, str]] = {
     "update_routine": "Update a routine",
     "update_watch": "Update a watch",
     "update_web_person": "Change a person's web access",
-    "use_my_connections": "Ask to use your connections",
+    "use_my_connections": "Ask to use one of your connections",
     "use_tool": "Use a connection's tool",
     "validate_workflow": "Check a workflow for problems",
     "wait_for_helpers": "Wait for other agents",
