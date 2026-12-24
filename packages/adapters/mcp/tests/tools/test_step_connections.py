@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.core._models import Workflow, WorkflowRun
+from daimon.core.connections import chat_cards, standing
 from daimon.core.lead_intake_execution import lane_grant
-from daimon.core.stores.accounts import get_account
+from daimon.core.posted_controls import PostedCard
+from daimon.core.purge import purge_account
+from daimon.core.stores.accounts import get_account, set_role
+from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import Role
 from daimon.core.workflows.agent_step import LISTED_ONLY
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.workflows import make_world
 from fastmcp.exceptions import ToolError
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import Server
-from .agent_turns import agent_turns
+from .agent_turns import AGENT, agent_turns
 from .test_connection_use import Scene
 
 TOOLS = [tool("search", reads=True, q="string"), tool("post", reads=False, text="string")]
@@ -94,3 +102,47 @@ async def test_a_steps_tool_is_refused_while_the_connection_refuses_it(
     with pytest.raises(ToolError, match=says):
         await scene.call("use_tool", SEARCH, identity=step)
     assert held.server.calls == [], "nothing was reached"
+
+
+async def test_a_step_whose_owner_was_erased_tells_the_admins_what_the_workflow_lost(
+    db_session: AsyncSession,
+) -> None:
+    """A run already under way outlives the erasure of the person it runs for: its next call
+    finds nobody, and the admins hear once which workflow lost which connection."""
+    scene, held, step = await _step(db_session, None)
+    turns, sm = scene.turns, scene.sessions
+    async with sm.begin() as session:
+        await set_role(session, turns.ana.id, Role.ADMIN)
+        await set_dm_enabled(session, tenant_id=turns.tenant.id, enabled=True)
+        run = (await session.execute(select(WorkflowRun))).scalars().one()
+        await session.execute(
+            update(Workflow).where(Workflow.id == run.workflow_id).values(visibility="shared")
+        )  # shared, it outlives its owner
+        owner = run.run_as_account_id
+        assert owner is not None
+        await standing.allow(
+            session, tenant_id=turns.tenant.id, account_id=owner, agent_id=AGENT,
+            kind="workflow", place_id=str(run.workflow_id), connection_ids=[held.conn.id],
+        )  # fmt: skip
+    await purge_account(sm=sm, account_id=owner, doors=(), confirmation=None)
+
+    with pytest.raises(ToolError):
+        await scene.call("use_tool", SEARCH, identity=step)
+
+    sent: list[tuple[str, str]] = []
+
+    async def send(_: object, user: str, card: PostedCard) -> object:
+        sent.append((user, card.headline))
+        return object()
+
+    async def links(*_: object) -> None:
+        return None
+
+    for _ in range(2):
+        await chat_cards.follow_connection_requests(
+            held.deps.changes, turns.runtime.settings, platform="discord", send=send,
+            links=links, now=datetime.now(UTC),
+        )  # fmt: skip
+    assert [(user, text.split(" cannot")[1]) for user, text in sent if "cannot" in text] == [
+        ("u-ana", " use Docs any more")
+    ], "once, to the admin"
