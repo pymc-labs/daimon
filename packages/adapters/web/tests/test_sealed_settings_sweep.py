@@ -172,6 +172,12 @@ _HOOK = (
 _PAGE = "an artifact page, not a channel or an agent's settings"
 EXEMPT: dict[str, str] = {
     "POST /auth/logout": ("signs the caller out"),
+    "POST /api/routines/{routine_id}/uses/{connection_id}/stop": (
+        "a person ends their own yes for a task; a person's own data, not a channel or an agent's settings"
+    ),
+    "POST /api/workflows/{workflow_id}/uses/{connection_id}/stop": (
+        "a person ends their own yes for a task; a person's own data, not a channel or an agent's settings"
+    ),
     "POST /auth/{provider_id}/connect": ("links the caller's own sign-in"),
     "DELETE /api/me/accounts/{key}": ("a person's own data, not a channel or an agent's settings"),
     "POST /api/workspaces/switch": ("switches the caller's own workspace"),

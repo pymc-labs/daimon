@@ -659,7 +659,7 @@ async def _update_routine_impl(
 async def _stop_connection_impl(
     runtime: McpRuntime, auth: AuthIdentity, *, routine_id: UUID, name: str
 ) -> RoutineRow:
-    """The routine's owner takes back their own yes for one connection of it: no card."""
+    """The routine's owner ends their own yes for one connection of it: no card."""
     row = await _get_routine_impl(runtime, auth, routine_id=routine_id)
     if row.created_by_user_id is None or row.created_by_user_id != auth.platform_user_id:
         raise ToolError(standing.NOT_YOUR_YES)
@@ -972,7 +972,7 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ``agent_name`` reassigns the routine to a different daimon-tagged agent;
         the tool resolves it to a live MA agent id at the call boundary.
 
-        ``stop_connection`` is a connection's name: its owner takes back their yes for the
+        ``stop_connection`` is a connection's name: its owner ends their yes for the
         routine to use it, with no card. Send it alone.
         """
         auth = await _auth(ctx)
