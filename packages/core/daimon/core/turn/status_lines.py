@@ -312,6 +312,7 @@ def _named(call: ToolUseBlock) -> tuple[str, str, str | None]:
     ran, server = called_tool(call)
     if server != call.mcp_server_name:  # a connection's tool, by the names the agent gave
         name = one_line(ran)
+        title = server_tool_title((server or "").strip().casefold(), ran)
         server = _one_line(server or "", _DETAIL_MAX_CHARS)
     elif server == DAIMON_SERVER_NAME:
         inner: object = call.input.get("name")

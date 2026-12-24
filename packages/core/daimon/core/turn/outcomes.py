@@ -131,7 +131,8 @@ class TurnObservation:
     tool_titles: Mapping[str, Mapping[str, str]] = field(
         default_factory=dict[str, Mapping[str, str]], kw_only=True
     )
-    """Each attached server's reviewed tool titles, by server name then tool name."""
+    """Reviewed tool titles by tool name, under the server's name, or the name a call may give
+    the connection."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""

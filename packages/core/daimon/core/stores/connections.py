@@ -607,6 +607,25 @@ async def list_tools(
     return [ConnectionToolRow.model_validate(r) for r in rows]
 
 
+async def approved_titles(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_ids: Collection[uuid.UUID]
+) -> list[tuple[uuid.UUID, str, str]]:
+    """Connection, tool and title, for each approved wording its server gave a title."""
+    said = ConnectionTool.snapshot
+    title = func.coalesce(said["title"].astext, said["annotations"]["title"].astext)
+    rows = await session.execute(
+        select(ConnectionTool.connection_id, ConnectionTool.name, title)
+        .where(
+            ConnectionTool.tenant_id == tenant_id,
+            ConnectionTool.connection_id.in_(connection_ids),
+            ConnectionTool.level.in_(("ask", "full")),
+            title.is_not(None),
+        )
+        .order_by(ConnectionTool.noted_at)
+    )
+    return [(found, name, text) for found, name, text in rows]
+
+
 async def note_skills(
     session: AsyncSession,
     *,

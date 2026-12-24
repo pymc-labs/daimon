@@ -147,7 +147,7 @@ def tool_notes(listed: Sequence[Listed]) -> list[ToolNote]:
             kind=tool_kind(tool),
             snapshot={
                 key: tool[key]
-                for key in ("name", "description", "inputSchema", "annotations")
+                for key in ("name", "title", "description", "inputSchema", "annotations")
                 if key in tool
             },
         )

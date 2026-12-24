@@ -8,7 +8,7 @@ by, so it follows a change inside a running session and never names what this ro
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 
 import structlog
@@ -25,6 +25,7 @@ from daimon.core.connections.agent_use import (
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.stores import connections as store
 from daimon.core.stores.identity import find_platform_principal
+from daimon.core.turn.outcomes import current_outcome
 
 log = structlog.get_logger(__name__)
 
@@ -51,6 +52,24 @@ def line_of(use: AgentUse, *, attended: bool, only: Collection[str] | None = Non
     return f"<connections>\nYou have {have}: {how}.\n</connections>\n\n"
 
 
+async def _titles(
+    sessions: Sessions, settings: Settings, use: AgentUse, *, tenant_id: uuid.UUID
+) -> dict[str, Mapping[str, str]]:
+    """What a person reads for a connection's tool while it runs, by the names a call may give
+    the connection: the operator's title, or the one the server gave the wording an admin let in."""
+    conns = {reach.connection.id: reach.connection for reach in use.usable}
+    titles: dict[uuid.UUID, dict[str, str]] = {found: {} for found in conns}
+    async with sessions() as session:
+        rows = await store.approved_titles(session, tenant_id=tenant_id, connection_ids=conns)
+    for found, tool, title in rows:
+        titles[found][tool] = title
+    for found, conn in conns.items():
+        titles[found] |= settings.mcp_identity.tool_titles.get(conn.signed_server or "", {})
+    names = [(name, reach) for reach in use.usable for name in reach.names]
+    names += [(reach.handle, reach) for reach in use.usable]  # last, so a handle wins
+    return {name.casefold(): titles[reach.connection.id] for name, reach in names}
+
+
 async def connections_line(
     sessions: Sessions, settings: Settings, turn: AgentTurn, *, only: Collection[str] | None = None
 ) -> str:
@@ -61,6 +80,11 @@ async def connections_line(
             if not await store.list_connections(session, tenant_id=turn.place.tenant_id):
                 return ""
         use = await agent_use(sessions, settings, turn, now=datetime.now(UTC))
+        if isinstance(use, AgentUse) and (observed := current_outcome.get()) is not None:
+            observed.tool_titles = {
+                **observed.tool_titles,
+                **await _titles(sessions, settings, use, tenant_id=turn.place.tenant_id),
+            }
     except Exception:  # named boundary: the message goes out without the line
         log.warning("connections.line_unreadable", exc_info=True)
         return ""

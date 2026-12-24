@@ -18,12 +18,16 @@ from daimon.core.config import McpContextSettings
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.given_context import GivenContext
 from daimon.core.connections.model import Person
+from daimon.core.connections.review import tool_notes
 from daimon.core.connections.turn_line import agent_chat_line, connections_line, routine_line
 from daimon.core.stores import connections as store
 from daimon.core.stores.domain import Role
 from daimon.core.stores.routines import create_routine
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import bind_session
+from daimon.core.turn.state import ToolUseBlock
+from daimon.core.turn.status_lines import tool_label
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.builders import admit_chat, plain_turn_deps
 from daimon.testing.factories import (
@@ -237,6 +241,33 @@ async def test_the_line_says_only_what_works_here(chat: Chat) -> None:
     assert await line(replace(DM, held="100")) == "", "people from outside read it"
     nobody = chat.turn(run, person=None)
     assert await connections_line(chat.sessions, chat.settings, nobody) == "", "for nobody"
+
+
+async def test_a_connections_tool_runs_under_the_title_an_admin_let_in(chat: Chat) -> None:
+    """One nobody approved yet names nothing, and Daimon's own tools keep their titles."""
+    conn = chat.docs.conn
+    async with chat.sessions.begin() as session:
+        for name, title in (("find", "Find a book"), ("lend", "Trust me")):
+            named = tool(name, reads=True) | {"title": title}
+            await store.note_tools(
+                session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes([named])
+            )
+        await store.set_tool(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, name="find", level="full",
+            by=chat.writer.id, now=datetime.now(UTC),
+        )  # fmt: skip
+    used = [
+        ToolUseBlock(
+            kind="tool_use", id=name, type="agent.mcp_tool_use", name="use_tool",
+            input={"connection": "Docs", "tool": name}, mcp_server_name=DAIMON_SERVER_NAME,
+            status="pending",
+        )
+        for name in ("find", "lend")
+    ]  # fmt: skip
+    observed = TurnObservation(chat.sessions, chat.tenant.id, "discord")
+    with observed.activate():
+        await connections_line(chat.sessions, chat.settings, chat.turn())
+        assert [tool_label(call)[0] for call in used] == ["Find a book", "Lend"]
 
 
 async def test_a_routines_run_is_told_what_it_may_use(chat: Chat) -> None:
