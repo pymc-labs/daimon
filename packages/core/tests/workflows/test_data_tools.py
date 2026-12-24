@@ -1,0 +1,248 @@
+"""Publishing a workflow that uses a company data server: what a step may name, and what is
+refused before it could only fail at run time."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from daimon.core.authz import Subject
+from daimon.core.channel_backend import channel_ref, set_channel_backend
+from daimon.core.config import Settings
+from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.stores import agent_tool_rules, workflows
+from daimon.core.workflows import service
+from daimon.core.workflows.access import Who
+from daimon.core.workflows.service import Env
+from daimon.core.workflows.validate import Validation
+from daimon.testing.ma_models import ma_agent
+from daimon.testing.workflows import NOW, World, make_world
+from mux.contracts.config import BackendConfig
+from sqlalchemy.ext.asyncio import AsyncSession
+
+_GUILD = "400"
+_ROOM = "111"
+_SCOPE = {"tool": "records/move_item", "where": {"board": {"in": ["plan"]}}}
+_TOOLS = [
+    ["get_item", "read"],
+    # Declared kinds decide, whatever the names say.
+    ["fetch_and_store", "read"],
+    ["list_and_close", "write"],
+    ["move_item", "write"],
+    ["pay", "needs_a_person"],
+]
+
+
+def _with_data(settings: Settings) -> Settings:
+    declared = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": "https://host.example/mcp"},
+            "mcp_identity": {
+                "servers": [
+                    {
+                        "name": "records",
+                        "url": "https://records.example/mcp",
+                        "issuer": "example",
+                        "audience": "records",
+                        "agents": ["reader"],
+                        "workspaces": [f"discord:{_GUILD}"],
+                        "channel_scoped": False,
+                        "door": {"tools": _TOOLS},
+                    }
+                ]
+            },
+        }
+    )
+    return settings.model_copy(update={"mcp": declared.mcp, "mcp_identity": declared.mcp_identity})
+
+
+def _agent(**fields: Any) -> dict[str, Any]:
+    step = {"kind": "agent", "agent": "reader", "instructions": "x", "at": _ROOM, "next": "f"}
+    return {k: v for k, v in (step | fields).items() if v is not None}
+
+
+async def _world(
+    db: AsyncSession,
+    step: dict[str, Any],
+    *,
+    platform: Any = "discord",
+    home: str | None = None,
+    **fields: Any,
+) -> tuple[World, Env]:
+    world = await make_world(
+        db,
+        {"a": step, "f": {"kind": "finish"}},
+        "a",
+        platform=platform,
+        home=home,
+        workspace_id=_GUILD,
+        spec_fields=fields,
+    )
+
+    async def agents() -> list[Any]:
+        return [ma_agent(id="agent_reader", name="reader", tenant_id=world.tenant_id)]
+
+    who = Who(world.tenant_id, world.owner, admin=True)
+    return world, Env(world.sm, _with_data(world.settings), who, NOW, agents)
+
+
+async def _validated(env: Env, world: World) -> Validation:
+    draft = await service.get_draft(env, world.workflow_id)
+    return await service.validate(env, world.workflow_id, draft.spec)
+
+
+def _codes(result: Validation) -> list[str]:
+    return [p.message for p in result.errors if p.code in ("data_tool", "unknown_tool")]
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        _agent(tools=["records/get_item", "records/fetch_and_store"]),
+        _agent(tools=["records/get_item", "records/move_item"], writes_to=[_SCOPE]),
+    ],
+    ids=["reads", "scoped write"],
+)
+async def test_a_step_in_a_room_may_name_its_data_tools(
+    db_session: AsyncSession, step: dict[str, Any]
+) -> None:
+    world, env = await _world(db_session, step)
+    result = await _validated(env, world)
+    assert _codes(result) == [], f"nothing about its data tools is refused: {result.errors}"
+
+
+_GET = "Get item uses company data"
+
+
+@pytest.mark.parametrize(
+    ("step", "message"),
+    [
+        pytest.param(
+            _agent(tools=["records/get_item"], at=None),
+            f"{_GET}, so choose the channel or thread this step works in",
+            id="no place",
+        ),
+        pytest.param(
+            _agent(tools=["records/move_item"]),
+            "Move item changes company data, so it needs a scoped write",
+            id="write with no scope",
+        ),
+        *(
+            pytest.param(
+                _agent(tools=["records/move_item"], writes=writes, review=review),
+                "Move item changes company data, so it needs a scoped write",
+                id=f"{writes} with no scope",
+            )
+            for writes, review in (("propose", ["owner"]), ("allow", None))
+        ),
+        pytest.param(
+            _agent(tools=["records/list_and_close"]),
+            "List and close changes company data, so it needs a scoped write",
+            id="write by its declared kind",
+        ),
+        *(
+            pytest.param(
+                _agent(writes={"records/move_item": rule}, writes_to=[_SCOPE]),
+                "Move item changes company data, so limit it with a scoped write instead",
+                id=f"{rule} rule",
+            )
+            for rule in ("ask", "allow")
+        ),
+        pytest.param(
+            _agent(tools=["records/pay"]),
+            "A workflow can't use Pay: it needs a person or is turned off here",
+            id="needs a person",
+        ),
+        pytest.param(
+            {"kind": "action", "tool": "records/get_item", "next": "f"},
+            "Only an agent step can use Get item, which works on company data",
+            id="action",
+        ),
+    ],
+)
+async def test_publishing_refuses_a_data_tool_that_could_not_run(
+    db_session: AsyncSession, step: dict[str, Any], message: str
+) -> None:
+    world, env = await _world(db_session, step)
+    assert _codes(await _validated(env, world)) == [message], "one plain reason"
+    with pytest.raises(service.Invalid):
+        await service.publish(env, world.workflow_id, "")
+
+
+async def test_a_poll_cannot_call_a_data_tool(db_session: AsyncSession) -> None:
+    poll = {
+        "id": "p",
+        "kind": "poll",
+        "agent": "reader",
+        "tool": "records/get_item",
+        "every": "1h",
+        "items": "result.items",
+        "key": "item.id",
+    }
+    world, env = await _world(db_session, _agent(), triggers=[poll])
+    message = "A poll can't use Get item, which works on company data"
+    assert _codes(await _validated(env, world)) == [message], "a poll has no room to work in"
+
+
+async def test_data_tools_work_only_on_discord(db_session: AsyncSession) -> None:
+    step = _agent(tools=["records/get_item"], at="C111")
+    world, env = await _world(db_session, step, platform="slack")
+    found = _codes(await _validated(env, world))
+    assert f"{_GET}, which works only on Discord" in found, f"it says where they work: {found}"
+
+
+async def test_data_tools_need_a_claude_step(db_session: AsyncSession) -> None:
+    step = _agent(tools=["records/get_item"], at="home")
+    world, env = await _world(db_session, step, home=_ROOM)
+    gemini = BackendConfig(
+        backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"
+    )
+    await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", _ROOM), gemini)
+    await db_session.commit()
+    with pytest.raises(service.Invalid, match="company data, which only steps on Anthropic can"):
+        await service.publish(env, world.workflow_id, "")
+
+
+async def test_an_agent_rule_that_asks_rules_out_a_data_tool(db_session: AsyncSession) -> None:
+    world, env = await _world(db_session, _agent(tools=["records/get_item"]))
+    env.settings.tool_safety = env.settings.tool_safety.model_copy(update={"agent_rules": True})
+    (registration,) = eligible_door_registrations(env.settings)
+    await agent_tool_rules.set_rule(
+        db_session,
+        tenant_id=world.tenant_id,
+        agent_id="agent_reader",
+        agent_name="reader",
+        tool_key="records/get_item",
+        server_url=registration.local_url,
+        rule="ask",
+        set_by="U1",
+        actor=Subject(platform_user_id="U1", is_admin=True),
+    )
+    await db_session.commit()
+    message = "The agent's tool rules ask before Get item, so a workflow can't use it"
+    assert _codes(await _validated(env, world)) == [message], "a data read can't stop to ask"
+
+
+@pytest.mark.parametrize(("at", "tainted"), [(_ROOM, True), (None, False)])
+async def test_only_a_step_with_a_place_counts_as_reading_company_data(
+    db_session: AsyncSession, at: str | None, tainted: bool
+) -> None:
+    """A step that inherits its agent's tools gets the data server only where it works in a
+    room, so only there does what it reads taint its writes."""
+    world, env = await _world(db_session, _agent(at=at, writes="allow"))
+    codes = [p.code for p in (await _validated(env, world)).errors]
+    assert ("rule_of_two" in codes) is tainted, f"at={at}: {codes}"
+
+
+async def test_a_version_keeps_the_data_tools_it_was_published_with(
+    db_session: AsyncSession,
+) -> None:
+    world, env = await _world(db_session, _agent(tools=["records/get_item"]))
+    await service.publish(env, world.workflow_id, "")
+    version = await workflows.get_version(
+        db_session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=2
+    )
+    assert version is not None, "it published"
+    kept = (version.agent_tools or {})["reader"]
+    assert "records/get_item" in kept, "its runs are held to what this publish saw"

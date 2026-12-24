@@ -75,11 +75,11 @@ def refuse_write(reason: str, message: str = REFUSE_WRITE_NEEDS_PERSON) -> Refus
 
 
 def may_send_write(credential: SessionCredential) -> bool:
-    """A person's own turn in a room or private chat. A routine's credential is neither."""
+    """A person's own turn in a room or private chat. An unattended run's credential is neither."""
     return (
         credential.session_kind in ("room", "private")
         and credential.hold is None
-        and credential.routine_execution is None
+        and not credential.unattended
     )
 
 

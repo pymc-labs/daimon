@@ -20,6 +20,7 @@ from daimon.core.defaults.ma_index import (
     list_skills_strict,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
+from daimon.core.door_selection import eligible_agent_doors
 from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, is_daimon_server
@@ -43,6 +44,8 @@ AgentLister = Callable[[], Awaitable[Sequence[BetaManagedAgentsAgent]]]
 SkillLister = Callable[[], Awaitable[Mapping[str, SkillPin]]]
 #: The names of the workspace's environments (cloud computers), as a step resolves them.
 EnvironmentLister = Callable[[], Awaitable[Collection[str]]]
+#: The company data server tools an agent's steps may name (`data_tool_ids`).
+DataToolsOf = Callable[[BetaManagedAgentsAgent], Sequence[str]]
 #: An agent's tool rules, as its runs read them (`agent_rule_lookup`).
 RulesOf = Callable[[BetaManagedAgentsAgent], RuleLookup]
 
@@ -102,6 +105,15 @@ def agent_tool_ids(agent: BetaManagedAgentsAgent) -> list[str]:
     return ids
 
 
+def data_tool_ids(settings: Settings, agent: BetaManagedAgentsAgent, workspace: str) -> list[str]:
+    """The `server/tool` ids the company data servers declare, where this agent may use them."""
+    return [
+        f"{declaration.name}/{tool}"
+        for _, declaration in eligible_agent_doors(settings, agent, workspace=workspace)
+        for tool, _ in declaration.door.tools
+    ]
+
+
 def names_skills(spec: object) -> bool:
     """A raw spec where some step (a loop's included) names library skills."""
     if isinstance(spec, Mapping):
@@ -117,6 +129,7 @@ async def tool_catalog(
     *,
     spec: object,
     rules_of: RulesOf | None = None,
+    data_tools_of: DataToolsOf = lambda _: (),
     default_agent: str | None = None,
 ) -> Catalog:
     """The catalog validating `spec` reads; no lister means no agents or skills (fails
@@ -126,7 +139,7 @@ async def tool_catalog(
     wanted = skills is not None and names_skills(spec)
     pins: Mapping[str, SkillPin] = await skills() if wanted and skills is not None else {}
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
-    tools = {agent_key(a): agent_tool_ids(a) for a in listed}
+    tools = {agent_key(a): [*agent_tool_ids(a), *data_tools_of(a)] for a in listed}
     rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
     return catalog_of(
         policy,

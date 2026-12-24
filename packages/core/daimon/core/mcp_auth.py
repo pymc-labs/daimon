@@ -435,6 +435,12 @@ class SessionCredential:
     asker_user_id: str | None
     session_kind: SessionKind | None = None
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None
+    workflow_execution: WorkflowExecution | None = None
+
+    @property
+    def unattended(self) -> bool:
+        """A routine or a workflow's agent step made this session, not a person's turn."""
+        return self.routine_execution is not None or self.workflow_execution is not None
 
 
 class _InvalidDoorCredential(ValueError):

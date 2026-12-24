@@ -215,7 +215,7 @@ def session_write_execution(
         or not (origin.attended and origin.human_invocation)
         or origin.helper_of is not None
         or credential.hold is not None
-        or credential.routine_execution is not None
+        or credential.unattended
         or (credential.tenant_id, credential.account_id, credential.agent_id, credential.grant)
         != (p.tenant_id, p.account_id, p.agent_id, p.grant)
     ):

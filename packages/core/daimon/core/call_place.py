@@ -28,11 +28,16 @@ if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.stores.domain import TurnOriginRow
 
-Entry = Literal["turn", "routine", "handle", "unknown"]
-"""How the call came: a chat turn, a routine's run, a key or client of its own, or unknown."""
+Entry = Literal["turn", "routine", "run", "handle", "unknown"]
+"""How the call came: a chat turn, a routine's run, a workflow run's agent step, a key or
+client of its own, or unknown."""
 
 #: Place kinds whose answer only the person reads.
 _OWN: Final = frozenset({"dm", "web", "personal"})
+#: Where a run with nobody there may use the workspace's data server.
+UNATTENDED_ROOMS: Final[frozenset[PathKey]] = frozenset(
+    (entry, "discord", kind) for entry in ("routine", "run") for kind in ("channel", "thread")
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +68,8 @@ class CallPlace:
     attended: bool = False
     """A person started the turn and can answer a card."""
     routine_id: uuid.UUID | None = None
+    run_id: uuid.UUID | None = None
+    """The workflow run whose agent step works here."""
 
     @property
     def known(self) -> bool:
@@ -135,16 +142,22 @@ def of_turn(
 
 
 def of_routine(
-    row: RoutineFacts, *, platform: str, owner: uuid.UUID | None, held: str | None = None
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner: uuid.UUID | None,
+    held: str | None = None,
+    run_id: uuid.UUID | None = None,
 ) -> CallPlace:
     """The place of a routine's run: where it posts, for its owner. With no destination
-    recorded it is a routine in no known place (`spaces.PATHS`)."""
+    recorded it is a routine in no known place (`spaces.PATHS`). With `run_id`, `row` is a
+    workflow step's facts (`workflows.place.workflow_subject`), at the room it works in."""
     kind = row.destination_kind
     room = routine_destination_channel(row)
     thread = row.destination_id if kind == "thread" and row.destination_id != room else None
     return CallPlace(
         row.tenant_id,
-        "routine",
+        "routine" if run_id is None else "run",
         platform,
         kind,
         owner,
@@ -152,7 +165,8 @@ def of_routine(
         room,
         thread,
         held=held,
-        routine_id=row.id,
+        routine_id=row.id if run_id is None else None,
+        run_id=run_id,
     )
 
 
@@ -168,4 +182,12 @@ def of_personal(tenant_id: uuid.UUID, *, person: uuid.UUID) -> CallPlace:
     return CallPlace(tenant_id, "handle", "mcp", "personal", person, None, None)
 
 
-__all__ = ["CallPlace", "Entry", "of_bound_key", "of_personal", "of_routine", "of_turn"]
+__all__ = [
+    "UNATTENDED_ROOMS",
+    "CallPlace",
+    "Entry",
+    "of_bound_key",
+    "of_personal",
+    "of_routine",
+    "of_turn",
+]

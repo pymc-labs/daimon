@@ -594,16 +594,20 @@ def installed_read_pause(
     private_draft: bool = False,
     private: bool = False,
     file_edit: bool = False,
+    granted: frozenset[str] | None = None,
 ) -> ToolConfirmationResult:
     """Filter the provider pause for a bound receiver. The relay authorizes the call.
 
-    `file_edit`: the caller asks the person about the file next, before the call goes on."""
+    `file_edit`: the caller asks the person about the file next, before the call goes on.
+    `granted`: a workflow step's, with the only writes its lane may make, as `server/tool`."""
     from daimon.core.door_selection import (
         PRIVATE_DRAFT,
+        declared_door_choice,
         installed_door_choice,
         operator_permits_door_read,
         private_draft_permitted,
         private_write_permitted,
+        run_write_permitted,
     )
 
     if (
@@ -616,16 +620,28 @@ def installed_read_pause(
         or slot.channel_scoped is not False
     ):
         return _DOOR_ACCESS
-    choice = installed_door_choice(
-        registration,
-        declaration,
-        servers=servers,
-        tools=tools,
-        tool_name=call.tool_name,
-        private=private,
+    choice = (
+        installed_door_choice(
+            registration,
+            declaration,
+            servers=servers,
+            tools=tools,
+            tool_name=call.tool_name,
+            private=private,
+        )
+        if granted is None
+        # A lane's session is narrowed to each step's own `tools` before it is sent, so what
+        # an earlier step left installed says nothing about this one's.
+        else declared_door_choice(registration, declaration, granted=granted)
     )
     if choice is None:
         return _DOOR_ACCESS
+    if (
+        granted
+        and call.tool_name in choice.writes
+        and run_write_permitted(policy, server=slot.name, tool=call.tool_name)
+    ):
+        return ToolConfirmationResult(allow=True)
     if call.tool_name == PRIVATE_DRAFT:
         if (
             private_draft

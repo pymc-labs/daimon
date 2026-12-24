@@ -783,7 +783,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
             # Where this run posts, fixed now: a later edit moves no claim its relay calls
             # sign (`daimon.core.mcp_identity.routine_destination_key`).
             routine_destination=routine_destination_key(subject),
-            room_routine=(
+            unattended_room=(
                 of_routine(subject, platform=platform, owner=None)
                 if platform == "discord" and subject.destination_kind in ("channel", "thread")
                 else None

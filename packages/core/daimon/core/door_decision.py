@@ -419,9 +419,9 @@ async def decide_read(
     app_use = declared.door.from_apps.get(tool_name) if declared is not None else None
     if app_use == "facts":
         raise ReadRefused("access")
-    if app_use == "file" and token.routine_execution is not None:
+    if app_use == "file" and token.unattended:
         raise ReadRefused("access", REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)
-    if token.routine_execution is not None or token.session_kind == "private":
+    if token.unattended or token.session_kind == "private":
         from daimon.core.door_routine import decide_private_read
 
         async with read_readiness(ready_by), read_decision_io():

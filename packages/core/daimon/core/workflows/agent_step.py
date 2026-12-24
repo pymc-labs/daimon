@@ -32,6 +32,7 @@ from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
+from daimon.core.door_selection import declared_policy
 from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.lead_intake_execution import (
@@ -322,6 +323,15 @@ def step_policy(
     return policy.model_copy(update={"unattended_writes": allowed})
 
 
+def lane_writes(work: StepWork) -> frozenset[str]:
+    """The writes a lane's steps name in `writes_to`, for its one session to offer: each step
+    is still held to its own. None in a test run."""
+    if work.run.mode != "live" or not isinstance(work.node, AgentNode):
+        return frozenset()
+    mates = lane_nodes(work.spec, work.step.node_id, work.node)
+    return frozenset(scope.tool for mate in mates for scope in mate.writes_to or ())
+
+
 def tools_of(node: AgentNode) -> StepTools:
     if is_decide_step(node):
         # Its mail and its decision, nothing more: no web, which a mail's text could leave
@@ -473,6 +483,7 @@ def step_decider(
     paths: Mapping[str, Collection[str]] | None = None,
     created: Mapping[str, Collection[str]] | None = None,
     waived: Callable[[str], Awaitable[None]] | None = None,
+    doors: Collection[str] = (),
 ) -> Callable[[PolicyApproval], PolicyApproval]:
     """Wrap the unattended decider with the step's grant, its `tools` list and its `writes`;
     every other call, Daimon's own included, goes through `decide_unattended_call` (`exposed`:
@@ -481,7 +492,8 @@ def step_decider(
     tool rules ask about is asked of the step's reviewers, where someone reviews it.
     `scopes` are the step's granted `writes_to`; their `created_by` ids are `created` (earlier
     steps) plus what this turn's calls returned at `paths`. `waived` records each write an
-    untrusted-input waiver lets through unreviewed; set only when one applies in this run."""
+    untrusted-input waiver lets through unreviewed; set only when one applies in this run.
+    A write to one of `doors` (the company data servers) goes out only under a scope."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
     decide_only = is_decide_step(node)
     research_only = is_research_step(node)
@@ -560,7 +572,7 @@ def step_decider(
                     Call(
                         inner.server_name,
                         inner.tool_name,
-                        write_rule(writes, inner.key),
+                        "refuse" if inner.server_name in doors else write_rule(writes, inner.key),
                         test=test,
                         exposed=exposed,
                         waived=waived is not None,
@@ -663,7 +675,7 @@ async def work_decider(
     assert isinstance(node, AgentNode)
     test = work.run.mode == "test"
     scopes = await step_scopes(sm, settings, work, node)
-    policy = step_policy(settings.tool_safety, node.writes, scopes, test=test)
+    policy = step_policy(declared_policy(settings), node.writes, scopes, test=test)
     waiver = waived(work)
 
     async def record(tool: str) -> None:
@@ -682,6 +694,7 @@ async def work_decider(
         paths=created_paths(work.spec) if work.run.mode == "live" else {},
         created=await created_so_far(sm, work.run.id) if scopes else None,
         waived=record if waiver is not None else None,
+        doors=settings.mcp_identity.door_names,
     )
     return policy, decide
 
@@ -885,6 +898,7 @@ class AgentStepExecutor:
             on_render=_Activity(self.sm, work, self.clock, set(), paths),
             skills=pinned_skills(work, node),
             before=before,
+            granted=lane_writes(work),
         )
         result: step_tools.Recorded | None = None
         posted: set[str] = set()

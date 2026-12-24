@@ -238,7 +238,7 @@ async def test_room_routine_answers_after_its_receiver_is_removed(
                 trigger_message="Summarize the report",
                 platform="discord",
                 routine_id=routine_id,
-                room_routine=CallPlace(
+                unattended_room=CallPlace(
                     tenant_id=headless_identity.tenant_id,
                     entry="routine",
                     platform="discord",

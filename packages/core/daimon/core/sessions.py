@@ -1128,8 +1128,11 @@ async def create_session(
         )
 
     def receiver_eligible(request: DoorRequest) -> bool:
-        from daimon.core.door_selection import is_room_routine, relays_allow_receivers
-        from daimon.core.lead_intake_execution import current_intake_execution
+        from daimon.core.door_selection import is_unattended_room, relays_allow_receivers
+        from daimon.core.lead_intake_execution import (
+            WorkflowExecution,
+            current_intake_execution,
+        )
         from daimon.core.mcp_auth import current_eval_item
 
         caller = request.caller
@@ -1187,16 +1190,18 @@ async def create_session(
             return False
         if session_kind == "room" and requester_is_headless:
             return (
-                is_room_routine(caller)
+                is_unattended_room(caller)
                 and request.run_account == account_id
                 and memory_read_only
                 and not personal_memory
                 and hold is None
                 and memory_hold is None
                 and relay_execution is not None
-                and (caller.routine_id, relay_execution) == current_intake_execution.get()
-                and workflow_run_id is None
-                and workflow_step_id is None
+                and caller.run_id == workflow_run_id
+                and (workflow_run_id is None) == (workflow_step_id is None)
+                and (caller.run_id or caller.routine_id, relay_execution)
+                == (fire := current_intake_execution.get())
+                and isinstance(fire, WorkflowExecution) == (workflow_run_id is not None)
             )
         return (
             app_mode

@@ -28,6 +28,10 @@ REFUSE_UNVERIFIED_PRIVATE_CHAT = "I couldn’t verify your private chat. Please 
 REFUSE_UNVERIFIED_ROUTINE_DESTINATION = (
     "I couldn’t verify where this routine reports, so I couldn’t read company data."
 )
+REFUSE_UNVERIFIED_STEP_PLACE = (
+    "I couldn’t verify where this workflow step works, so I couldn’t use company data."
+)
+REFUSE_STEP_WRITE = "This workflow step isn’t allowed to make this change. Nothing was changed."
 REFUSE_DISCORD_ACCESS_UNAVAILABLE = "I couldn’t check access just now. Please try again shortly."
 REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE = "I can’t use personal Google data in this run."
 
@@ -54,11 +58,13 @@ class RoutineEvidence:
     unedited: bool | None
     thread_parent: str | None
     held: str | None
+    #: The workflow run whose step this is; `routine` then holds the step's facts.
+    run_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class CallerProof:
-    caller_kind: Literal["live", "routine"]
+    caller_kind: Literal["live", "routine", "run"]
     attended: bool
     person: uuid.UUID | None
     call_place: call_place.CallPlace
@@ -71,15 +77,16 @@ class CallerProof:
         if self.caller_kind == "live":
             if self.person is None or not self.attended or self.call_place.entry != "turn":
                 raise ValueError("a live caller requires an attended turn with a person")
-        elif self.caller_kind == "routine":
-            if self.attended or self.call_place.entry != "routine":
-                raise ValueError("a routine caller requires an unattended routine")
+        elif self.caller_kind in ("routine", "run"):
+            if self.attended or self.call_place.entry != self.caller_kind:
+                raise ValueError("an unattended caller requires its own unattended place")
         else:
             raise ValueError("unrecognized caller kind")
 
         if self.place == "private":
             if (
                 self.person is None
+                or self.caller_kind == "run"
                 or self.room_id is not None
                 or self.thread_id is not None
                 or not self.own
@@ -91,7 +98,7 @@ class CallerProof:
                 not self.room_id
                 or self.own
                 or self.call_place.kind not in ("channel", "thread")
-                or (self.caller_kind == "routine" and self.person is not None)
+                or (self.caller_kind != "live" and self.person is not None)
             ):
                 raise ValueError("a space proof requires a room and no personal reach")
         else:
@@ -118,6 +125,7 @@ _UNVERIFIED_DM = CallerRefused("unverified_private_chat", REFUSE_UNVERIFIED_PRIV
 _UNVERIFIED_ROUTINE = CallerRefused(
     "unverified_routine_destination", REFUSE_UNVERIFIED_ROUTINE_DESTINATION
 )
+_UNVERIFIED_STEP = CallerRefused("unverified_step_place", REFUSE_UNVERIFIED_STEP_PLACE)
 _ROUTINE_REVISION_UNAVAILABLE = CallerRefused(
     "routine_revision_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE
 )
@@ -209,16 +217,17 @@ def _classify_turn(
 
 
 def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProof | CallerRefused:
-    routine, origin = evidence.routine, evidence.origin
+    routine, origin, step = evidence.routine, evidence.origin, evidence.run_id is not None
+    refused = _UNVERIFIED_STEP if step else _UNVERIFIED_ROUTINE
     if (
-        evidence.execution[0] != routine.id
+        evidence.execution[0] != (evidence.run_id or routine.id)
         or evidence.execution_active is not True
         or evidence.platform != "discord"
         or evidence.owner is None
         or evidence.owner != evidence.run_account
         or not (routine.created_by_user_id and routine.created_by_user_id.strip())
     ):
-        return _UNVERIFIED_ROUTINE
+        return refused
     if origin is not None and (
         origin.tenant_id != routine.tenant_id
         or origin.account_id != evidence.run_account
@@ -228,7 +237,7 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         or origin.attended
         or origin.expires_at <= now
     ):
-        return _UNVERIFIED_ROUTINE
+        return refused
 
     kind, destination, channel = (
         routine.destination_kind,
@@ -236,29 +245,30 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         routine.channel_id,
     )
     if not (destination and destination.strip()):
-        return _UNVERIFIED_ROUTINE
+        return refused
     if kind == "dm":
         if (
-            origin is None
+            step
+            or origin is None
             or not caller.is_dm_routine_turn(origin, now=now)
             or routine.created_by_user_id != destination
         ):
-            return _UNVERIFIED_ROUTINE
+            return refused
     elif kind == "channel":
         if channel is not None and channel != destination:
-            return _UNVERIFIED_ROUTINE
+            return refused
     elif kind == "thread":
         if (
             not (channel and channel.strip())
             or channel == destination
             or evidence.thread_parent != channel
         ):
-            return _UNVERIFIED_ROUTINE
+            return refused
     else:
-        return _UNVERIFIED_ROUTINE
+        return refused
 
     if evidence.unedited is not True:
-        return _ROUTINE_REVISION_UNAVAILABLE if evidence.unedited is None else _UNVERIFIED_ROUTINE
+        return _ROUTINE_REVISION_UNAVAILABLE if evidence.unedited is None else refused
 
     private = kind == "dm"
     place = call_place.of_routine(
@@ -266,11 +276,12 @@ def _classify_routine(evidence: RoutineEvidence, *, now: datetime) -> CallerProo
         platform=evidence.platform,
         owner=evidence.owner if private else None,
         held=evidence.held,
+        run_id=evidence.run_id,
     )
     if kind == "thread":
         place = replace(place, public_thread=True)
     return CallerProof(
-        "routine",
+        "run" if step else "routine",
         place.attended,
         place.person,
         place,

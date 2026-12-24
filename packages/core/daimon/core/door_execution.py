@@ -345,7 +345,7 @@ async def identify_private_read(
             session, slot, session_id=mapping.ma_session_id, pin=None, lock=False
         )
         message_id = None
-        if credential.routine_execution is None:
+        if not credential.unattended:
             message_id = origin.platform_message_id
             if not message_id or not message_id.strip():
                 raise ExecutionRefused("invocation")

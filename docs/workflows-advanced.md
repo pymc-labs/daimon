@@ -146,6 +146,23 @@ A write goes out only when every argument fits. `created_by` allows only ids thi
 made. A write that fits goes out even when outside input steers the step. A scope
 needs `workflow_scoped_writes` and an admin's approval of its grant.
 
+## Company data in a step
+
+An Agent step on Claude can use a company data server when it works in a Discord channel
+or public thread. The agent must be allowed to use that server, and the
+[room rules](outside-people.md#data-servers-in-rooms) must hold at each call.
+
+The step changes company data only through `writes_to`, in a live run. A `writes` setting
+is not enough. Actions that need a person, file edits and personal Google tools stay
+closed. A test run only reads. Publish again to let a step use tools added to the server
+since.
+
+Publish refuses a company data tool in an Action or a poll. It also refuses one in a step
+with no place, off Discord or off Claude.
+
+If the server's answer to a change is lost, the step is told the change may already have
+been made. Daimon does not send it again.
+
 ## Trust outside input
 
 A spec's `untrusted_waiver: <reason>` lets every step write after reading outside

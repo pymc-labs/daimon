@@ -191,6 +191,9 @@ class StepTurn:
     skills: Sequence[MaSkill] = ()
     #: What the step's lane held before its first turn, which the step never takes.
     before: LaneFiles = field(default_factory=lambda: LaneFiles())
+    #: The writes its lane's steps name in `writes_to`: the only ones of a data server its
+    #: session shows (`agent_step.lane_writes`).
+    granted: frozenset[str] = frozenset()
 
 
 def _step_skills(agent: BetaManagedAgentsAgent, pinned: Sequence[MaSkill]) -> list[MaSkill]:
@@ -314,7 +317,7 @@ async def run_turn(
     session_id: str | None = None,
     step: StepTurn | None = None,
     routine_destination: str | None = None,
-    room_routine: CallPlace | None = None,
+    unattended_room: CallPlace | None = None,
     step_dm_channel: str | None = None,
 ) -> str:
     observation = current_outcome.get()
@@ -359,7 +362,7 @@ async def run_turn(
             session_id=session_id,
             step=step,
             routine_destination=routine_destination,
-            room_routine=room_routine,
+            unattended_room=unattended_room,
             step_dm_channel=step_dm_channel,
         )
     observation.agent_id = agent_id
@@ -404,7 +407,7 @@ async def run_turn(
                 session_id=session_id,
                 step=step,
                 routine_destination=routine_destination,
-                room_routine=room_routine,
+                unattended_room=unattended_room,
                 step_dm_channel=step_dm_channel,
             )
     except BaseException as exc:
@@ -477,7 +480,7 @@ async def run_turn_impl(
     session_id: str | None = None,
     step: StepTurn | None = None,
     routine_destination: str | None = None,
-    room_routine: CallPlace | None = None,
+    unattended_room: CallPlace | None = None,
     step_dm_channel: str | None = None,
 ) -> str:
     """Run a single non-interactive turn end-to-end and return its complete final reply.
@@ -664,6 +667,22 @@ async def run_turn_impl(
         nonlocal room_mount
         room_mount = mount
 
+    in_room = (
+        origin == "routine"
+        and hold is None
+        and platform == "discord"
+        and unattended_room is not None
+        and fire is not None
+        and (
+            isinstance(fire, WorkflowExecution)
+            and unattended_room.run_id == fire.run_id == step.workflow_run_id
+            if step is not None
+            else not isinstance(fire, WorkflowExecution)
+            and routine_id is not None
+            and fire[0] == routine_id
+        )
+    )
+
     async def _assemble_session() -> BetaManagedAgentsSession:
         nonlocal fragments, memory_on
         scope = resource_scope(
@@ -790,22 +809,15 @@ async def run_turn_impl(
             channel_skills=_step_skills(agent, step.skills) if step is not None else (),
         )
 
-        if (
-            origin == "routine"
-            and routine_id is not None
-            and fire is not None
-            and not isinstance(fire, WorkflowExecution)
-            and fire[0] == routine_id
-            and step is None
-            and hold is None
-            and platform == "discord"
-            and room_routine is not None
-            and feature_settings is not None
-        ):
-            from daimon.core.door_selection import room_routine_request
+        if in_room and fire is not None and unattended_room is not None and feature_settings:
+            from daimon.core.door_selection import unattended_room_request
 
-            request = room_routine_request(
-                feature_settings, room_routine, agent=agent, account_id=account_id
+            request = unattended_room_request(
+                feature_settings,
+                unattended_room,
+                agent=agent,
+                account_id=account_id,
+                granted=step.granted if step is not None else frozenset(),
             )
             if request is not None:
 
@@ -1041,21 +1053,35 @@ async def run_turn_impl(
             if mcp_settings is not None and session_factory is not None and agent_uuid is not None
             else None,
         )
-        if room_mount is not None and feature_settings is not None:
+        receivers = room_mount.declared_receivers if room_mount is not None else ()
+        lane_goes_on = step is not None and in_room and session_id is not None
+        if feature_settings is not None and public_url and (receivers or lane_goes_on):
             from daimon.core.door_registration import eligible_door_registrations
             from daimon.core.door_selection import door_declaration
             from daimon.core.turn.approvals import installed_read_pause
 
-            assert public_url is not None
             registrations = {
                 entry.name: entry.for_session(public_url)
                 for entry in eligible_door_registrations(feature_settings)
             }
+            if lane_goes_on:
+                # A lane's later steps use what its session was created with, never more.
+                installed = {server.url for server in session.agent.mcp_servers}
+                receivers = tuple(
+                    DeclaredReceiver(
+                        name=entry.name,
+                        digest=entry.digest,
+                        local_url=entry.local_url,
+                        channel_scoped=False,
+                    )
+                    for entry in registrations.values()
+                    if entry.local_url in installed
+                )
 
-            async def confirm_room_read(
+            async def confirm_room_call(
                 call: ToolCall, slot: DeclaredReceiver
             ) -> ToolConfirmationResult:
-                # This opens only the installed read. The relay decides whether it may dispatch.
+                # This opens only what is installed. The relay decides whether it may dispatch.
                 registration = registrations.get(slot.name)
                 return installed_read_pause(
                     call,
@@ -1068,11 +1094,10 @@ async def run_turn_impl(
                     servers=session.agent.mcp_servers,
                     tools=session.agent.tools,
                     policy=tool_safety,
+                    granted=step.granted if step is not None else None,
                 )
 
-            posture = door_posture(
-                posture, receivers=room_mount.declared_receivers, decide=confirm_room_read
-            )
+            posture = door_posture(posture, receivers=receivers, decide=confirm_room_call)
         with (
             structlog.contextvars.bound_contextvars(
                 backend=MANAGED_AGENTS.provider,

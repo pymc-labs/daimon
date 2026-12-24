@@ -20,6 +20,7 @@ import structlog
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
+from daimon.core.door_selection import declared_policy
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
@@ -59,7 +60,7 @@ from daimon.core.workflows.spec import (
     node_hash,
     slug,
 )
-from daimon.core.workflows.taint import catalog_of
+from daimon.core.workflows.taint import catalog_of, named_tools
 from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
@@ -286,7 +287,7 @@ async def check(
                 place.version,
                 place.spec,
                 float(default),
-                settings.tool_safety,
+                declared_policy(settings),
                 node_id=node_id,
             )
         ):
@@ -344,7 +345,13 @@ async def provider_refusals(
             offer = await load_model_offer(
                 session, place.tenant_id, settings=settings, now=datetime.now(UTC)
             )
-        if (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:
+        if provider != DEFAULT_BACKEND and any(
+            tool.rpartition("/")[0] in settings.mcp_identity.door_names
+            for tool in named_tools(inner)
+        ):
+            message = f"Step {node_id} uses company data, which only steps on Anthropic can."
+            found.append(Refusal("backend_unsupported", message, node_id))
+        elif (refused := _step_refusal(node_id, inner, provider, place, offer)) is not None:
             found.append(refused)
     return found
 

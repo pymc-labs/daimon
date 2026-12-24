@@ -13,7 +13,7 @@ from uuid import UUID
 import structlog
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import PUBLIC_THREAD_TYPES
-from daimon.core.call_place import CallPlace
+from daimon.core.call_place import UNATTENDED_ROOMS, CallPlace
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
     DISCORD_MANAGE_GUILD,
@@ -512,7 +512,7 @@ async def routine_room_evidence_in(
     operation: Operation,
     live: LiveGuild,
 ) -> RoutineRoomEvidence | EvidenceRefused:
-    """Resolve an unattended routine's room from a live Discord observation."""
+    """Resolve an unattended routine's or workflow step's room from a live Discord observation."""
     return await _room_evidence_in(
         session,
         caller=caller,
@@ -605,10 +605,10 @@ async def _room_evidence_in(
         return EvidenceRefused("invalid")
     if routine:
         if (
-            caller.path not in (("routine", "discord", "channel"), ("routine", "discord", "thread"))
+            caller.path not in UNATTENDED_ROOMS
             or caller.person is not None
             or caller.attended
-            or not isinstance(caller.routine_id, UUID)
+            or not isinstance(caller.run_id if caller.entry == "run" else caller.routine_id, UUID)
             or caller.reach
             or caller.held is not None
         ):

@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final, TypeGuard, cast
+from typing import Final, Literal, TypeGuard, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
@@ -18,7 +18,7 @@ from anthropic.types.beta import (
 from anthropic.types.beta.vaults.beta_managed_agents_credential import BetaManagedAgentsCredential
 from daimon.core import spaces
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.call_place import CallPlace
+from daimon.core.call_place import UNATTENDED_ROOMS, CallPlace
 from daimon.core.config import DoorCard, DoorServer, DoorSettings, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.door_approval import Decision, decide
@@ -50,7 +50,7 @@ from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.thread_sessions import read_execution_mapping, thread_id_for_chat_grant
 from daimon.core.stores.turn_origins import read_execution_origin
-from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
+from daimon.core.tool_safety import DeclaredPolicy, ToolSafetyPolicy, operator_denied_key
 from daimon_door import ToolKind, may_run_under_sitting
 from mux.contracts.ids import Scope
 from mux.profiles import DAIMON_RECORD_PROVIDERS, MANAGED_AGENTS
@@ -70,6 +70,8 @@ class DoorRequest:
     caller: CallPlace
     run_account: uuid.UUID | None = None
     room_writes: bool = True
+    granted: frozenset[str] = frozenset()
+    """The `server/tool` writes a workflow step's `writes_to` names."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +129,38 @@ def personal_google(door: DoorSettings, tool: str) -> bool:
     return tool in PERSONAL_GOOGLE_TOOLS or door.from_apps.get(tool) in ("file", "facts")
 
 
+def run_writes(declaration: DoorServer) -> frozenset[str]:
+    """The writes a workflow step may be granted: plain ones, never one that needs a person,
+    edits a file or touches somebody's own Google account."""
+    door = declaration.door
+    return frozenset(
+        tool for tool, kind in door.tools if kind == "write" and not personal_google(door, tool)
+    )
+
+
+def declared_policy(settings: Settings) -> DeclaredPolicy:
+    """The tool policy, reading each data server tool as its server declares it, not by its
+    name. An operator's write pin still makes a write of a read."""
+    policy = settings.tool_safety
+    effects = dict(policy.effects)
+    usable: dict[str, Literal["read", "write", "unusable"]] = {}
+    for server in settings.mcp_identity.doors:
+        writes = run_writes(server)
+        for tool, kind in server.door.tools:
+            key = f"{server.name}/{tool}"
+            read = kind == "read" and operator_permits_door_read(
+                policy, server=server.name, tool=tool, arguments=None
+            )
+            write = tool in writes and run_write_permitted(policy, server=server.name, tool=tool)
+            shown = _read_shown(server.door, tool, private=False)
+            pinned = policy.effects.get(key, policy.effects.get(server.name))
+            effects[key] = "read" if kind == "read" and pinned != "write" else "write"
+            usable[key] = "read" if read and shown else "write" if write else "unusable"
+    return DeclaredPolicy.model_validate(
+        {**policy.model_dump(), "effects": effects, "data_tools": usable}
+    )
+
+
 def _tool_fits_place(door: DoorSettings, tool: str, *, private: bool) -> bool:
     return private or not personal_google(door, tool)
 
@@ -164,10 +198,13 @@ def declared_door_choice(
     *,
     private: bool = False,
     hosted: bool = False,
+    granted: frozenset[str] | None = None,
 ) -> DoorChoice:
-    """Every operation of this declaration that a session in this kind of place may be offered."""
+    """Every operation of this declaration that a session in this kind of place may be offered.
+    An unattended run in a room is offered only its `granted` writes; None is a person's."""
     door = declaration.door
     tools = door.tools
+    unattended = run_writes(declaration)
     return DoorChoice(
         registration,
         tuple(
@@ -175,7 +212,15 @@ def declared_door_choice(
             for name, kind in tools
             if kind == "read" and _read_shown(door, name, private=private, hosted=hosted)
         ),
-        tuple(name for name, kind in tools if _write_shown(door, name, kind, private=private)),
+        tuple(
+            name
+            for name, kind in tools
+            if (
+                _write_shown(door, name, kind, private=private)
+                if granted is None
+                else name in unattended and f"{declaration.name}/{name}" in granted
+            )
+        ),
     )
 
 
@@ -498,10 +543,11 @@ def eligible_agent_doors(
     ]
 
 
-def is_room_routine(caller: CallPlace) -> bool:
+def is_unattended_room(caller: CallPlace) -> bool:
+    """A routine or a workflow's agent step that works in a Discord room."""
     return (
-        caller.path in (("routine", "discord", "channel"), ("routine", "discord", "thread"))
-        and caller.routine_id is not None
+        caller.path in UNATTENDED_ROOMS
+        and (caller.run_id if caller.entry == "run" else caller.routine_id) is not None
         and caller.person is None
         and caller.held is None
         and not caller.attended
@@ -511,12 +557,19 @@ def is_room_routine(caller: CallPlace) -> bool:
     )
 
 
-def room_routine_request(
-    settings: Settings, caller: CallPlace, *, agent: BetaManagedAgentsAgent, account_id: uuid.UUID
+def unattended_room_request(
+    settings: Settings,
+    caller: CallPlace,
+    *,
+    agent: BetaManagedAgentsAgent,
+    account_id: uuid.UUID,
+    granted: frozenset[str] = frozenset(),
 ) -> DoorRequest | None:
+    """What the run may mount. Only a workflow step is ever `granted` a write."""
     candidates = eligible_door_registrations(settings)
-    if is_room_routine(caller) and eligible_agent_doors(settings, agent, candidates=candidates):
-        return DoorRequest(settings, candidates, caller, run_account=account_id)
+    if is_unattended_room(caller) and eligible_agent_doors(settings, agent, candidates=candidates):
+        writes = granted if caller.entry == "run" else frozenset[str]()
+        return DoorRequest(settings, candidates, caller, run_account=account_id, granted=writes)
     return None
 
 
@@ -529,9 +582,9 @@ async def placed_doors(
     clock: Callable[[], dt.datetime],
 ) -> tuple[DoorChoice, ...]:
     private_listing = _private_catalogue_caller(request.caller)
-    room_routine = is_room_routine(request.caller)
+    unattended_room = is_unattended_room(request.caller)
     if not request.candidates or not (
-        _personal_caller(request.caller) or private_listing or room_routine
+        _personal_caller(request.caller) or private_listing or unattended_room
     ):
         return ()
     requested = eligible_agent_doors(request.settings, agent, candidates=request.candidates)
@@ -550,8 +603,13 @@ async def placed_doors(
         ]
     choices: list[DoorChoice] = []
     for registration, declaration in requested:
-        if private_listing or room_routine:
-            private = private_listing and _private_person(request.caller)
+        if unattended_room:
+            choice = declared_door_choice(registration, declaration, granted=request.granted)
+            if choice.reads:
+                choices.append(choice)
+            continue
+        if private_listing:
+            private = _private_person(request.caller)
             declared = declared_door_choice(registration, declaration, private=private)
             writes = declared.writes if private else ()
             if declared.reads or writes:
@@ -638,6 +696,10 @@ async def listed_session_tools(
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
 ) -> tuple[str, ...]:
     """Filter the declaration using the stored conversation or the pre-create claim."""
+    if credential.workflow_execution is not None:
+        from daimon.core.workflows.step_data import listed_step_tools
+
+        return await listed_step_tools(sessions, settings, credential, registration, declaration)
     from daimon.core.door_comparison import installed_door_registration
 
     mapping: ThreadSessionRow | str | None = None
@@ -851,6 +913,11 @@ def private_write_permitted(
         operator_denied_key(policy, server_name=server, tool_name=tool) is None
         and receiver_restriction(restrictions, server=server, tool=tool) != "deny"
     )
+
+
+def run_write_permitted(policy: ToolSafetyPolicy, *, server: str, tool: str) -> bool:
+    """Whether the operator leaves a workflow step this write at all."""
+    return operator_denied_key(policy, server_name=server, tool_name=tool) is None
 
 
 async def private_write_place_permits(
@@ -1179,12 +1246,12 @@ async def select_door_mount(
 
     public_url = request.settings.mcp.public_url
     caller = request.caller
-    room_routine = is_room_routine(caller)
+    unattended_room = is_unattended_room(caller)
     tenant_id = caller.tenant_id
-    account_id = request.run_account if room_routine else caller.person
+    account_id = request.run_account if unattended_room else caller.person
     if (
         public_url is None
-        or not (_personal_caller(caller) or room_routine or _private_catalogue_caller(caller))
+        or not (_personal_caller(caller) or unattended_room or _private_catalogue_caller(caller))
         or not isinstance(cast(object, tenant_id), uuid.UUID)
         or not isinstance(account_id, uuid.UUID)
         or not isinstance(cast(object, agent_id), uuid.UUID)
@@ -1235,7 +1302,10 @@ async def select_door_mount(
         ):
             continue
         declared = declared_door_choice(
-            registration, declaration, private=_private_catalogue_caller(caller) and caller.attended
+            registration,
+            declaration,
+            private=_private_catalogue_caller(caller) and caller.attended,
+            granted=request.granted if unattended_room else None,
         )
         for choice in choices:
             if (
@@ -1244,6 +1314,7 @@ async def select_door_mount(
                 or choice != declared.subset(choice.names)
                 or (
                     choice.writes
+                    and caller.entry != "run"
                     and (
                         not caller.attended
                         or caller.routine_id is not None

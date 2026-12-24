@@ -19,6 +19,8 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import Settings
 from daimon.core.cursor import Cursor, Page
+from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.door_selection import declared_policy
 from daimon.core.routine_files import RoutineFile
 from daimon.core.stores import accounts, identity, security_audit, web_people, workflow_waits
 from daimon.core.stores import workflow_publish_requests as publish_requests
@@ -215,7 +217,7 @@ async def _view(
         env.who,
         now=env.now,
         default_budget_usd=budget,
-        policy=env.settings.tool_safety,
+        policy=declared_policy(env.settings),
         dm_policies=env.settings.direct_message_policies,
         access=access,
     )
@@ -240,9 +242,13 @@ def _rule_channels(spec: object) -> list[str | None]:
 
 async def _catalog(env: Env, spec: object) -> Catalog:
     channels = _rule_channels(spec)
+    async with env.sm() as session:
+        tenant = await get_tenant(session, env.who.tenant_id)
+    workspace = f"{tenant.platform}:{tenant.external_id}" if tenant is not None else ""
+    data_servers = {d.name: d.local_url for d in eligible_door_registrations(env.settings)}
 
     def rules_of(agent: BetaManagedAgentsAgent) -> RuleLookup:
-        servers = {s.name: s.url for s in agent.mcp_servers}
+        servers = {**data_servers, **{s.name: s.url for s in agent.mcp_servers}}
         lookups = [
             agent_rule_lookup(
                 env.sm,
@@ -261,11 +267,12 @@ async def _catalog(env: Env, spec: object) -> Catalog:
         return strictest
 
     return await tool_catalogs.tool_catalog(
-        env.settings.tool_safety,
+        declared_policy(env.settings),
         env.agents,
         env.skills,
         spec=spec,
         rules_of=rules_of,
+        data_tools_of=lambda agent: tool_catalogs.data_tool_ids(env.settings, agent, workspace),
         default_agent=slug(default_agent_name(env.settings)),
     )
 
@@ -830,7 +837,7 @@ async def list_workflows(env: Env) -> list[views.WorkflowSummary]:
             env.who,
             now=env.now,
             default_budget_usd=await _budget(env),
-            policy=env.settings.tool_safety,
+            policy=declared_policy(env.settings),
         )
 
 
@@ -1960,7 +1967,7 @@ async def attention(env: Env) -> list[Attention]:
             env.who,
             now=env.now,
             default_budget_usd=await _budget(env),
-            policy=env.settings.tool_safety,
+            policy=declared_policy(env.settings),
         ):
             ref = {"id": summary.id, "name": summary.name}
             workflow_id = uuid.UUID(summary.id)
