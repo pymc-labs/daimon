@@ -214,7 +214,12 @@ class RoutineYes:
 
     @property
     def name(self) -> str:
-        return self.routine.name or routine_phrase(self.routine.cron_expr, self.routine.timezone)
+        return routine_name(self.routine)
+
+
+def routine_name(row: RoutineRow) -> str:
+    """What people call the routine: its title, or when it runs."""
+    return row.name or routine_phrase(row.cron_expr, row.timezone)
 
 
 async def routine_yes(
@@ -253,7 +258,7 @@ async def routine_yes(
         named = [row for row in routines if str(row.id) == routine or _is_called(row, routine)]
         if len(named) != 1:
             return Refused(NO_ROUTINE)
-        where = await _where(session, named[0], person.platform)
+        where = await where_of(session, named[0], person.platform)
     return RoutineYes(named[0], found, where)
 
 
@@ -261,7 +266,7 @@ def _is_called(row: RoutineRow, wanted: str) -> bool:
     return bool(row.name) and row.name.casefold() == wanted.strip().casefold()
 
 
-async def _where(session: AsyncSession, row: RoutineRow, platform: str) -> str:
+async def where_of(session: AsyncSession, row: RoutineRow, platform: str) -> str:
     """Where a routine's answers go, in a person's words."""
     channel = routine_destination_channel(row)
     if channel is None:
@@ -287,7 +292,9 @@ __all__ = [
     "ask",
     "key_of",
     "owner_gone",
+    "routine_name",
     "routine_yes",
+    "where_of",
     "stop",
     "uses",
 ]
