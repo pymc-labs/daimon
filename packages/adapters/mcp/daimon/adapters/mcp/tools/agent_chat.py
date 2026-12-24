@@ -243,7 +243,6 @@ async def _connections(
         agent_id=session.agent.id,
         platform=auth.platform or "",
         room=rules_channel(auth, session),
-        by_key=not auth.signed_in_person,
     )
 
 
