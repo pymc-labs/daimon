@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.defaults import apply_defaults
+from daimon.testing.workspace_sentinel import require_disposable_workspace
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 pytestmark = pytest.mark.contract
@@ -33,6 +34,9 @@ async def test_apply_defaults_injects_default_mcp_into_seeded_agent_spec(
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
+    # `apply_defaults` also updates and archives what it finds under the same tenant.
+    await require_disposable_workspace(anthropic_client)
+
     # Build a minimal defaults tree (one agent yaml, no skills, no envs).
     agents_dir = tmp_path / "agents"
     agents_dir.mkdir()
