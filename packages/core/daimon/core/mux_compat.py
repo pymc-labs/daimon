@@ -32,9 +32,12 @@ from anthropic.types.beta.memory_stores.beta_managed_agents_memory_list_item imp
     BetaManagedAgentsMemoryListItem,
 )
 from anthropic.types.beta.skills import VersionCreateResponse, VersionListResponse
+from daimon.core.agent_record_facts import TOOLSET_NAMES, server_rules
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.model_presets import ModelSelection, resolve_model
 from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.core.skills.latest_versions import LATEST_VERSIONS
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider, Revision, Scope, SkillRef
 from mux.contracts.ports import SkillVersions
@@ -47,8 +50,10 @@ from mux.contracts.resources import (
     EnvironmentFilter,
     EnvironmentPatch,
     EnvironmentSpec,
+    MCPConnection,
     SkillUpload,
     SkillUploadFile,
+    ToolSpec,
 )
 from mux.drivers.anthropic import (
     AGENT_TOOLS_NAMESPACE,
@@ -80,6 +85,7 @@ from mux.profiles.anthropic import (
     SKILLS_VERSIONS_NAMESPACE,
     VAULTS_NAMESPACE,
 )
+from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -252,6 +258,88 @@ def source_environment_record(item: BetaEnvironment, scope: Scope) -> Environmen
 
 def agent_patch(payload: Mapping[str, object]) -> AgentPatch:
     return AgentPatch.model_validate(_agent_values(payload))
+
+
+def record_patch(payload: Mapping[str, object], held: AgentSpec) -> AgentPatch:
+    """`payload` as an agent Daimon keeps itself holds it: its tools one by one, and what some of
+    a server's tools may do beside the server. `held` is the agent as it is. A server the payload
+    leaves at its address keeps the name of its key and its rules, which the payload cannot say."""
+    patch = agent_patch({name: value for name, value in payload.items() if name != "tools"})
+    before = {(server.name, server.url): server for server in held.mcp_servers or ()}
+    named = held.mcp_servers if patch.mcp_servers is None else patch.mcp_servers
+    servers = {s.name: before.get((s.name, s.url), s) for s in named or ()}
+    changes: dict[str, object] = {}
+    if payload.get("tools") is not None:
+        given = [_mapping(tool) for tool in _list(payload["tools"])]
+        changes["tools"] = _record_tools(given, held, servers)
+    if servers or patch.mcp_servers is not None:
+        changes["mcp_servers"] = tuple(servers.values())
+    return patch.model_copy(update=changes)
+
+
+def _record_tools(
+    given: Sequence[Mapping[str, object]], held: AgentSpec, servers: dict[str, MCPConnection]
+) -> tuple[ToolSpec, ...] | None:
+    """The tools as a record holds them, with the rules of each of `servers` put on it. None
+    where the host goes on supplying its own."""
+    builtin: dict[str, str] = {}
+    tools: list[ToolSpec] = []
+    default = dict.fromkeys(sorted(TOOLSET_NAMES), "auto")
+    for tool in given:
+        if tool["type"] == "mcp_toolset":
+            continue
+        if tool["type"] == "custom":
+            fields = {name: tool.get(name) for name in ("name", "description", "input_schema")}
+            tools.append(ToolSpec.model_validate({"kind": "custom", **fields}))
+            continue
+        rule, own = _rules_of(tool, "auto")
+        builtin |= dict.fromkeys(default, rule) | own
+    supplied = held.tools is None and not tools and builtin in ({}, default)
+    toolsets: list[ToolSpec] = []
+    for tool in given:
+        name = str(tool.get("mcp_server_name"))
+        if tool["type"] != "mcp_toolset" or (server := servers.get(name)) is None:
+            continue
+        rule, own = _rules_of(tool, "ask")
+        # A list the host supplies names no server, so what this one had said is not in `given`.
+        kept = server_rules(server, "auto")[1] if held.tools is None else {}
+        # The toolset below says "auto" or "ask" of the whole server, where there is one.
+        whole = {"*": rule} if rule == "deny" or (supplied and rule == "ask") else {}
+        servers[name] = server.model_copy(update={"tool_policy": kept | own | whole})
+        permission = "auto" if rule == "auto" else "ask"
+        toolsets.append(ToolSpec(name=name, kind="mcp_toolset", permission=permission))
+    if supplied and (held.model.provider == LOOP.provider or not toolsets):
+        return None
+    if supplied:  # a list of its own takes the place of the host's, so it says the same
+        builtin = default
+        if DAIMON_SERVER_NAME in servers.keys() - {tool.name for tool in toolsets}:
+            toolsets.insert(0, ToolSpec(name=DAIMON_SERVER_NAME, kind="mcp_toolset"))
+    # Tools the payload has no word for stay as they are.
+    other = [t for t in held.tools or () if t.kind == "builtin" and t.name not in TOOLSET_NAMES]
+    listed = [
+        ToolSpec.model_validate({"name": name, "kind": "builtin", "permission": rule})
+        for name, rule in builtin.items()
+        if rule != "deny"
+    ]
+    return (*listed, *other, *tools, *toolsets)
+
+
+def _rules_of(toolset: Mapping[str, object], unsaid: str) -> tuple[str, dict[str, str]]:
+    """What a toolset lets run ("auto", "ask" or "deny"): all of it, and each tool it names.
+    `unsaid` is for a tool that is on with no word on whether it asks."""
+
+    def rule(config: object, otherwise: str) -> str:
+        values = _mapping(config or {})
+        policy = _mapping(values.get("permission_policy") or {}).get("type")
+        if values.get("enabled") is False:
+            return "deny"
+        if policy is not None:
+            return "auto" if policy == "always_allow" else "ask"
+        return unsaid if values.get("enabled") and otherwise == "deny" else otherwise
+
+    whole = rule(toolset.get("default_config"), unsaid)
+    configs = [_mapping(config) for config in _list(toolset.get("configs") or ())]
+    return whole, {str(config["name"]): rule(config, whole) for config in configs}
 
 
 def _environment_values(payload: Mapping[str, object]) -> dict[str, object]:
@@ -470,12 +558,18 @@ async def update_agent(
     backend = managed_agents(
         client, records=records, scope=scope, resources=frozenset({("agent", agent_id)})
     )
+    ref = resource_ref(backend, "agent", agent_id, scope=scope)
+    if agent_id.startswith(DAIMON_ID_PREFIXES):
+        held = await legacy_call(backend.agents.retrieve(scope, ref))
+        patch = record_patch(payload, held.spec)
+    else:
+        patch = agent_patch(payload)
     return sdk_agent(
         await legacy_call(
             backend.agents.update(
                 scope,
-                resource_ref(backend, "agent", agent_id, scope=scope),
-                agent_patch(payload),
+                ref,
+                patch,
                 expected=Revision(local=version, native=str(version)),
                 key=str(uuid4()),
             )

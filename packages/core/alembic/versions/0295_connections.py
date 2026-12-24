@@ -13,7 +13,10 @@ watch, a workflow or a channel. `connections.outside` lets one be used where peo
 outside read; a signed connection copies what the operator's settings say of its server
 (`answers_per_person`, `kept_to_spaces`, `withdrawn`). `workspace_members.is_guest` records
 whether Slack lists a member as a guest (empty: not recorded), so "everyone here" can leave out
-a guest of the same workspace.
+a guest of the same workspace. `connection_moves` keeps each server an agent had that became a
+connection, exact enough to put back, and `connections.approve_until` lets the first listing of one
+in. `tenants.servers_open_until` is until when a server found in a definition is moved with its
+tools approved as they are: a week for the workspaces that exist now, never for later ones.
 `agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
 without an owner instead of an admin-only one.
 The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
@@ -107,6 +110,7 @@ def upgrade() -> None:
         _flag("answers_per_person"),
         _flag("kept_to_spaces"),
         _flag("withdrawn"),
+        sa.Column("approve_until", sa.DateTime(timezone=True), nullable=True),
         sa.Column("added_by", _UUID, nullable=True),
         _now("created_at"),
         sa.PrimaryKeyConstraint("id", name="pk_connections"),
@@ -326,6 +330,42 @@ def upgrade() -> None:
         ),
     )
 
+    tenant_column, tenant_key = _tenant("connection_moves")
+    op.create_table(
+        "connection_moves",
+        tenant_column,
+        sa.Column("agent_id", sa.Text(), nullable=False),
+        sa.Column("name", sa.Text(), nullable=False),
+        sa.Column("agent_name", sa.Text(), nullable=False),
+        sa.Column("url", sa.Text(), nullable=False),
+        sa.Column("entry", postgresql.JSONB(), nullable=True),
+        sa.Column("safety", postgresql.JSONB(), nullable=False),
+        sa.Column("connection_id", _UUID, nullable=True),
+        sa.Column("own_connection_id", _UUID, nullable=True),
+        sa.Column(
+            "stopped", postgresql.JSONB(), server_default=sa.text("'[]'::jsonb"), nullable=False
+        ),
+        sa.Column("needs", sa.Text(), nullable=True),
+        sa.Column("told_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("undone_at", sa.DateTime(timezone=True), nullable=True),
+        _now("moved_at"),
+        sa.PrimaryKeyConstraint("tenant_id", "agent_id", "name", name="pk_connection_moves"),
+        tenant_key,
+        *(
+            sa.ForeignKeyConstraint(
+                [column], ["connections.id"], ondelete="SET NULL", name=f"fk_connection_moves_{to}"
+            )
+            for column, to in (("connection_id", "shared"), ("own_connection_id", "own"))
+        ),
+        _one_of("connection_moves", "needs", "'https', 'key'", nullable=True),
+    )
+    # The default fills only the workspaces that exist now, without rewriting the table.
+    op.execute(
+        "ALTER TABLE tenants ADD COLUMN servers_open_until timestamptz "
+        "DEFAULT (now() + interval '7 days')"
+    )
+    op.execute("ALTER TABLE tenants ALTER COLUMN servers_open_until DROP DEFAULT")
+
     op.alter_column("agent_owner", "owner_account_id", nullable=True)
     op.drop_constraint("fk_agent_owner_accounts", "agent_owner", type_="foreignkey")
     op.create_foreign_key(
@@ -367,6 +407,8 @@ def downgrade() -> None:
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
         f"CHECK (kind IN ({_KINDS}))"
     )
+    op.drop_column("tenants", "servers_open_until")
+    op.drop_table("connection_moves")
     op.drop_table("connection_run_asks")
     op.drop_table("connection_consents")
     op.drop_table("connection_requests")

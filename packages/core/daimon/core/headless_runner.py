@@ -694,6 +694,16 @@ async def run_turn_impl(
             if agent_invoker_roles(access, ref.names) and not await principal_check(access, ref):
                 # Unattended: only a run-as owner freshly verified to hold the roles.
                 raise AdmissionDenied(reason="invoker_not_allowed")
+            from daimon.core.connections.move import before_turn
+
+            agent = await before_turn(
+                agent,
+                tenant_id=tenant_id,
+                settings=feature_settings,
+                sessions=session_factory,
+                client=anthropic,
+                fernet=fernet,
+            )
         if session_factory is not None and hold is not None:
             from daimon.core.audience_gate import read_audience_mode
             from daimon.core.relay_scope import without_identity_relays

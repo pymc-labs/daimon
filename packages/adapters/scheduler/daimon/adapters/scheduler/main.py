@@ -22,7 +22,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.scheduler import staged, workflows
+from daimon.adapters.scheduler import server_move, staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
@@ -1801,7 +1801,7 @@ async def _run_loops(
     `catalog_sweep` refreshes self-hosted model catalogs every minute; a slow harness
     delays nothing else.
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
-    (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
+    (`staged.LOOPS`, and the move of agents' servers) runs on its own loop and is cancelled on stop.
     """
     async with (
         _watch_lock_loss(lock_loss_event, stop_event, probe_lock),
@@ -2190,6 +2190,7 @@ async def run(
             sessions=sm, client=client, fernet=push_resync_fernet, settings=settings
         )
         tool_client = McpToolClient(client, sm, settings, lane_turn.targets, given)
+        servers = server_move.ServerMove(given, due=datetime.now(UTC))
         workflow_engine = workflows.WorkflowEngine(
             sm,
             settings,
@@ -2428,7 +2429,8 @@ async def run(
                     staged_loops=[
                         functools.partial(staged.run_staged_loop, loop, sm, settings)
                         for loop in staged.LOOPS
-                    ],
+                    ]
+                    + [functools.partial(server_move.move_servers, servers)],
                 )
             except _SchedulerLockLost:
                 return 1

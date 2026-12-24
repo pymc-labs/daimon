@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from daimon.core._models import ConnectorToken
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import ConnectorRefreshOwner, ConnectorTokenRow
@@ -231,6 +232,48 @@ async def test_a_dead_claim_can_be_taken_over_and_ma_rows_never_claim(
         now=_NOW + timedelta(minutes=7),
     )
     assert refused is None, "an MA-owned grant is never refreshed by Daimon"
+
+
+async def test_a_grant_is_handed_over_once_and_never_while_it_is_renewed(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    row = await _put(db_session, tenant.id, account.id)
+    holder = uuid.uuid4()
+
+    async def hand_over(at: datetime) -> None:
+        await store.hand_over(
+            db_session,
+            token_id=row.id,
+            agent_id=holder,
+            server_url=_URL,
+            stale_before=at - timedelta(minutes=1),
+            now=at,
+        )
+
+    async def held() -> tuple[ConnectorTokenRow, ...]:
+        return await store.list_holders(
+            db_session, tenant_id=tenant.id, agent_id=holder, server_url=_URL
+        )
+
+    claim = await store.claim_refresh(
+        db_session,
+        tenant_id=tenant.id,
+        token_id=row.id,
+        read_at=row.updated_at,
+        stale_before=_NOW,
+        now=_NOW + timedelta(seconds=1),
+    )
+    assert claim is not None, "the renewal began"
+    with pytest.raises(store.GrantBusy):
+        await hand_over(_NOW + timedelta(seconds=2))
+    assert await held() == (), "the renewal would end the copy"
+
+    await hand_over(_NOW + timedelta(minutes=5))
+    [copy] = await held()
+    await hand_over(_NOW + timedelta(minutes=6))
+    assert await held() == (copy,), "the old row is no longer Daimon's to renew"
 
 
 async def test_account_purge_counts_and_deletes_only_personal_rows(

@@ -5,7 +5,8 @@ Pure, but for the two writers that record what a server lists now. A tool or ski
 named by a digest of what the server says it is, so one that changes after review waits
 for review again and a changed description never runs on an old approval. A server may word
 a tool differently for each person: each wording is reviewed once and kept apart. The
-server's instructions (how to use its tools) are reviewed as one more tool, `INSTRUCTIONS`.
+server's instructions (how to use its tools) are reviewed as one more tool, `INSTRUCTIONS`. Tools
+of a server agents already had are approved as found, once (`connections.move`).
 """
 
 from __future__ import annotations
@@ -14,13 +15,16 @@ import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Final
 
 import structlog
+from daimon.core.connections import moved
 from daimon.core.connections.access import list_shares
 from daimon.core.connections.decide import decide_call, decide_read
 from daimon.core.connections.model import Level, Offered, Reach, ToolKind
 from daimon.core.mcp_skills.manifest import SkillEntry
+from daimon.core.stores import connection_moves as moves
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import (
@@ -92,7 +96,7 @@ def digest(tool: Listed) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _hints(tool: Listed) -> ToolAnnotations | None:
+def hints_of(tool: Listed) -> ToolAnnotations | None:
     """The two hints `classify_tool` reads. Read here, not through `mcp_tool_annotations`,
     which imports the turn pipeline and that imports it back."""
     raw = tool.get("annotations")
@@ -108,7 +112,7 @@ def _hints(tool: Listed) -> ToolAnnotations | None:
 def _marked(tool: Listed) -> bool:
     """Whether the server itself says the tool only reads, or it is the server's
     instructions, which nothing runs."""
-    hints = _hints(tool)
+    hints = hints_of(tool)
     said = hints is not None and hints.read_only_hint is True and not hints.destructive_hint
     return said or _name(tool) == INSTRUCTIONS
 
@@ -123,7 +127,7 @@ def tool_kind(tool: Listed) -> ToolKind:
         _NO_POLICY,
         server_name=_SERVER,
         tool_name=name,
-        annotations=_hints(tool),
+        annotations=hints_of(tool),
     )
     return "read" if effect == "read" else "change"
 
@@ -300,8 +304,38 @@ async def _ask_admins(session: AsyncSession, conn: ConnectionRow) -> None:
         )
 
 
+async def _approve_as_found(
+    session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed], now: datetime
+) -> None:
+    """The first listing of a connection made from a server agents already had: until
+    `approve_until` each tool may do what it did that day. After it, only one that no agent could
+    use is decided, and the rest waits for an admin."""
+    until = await store.end_approve_until(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    rows = await moves.list_moves(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    if until is None or not rows:
+        return
+    for tool in listed:
+        if (name := _name(tool)) is None:
+            continue
+        level = "full" if name == INSTRUCTIONS else moved.level(rows, name, hints_of(tool))
+        if level == "none" or now < until:
+            await store.set_tool(
+                session,
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                name=name,
+                level=level,
+                by=None,
+                now=now,
+            )
+
+
 async def note_listing(
-    session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed]
+    session: AsyncSession,
+    conn: ConnectionRow,
+    listed: Sequence[Listed],
+    *,
+    now: datetime | None = None,
 ) -> list[str]:
     """Record what the server lists now, and return the names with a new wording (it waits).
     When that brings a new wording and `_asks_admins`, every wording waiting for an admin's
@@ -310,6 +344,8 @@ async def note_listing(
     changed = await store.note_tools(
         session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
     )
+    if conn.approve_until is not None:
+        await _approve_as_found(session, conn, listed, now or datetime.now(UTC))
     if changed and await _asks_admins(session, conn):
         await _ask_admins(session, conn)
     return changed

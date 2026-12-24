@@ -1245,6 +1245,9 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
         # The switch-day swap reports each operator entry against the new server names;
         # it never decides a call.
         "packages/adapters/cli/daimon/adapters/cli/commands/cutover/swap.py",
+        # Moving servers to connections asks whether any entry names one of two servers;
+        # it never decides a call.
+        "packages/core/daimon/core/connections/moved.py",
     }
     found: set[str] = set()
     for path in sorted(root.glob("packages/**/daimon/**/*.py")):

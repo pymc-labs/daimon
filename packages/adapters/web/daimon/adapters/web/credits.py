@@ -261,7 +261,11 @@ def credits_router(runtime: WebRuntime) -> APIRouter:
                 return None
             try:
                 return await retrieve_agent_cached(
-                    turns.deps.anthropic, turns.deps.resolver_cache, tenant_id, agent_id
+                    turns.deps.anthropic,
+                    turns.deps.resolver_cache,
+                    tenant_id,
+                    agent_id,
+                    records=runtime.sessionmaker,
                 )
             except (APIStatusError, ScopeViolation):
                 return None  # deleted, or not this workspace's: shown as removed
