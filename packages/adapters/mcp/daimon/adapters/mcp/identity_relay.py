@@ -626,13 +626,18 @@ def _operation(
 
 
 def _tool_name(parsed: object) -> str | None:
-    """The tool a parsed `tools/call` names, clipped and safe for a log line."""
-    name = called_tool(parsed)
-    return (
-        "".join(char if char.isprintable() else "?" for char in name[:64])
-        if name is not None
-        else None
-    )
+    """The tool a parsed `tools/call` names, clipped and safe for a log line. A batch's
+    distinct ones are joined like `_methods`; a comma inside a name is replaced."""
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    names: dict[str, None] = {}
+    for message in messages:
+        if (name := called_tool(message)) is not None:
+            clean = (char if char.isprintable() and char != "," else "?" for char in name[:64])
+            names["".join(clean)] = None
+    shown = list(names)[:_LOGGED_METHODS]
+    if len(names) > len(shown):
+        shown.append(f"+{len(names) - len(shown)}")
+    return ",".join(shown) or None
 
 
 def _relay_reads(

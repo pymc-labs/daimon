@@ -1184,6 +1184,9 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
         "tools/list,tools/call",
         None,
     ], "each line names its method, a batch its distinct ones, a stream none"
+    assert [line["tool"] for line in relayed] == [None, None, None, "send", "send", None], (
+        "a batch names the tool it calls"
+    )
     assert {line["held_ms"] for line in relayed} == {0}, "and that none was held"
     assert [line["http"] for line in relayed] == [*["POST"] * 5, "GET"], "and its verb"
     assert '"text"' not in json.dumps(relayed), "never a tool's input"
