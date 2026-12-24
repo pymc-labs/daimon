@@ -8,10 +8,10 @@ hold what a server lists, each with a digest so a changed one goes back to waiti
 `connection_agent_people` who lets such an agent use their own sign-in; `connection_requests`
 holds the decisions admins are asked for; `connection_consents` records that a person let an
 agent use their connections in one conversation.
-The credential form gains the `connection_key` and `connection_sign_in` kinds, and the
-`connection_id` they are for. Contract only for
-the replaced check on `credential_requests.kind`: it accepts every kind the release still
-running writes.
+The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
+they are for and what a `connect` card showed. It and `task_continuations` record whether the
+person's own turn began them (`own_turn`). Contract only for the replaced check on
+`credential_requests.kind`: it accepts every kind the release still running writes.
 
 downgrade: destructive
 schema: contract
@@ -31,6 +31,7 @@ depends_on: str | None = None
 
 _UUID = postgresql.UUID(as_uuid=True)
 _KINDS = "'env', 'env_file', 'mcp', 'mcp_oauth', 'repo', 'skill_repo', 'watch_credential'"
+_OWN_TURN = ("credential_requests", "task_continuations")
 
 
 def _now(name: str) -> sa.Column[datetime]:
@@ -318,15 +319,22 @@ def upgrade() -> None:
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
-        f"CHECK (kind IN ({_KINDS}, 'connection_key', 'connection_sign_in'))"
+        f"CHECK (kind IN ({_KINDS}, 'connect', 'connection_sign_in'))"
     )
     op.add_column("credential_requests", sa.Column("connection_id", _UUID, nullable=True))
+    op.add_column("credential_requests", sa.Column("shown", postgresql.JSONB(), nullable=True))
+    for table in _OWN_TURN:
+        op.add_column(
+            table,
+            sa.Column("own_turn", sa.Boolean(), server_default=sa.text("false"), nullable=False),
+        )
 
 
 def downgrade() -> None:
-    op.execute(
-        "DELETE FROM credential_requests WHERE kind IN ('connection_key', 'connection_sign_in')"
-    )
+    op.execute("DELETE FROM credential_requests WHERE kind IN ('connect', 'connection_sign_in')")
+    for table in _OWN_TURN:
+        op.drop_column(table, "own_turn")
+    op.drop_column("credential_requests", "shown")
     op.drop_column("credential_requests", "connection_id")
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(

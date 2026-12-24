@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Awaitable, Callable
 
 import httpx
 from cryptography.fernet import MultiFernet
@@ -63,6 +64,7 @@ async def begin(
         channel_id="",
         expires_at=now + FLOW_TTL,
         idempotency_key=uuid.uuid4(),
+        connection_id=conn.id,
         target_ma_agent_id=str(conn.id),
         target_name=conn.name,
         requested_work=None,
@@ -75,9 +77,8 @@ async def begin(
 
 
 def is_connection_flow(request: CredentialRequestRow | None, flow: McpOAuthFlowRow) -> bool:
-    """Whether the flow is a connection's, from the request that began it: `begin` records the
-    connection's id where an agent's request records its agent's name."""
-    return request is not None and request.target_ma_agent_id == str(flow.agent_id)
+    """Whether the flow is a connection's: the request that began it names the connection."""
+    return request is not None and request.connection_id == flow.agent_id
 
 
 async def _connection_of(session: AsyncSession, flow: McpOAuthFlowRow) -> ConnectionRow | None:
@@ -92,6 +93,9 @@ async def _connection_of(session: AsyncSession, flow: McpOAuthFlowRow) -> Connec
     )
 
 
+Work = Callable[[AsyncSession, ConnectionRow], Awaitable[None]]
+
+
 async def complete(
     http: httpx.AsyncClient,
     *,
@@ -101,8 +105,10 @@ async def complete(
     now: dt.datetime,
     session_factory: async_sessionmaker[AsyncSession],
     configured_client: bool = False,
+    prepare: Callable[[str], Awaitable[Work]] | None = None,
 ) -> ConnectionRow:
-    """Exchange the code and store the person's grant; the flow row is already spent.
+    """Exchange the code and store the person's grant; the flow row is already spent. `prepare`
+    gets the new access token and answers with what is done in the grant's own transaction.
 
     Raises `ConnectionSignInRefusedError`, storing nothing, if the connection changed or went
     while the person was signing in.
@@ -120,6 +126,7 @@ async def complete(
     )
     if configured_client:
         tokens = tokens.model_copy(update={"scope": refresh_scope(tokens.scope, flow.scope)})
+    work = None if prepare is None else await prepare(tokens.access_token)
     async with session_factory() as session, session.begin():
         conn = await _connection_of(session, flow)
         if conn is None:
@@ -127,6 +134,8 @@ async def complete(
         await store_connector_grant(
             session, flow=flow, tokens=tokens, client=client, fernet=fernet, now=now
         )
+        if work is not None:
+            await work(session, conn)
     return conn
 
 

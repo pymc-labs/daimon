@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -32,6 +32,7 @@ from daimon.core.connections.model import (
     Deps,
     Done,
     Outcome,
+    Person,
     Refused,
     SignIn,
     SkillsMode,
@@ -42,6 +43,7 @@ from daimon.core.connections.model import (
 )
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.connector_relay import relay_url as connector_url
+from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.ma_identity import derive_agent_uuid
@@ -66,8 +68,11 @@ from daimon.core.stores.connections import (
     ShareRow,
 )
 from daimon.core.stores.connector_tokens import delete_connector_tokens_for_agent
+from daimon.core.stores.credential_requests import peek_credential_request
+from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
 from daimon.core.stores.identity import list_principals_by_external_ids, platform_external_ids
 from daimon.core.stores.spaces import space_ids
+from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -136,6 +141,60 @@ def _is_door(deps: Deps, key: str, url: str) -> bool:
     )
 
 
+def _address_refusal(deps: Deps, key: str, url: str) -> Refused | None:
+    if get_mcp_server_name_rejection(key) or get_reserved_mcp_rejection(
+        server_name=key, url=url, public_url=deps.public_url
+    ):
+        return Refused("This name or address is kept for Daimon itself. Choose another.")
+    return Refused(DOOR_CONNECTION_REFUSAL) if _is_door(deps, key, url) else None
+
+
+def new_refusal(deps: Deps, name: str, url: str) -> Refused | None:
+    """Why nobody may add a server under this name at this address, asked before it is
+    contacted."""
+    if not name.strip():
+        return Refused("Give the connection a name.")
+    try:
+        assert_public_https_url(url, what="address")
+    except McpUrlError:
+        return Refused(
+            "Use the public https address of the server, such as https://example.com/mcp."
+        )
+    return _address_refusal(deps, _slug(name, set()), url)
+
+
+async def create(
+    session: AsyncSession,
+    deps: Deps,
+    person: Person,
+    *,
+    name: str,
+    url: str,
+    sign_in: SignIn,
+    signed_server: str | None = None,
+    changes: Changes = "reads",
+) -> ConnectionRow | Refused:
+    """Save a new connection as `person`'s, at an address already checked."""
+    taken = {c.key for c in await store.list_connections(session, tenant_id=person.tenant_id)}
+    key = _slug(name, taken)
+    if (refusal := _address_refusal(deps, key, url)) is not None:
+        return refusal
+    try:
+        return await store.create_connection(
+            session,
+            tenant_id=person.tenant_id,
+            key=key,
+            name=name.strip(),
+            url=url,
+            sign_in=sign_in,
+            signed_server=signed_server,
+            changes=changes,
+            added_by=person.account_id,
+        )
+    except ConnectionTaken:
+        return Refused("Another connection took this name just now. Add it again.")
+
+
 async def add(
     deps: Deps,
     actor: Actor,
@@ -164,49 +223,32 @@ async def add(
             return Refused(str(err))
         url = entry.url
     else:
-        signed_server = None
-        url = url or ""
-        try:
-            assert_public_https_url(url, what="address")
-        except McpUrlError:
-            return Refused(
-                "Use the public https address of the server, such as https://example.com/mcp."
-            )
+        signed_server, url = None, url or ""
+        if (refusal := new_refusal(deps, name, url)) is not None:
+            return refusal
     async with deps.sessions.begin() as session:
-        taken = {
-            c.key for c in await store.list_connections(session, tenant_id=actor.person.tenant_id)
-        }
-        key = _slug(name, taken)
-        if get_mcp_server_name_rejection(key) or get_reserved_mcp_rejection(
-            server_name=key, url=url, public_url=deps.public_url
-        ):
-            return Refused("This name or address is kept for Daimon itself. Choose another.")
-        if _is_door(deps, key, url):
-            return Refused(DOOR_CONNECTION_REFUSAL)
-        try:
-            conn = await store.create_connection(
-                session,
-                tenant_id=actor.person.tenant_id,
-                key=key,
-                name=name.strip(),
-                url=url,
-                sign_in=sign_in,
-                signed_server=signed_server,
-                added_by=actor.person.account_id,
-            )
-        except ConnectionTaken:
-            return Refused("Another connection took this name just now. Add it again.")
+        conn = await create(
+            session,
+            deps,
+            actor.person,
+            name=name,
+            url=url,
+            sign_in=sign_in,
+            signed_server=signed_server,
+        )
+    if isinstance(conn, Refused):
+        return conn
     return Done(f"{conn.name} is added.", connection=conn)
 
 
-async def _waiting_tools(session: AsyncSession, conn: ConnectionRow) -> dict[str, str]:
+async def waiting_tools(session: AsyncSession, conn: ConnectionRow) -> dict[str, str]:
     """Each waiting wording by its digest, with its tool's name, as a first share request
     names them."""
     tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     return {t.digest: t.name for t in tools if t.state == "waiting"}
 
 
-async def _approve_wording(
+async def approve_wording(
     session: AsyncSession,
     conn: ConnectionRow,
     tool: ConnectionToolRow,
@@ -257,7 +299,7 @@ async def _first_share_effects(
             requested_by=None,
         )
     for tool in approved:
-        await _approve_wording(session, conn, tool, by, now)
+        await approve_wording(session, conn, tool, by, now)
     await store.mark_reviewed(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     if skills is not None:
         await store.set_skills_mode(
@@ -370,9 +412,7 @@ async def share(
         if not actor.admin:
             if row.state == "approved":
                 return Done("Already shared.", share=row)
-            payload: dict[str, Any] = (
-                {"tools": await _waiting_tools(session, conn)} if first else {}
-            )
+            payload: dict[str, Any] = {"tools": await waiting_tools(session, conn)} if first else {}
             return await _ask(
                 session,
                 actor,
@@ -401,7 +441,7 @@ async def share(
             await _first_share_effects(
                 session,
                 conn,
-                named=await _waiting_tools(session, conn),
+                named=await waiting_tools(session, conn),
                 skills=skills,
                 by=me,
                 now=now,
@@ -624,7 +664,7 @@ async def _agent_refusal(
     return shareable_agent(policy, agent)
 
 
-async def _channel_agent_refusal(
+async def channel_agent_refusal(
     deps: Deps, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
 ) -> Refused | None:
     """A channel's own agent changes only inside its channel, and a request is decided anywhere."""
@@ -723,7 +763,7 @@ async def ask_for_agent(
     """Ask an admin to give a connection the actor manages to an agent they may not change. The
     request names the tools that wait: approving gives the connection and approves exactly those.
     `form_id` is the request card that holds the work that waits for this."""
-    if (refusal := await _channel_agent_refusal(deps, actor.person.tenant_id, agent)) is not None:
+    if (refusal := await channel_agent_refusal(deps, actor.person.tenant_id, agent)) is not None:
         return refusal
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
@@ -733,15 +773,35 @@ async def ask_for_agent(
             return Refused(NOT_YOURS)
         if (refusal := agents.giving_refusal(deps, conn, agent)) is not None:
             return refusal
-        return await _ask(
+        return await ask_to_give(
             session,
             actor,
-            kind="agent",
-            connection_id=conn.id,
+            conn,
             agent_id=agent.id,
+            agent_name=agent_name_of(agent),
             form_id=form_id,
-            payload={"agent": agent_name_of(agent), "tools": await _waiting_tools(session, conn)},
         )
+
+
+async def ask_to_give(
+    session: AsyncSession,
+    actor: Actor,
+    conn: ConnectionRow,
+    *,
+    agent_id: str,
+    agent_name: str,
+    form_id: str | None,
+) -> Waiting:
+    """`ask_for_agent` in the caller's transaction, once it checked who may ask."""
+    return await _ask(
+        session,
+        actor,
+        kind="agent",
+        connection_id=conn.id,
+        agent_id=agent_id,
+        form_id=form_id,
+        payload={"agent": agent_name, "tools": await waiting_tools(session, conn)},
+    )
 
 
 async def decide(
@@ -821,7 +881,7 @@ async def _agent_problem(deps: Deps, tenant_id: uuid.UUID, request_id: uuid.UUID
         return "This agent is gone. Decline the request."
     if conn is None:
         return await _agent_refusal(deps, tenant_id, agent)
-    refusal = agents.giving_refusal(deps, conn, agent) or await _channel_agent_refusal(
+    refusal = agents.giving_refusal(deps, conn, agent) or await channel_agent_refusal(
         deps, tenant_id, agent
     )
     return None if refusal is None else refusal.text
@@ -868,10 +928,11 @@ async def _carry_out(
                 return
             if req.agent_id is not None:
                 await agents.add_to_agent(session, conn, req.agent_id, by=by)
+                await _go_on(session, req, conn, now)
             shown = inbox.named(req, "tools")
             for tool in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id):
                 if tool.state == "waiting" and tool.digest in shown:
-                    await _approve_wording(session, conn, tool, by, now)
+                    await approve_wording(session, conn, tool, by, now)
             return
         case "skills":
             assert conn is not None, "a skills request names its connection"
@@ -890,6 +951,44 @@ async def _carry_out(
                         state="approved",
                     )
             return
+
+
+async def _go_on(
+    session: AsyncSession, req: ConnectionRequestRow, conn: ConnectionRow, now: datetime
+) -> None:
+    """The request card behind an approved giving: its press was its person's yes to the agent
+    using their own sign-in, and the work it holds goes on as them, once."""
+    form = (
+        None if req.form_id is None else await peek_credential_request(session, token=req.form_id)
+    )
+    if form is None or form.account_id != req.requested_by or req.agent_id is None:
+        return
+    await say_yes(session, conn, req.agent_id, form.account_id)
+    if await get_continuation(session, idempotency_key=form.idempotency_key) is None:
+        await go_on(session, form, now)
+
+
+async def say_yes(
+    session: AsyncSession, conn: ConnectionRow, agent_id: str, account_id: uuid.UUID
+) -> None:
+    """The person's own press: the agent may use their account on a connection it was given."""
+    if conn.sign_in in ("person", "signed"):
+        await agent_people.allow(
+            session,
+            tenant_id=conn.tenant_id,
+            connection_id=conn.id,
+            agent_id=agent_id,
+            account_id=account_id,
+        )
+
+
+async def go_on(session: AsyncSession, form: CredentialRequestRow, now: datetime) -> None:
+    """The work a request card holds goes on in its conversation, as the person who pressed it.
+    The wake poller starts it: the press may be answered in another process."""
+    await record_input_continuation(
+        session, form, platform=cast('ChatPlatform | Literal["web"]', form.platform),
+        available_at=now,
+    )  # fmt: skip
 
 
 async def forget_left(

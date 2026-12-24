@@ -58,6 +58,7 @@ async def record_continuation(
     requested_work: str | None = None,
     available_at: datetime | None = None,
     attended: bool = False,
+    own_turn: bool = False,
     counts_from: datetime | None = None,
 ) -> TaskContinuationRow:
     """Queue a continuation as `pending`. Writing it dispatches nothing.
@@ -89,6 +90,7 @@ async def record_continuation(
         requested_work=requested_work,
         reason=reason,
         attended=attended,
+        own_turn=own_turn,
         idempotency_key=idempotency_key,
         available_at=available_at,
     )

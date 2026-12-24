@@ -30,10 +30,11 @@ imports an adapter or a platform SDK.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Final, Literal, Self, cast
+from typing import Any, Final, Literal, Self, cast
 
+from daimon.core.connections import connect_card
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.credential_requests import (
     build_custom_id,
@@ -86,7 +87,8 @@ CardKind = Literal[
     "repo",
     "skill_repo",
     "watch_credential",
-    "connection_key",
+    #: A connection's own cards; `connections.connect_card` words them.
+    "connect",
     "connection_sign_in",
     "switch",
     "call",
@@ -122,6 +124,8 @@ ENV_FILE_KEPT_LINE: Final[str] = "We save the keys, not the file."
 #: The longest text a card's `box` takes.
 BOX_LIMIT: Final[int] = 500
 RECEIVED_FOOTER: Final[str] = "Received. Saving…"
+#: A connection's card once its person has their sign-in link.
+SIGNING_IN_FOOTER: Final[str] = "Waiting for the sign-in."
 EXPIRED_HEADLINE: Final[str] = "⌛ This form expired."
 #: `replaced` is the one state nobody asked for: the requester asked again in
 #: the same thread, so this form was retired unclicked. Its copy names no
@@ -146,8 +150,6 @@ _BUTTON_LABEL: Final[dict[CardKind, str]] = {
     "repo": "🔐 Use my GitHub token",
     "skill_repo": "🔐 Use my GitHub token",
     "watch_credential": "🔐 Enter it privately",
-    "connection_key": "🔐 Enter it privately",
-    "connection_sign_in": "🔗 Get my sign-in link",
 }
 
 # Leading emoji → state, for a reader (parity driver, QA script) holding only
@@ -295,16 +297,6 @@ def _requested_content(
                 "It is never shown in chat.",
             ),
         )
-    if kind == "connection_key":
-        return (
-            f"🔑 The shared key for {target}",
-            ("Everyone who uses it through Daimon uses this key. It is never shown in chat.",),
-        )
-    if kind == "connection_sign_in":
-        return (
-            f"🔌 Sign in to {target}",
-            ("You get a private sign-in link. Only you can use it.",),
-        )
     if kind == "mcp_oauth":
         if mcp_server_url is None:
             raise ValueError("kind='mcp_oauth' requires mcp_server_url")
@@ -359,8 +351,8 @@ def _expired_fact(
         phrase = f"connect {agent_name} to {target}"
     elif kind == "watch_credential":
         phrase = f"set up your watch key for {target}"
-    elif kind == "connection_key":
-        phrase = f"set the shared key for {target}"
+    elif kind == "connect":
+        phrase = f"connect {target}"
     elif kind == "connection_sign_in":
         phrase = f"sign you in to {target}"
     elif kind == "repo":
@@ -489,6 +481,7 @@ def build_posted_card(
     replaces: str | None = None,
     retry_reason: str | None = None,
     saving_notice: str | None = None,
+    shown: Mapping[str, Any] | None = None,
 ) -> PostedCard:
     """Build the card for one posted control in one state.
 
@@ -496,14 +489,19 @@ def build_posted_card(
     name for `env`, the server name for `mcp`, `owner/repo` for the two repo
     kinds (`repo` overrides it for display when the row holds a full URL), and
     nothing meaningful for `env_file`. `replaces` names the held key an `env`
-    alias would have retargeted, for a `replacement_admin_required` refusal.
+    alias would have retargeted, for a `replacement_admin_required` refusal. `shown` is what a
+    connection's card says (`connections.connect_card`); such a card needs no `outcome` and no
+    `refusal`.
 
     Raises `ValueError` for a combination that cannot exist: an outcome state
     without an `outcome`, a `refused` state without a `refusal`, an `mcp`
     request without its URL, a repo request without a branch, or an outcome
     whose availability is `ready_now`.
     """
-    if (outcome is not None) != (state in ("applied", "partial")):
+    of_connection = kind in connect_card.CONNECT_KINDS
+    if of_connection and state == "refused":
+        refusal = refusal or "connection_refused"
+    if (outcome is not None) != (state in ("applied", "partial")) and not of_connection:
         raise ValueError("outcome belongs to state='applied' or state='partial' only")
     if (refusal is not None) != (state == "refused"):
         raise ValueError("refusal belongs to state='refused' only")
@@ -517,28 +515,32 @@ def build_posted_card(
     repo_display = repo or target
 
     if state in ("requested", "received"):
-        headline, facts = _requested_content(
-            kind,
-            agent_name=agent_name,
-            target=target,
-            repo_display=repo_display,
-            branch=branch,
-            mcp_server_url=mcp_server_url,
-            skill_repo_isolated=skill_repo_isolated,
-        )
+        if of_connection:
+            headline, facts, label = connect_card.requested(
+                kind, shown, name=target, agent=agent_name
+            )
+        else:
+            label = _BUTTON_LABEL[kind]
+            headline, facts = _requested_content(
+                kind,
+                agent_name=agent_name,
+                target=target,
+                repo_display=repo_display,
+                branch=branch,
+                mcp_server_url=mcp_server_url,
+                skill_repo_isolated=skill_repo_isolated,
+            )
         if state == "received":
             return PostedCard(
                 kind=kind,
                 state=state,
                 headline=headline,
                 facts=facts,
-                footer=saving_notice or RECEIVED_FOOTER,
+                footer=saving_notice or (SIGNING_IN_FOOTER if of_connection else RECEIVED_FOOTER),
             )
         if expires_at.tzinfo is None:
             raise ValueError("expires_at must be timezone-aware")
-        button = CardButton(
-            label=_BUTTON_LABEL[kind], style="primary", custom_id=build_custom_id(token)
-        )
+        button = CardButton(label=label, style="primary", custom_id=build_custom_id(token))
         return PostedCard(
             kind=kind,
             state=state,
@@ -550,7 +552,9 @@ def build_posted_card(
             expires_at_unix=int(expires_at.timestamp()),
         )
 
-    if state in ("applied", "partial"):
+    if of_connection and state == "applied":
+        lines = connect_card.applied(kind, shown, name=target, agent=agent_name)
+    elif state in ("applied", "partial"):
         lines = _outcome_content(state, outcome)
     elif state == "expired":
         lines = (
@@ -623,4 +627,5 @@ def card_for_request(
         replaces=replaces,
         retry_reason=retry_reason,
         saving_notice=saving_notice,
+        shown=row.shown,
     )

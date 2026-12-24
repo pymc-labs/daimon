@@ -24,6 +24,7 @@ from daimon.core.connections.model import (
     keys_missing,
     manages,
 )
+from daimon.core.connections.review import ask_admins
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.features.model_input import is_isolated
 from daimon.core.ma_identity import derive_agent_uuid
@@ -62,6 +63,11 @@ def giving_refusal(
         return Refused(missing)
     if conn.sign_in == "key" and conn.key_ciphertext is None:
         return Refused("This connection has no saved key yet. Save its key first.")
+    return no_connections(agent)
+
+
+def no_connections(agent: BetaManagedAgentsAgent) -> Refused | None:
+    """Why this agent can use no connection at all."""
     return Refused(_NO_TOOLS) if is_isolated(agent) else None
 
 
@@ -133,6 +139,8 @@ async def give(
     try:
         async with deps.sessions.begin() as session:
             await add_to_agent(session, conn, agent.id, by=actor.person.account_id, name=name)
+            if not actor.admin:
+                await ask_admins(session, conn)
     except AgentNameTaken:
         return Refused(_NAME_TAKEN)
     except IntegrityError:
@@ -205,6 +213,7 @@ __all__ = [
     "built_in_by_admin",
     "give",
     "giving_refusal",
+    "no_connections",
     "set_outside",
     "take",
 ]

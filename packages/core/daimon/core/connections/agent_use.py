@@ -40,6 +40,7 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connections import ConnectionRow, SignIn
+from daimon.core.stores.credential_requests import get_credential_request_by_idempotency_key
 from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import clear_feature_value, list_agent_rows_with_value
 from daimon.core.stores.spaces import space_ids
@@ -175,10 +176,34 @@ class AgentTurn:
 async def own_turn(session: AsyncSession, origin: TurnOriginRow, *, now: datetime) -> bool:
     """Whether the person's own message began the turn, or their press on a card that such a
     turn showed. A task another agent hands over is not their message."""
-    if is_live_person_turn(origin, now=now):
+    if is_live_person_turn(origin, now=now) or await _form_behind(session, origin, now=now):
         return True
     card = await card_behind(session, origin, now=now)
     return card is not None and card.reference.get(OWN_TURN) is True
+
+
+async def _form_behind(session: AsyncSession, origin: TurnOriginRow, *, now: datetime) -> bool:
+    """Whether the turn goes on from the person's own request card (`own_turn` on its row: only
+    a connection's card has it) that a turn of theirs with this agent showed."""
+    wake = await get_running_wake_row(
+        session,
+        tenant_id=origin.tenant_id,
+        platform=origin.platform,
+        thread_id=origin.thread_id,
+        owner=origin.id.hex,
+        now=now,
+    )
+    if wake is None or wake.reason != "private_input_applied":
+        return False
+    form = await get_credential_request_by_idempotency_key(
+        session, idempotency_key=wake.idempotency_key
+    )
+    return (
+        form is not None
+        and form.own_turn
+        and form.account_id == origin.account_id
+        and form.target_ma_agent_id == origin.responder_ma_agent_id
+    )
 
 
 async def _member(session: AsyncSession, place: CallPlace) -> Person | None:
@@ -221,7 +246,8 @@ async def agent_chat_turn(
 async def _timer_s_owner(
     session: AsyncSession, origin: TurnOriginRow, place: CallPlace, *, now: datetime
 ) -> Person | None:
-    """Who set the timer whose turn this is; None for any other turn nobody attends."""
+    """Who set the timer whose turn this is, in a turn of their own; None for any other turn
+    nobody attends."""
     row = await get_running_wake_row(
         session,
         tenant_id=origin.tenant_id,
@@ -233,6 +259,7 @@ async def _timer_s_owner(
     if (
         row is None
         or not set_by_person(row)
+        or not row.own_turn
         or row.requester_account_id != place.person
         or row.target_ma_agent_id != origin.responder_ma_agent_id
     ):
@@ -259,7 +286,11 @@ async def turn_of(
         pass
     elif not place.attended:
         owner = await _timer_s_owner(session, origin, place, now=now)
-    elif origin.human_invocation is True or await card_behind(session, origin, now=now) is not None:
+    elif (
+        origin.human_invocation is True
+        or await card_behind(session, origin, now=now) is not None
+        or await _form_behind(session, origin, now=now)
+    ):
         member = await _member(session, place)
     person = member if place.held is None else None
     own = member is not None and await own_turn(session, origin, now=now)

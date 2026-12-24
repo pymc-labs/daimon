@@ -416,7 +416,7 @@ async def sign_in_link(deps: CallDeps, person: Person, conn: ConnectionRow) -> s
         return await sign_in.begin(session, person, conn, deps.app_root_url, deps.upstream.clock())
 
 
-async def _signs_in_to(
+async def signs_in_to(
     deps: CallDeps, actor: Actor, connection_id: uuid.UUID, agent_id: str | None
 ) -> ConnectionRow | Refused:
     """The connection, where the asker may sign in to it, by the one rule every place that
@@ -454,7 +454,7 @@ async def sign_in_refusal(
 ) -> Refused | None:
     """Why the asker cannot sign in to this connection, asked before a link is made; None
     where they can."""
-    found = await _signs_in_to(deps, actor, connection_id, agent_id)
+    found = await signs_in_to(deps, actor, connection_id, agent_id)
     return found if isinstance(found, Refused) else None
 
 
@@ -463,7 +463,7 @@ async def start_sign_in(
 ) -> str | Refused:
     """A sign-in link for the asker alone, good for ten minutes. `agent_id` is the agent whose
     card they pressed: their press lets it use this sign-in (`allow_agent`)."""
-    found = await _signs_in_to(deps, actor, connection_id, agent_id)
+    found = await signs_in_to(deps, actor, connection_id, agent_id)
     if isinstance(found, Refused):
         return found
     if agent_id is not None:

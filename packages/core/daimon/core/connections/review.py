@@ -29,6 +29,7 @@ from daimon.core.stores.connections import (
     SkillNote,
     ToolNote,
 )
+from daimon.core.stores.credential_requests import admin_s_card
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from pydantic import JsonValue
@@ -245,6 +246,30 @@ async def _asks_admins(session: AsyncSession, conn: ConnectionRow) -> bool:
     return False
 
 
+async def ask_admins(
+    session: AsyncSession, conn: ConnectionRow, *, form_id: str | None = None
+) -> bool:
+    """Put every wording waiting for an admin's check into the connection's one open request.
+    False where none waits. `form_id` is the request card of an admin who connected it, who is
+    asked under that card."""
+    waiting = {
+        row.digest: row.name
+        for row in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        if row.state == "waiting"
+    }
+    if waiting:
+        await requests.open_request(
+            session,
+            tenant_id=conn.tenant_id,
+            kind="tools",
+            connection_id=conn.id,
+            form_id=form_id,
+            payload={"tools": waiting},
+            requested_by=None,
+        )
+    return bool(waiting)
+
+
 async def note_listing(
     session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed]
 ) -> list[str]:
@@ -255,21 +280,12 @@ async def note_listing(
     changed = await store.note_tools(
         session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
     )
-    if not changed or not await _asks_admins(session, conn):
+    if not changed:
         return changed
-    waiting = {
-        row.digest: row.name
-        for row in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-        if row.state == "waiting"
-    }
-    await requests.open_request(
-        session,
-        tenant_id=conn.tenant_id,
-        kind="tools",
-        connection_id=conn.id,
-        payload={"tools": waiting},
-        requested_by=None,
-    )
+    # An admin who connected it before its tools were known is still asked about them.
+    form_id = None if conn.reviewed else await admin_s_card(session, connection_id=conn.id)
+    if form_id is not None or await _asks_admins(session, conn):
+        await ask_admins(session, conn, form_id=form_id)
     return changed
 
 
@@ -320,6 +336,7 @@ __all__ = [
     "INSTRUCTIONS",
     "INSTRUCTIONS_LIMIT",
     "Listed",
+    "ask_admins",
     "digest",
     "instructions",
     "note_listing",

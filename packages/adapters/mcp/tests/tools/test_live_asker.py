@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.connections.model import Person
+from daimon.core.connections.requests import go_on
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_approval import revision_now
 from daimon.core.stores import agent_chat_conversations as conversations
-from daimon.core.stores.domain import AccountRow
+from daimon.core.stores.credential_requests import create_credential_request
+from daimon.core.stores.domain import AccountRow, TurnOriginRow
 from daimon.core.stores.lead_intake import routine_execution
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.session_settle_state import SessionProvenance, record_agent_chat_driver
@@ -208,18 +210,64 @@ async def test_an_agent_chat_uses_the_own_sign_in_of_whose_coding_tool_began_it(
     assert bens is not None and bens.turn.signer is None, "a chat is of one person"
 
 
+async def _begin(session: AsyncSession, origin: TurnOriginRow) -> None:
+    """The one continuation is what `origin` runs."""
+    await session.execute(
+        text(
+            "UPDATE task_continuations SET status = 'claimed', lease_owner = :owner,"
+            " started_at = now(), lease_expires_at = now() + interval '1 hour'"
+        ),
+        {"owner": origin.id.hex},
+    )
+
+
 @pytest.mark.parametrize(
-    ("key", "who", "agent", "signs"),
+    ("presser", "agent", "own", "asks"),
     [
-        (uuid.uuid4(), "ben", AGENT, True),
-        (uuid.uuid5(uuid.uuid4(), "expires"), "ben", AGENT, False),
-        (uuid.uuid4(), "ana", AGENT, False),
-        (uuid.uuid4(), "ben", "agent_other", False),
+        ("ana", AGENT, True, True),
+        ("ana", AGENT, False, False),
+        ("ben", AGENT, True, False),
+        ("ana", "agent_other", True, False),
     ],
-    ids=["theirs", "a_machine_s_notice", "someone_else_s", "another_agent_s"],
+    ids=["her_message", "handed_over", "someone_else_s_press", "another_agent_s_card"],
+)
+async def test_the_turn_after_a_request_card_is_the_presser_s_own(
+    turns: Turns, presser: str, agent: str, own: bool, asks: bool
+) -> None:
+    """Her press on a card that her own message brought about counts as her message does."""
+    origin = await turns.turn(dm=False, human_invocation=False, platform_message_id=None)
+    who, now = getattr(turns, presser), datetime.now(UTC)
+    async with turns.runtime.session_factory.begin() as session:
+        form = await create_credential_request(
+            session, token="t", kind="connect", tenant_id=turns.tenant.id,
+            agent_id=turns.agent_id, account_id=who.id, target="Tracker", mcp_server_url=None,
+            requester_platform_user_id=f"u-{presser}", channel_id="C1",
+            expires_at=now + timedelta(minutes=10), idempotency_key=uuid.uuid4(),
+            target_ma_agent_id=agent, target_name="Analyst", requested_work="file the bug",
+            platform="discord", parent_channel_id="C1", origin_thread_id="T1", own_turn=own,
+        )  # fmt: skip
+        await go_on(session, form, now)
+        await _begin(session, origin)
+
+    asking = await live_asker(turns.runtime, turns.auth())
+
+    assert asking is not None and asking.turn.own is asks
+    assert asking.turn.signer == (_person(turns, turns.ana, "u-ana") if asks else None)
+
+
+@pytest.mark.parametrize(
+    ("key", "who", "agent", "own", "signs"),
+    [
+        (uuid.uuid4(), "ben", AGENT, True, True),
+        (uuid.uuid5(uuid.uuid4(), "expires"), "ben", AGENT, True, False),
+        (uuid.uuid4(), "ana", AGENT, True, False),
+        (uuid.uuid4(), "ben", "agent_other", True, False),
+        (uuid.uuid4(), "ben", AGENT, False, False),
+    ],
+    ids=["theirs", "a_machine_s_notice", "someone_else_s", "another_agent_s", "handed_over"],
 )
 async def test_a_timer_uses_the_own_sign_in_of_who_set_it(
-    turns: Turns, key: uuid.UUID, who: str, agent: str, signs: bool
+    turns: Turns, key: uuid.UUID, who: str, agent: str, own: bool, signs: bool
 ) -> None:
     """The timer runs in a thread of its own; its turn has the id of the claim that began it."""
     origin = await turns.turn(turns.ben, dm=False, attended=False)
@@ -228,15 +276,9 @@ async def test_a_timer_uses_the_own_sign_in_of_who_set_it(
             session, tenant_id=turns.tenant.id, platform="discord", parent_channel_id="C1",
             thread_id="ch:1", requester_account_id=getattr(turns, who).id,
             requester_external_user_id="u-ben", target_ma_agent_id=agent, target_name="Analyst",
-            reason="timer", idempotency_key=key, requested_work="look at the inbox",
+            reason="timer", idempotency_key=key, requested_work="look at the inbox", own_turn=own,
         )  # fmt: skip
-        await session.execute(
-            text(
-                "UPDATE task_continuations SET status = 'claimed', lease_owner = :owner,"
-                " started_at = now(), lease_expires_at = now() + interval '1 hour'"
-            ),
-            {"owner": origin.id.hex},
-        )
+        await _begin(session, origin)
 
     asking = await live_asker(turns.runtime, turns.auth(turns.ben.id))
 

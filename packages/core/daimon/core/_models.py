@@ -2391,7 +2391,7 @@ class CredentialRequest(Base):
         ),
         CheckConstraint(
             "kind IN ('env', 'env_file', 'mcp', 'mcp_oauth', 'repo', 'skill_repo', "
-            "'watch_credential', 'connection_key', 'connection_sign_in')",
+            "'watch_credential', 'connect', 'connection_sign_in')",
             name="ck_credential_requests_kind",
         ),
         UniqueConstraint("idempotency_key", name="uq_credential_requests_idempotency_key"),
@@ -2409,8 +2409,13 @@ class CredentialRequest(Base):
     account_id: Mapped[uuid.UUID]
     target: Mapped[str]
     mcp_server_url: Mapped[str | None]
-    # The connection a `connection_*` card is for; no foreign key, like the ids above.
+    # The connection a `connect` or `connection_sign_in` card is for; no foreign key, like the
+    # ids above. A `connect` card of a server not added yet gets it when it is pressed.
     connection_id: Mapped[uuid.UUID | None]
+    # What a `connect` card showed (`daimon.core.connections.connect_card.Shown`).
+    shown: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    # The card was posted in a turn its person's own message or press began.
+    own_turn: Mapped[FalseFlag]
     requester_platform_user_id: Mapped[str]
     channel_id: Mapped[str]
     platform: Mapped[str | None]
@@ -3610,6 +3615,8 @@ class TaskContinuation(Base):
     id: Mapped[UuidPk]
     tenant_id: Mapped[TenantFK]
     attended: Mapped[FalseFlag]
+    # A timer its person's own turn set: only then may it use their own sign-in.
+    own_turn: Mapped[FalseFlag]
     platform: Mapped[str]
     parent_channel_id: Mapped[str]
     thread_id: Mapped[str]

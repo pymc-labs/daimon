@@ -17,6 +17,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_schedulable
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._live_asker import live_asker
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core.admin_actions import DelegatedAction
@@ -72,6 +73,7 @@ async def _create_timer_impl(
         )
     # require_turn_origin admits only a chat platform's own turn origin.
     platform = cast(ChatPlatform, origin.platform)
+    asking = await live_asker(runtime, auth)
     try:
         when = timers.parse_fire_at(fire_at, now=datetime.now(UTC))
         timer_id = await timers.schedule_timer(
@@ -86,6 +88,7 @@ async def _create_timer_impl(
             target_name=origin.responder_name,
             note=note,
             fire_at=when,
+            own_turn=asking is not None and asking.turn.signer is not None,
         )
     except TimerError as exc:
         raise ToolError(str(exc)) from exc

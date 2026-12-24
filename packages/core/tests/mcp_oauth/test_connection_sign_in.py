@@ -104,9 +104,7 @@ async def test_the_link_is_the_persons_own_and_the_flow_is_held_by_the_connectio
     request = await requests_store.peek_credential_request(db_session, token=flow.request_token)
     assert request is not None and request.used_at == NOW
     assert sign_in.is_connection_flow(request, flow), "the callback can tell it from an agent's"
-    assert not sign_in.is_connection_flow(
-        request.model_copy(update={"target_ma_agent_id": "agent_abc"}), flow
-    )
+    assert not sign_in.is_connection_flow(request.model_copy(update={"connection_id": None}), flow)
 
 
 @pytest.mark.parametrize("kind", ["key", "other_workspace"])

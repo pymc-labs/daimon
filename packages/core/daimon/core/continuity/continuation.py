@@ -300,7 +300,7 @@ async def load_asking_agent_id(
 
 
 def build_input_continuation(
-    row: CredentialRequestRow, *, platform: ChatPlatform
+    row: CredentialRequestRow, *, platform: ChatPlatform | Literal["web"]
 ) -> ContinuationRequest | None:
     """The continuation a consumed private-input request owes, or None.
 
@@ -372,8 +372,9 @@ async def record_input_continuation(
     session: AsyncSession,
     row: CredentialRequestRow,
     *,
-    platform: ChatPlatform,
+    platform: ChatPlatform | Literal["web"],
     carries_work: bool = True,
+    available_at: datetime | None = None,
 ) -> bool:
     """Queue the turn a spent private-input request owes, in the caller's transaction.
 
@@ -382,6 +383,8 @@ async def record_input_continuation(
     the row can address no continuation (`build_input_continuation` is None).
     `carries_work=False` records the row for the trail alone: a partial write
     must not resume work, and `decide_continuation` skips a row with no work.
+    `available_at` lets the wake poller start it, for a caller that may be in another
+    process than the conversation.
     """
     request = build_input_continuation(row, platform=platform)
     if request is None:
@@ -400,6 +403,7 @@ async def record_input_continuation(
         attended=request.attended,
         idempotency_key=request.idempotency_key,
         requested_work=request.requested_work if carries_work else None,
+        available_at=available_at,
     )
     return True
 
