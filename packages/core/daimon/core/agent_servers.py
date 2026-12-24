@@ -74,11 +74,12 @@ def definition_servers(agent: BetaManagedAgentsAgent) -> list[AgentServer]:
         others = False
         if len(toolsets) == 1:
             others = bool(toolsets[0].default_config.enabled)
-            names = [config.name for config in toolsets[0].configs]
+            configs = toolsets[0].configs or ()
+            names = [config.name for config in configs]
             # A tool configured twice follows the default, as neither entry is the one meant.
             tools = {
                 config.name: bool(config.enabled)
-                for config in toolsets[0].configs
+                for config in configs
                 if names.count(config.name) == 1
             }
         found.append(AgentServer(str(server.name), str(server.url), None, tools, others))

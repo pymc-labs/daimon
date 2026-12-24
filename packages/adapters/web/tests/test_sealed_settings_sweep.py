@@ -319,6 +319,9 @@ EXEMPT: dict[str, str] = {
         "workspace level: no channel and no agent (API tokens; MANAGE_INTEGRATIONS)"
     ),
     "POST /api/integrations/connections": _CONNECTION,
+    "POST /api/integrations/connections/asked/{request_id}": (
+        "the reader's own request, whose agent and channel the chat fixed when it asked"
+    ),
     "POST /api/integrations/connections/requests/{request_id}/decision": _CONNECTION,
     "PATCH /api/integrations/connections/{connection_id}": _CONNECTION,
     "DELETE /api/integrations/connections/{connection_id}": _CONNECTION,

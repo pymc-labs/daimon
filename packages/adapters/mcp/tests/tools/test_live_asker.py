@@ -127,11 +127,10 @@ async def test_a_turn_nobody_asks_in_has_no_asker(turns: Turns, fields: dict[str
         {"routine_id": uuid.uuid4(), "execution_id": uuid.uuid4()},
         {"chat_session_id": None},
         {"chat_session_id": "chat-1", "is_chat_execution": True, "token_kind": "agent"},
-        {"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()},
         {"eval_item_id": uuid.uuid4()},
         {"hold": TurnHold(platform="discord", channel_id="D1", client=False)},
     ],
-    ids=["routine", "watch_or_timer", "agent_chat", "workflow", "eval", "held"],
+    ids=["routine", "watch_or_timer", "agent_chat", "eval", "held"],
 )
 async def test_a_run_of_the_agent_alone_has_no_asker(turns: Turns, fields: dict[str, Any]) -> None:
     """Claim 2, also where its owner's own turn runs in the same account at that moment. A member
@@ -144,6 +143,14 @@ async def test_a_run_of_the_agent_alone_has_no_asker(turns: Turns, fields: dict[
     signs = _person(turns, turns.ana, "u-ana") if "hold" in fields else None
     assert asking.turn.signer == signs
     assert asking.turn.agent_id == AGENT, "the agent is still known"
+
+
+async def test_a_workflow_step_that_does_not_run_is_no_agent_at_work(turns: Turns) -> None:
+    """Claim 2. A running step is covered in `test_step_connections.py`."""
+    await turns.turn()
+    ended = turns.auth(workflow_run_id=uuid.uuid4(), execution_id=uuid.uuid4())
+
+    assert await live_asker(turns.runtime, ended) is None, "so it reaches no connection"
 
 
 async def test_a_routine_uses_its_owner_s_own_sign_in(turns: Turns) -> None:
