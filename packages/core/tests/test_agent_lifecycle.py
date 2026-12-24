@@ -37,7 +37,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import connection_consents
+from daimon.core.stores import connection_consents, connections
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
@@ -329,8 +329,14 @@ async def test_archive_ends_the_yeses_people_gave_the_agent(
 ) -> None:
     tenant = await make_tenant(db_session)
     person = await make_account(db_session, tenant=tenant)
+    docs = await connections.create_connection(
+        db_session, tenant_id=tenant.id, key="docs", name="Docs",
+        url="https://docs.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
+    )  # fmt: skip
     keys = [
-        connection_consents.ConsentKey(tenant.id, person.id, agent_id, "discord", "dm:1")
+        connection_consents.ConsentKey(
+            tenant.id, person.id, agent_id, "discord", "dm:1", connection_id=docs.id
+        )
         for agent_id in ("ag_doomed", "ag_kept")
     ]
     for key in keys:

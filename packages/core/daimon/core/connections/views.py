@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -55,12 +56,15 @@ Sessions = async_sessionmaker[AsyncSession]
 @dataclass(frozen=True, slots=True)
 class Entry:
     """One connection in a list. `shares` (waiting and approved) is empty unless the reader
-    manages it; `mine` is whether the reader added it."""
+    manages it; `mine` is whether the reader added it. `via` are the approved shares that give
+    the reader the connection (all of them for who manages it): what a view by Space reads, so
+    nobody learns of a share that is not theirs."""
 
     connection: ConnectionRow
     status: ConnectionStatus
     shares: tuple[ShareRow, ...]
     mine: bool
+    via: tuple[ShareRow, ...] = ()
 
     @property
     def handle(self) -> str:
@@ -95,6 +99,7 @@ def _entry(
     tools: list[ConnectionToolRow],
     skills: list[ConnectionSkillRow],
     managed: bool,
+    reaching: Sequence[ShareRow] = (),
 ) -> Entry:
     own = tuple(s for s in shares if s.connection_id == conn.id)
     # Whoever only reaches a connection can use it: review and waiting are not theirs to see.
@@ -104,6 +109,7 @@ def _entry(
         state if managed or state == "paused" else "ready",
         own if managed else (),
         conn.added_by == actor.person.account_id,
+        tuple(s for s in own if s.state == "approved") if managed else tuple(reaching),
     )
 
 
@@ -115,8 +121,10 @@ async def listing(
     as anyone who only reaches it sees it."""
     person = actor.person
     reach = only
+    reaching: dict[uuid.UUID, tuple[ShareRow, ...]] = {}
     if only is None and not actor.admin:
-        reach = {r.connection.id for r in await reachable(sessions, person, now=now)}
+        reaching = {r.connection.id: r.shares for r in await reachable(sessions, person, now=now)}
+        reach = frozenset(reaching)
     async with sessions() as session:
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
         shares = await list_shares(session, tenant_id=person.tenant_id)
@@ -131,7 +139,9 @@ async def listing(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id
             )
             managed = only is None and manages(actor, conn)
-            entries.append(_entry(actor, conn, shares, tools, skills, managed))
+            entries.append(
+                _entry(actor, conn, shares, tools, skills, managed, reaching.get(conn.id, ()))
+            )
     return entries
 
 

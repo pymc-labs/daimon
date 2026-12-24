@@ -13,8 +13,8 @@ name that does not exist.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, Literal, Protocol
 
@@ -26,6 +26,7 @@ from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
 from daimon.core.channel_audience import ChannelAudience, settled_audience
 from daimon.core.config import Settings
+from daimon.core.connections import moved
 from daimon.core.connections.access import Sessions, on_the_team, reachable
 from daimon.core.connections.model import Person, Reach, Refused, own_account
 from daimon.core.connections.people import person_of
@@ -36,6 +37,7 @@ from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.tool_gate import CONNECTION_KEYS, connections_open
 from daimon.core.host_calls import OWN_TURN, card_behind
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.place_decision import (
     Operation,
     PlaceDecision,
@@ -44,14 +46,21 @@ from daimon.core.place_decision import (
     one_internal_space,
     one_reading_space,
 )
-from daimon.core.stores import agent_owners, artifact_pages, connection_consents, web_chat
+from daimon.core.stores import (
+    agent_owners,
+    artifact_pages,
+    connection_consents,
+    connection_moves,
+    web_chat,
+)
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_consents import ConsentKey, PlaceKind
+from daimon.core.stores.connection_moves import MoveRow
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.connector_tokens import get_connector_token
 from daimon.core.stores.credential_requests import get_credential_request_by_idempotency_key
-from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
+from daimon.core.stores.domain import ConnectorTokenRow, FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import clear_feature_value, list_agent_rows_with_value
 from daimon.core.stores.spaces import space_ids
 from daimon.core.stores.task_continuations import get_running_wake_row
@@ -86,10 +95,14 @@ ROOM_RULE: Final[Mapping[Who, Mapping[RoomKind, Answer]]] = {
     "some": _row("run", "press", "press", "channel", "never"),
 }
 
-ASK_FIRST: Final = "To use more of their connections, ask first: call use_my_connections."
+ASK_FIRST: Final = (
+    "To use one of their other connections, ask first: call use_my_connections with its name."
+)
+SIGN_IN_FIRST: Final = (
+    "They are not signed in to it yet. Call sign_in_to_connection: its card asks for both."
+)
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
 TRY_AGAIN: Final = "I can't check who reads this room. Try again in a moment."
-ROOM_NOTE: Final = "Connections for you alone work in a private chat with me."
 YOUR_OWN: Final = "Ask for this in your own conversation with me."
 IN_A_RUN: Final = (
     "Only what the person this runs for has, and allowed for it, works here. Ask them, or an admin."
@@ -465,18 +478,14 @@ def _only_reads(reach: Reach, room: Room) -> bool:
 class AgentUse:
     """What the agent may use now. `usable` is all that a list or a search may show; `closed` is
     why nothing more of the person's can be used now, the same whatever they have. `lacking` is
-    what a task would use here with its person's yes, which it does not have: only the task's
-    owner is told of it, never the agent."""
+    what the person's yes for one connection would open here: of a task's, only the task's
+    owner is told of it. In a person's own turn it is what `named_for_yes` finds. A list never
+    shows it."""
 
     room: Room
     usable: tuple[Reach, ...]
     closed: str | None
-    lacking: tuple[Reach, ...] = ()
-
-    @property
-    def note(self) -> str | None:
-        """The line a list always ends with; it never depends on what the person has."""
-        return self.closed or (None if self.room.kind == "private" else ROOM_NOTE)
+    lacking: tuple[Reach, ...] = field(default=(), repr=False)
 
     def find(self, key: str) -> Reach | Refused:
         """The connection to read or call by its handle, or why not."""
@@ -486,7 +495,7 @@ class AgentUse:
     def missing(self) -> str:
         """The answer to a name that is not among `usable`: the same for a connection hidden
         here and for one that does not exist."""
-        return self.closed or (UNKNOWN if self.room.kind == "private" else PRIVATE_ONLY)
+        return self.closed or UNKNOWN
 
 
 class Named(Protocol):
@@ -542,7 +551,7 @@ async def _read(
     features = await resolve_features(sessions, settings, where, keys=CONNECTION_KEYS)
     if not connections_open(features.features):
         return Refused(OFF)
-    room = await _room(sessions, turn.place, now, page=turn.page)
+    room = await room_at(sessions, turn.place, now, page=turn.page)
     team = person is not None and (
         (turn.page is None and room.kind != "outsiders") or await on_the_team(sessions, person)
     )
@@ -553,14 +562,18 @@ async def _read(
         if room.kind == "outsiders" and turn.asked and not team
         else ()
     )
+    async with sessions() as session:
+        rows = await connection_moves.list_moves(
+            session, tenant_id=tenant_id, agent_id=turn.agent_id
+        )
+        own = await moved.signed_in(session, rows, None if person is None else person.account_id)
     if person is None:
-        return AgentUse(room, guests, _closed(turn, room, allowed=False))
-    yeses = await _yeses(sessions, turn, now)
+        return AgentUse(room, _called(guests, rows, own), _closed(turn, room, on=False))
+    named, channel = await _yeses(sessions, turn, now)
     changers = await member_owners(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
     on = turn.own and not changers and changers is not None
     on = on and features.get("agent_connections").value == "on"
-    allowed = on or yeses.all
-    reaches = await reachable(sessions, person, now=now)
+    reaches = _called(await reachable(sessions, person, now=now), rows, own)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
         replace(reach, reads_only=_only_reads(reach, room))
@@ -568,23 +581,23 @@ async def _read(
         if _runs_here(
             reach,
             room,
-            yes=reach.connection.id in yeses.named,
-            channel=reach.connection.id in yeses.channel,
+            yes=reach.connection.id in named,
+            channel=reach.connection.id in channel,
         )
         and not (turn.common and reach.own_account)
         and (
-            allowed
-            or reach.connection.id in yeses.named
+            on
+            or reach.connection.id in named
             or not asks_first(reach, shared_by_changers=reach.connection.id in theirs)
             # Nobody can press a card in a person's own app, and what is read stays there.
             or (reach.connection.kept_to_spaces and turn.where == "app")
         )
     ]
     known = {reach.connection.id for reach in usable}
-    more = (reach for reach in guests if reach.connection.id not in known)
+    more = _called([reach for reach in guests if reach.connection.id not in known], rows, own)
     lacking = (
         ()
-        if turn.task is None
+        if turn.task is None and not turn.own
         else tuple(
             reach
             for reach in reaches
@@ -593,7 +606,16 @@ async def _read(
             and not (turn.common and reach.own_account)
         )
     )
-    return AgentUse(room, (*usable, *more), _closed(turn, room, allowed=allowed), lacking)
+    return AgentUse(room, (*usable, *more), _closed(turn, room, on=on), lacking)
+
+
+def _called(
+    reaches: Sequence[Reach], rows: Sequence[MoveRow], signed_in: Collection[uuid.UUID]
+) -> tuple[Reach, ...]:
+    """These under the names the agent knew them by before they were connections."""
+    keys = {reach.connection.id: reach.connection.key for reach in reaches}
+    words = moved.handles(rows, keys, signed_in)
+    return tuple(replace(reach, called=words.get(reach.connection.id)) for reach in reaches)
 
 
 def asks_first(reach: Reach, *, shared_by_changers: bool) -> bool:
@@ -605,30 +627,65 @@ def asks_first(reach: Reach, *, shared_by_changers: bool) -> bool:
     return not shared_by_changers and all(share.audience != "everyone" for share in reach.shares)
 
 
-def _closed(turn: AgentTurn, room: Room, *, allowed: bool) -> str | None:
-    """Why no more of the person's connections can be used, from the turn and the room alone."""
+def _closed(turn: AgentTurn, room: Room, *, on: bool) -> str | None:
+    """Why no more of the person's connections can be used, from the turn and the room alone.
+    On answers the question in a private chat; in a room each connection still needs a yes."""
     if room.kind == "outsiders":
         return OUTSIDERS
     if room.kind == "unreadable":
         return TRY_AGAIN
     if turn.person is None:
         return NOBODY
-    if not turn.asks:
+    if not turn.own:
         return IN_A_RUN if turn.task is not None or turn.place.entry == "routine" else YOUR_OWN
-    return None if allowed else ASK_FIRST
+    return None if on and room.kind == "private" else ASK_FIRST
 
 
-@dataclass(frozen=True, slots=True)
-class _Yeses:
-    """The person's yeses that stand here: `all` answers the question for everything, `named`
-    are the connections allowed one by one, `channel` those of them for the whole channel."""
+def named_for_yes(use: AgentUse, wanted: str) -> Reach | Refused:
+    """The connection a person's yes is asked for in their own turn, by its name or its server's
+    address. In a room every other name gets one answer, so no refusal tells what they have."""
+    if use.closed not in (None, ASK_FIRST):
+        return Refused(use.closed or UNKNOWN)
+    mine = (*use.usable, *use.lacking)
+    if at := next((r for r in mine if same_mcp_url(r.connection.url, wanted.strip())), None):
+        return at
+    found = pick(mine, wanted, missing=UNKNOWN)
+    if isinstance(found, Refused) and use.room.kind != "private":
+        return Refused(PRIVATE_ONLY)
+    return found
 
-    all: bool
-    named: frozenset[uuid.UUID]
-    channel: frozenset[uuid.UUID]
+
+async def for_yes(
+    sessions: Sessions, turn: AgentTurn, use: AgentUse, wanted: str
+) -> Reach | Refused:
+    """`named_for_yes` for the card that asks for the yes alone. Where the person signs in first,
+    the sign-in card asks for both, so they answer once."""
+    found = named_for_yes(use, wanted)
+    if isinstance(found, Refused) or found in use.usable or found.connection.sign_in != "person":
+        return found
+    assert turn.person is not None, "a yes is a person's"
+    async with sessions() as session:
+        token = await _token(session, turn.person, found.connection)
+    return Refused(SIGN_IN_FIRST) if token is None else found
 
 
-async def _yeses(sessions: Sessions, turn: AgentTurn, now: datetime) -> _Yeses:
+async def _token(
+    session: AsyncSession, person: Person, conn: ConnectionRow
+) -> ConnectorTokenRow | None:
+    return await get_connector_token(
+        session,
+        tenant_id=conn.tenant_id,
+        account_id=person.account_id,
+        agent_id=conn.id,
+        server_url=conn.url,
+    )
+
+
+async def _yeses(
+    sessions: Sessions, turn: AgentTurn, now: datetime
+) -> tuple[frozenset[uuid.UUID], frozenset[uuid.UUID]]:
+    """The connections the person said yes to that count here, and those of them that they
+    allowed for the whole channel."""
     task, channel = turn.standing
     async with sessions() as session:
         here, for_task, for_channel = [
@@ -638,13 +695,12 @@ async def _yeses(sessions: Sessions, turn: AgentTurn, now: datetime) -> _Yeses:
         # A channel's yes never covers an account the person signed in to after it.
         kept: set[uuid.UUID] = set()
         for connection_id, at in for_channel.items():
-            conn = connection_id and await store.get_connection(
+            conn = await store.get_connection(
                 session, tenant_id=turn.place.tenant_id, connection_id=connection_id
             )
             if conn and not await _signed_in_since(session, turn, conn, at):
                 kept.add(conn.id)
-    named = {each for each in (*here, *for_task) if each is not None}
-    return _Yeses(None in here, frozenset(named | kept), frozenset(kept))
+    return frozenset(here.keys() | for_task.keys() | kept), frozenset(kept)
 
 
 async def _signed_in_since(
@@ -653,13 +709,7 @@ async def _signed_in_since(
     if conn.sign_in != "person":
         return False
     assert turn.person is not None, "a person's yes"
-    token = await get_connector_token(
-        session,
-        tenant_id=conn.tenant_id,
-        account_id=turn.person.account_id,
-        agent_id=conn.id,
-        server_url=conn.url,
-    )
+    token = await _token(session, turn.person, conn)
     return token is None or token.created_at > at
 
 
@@ -702,7 +752,7 @@ async def shown_in(
 ) -> tuple[frozenset[uuid.UUID] | None, str | None]:
     """Which of a person's connections may be named where they ask: None for all of them, in a
     private chat; in a room, the ones everyone there has, with the line that says so."""
-    room = await _room(sessions, place, now)
+    room = await room_at(sessions, place, now)
     if room.kind == "private":
         return None, None
     here = frozenset(
@@ -715,9 +765,10 @@ async def shown_in(
     return here, TRY_AGAIN if room.kind == "unreadable" else ROOM_LIST
 
 
-async def _room(
+async def room_at(
     sessions: Sessions, place: CallPlace, now: datetime, *, page: RoomKind | None = None
 ) -> Room:
+    """Who reads what is answered at `place`, read now."""
     if page is not None and place.held is None:
         return Room(page)
     if place.held is not None or not place.hide_personal:
@@ -816,15 +867,18 @@ __all__ = [
     "YOUR_OWN",
     "AgentTurn",
     "AgentUse",
-    "Room",
     "Named",
+    "Room",
     "agent_use",
     "asks_first",
     "end_on_for_owner",
+    "for_yes",
     "member_owners",
+    "named_for_yes",
     "own_turn",
     "owner_turn",
     "pick",
+    "room_at",
     "room_of",
     "shown_in",
     "turn_of",

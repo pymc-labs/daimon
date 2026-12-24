@@ -659,7 +659,7 @@ async def _listed(
     deps.failed.clear(asker)
     deps.tools.put(conn.tenant_id, requester, where, stamp, listed)
     async with deps.upstream.sessions.begin() as session:
-        await review.note_listing(session, conn, listed)
+        await review.note_listing(session, conn, listed, now=deps.upstream.clock())
     return listed
 
 

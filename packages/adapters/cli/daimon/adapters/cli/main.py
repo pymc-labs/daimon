@@ -17,6 +17,7 @@ from daimon.adapters.cli.commands.backup import backup_app
 from daimon.adapters.cli.commands.channels import channels_app
 from daimon.adapters.cli.commands.company_data import company_data_app
 from daimon.adapters.cli.commands.config import config_app
+from daimon.adapters.cli.commands.connections import connections_app
 from daimon.adapters.cli.commands.context_provider import context_provider_app
 from daimon.adapters.cli.commands.crypto import crypto_app
 from daimon.adapters.cli.commands.cutover import cutover_app
@@ -92,6 +93,7 @@ app.add_typer(workflows_app, name="workflows")
 app.add_typer(tags_app, name="tags")
 app.add_typer(features_app, name="features")
 app.add_typer(dm_app, name="dm")
+app.add_typer(connections_app, name="connections")
 app.add_typer(support_app, name="support")
 # Filled by their own modules, hidden until they have commands.
 app.add_typer(spaces_app, name="spaces")

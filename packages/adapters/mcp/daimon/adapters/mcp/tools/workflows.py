@@ -487,7 +487,7 @@ async def _clear_workflow_state_impl(
 async def _stop_connection_impl(
     runtime: McpRuntime, auth: AuthIdentity, workflow_id: uuid.UUID, name: str
 ) -> Json:
-    """A person takes back their own yes for one connection of the workflow: no card."""
+    """A person ends their own yes for one connection of the workflow: no card."""
     with _errors():
         flow = await service.get(_env(runtime, auth), workflow_id)
     async with runtime.session_factory.begin() as db:
@@ -676,7 +676,7 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> Json:
         """Pause a live workflow so triggers stop starting runs, or resume it. Owner or admin.
 
-        `stop_connection` is a connection's name: you take back your own yes for the workflow
+        `stop_connection` is a connection's name: you end your own yes for the workflow
         to use it, with no card. Send it alone."""
         auth = await _auth(ctx)
         if stop_connection:

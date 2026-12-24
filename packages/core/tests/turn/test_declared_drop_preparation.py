@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from daimon.core.agent_guidance import apply_credential_guidance
-from daimon.core.capability_tools import CONNECTION_USE_TOOLS
+from daimon.core.capability_tools import ISOLATED_AGENT_TOOLS
 from daimon.core.channel_backend import (
     AgentBackendRefused,
     AgentBackendService,
@@ -80,7 +80,7 @@ async def _as_record(native, sessions, tenant_id, provider="gemini"):
 
 
 #: What Daimon's server lists for an isolated agent where Daimon runs its tools.
-ISOLATED_TOOLS = (*sorted(CONNECTION_USE_TOOLS), *HOST_MEMORY_TOOLS)
+ISOLATED_TOOLS = (*sorted(ISOLATED_AGENT_TOOLS), *HOST_MEMORY_TOOLS)
 
 
 #: An isolated agent where neither connections nor a memory of its own is set up.
@@ -93,7 +93,7 @@ def isolated_tools_of(request) -> tuple[str, ...]:
     params = callspec.params.get("switched_request", {}) if callspec is not None else {}
     if not params.get("isolated"):
         return ()
-    return ISOLATED_TOOLS if params.get("memory", True) else tuple(CONNECTION_USE_TOOLS)
+    return ISOLATED_TOOLS if params.get("memory", True) else tuple(ISOLATED_AGENT_TOOLS)
 
 
 def isolated_params(params):

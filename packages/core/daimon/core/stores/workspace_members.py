@@ -230,6 +230,19 @@ async def member_is_guest(
     ).scalar_one_or_none()
 
 
+async def list_states(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, MemberState]:
+    """Every listed member, by platform user id."""
+    rows = await session.scalars(
+        select(WorkspaceMember).where(WorkspaceMember.tenant_id == tenant_id)
+    )
+    return {
+        row.platform_user_id: MemberState(
+            row.is_admin, None if row.role_ids is None else tuple(row.role_ids), row.is_guest
+        )
+        for row in rows
+    }
+
+
 async def member_is_internal(
     session: AsyncSession,
     *,

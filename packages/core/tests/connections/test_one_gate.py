@@ -64,6 +64,8 @@ from ..stores.test_discord_raw_facts import FACTS, SMALL, TEAM, THREAD, VR
 Sessions = async_sessionmaker[AsyncSession]
 PACKAGES = Path(__file__).resolve().parents[3]
 CALLS = Path(calls_module.__file__)
+#: Lists a moved server's tools for the review, for nobody.
+SWEEP = CALLS.with_name("move_sweep.py")
 #: What opens a session to an outside server for a person.
 DIALS = frozenset({"open_upstream", "open_channel"})
 #: What decides whether a person may use a connection, a tool, a skill or knowledge.
@@ -71,7 +73,8 @@ GATES = frozenset({"decide_call", "decide_read"})
 
 
 def _product_files() -> list[Path]:
-    return [path for path in PACKAGES.glob("**/daimon/**/*.py") if "tests" not in path.parts]
+    aside = {"tests", "testing"}
+    return [p for p in PACKAGES.glob("**/daimon/**/*.py") if not aside & set(p.parts)]
 
 
 def _names(tree: ast.AST) -> set[str]:
@@ -87,9 +90,13 @@ def test_only_the_calls_module_dials_a_connection_for_a_person() -> None:
         if DIALS & _names(ast.parse(path.read_text(encoding="utf-8")))
     }
 
-    assert dialling == {CALLS}, (
+    assert dialling == {CALLS, SWEEP}, (
         "a connection is dialled for a person only through connections/calls.py, which decides "
-        f"first; also found in {sorted(str(p.relative_to(PACKAGES)) for p in dialling - {CALLS})}"
+        f"first; also found in {sorted(str(p.relative_to(PACKAGES)) for p in dialling - {CALLS, SWEEP})}"
+    )
+    sweep = _names(ast.parse(SWEEP.read_text(encoding="utf-8")))
+    assert "list_tools" in sweep and not sweep & {"call_tool", "read_resource"}, (
+        "the sweep lists tools and calls none"
     )
 
 
@@ -149,16 +156,19 @@ CALLERS = {
 def test_what_an_agent_may_use_is_decided_in_one_place_for_a_turn_on_record() -> None:
     """Claims 1 and 4: a caller cannot make up for whom a turn runs or where, and only the
     press on a card, `use_my_connections` and `standing` write a yes. `standing` writes one
-    for a routine, watch or workflow, from the person's own act or press."""
+    for a routine, watch or workflow, from the person's own act or press. The move alone
+    writes yeses for others, once."""
     assert _calling("agent_use") == CALLERS
     assert _calling("AgentTurn") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.held") == {"core/connections/agent_use.py"}
     assert _calling("connection_consents.allow") == {
         "core/connections/connect.py",
+        "core/connections/move.py",
         "core/connections/standing.py",
         "adapters/mcp/tools/connection_use.py",
     }
     assert _calling("standing.allow") == {
+        "core/connections/move_runs.py",
         "core/connections/run_cards.py",
         "core/workflows/connection_yes.py",
         "adapters/mcp/tools/connection_use.py",
@@ -249,7 +259,7 @@ async def test_every_use_of_a_tool_goes_by_its_level(committing_sessionmaker: Se
 Where = Literal[
     "private", "space", "open", "outsiders", "unreadable", "guests", "guests, held", "contained"
 ]
-Yes = Literal["none", "day", "one", "channel"]
+Yes = Literal["none", "one", "channel"]
 Changers = Literal["admins", "a member who reaches it", "a member who does not"]
 HAS: dict[str, tuple[str, bool, bool]] = {
     # The connection: who has it, whether it is shared at all, whether it uses an own account.
@@ -343,7 +353,7 @@ class World:
             await connection_consents.end_for_agent(s, agent_id=AGENT, **ids)
             key = turn.channel if yes == "channel" else turn.consent
             if yes != "none" and key is not None:
-                for each in [None] if yes == "day" else self.ids.values():
+                for each in self.ids.values():
                     await connection_consents.allow(s, replace(key, connection_id=each))
             for each in self.ids.values():
                 await store.set_outside(s, connection_id=each, outside=switch, **ids)
@@ -442,7 +452,7 @@ async def test_the_two_tables_hold_in_every_room_for_every_yes(
     """What people and agents may rely on: whose it is against who reads, and when it asks."""
     world = await _world(committing_sessionmaker, where)
     orders: tuple[Changers, ...] = ("admins", "a member who does not", "a member who reaches it")
-    for changers, yes, switch in product(orders, ("none", "day", "one", "channel"), (False, True)):
+    for changers, yes, switch in product(orders, ("none", "one", "channel"), (False, True)):
         await world.set(where, yes, switch, changers)
         use = await agent_use(
             world.sessions, make_settings(), world.turn(where), now=datetime.now(UTC)
@@ -488,7 +498,7 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
                     space_id=named_space_id(world.tenant.id, "north"), requested_by=None, **ids,
                 )  # fmt: skip
         world.ids["ledger"] = conn.id
-        yeses: tuple[Yes, ...] = ("none", "day", "one", "channel")
+        yeses: tuple[Yes, ...] = ("none", "one", "channel")
         for yes, switch in product(yeses, (False, True)):
             await world.set(where, yes, switch, "admins")
             use = await agent_use(
@@ -497,7 +507,7 @@ async def test_what_is_kept_to_its_spaces_opens_only_in_their_rooms(
             assert isinstance(use, AgentUse), use
             answered = yes != "none" and not (where == "private" and yes == "channel")
             opened = answered and {
-                "run": True, "reads": True, "never": False, "press": yes in ("one", "channel"),
+                "run": True, "reads": True, "never": False, "press": True,
                 "channel": switch and yes == "channel",
             }[runs]  # fmt: skip
             found = use.find("ledger")

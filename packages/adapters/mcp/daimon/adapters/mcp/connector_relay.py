@@ -45,6 +45,7 @@ from daimon.core.caller_proof import (
 )
 from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note, open_call
 from daimon.core.connections.agent_use import own_turn
+from daimon.core.connections.moved import over_https, still_served
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -990,10 +991,18 @@ class ConnectorRelay:
         owner = (turn.tenant_id, turn.agent_id, turn.carded)
         cached = self._connectors.get(owner)
         if cached is not None and self._monotonic() - cached[0] <= CACHE_TTL_S:
-            return cached[1]
-        found = await self._load(turn, origin)
-        self._connectors[owner] = (self._monotonic(), found)
-        return found
+            found = cached[1]
+        else:
+            found = await self._load(turn, origin)
+            self._connectors[owner] = (self._monotonic(), found)
+        async with self._sessionmaker() as session:
+            return await still_served(
+                session,
+                found,
+                tenant_id=turn.tenant_id,
+                agent_id=origin.responder_ma_agent_id,
+                since=origin.created_at,
+            )
 
     async def _upstream_tools(self, turn: RelayTurn, connector: Connector, token: str) -> Tools:
         cached = self._tools.get(turn.tenant_id, turn.requester, connector.url, token)
@@ -1211,16 +1220,22 @@ async def relay_token(
     """The requester's own token, or on a shared thread only an agent-wide one."""
     from daimon.core.mcp_oauth.connector_tokens import connector_access_token
 
-    return await connector_access_token(
-        sessionmaker,
-        tenant_id=turn.tenant_id,
-        agent_id=turn.agent_id,
-        server_url=connector.url,
-        requester_account_id=turn.requester,
-        hide_personal=turn.shared,
-        fernet=fernet,
-        http_factory=http_factory,
-    )
+    # A moved server's sign-ins are at its connections, over https; its key is where it was.
+    held = [(each, over_https(connector.url)) for each in connector.moved_to]
+    for holder, url in (*held, (turn.agent_id, connector.url)):
+        token = await connector_access_token(
+            sessionmaker,
+            tenant_id=turn.tenant_id,
+            agent_id=holder,
+            server_url=url,
+            requester_account_id=turn.requester,
+            hide_personal=turn.shared,
+            fernet=fernet,
+            http_factory=http_factory,
+        )
+        if token is not None:
+            return token
+    return None
 
 
 def is_github_connector(url: str, public_url: str) -> bool:

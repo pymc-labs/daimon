@@ -21,20 +21,23 @@ from daimon.core.config import Settings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words, exact_json
 from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
-    ASK_FIRST,
     UNCHECKED,
     YOUR_OWN,
     AgentTurn,
+    AgentUse,
     agent_use,
+    for_yes,
     pick,
     turn_on_record,
 )
 from daimon.core.connections.calls import Verdict
 from daimon.core.connections.decide import Rule
+from daimon.core.connections.here import readers
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
 from daimon.core.connections.standing import routine_yes
 from daimon.core.connections.words import USES
+from daimon.core.stores import connection_moves
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
     WILDCARD_TOOL,
@@ -45,6 +48,7 @@ from daimon.core.tool_safety import (
     ToolVerdict,
     decide_tool_call,
     stricter_agent_tool_rule,
+    unattended_write_listed,
 )
 from daimon.core.turn.approvals import (
     ConnectionCardFor,
@@ -58,9 +62,10 @@ from pydantic import JsonValue
 
 log = structlog.get_logger(__name__)
 
-ALREADY: Final = "You can use their connections here already. Run what_can_i_use."
+ALREADY: Final = "You can use it here already. Run what_can_i_use."
 _TOOL_WIDTH: Final = 64
 _NAME_WIDTH: Final = 80
+_STRICTEST: Final = ("deny", "ask", "allow")
 
 
 def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn) -> Verdict:
@@ -74,9 +79,26 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
             tool_name=tool.name,
             input=dict(arguments),
         )
-        return (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
+        said = (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
+        return "alone" if said == "allow" and runs_alone(policy, turn, reach, tool) else said
 
     return verdict
+
+
+def runs_alone(policy: ToolSafetyPolicy, turn: AgentTurn, reach: Reach, tool: Offered) -> bool:
+    """Whether a change that asks first may run in this turn because nobody is there to ask and
+    the operator lets it (`unattended_writes`), by the agent's name for the connection or its
+    key. A change to what is kept to Spaces is always a person's."""
+    conn = reach.connection
+    return (
+        not tool.reads
+        and not turn.place.attended
+        and not conn.kept_to_spaces
+        and any(
+            unattended_write_listed(policy, server_name=name, tool_name=tool.name)
+            for name in (reach.handle, conn.key)
+        )
+    )
 
 
 async def connection_rule(
@@ -104,13 +126,56 @@ async def safety_of(
     and for `<name>/*` counts whatever the two switches say: with them off, only an "ask" or a
     "deny" does, and the stricter of the rule and tool safety's own answer wins. Tool safety
     judges a change as a read, as the tool's level already says whether a change asks first: only
-    a tool the operator lists or names as a write is tightened. The verdict's effect stays true."""
-    place = turn.place
+    a tool the operator says writes is tightened. The verdict's effect stays true.
+    A rule or list for a name the connection had on some agent still holds
+    (`connections.move`): each name is judged and the strictest answer counts."""
+    unread = False
+    try:
+        names = await names_of(sessions, reach)
+    except Exception:  # named boundary: as a rule that cannot be read, it refuses or asks
+        log.warning("connections.names_unread", exc_info=True)
+        names, unread = [reach.handle], True
+    found = [
+        await _judged(
+            sessions,
+            policy,
+            turn,
+            call.model_copy(update={"server_name": name}),
+            reach.connection.url,
+            reads,
+        )
+        for name in names
+    ]
+    verdict = min(found, key=lambda each: _STRICTEST.index(each.outcome))
+    return read_error_verdict(verdict, attended=turn.place.attended) if unread else verdict
+
+
+async def names_of(sessions: Sessions, reach: Reach) -> list[str]:
+    """Every name a rule can have for the connection: the agent's, its key, and each it had on
+    any agent before it was a connection."""
+    conn = reach.connection
+    async with sessions() as session:
+        rows = await connection_moves.list_moves(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id
+        )
+    return list(dict.fromkeys((reach.handle, conn.key, *(row.name for row in rows))))
+
+
+async def _judged(
+    sessions: Sessions,
+    policy: ToolSafetyPolicy,
+    turn: AgentTurn,
+    call: ToolCall,
+    url: str,
+    reads: bool,
+) -> ToolVerdict:
+    place, name = turn.place, call.server_name
+    assert name is not None, "a connection's call names it"
     lookup = agent_rule_lookup(
         sessions,
         tenant_id=place.tenant_id,
         agent_id=turn.agent_id,
-        server_urls={reach.handle: reach.connection.url},
+        server_urls={name: url},
         channel_id=channel_for_tool_rules(
             platform=place.platform, channel_id=place.room_id, private_dm_id=None
         ),
@@ -171,15 +236,7 @@ async def connection_card(
     if isinstance(use, Refused):
         return use
     if call.tool_name == "use_my_connections":
-        if use.closed != ASK_FIRST:
-            return Refused(use.closed or ALREADY)
-        name = card_words(agent, limit=_NAME_WIDTH)
-        return ConnectionCard(
-            title=f"Let {name} use your connections in this conversation?",
-            note="It can use your connections until tomorrow. "
-            "Tools an admin set to ask first ask you each time.",
-            denied=f"{name} cannot use your connections here",
-        )
+        return await _yes_card(sessions, turn, use, agent, call)
     found = pick(use.usable, str(call.input.get("connection") or ""), missing=use.missing)
     if isinstance(found, Refused):
         return found
@@ -195,6 +252,25 @@ async def connection_card(
         note=USES[conn.sign_in],
         denied=f"{action} not completed",
         values=True,
+    )
+
+
+async def _yes_card(
+    sessions: Sessions, turn: AgentTurn, use: AgentUse, agent: str, call: ToolCall
+) -> ConnectionCard | Refused:
+    """The card that asks to let the agent use one connection in this conversation."""
+    found = await for_yes(sessions, turn, use, str(call.input.get("connection") or ""))
+    if isinstance(found, Refused):
+        return found
+    if found in use.usable:
+        return Refused(ALREADY)
+    name = card_words(agent, limit=_NAME_WIDTH)
+    conn = card_words(found.connection.name, limit=_NAME_WIDTH)
+    who = await readers(sessions, turn.place, use.room)
+    return ConnectionCard(
+        title=f"Let {name} use your {conn} here?",
+        note=" ".join(filter(None, [who, "Your yes lasts until tomorrow."])),
+        denied=f"{name} cannot use your {conn} here",
     )
 
 
@@ -265,5 +341,7 @@ __all__ = [
     "connection_card_lookup",
     "connection_rule",
     "inner_verdict",
+    "names_of",
+    "runs_alone",
     "safety_of",
 ]

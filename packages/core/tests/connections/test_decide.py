@@ -55,6 +55,17 @@ def test_a_rule_only_ever_tightens_the_level(level: Level | None, kind: ToolKind
         assert denied == ("rule_denied" if level in ("ask", "full") else asked[way]), way
 
 
+@pytest.mark.parametrize(("level", "kind"), LEVEL_TABLE)
+def test_what_may_run_alone_runs_only_where_the_level_would_ask(
+    level: Level | None, kind: ToolKind
+) -> None:
+    """Somebody who may say so let the change run where nobody is there to say yes."""
+    let = LEVEL_TABLE["full" if level == "ask" else level, kind]
+    for way in WAYS:
+        expected = let if way.startswith("alone") else LEVEL_TABLE[level, kind]
+        assert _code(way, level, kind, "alone") == expected[way], way
+
+
 def test_where_nobody_can_say_yes_the_refusal_says_who_can_help() -> None:
     def text(level: Level, rule: Rule) -> str:
         return decide_level(level, rule, read=False, via="use_tool", app=False, attended=False).text

@@ -39,9 +39,8 @@ NOW = datetime.now(UTC)
 
 
 async def is_allowed(session: AsyncSession, key: ConsentKey, *, now: datetime) -> bool:
-    """Whether a yes for the connection of `key`, or for all, stands at `now`."""
-    held = await connection_consents.held(session, key, now=now)
-    return key.connection_id in held or (key.account_id is not None and None in held)
+    """Whether a yes for the connection of `key` stands at `now`."""
+    return key.connection_id in await connection_consents.held(session, key, now=now)
 
 
 async def test_a_yes_holds_for_its_own_key_alone_and_ends_for_each_reason(
@@ -50,7 +49,8 @@ async def test_a_yes_holds_for_its_own_key_alone_and_ends_for_each_reason(
     """Claim 14, then each end: 24 hours, a newer session, a block."""
     tenant = await make_tenant(db_session)
     ana, ben = [await make_account(db_session, tenant=tenant) for _ in range(2)]
-    key = ConsentKey(tenant.id, ana.id, "agent_1", "discord", "t1")
+    docs = await _connection(db_session, tenant)
+    key = _task("conversation", tenant, ana, "t1", connection_id=docs.id)
     now = datetime.now(UTC)
     await allow(db_session, key)
     assert await is_allowed(db_session, key, now=now)
@@ -110,7 +110,8 @@ async def test_erasure_shows_and_deletes_the_persons_own(
     await make_platform_principal(
         db_session, platform="discord", external_id="730000000000000021", tenant=tenant, account=ana
     )
-    keys = [ConsentKey(tenant.id, who.id, "agent_1", "discord", "t1") for who in (ana, ben)]
+    docs = await _connection(db_session, tenant)
+    keys = [_task("conversation", tenant, who, "t1", connection_id=docs.id) for who in (ana, ben)]
     for key in keys:
         await allow(db_session, key)
     await db_session.flush()
@@ -174,7 +175,8 @@ async def test_each_kind_of_yes_lasts_a_day_or_stands(
 ) -> None:
     tenant = await make_tenant(db_session)
     ana = await make_account(db_session, tenant=tenant)
-    key = _task(kind, tenant, ana, "p1")
+    docs = await _connection(db_session, tenant)
+    key = _task(kind, tenant, ana, "p1", connection_id=docs.id)
     await allow(db_session, key)
     now = datetime.now(UTC)
     assert await is_allowed(db_session, key, now=now)
@@ -197,7 +199,7 @@ async def test_each_kind_of_yes_lasts_a_day_or_stands(
         )
 
 
-async def test_a_yes_for_one_connection_is_not_a_yes_for_all_or_another(
+async def test_a_yes_names_one_connection_and_is_never_one_for_another(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -208,20 +210,16 @@ async def test_a_yes_for_one_connection_is_not_a_yes_for_all_or_another(
     )
     everything = _task("routine", tenant, ana, "r1")
     for_docs = replace(everything, connection_id=docs.id)
-    for_wiki = replace(everything, connection_id=wiki.id)
     now = datetime.now(UTC)
 
     await allow(db_session, for_docs)
     assert await is_allowed(db_session, for_docs, now=now)
+    for_wiki = replace(everything, connection_id=wiki.id)
     assert not await is_allowed(db_session, for_wiki, now=now), "another connection"
-    assert not await is_allowed(db_session, everything, now=now), "a yes for one is not for all"
-
-    await allow(db_session, everything)
-    assert await is_allowed(db_session, everything, now=now)
-    assert await is_allowed(db_session, for_wiki, now=now), "a yes for all covers each connection"
-    await allow(db_session, everything)
+    with pytest.raises(ValueError, match="names its connection"):
+        await allow(db_session, everything)
     await allow(db_session, for_docs)
-    assert await _held(db_session) == 2, "asking again keeps one of each, none twice"
+    assert await _held(db_session) == 1, "asking again keeps one, not two"
 
 
 async def test_only_a_channel_yes_may_have_no_person_and_the_table_holds_it(
@@ -244,9 +242,6 @@ async def test_only_a_channel_yes_may_have_no_person_and_the_table_holds_it(
     assert await is_allowed(db_session, channel, now=now)
     assert not await is_allowed(db_session, replace(channel, account_id=ana.id), now=now), (
         "a yes for people from outside is not a team member's"
-    )
-    assert not await is_allowed(
-        db_session, replace(channel, connection_id=None, account_id=ana.id), now=now
     )
     await allow(db_session, replace(channel, account_id=ana.id))
     assert not await is_allowed(
@@ -296,13 +291,13 @@ async def test_a_yes_ends_with_the_person_the_connection_and_the_agent(
     await db_session.execute(text("DELETE FROM connections WHERE id = :id"), {"id": docs.id})
     assert [await is_allowed(db_session, k, now=now) for k in keys.values()] == [False] * 4
 
-    for key in (keys["ben"], replace(keys["ben"], agent_id="agent_2")):
-        await allow(db_session, replace(key, connection_id=None))
+    again = replace(keys["ben"], connection_id=wiki.id)
+    for key in (again, replace(again, agent_id="agent_2")):
+        await allow(db_session, key)
     await connection_consents.end_for_agent(db_session, tenant_id=tenant.id, agent_id="agent_1")
-    assert not await is_allowed(db_session, replace(keys["ben"], connection_id=None), now=now)
-    assert await is_allowed(
-        db_session, replace(keys["ben"], connection_id=None, agent_id="agent_2"), now=now
-    ), "another agent keeps its own"
+    assert not await is_allowed(db_session, again, now=now)
+    other = replace(again, agent_id="agent_2")
+    assert await is_allowed(db_session, other, now=now), "another agent keeps its own"
 
 
 @pytest.mark.parametrize("kind", ["routine", "watch", "workflow", "channel", "conversation"])
@@ -430,12 +425,13 @@ async def test_a_yes_for_a_task_ends_when_the_task_is_deleted(db_session: AsyncS
         db_session, tenant_id=tenant.id, owner_account_id=ana.id, name="flow", spec={}
     )
     watch_id = uuid.uuid4()
+    docs = await _connection(db_session, tenant)
     keys = {
-        "routine": _task("routine", tenant, ana, str(routine.id)),
-        "workflow": _task("workflow", tenant, ana, str(flow.id)),
-        "watch": _task("watch", tenant, ana, str(watch_id)),
+        "routine": _task("routine", tenant, ana, str(routine.id), connection_id=docs.id),
+        "workflow": _task("workflow", tenant, ana, str(flow.id), connection_id=docs.id),
+        "watch": _task("watch", tenant, ana, str(watch_id), connection_id=docs.id),
     }
-    kept = _task("routine", tenant, ana, str(uuid.uuid4()))
+    kept = _task("routine", tenant, ana, str(uuid.uuid4()), connection_id=docs.id)
     for key in (*keys.values(), kept):
         await allow(db_session, key)
 
@@ -460,7 +456,7 @@ async def test_a_routine_edit_ends_its_yes_unless_its_owner_made_it_on_the_web(
         agent_name="Helper", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="report",
         destination_kind="channel", destination_id="c1", channel_id="c1",
     )  # fmt: skip
-    key = _task("routine", tenant, ana, str(routine.id), connection_id=None)
+    key = _task("routine", tenant, ana, str(routine.id), connection_id=docs.id)
 
     async def edit(**change: Any) -> None:
         owner = change.pop("by", "u-ana")
@@ -545,7 +541,7 @@ async def test_the_person_less_yes_is_not_the_persons_to_see_or_erase(
     docs = await _connection(db_session, tenant)
     channel = _task("channel", tenant, None, "c1", connection_id=docs.id)
     await allow(db_session, channel)
-    await allow(db_session, _task("routine", tenant, ana, "r1"))
+    await allow(db_session, _task("routine", tenant, ana, "r1", connection_id=docs.id))
     await db_session.flush()
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
     report = (

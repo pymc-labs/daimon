@@ -101,6 +101,7 @@ from daimon.adapters.slack.credential_requests import (
 )
 from daimon.adapters.slack.direct_messages import (
     DM_PICK_ACTION_ID,
+    go_on_in_private,
     handle_direct_message,
     handle_dm_agent_pick,
     handle_dm_command,
@@ -239,7 +240,6 @@ from daimon.adapters.slack.thread_model import (
 )
 from daimon.adapters.slack.tool_confirmation import (
     CONFIRMATION_CUSTOM_ID_PREFIX,
-    SlackConfirmationCards,
 )
 from daimon.adapters.slack.vision import (
     SlackFile,
@@ -570,8 +570,8 @@ class SlackApp:
         self._host_members: dict[tuple[str, str], float] = {}
         self._host_member_clock: Callable[[], float] = time.monotonic
         # Tool-write confirmation cards awaiting a click (in-process, like the
-        # cancel registry above).
-        self._confirmations = SlackConfirmationCards()
+        # cancel registry above); a private chat's are here too.
+        self._confirmations = runtime.confirmations
         self._provider_actions = SlackProviderActions()
         # Chains output sweeps per MA session so two never overlap.
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
@@ -1625,7 +1625,7 @@ class SlackApp:
             from daimon.adapters.slack.agent_setup.github_requests import handle_action
 
             self._spawn(handle_action(self.runtime, payload))
-        elif action_id == SLACK_CREDENTIAL_ACTION_ID:
+        elif action_id.partition(":")[0] == SLACK_CREDENTIAL_ACTION_ID:
             self._spawn(handle_credential_request_click(self.runtime, payload))
         elif action_id == ACTION_UPDATE:
             self._spawn(handle_github_update_click(self.runtime, payload))
@@ -3957,6 +3957,10 @@ class SlackApp:
         that landed on a mapping row the caller never tracked, both leave the
         marker standing).
         """
+        if thread_id.startswith(DM_SCOPE_PREFIX):
+            await go_on_in_private(
+                self.runtime, web_client, tenant_id=tenant_id, team_id=team_id, scope_id=thread_id
+            )
         async with self.runtime.sessionmaker() as _live_session:
             live_row = await get_live_thread_session(
                 _live_session,

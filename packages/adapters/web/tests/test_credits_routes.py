@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 from daimon.core.billing import BillingConfig
 from daimon.core.config import Settings
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.promo_codes import build_promo_code_terms, hash_promo_code, normalize_promo_code
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import promo_codes as promo_store
@@ -30,9 +31,12 @@ from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, ma_model_usage
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -243,6 +247,25 @@ async def test_mine_is_the_callers_billed_spend_by_agent(
         "spent_usd": 10.0,
         "turn_count": 1,
     }, "$5 of model cost at a 2x markup is $10 billed, and another person's spend is left out"
+
+
+async def test_spend_on_an_agent_daimon_keeps_itself_has_its_name(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    rig = Rig(db_session_factory, tmp_path, web_client)
+    async with rig.open() as (client, ws, _):
+        made = await SelfHostedAgents(db_session_factory).create(
+            owned_scope(ws.tenant_id, ws.person.account_id),
+            AgentSpec(name="analyst", model=ModelRef(provider="openai", id="gpt-5")),
+            key="agent",
+        )
+        await _spend(
+            db_session_factory, ws.tenant_id, user=str(ws.person.id), agent=made.ref.id, n=1
+        )
+        mine = (await client.get("/api/credits/mine")).json()
+    assert [each["name"] for each in mine["by_agent"]] == ["analyst"]
 
 
 async def test_overview_has_the_shape_the_app_reads(

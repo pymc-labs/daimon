@@ -15,9 +15,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from datetime import datetime
-from typing import Final
+from typing import Any, Final
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
@@ -220,17 +219,20 @@ async def set_space_entry(
     spec = specs[name]
     had = bool(spec.server_settings.get(server))
     if listed != (server in spec.mcp_servers):
-        settings = {key: value for key, value in spec.server_settings.items() if key != server}
-        servers = tuple(each for each in spec.mcp_servers if each != server)
-        if listed:
-            servers = (*servers, server)
-        specs[name] = replace(spec, mcp_servers=servers, server_settings=settings)
+        # As stored, a list or a mapping with settings: nothing else in the policy is rewritten.
+        stored: list[str] | dict[str, Any] = policy.spaces[name].get("mcp_servers") or []
+        changed: list[str] | dict[str, Any]
+        if isinstance(stored, dict):
+            changed = {key: value for key, value in stored.items() if key != server}
+            if listed:
+                changed[server] = {}
+        else:
+            changed = [each for each in stored if each != server] + ([server] if listed else [])
+        entry: dict[str, Any] = {**policy.spaces[name], "mcp_servers": changed}
         await set_access_policy(
             session,
             tenant_id=tenant_id,
-            policy=policy.model_copy(
-                update={"spaces": {each: one.to_json() for each, one in specs.items()}}
-            ),
+            policy=policy.model_copy(update={"spaces": {**policy.spaces, name: entry}}),
             base=base,
             written_by=by,
             why=f"{conn.name} {'shared with' if listed else 'not shared any more with'} {name}",

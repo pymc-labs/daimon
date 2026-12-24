@@ -39,6 +39,7 @@ import secrets
 from typing import Final, Literal
 
 from daimon.core.continuity.messages import ChangeAvailability
+from daimon.core.stores.direct_messages import is_dm_thread
 from daimon.core.stores.domain import CredentialRequestRow
 
 CUSTOM_ID_PREFIX: Final[str] = "ztc:"
@@ -48,7 +49,10 @@ CUSTOM_ID_PREFIX: Final[str] = "ztc:"
 # comfortably under Discord's 100-character custom_id cap.
 TOKEN_BYTES: Final[int] = 16
 
-CUSTOM_ID_TEMPLATE: Final[str] = r"ztc:(?P<token>[A-Za-z0-9_-]{16,64})"
+#: A connection's card asks a choice, which its buttons name after the token.
+CUSTOM_ID_TEMPLATE: Final[str] = (
+    r"ztc:(?P<token>[A-Za-z0-9_-]{16,64})(?::(?P<choice>everyone|me|cancel))?"
+)
 CUSTOM_ID_PATTERN: Final[re.Pattern[str]] = re.compile(CUSTOM_ID_TEMPLATE)
 
 CredentialRequestKind = Literal[
@@ -163,9 +167,20 @@ def mint_request_token() -> str:
     return secrets.token_urlsafe(TOKEN_BYTES)
 
 
-def build_custom_id(token: str) -> str:
-    """Return the wire `custom_id` for a minted token."""
-    return f"{CUSTOM_ID_PREFIX}{token}"
+def build_custom_id(token: str, choice: str | None = None) -> str:
+    """Return the wire `custom_id` for a minted token, and the choice its button is."""
+    return f"{CUSTOM_ID_PREFIX}{build_button_value(token, choice)}"
+
+
+def build_button_value(token: str, choice: str | None) -> str:
+    """`build_custom_id` without its prefix, for a chat app that routes a button by another id."""
+    return f"{token}:{choice}" if choice else token
+
+
+def read_button_value(value: str) -> tuple[str, str | None]:
+    """The token, and the choice, that `build_custom_id` wrote, with or without its prefix."""
+    token, _, choice = value.removeprefix(CUSTOM_ID_PREFIX).partition(":")
+    return token, choice or None
 
 
 def build_button_label(
@@ -198,3 +213,10 @@ def availability_for_request(row: CredentialRequestRow) -> ChangeAvailability:
 def mcp_permission_message(agent_name: str) -> str:
     """Shared permission wording for a refused MCP mint or new connection."""
     return f"Only an admin can add or change connections on '{agent_name}'."
+
+
+def discord_card_channel(row: CredentialRequestRow) -> str | None:
+    """The Discord channel a request's card is in: its thread, or the chat itself where that
+    thread names a private conversation, which is no channel."""
+    thread = row.origin_thread_id
+    return row.channel_id if thread and is_dm_thread("discord", thread) else thread

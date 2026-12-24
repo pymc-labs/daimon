@@ -111,6 +111,10 @@ type Rec = {
   id: string; name: string; url: string; sign_in: SignIn; signed_server: string | null; skills: SkillsMode
   paused: boolean; added_by: Ref | null; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
+  /** Kept to its Spaces; the operator's server also has to list them. */
+  kept?: boolean
+  withdrawn?: boolean
+  outside?: boolean
 }
 type Req = { id: string; kind: ConnectionRequest["kind"]; connection: string | null; agent?: Ref; by: Ref | null; created_at: string; detail: string; share?: string }
 
@@ -119,8 +123,8 @@ const SPACES: Ref[] = [{ id: "sp_data", name: "Data science" }, { id: "sp_field"
 /** The spaces each person is in. */
 const IN_SPACE: Record<string, string[]> = { p_priya: ["sp_data"], p_jonas: ["sp_data", "sp_field"], p_maya: ["sp_data"] }
 /** A tool at its usual level unless one is given; null waits for an admin. */
-const tool = (name: string, description: string, kind: ConnectionTool["kind"], level: Level | null = kind === "read" ? "full" : "ask"): ConnectionTool =>
-  ({ name, description, kind, level, suggested: level ? null : kind === "read" ? "full" : "ask", instructions: false })
+const tool = (name: string, description: string, kind: ConnectionTool["kind"], level: Level | null = kind === "read" ? "full" : "ask", over: Partial<ConnectionTool> = {}): ConnectionTool =>
+  ({ name, description, kind, level, suggested: level ? null : kind === "read" ? "full" : "ask", instructions: false, highest: "full", chat_only: false, ...over })
 const notes = (description: string, level: Level | null = "full"): ConnectionTool =>
   ({ ...tool("Server instructions", description, "read", level), instructions: true })
 let seq = 0
@@ -138,7 +142,7 @@ const call = (h: number, by: string | null, name: string, outcome: "ran" | "refu
 
 const recs: Rec[] = [
   {
-    id: "cn_docs", name: "Docs search", url: "https://docs.example.com/mcp", sign_in: "none", signed_server: null, skills: "review", paused: false,
+    id: "cn_docs", name: "Docs search", url: "https://docs.example.com/mcp", sign_in: "none", signed_server: null, skills: "review", paused: false, outside: true,
     added_by: person("p_jonas"), created_at: ago(24 * 40), key: false, shares: [share("everyone")],
     tools: [tool("search_docs", "Search every page of the handbook and return the best matches.", "read"), tool("get_page", "Fetch one page by its path.", "read")],
     skill_list: [{ uri: "skill://docs/style-guide", name: "Style guide", state: "approved" }, { uri: "skill://docs/release-notes", name: "Release notes", state: "approved" }],
@@ -147,11 +151,13 @@ const recs: Rec[] = [
   },
   {
     id: "cn_warehouse", name: "Warehouse", url: "https://warehouse.example.com/mcp", sign_in: "signed", signed_server: "warehouse", skills: "review", paused: false,
-    added_by: null, created_at: ago(24 * 18), key: false, shares: [share("space", SPACES[0])],
+    added_by: null, created_at: ago(24 * 18), key: false, shares: [share("space", SPACES[0])], kept: true,
     tools: [
       tool("list_tables", "List the tables the warehouse exposes.", "read"), tool("describe_table", "Columns, types and row counts for one table.", "read"),
       tool("run_query", "Run a read-only SQL query and return up to 1000 rows.", "read"), tool("refresh_view", "Rebuild a materialized view from its source tables.", "change", "full"),
       tool("export_csv", "Write a query result to a CSV file and return its link.", "change", null), tool("drop_table", "Remove a table.", "change", "none"),
+      tool("send_report", "Mail a saved report to a person.", "change", "ask", { highest: "ask" }), tool("chat_summary", "Summarize the numbers in the room's thread.", "read", "full", { chat_only: true }),
+      tool("export_pdf", "Write a report to a PDF file and return its link.", "change", null),
       notes("Start with list_tables, then describe_table before a query.\nQueries time out after 60 seconds; add a LIMIT to large tables.\nrefresh_view locks the view for a minute, so run it outside working hours.\nexport_csv links expire after a day."),
     ],
     skill_list: [{ uri: "skill://warehouse/dashboards", name: "Dashboards", state: "waiting" }, { uri: "skill://warehouse/sql-style", name: "SQL style", state: "approved" }],
@@ -178,6 +184,19 @@ const recs: Rec[] = [
     skill_list: [], knowledge: [], signed_in: new Set(), calls: [call(72, "p_priya", "list_events")],
   },
 ]
+recs.push(
+  {
+    id: "cn_packs", name: "Sales packs", url: "https://packs.example.com/mcp", sign_in: "signed", signed_server: "packs", skills: "free", paused: false,
+    added_by: null, created_at: ago(24 * 12), key: false, shares: [share("space", SPACES[1]), share("space", SPACES[0])], kept: true,
+    tools: [tool("list_packs", "List the packs this Space has.", "read"), tool("get_pack", "Fetch one pack with its skills.", "read"), tool("install_pack", "Add a pack to an agent.", "change", "ask", { highest: "ask" })],
+    skill_list: [{ uri: "skill://packs/pitch", name: "Pitch deck", state: "approved" }], knowledge: [], signed_in: new Set(), calls: [call(6, "p_jonas", "get_pack")],
+  },
+  {
+    id: "cn_reports", name: "Old reports", url: "https://reports.example.com/mcp", sign_in: "signed", signed_server: "reports", skills: "review", paused: false,
+    added_by: null, created_at: ago(24 * 90), key: false, shares: [share("space", SPACES[0])], kept: true, withdrawn: true,
+    tools: [tool("get_report", "Fetch one saved report.", "read")], skill_list: [], knowledge: [], signed_in: new Set(), calls: [],
+  },
+)
 const reqs: Req[] = [
   { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone\nTools it approves with full access: get_note, search_notes, Server instructions\nTools it approves that ask first: add_note", share: recs[3]!.shares[0]!.id },
   { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "New tools that ask first: export_csv" },
@@ -188,7 +207,7 @@ const AUDIENCE_NAME = (s: Share) => (s.audience === "everyone" ? "Everyone" : (s
 const find = (id: unknown) => recs.find((r) => r.id === id)
 const approved = (r: Rec) => r.shares.some((s) => s.state === "approved")
 const inSpace = (pid: string, sid: string | undefined) => !!sid && (IN_SPACE[pid] ?? []).includes(sid)
-const reaches = (r: Rec, pid: string) => !r.paused && r.shares.some((s) => s.state === "approved" && (s.audience === "everyone" || s.person?.id === pid || inSpace(pid, s.space?.id)))
+const reaches = (r: Rec, pid: string) => !r.paused && !r.withdrawn && r.shares.some((s) => s.state === "approved" && (s.audience === "everyone" || s.person?.id === pid || inSpace(pid, s.space?.id)))
 const visible = (r: Rec) => { const m = me()!; return writer() || r.added_by?.id === m.id || reaches(r, m.id) }
 const entitled = () => me()?.capabilities.includes("connections.use")
 const openRequest = (r: Rec, kind: Req["kind"], detail: string, by: Ref | null, shareId?: string) =>
@@ -211,6 +230,7 @@ function approveShare(r: Rec, s: Share, skills?: SkillsMode) {
 }
 
 function status(r: Rec): ConnectionStatus {
+  if (r.withdrawn) return "withdrawn"
   if (r.paused) return "paused"
   if (approved(r) && (waits(r) || r.skill_list.some((k) => k.state === "waiting"))) return "review"
   return r.shares.some((s) => s.state === "pending") ? "waiting" : "ready"
@@ -218,8 +238,9 @@ function status(r: Rec): ConnectionStatus {
 const row = (r: Rec): ConnectionRow => {
   const mine = r.added_by?.id === me()!.id
   return {
-    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, paused: r.paused, status: writer() || mine ? status(r) : r.paused ? "paused" : "ready",
-    shares: writer() || mine ? r.shares : [], spaces_only: false, added_by: r.added_by, mine,
+    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, paused: r.paused, status: writer() || mine ? status(r) : r.withdrawn ? "withdrawn" : r.paused ? "paused" : "ready",
+    shares: writer() || mine ? r.shares : [], spaces_only: !!r.kept, everyone: r.shares.some((s) => s.state === "approved" && s.audience === "everyone"),
+    spaces: r.shares.flatMap((s) => (s.space && s.state === "approved" && (writer() || inSpace(me()!.id, s.space.id)) ? [s.space] : [])), added_by: r.added_by, mine,
   }
 }
 function detail(r: Rec): Connection {
@@ -227,10 +248,10 @@ function detail(r: Rec): Connection {
   const mine = r.added_by?.id === m.id
   const all = writer() || (mine && !approved(r))
   return {
-    ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
+    ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, skills: r.skills, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
     tools: all ? r.tools : r.tools.filter((t) => t.level && t.level !== "none" && !t.instructions), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
-    knowledge: r.knowledge,
-    can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer() },
+    knowledge: r.knowledge, outside: !!r.outside,
+    can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer(), outside: !!writer() && !r.kept && !r.withdrawn },
     note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,
   }
 }
@@ -266,10 +287,11 @@ const ADMIN_ONLY = "Only an admin can do this. Ask an admin."
 const gone = () => HttpResponse.json({ detail: GONE }, { status: 404 })
 const off = () => connectionsMode() === "off" || !entitled()
 
-/** A request the chat asked for: `new` wants nothing, `key` a key; one press settles it. */
+const ANSWERS = [{ label: "For everyone here", choice: "everyone" }, { label: "Only for me", choice: "me" }, { label: "Cancel", choice: "cancel" }]
+/** A request the chat asked for: `new` wants nothing, `key` a key; one answer settles it. */
 const asked: Record<string, Asked> = {
-  new: { headline: "Connect Linear to Daimon", facts: ["Address: mcp.linear.app", "Only you have it.", "Daimon can use it in this chat until tomorrow."], button: "Connect", needs: null, chat: null },
-  key: { headline: "Connect Notion to Daimon", facts: ["Address: mcp.notion.com", "Only you have it.", "Daimon can use it in this chat until tomorrow."], button: "Connect", needs: "key", chat: null },
+  new: { headline: "Connect Linear?", facts: ["mcp.linear.app"], buttons: ANSWERS, needs: null, chat: null },
+  key: { headline: "Connect Notion?", facts: ["mcp.notion.com"], buttons: ANSWERS, needs: "key", chat: null },
 }
 
 export const connectionsHandlers: HttpHandler[] = [
@@ -278,11 +300,14 @@ export const connectionsHandlers: HttpHandler[] = [
     const a = asked[String(params.id)]
     return a ? HttpResponse.json(a) : HttpResponse.json({ detail: "This request is no longer valid." }, { status: 404 })
   }),
-  http.post(`${BASE}/asked/:id`, async ({ params }) => {
+  http.post(`${BASE}/asked/:id`, async ({ params, request }) => {
     await wait(350)
     const a = asked[String(params.id)]
-    if (!a?.button) return invalid("This request is no longer valid.")
-    asked[String(params.id)] = { ...a, headline: `${a.headline.split(" ")[1]} is connected to Daimon.`, facts: [], button: null }
+    if (!a?.buttons.length) return invalid("This request is no longer valid.")
+    const { choice } = (await request.json()) as { choice: string | null }
+    const name = a.headline.slice("Connect ".length, -1)
+    const [headline, facts] = choice === "cancel" ? [`${name} is not connected.`, []] : [`${name} is connected.`, [choice === "me" ? "Connected for you." : "Connected. An admin was asked to share it."]]
+    asked[String(params.id)] = { ...a, headline, facts, buttons: [] }
     return HttpResponse.json({ link: null })
   }),
   http.get(BASE, async () => {
@@ -449,6 +474,31 @@ export const connectionsHandlers: HttpHandler[] = [
     r.signed_in.delete(me()!.id)
     return new HttpResponse(null, { status: 204 })
   }),
+  http.put(`${BASE}/:id/tools`, async ({ params, request }) => {
+    await wait(300)
+    const r = find(params.id)
+    if (off() || !r) return off() ? forbidden() : gone()
+    if (!writer()) return forbidden(ADMIN_ONLY)
+    const { levels } = (await request.json()) as { levels: Record<string, Level> }
+    const found = Object.keys(levels).map((n) => r.tools.find((x) => x.name === n))
+    if (found.some((t) => !t)) return invalid("This connection does not list that tool. Check its tools again.")
+    const over = found.find((t) => t!.highest === "ask" && levels[t!.name] === "full")
+    if (over) return invalid(`${over.name} always asks a person first. Choose ask first or no access.`)
+    for (const t of found) Object.assign(t!, { level: levels[t!.name], suggested: null })
+    if (!waits(r)) dropRequests(r, "tools")
+    return HttpResponse.json(found)
+  }),
+  http.put(`${BASE}/:id/outside`, async ({ params, request }) => {
+    await wait(300)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    if (!writer()) return forbidden(ADMIN_ONLY)
+    const { outside } = (await request.json()) as { outside: boolean }
+    if (r.kept) return invalid("This connection can only be shared with a Space.")
+    if (outside && !row(r).everyone) return invalid("Share this connection with everyone here first.")
+    r.outside = outside
+    return HttpResponse.json(detail(r))
+  }),
   http.put(`${BASE}/:id/tools/:name`, async ({ params, request }) => {
     await wait(200)
     const r = find(params.id)
@@ -501,5 +551,8 @@ export const connectionsHandlers: HttpHandler[] = [
     return new HttpResponse(null, { status: 204 })
   }),
 ]
+
+/** The tools an agent's rules may name: those of the workspace's connections that work at all. */
+export const ruleChoices = () => recs.filter((r) => !r.withdrawn).flatMap((r) => r.tools.filter((t) => !t.instructions && (t.level === "ask" || t.level === "full")).map((t) => ({ tool: `${r.id}/${t.name}`, label: `${r.name} / ${t.name}` })))
 
 export const integrationsHandlers: HttpHandler[] = [...tokenHandlers, ...connectionsHandlers]

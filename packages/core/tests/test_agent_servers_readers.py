@@ -28,12 +28,15 @@ ALLOWED: dict[str, tuple[str, ...]] = {
                 "agent_record_facts",
                 "agent_view",
                 "config",
+                "connections/definitions",
+                "connections/move",
                 "defaults/owned",
                 "defaults/reconcile_agents",
                 "defaults/spec_merge",
                 "mcp_attach",
                 "mcp_oauth/handshake",
                 "mcp_token_connect",
+                "mux_compat",
                 "neutral_resources",
                 "specs",
             ]
@@ -96,6 +99,7 @@ ALLOWED: dict[str, tuple[str, ...]] = {
         ),
     ),
     "the servers a space or a personal agent's spec declares, not an agent's": (
+        CORE + "connections/access.py",
         CORE + "personal_access.py",
         CORE + "place_decision.py",
         CORE + "spaces.py",

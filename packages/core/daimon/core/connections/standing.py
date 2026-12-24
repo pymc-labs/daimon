@@ -18,18 +18,15 @@ from datetime import datetime
 from typing import Final, Literal, cast
 
 import structlog
-from daimon.core._models import PlatformChannelName
 from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.confirmation import card_words
-from daimon.core.connections.access import Sessions, reachable
+from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
-    UNKNOWN,
     YOUR_OWN,
     AgentTurn,
     agent_use,
-    pick,
-    shown_in,
+    named_for_yes,
     turn_of,
 )
 from daimon.core.connections.model import Person, Reach, Refused
@@ -40,8 +37,8 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_run_asks import AskState, RunAskRow, TaskKind
 from daimon.core.stores.domain import RoutineRow, TurnOriginRow
+from daimon.core.stores.platform_names import get_channel_row
 from daimon.core.stores.routines import list_routines_for_tenant
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
@@ -324,21 +321,14 @@ async def routine_yes(
     now: datetime,
 ) -> RoutineYes | Refused:
     """The routine and the connection a person's yes is asked for, from what the agent named.
-    Only their own routine with this agent, and only a connection they may name where they
-    ask; each is refused in the words any name that is not theirs gets."""
+    Only in their own message, only their own routine with this agent, and only a connection
+    they could allow where they ask (`named_for_yes`); each is refused in the words any name
+    that is not theirs gets."""
     person = turn.person
-    if person is None or not turn.asks:
+    if person is None or not turn.own:
         return Refused(YOUR_OWN)
     use = await agent_use(sessions, settings, turn, now=now)
-    if isinstance(use, Refused):
-        return use
-    shown, _ = await shown_in(sessions, person, turn.place, now=now)
-    reaches = [
-        reach
-        for reach in await reachable(sessions, person, now=now)
-        if shown is None or reach.connection.id in shown
-    ]
-    found = pick(reaches, connection, missing=UNKNOWN)
+    found = use if isinstance(use, Refused) else named_for_yes(use, connection)
     if isinstance(found, Refused):
         return found
     async with sessions() as session:
@@ -363,15 +353,12 @@ async def where_of(session: AsyncSession, row: RoutineRow, platform: str) -> str
     channel = routine_destination_channel(row)
     if channel is None:
         return "you in a private message"
-    name = await session.scalar(
-        select(PlatformChannelName.name).where(
-            PlatformChannelName.tenant_id == row.tenant_id,
-            PlatformChannelName.platform == platform,
-            PlatformChannelName.channel_id == channel,
-            PlatformChannelName.status == "named",
-        )
+    room = await get_channel_row(
+        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel
     )
-    return f"#{card_words(name, limit=80)}" if name else "its channel"
+    if room is None or room.status != "named":
+        return "its channel"
+    return f"#{card_words(room.name, limit=80)}"
 
 
 __all__ = [

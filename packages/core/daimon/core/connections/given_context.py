@@ -52,7 +52,7 @@ class GivenContext:
         turn: AgentTurn,
         policy: ToolSafetyPolicy,
         *,
-        connections: Collection[uuid.UUID],
+        connections: Collection[uuid.UUID | None],
         thread_scope: str,
         prompt: str,
     ) -> str:

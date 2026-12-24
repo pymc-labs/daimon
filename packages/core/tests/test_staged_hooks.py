@@ -66,6 +66,10 @@ UNGATED: dict[str, Mention] = {
         "the access policy's `spaces` field, put in its `space_order`"
     ),
     "core/daimon/core/stores/access_policy.py": Mention("the access policy's `spaces` field"),
+    "core/daimon/core/connections/access.py": Mention(
+        "the access policy's `spaces` field, where a data server is shared with a Space. Who "
+        "belongs to one is `decide_operation`'s answer, which reads the switch"
+    ),
     "core/daimon/core/personal_access.py": Mention(
         "policy fields and the effective Spaces value from the fixed confirmation statement",
         read_by="core/daimon/core/personal_access.py",

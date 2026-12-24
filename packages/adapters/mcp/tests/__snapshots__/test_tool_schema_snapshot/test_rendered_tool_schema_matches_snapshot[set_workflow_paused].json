@@ -2,7 +2,7 @@
   "description": [
     "Pause a live workflow so triggers stop starting runs, or resume it. Owner or admin.",
     "",
-    "`stop_connection` is a connection's name: you take back your own yes for the workflow",
+    "`stop_connection` is a connection's name: you end your own yes for the workflow",
     "to use it, with no card. Send it alone."
   ],
   "parameters": {

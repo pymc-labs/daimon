@@ -38,8 +38,9 @@ Via = Literal["use_tool", "make_change", "direct", "run", "read"]
 """How a tool was called: with `use_tool`; with `make_change`, which an agent's person approves
 first; by its own name, which only a coding tool can; or by Daimon itself, in a
 workflow's run (`run`), or where it only reads (`read`: a poll, a watch, a briefing)."""
-Rule = Literal["allow", "ask", "deny"]
-"""What tool safety says of one call an agent makes."""
+Rule = Literal["alone", "allow", "ask", "deny"]
+"""What tool safety says of one call an agent makes. `alone` allows it and lets a change that
+asks first run where nobody is there to ask (`agent_safety.runs_alone`)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,9 +87,9 @@ def decide_level(
 ) -> Decision:
     """Whether a tool with this `level` (None: no admin has said yet) may run `via` the way it
     was called, by a coding tool (`app`) or by an agent or Daimon. `read` says it changes
-    nothing. `rule` can only tighten the level: tool safety with the agent's and the channel's
-    rules. `attended` is False where nobody is there to approve; for a `run`, it says a person
-    approved this very call.
+    nothing. `rule` is tool safety with the agent's and the channel's rules: it only tightens the
+    level, but for `alone` where nobody is there. `attended` is False where nobody is there to
+    approve; for a `run`, it says a person approved this very call.
 
     A coding tool runs changes only by their own name or with `make_change`, as its `use_tool`
     is marked as a read. An agent runs with `use_tool` whatever has full access, and with
@@ -118,7 +119,7 @@ def decide_level(
         )
     if via == "read" and not read:
         return _refuse("nobody_here", f"This may change something. {_HELP}")
-    if not asks:
+    if not asks or (rule == "alone" and not attended):
         return RUN
     if attended and via in ("make_change", "run"):
         return RUN

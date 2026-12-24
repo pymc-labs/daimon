@@ -37,7 +37,10 @@ WORKFLOW_STEP_TOOLS: Final = frozenset(
 CONNECTION_USE_TOOLS: Final = frozenset(
     {"what_can_i_use", "find_tools", "use_tool", "make_change", "read_skill", "read_knowledge"}
 )
-"""What an agent uses connections with: all of Daimon's own tools an isolated agent gets."""
+"""What an agent, or a person's coding tool, uses connections with."""
+
+ISOLATED_AGENT_TOOLS: Final = CONNECTION_USE_TOOLS | {"use_my_connections"}
+"""All of Daimon's own tools an isolated agent gets: those, and the card that asks its person."""
 
 CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     "watches": frozenset(

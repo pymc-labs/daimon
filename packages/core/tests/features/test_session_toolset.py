@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS, CONNECTION_USE_TOOLS
+from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS, ISOLATED_AGENT_TOOLS
 from daimon.core.channel_changes import Expected
 from daimon.core.config import (
     AnthropicSettings,
@@ -57,7 +57,7 @@ from daimon.core.session_snapshot import (
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import place_values, set_feature_value
-from daimon.core.tool_safety import OPEN_TOOL_SAFETY, RENAMED_DAIMON_TOOLS
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY, RENAMED_DAIMON_TOOLS, ToolSafetyPolicy
 from daimon.core.turn.selfhosted_tools import build_turn_tools
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -198,7 +198,7 @@ def test_an_isolated_agent_gets_the_connection_tools_where_connections_are_open(
     if own == "nothing":
         agent = agent.model_copy(update={"tools": agent.tools[:1], "mcp_servers": []})
     open_ = agent_toolset(_snapshot(**CONNECTED), agent)
-    assert _daimon_reach(agent, open_) == (1, CONNECTION_USE_TOOLS)
+    assert _daimon_reach(agent, open_) == (1, ISOLATED_AGENT_TOOLS)
     assert needs_chat_session(agent, uses_receiver_session_credentials=False, toolset=open_), (
         "so it gets a credential of its own"
     )
@@ -210,6 +210,25 @@ def test_an_isolated_agent_gets_the_connection_tools_where_connections_are_open(
         assert _daimon_reach(agent, agent_toolset(_snapshot(**closed), agent)) == (0, set()), closed
 
 
+def test_what_an_isolated_agent_asks_first_waits_for_the_press_on_claude() -> None:
+    """Tool safety wins over the allowed tools its session starts from, so Claude pauses on
+    these two for the card and on nothing else it can call."""
+    agent = _agent(isolated=True)
+    tools = session_tools(
+        agent, frozenset(), tool_safety=ToolSafetyPolicy(enabled=True), public_url=PUBLIC,
+        toolset=agent_toolset(_snapshot(**CONNECTED), agent),
+    )  # fmt: skip
+    [toolset] = [t for t in _dicts(tools) if t.get("mcp_server_name") == "daimon-mcp"]
+    asks = {
+        config["name"]: config["permission_policy"]["type"]
+        for config in toolset["configs"]
+        if config["enabled"]
+    }
+    first = {"make_change", "use_my_connections"}
+    assert {name for name, policy in asks.items() if policy == "always_ask"} == first
+    assert asks.keys() == ISOLATED_AGENT_TOOLS
+
+
 def test_a_tool_an_isolated_agent_has_turned_off_stays_off() -> None:
     agent = _agent(isolated=True)
     off = {"name": "make_change", "enabled": False, "permission_policy": {"type": "always_allow"}}
@@ -218,7 +237,7 @@ def test_a_tool_an_isolated_agent_has_turned_off_stays_off() -> None:
         | {"tools": [agent.tools[0].model_dump(), agent.tools[1].model_dump() | {"configs": [off]}]}
     )
     toolset = agent_toolset(_snapshot(**CONNECTED), agent)
-    assert _daimon_reach(agent, toolset) == (1, CONNECTION_USE_TOOLS - {"make_change"})
+    assert _daimon_reach(agent, toolset) == (1, ISOLATED_AGENT_TOOLS - {"make_change"})
 
 
 def test_the_drift_hash_follows_the_toolset() -> None:

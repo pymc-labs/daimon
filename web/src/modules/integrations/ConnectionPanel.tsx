@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { ChevronDown, ChevronUp, Pause, Play, Plug, Trash2, TriangleAlert } from "lucide-react"
+import { Pause, Play, Plug, Trash2, TriangleAlert } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
@@ -10,31 +10,21 @@ import { Empty } from "@/components/filters"
 import { QueryState, Rows } from "@/components/QueryState"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
-import { BASE, KEY, KIND, LEVEL, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, useRequests, useWrite } from "./connection-words"
-import { ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
+import { BASE, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, useRequests, useWrite } from "./connection-words"
+import { Block, ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
+import { ConnectionTools } from "./ConnectionTools"
 import { RequestActions } from "./Requests"
-import type { Connection, ConnectionCall, ConnectionSkill, ConnectionTool, Level, Share, ShareBody, SkillsMode } from "./types"
+import type { Connection, ConnectionCall, ConnectionSkill, Share, ShareBody, SkillsMode } from "./types"
 
 const path = (c: Pick<Connection, "id">, rest = "") => `${BASE}/${c.id}${rest}`
 
-/** A titled block of the drawer with room for one control at the title's right. */
-function Block({ title, action, children }: { title: string; action?: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <PanelSection>
-      <div className={cn("mb-2 flex items-center gap-2", action && "min-h-7")}>
-        <h3 className="text-xs font-medium text-muted-foreground">{title}</h3>
-        <div className="ml-auto">{action}</div>
-      </div>
-      {children}
-    </PanelSection>
-  )
-}
 const None = ({ children }: { children: React.ReactNode }) => <div className="text-sm text-faint">{children}</div>
 
 export function ConnectionPanel({ id }: { id: string }) {
@@ -49,14 +39,12 @@ function Body({ c }: { c: Connection }) {
   const [, open] = useParam("connection")
   const pause = useWrite(() => api.post(path(c, c.paused ? "/resume" : "/pause")), () => toast(c.paused ? "Resumed" : "Paused"))
   const remove = useWrite(() => api.del(path(c)), () => { open(null); toast("Connection removed") })
-  const reviewing = c.tools.some((t) => t.level === null) || c.skill_list.some((s) => s.state === "waiting")
-  const tools = c.tools.filter((t) => !t.instructions)
-  const notes = c.tools.filter((t) => t.instructions)
+  const gone = c.status === "withdrawn"
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead
         icon={<Plug className="size-5" />} title={c.name} subtitle={c.host} tags={<StatusPill status={c.status} />}
-        actions={(c.paused ? c.can.resume : c.can.edit) && (
+        actions={!gone && (c.paused ? c.can.resume : c.can.edit) && (
           <Button variant="outline" size="sm" disabled={pause.isPending} onClick={() => pause.mutate()}>
             {c.paused ? <><Play />Resume</> : <><Pause />Pause</>}
           </Button>
@@ -69,11 +57,23 @@ function Body({ c }: { c: Connection }) {
       {c.note && !(c.sign_in === "person" && !c.signed_in) && (
         <div role="status" className="flex items-center gap-2 border-t bg-warning/5 px-5 py-2.5 text-sm text-warning"><TriangleAlert className="size-4 shrink-0" />{c.note}</div>
       )}
+      {gone ? (
+        <div role="status" className="flex items-center gap-2 border-t px-5 py-2.5 text-sm text-muted-foreground">{c.name} is not set up any more. Ask whoever runs Daimon.</div>
+      ) : <Open c={c} />}
+    </div>
+  )
+}
+
+/** Everything a connection that still exists offers. */
+function Open({ c }: { c: Connection }) {
+  const reviewing = c.tools.some((t) => t.level === null) || c.skill_list.some((s) => s.state === "waiting")
+  return (
+    <>
       {c.can.review && <PanelRequests c={c} />}
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
-      <Block title="Tools">{tools.length ? <div className="-mx-2 divide-y">{tools.map((t, i) => <Tool key={`${t.name}-${i}`} c={c} t={t} />)}</div> : <None>None yet</None>}</Block>
-      {notes.length > 0 && <Block title="Server instructions"><div className="-mx-2 divide-y">{notes.map((t, i) => <Tool key={i} c={c} t={t} />)}</div></Block>}
+      {c.can.outside && c.everyone && <Outside c={c} />}
+      <ConnectionTools c={c} />
       {(c.skill_list.length > 0 || reviewing) && (
         <Block title="Skills">{c.skill_list.length ? <div className="-mx-2 divide-y">{c.skill_list.map((s) => <Skill key={s.uri} c={c} s={s} />)}</div> : <None>None yet</None>}</Block>
       )}
@@ -85,7 +85,7 @@ function Body({ c }: { c: Connection }) {
         </Block>
       )}
       {c.can.review && <Calls c={c} />}
-    </div>
+    </>
   )
 }
 
@@ -100,7 +100,6 @@ function Details({ c }: { c: Connection }) {
       )}
       <Row label="Sign-in">{SIGN_IN[c.sign_in]}</Row>
       {c.sign_in === "person" && <Row label="Your sign-in"><SignInRow c={c} /></Row>}
-      {c.signed_server && <Row label="Server">{c.signed_server}</Row>}
       {c.can.review && (
         <Row label="Skills">
           <Select value={c.skills} onValueChange={(v) => change.mutate(v as SkillsMode)} disabled={change.isPending}>
@@ -145,53 +144,27 @@ function KeyRow({ c }: { c: Connection }) {
   )
 }
 
-function Shares({ c }: { c: Connection }) {
-  const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
-  const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
-}
-
-/** One tool and what it may do. A waiting one shows the level Approve gives it. */
-function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
-  const [picked, setPicked] = useState<Level | null>(null)
-  const set = useWrite((level: Level) => api.put(path(c, `/tools/${encodeURIComponent(t.name)}`), { level }))
-  const waiting = t.level === null
-  const level = (set.isPending ? set.variables : t.level ?? picked ?? t.suggested) ?? "ask"
-  // The instructions run nothing, so there is nothing to ask before.
-  const levels = (Object.keys(LEVEL) as Level[]).filter((k) => !(t.instructions && k === "ask"))
+/** One switch for people from outside the team, who read in a room they share with it. */
+function Outside({ c }: { c: Connection }) {
+  const set = useWrite((outside: boolean) => api.put<Connection>(path(c, "/outside"), { outside }), (d) => toast(d.outside ? "Opened to people from outside" : "Closed to people from outside"))
+  const on = set.isPending ? (set.variables ?? c.outside) : c.outside
   return (
-    <div className={cn("flex flex-wrap gap-x-3 gap-y-1.5 px-2 py-2", t.instructions ? "items-start" : "items-center", t.level === "none" && "opacity-60")}>
-      {t.instructions ? <Notes text={t.description} /> : (
-        <div className="min-w-0 flex-1 basis-40">
-          <div className="truncate font-mono text-[12.5px] font-medium">{t.name}</div>
-          <div className="truncate text-xs text-muted-foreground" title={t.description}>{t.description}</div>
-        </div>
-      )}
-      <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
-        {waiting && (c.can.review || c.shares.length > 0) && <WaitingPill />}
-        {!t.instructions && <Pill>{KIND[t.kind]}</Pill>}
-        {c.can.review ? (
-          <>
-            <Select value={level} onValueChange={(v) => (waiting ? setPicked(v as Level) : set.mutate(v as Level))} disabled={set.isPending}>
-              <SelectTrigger size="sm" aria-label={`${t.name} level`} className="w-28"><SelectValue /></SelectTrigger>
-              <SelectContent>{levels.map((k) => <SelectItem key={k} value={k}>{LEVEL[k]}</SelectItem>)}</SelectContent>
-            </Select>
-            {waiting && <Button size="sm" variant="outline" disabled={set.isPending} onClick={() => set.mutate(level)}>Approve</Button>}
-          </>
-        ) : !t.instructions && t.level && <span className="text-xs text-muted-foreground">{LEVEL[t.level]}</span>}
-      </div>
-    </div>
+    <Block title="People from outside">
+      <label className="flex min-h-8 items-center justify-between gap-3 text-sm">
+        <span className="min-w-0">Anyone can use it in rooms people from outside read</span>
+        <Switch checked={on} disabled={set.isPending} onCheckedChange={(v) => set.mutate(v)} aria-label="People from outside" />
+      </label>
+    </Block>
   )
 }
 
-/** A server's instructions: the first lines, and the rest behind Show more. */
-function Notes({ text }: { text: string }) {
-  const [all, setAll] = useState(false)
-  const long = text.length > 240 || text.split("\n").length > 3
+function Shares({ c }: { c: Connection }) {
+  const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
+  const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
   return (
-    <div className="min-w-0 flex-1 basis-60">
-      <div className={cn("text-sm break-words whitespace-pre-line", long && !all && "line-clamp-3")}>{text}</div>
-      {long && <Button variant="ghost" size="xs" className="-ml-2 text-muted-foreground" onClick={() => setAll(!all)}>{all ? <>Show less<ChevronUp /></> : <>Show more<ChevronDown /></>}</Button>}
+    <div className="space-y-2">
+      <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
+      {c.spaces_only && c.shares.length > 0 && <p className="text-xs text-muted-foreground">The operator still has to open this on the server</p>}
     </div>
   )
 }
@@ -221,9 +194,9 @@ function SignInRow({ c }: { c: Connection }) {
   )
 }
 
-/** Requests about this connection, decided without leaving the drawer. */
+/** Requests to share this connection, decided without leaving the drawer. New tools and skills are approved where they are listed. */
 function PanelRequests({ c }: { c: Connection }) {
-  const mine = (useRequests().data ?? []).filter((r) => r.connection?.id === c.id)
+  const mine = (useRequests().data ?? []).filter((r) => r.connection?.id === c.id && r.kind === "share")
   if (!mine.length) return null
   return (
     <Block title="Requests">

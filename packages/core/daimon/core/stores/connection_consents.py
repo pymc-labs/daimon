@@ -2,10 +2,8 @@
 
 A place is a conversation, a routine, a watch, a workflow or a channel. A conversation's yes
 lasts 24 hours (and ends with the session it was given in); the others stand until taken back.
-A yes names one connection, or none for all that need only the question: a yes for one
-connection never reads as a yes for another or for all, and one with no connection covers every
-one. Only a channel's yes may have no person: it names its connection and is read only for a
-person from outside, never as a team member's.
+A yes names one connection and is never one for another. Only a channel's yes may have no
+person: it is read only for a person from outside, never as a team member's.
 
 Each yes ends when the person, the agent, the connection, their share of it or the task goes,
 when the agent is blocked, and for a channel's with no person when the connection's outside
@@ -38,7 +36,7 @@ class ConsentKey:
     """Whose connections, for which agent (its Managed Agents id), in which place.
     All of it comes from the running turn or the task, never from what a tool was given.
     `place_id` is the turn's session thread, the id of a routine, watch or workflow, or a
-    channel's id; `platform` is empty for a task. `connection_id` is empty for all."""
+    channel's id; `platform` is empty for a task. A yes also names its connection."""
 
     tenant_id: uuid.UUID
     account_id: uuid.UUID | None
@@ -62,8 +60,8 @@ class ConsentKey:
 async def allow(session: AsyncSession, key: ConsentKey) -> None:
     """The person said yes, now (or an admin's move wrote a channel's). The person's
     conversation yeses that ran out go."""
-    if key.account_id is None and key.connection_id is None:
-        raise ValueError("a consent with no person names its connection")
+    if key.connection_id is None:
+        raise ValueError("a consent names its connection")
     if key.account_id is not None:
         await session.execute(
             delete(ConnectionConsent).where(
@@ -82,12 +80,12 @@ async def allow(session: AsyncSession, key: ConsentKey) -> None:
 
 async def held(
     session: AsyncSession, key: ConsentKey, *, now: datetime
-) -> dict[uuid.UUID | None, datetime]:
+) -> dict[uuid.UUID, datetime]:
     """Every yes that stands at `now` for the person, agent and place of `key`, and when it was
-    given, by the connection it names: None for the one that covers all. Which connection `key`
-    names does not matter. A yes of another person, agent or place is never among them, and a
-    key with no person finds only yeses with none. A conversation with no live session keeps its
-    yes until it runs out; one whose session began after it asks again."""
+    given, by the connection it names. Which connection `key` names does not matter. A yes of
+    another person, agent or place is never among them, and a key with no person finds only
+    yeses with none. A conversation with no live session keeps its yes until it runs out; one
+    whose session began after it asks again."""
     rows = await session.scalars(
         select(ConnectionConsent).where(
             ConnectionConsent.tenant_id == key.tenant_id,
@@ -98,7 +96,7 @@ async def held(
             ConnectionConsent.place_id == key.place_id,
         )
     )
-    found = {row.connection_id: row.allowed_at for row in rows}
+    found = {row.connection_id: row.allowed_at for row in rows if row.connection_id}
     if key.kind != "conversation" or not found:
         return found
     assert key.account_id is not None, "a conversation's yes has a person"

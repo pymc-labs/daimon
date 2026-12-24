@@ -184,6 +184,36 @@ async def test_a_declaration_makes_a_row_in_the_workspaces_it_names_and_opens_no
     assert await listing(world.deps.sessions, world.admin, now=NOW) == [], "nor reads a name"
 
 
+async def test_a_reader_learns_of_the_shares_that_reach_them_and_no_others(place: Place) -> None:
+    await _shared_with_north(place)
+    member = await listing(place.deps.sessions, Actor(place.member, admin=False), now=NOW)
+    admin = await listing(place.deps.sessions, place.admin, now=NOW)
+    sees = [([s.space_id for s in e.via], e.shares) for e in member]
+    assert sees == [([place.north()], ())], "a member reads their Space and no share list"
+    managed = {e.connection.key: e for e in admin}
+    assert [s.space_id for s in managed["ledger"].via] == [place.north()], "an admin reads them all"
+    assert managed["ledger"].shares == managed["ledger"].via, "and the shares themselves"
+    assert managed["team-pack"].via == (), "a connection nobody has gives no Space"
+
+
+async def test_a_declared_tool_has_the_most_it_may_have_and_where_it_works(place: Place) -> None:
+    ledger = LEDGER | {
+        "door": {
+            "tools": [["summary", "read"], ["book", "needs_a_person"]],
+            "from_apps": {"book": "chat_only"},
+        }
+    }
+    identity = _settings(ledger, PACK)
+    await declared.refresh(place.deps.sessions, identity)
+    rows = await place.rows()
+    assert declared.limits(identity, rows["ledger"]) == {
+        "summary": declared.Limit("full", chat_only=False),
+        "book": declared.Limit("ask", chat_only=True),
+    }
+    assert declared.limits(identity, rows["team-pack"]) == {}, "a server that declares none"
+    assert declared.limits(_settings(), rows["ledger"]) == {}, "a server declared no more"
+
+
 async def test_a_data_server_is_reached_by_the_members_of_the_spaces_that_list_it(
     place: Place,
 ) -> None:
@@ -390,6 +420,25 @@ async def test_a_spaces_file_read_before_a_share_does_not_undo_it(place: Place) 
         async with place.deps.sessions.begin() as session:
             await _apply(place, session, read_first=True)
     assert await place.entries() == {"north": ("ledger",), "south": ()}
+
+
+async def test_a_share_rewrites_only_its_own_entry(place: Place) -> None:
+    """Settings an older Daimon stored, in this Space's entry and another's, stay as they are."""
+    await declared.refresh(place.deps.sessions, place.deps.identity)
+    old = {"member_roles": [TEAM], "integrations": [], "drive": {"folders": []}}
+    spaces = {"north": {**old, "mcp_servers": {"notes": {"n": None}}}, "south": old}
+    async with place.deps.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=place.tenant_id,
+            policy=TenantAccessPolicy.model_validate({"spaces": spaces}),
+        )
+    notes = {"notes": {"n": None}}
+    for share, servers in ((True, {**notes, "ledger": {}}), (False, notes)):
+        assert isinstance(await _stop_or_share(place, share=share), Done)
+        async with place.deps.sessions() as session:
+            policy = await load_access_policy(session, tenant_id=place.tenant_id)
+        assert policy.spaces == {"north": {**old, "mcp_servers": servers}, "south": old}
 
 
 async def test_stop_says_when_settings_for_the_space_go_with_it(place: Place) -> None:

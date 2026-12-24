@@ -14,11 +14,13 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 import structlog
 from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.model import Level, free_key
+from daimon.core.connections.moved import taken_keys
 from daimon.core.connections.review import strictest
 from daimon.core.connector_relay import relay_url as connector_url
 from daimon.core.door_selection import CallWhere, ToolFit, tool_fit
@@ -66,19 +68,40 @@ def agrees(server: SignedIdentityServer, conn: ConnectionRow) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Limit:
+    """What a declaration says about one tool: the highest level an admin may give it, and
+    whether it works only in chat, never from a person's own app."""
+
+    highest: Level
+    chat_only: bool
+
+
+def limits(identity: McpIdentitySettings, conn: ConnectionRow) -> dict[str, Limit]:
+    """The declared limits of a signed connection's tools, by name; none for any other."""
+    server = server_of(identity, conn) if conn.signed_server is not None else None
+    if not isinstance(server, DoorServer):
+        return {}
+    return {
+        name: Limit(
+            highest="ask" if kind in _NEEDS_A_YES else "full",
+            chat_only=server.door.from_apps.get(name) == "chat_only",
+        )
+        for name, kind in server.door.tools
+    }
+
+
 def within(
     identity: McpIdentitySettings, conn: ConnectionRow, tools: Sequence[ConnectionToolRow]
 ) -> list[ConnectionToolRow]:
     """The connection's tools, each at most at the highest level its declaration allows."""
-    server = server_of(identity, conn) if conn.signed_server is not None else None
-    if not isinstance(server, DoorServer):
-        return list(tools)
-    kinds = dict(server.door.tools)
+    found = limits(identity, conn)
 
     def level(tool: ConnectionToolRow) -> Level | None:
-        if tool.level is None or kinds.get(tool.name) not in _NEEDS_A_YES:
+        limit = found.get(tool.name)
+        if tool.level is None or limit is None:
             return tool.level
-        return strictest([tool.level, "ask"])
+        return strictest([tool.level, limit.highest])
 
     return [tool.model_copy(update={"level": level(tool)}) for tool in tools]
 
@@ -167,7 +190,7 @@ async def _put(
             (c for c in rows if c.key == server.name and c.signed_server != server.name), None
         )
         if holder is not None:
-            taken = {c.key for c in rows}
+            taken = await taken_keys(session, tenant_id)
             taken |= await agent_tool_rules.rule_servers(session, tenant_id=tenant_id)
             key = free_key(holder.key, taken)
             await store.rename_key(session, tenant_id=tenant_id, connection_id=holder.id, key=key)
@@ -191,9 +214,11 @@ async def _put(
 
 
 __all__ = [
+    "Limit",
     "add_new",
     "agrees",
     "fit",
+    "limits",
     "looks_declared",
     "refresh",
     "server_of",

@@ -6,6 +6,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -14,18 +15,32 @@ import pytest
 from daimon.adapters.web import connections as connections_module
 from daimon.core.config import Settings
 from daimon.core.connections import calls
+from daimon.core.connections import deps as connection_deps
+from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import Shown
+from daimon.core.connections.model import Person
 from daimon.core.connections.upstream import Refused as Unreached
+from daimon.core.credential_requests import CUSTOM_ID_PATTERN
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.posted_controls import card_for_request
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
 from daimon.core.stores.credential_requests import create_credential_request
-from daimon.core.stores.domain import WebPersonRow
+from daimon.core.stores.domain import CredentialRequestRow, WebPersonRow
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
-from daimon.testing.connection_server import ready_turns
+from daimon.core.stores.web_people import list_people
+from daimon.testing.connect_contract import CONTRACT, Card, Places, Told, Who
+from daimon.testing.connection_server import ConnectionServer, public_address, ready_turns
+from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    build_fake_anthropic,
+    make_fake_ma_handler,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
@@ -37,10 +52,21 @@ ROOT = "https://daimon.example.com"
 _DB = {"url": "postgresql+asyncpg://u:p@h/db"}
 
 
+LEDGER: dict[str, Any] = {
+    "name": "ledger", "url": "https://ledger.example.com/mcp", "issuer": "daimon",
+    "audience": "ledger", "workspaces": ["discord:g-1"],
+    "door": {
+        "tools": [["summary", "read"], ["book", "needs_a_person"], ["post", "write"]],
+        "from_apps": {"book": "chat_only", "post": "everyday"},
+    },
+}  # fmt: skip
+
+
 def _settings(*, on: bool = True) -> Settings:
     features = {"connections": "on"} if on else {}
     mcp = {"public_url": f"{ROOT}/mcp"}
-    return Settings(_env_file=None, database=_DB, features=features, mcp=mcp)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    identity = {"servers": [LEDGER]}
+    return Settings(_env_file=None, database=_DB, features=features, mcp=mcp, mcp_identity=identity)  # pyright: ignore[reportCallIssue, reportArgumentType]
 
 
 @pytest.fixture(autouse=True)
@@ -60,14 +86,16 @@ async def _two_clients(
     factory: async_sessionmaker[AsyncSession],
     *,
     on: bool = True,
+    connections: CallDeps | None = None,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, httpx.AsyncClient, Any]]:
     """An admin (who owns the agent) and a member who does not, as clients of one workspace."""
     agents, admin, member = await agent_people(db_session)
     await make_admin(factory, admin)
     tokens = [await sign_in_token(factory, p) for p in (admin, member)]
+    extra: dict[str, Any] = {"settings": _settings(on=on), "connections": connections}
     async with (
-        agent_client(agents, admin.tenant_id, factory, tokens[0], settings=_settings(on=on)) as a,
-        agent_client(agents, admin.tenant_id, factory, tokens[1], settings=_settings(on=on)) as m,
+        agent_client(agents, admin.tenant_id, factory, tokens[0], **extra) as a,
+        agent_client(agents, admin.tenant_id, factory, tokens[1], **extra) as m,
     ):
         yield a, m, admin
 
@@ -345,18 +373,26 @@ async def test_a_request_from_a_web_chat_is_answered_on_the_page_and_the_chat_go
         address, chat, token = await _asked(db_session_factory, owner, new)
         card = await admin.get(address)
         theirs = [(await member.get(address)), (await member.post(address, json={}, headers=OWN))]
-        pressed = await admin.post(address, json={}, headers=OWN)
+        chosen = {"choice": "me"}
+        unchosen = await admin.post(address, json={}, headers=OWN)
+        pressed = await admin.post(address, json=chosen, headers=OWN)
         after = (await admin.get(address)).json()
-        again = await admin.post(address, json={}, headers=OWN)
+        again = await admin.post(address, json=chosen, headers=OWN)
         async with db_session_factory() as session:
             next_turns = await ready_turns(session)
     shown = card.json()
-    assert (shown["headline"], shown["button"]) == ("Connect Docs", "Connect"), shown
-    assert shown["facts"][0] == "Address: docs.example.com" and shown["chat"] == str(chat), shown
+    assert shown["headline"] == "Connect Docs?", shown
+    assert shown["buttons"] == [
+        {"label": "For everyone here", "choice": "everyone"},
+        {"label": "Only for me", "choice": "me"},
+        {"label": "Cancel", "choice": "cancel"},
+    ]
+    assert shown["facts"][0] == "docs.example.com" and shown["chat"] == str(chat), shown
     assert token not in card.text, "the page never needs the card's own secret"
     assert [r.status_code for r in theirs] == [404, 404], "a request is its person's alone"
+    assert unchosen.status_code == 422, "a press that chose nothing does nothing"
     assert pressed.json() == {"link": None}, pressed.text
-    assert (after["headline"], after["button"]) == ("Docs is connected.", None), after
+    assert (after["headline"], after["buttons"]) == ("Docs is connected for you.", []), after
     assert again.status_code == 422, "a second press does nothing"
     assert next_turns == [(owner.account_id, f"web:{chat}", "file this bug")]
 
@@ -366,7 +402,7 @@ async def test_a_request_on_the_page_takes_a_key_or_gives_the_sign_in_link(
 ) -> None:
     async with _two_clients(db_session, db_session_factory) as (admin, _, owner):
         shared = await _add(admin, sign_in="key")
-        address, _, _ = await _asked(db_session_factory, owner, shared, needs="key")
+        address, _, _ = await _asked(db_session_factory, owner, shared, needs="key", connects=False)
         empty = await admin.post(address, json={}, headers=OWN)
         wants_key = (await admin.get(address)).json()
         own = await _add(admin, name="Bugs", url="https://bugs.example.com/mcp", sign_in="person")
@@ -378,6 +414,191 @@ async def test_a_request_on_the_page_takes_a_key_or_gives_the_sign_in_link(
         async with db_session_factory() as session:
             assert await ready_turns(session) == [], "nothing goes on before they are done"
     assert (empty.status_code, empty.json()["detail"]) == (422, "Enter the key.")
-    assert wants_key["needs"] == "key" and wants_key["button"], "the card can still be answered"
+    assert wants_key["needs"] == "key" and len(wants_key["buttons"]) == 1, (
+        "the card can still be answered"
+    )
     assert signs_in.json()["link"].startswith(ROOT), signs_in.text
-    assert waiting["button"] is None and waiting["facts"][-1] == "Waiting for the sign-in."
+    assert waiting["buttons"] == [] and waiting["facts"][-1] == "Waiting for the sign-in."
+
+
+@dataclass
+class _Chat:
+    """A web chat as the shared contract sees it: its card is on the page its link opens."""
+
+    clients: dict[Who, httpx.AsyncClient]
+    people: dict[Who, Person]
+    deps: CallDeps
+    server: ConnectionServer
+    platform = "web"
+    thread: str = field(default_factory=lambda: f"web:{uuid.uuid4()}")
+
+    def person(self, who: Who) -> Person:
+        return self.people[who]
+
+    def places(self, who: Who) -> Places:
+        return {"channel_id": "web", "parent_channel_id": "web", "origin_thread_id": self.thread}
+
+    async def _page(self, row: CredentialRequestRow) -> dict[str, Any]:
+        [asker] = [who for who, p in self.people.items() if p.account_id == row.account_id]
+        page = await self.clients[asker].get(f"{BASE}/asked/{row.idempotency_key}")
+        assert page.status_code == 200, page.text
+        return page.json()
+
+    async def card(self, row: CredentialRequestRow) -> Card:
+        page = await self._page(row)
+        words = "\n".join([page["headline"], *page["facts"]])
+        return Card(words, tuple(button["label"] for button in page["buttons"]))
+
+    async def press(
+        self, who: Who, row: CredentialRequestRow, label: str, key: str | None = None
+    ) -> Told:
+        # The page as it was first shown: an old copy of it may be pressed too.
+        drawn = card_for_request(row, state="requested").buttons
+        [choice] = [
+            CUSTOM_ID_PATTERN.fullmatch(b.custom_id or "") for b in drawn if b.label.endswith(label)
+        ]
+        assert choice is not None
+        body = {"choice": choice["choice"]} | ({} if key is None else {"key": key})
+        address = f"{BASE}/asked/{row.idempotency_key}"
+        pressed = (await self.clients[who].post(address, json=body, headers=OWN)).json()
+        return Told(pressed.get("detail", ""), pressed.get("link"))
+
+
+@pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
+async def test_the_card_does_what_it_does_in_every_chat(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], rule: Any
+) -> None:
+    factory, server = committing_sessionmaker, ConnectionServer()
+    deps = connection_deps.build(
+        sessions=factory, client=build_fake_anthropic(make_fake_ma_handler(FakeMAState())),
+        fernet=make_fernet(), settings=_settings(),
+    )  # fmt: skip
+    wire = {"resolve": public_address, "wire": httpx.MockTransport(server)}
+    deps = replace(deps, upstream=replace(deps.upstream, **wire))
+    async with factory() as session, _two_clients(session, factory, connections=deps) as two:
+        admin, member, owner = two
+        everyone = await list_people(session, tenant_id=owner.tenant_id)
+        [other] = [person for person in everyone if person.id != owner.id]
+        people: dict[Who, Person] = {
+            "admin": Person(owner.tenant_id, owner.account_id, "discord", str(owner.id)),
+            "member": Person(owner.tenant_id, other.account_id, "discord", str(other.id)),
+        }
+        await rule(_Chat({"admin": admin, "member": member}, people, deps, server))
+
+
+async def _ledger(factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> uuid.UUID:
+    """The operator's data server as a connection kept to its Spaces, with three tools waiting."""
+    async with factory.begin() as session:
+        await store.upsert_signed(
+            session, tenant_id=tenant_id, server="ledger", url=LEDGER["url"],
+            answers_per_person=True, kept_to_spaces=True,
+        )  # fmt: skip
+        conn = next(
+            c
+            for c in await store.list_connections(session, tenant_id=tenant_id)
+            if c.key == "ledger"
+        )
+        await store.note_tools(
+            session, tenant_id=tenant_id, connection_id=conn.id,
+            listed=[
+                store.ToolNote("summary", "d1", "read", {}),
+                store.ToolNote("book", "d2", "change", {}),
+                store.ToolNote("post", "d3", "change", {}),
+            ],
+        )  # fmt: skip
+    return conn.id
+
+
+async def test_a_declared_tool_says_the_most_it_may_have_and_where_it_works(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        conn = await _ledger(db_session_factory, owner.tenant_id)
+        path = f"{BASE}/{conn}"
+        shown = {t["name"]: t for t in (await admin.get(path)).json()["tools"]}
+        asked = await admin.put(
+            f"{path}/tools", json={"levels": {"summary": "full", "book": "full"}}, headers=OWN
+        )
+        within = await admin.put(
+            f"{path}/tools", json={"levels": {"summary": "full", "book": "ask"}}, headers=OWN
+        )
+        by_member = await member.put(
+            f"{path}/tools", json={"levels": {"summary": "none"}}, headers=OWN
+        )
+        after = {t["name"]: t["level"] for t in (await admin.get(path)).json()["tools"]}
+    assert {n: (t["highest"], t["chat_only"], t["suggested"]) for n, t in shown.items()} == {
+        "summary": ("full", False, "full"),
+        "book": ("ask", True, "ask"),
+        "post": ("full", False, "ask"),
+    }, "a tool that always asks a person stops at ask first, and one declared chat only says so"
+    assert asked.status_code == 422 and "always asks a person" in asked.json()["detail"], asked.text
+    assert [t["level"] for t in within.json()] == ["full", "ask"], within.text
+    assert by_member.status_code == 403, "only an admin sets levels, one or many"
+    assert after == {"summary": "full", "book": "ask", "post": None}, "a refusal changed nothing"
+
+
+async def test_a_group_of_tools_is_set_in_one_review_or_not_at_all(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, _member, owner):
+        conn = await _ledger(db_session_factory, owner.tenant_id)
+        refused = await admin.put(
+            f"{BASE}/{conn}/tools", json={"levels": {"summary": "none", "gone": "ask"}}, headers=OWN
+        )
+        levels = {
+            t["name"]: t["level"] for t in (await admin.get(f"{BASE}/{conn}")).json()["tools"]
+        }
+    assert refused.status_code == 422, refused.text
+    assert levels["summary"] is None, "the tool that was listed did not change either"
+
+
+async def test_only_an_admin_opens_a_connection_to_people_from_outside_and_only_after_everyone_has_it(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        conn = await _add(member)
+        path = f"{BASE}/{conn['id']}"
+        early = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        await admin.post(f"{path}/shares", json={"audience": "everyone"}, headers=OWN)
+        by_member = await member.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        on = await admin.put(f"{path}/outside", json={"outside": True}, headers=OWN)
+        seen = {
+            who: (await c.get(path)).json() for who, c in (("admin", admin), ("member", member))
+        }
+        ledger = await _ledger(db_session_factory, owner.tenant_id)
+        kept = await admin.put(f"{BASE}/{ledger}/outside", json={"outside": True}, headers=OWN)
+        kept_doc = (await admin.get(f"{BASE}/{ledger}")).json()
+        listed = (await admin.get(BASE)).json()["connections"]
+    assert early.status_code == 422, "it needs everyone here first"
+    assert by_member.status_code == 403, "the person who added it is no admin"
+    assert on.status_code == 200 and on.json()["outside"] is True, on.text
+    assert seen["admin"]["can"]["outside"] and not seen["member"]["can"]["outside"]
+    assert kept.status_code == 422 and not kept_doc["can"]["outside"], "a Space-only one has none"
+    assert {c["name"]: c["everyone"] for c in listed} == {"Docs": True, "ledger": False}, listed
+
+
+async def test_a_member_never_learns_that_a_space_they_are_not_in_has_a_connection(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        tenant_id = owner.tenant_id
+        async with db_session_factory.begin() as session:
+            await put_named_spaces(session, tenant_id=tenant_id, rooms={"north": ()})
+        north = named_space_id(tenant_id, "north")
+        conn = await _add(admin)
+        await admin.post(
+            f"{BASE}/{conn['id']}/shares",
+            json={"audience": "space", "space_id": str(north)},
+            headers=OWN,
+        )
+        seen = {
+            who: (await c.get(BASE)).json() for who, c in (("admin", admin), ("member", member))
+        }
+        read = await member.get(f"{BASE}/{conn['id']}")
+        options = {who: (await c.get(f"{BASE}/audience")).json()["spaces"] for who, c in (("admin", admin), ("member", member))}  # fmt: skip
+    (row,) = seen["admin"]["connections"]
+    assert [s["name"] for s in row["spaces"]] == ["north"] and row["everyone"] is False, row
+    assert seen["member"]["connections"] == [], "not in north: no row, no name"
+    assert read.status_code == 404, read.text
+    assert options["admin"] == [{"id": str(north), "name": "north"}]
+    assert options["member"] == [], "a member is offered only the Spaces they belong to"

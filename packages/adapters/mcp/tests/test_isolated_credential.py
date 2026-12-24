@@ -14,7 +14,7 @@ import pytest
 from daimon.adapters.mcp.middleware.held_tools import HELD_TOOL_ALLOWLIST
 from daimon.adapters.mcp.middleware.isolated_tools import REFUSAL
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core.capability_tools import CONNECTION_USE_TOOLS
+from daimon.core.capability_tools import CONNECTION_USE_TOOLS, ISOLATED_AGENT_TOOLS
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token
@@ -144,7 +144,9 @@ async def test_it_lists_and_calls_the_connection_tools_and_no_other(box: Box, ki
         "held": lambda: box.chat(isolated=True, hold=HOLD),
         "hosted": lambda: box.hosted(isolated=True),
     }[kind]
-    own = CONNECTION_USE_TOOLS | (OWN_MEMORY if kind == "hosted" else frozenset())
+    own = ISOLATED_AGENT_TOOLS | (OWN_MEMORY if kind == "hosted" else frozenset())
+    if kind == "held":
+        own = CONNECTION_USE_TOOLS  # others read it, so it does not ask there
     credential = await token()
     every = await box.registry() | {"search_tools", "call_tool", "no_such_tool"}
     assert own < every and len(every) > 150, "the whole registry was tried"
@@ -167,7 +169,7 @@ async def test_a_credential_from_before_the_claim_is_held_to_the_agent(
     """A session that already runs, or a vault several sessions share, carries no claim."""
     box.marks["daimon_isolated"] = "true"
     old = await (box.chat() if provider == "chat" else box.hosted())
-    own = CONNECTION_USE_TOOLS | (OWN_MEMORY if provider == "hosted" else frozenset())
+    own = ISOLATED_AGENT_TOOLS | (OWN_MEMORY if provider == "hosted" else frozenset())
     assert await box.listed(old) == own
     assert await box.refused(old, ["list_agents", "create_routine", "call_tool"]) == {
         "list_agents", "create_routine", "call_tool",
@@ -178,8 +180,8 @@ async def test_only_the_claim_narrows_an_agent_that_is_not_isolated(box: Box) ->
     ordinary = await box.chat()
     assert {"search_tools", "call_tool"} <= await box.listed(ordinary)
     assert await box.refused(ordinary, ["list_agents", "search_tools"]) == set()
-    assert await box.listed(await box.chat(isolated=True)) == CONNECTION_USE_TOOLS
+    assert await box.listed(await box.chat(isolated=True)) == ISOLATED_AGENT_TOOLS
 
 
-def test_a_shared_channel_takes_none_of_them_away() -> None:
-    assert set(HELD_TOOL_ALLOWLIST) >= CONNECTION_USE_TOOLS
+def test_a_shared_channel_takes_only_the_question_away() -> None:
+    assert ISOLATED_AGENT_TOOLS - set(HELD_TOOL_ALLOWLIST) == {"use_my_connections"}

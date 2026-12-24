@@ -606,7 +606,13 @@
   "PUT /api/integrations/connections/{connection_id}/key": {
    "tool": "set_connection_key"
   },
+  "PUT /api/integrations/connections/{connection_id}/outside": {
+   "tool": "change_connection"
+  },
   "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": {
+   "tool": "review_connection"
+  },
+  "PUT /api/integrations/connections/{connection_id}/tools": {
    "tool": "review_connection"
   },
   "PUT /api/integrations/connections/{connection_id}/tools/{name:path}": {

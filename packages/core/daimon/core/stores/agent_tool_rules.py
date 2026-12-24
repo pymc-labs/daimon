@@ -23,7 +23,7 @@ from daimon.core.tool_safety import (
     stricter_agent_tool_rule,
 )
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, Select, Uuid, func, or_, select
+from sqlalchemy import ColumnElement, Select, Uuid, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -672,6 +672,29 @@ async def clear_rule(
         set_by=set_by,
         actor=actor,
         expected_revision=expected_revision,
+    )
+
+
+async def follow_server(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    server_name: str,
+    old_url: str,
+    new_url: str,
+) -> None:
+    """The agent's server `server_name` answers at another address now (`connections.move`): its
+    rules, which hold for one address, hold for that one. No rule changes, so no history."""
+    await session.execute(
+        update(AgentToolRuleRecord)
+        .where(
+            AgentToolRuleRecord.tenant_id == tenant_id,
+            AgentToolRuleRecord.agent_id == agent_id,
+            AgentToolRuleRecord.tool_key.startswith(f"{server_name}/", autoescape=True),
+            AgentToolRuleRecord.server_url == old_url,
+        )
+        .values(server_url=new_url)
     )
 
 

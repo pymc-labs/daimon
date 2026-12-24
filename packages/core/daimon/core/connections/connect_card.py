@@ -8,8 +8,9 @@ text here, cut short.
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Mapping
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 
 from daimon.core.stores.connections import SignIn
 from daimon.core.stores.domain import CredentialRequestRow
@@ -18,15 +19,32 @@ from pydantic import BaseModel, ConfigDict
 #: The kinds of request card a connection has.
 CONNECT_KINDS: Final = frozenset({"connect", "connection_sign_in"})
 
+Choice = Literal["everyone", "me", "cancel"]
+"""What a press on a card that connects a server answers: it is for everyone (or the room's
+Space), for the presser alone, or nothing."""
+
 _NAME_CHARS: Final = 64
-_ALONE: Final = "Only you have it."
+_APPROVES: Final = "Sharing it approves its tools: reads with full access, changes that ask first."
+
+
+class CardAction(NamedTuple):
+    """One button; `choice` is None on a card with one."""
+
+    label: str
+    choice: Choice | None = None
 
 
 class Shown(BaseModel):
     """What one card says. `connects` is False for a card that only asks for a new shared key.
-    `needs` is what the person enters or does, None when a press is enough. `address` is the
-    address, or the host of one the card keeps short. `conversation` is the private chat the
-    card is in, None in a room: there the press is also their yes to the agent using it."""
+    `needs` is what the person enters or does, None when a press is enough. `conversation` is
+    the one the press is also a yes for, None where the person's own message did not ask.
+    `readers` says who can read the answers there. `space_id` and `space` are what "everyone"
+    is in a room of one Space.
+
+    `admin` is whether its person is an admin, for whom a share stands at once and approves
+    tools: `approves` names them in lines, `named` holds the wordings those are. Both are empty
+    until the server lists them. `choice` is what they pressed, kept while they enter a key or
+    sign in."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -35,6 +53,13 @@ class Shown(BaseModel):
     needs: Literal["key", "sign_in"] | None = None
     connects: bool = True
     conversation: str | None = None
+    readers: str | None = None
+    space_id: uuid.UUID | None = None
+    space: str = ""
+    admin: bool = False
+    approves: tuple[str, ...] = ()
+    named: tuple[str, ...] | None = None
+    choice: Literal["everyone", "me"] | None = None
 
 
 def plain(text: str, limit: int = _NAME_CHARS) -> str:
@@ -49,33 +74,40 @@ def shown_of(row: CredentialRequestRow) -> Shown | None:
 def _where(shown: Shown | None, agent: str) -> str:
     """Where the agent may use it after the press."""
     if shown is None or shown.conversation is None:
-        return f"{agent} asks you before it uses your sign-in."
-    return f"{agent} can use it in this chat until tomorrow."
+        return f"{agent} asks you before it uses it."
+    return f"{agent} can use it here until tomorrow."
+
+
+def actions(kind: str, shown: Shown | None) -> tuple[CardAction, ...]:
+    """The buttons of the open card. A press is good only for one of these choices."""
+    if kind == "connection_sign_in" or shown is None:
+        return (CardAction("🔗 Get my sign-in link"),)
+    if not shown.connects:
+        return (CardAction("🔐 Enter it privately"),)
+    everyone = f"For {plain(shown.space)}" if shown.space_id else "For everyone here"
+    return (
+        CardAction(everyone, "everyone"),
+        CardAction("Only for me", "me"),
+        CardAction("Cancel", "cancel"),
+    )
 
 
 def requested(
     kind: str, shown: Mapping[str, Any] | None, *, name: str, agent: str
-) -> tuple[str, tuple[str, ...], str]:
-    """The open card: its headline, its facts and its button."""
+) -> tuple[str, tuple[str, ...], tuple[CardAction, ...]]:
+    """The open card: its headline, its facts and its buttons."""
     card = None if shown is None else Shown.model_validate(shown)
-    name = plain(name)
-    address = () if card is None else (f"Address: {card.address}",)
+    name, buttons = plain(name), actions(kind, card)
+    address = () if card is None else (card.address.removeprefix("https://"),)
+    readers = (card.readers,) if card is not None and card.readers else ()
     if kind == "connection_sign_in" or card is None:
-        facts = (*address, "Only you use this sign-in.", _where(card, agent))
-        return f"🔌 Sign in to {name}", facts, "🔗 Get my sign-in link"
+        facts = (*address, "Only you use this sign-in.", _where(card, agent), *readers)
+        return f"🔌 Sign in to {name}", facts, buttons
     if not card.connects:
         facts = (*address, "Everyone who uses it through Daimon uses this key.")
-        return f"🔑 The shared key for {name}", facts, "🔐 Enter it privately"
-    button = {"key": "🔐 Enter the key privately", "sign_in": "🔗 Sign in"}.get(
-        card.needs or "", "Connect"
-    )
-    return f"🔌 Connect {name}", (*address, *_use(card, agent)), button
-
-
-def _use(card: Shown, agent: str) -> tuple[str, str]:
-    if card.conversation is None:
-        return _ALONE, f"{agent} can use it in a private chat with you."
-    return _ALONE, _where(card, agent)
+        return f"🔑 The shared key for {name}", facts, buttons
+    approves = (card.approves or (_APPROVES,)) if card.admin and card.choice != "me" else ()
+    return f"🔌 Connect {name}?", (*address, *readers, *approves), buttons
 
 
 def applied(
@@ -88,7 +120,23 @@ def applied(
         return f"✅ You are signed in to {name}.", _where(card, agent)
     if not card.connects:
         return (f"✅ The shared key for {name} is saved.",)
-    return f"✅ {name} is connected.", *_use(card, agent)
+    if card.choice != "everyone":
+        return f"✅ {name} is connected for you.", _where(card, agent)
+    if not card.admin:
+        asked = "An admin was asked to share it."
+        return f"✅ {name} is connected.", asked, _where(card, agent)
+    who = f"People in {plain(card.space)}" if card.space_id else "Everyone here"
+    return f"✅ {name} is connected.", f"{who} can use it.", *card.approves
 
 
-__all__ = ["CONNECT_KINDS", "Shown", "applied", "plain", "requested", "shown_of"]
+__all__ = [
+    "CONNECT_KINDS",
+    "CardAction",
+    "Choice",
+    "Shown",
+    "actions",
+    "applied",
+    "plain",
+    "requested",
+    "shown_of",
+]
