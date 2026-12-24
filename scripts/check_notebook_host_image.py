@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 from pathlib import Path
 
 from notebook_host.jail import get_slug_paths
-from notebook_host.lifecycle import validate_notebook
+from notebook_host.lifecycle import (
+    NotebookProcess,
+    kill,
+    spawn_marimo,
+    validate_notebook,
+    wait_for_port,
+)
 
 
 def main() -> None:
@@ -33,6 +40,18 @@ def main() -> None:
         proof = paths.data / "proof.txt"
         if not proof.is_file() or proof.read_text(encoding="utf-8") != "complete":
             raise RuntimeError("notebook cell did not finish")
+
+        token = "build-check-token"
+        port = 8199
+        proc = spawn_marimo("locked-stack", paths, port, access_token=token)
+        notebook = NotebookProcess(
+            slug="locked-stack", port=port, process=proc, public_host="127.0.0.1", host_port=8001
+        )
+        try:
+            if not asyncio.run(wait_for_port(port, "locked-stack", 30.0, access_token=token)):
+                raise RuntimeError("notebook did not start with the installed marimo")
+        finally:
+            kill(notebook)
 
 
 if __name__ == "__main__":

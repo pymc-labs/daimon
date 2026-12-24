@@ -21,8 +21,7 @@ RUN --mount=type=bind,source=apps/notebook-host,target=/src,readonly \
     uv build --wheel /src --out-dir /tmp/wheels && \
     uv pip install --python /opt/notebook-host/bin/python --no-deps /tmp/wheels/*.whl
 
-# Check the installed closure against the exact lock export, then run a cell
-# with no network. Inline-dependency notebooks still use uv's own sandbox.
+# Check the installed closure against the exact lock export.
 COPY scripts/check_report_host_lock.py /tmp/check_report_host_lock.py
 COPY apps/notebook-host/pyproject.toml /tmp/notebook-host-pyproject.toml
 RUN uv venv /tmp/checker && \
@@ -31,7 +30,6 @@ RUN uv venv /tmp/checker && \
       /tmp/notebook-host-requirements.txt /opt/notebook-host/bin/python \
       /tmp/notebook-host-pyproject.toml
 COPY scripts/check_notebook_host_image.py /tmp/check_notebook_host_image.py
-RUN --network=none /opt/notebook-host/bin/python /tmp/check_notebook_host_image.py
 
 FROM mirror.gcr.io/library/python:3.12-slim
 
@@ -48,6 +46,14 @@ ENV PATH="/opt/notebook-host/bin:$PATH"
 
 RUN mkdir -p /data/notebooks
 ENV DAIMON_NOTEBOOK__DATA_DIR=/data/notebooks
+
+# Exercise the image that ships: imports, uv for declared packages, and an
+# ordinary notebook's export and start. The script stays in the builder.
+RUN --network=none \
+    --mount=type=bind,from=builder,source=/tmp/check_notebook_host_image.py,target=/tmp/check_notebook_host_image.py,readonly \
+    /opt/notebook-host/bin/python -c "import notebook_host.main" && \
+    uv --version && \
+    /opt/notebook-host/bin/python /tmp/check_notebook_host_image.py
 
 EXPOSE 8001
 

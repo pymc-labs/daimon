@@ -23,6 +23,16 @@ def test_image_exports_root_lock_with_both_extras_and_syncs_hashes() -> None:
     assert 'CMD ["/opt/notebook-host/bin/python", "-m", "notebook_host"]' in dockerfile
 
 
+def test_final_image_checks_start_and_export_without_network() -> None:
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text()
+    builder, runtime = dockerfile.split("\nFROM mirror.gcr.io/library/python:3.12-slim\n", 1)
+    assert "RUN --network=none" not in builder
+    assert "RUN --network=none" in runtime
+    assert "--mount=type=bind,from=builder" in runtime
+    assert "import notebook_host.main" in runtime
+    assert "uv --version" in runtime
+
+
 def test_image_proof_rejects_an_unfinished_export(monkeypatch: pytest.MonkeyPatch) -> None:
     def timeout(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd, timeout=1)
