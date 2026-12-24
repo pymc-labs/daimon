@@ -143,9 +143,7 @@ async def test_destructive_tools_when_no_card_then_refused_before_any_change() -
     runtime, auth = fake_runtime(), make_auth(admin=False)
     calls = [
         my_data_tool._forget_impl(runtime, auth, str(uuid.uuid4())),  # pyright: ignore[reportPrivateUsage]
-        my_data_tool._disconnect_impl(  # pyright: ignore[reportPrivateUsage]
-            runtime, auth, kind="slack", agent_id=None, key=None
-        ),
+        my_data_tool._disconnect_impl(runtime, auth, kind="slack"),  # pyright: ignore[reportPrivateUsage]
         coding_key_tool.revoke_coding_key(runtime, auth, str(uuid.uuid4()), None, "ctx"),
         coding_key_tool.revoke_coding_key(runtime, auth, str(uuid.uuid4()), "agent-1", "ctx"),
     ]
