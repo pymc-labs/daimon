@@ -19,6 +19,7 @@ from typing import Final, Literal, cast
 
 import structlog
 from daimon.core._models import PlatformChannelName
+from daimon.core.call_place import CallPlace
 from daimon.core.config import Settings
 from daimon.core.confirmation import card_words
 from daimon.core.connections.access import Sessions, reachable
@@ -29,6 +30,7 @@ from daimon.core.connections.agent_use import (
     agent_use,
     pick,
     shown_in,
+    turn_of,
 )
 from daimon.core.connections.model import Person, Reach, Refused
 from daimon.core.cron_words import routine_phrase
@@ -37,7 +39,7 @@ from daimon.core.stores import connection_consents, connection_run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_run_asks import AskState, RunAskRow, TaskKind
-from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.domain import RoutineRow, TurnOriginRow
 from daimon.core.stores.routines import list_routines_for_tenant
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +50,11 @@ log = structlog.get_logger(__name__)
 #: not allowed, one they cannot use and one that does not exist, so it tells nothing.
 LOST: Final = "The person this runs for cannot use {name} any more."
 
+NOT_YOUR_OWN: Final = (
+    "A watch can use a connection only when its owner asks for it in their own message. "
+    "Ask for it yourself in this chat."
+)
+
 NO_ROUTINE: Final = "You have no routine of that name with this agent. Check your routines."
 
 UseState = Literal["allowed", "waiting", "declined", "lost"]
@@ -57,6 +64,22 @@ _STATE: Final[dict[AskState, UseState]] = {
     "declined": "declined",
     "failed": "lost",
 }
+
+
+async def asked_by_owner(
+    session: AsyncSession,
+    origin: TurnOriginRow,
+    place: CallPlace,
+    *,
+    owner: uuid.UUID,
+    shared: bool,
+    now: datetime,
+) -> bool:
+    """Whether `owner`'s own message, or their press on a card of such a turn, began this turn:
+    not a task another agent handed over, a helper's turn or one on a hosted thread people share.
+    Only then does making a watch or workflow count as their yes."""
+    turn = await turn_of(session, origin, place, now=now, shared=shared)
+    return turn.own and turn.person is not None and turn.person.account_id == owner
 
 
 def key_of(
@@ -318,12 +341,14 @@ async def where_of(session: AsyncSession, row: RoutineRow, platform: str) -> str
 
 __all__ = [
     "LOST",
+    "NOT_YOUR_OWN",
     "NO_ROUTINE",
     "RoutineYes",
     "Use",
     "UseState",
     "allow",
     "ask",
+    "asked_by_owner",
     "key_of",
     "owner_gone",
     "routine_name",
