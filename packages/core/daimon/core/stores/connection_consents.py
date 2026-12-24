@@ -22,7 +22,7 @@ from typing import Any, Final, Literal, cast
 from daimon.core._models import Connection, ConnectionConsent, ConnectionRunAsk
 from daimon.core.stores import connection_run_asks as asks
 from daimon.core.stores.thread_sessions import get_live_thread_session
-from sqlalchemy import CursorResult, delete, func, select
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -132,6 +132,19 @@ async def end_for_place(session: AsyncSession, *, kind: PlaceKind, place_id: str
     await session.execute(delete(ConnectionConsent).filter_by(kind=kind, place_id=place_id))
     if kind in asks.TASKS:
         await asks.delete_for_task(session, kind=cast(asks.TaskKind, kind), place_id=place_id)
+
+
+async def move_task_agent(
+    session: AsyncSession, *, kind: PlaceKind, place_id: str, agent_id: str
+) -> None:
+    """The task's owner gave it another agent themselves: their yes goes on with it, with what
+    the task asked."""
+    await session.execute(
+        update(ConnectionConsent).filter_by(kind=kind, place_id=place_id).values(agent_id=agent_id)
+    )
+    await session.execute(
+        update(ConnectionRunAsk).filter_by(kind=kind, place_id=place_id).values(agent_id=agent_id)
+    )
 
 
 async def end_for_task_connection(
