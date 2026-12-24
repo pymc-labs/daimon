@@ -59,7 +59,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy,
 )
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.connection_requests import ConnectionRequestRow
+from daimon.core.stores.connection_requests import ConnectionRequestRow, RequestKind
 from daimon.core.stores.connections import (
     ConnectionRow,
     ConnectionSkillRow,
@@ -629,7 +629,22 @@ async def review(
                 uri=skill.uri,
                 state="approved",
             )
+        await _settle(session, conn, by=actor.person.account_id, now=deps.clock())
     return Done("Saved." if found.levels else "Approved.")
+
+
+async def _settle(
+    session: AsyncSession, conn: ConnectionRow, *, by: uuid.UUID, now: datetime
+) -> None:
+    """Close the request for new tools, and the one for new skills, once none of them waits."""
+    ids = {"tenant_id": conn.tenant_id, "connection_id": conn.id}
+    settled: list[RequestKind] = []
+    if not await waiting_tools(session, conn):
+        settled.append("tools")
+    if all(skill.state != "waiting" for skill in await store.list_skills(session, **ids)):
+        settled.append("skills")
+    for kind in settled:
+        await queue.approve_open(session, **ids, kind=kind, by=by, now=now)
 
 
 async def pause(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:

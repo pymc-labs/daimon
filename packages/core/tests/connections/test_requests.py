@@ -39,6 +39,7 @@ from daimon.core.stores.connections import (
     ConnectionToolRow,
     Level,
     ShareRow,
+    SkillNote,
     ToolNote,
 )
 from daimon.core.stores.security_audit import list_events
@@ -249,6 +250,38 @@ async def test_an_admin_who_does_what_an_open_request_asks_settles_it(world: Wor
         )
     assert settled is not None and settled.state == "approved"
     assert settled.decided_by == world.admin.person.account_id and settled.decided_at == NOW
+
+
+async def test_a_review_of_all_that_waits_settles_what_admins_were_asked(world: World) -> None:
+    conn = await _add(world, world.admin)
+    await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    async with world.deps.sessions.begin() as session:
+        await note_listing(session, conn, [{"name": "look"}, {"name": "edit"}])
+        await store.note_skills(
+            session,
+            tenant_id=conn.tenant_id,
+            connection_id=conn.id,
+            listed=[SkillNote("skill://a", "a", "d-a")],
+        )
+        await queue.open_request(
+            session,
+            tenant_id=conn.tenant_id,
+            kind="skills",
+            connection_id=conn.id,
+            payload={"skills": {"skill://a": "d-a"}},
+            requested_by=None,
+        )
+
+    async def asked() -> set[str]:
+        async with world.deps.sessions() as session:
+            return {r.kind for r in await queue.list_open(session, tenant_id=conn.tenant_id)}
+
+    await requests.review(world.deps, world.admin, conn.id, tools={"look": "full"})
+    assert await asked() == {"tools", "skills"}, "one tool still waits"
+    await requests.review(world.deps, world.admin, conn.id, tools={"edit": "none"})
+    assert await asked() == {"skills"}
+    await requests.review(world.deps, world.admin, conn.id, skills=["a"])
+    assert await asked() == set()
 
 
 async def test_an_admins_agent_share_settles_the_members_waiting_one(world: World) -> None:
