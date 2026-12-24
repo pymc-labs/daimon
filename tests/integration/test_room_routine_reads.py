@@ -122,19 +122,23 @@ async def _routine(
     run_by_admin: bool = False,
     held: bool = False,
     saved_name: str = "reader",
+    configure: bool = True,
 ) -> RoutineRow:
     tenant_id = world.room.tenant_id
     async with world.sessions.begin() as db:
         tenant = await get_tenant(db, tenant_id)
         assert tenant is not None
-        await make_tenant_config(db, tenant=tenant, agent_name="reader", environment_name="default")
-        await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
-        await insert_memory_store(
-            db,
-            tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT),
-            memory_store_id="memstore_shared",
-        )
+        if configure:
+            await make_tenant_config(
+                db, tenant=tenant, agent_name="reader", environment_name="default"
+            )
+            await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("100"))
+            await insert_memory_store(
+                db,
+                tenant_id=tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=AGENT),
+                memory_store_id="memstore_shared",
+            )
         if held:
             await mark_channel_shared(
                 db, tenant_id=tenant_id, platform="discord", channel_id=GENERAL, source="client"
@@ -675,7 +679,7 @@ async def test_workflow_step_does_not_mount_room_receiver(world: World) -> None:
             tool_safety=world.deps.tool_safety,
             platform="discord",
             routine_id=routine.id,
-            room_routine=of_routine(routine, platform="discord", owner=None),
+            unattended_room=of_routine(routine, platform="discord", owner=None),
             step=step,
         )
     finally:
