@@ -205,9 +205,15 @@ def make_channel_activity(**kwargs: Any) -> dict[str, object]:
 
 
 def make_invoke(
-    name: str, value: dict[str, object], *, user: str = AAD_OBJECT_ID, chat: str = CONVERSATION_ID
+    name: str,
+    value: dict[str, object],
+    *,
+    user: str = AAD_OBJECT_ID,
+    chat: str = CONVERSATION_ID,
+    kind: Literal["personal", "channel", "groupChat"] = "personal",
 ) -> dict[str, object]:
-    """An inbound invoke from a personal chat, sent from the card message `m-7`."""
+    """An inbound invoke, sent from the card message `m-7`."""
+    channel = {"channel": {"id": chat.split(";", 1)[0]}, "team": {"id": "19:team@thread.tacv2"}}
     return {
         "type": "invoke",
         "name": name,
@@ -216,7 +222,8 @@ def make_invoke(
         "serviceUrl": SERVICE_URL,
         "from": {"id": f"29:{user}", "aadObjectId": user, "name": USER_NAME},
         "recipient": {"id": BOT_ACCOUNT_ID, "name": "daimon"},
-        "conversation": {"id": chat, "conversationType": "personal", "tenantId": ENTRA_TENANT_ID},
+        "conversation": {"id": chat, "conversationType": kind, "tenantId": ENTRA_TENANT_ID},
+        "channelData": channel if kind == "channel" else {},
         "replyToId": "m-7",
         "value": value,
     }

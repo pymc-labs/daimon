@@ -16,6 +16,7 @@ import structlog
 from daimon.adapters.teams import (
     billing_panel,
     card,
+    connection_cards,
     credential_requests,
     own_cards,
     personal_chat,
@@ -439,6 +440,13 @@ def create_teams_http_service(
         feed=feed,
         team_members=team_member_lookup(runtime),
     )
+    send_card = workflow_cards.card_sender(
+        runtime.sessionmaker, direct, tenant_id=installs.tenant_id
+    )
+
+    async def resume_presses() -> int:
+        return await turns.credentials.connections.resume()  # Built below.
+
     turns = TeamsApp(
         runtime=runtime,
         sender=teams_app,
@@ -466,15 +474,19 @@ def create_teams_http_service(
             client=runtime.anthropic,
             default_agent_name=runtime.deployment_default.agent_name,
         ),
-        run_cards=chat_cards.follower(
-            runtime.sessionmaker,
-            runtime.settings,
-            platform="teams",
+        run_cards=connection_cards.follower(
+            runtime,
+            send=send_card,
             links=workflow_cards.web_at(runtime),
-            send=workflow_cards.card_sender(
-                runtime.sessionmaker, direct, tenant_id=installs.tenant_id
+            workflow_round=chat_cards.follower(
+                runtime.sessionmaker,
+                runtime.settings,
+                platform="teams",
+                links=workflow_cards.web_at(runtime),
+                send=send_card,
+                edit=workflow_cards.card_editor(TimedSender(teams_app)),
             ),
-            edit=workflow_cards.card_editor(TimedSender(teams_app)),
+            resume=resume_presses,
         ),
         owner_dm=make_teams_owner_dm(
             runtime.sessionmaker,
@@ -515,7 +527,9 @@ def create_teams_http_service(
     teams_app.on_card_action_execute(provider_actions.VERB, turns.provider_actions.on_action)
     teams_app.on_card_action_execute(
         own_cards.VERB,
-        own_cards.TeamsOwnCards(runtime, sender=TimedSender(teams_app), spawn=spawn).on_action,
+        own_cards.TeamsOwnCards(
+            runtime, sender=TimedSender(teams_app), spawn=spawn, credentials=turns.credentials
+        ).on_action,
     )
     teams_app.on_card_action_execute(
         workflow_asks.VERB, workflow_asks.AskActions(runtime).on_action

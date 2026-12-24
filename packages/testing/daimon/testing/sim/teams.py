@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from time import monotonic
 from typing import Any, cast
 from urllib.parse import unquote
@@ -16,6 +17,19 @@ from daimon.testing.sim.network import Handler, StrictFake
 HOST = "smba.trafficmanager.net"
 _CARD = "application/vnd.microsoft.card.adaptive"
 _CONVERSATION = r"/[^/]+/v3/conversations/([^/]+)"
+#: Documented: an invoke is answered within five seconds, or Teams sends it twice more, then
+#: shows an error and drops a later answer. The page is about message extensions; that it holds
+#: for a card's buttons and dialogs too is assumed here:
+#: https://learn.microsoft.com/microsoftteams/platform/messaging-extensions/how-to/action-commands/respond-to-task-module-submit
+INVOKE_ANSWER_S = 5.0
+
+
+async def answered_in_time[T](invoke: Awaitable[T]) -> T:
+    """The bot's answer to a press, which Teams takes only within `INVOKE_ANSWER_S`."""
+    try:
+        return await asyncio.wait_for(invoke, INVOKE_ANSWER_S)
+    except TimeoutError:
+        raise AssertionError("Teams shows the presser an error: no answer in 5 s") from None
 
 
 def roster_member(

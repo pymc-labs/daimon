@@ -19,6 +19,8 @@ from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
@@ -62,6 +64,8 @@ class TeamsRuntime:
     # (no Graph) leaves such groups unknown. Production wires `fetch_team_member_ids`.
     team_members: GroupMembers | None = None
     group_members: GroupMembersCache = field(default_factory=GroupMembersCache)
+    # Connecting servers and answering their cards; None where no database key is set up.
+    connections: CallDeps | None = None
     # This process's message admissions; `hold_owner_key` makes it read as alive.
     owner_key: int = field(default_factory=lambda: randbits(63))
 
@@ -222,6 +226,12 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
                     turn_deps=turn_deps,
                     deployment_default=deployment_default,
                     mcp_token_probe=probe_bearer_token,
+                    connections=build_connection_deps(
+                        sessions=sessionmaker,
+                        client=anthropic,
+                        fernet=turn_deps.fernet,
+                        settings=settings,
+                    ),
                     owner_key=owner_key,
                 )
             finally:

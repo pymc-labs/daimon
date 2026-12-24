@@ -114,9 +114,10 @@ async def _post(
         )
 
 
-async def _asked(
+async def asked(
     chat: ConnectChat, who: Who, *, space: tuple[uuid.UUID, str] | None = None, room: bool = True
 ) -> CredentialRequestRow:
+    """The card a person's agent asks them with."""
     here = Here(chat.places()["origin_thread_id"], READERS if room else None, space)
     actor = Actor(chat.person(who), admin=who == "admin")
     found = await connect.propose(chat.deps, actor, url=URL, name="Tracker", here=here)
@@ -160,7 +161,7 @@ _NOTHING: Final = _Left([], [], 0, 0, [])
 
 
 async def for_everyone_by_an_admin(chat: ConnectChat) -> None:
-    row = await _asked(chat, "admin")
+    row = await asked(chat, "admin")
     card = await chat.card(row)
     assert card.buttons == (EVERYONE, ME, CANCEL), "every answer is on the one card"
     for word in ("Connect Tracker?", "mcp.tracker.example.com", READERS, "find_bug", "file_bug"):
@@ -173,7 +174,7 @@ async def for_everyone_by_an_admin(chat: ConnectChat) -> None:
 
 async def for_everyone_by_a_member(chat: ConnectChat) -> None:
     """Theirs at once; the admins are asked, and nothing waits for them."""
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     assert await chat.press("member", row, EVERYONE) == Told()
     left = await _left(chat, "member")
     assert left == _done(chat, "member", ("everyone", "pending"), requests=1)
@@ -182,7 +183,7 @@ async def for_everyone_by_a_member(chat: ConnectChat) -> None:
 
 async def only_for_me(chat: ConnectChat) -> None:
     """Nobody is asked anything, an admin's card neither, and the yes runs out in a day."""
-    row = await _asked(chat, "admin")
+    row = await asked(chat, "admin")
     assert await chat.press("admin", row, ME) == Told()
     assert await _left(chat, "admin") == _done(chat, "admin")
     assert "Tracker is connected for you." in (await chat.card(row)).words
@@ -191,7 +192,7 @@ async def only_for_me(chat: ConnectChat) -> None:
 
 async def cancelled(chat: ConnectChat) -> None:
     chat.server.wants = "key"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     assert await chat.press("member", row, CANCEL) == Told(), "and no key is asked for"
     assert await _left(chat, "member") == _NOTHING
     assert "Tracker is not connected." in (await chat.card(row)).words
@@ -199,7 +200,7 @@ async def cancelled(chat: ConnectChat) -> None:
 
 
 async def in_a_private_chat(chat: ConnectChat) -> None:
-    row = await _asked(chat, "member", room=False)
+    row = await asked(chat, "member", room=False)
     card = await chat.card(row)
     assert "can read" not in card.words and card.buttons == (EVERYONE, ME, CANCEL)
 
@@ -207,7 +208,7 @@ async def in_a_private_chat(chat: ConnectChat) -> None:
 async def with_a_key(chat: ConnectChat) -> None:
     """The form follows the press, and keeps what the press chose."""
     chat.server.wants = "key"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     wrong = await chat.press("member", row, EVERYONE, "sk-wrong")
     assert wrong.words and await _left(chat, "member") == _NOTHING, "a wrong key saves nothing"
     assert (await chat.card(row)).buttons == (EVERYONE, ME, CANCEL), "and is typed again"
@@ -220,7 +221,7 @@ async def with_a_key(chat: ConnectChat) -> None:
 async def with_a_sign_in(chat: ConnectChat) -> None:
     """The link is the presser's alone, and what the press chose holds once they are back."""
     chat.server.wants = "person"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     told = await chat.press("member", row, EVERYONE)
     assert told.link is not None and told.link not in (await chat.card(row)).words
     left = await _left(chat, "member")
@@ -232,7 +233,7 @@ async def with_a_sign_in(chat: ConnectChat) -> None:
 
 async def pressed_twice(chat: ConnectChat) -> None:
     """At once and once more: the first answer is the only one."""
-    row = await _asked(chat, "admin")
+    row = await asked(chat, "admin")
     await asyncio.gather(*(chat.press("admin", row, ME) for _ in range(2)))
     assert await _left(chat, "admin") == _done(chat, "admin")
     assert (await chat.press("admin", row, EVERYONE)).words, "the presser is told"
@@ -242,7 +243,7 @@ async def pressed_twice(chat: ConnectChat) -> None:
 async def pressed_by_another_person(chat: ConnectChat) -> None:
     """An admin neither: a yes is the asker's own."""
     chat.server.wants = "key"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     for label in (EVERYONE, ME, CANCEL):
         assert (await chat.press("admin", row, label, KEY)).words
     for who in ("admin", "member"):
@@ -251,7 +252,7 @@ async def pressed_by_another_person(chat: ConnectChat) -> None:
 
 
 async def pressed_too_late(chat: ConnectChat) -> None:
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     async with chat.deps.upstream.sessions.begin() as session:
         await session.execute(
             text("UPDATE credential_requests SET expires_at = now() - interval '1 minute'")
@@ -297,4 +298,4 @@ CONTRACT: Final[tuple[Callable[[ConnectChat], Awaitable[None]], ...]] = (
     removed_before_the_press,
 )
 
-__all__ = ["AGENT", "CONTRACT", "WORK", "Card", "ConnectChat", "Told", "Who"]
+__all__ = ["AGENT", "CONTRACT", "WORK", "Card", "ConnectChat", "Told", "Who", "asked"]
