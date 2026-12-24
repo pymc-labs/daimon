@@ -333,8 +333,8 @@ async def blocked(
 
 
 async def _has_daimon_tools(deps: FireDeps, subject: Subject, agent_id: str | None) -> bool:
-    """Whether the agent that runs this fire has Daimon's tools; an isolated one has none.
-    Unreadable: the fire's controls carry no hint about them."""
+    """Whether the agent that runs this fire has Daimon's tools; an isolated one has few.
+    Unreadable counts as without them."""
     if agent_id is None:
         return False
     try:
@@ -727,19 +727,15 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
     # A routine with a destination opens with host-supplied
     # controls naming it; one without sends its trigger message as before.
     daimon_tools = await _has_daimon_tools(deps, subject, resolved_agent_id)
-    trigger_message = subject.trigger_message
-    if daimon_tools:
-        trigger_message = (
-            await routine_line(
-                sm,
-                settings,
-                subject,
-                platform=platform,
-                agent_id=resolved_agent_id,
-                held=fire_hold and fire_hold.channel_id,
-            )
-            + trigger_message
-        )
+    given = await routine_line(
+        sm,
+        settings,
+        subject,
+        platform=platform,
+        agent_id=resolved_agent_id,
+        held=fire_hold and fire_hold.channel_id,
+    )
+    trigger_message = given + subject.trigger_message
     if subject.destination_kind is not None:
         trigger_message = (
             render_routine_controls(
@@ -963,18 +959,10 @@ async def _fire_native(
     if healed is None:
         return
     subject = healed
-    daimon_tools = not is_isolated(ran)
-    message = subject.trigger_message
-    if daimon_tools:
-        given = await routine_line(
-            sm,
-            settings,
-            subject,
-            platform=platform,
-            agent_id=ran.id,
-            held=hold and hold.channel_id,
-        )
-        message = given + message
+    message = await routine_line(
+        sm, settings, subject, platform=platform, agent_id=ran.id, held=hold and hold.channel_id
+    )
+    message += subject.trigger_message
     prompt = (
         render_routine_controls(
             subject,
@@ -984,7 +972,7 @@ async def _fire_native(
             knows=await routine_knows(sm, settings, subject, platform),
             connects=await routine_connects(sm, settings, subject, platform),
             held=hold is not None,
-            daimon_tools=daimon_tools,
+            daimon_tools=not is_isolated(ran),
         )
         + "\n"
         + message

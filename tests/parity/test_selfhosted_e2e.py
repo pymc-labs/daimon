@@ -27,6 +27,7 @@ from daimon.core import context_provider
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.agent_chat_turns import AgentChats, conversation_of, personless_caller
 from daimon.core.authz import Subject
+from daimon.core.capability_tools import CONNECTION_USE_TOOLS
 from daimon.core.channel_backend import channel_ref, current_backend, set_channel_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.context_provider import (
@@ -589,13 +590,19 @@ async def test_a_record_that_appears_after_the_quick_lookups_settles_the_estimat
     assert not await e2e.estimated()
 
 
+@pytest.mark.parametrize("connections", ["off", "on"])
 @pytest.mark.parametrize("bundle", [False, True])
-async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_memory(
-    e2e: E2E, bundle: bool
+async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_few_tools(
+    e2e: E2E, bundle: bool, connections: str
 ) -> None:
     """`daimon sessions create` then `daimon run`, twice, as the CLI drives them: an agent
-    marked isolated has no Daimon tools but its own memory, as Claude mounts its store; a
-    bundle's conversation has neither."""
+    marked isolated has no Daimon tools but its own memory, as Claude mounts its store, and
+    the tools that use connections where they are on; a bundle's conversation has neither."""
+    async with e2e.sessionmaker.begin() as db:
+        await set_feature_value(
+            db, tenant_id=e2e.tenant_id, target=FeatureTarget("workspace"), key="connections",
+            value=connections, set_by=None, surface="cli",
+        )  # fmt: skip
     agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
     agent = await agents.resolve(scope, "e2e")
     marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
@@ -636,7 +643,8 @@ async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_mem
     assert len(starts) == 2
     for start in starts:
         tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
-        own = {f"daimon-mcp__{name}" for name in HOST_MEMORY_TOOLS if not bundle}
+        kept = {*HOST_MEMORY_TOOLS} | (CONNECTION_USE_TOOLS if connections == "on" else set())
+        own = {f"daimon-mcp__{name}" for name in kept if not bundle}
         assert {name for name in tools if name.startswith("daimon")} == own, tools
     assert row.isolated is bundle, "only a bundle makes the conversation isolated"
     assert await e2e.ledger() == [], "an operator's run bills nobody"

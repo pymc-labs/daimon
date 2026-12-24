@@ -774,7 +774,7 @@ async def _connections(
     from daimon.core.connections.turn_line import connections_line
 
     settings, ask = deps.settings, deps.given_context
-    if origin_id is None or settings is None or not admission.toolset.daimon_tools:
+    if origin_id is None or settings is None:
         return "", None
     human = admission.grant is not None and admission.grant.human_invocation
     try:
@@ -3147,6 +3147,7 @@ async def run_prepared_turn_impl(
                 tool_safety=deps.tool_safety,
                 public_url=deps.public_url,
                 confirmed_tools=confirmed_tools,
+                toolset=prepared.admission.toolset,
             )
         }
         trusted_servers = trusted_servers_for(deps.public_url, server_urls)

@@ -41,6 +41,7 @@ from mux.errors import ScopeViolation
 from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
+from .test_declared_drop_preparation import NOTHING_SERVED, isolated_params
 from .test_declared_drop_preparation import switched_request as switched_request
 from .test_gemini_codec import interaction
 from .test_gemini_full_source import (
@@ -52,7 +53,11 @@ from .test_gemini_full_source import (
 )
 from .test_gemini_full_source import source_mcp as source_mcp
 from .test_gemini_runtime_transport import clients_for
-from .test_openai_template_mcp import assert_isolated_like_claude, isolated_representations
+from .test_openai_template_mcp import (
+    assert_an_isolated_turn_ran,
+    assert_isolated_like_claude,
+    isolated_representations,
+)
 
 AGENT_READS_UNSEEN: list[bool] = []
 """Agent reads Google answers not found while it holds the agent (one per entry)."""
@@ -805,6 +810,24 @@ async def test_gated_and_publishing_tools_stay_unavailable_in_a_template(templat
     assert represented_source(captured, representation.target) == representation
 
 
+@pytest.mark.parametrize("switched_request", isolated_params(PARAMS), indirect=True)
+async def test_an_isolated_agent_answers_from_the_template(template, source_mcp):
+    """As on OpenAI: the turn's credential is checked against its own part of the catalogue."""
+    request, *_ = template
+    selected, _ = await _prepared(request)
+    allowed = set(_connection(selected).tool_policy["allowed_tools"])
+    await assert_an_isolated_turn_ran(request, source_mcp, allowed)
+
+
+@pytest.mark.parametrize("switched_request", [NOTHING_SERVED | PARAMS], indirect=True)
+async def test_an_isolated_agent_with_nothing_of_daimons_answers(template):
+    """It has no MCP to match, and runs with its own tools all the same."""
+    request, *_ = template
+    selected, _ = await _prepared(request)
+    assert selected.target_spec.mcp_servers == ()
+    assert selected.target_spec.tools, "its code execution stays"
+
+
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 @pytest.mark.parametrize("memory", [True, False], ids=["memory", "no memory"])
 async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
@@ -814,7 +837,7 @@ async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
     plain, isolated = await isolated_representations(
         request, switched_request[5], monkeypatch, memory=memory
     )
-    assert_isolated_like_claude(plain, isolated)
+    assert_isolated_like_claude(plain, isolated, memory=memory)
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

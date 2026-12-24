@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS
+from daimon.core.capability_tools import CAPABILITY_KEYS, CAPABILITY_TOOLS, CONNECTION_USE_TOOLS
 from daimon.core.channel_changes import Expected
 from daimon.core.config import (
     AnthropicSettings,
@@ -50,6 +50,7 @@ from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 from daimon.core.session_snapshot import (
     desired_snapshot,
     hash_tools,
+    needs_chat_session,
     session_mcp_servers,
     session_tools,
 )
@@ -169,6 +170,55 @@ def test_isolated_agents_never_get_daimon_tools() -> None:
     """Isolation is fixed: Daimon tools stay off whatever the places say."""
     assert not agent_toolset(_snapshot(), _agent(isolated=True)).daimon_tools, "isolated: none"
     assert agent_toolset(None, _agent(isolated=True)) == DEFAULT_TOOLSET, "hand-built: default"
+
+
+CONNECTED = {"connections": "on", "agent_connections": "on"}
+
+
+def _daimon_reach(agent: BetaManagedAgentsAgent, toolset: SessionToolset) -> tuple[int, set[str]]:
+    """How many Daimon servers a session has, and the tools of theirs it can call by name."""
+    given: Any = {"tool_safety": OPEN_TOOL_SAFETY, "public_url": PUBLIC, "toolset": toolset}
+    servers = session_mcp_servers(agent, frozenset(), **given)
+    sets = [
+        tool
+        for tool in _dicts(session_tools(agent, frozenset(), **given))
+        if tool.get("mcp_server_name") == "daimon-mcp"
+    ]
+    names: set[str] = set()
+    for tool in sets:
+        assert tool["default_config"]["enabled"] is False, "nothing but what is named"
+        names |= {config["name"] for config in tool["configs"] if config["enabled"]}
+    return sum(server.name == "daimon-mcp" for server in servers), names
+
+
+@pytest.mark.parametrize("own", ["server and toolset", "nothing"])
+def test_an_isolated_agent_gets_the_connection_tools_where_connections_are_open(own: str) -> None:
+    """Whether or not its own setup holds Daimon's server: servers no longer sit on an agent."""
+    agent = _agent(isolated=True)
+    if own == "nothing":
+        agent = agent.model_copy(update={"tools": agent.tools[:1], "mcp_servers": []})
+    open_ = agent_toolset(_snapshot(**CONNECTED), agent)
+    assert _daimon_reach(agent, open_) == (1, CONNECTION_USE_TOOLS)
+    assert needs_chat_session(agent, uses_receiver_session_credentials=False, toolset=open_), (
+        "so it gets a credential of its own"
+    )
+    for closed in (
+        {},
+        CONNECTED | {"connections": "off"},
+        CONNECTED | {"agent_connections": "off"},
+    ):
+        assert _daimon_reach(agent, agent_toolset(_snapshot(**closed), agent)) == (0, set()), closed
+
+
+def test_a_tool_an_isolated_agent_has_turned_off_stays_off() -> None:
+    agent = _agent(isolated=True)
+    off = {"name": "make_change", "enabled": False, "permission_policy": {"type": "always_allow"}}
+    agent = agent.model_validate(
+        agent.model_dump()
+        | {"tools": [agent.tools[0].model_dump(), agent.tools[1].model_dump() | {"configs": [off]}]}
+    )
+    toolset = agent_toolset(_snapshot(**CONNECTED), agent)
+    assert _daimon_reach(agent, toolset) == (1, CONNECTION_USE_TOOLS - {"make_change"})
 
 
 def test_the_drift_hash_follows_the_toolset() -> None:

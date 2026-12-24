@@ -1322,6 +1322,7 @@ async def create_session(
                 session_kind=session_kind,
                 hold=hold,
                 seal_ids=credential_seal_ids,
+                isolated=not toolset.daimon_tools,
                 scope=scope,
             )
 

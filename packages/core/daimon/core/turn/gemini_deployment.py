@@ -256,8 +256,10 @@ class GeminiPlan(BaseModel):
         # target carrying MCP must match its representation. Never more than
         # the template allows.
         mcp = target is not None and self.serves_template_mcp(target)
+        # An isolated agent may have none of Daimon's tools here and still run its own.
+        carries = self.template_capabilities == "mcp"
         represented = (
-            represented_source(source, target) if source is not None and (full or mcp) else None
+            represented_source(source, target) if source is not None and (full or carries) else None
         )
         if (
             (
@@ -293,7 +295,7 @@ class GeminiPlan(BaseModel):
                 not full
                 and target.tools != ()
                 and not (
-                    mcp
+                    carries
                     and represented is not None
                     and target.tools == represented.target.tools
                     and all(tool.kind == "builtin" for tool in target.tools or ())

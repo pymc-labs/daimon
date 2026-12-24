@@ -12,7 +12,17 @@ from dataclasses import dataclass, replace
 from functools import cache, partial
 from pathlib import Path
 from types import CodeType
-from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, cast, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    Self,
+    cast,
+    get_type_hints,
+)
 from uuid import UUID
 
 import structlog
@@ -713,6 +723,41 @@ async def _selfhosted_template_models(
     return pickable_models(offer, LOOP.provider)
 
 
+def _with_isolated_toolset(spec: AgentSpec) -> AgentSpec:
+    """`spec` with Daimon's server as an isolated agent has it: a fixed few of its tools
+    (`SessionToolset.isolated_tools`), whatever the agent's own setup says of that server,
+    but for a tool it turned off by name."""
+    from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
+
+    allowed = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+
+    def isolated(extension: ExtensionConfig) -> ExtensionConfig:
+        if extension.namespace != AGENT_TOOLS_NAMESPACE:
+            return extension
+        tools = cast(list[dict[str, Any]], extension.value["tools"])
+        own = [tool for tool in tools if tool.get("mcp_server_name") == DAIMON_SERVER_NAME]
+        off = [c for tool in own for c in tool.get("configs") or () if c.get("enabled") is False]
+        toolset = {
+            "type": "mcp_toolset",
+            "mcp_server_name": DAIMON_SERVER_NAME,
+            "configs": off,
+            "default_config": allowed,
+        }
+        kept = [tool for tool in tools if tool not in own]
+        value = {**extension.value, "tools": cast(JsonValue, [*kept, toolset])}
+        return extension.model_copy(update={"value": value})
+
+    daimon = ToolSpec(name=DAIMON_SERVER_NAME, kind="mcp_toolset")
+    tools = [t for t in spec.tools or () if (t.kind, t.name) != (daimon.kind, daimon.name)]
+    return spec.model_copy(
+        update={
+            "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name != DAIMON_SERVER_NAME),
+            "tools": (*tools, daimon),
+            "extensions": tuple(isolated(extension) for extension in spec.extensions or ()),
+        }
+    )
+
+
 async def _capture_source_capabilities(
     request: ProviderPreparationRequest,
     source: BackendAgent,
@@ -850,6 +895,9 @@ async def _capture_source_capabilities(
                 tool_safety=request.deps.tool_safety,
                 asks_before_publishing=bool(source.asks_before_publishing),
             )
+        isolated = not request.admission.toolset.daimon_tools
+        if isolated:
+            spec = _with_isolated_toolset(spec)
         pin = source_preservation_pin(source)
         represented: list[SourceRepresentation] = []
         candidates: list[tuple[dict[str, JsonValue], SourceCapabilities | _TemplateInputs]] = []
@@ -936,6 +984,7 @@ async def _capture_source_capabilities(
                         ttl_days=900 / 86400,  # pyright: ignore[reportArgumentType]
                         chat_execution=True,
                         surface="provider_turn",
+                        isolated=isolated,
                     )
                 try:
                     await validate_agent_mcp_token(
@@ -980,7 +1029,9 @@ async def _capture_source_capabilities(
                     model=inputs.model,
                     mcp_tools=tuple(sorted(catalogue)),
                 )
-            if frozenset(inputs.mcp_tools) != catalogue:
+            pinned = frozenset(inputs.mcp_tools)
+            # An operator pins the whole catalogue; an isolated agent's credential lists less.
+            if (pinned & catalogue if isolated else pinned) != catalogue:
                 raise ValueError("MCP representation must preserve the exact source catalogue")
             # A user's own connectors can't come along: each is a named loss, and
             # the Daimon MCP server is represented without them.
@@ -1066,12 +1117,8 @@ async def _capture_source_capabilities(
                 if template
                 else frozenset[str]()
             )
-            if not toolset.daimon_tools:
-                from daimon.core.host_memory import HOST_MEMORY_TOOLS
-
-                # An agent marked isolated has no Daimon tools, as Claude hides its server;
-                # its own memory stays, as Claude mounts the store (`SessionToolset`).
-                hidden = hidden | (catalogue - set(HOST_MEMORY_TOOLS))
+            if isolated:
+                hidden = hidden | (catalogue - toolset.isolated_tools)
             if asks_before_gated_calls(profile.provider, settings, request):
                 carded |= gated
             permissions = {
@@ -1090,7 +1137,7 @@ async def _capture_source_capabilities(
             }
             # With nothing left to run, an isolated agent's reply mounts no Daimon server.
             serves = any(permission == "auto" for permission in permissions.values())
-            if not serves and toolset.daimon_tools:
+            if not serves and not isolated:
                 raise ValueError("source has no automatically executable MCP tools")
             # URL fetching has no native hosted-Agents tool. Keep the exact
             # source capability visible as a declared loss instead of silently
@@ -1220,7 +1267,7 @@ async def _capture_source_capabilities(
             # them or the step cannot finish.
             step_tools = (
                 step_tools_for(request.admission.hold) - hidden
-                if isinstance(current_intake_execution.get(), WorkflowExecution)
+                if isinstance(current_intake_execution.get(), WorkflowExecution) and not isolated
                 else frozenset[str]()
             )
             connection = servers[0].model_copy(
@@ -1228,7 +1275,7 @@ async def _capture_source_capabilities(
                     "credential_ref": reference,
                     "tool_policy": {
                         "allowed_tools": [
-                            *(name for name in inputs.mcp_tools if permissions[name] == "auto"),
+                            *(name for name in inputs.mcp_tools if permissions.get(name) == "auto"),
                             *sorted(step_tools - set(inputs.mcp_tools)),
                         ]
                     },

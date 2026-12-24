@@ -432,7 +432,7 @@ def render_turn_origin(
     `features` sets `web_awareness`, and `self_knowledge` adds its hint (`controls_hint`) where
     it is On, the turn is not held and the agent has Daimon's tools (`daimon_tools`, from
     `SessionToolset`); None renders everything but that hint. `connections` adds its own
-    (`connections_hint`) in the same turns, unless this agent is blocked from them.
+    (`connections_hint`) in every turn, unless this agent is blocked from them.
 
     `page` is the artifact page the message was sent from, for a viewer's ask thread.
     `workflow` is the workflow the person has open in the web app (Ask Daimon), with the
