@@ -127,6 +127,32 @@ async def stop(
     )
 
 
+async def stop_own(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    kind: TaskKind,
+    place_id: str,
+    connection_id: uuid.UUID,
+) -> bool:
+    """The person takes back their own yes for one connection of the task. False when they
+    have none there."""
+    rows = await connection_run_asks.list_for_task(session, kind=kind, place_id=place_id)
+    mine = [r for r in rows if r.account_id == account_id and r.connection_id == connection_id]
+    for row in mine:
+        await stop(
+            session,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            agent_id=row.agent_id,
+            kind=kind,
+            place_id=place_id,
+            connection_id=connection_id,
+        )
+    return bool(mine)
+
+
 async def ask(
     sessions: Sessions,
     *,
@@ -187,14 +213,22 @@ class Use:
 
 
 async def uses(
-    session: AsyncSession, *, tenant_id: uuid.UUID, kind: TaskKind, place_id: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    kind: TaskKind,
+    place_id: str,
+    account_id: uuid.UUID | None = None,
 ) -> list[Use]:
-    """What the task uses and where each stands, by connection name."""
+    """What the task uses and where each stands, by connection name. With `account_id`, only
+    what that person said yes to or was asked."""
     rows: list[RunAskRow] = await connection_run_asks.list_for_task(
         session, kind=kind, place_id=place_id
     )
     found: list[Use] = []
     for row in rows:
+        if account_id is not None and row.account_id != account_id:
+            continue
         conn = await store.get_connection(
             session, tenant_id=tenant_id, connection_id=row.connection_id
         )

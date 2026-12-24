@@ -109,6 +109,12 @@ async def test_publishing_is_the_yes_for_the_connections_it_names_and_no_other(
             session, tenant_id=world.tenant_id, kind="workflow", place_id=str(world.workflow_id)
         )
     assert [(u.name, u.state) for u in shown] == [("Docs", "allowed")]
+    async with world.sm() as session:
+        others = await standing.uses(
+            session, tenant_id=world.tenant_id, kind="workflow", place_id=str(world.workflow_id),
+            account_id=uuid.uuid4(),
+        )  # fmt: skip
+    assert others == [], "another person's page shows none of it"
 
 
 async def test_a_new_version_asks_again_for_what_it_names_now(db_session: AsyncSession) -> None:
