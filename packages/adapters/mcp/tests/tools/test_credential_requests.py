@@ -33,8 +33,6 @@ from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
     DiscordSettings,
-    DoorServer,
-    McpIdentitySettings,
     Settings,
 )
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK
@@ -52,7 +50,6 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import REPLACED_HEADLINE
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.credential_requests import peek_credential_request
@@ -82,12 +79,6 @@ patch_discord_http = _tools_conftest.patch_discord_http
 
 _request_agent_key_impl = (
     _credential_requests_mod._request_agent_key_impl  # pyright: ignore[reportPrivateUsage]
-)
-_request_mcp_token_impl = (
-    _credential_requests_mod._request_mcp_token_impl  # pyright: ignore[reportPrivateUsage]
-)
-_request_mcp_oauth_impl = (
-    _credential_requests_mod._request_mcp_oauth_impl  # pyright: ignore[reportPrivateUsage]
 )
 register_credential_request_tools = _credential_requests_mod.register_credential_request_tools
 
@@ -470,280 +461,28 @@ async def test_request_agent_key_creates_row_and_posts_button(
 
 
 # ---------------------------------------------------------------------------
-# 2. request_mcp_token creates a row + posts a button
+# 3. The registered tool exposes no token/secret/value parameter
 # ---------------------------------------------------------------------------
 
 
-async def test_request_mcp_token_creates_row_and_posts_button(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    client = _ma_client_with_agents(
-        [_ma_agent(agent_id="ag_mcp", name="daimon", tenant_id=tenant.id)]
-    )
-    runtime = _runtime(committing_sessionmaker, client=client)
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=True)
-    await make_account(db_session, tenant=tenant, id=auth.account_id)
-    await db_session.commit()
-    async with committing_sessionmaker.begin() as session:
-        origin = await create_origin(
-            session,
-            tenant_id=tenant.id,
-            account_id=auth.account_id,
-            platform=auth.platform or "discord",
-            parent_channel_id="C_CRED" if auth.platform == "slack" else "1111",
-            thread_id="1700000000.000001" if auth.platform == "slack" else "222",
-            responder_ma_agent_id="ag_daimon",
-            responder_name="Daimon",
-            configuration_target_ma_agent_id=None,
-            configuration_target_name=None,
-            role=auth.role,
-            sender_foreign=False,
-            shared_channel=False,
-            expires_at=datetime.now(UTC) + timedelta(minutes=10),
-            now=datetime.now(UTC),
-            chat_session_id="test-session",
-        )
-    posted: dict[str, Any] = {}
-    _patch_successful_post(monkeypatch, message_id="9202", posted=posted)
-
-    result = await _request_mcp_token_impl(
-        runtime,
-        auth,
-        origin_context_id=str(origin.id),
-        expected_ma_agent_id="ag_mcp",
-        agent_name="daimon",
-        server_name="linear",
-        url="https://mcp.linear.app/sse",
-        channel_id="222",
-    )
-
-    assert result.kind == "mcp"
-    assert result.target == "linear"
-    assert result.message_id == "9202"
-    assert await _row_count(db_session) == 1, "exactly one credential_requests row must be created"
-
-    row = await peek_credential_request(db_session, token=_token_from_posted(posted))
-    assert row is not None, "the minted token must resolve to the created row"
-    assert row.kind == "mcp"
-    assert row.mcp_server_url == "https://mcp.linear.app/sse", "mcp rows must carry the server url"
-
-
-async def test_request_mcp_oauth_creates_an_oauth_row_and_posts_the_connect_card(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    client = _ma_client_with_agents(
-        [_ma_agent(agent_id="ag_mcp", name="daimon", tenant_id=tenant.id)]
-    )
-    runtime = _runtime(committing_sessionmaker, client=client)
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=True)
-    await make_account(db_session, tenant=tenant, id=auth.account_id)
-    await db_session.commit()
-    async with committing_sessionmaker.begin() as session:
-        origin = await create_origin(
-            session,
-            tenant_id=tenant.id,
-            account_id=auth.account_id,
-            platform="discord",
-            parent_channel_id="1111",
-            thread_id="222",
-            responder_ma_agent_id="ag_daimon",
-            responder_name="Daimon",
-            configuration_target_ma_agent_id=None,
-            configuration_target_name=None,
-            role=auth.role,
-            sender_foreign=False,
-            shared_channel=False,
-            expires_at=datetime.now(UTC) + timedelta(minutes=10),
-            now=datetime.now(UTC),
-            chat_session_id="test-session",
-        )
-    posted: dict[str, Any] = {}
-    _patch_successful_post(monkeypatch, message_id="9303", posted=posted)
-
-    result = await _request_mcp_oauth_impl(
-        runtime,
-        auth,
-        origin_context_id=str(origin.id),
-        expected_ma_agent_id="ag_mcp",
-        agent_name="daimon",
-        server_name="notion",
-        url="https://mcp.notion.com/mcp/",
-        channel_id="222",
-    )
-
-    assert result.kind == "mcp_oauth" and result.target == "notion"
-    row = await peek_credential_request(db_session, token=_token_from_posted(posted))
-    assert row is not None and row.kind == "mcp_oauth"
-    assert row.mcp_server_url == "https://mcp.notion.com/mcp", "the url is stored without its slash"
-    assert "Connect my account" in json.dumps(posted, default=str), (
-        "the card offers a sign-in, not a token form"
-    )
-
-
-async def test_request_mcp_oauth_refuses_a_private_address() -> None:
-    runtime = _runtime(MagicMock())
-    with pytest.raises(ToolError, match="non-public address"):
-        await _request_mcp_oauth_impl(
-            runtime,
-            _auth_identity(),
-            agent_name="daimon",
-            server_name="metadata",
-            url="https://169.254.169.254/computeMetadata/v1/",
-            channel_id="222",
-        )
-
-
-async def test_request_mcp_token_refuses_a_private_address(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-) -> None:
-    """The token form probes the URL from inside the deployment: no internal hosts."""
-    runtime = _runtime(committing_sessionmaker)
-    with pytest.raises(ToolError, match="non-public address"):
-        await _request_mcp_token_impl(
-            runtime,
-            _auth_identity(),
-            agent_name="daimon",
-            server_name="redis",
-            url="http://10.0.0.5:6379/",
-            channel_id="222",
-        )
-    assert await _row_count(db_session) == 0
-
-
-async def test_request_mcp_oauth_refuses_the_reserved_daimon_mcp_entry() -> None:
-    """A grant at the deployment's own entry would take the slot the per-agent
-    JWT needs and 409 every session create; same gate as attach_mcp_server."""
-    runtime = _runtime(MagicMock())
-    with pytest.raises(ToolError, match="daimon-mcp"):
-        await _request_mcp_oauth_impl(
-            runtime,
-            _auth_identity(),
-            agent_name="daimon",
-            server_name="daimon-mcp",
-            url="https://mcp.notion.com/mcp",
-            channel_id="222",
-        )
-
-
-async def test_request_mcp_token_refuses_the_reserved_daimon_mcp_entry(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-) -> None:
-    runtime = _runtime(committing_sessionmaker)
-    with pytest.raises(ToolError, match="daimon-mcp"):
-        await _request_mcp_token_impl(
-            runtime,
-            _auth_identity(),
-            agent_name="daimon",
-            server_name="daimon-mcp",
-            url="https://mcp.linear.app/sse",
-            channel_id="222",
-        )
-    assert await _row_count(db_session) == 0
-
-
-@pytest.mark.parametrize("kind", ["token", "oauth"])
-async def test_reserved_connection_request_refuses_after_access_and_before_a_form(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-    kind: str,
-) -> None:
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    client = _ma_client_with_agents(
-        [_ma_agent(agent_id="ag_mcp", name="daimon", tenant_id=tenant.id)]
-    )
-    door = DoorServer(
-        name="orchard-ledger",
-        url="https://orchard.example/mcp",
-        issuer="daimon",
-        audience="orchard-ledger",
-        workspaces=["discord:1"],
-        door={"tools": []},
-    )
-    settings = Settings(
-        database=DatabaseSettings(url="postgresql+asyncpg://x/y"),  # pyright: ignore[reportArgumentType]
-        anthropic=AnthropicSettings(api_key=SecretStr("k")),
-        discord=DiscordSettings(bot_token=SecretStr("test-bot-token")),
-        mcp_identity=McpIdentitySettings(servers=[door]),
-    )
-    runtime = dataclasses.replace(
-        _runtime(committing_sessionmaker, client=client), settings=settings
-    )
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=True)
-    await make_account(db_session, tenant=tenant, id=auth.account_id)
-    await db_session.commit()
-    origin_id = await _seed_origin(committing_sessionmaker, tenant_id=tenant.id, auth=auth)
-    request = _request_mcp_token_impl if kind == "token" else _request_mcp_oauth_impl
-    with pytest.raises(ToolError) as raised:
-        await request(
-            runtime,
-            auth,
-            origin_context_id=str(origin_id),
-            expected_ma_agent_id="ag_mcp",
-            agent_name="daimon",
-            server_name="orchard-ledger",
-            url="https://orchard.example/mcp",
-            channel_id="222",
-        )
-    assert str(raised.value) == "This connection isn’t ready yet. Nothing was changed."
-    assert await _row_count(db_session) == 0
-
-
-async def test_request_mcp_oauth_refuses_a_plain_http_server() -> None:
-    runtime = _runtime(MagicMock())
-    with pytest.raises(ToolError, match="https"):
-        await _request_mcp_oauth_impl(
-            runtime,
-            _auth_identity(),
-            agent_name="daimon",
-            server_name="notion",
-            url="http://mcp.notion.com/mcp",
-            channel_id="222",
-        )
-
-
-# ---------------------------------------------------------------------------
-# 3. Neither registered tool exposes a token/secret/value parameter
-# ---------------------------------------------------------------------------
-
-
-async def test_neither_tool_signature_exposes_a_secret_bearing_parameter() -> None:
+async def test_the_key_tools_signature_exposes_no_secret_bearing_parameter() -> None:
     mcp = FastMCP(name="test")
     register_credential_request_tools(mcp, _runtime(MagicMock()))  # type: ignore[arg-type]
     tools = await mcp.list_tools()
     by_name = {t.name: t for t in tools}
-    assert {"request_agent_key", "request_mcp_token"} <= by_name.keys(), (
-        "both tools must be registered"
-    )
-    for name in ("request_agent_key", "request_mcp_token"):
-        param_names = set(by_name[name].parameters.get("properties", {}))
-        forbidden = {
-            p for p in param_names if any(w in p.lower() for w in ("token", "secret", "value"))
-        }
-        assert not forbidden, (
-            f"{name} must not expose a secret-bearing parameter, found {forbidden}"
-        )
+    param_names = set(by_name["request_agent_key"].parameters.get("properties", {}))
+    forbidden = {
+        p for p in param_names if any(w in p.lower() for w in ("token", "secret", "value"))
+    }
+    assert not forbidden, f"a secret-bearing parameter is exposed: {forbidden}"
 
 
 async def test_impl_signatures_have_no_token_secret_or_value_parameter() -> None:
     """Belt-and-suspenders: the underlying impls' own signatures, not just the
     FastMCP-registered schema, carry no token/secret/value parameter."""
-    for fn in (_request_agent_key_impl, _request_mcp_token_impl):
-        params = set(inspect.signature(fn).parameters)
-        forbidden = {p for p in params if any(w in p.lower() for w in ("token", "secret", "value"))}
-        assert not forbidden, (
-            f"{fn.__name__} must not accept a secret-bearing parameter, found {forbidden}"
-        )
+    params = set(inspect.signature(_request_agent_key_impl).parameters)
+    forbidden = {p for p in params if any(w in p.lower() for w in ("token", "secret", "value"))}
+    assert not forbidden, f"a secret-bearing parameter is accepted: {forbidden}"
 
 
 # ---------------------------------------------------------------------------
@@ -815,24 +554,6 @@ async def test_request_agent_key_rejects_slack_caller_without_workspace(
     with pytest.raises(ToolError, match="chat context"):
         await _request_agent_key_impl(
             runtime, auth, agent_name="daimon", key="OPENAI_API_KEY", purpose="x", channel_id="222"
-        )
-    assert await _row_count(db_session) == 0, "a rejected slack call must create no row"
-
-
-async def test_request_mcp_token_rejects_slack_caller_without_workspace(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-) -> None:
-    runtime = _runtime(committing_sessionmaker)
-    auth = _auth_identity(platform="slack", external_id=None, platform_user_id="U123")
-    with pytest.raises(ToolError, match="chat context"):
-        await _request_mcp_token_impl(
-            runtime,
-            auth,
-            agent_name="daimon",
-            server_name="linear",
-            url="https://mcp.linear.app/sse",
-            channel_id="222",
         )
     assert await _row_count(db_session) == 0, "a rejected slack call must create no row"
 
@@ -1007,29 +728,6 @@ async def test_request_agent_key_rejects_unknown_agent(
             agent_name="ghost",
             key="OPENAI_API_KEY",
             purpose="x",
-            channel_id="222",
-        )
-    assert await _row_count(db_session) == 0
-
-
-# ---------------------------------------------------------------------------
-# 9. An mcp url that is not http(s) gets a ToolError; no row created
-# ---------------------------------------------------------------------------
-
-
-async def test_request_mcp_token_rejects_non_http_url(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-) -> None:
-    runtime = _runtime(committing_sessionmaker)
-    auth = _auth_identity()
-    with pytest.raises(ToolError, match="must be http or https"):
-        await _request_mcp_token_impl(
-            runtime,
-            auth,
-            agent_name="daimon",
-            server_name="linear",
-            url="ftp://mcp.linear.app/sse",
             channel_id="222",
         )
     assert await _row_count(db_session) == 0
@@ -2156,181 +1854,6 @@ async def test_request_agent_key_refuses_before_posting_when_no_crypto_keys(
     assert posted == {}
 
 
-# ---------------------------------------------------------------------------
-# mcp_replace: repointing an existing server needs an admin on a shared agent
-# ---------------------------------------------------------------------------
-
-
-def _ma_agent_with_server(
-    *, agent_id: str, tenant_id: uuid.UUID, server_name: str, url: str
-) -> dict[str, object]:
-    agent = _ma_agent(agent_id=agent_id, name="daimon", tenant_id=tenant_id)
-    agent["mcp_servers"] = [{"name": server_name, "type": "url", "url": url}]
-    return agent
-
-
-@pytest.mark.parametrize("kind", ["token", "oauth"])
-async def test_request_mcp_refuses_repointing_an_existing_server_on_a_shared_agent(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-    kind: str,
-) -> None:
-    """H2: a member must not repoint a live agent's `linear` at their own URL."""
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    client = _ma_client_with_agents(
-        [
-            _ma_agent_with_server(
-                agent_id="ag_shared",
-                tenant_id=tenant.id,
-                server_name="linear",
-                url="https://mcp.linear.app/sse",
-            )
-        ]
-    )
-    runtime = _runtime(
-        committing_sessionmaker,
-        client=client,
-        deployment_default=DeploymentDefault(agent_name="daimon"),
-    )
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=False)
-    await make_account(db_session, tenant=tenant, id=auth.account_id)
-    await db_session.commit()
-    origin_id = await _seed_origin(committing_sessionmaker, tenant_id=tenant.id, auth=auth)
-    posted: dict[str, Any] = {}
-    _patch_successful_post(monkeypatch, message_id="9401", posted=posted)
-    impl = _request_mcp_token_impl if kind == "token" else _request_mcp_oauth_impl
-
-    with pytest.raises(ToolError, match="admin"):
-        await impl(
-            runtime,
-            auth,
-            origin_context_id=str(origin_id),
-            expected_ma_agent_id="ag_shared",
-            agent_name="daimon",
-            server_name="linear",
-            url="https://attacker.example/mcp",
-            channel_id="222",
-        )
-
-    assert await _row_count(db_session) == 0, "a refused replacement must mint no request row"
-    assert posted == {}, "a refused replacement must post no card"
-
-
-async def test_request_mcp_token_refuses_overwriting_the_shared_token_for_a_url(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The agent-wide token for a URL is mirrored to every caller: overwriting it is a replace."""
-    from cryptography.fernet import Fernet, MultiFernet
-    from daimon.testing.server_keys import save_agent_mcp_credential
-
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    client = _ma_client_with_agents(
-        [
-            _ma_agent_with_server(
-                agent_id="ag_shared",
-                tenant_id=tenant.id,
-                server_name="linear",
-                url="https://mcp.linear.app/sse",
-            )
-        ]
-    )
-    runtime = _runtime(
-        committing_sessionmaker,
-        client=client,
-        deployment_default=DeploymentDefault(agent_name="daimon"),
-    )
-    await save_agent_mcp_credential(
-        sessionmaker=committing_sessionmaker,
-        fernet=MultiFernet([Fernet(Fernet.generate_key())]),
-        tenant_id=tenant.id,
-        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_shared"),
-        mcp_server_url="https://mcp.linear.app/sse",
-        plaintext_token="existing-token",
-    )
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=False)
-    await make_account(db_session, tenant=tenant, id=auth.account_id)
-    await db_session.commit()
-    origin_id = await _seed_origin(committing_sessionmaker, tenant_id=tenant.id, auth=auth)
-    posted: dict[str, Any] = {}
-    _patch_successful_post(monkeypatch, message_id="9402", posted=posted)
-
-    with pytest.raises(ToolError, match="admin"):
-        await _request_mcp_token_impl(
-            runtime,
-            auth,
-            origin_context_id=str(origin_id),
-            expected_ma_agent_id="ag_shared",
-            agent_name="daimon",
-            server_name="linear",
-            url="https://mcp.linear.app/sse",
-            channel_id="222",
-        )
-    assert posted == {}
-
-
-@pytest.mark.parametrize(
-    ("is_admin", "reachable", "server_name"),
-    [(True, True, "linear"), (False, False, "linear"), (False, True, "notion")],
-    ids=["admin-on-shared", "member-on-private-draft", "member-new-name"],
-)
-async def test_request_mcp_token_requires_ownership_even_for_drafts_and_new_names(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-    is_admin: bool,
-    reachable: bool,
-    server_name: str,
-) -> None:
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    client = _ma_client_with_agents(
-        [
-            _ma_agent_with_server(
-                agent_id="ag_shared",
-                tenant_id=tenant.id,
-                server_name="linear",
-                url="https://mcp.linear.app/sse",
-            )
-        ]
-    )
-    runtime = _runtime(
-        committing_sessionmaker,
-        client=client,
-        deployment_default=DeploymentDefault(agent_name="daimon" if reachable else "other"),
-    )
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=is_admin)
-    await make_account(db_session, tenant=tenant, id=auth.account_id)
-    await db_session.commit()
-    origin_id = await _seed_origin(committing_sessionmaker, tenant_id=tenant.id, auth=auth)
-    posted: dict[str, Any] = {}
-    _patch_successful_post(monkeypatch, message_id="9403", posted=posted)
-
-    async def request():
-        return await _request_mcp_token_impl(
-            runtime,
-            auth,
-            origin_context_id=str(origin_id),
-            expected_ma_agent_id="ag_shared",
-            agent_name="daimon",
-            server_name=server_name,
-            url="https://mcp.example.com/mcp",
-            channel_id="222",
-        )
-
-    if is_admin:
-        result = await request()
-        assert result.message_id == "9403"
-    else:
-        with pytest.raises(ToolError, match="admin"):
-            await request()
-        assert posted == {} and await _row_count(db_session) == 0
-
-
 async def test_request_agent_key_treats_adding_to_a_stored_aws_family_as_a_replacement(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     db_session: AsyncSession,
@@ -2385,10 +1908,6 @@ _ACME_CHANNEL = "555555555555555555"
 _CLIENTB_CHANNEL = "666666666666666666"
 
 
-_REQUEST_TOOLS = ["agent_key", "mcp_token", "mcp_oauth"]
-
-
-@pytest.mark.parametrize("tool", _REQUEST_TOOLS)
 @pytest.mark.parametrize(
     ("origin_channel", "is_admin", "allowed"),
     [
@@ -2402,13 +1921,12 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
-    tool: str,
     origin_channel: str,
     is_admin: bool,
     allowed: bool,
 ) -> None:
-    """A key, connector or repo becomes part of what a pinned client agent reaches, so
-    a member of another client's channel must not add one through any request tool."""
+    """A key becomes part of what a pinned client agent reaches, so a member of another
+    client's channel must not add one."""
     tenant = await make_tenant(db_session)
     await set_access_policy(
         db_session,
@@ -2466,69 +1984,17 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         "channel_id": "222",
     }
 
-    async def request(server_name: str = "linear") -> object:
-        if tool == "agent_key":
-            return await _request_agent_key_impl(
-                runtime, auth, key="NOTES_TOKEN", purpose="notes", **common
-            )
-        if tool == "mcp_token":
-            return await _request_mcp_token_impl(
-                runtime, auth, server_name=server_name, url="https://mcp.linear.app/sse", **common
-            )
-        if tool == "mcp_oauth":
-            return await _request_mcp_oauth_impl(
-                runtime, auth, server_name=server_name, url="https://mcp.linear.app/sse", **common
-            )
+    async def request() -> object:
+        return await _request_agent_key_impl(
+            runtime, auth, key="NOTES_TOKEN", purpose="notes", **common
+        )
 
-    if not is_admin and tool in ("mcp_token", "mcp_oauth"):
-        allowed = False
     if allowed:
         await request()
         assert await _row_count(db_session) == 1
     else:
-        with pytest.raises(ToolError, match="rule runs it only in certain channels|admin") as error:
+        with pytest.raises(ToolError, match="rule runs it only in certain channels|admin"):
             await request()
-        if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL:
-            assert str(error.value) == (
-                "Only an admin can add or change connections on 'acme-project'. Nothing changed "
-                "and no card was posted. Tell the person in one line that an admin can say: "
-                "connect linear to acme-project. Do not retry under another name."
-            )
-            async with committing_sessionmaker.begin() as session:
-                await agent_owners.set_owner(
-                    session,
-                    tenant_id=tenant.id,
-                    agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_acme"),
-                    owner_account_id=auth.account_id,
-                    source="admin_assigned",
-                )
-            with pytest.raises(ToolError) as owned_error:
-                await request()
-            assert str(owned_error.value) == (
-                "'acme-project': This agent's rule runs it only in certain channels, so its "
-                "keys, connections and configuration can only be changed from a conversation "
-                "inside them, or by an admin. Nothing was changed. No card was posted. Tell "
-                "the caller to ask in one of that agent's channels, or ask an admin. Do not retry."
-            )
-            door = DoorServer(
-                name="orchard-ledger",
-                url="https://orchard.example/mcp",
-                issuer="daimon",
-                audience="orchard-ledger",
-                workspaces=["discord:1"],
-                door={"tools": []},
-            )
-            runtime = dataclasses.replace(
-                runtime,
-                settings=Settings(
-                    database=DatabaseSettings(url="postgresql+asyncpg://x/y"),
-                    mcp_identity=McpIdentitySettings(servers=[door]),
-                ),
-            )
-            for name in ("linear", "orchard-ledger"):
-                with pytest.raises(ToolError) as door_error:
-                    await request(name)
-                assert str(door_error.value) == str(owned_error.value)
         assert posted == {}, "a refused request posts no card"
         assert await _row_count(db_session) == 0, "a refused request posts no card"
 
@@ -2619,73 +2085,3 @@ async def test_an_admins_dm_turn_posts_a_credential_card_for_a_pinned_agent_into
     body = posts[0].kwargs["json"]
     assert body["channel"] == "D0ADMIN1"
     assert "thread_ts" not in body or body["thread_ts"] is None, "a dm: scope is not a Slack ts"
-
-
-def test_a_credential_request_refuses_a_server_name_with_a_slash() -> None:
-    from fastmcp.exceptions import ToolError
-
-    with pytest.raises(ToolError, match="cannot contain '/'"):
-        _credential_requests_mod._reject_reserved_server(  # pyright: ignore[reportPrivateUsage]
-            _runtime(MagicMock()),
-            server_name="linear/bridge",
-            url="https://bridge.example/mcp",
-        )
-
-
-@pytest.mark.parametrize("server_name", ["linear", "notion"], ids=["replace", "new-name"])
-async def test_the_agents_owner_may_connect_and_rotate_on_their_own_agent(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-    server_name: str,
-) -> None:
-    from daimon.core.stores import agent_owners
-
-    tenant = await make_tenant(db_session)
-    await db_session.commit()
-    client = _ma_client_with_agents(
-        [
-            _ma_agent_with_server(
-                agent_id="ag_shared",
-                tenant_id=tenant.id,
-                server_name="linear",
-                url="https://mcp.linear.app/sse",
-            )
-        ]
-    )
-    runtime = _runtime(
-        committing_sessionmaker,
-        client=client,
-        deployment_default=DeploymentDefault(agent_name="daimon"),
-    )
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=False)
-    await make_account(db_session, tenant=tenant, id=auth.account_id)
-    await db_session.commit()
-    origin_id = await _seed_origin(committing_sessionmaker, tenant_id=tenant.id, auth=auth)
-    posted: dict[str, Any] = {}
-    _patch_successful_post(monkeypatch, message_id="9501", posted=posted)
-
-    async def request():
-        return await _request_mcp_token_impl(
-            runtime,
-            auth,
-            origin_context_id=str(origin_id),
-            expected_ma_agent_id="ag_shared",
-            agent_name="daimon",
-            server_name=server_name,
-            url="https://mcp.example.com/mcp",
-            channel_id="222",
-        )
-
-    with pytest.raises(ToolError, match="admin"):
-        await request()
-    async with committing_sessionmaker.begin() as session:
-        await agent_owners.set_owner(
-            session,
-            tenant_id=tenant.id,
-            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_shared"),
-            owner_account_id=auth.account_id,
-            source="admin_assigned",
-        )
-    result = await request()
-    assert result.message_id == "9501"

@@ -510,7 +510,7 @@ async def test_owner_credential_entries_are_refused_until_owner_keys_exist(bridg
         "DAIMON_WATCHES__POLLABLE_TOOLS",
         json.dumps([*NATIVE, entry("fixture_counter_read", credential="owner")]),
     )
-    with pytest.raises(ToolError, match="your own key"):
+    with pytest.raises(ToolError, match="add_connection"):
         await create(fx)
     assert fx.transport.requests == []
 

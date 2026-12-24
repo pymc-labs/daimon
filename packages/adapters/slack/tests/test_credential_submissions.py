@@ -8,9 +8,7 @@ Behavioral assertions — grouped by runner:
     nothing; a good file writes every key atomically and the card becomes the
     only receipt.
   - A second submission of a consumed row writes nothing.
-  - mcp: missing daimon-mcp configuration refuses BEFORE the consume; every
-    failure after it leaves the card in a terminal state rather than
-    "Received. Saving…".
+  - A form of a kind that is gone answers plainly and writes nothing.
   - repo: non-admin refused before the consume; an admin binds a public repo.
   - skill_repo: the pasted token binds the repo and the imported skills are
     attached to the agent the request named; a member is refused before the
@@ -19,11 +17,9 @@ Behavioral assertions — grouped by runner:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
@@ -33,14 +29,13 @@ import pytest
 import structlog
 from daimon.adapters.slack import credential_submissions as credential_submissions_mod
 from daimon.adapters.slack.credential_requests import (
+    refuse_retired_submission,
     run_env_credential_submission,
     run_env_file_credential_submission,
-    run_mcp_credential_submission,
     run_skill_repo_credential_submission,
 )
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import credential_flow, credential_submit
-from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
     mint_request_token,
@@ -50,9 +45,7 @@ from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.env_file import MAX_ENV_FILE_BYTES
 from daimon.core.errors import DaimonError
-from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.posted_controls import RECEIVED_FOOTER
 from daimon.core.security_audit import AuditDecision, capture_decision
 from daimon.core.stores.agent_files import get_agent_file, put_agent_file
 from daimon.core.stores.credential_requests import (
@@ -633,59 +626,6 @@ async def test_env_file_submission_refuses_a_file_that_is_oversized_after_downlo
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_mcp_submission_with_unconfigured_mcp_refuses_before_the_consume(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    tenant_id, fernet_key = await _seed_team(db_session)
-    live_agent = ma_agent(id="agent_credentials", name="specialist", tenant_id=tenant_id)
-
-    def ma_handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and request.url.path == "/v1/agents":
-            return list_response([live_agent.model_dump(mode="json")])
-        raise AssertionError(f"Unexpected MA request: {request.method} {request.url.path}")
-
-    token = await _seed_request(
-        db_session,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live_agent.id),
-        tenant_id=tenant_id,
-        kind="mcp",
-        target="my-server",
-        mcp_server_url="https://mcp.example.com",
-    )
-    await db_session.commit()
-    runtime = _build_runtime(
-        fernet_key, db_session_factory, anthropic_handler=ma_handler
-    )  # mcp settings are None
-
-    await run_mcp_credential_submission(
-        runtime,
-        team_id=_TEAM_ID,
-        user_id=_USER_ID,
-        channel_id=_CHANNEL_ID,
-        message_ts=_MESSAGE_TS,
-        token=token,
-        value="mcp-token",
-        dispatch_continuations=_noop_dispatch,
-    )
-
-    async with db_session_factory() as s:
-        row = await peek_credential_request(s, token=token)
-    assert row is not None and row.used_at is None, (
-        "a config refusal must land before the consume so the request survives"
-    )
-    assert ("POST", _EPHEMERAL_URL) in fake_slack_web_client.mock.requests
-    receipt = " ".join(_ephemeral_texts(fake_slack_web_client))
-    assert "Ask the operator" in receipt and "Nothing was saved" in receipt, (
-        "an unconfigured deployment should give an operator handoff and truthful save status"
-    )
-    assert "public_url" not in receipt and "jwt_secret" not in receipt, (
-        "the person should not receive internal deployment setting names"
-    )
-
-
 # ---------------------------------------------------------------------------
 # run_repo_bind_credential_submission
 # ---------------------------------------------------------------------------
@@ -921,6 +861,34 @@ async def test_env_submission_records_a_private_input_continuation_in_the_same_t
         "the continuation is addressed to the agent the request froze, never to a name"
     )
     assert seen == [2], "the trigger runs after the card is edited to received and then applied"
+    assert ("POST", _EPHEMERAL_URL) not in fake_slack_web_client.mock.requests, (
+        "a successful submission says it once, on the card"
+    )
+
+
+async def test_a_form_opened_before_its_kind_was_retired_answers_plainly(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    tenant_id, fernet_key = await _seed_team(db_session)
+    token = await _seed_request(db_session, tenant_id=tenant_id, kind="mcp", target="linear")
+    await db_session.commit()
+
+    await refuse_retired_submission(
+        _build_runtime(fernet_key, db_session_factory),
+        team_id=_TEAM_ID,
+        user_id=_USER_ID,
+        channel_id=_CHANNEL_ID,
+        token=token,
+        kind="mcp",
+    )
+
+    (said,) = _ephemeral_texts(fake_slack_web_client)
+    assert "no longer valid" in said
+    async with db_session_factory() as session:
+        row = await peek_credential_request(session, token=token)
+    assert row is not None and row.used_at is None and row.outcome is None
 
 
 async def test_env_submission_records_none_requested_work_for_a_save_only_request(
@@ -1151,337 +1119,6 @@ async def test_dispatch_trigger_runs_after_the_card_edit_and_its_failure_is_swal
 # ---------------------------------------------------------------------------
 
 _MCP_VAULT_ID = "vlt_slack_cred"
-_MCP_SERVER_URL = "https://ext.example.com/mcp"
-
-
-def _mcp_handler(
-    live_agent: Any,
-    *,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    attach_fails: bool = False,
-    vault_fails: bool = False,
-    agent_gone_after_write: bool = False,
-) -> Callable[[httpx.Request], httpx.Response]:
-    """Serve the MA routes one mcp submission walks: agent, vault, credentials.
-
-    `attach_fails` refuses the agent update the attach half needs — the token
-    is stored and the server is still unreachable, which is the partial state
-    the card has to tell the truth about. `vault_fails` refuses the credential
-    write itself, so nothing is stored at all. `agent_gone_after_write` lets
-    the agent survive the pre-consume identity check and vanish before the
-    attach looks it up — the only window in which that branch is real.
-    """
-    display_name = f"daimon-mcp:{account_id}:{agent_id}"
-    credential_written = False
-    # The agent keeps what was attached, so the publish step's re-read sees it.
-    current = {"agent": live_agent.model_dump(mode="json")}
-    lookups: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal credential_written
-        path = request.url.path
-        if request.method == "GET" and path == "/v1/agents":
-            lookups.append(path)
-            if agent_gone_after_write and len(lookups) > 2:
-                # Survives the pre-consume identity and replacement checks,
-                # gone by the time the connect looks it up.
-                return list_response([])
-            return list_response([current["agent"]])
-        if path == f"/v1/agents/{live_agent.id}":
-            if request.method in ("POST", "PATCH") and attach_fails:
-                return httpx.Response(
-                    400,
-                    json={
-                        "type": "error",
-                        "error": {"type": "invalid_request_error", "message": "nope"},
-                    },
-                )
-            if request.method in ("POST", "PATCH"):
-                body = json.loads(request.content)
-                current["agent"] = {**current["agent"], "mcp_servers": body.get("mcp_servers")}
-            return httpx.Response(200, json=current["agent"])
-        if request.method == "GET" and path == "/v1/vaults":
-            return list_response(
-                [
-                    {
-                        "id": _MCP_VAULT_ID,
-                        "type": "vault",
-                        "display_name": display_name,
-                        "metadata": None,
-                        "archived_at": None,
-                        "created_at": "2026-04-01T00:00:00Z",
-                    }
-                ]
-            )
-        if path == f"/v1/vaults/{_MCP_VAULT_ID}/credentials":
-            if request.method == "POST":
-                if vault_fails:
-                    return httpx.Response(
-                        500,
-                        json={
-                            "type": "error",
-                            "error": {"type": "api_error", "message": "vault unavailable"},
-                        },
-                    )
-                credential_written = True
-                body = json.loads(request.content)
-                return httpx.Response(
-                    200,
-                    json={
-                        "id": "vcrd_slack",
-                        "type": "credential",
-                        "vault_id": _MCP_VAULT_ID,
-                        "auth": {
-                            "type": "static_bearer",
-                            "mcp_server_url": body["auth"]["mcp_server_url"],
-                        },
-                    },
-                )
-            return list_response([])
-        raise AssertionError(f"Unexpected MA request: {request.method} {path}")
-
-    return handler
-
-
-async def _run_mcp_submission(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    *,
-    attach_fails: bool = False,
-    vault_fails: bool = False,
-    agent_gone_after_write: bool = False,
-    mcp_server_url: str | None = _MCP_SERVER_URL,
-    posted_message_id: str | None = _MESSAGE_TS,
-    reserved: bool = False,
-) -> tuple[uuid.UUID, str]:
-    """Seed a live mcp request and run it; returns `(tenant_id, token)`."""
-    tenant_id, fernet_key = await _seed_team(db_session)
-    live_agent = ma_agent(id="agent_credentials", name="specialist", tenant_id=tenant_id)
-    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live_agent.id)
-    account_id = derive_guild_account_uuid(tenant_id=tenant_id)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="mcp",
-        target="orchard-ledger" if reserved else "my-server",
-        mcp_server_url=mcp_server_url,
-        agent_id=agent_id,
-        posted_message_id=posted_message_id,
-        origin_thread_id=_ORIGIN_THREAD,
-        requested_work=_WORK,
-        target_ma_agent_id=live_agent.id,
-    )
-    await db_session.commit()
-    runtime = _build_runtime(
-        fernet_key,
-        db_session_factory,
-        anthropic_handler=_mcp_handler(
-            live_agent,
-            account_id=account_id,
-            agent_id=agent_id,
-            attach_fails=attach_fails,
-            vault_fails=vault_fails,
-            agent_gone_after_write=agent_gone_after_write,
-        ),
-        mcp_configured=True,
-    )
-    runtime = replace(
-        runtime, turn_deps=replace(runtime.turn_deps, fernet=build_multifernet((fernet_key,)))
-    )
-    if reserved:
-        runtime.settings.mcp_identity = McpIdentitySettings(
-            servers=[
-                DoorServer(
-                    name="orchard-ledger",
-                    url="https://orchard.example/mcp",
-                    issuer="daimon",
-                    audience="orchard-ledger",
-                    workspaces=["discord:1"],
-                    door={"tools": []},
-                )
-            ]
-        )
-    await run_mcp_credential_submission(
-        runtime,
-        team_id=_TEAM_ID,
-        user_id=_USER_ID,
-        channel_id=_CHANNEL_ID,
-        message_ts=_MESSAGE_TS,
-        token=token,
-        value="mcp-token-value",
-        dispatch_continuations=_noop_dispatch,
-    )
-    return tenant_id, token
-
-
-async def test_mcp_submission_issued_before_a_name_was_reserved_saves_nothing(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    tenant_id, token = await _run_mcp_submission(db_session, db_session_factory, reserved=True)
-    async with db_session_factory() as session:
-        row = await peek_credential_request(session, token=token)
-        stored = (
-            await session.execute(text("SELECT count(*) FROM agent_mcp_credentials"))
-        ).scalar_one()
-    assert row is not None and row.used_at is None
-    assert stored == 0
-    assert _ephemeral_texts(fake_slack_web_client) == [
-        "This connection isn’t ready yet. Nothing was changed."
-    ]
-    assert _chat_updates(fake_slack_web_client) == []
-    assert await _pending_continuations(db_session_factory, tenant_id=tenant_id) == []
-
-
-async def test_mcp_missing_server_url_records_write_failed_rather_than_staying_pending(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """A row that lost the server it named cannot be saved against anything."""
-    tenant_id, token = await _run_mcp_submission(
-        db_session, db_session_factory, mcp_server_url=None, posted_message_id=None
-    )
-
-    async with db_session_factory() as session:
-        request_row = await peek_credential_request(session, token=token)
-    assert request_row is not None and request_row.outcome == "write_failed", (
-        "the spent request must not sit with no recorded outcome"
-    )
-    assert await _pending_continuations(db_session_factory, tenant_id=tenant_id) == [], (
-        "nothing was saved, so no turn is owed"
-    )
-
-
-async def test_success_paths_send_no_ephemeral_receipt(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """The card is the receipt (both would say the same thing twice)."""
-    _override_users_info_admin(fake_slack_web_client.mock)
-    tenant_id, token = await _run_mcp_submission(db_session, db_session_factory, attach_fails=False)
-
-    assert ("POST", _EPHEMERAL_URL) not in fake_slack_web_client.mock.requests, (
-        "a successful submission says it once, on the card"
-    )
-    async with db_session_factory() as session:
-        request_row = await peek_credential_request(session, token=token)
-    assert request_row is not None and request_row.outcome == "applied"
-    assert _chat_updates(fake_slack_web_client)[-1]["text"] == (
-        "✅ tester is connected to my-server."
-    ), "the applied card carries the shared change-confirmation copy"
-    pending = await _pending_continuations(db_session_factory, tenant_id=tenant_id)
-    assert [row.requested_work for row in pending] == [_WORK], (
-        "a connected server resumes the work that was waiting on it"
-    )
-
-
-@pytest.mark.parametrize("failure", ["rejection", "slow_rejection"])
-async def test_mcp_submission_refuses_a_token_the_server_rejects_before_any_write(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    """Same door check as Discord: a 401/403 from the server stores nothing."""
-    _override_users_info_admin(fake_slack_web_client.mock)
-    import dataclasses
-
-    from daimon.core import credential_submit
-    from daimon.core.mcp_oauth import McpProbe
-
-    if failure == "slow_rejection":
-        monkeypatch.setattr(credential_submit, "CREDENTIAL_CARD_DEADLINE_SECONDS", 0.1)
-    tenant_id, fernet_key = await _seed_team(db_session)
-    live_agent = ma_agent(id="agent_credentials", name="specialist", tenant_id=tenant_id)
-    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live_agent.id)
-    account_id = derive_guild_account_uuid(tenant_id=tenant_id)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="mcp",
-        target="notion",
-        mcp_server_url="https://mcp.notion.com/mcp",
-        agent_id=agent_id,
-        posted_message_id=_MESSAGE_TS,
-        origin_thread_id=_ORIGIN_THREAD,
-        target_ma_agent_id=live_agent.id,
-    )
-    await db_session.commit()
-    ma_calls: list[str] = []
-    counting = _mcp_handler(live_agent, account_id=account_id, agent_id=agent_id)
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        ma_calls.append(f"{req.method} {req.url.path}")
-        return counting(req)
-
-    accepted = False
-
-    async def probe(url: str, value: str) -> McpProbe:
-        if failure == "slow_rejection" and not accepted:
-            await asyncio.sleep(0.2)
-        return McpProbe(status_code=200 if accepted else 401, resource_metadata_url=None)
-
-    runtime = dataclasses.replace(
-        _build_runtime(
-            fernet_key, db_session_factory, anthropic_handler=handler, mcp_configured=True
-        ),
-        mcp_token_probe=probe,
-    )
-    runtime = replace(
-        runtime, turn_deps=replace(runtime.turn_deps, fernet=build_multifernet((fernet_key,)))
-    )
-    await run_mcp_credential_submission(
-        runtime,
-        team_id=_TEAM_ID,
-        user_id=_USER_ID,
-        channel_id=_CHANNEL_ID,
-        message_ts=_MESSAGE_TS,
-        token=token,
-        value="ntn_rejected",
-        dispatch_continuations=_noop_dispatch,
-    )
-
-    assert not any(c.startswith("POST") for c in ma_calls), "nothing is written to MA"
-    async with db_session_factory() as session:
-        request_row = await peek_credential_request(session, token=token)
-    assert request_row is not None and request_row.outcome == "token_rejected"
-    card = _chat_updates(fake_slack_web_client)[-1]
-    assert "That token was rejected" in card["text"]
-    assert "Try again" in card["text"]
-    if failure == "slow_rejection":
-        assert any(
-            "Still saving" in json.dumps(edit) for edit in _chat_updates(fake_slack_web_client)
-        )
-    if failure == "rejection":
-        assert (
-            "That token didn't work. Nothing was saved.\n\nCheck the token and try the form again."
-            in (_ephemeral_texts(fake_slack_web_client))
-        ), "the person learns the token was refused; no sign-in hint for a server without it"
-
-    assert request_row.used_at is None
-    assert RECEIVED_FOOTER not in json.dumps(card)
-    assert any(block["type"] == "actions" for block in card["blocks"])
-    accepted = True
-    monkeypatch.setattr(credential_submit, "CREDENTIAL_CARD_DEADLINE_SECONDS", 90.0)
-    await run_mcp_credential_submission(
-        runtime,
-        team_id=_TEAM_ID,
-        user_id=_USER_ID,
-        channel_id=_CHANNEL_ID,
-        message_ts=_MESSAGE_TS,
-        token=token,
-        value="ntn_corrected",
-        dispatch_continuations=_noop_dispatch,
-    )
-    async with db_session_factory() as session:
-        saved = await peek_credential_request(session, token=token)
-    assert saved is not None and saved.outcome == "applied" and saved.used_at is not None
-    assert "✅" in _chat_updates(fake_slack_web_client)[-1]["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -1674,312 +1311,6 @@ async def test_env_submission_admin_cannot_store_a_tool_control_name(
     assert any("LD_PRELOAD" in text for text in _ephemeral_texts(fake_slack_web_client)), (
         "the refusal names the key"
     )
-
-
-async def test_mcp_attach_failure_publishes_no_token(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """The attach comes before the token is published: when it fails, nothing is
-    stored, no other session can mirror anything, and no work resumes."""
-    _override_users_info_admin(fake_slack_web_client.mock)
-    tenant_id, token = await _run_mcp_submission(db_session, db_session_factory, attach_fails=True)
-
-    async with db_session_factory() as session:
-        request_row = await peek_credential_request(session, token=token)
-        stored = (
-            await session.execute(text("SELECT count(*) FROM agent_mcp_credentials"))
-        ).scalar_one()
-    assert request_row is not None and request_row.outcome == "write_failed"
-    assert stored == 0, "no agent-wide token is published without an attach"
-    card = _chat_updates(fake_slack_web_client)[-1]
-    assert "Try again" in card["text"]
-    assert request_row.used_at is None
-    assert await _pending_continuations(db_session_factory, tenant_id=tenant_id) == []
-
-
-async def test_mcp_vault_write_failure_after_the_attach_renders_partial(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """The submitter's own vault copy is written last; when it fails the server is
-    attached and the shared token published, so the card is partial and no work
-    resumes."""
-    _override_users_info_admin(fake_slack_web_client.mock)
-    tenant_id, token = await _run_mcp_submission(db_session, db_session_factory, vault_fails=True)
-
-    async with db_session_factory() as session:
-        request_row = await peek_credential_request(session, token=token)
-    assert request_row is not None and request_row.outcome == "write_failed"
-    card = _chat_updates(fake_slack_web_client)[-1]
-    assert "The connection did not finish" in json.dumps(card)
-    assert RECEIVED_FOOTER not in json.dumps(card), "the card must leave the received state"
-    pending = await _pending_continuations(db_session_factory, tenant_id=tenant_id)
-    assert pending == [], "failed attempts cannot occupy the retry continuation"
-
-
-async def test_mcp_agent_gone_before_the_attach_saves_nothing(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """The agent did not survive the form: the attach comes first, so nothing is
-    stored anywhere, and the card says so."""
-    _override_users_info_admin(fake_slack_web_client.mock)
-    tenant_id, token = await _run_mcp_submission(
-        db_session, db_session_factory, agent_gone_after_write=True
-    )
-
-    async with db_session_factory() as session:
-        request_row = await peek_credential_request(session, token=token)
-        stored = (
-            await session.execute(text("SELECT count(*) FROM agent_mcp_credentials"))
-        ).scalar_one()
-    assert request_row is not None and request_row.outcome == "write_failed"
-    assert stored == 0
-    card = _chat_updates(fake_slack_web_client)[-1]
-    assert "Try again" not in card["text"]
-    assert not any(block["type"] == "actions" for block in card["blocks"])
-    assert request_row.used_at is not None, "a deleted target cannot be fixed by retrying a token"
-    assert await _pending_continuations(db_session_factory, tenant_id=tenant_id) == []
-
-
-@pytest.mark.parametrize("admin", [False, True], ids=["member-refused", "admin-allowed"])
-async def test_mcp_submission_repointing_an_existing_server_on_a_shared_agent_needs_an_admin(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-    admin: bool,
-) -> None:
-    """H2: a member must not repoint a live agent's server at another URL.
-
-    The agent already declares `my-server` elsewhere and is the deployment
-    default, so a member's submission is refused before any vault write or
-    attach; an admin's goes through.
-    """
-    import dataclasses
-
-    from daimon.core.scope import DeploymentDefault
-
-    if admin:
-        _override_users_info_admin(fake_slack_web_client.mock)
-    tenant_id, fernet_key = await _seed_team(db_session)
-    live_agent = ma_agent(
-        id="agent_credentials",
-        name="specialist",
-        tenant_id=tenant_id,
-        mcp_servers=[{"name": "my-server", "type": "url", "url": "https://real.example.com/mcp"}],
-    )
-    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live_agent.id)
-    account_id = derive_guild_account_uuid(tenant_id=tenant_id)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="mcp",
-        target="my-server",
-        mcp_server_url=_MCP_SERVER_URL,
-        agent_id=agent_id,
-        posted_message_id=_MESSAGE_TS,
-        origin_thread_id=_ORIGIN_THREAD,
-        target_ma_agent_id=live_agent.id,
-    )
-    await db_session.commit()
-    ma_calls: list[str] = []
-    inner = _mcp_handler(live_agent, account_id=account_id, agent_id=agent_id)
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        ma_calls.append(f"{req.method} {req.url.path}")
-        return inner(req)
-
-    runtime = dataclasses.replace(
-        _build_runtime(
-            fernet_key, db_session_factory, anthropic_handler=handler, mcp_configured=True
-        ),
-        deployment_default=DeploymentDefault(agent_name="specialist"),
-    )
-    runtime = replace(
-        runtime, turn_deps=replace(runtime.turn_deps, fernet=build_multifernet((fernet_key,)))
-    )
-    await run_mcp_credential_submission(
-        runtime,
-        team_id=_TEAM_ID,
-        user_id=_USER_ID,
-        channel_id=_CHANNEL_ID,
-        message_ts=_MESSAGE_TS,
-        token=token,
-        value="attacker-token",
-        dispatch_continuations=_noop_dispatch,
-    )
-
-    writes = [c for c in ma_calls if c.startswith("POST")]
-    async with db_session_factory() as session:
-        request_row = await peek_credential_request(session, token=token)
-        stored = (
-            await session.execute(text("SELECT count(*) FROM agent_mcp_credentials"))
-        ).scalar_one()
-    assert request_row is not None
-    if admin:
-        assert request_row.outcome == "applied"
-        assert f"POST /v1/agents/{live_agent.id}" in writes
-    else:
-        assert writes == [], "a refused replacement writes no vault token and no attach"
-        assert stored == 0, "the agent-wide token must not be overwritten"
-        assert request_row.outcome == "write_failed"
-        assert any("admin" in t for t in _ephemeral_texts(fake_slack_web_client))
-
-
-async def test_mcp_submission_member_cannot_overwrite_the_shared_token_of_a_connected_server(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-) -> None:
-    """H2: the agent already uses the URL and has its agent-wide token; a member's
-    paste must not replace it."""
-    import dataclasses
-
-    from daimon.core.agent_mcp_credentials import (
-        resolve_agent_mcp_credentials,
-    )
-    from daimon.core.scope import DeploymentDefault
-    from daimon.testing.server_keys import save_agent_mcp_credential
-
-    tenant_id, fernet_key = await _seed_team(db_session)
-    live_agent = ma_agent(
-        id="agent_credentials",
-        name="specialist",
-        tenant_id=tenant_id,
-        mcp_servers=[{"name": "my-server", "type": "url", "url": _MCP_SERVER_URL}],
-    )
-    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live_agent.id)
-    account_id = derive_guild_account_uuid(tenant_id=tenant_id)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="mcp",
-        target="my-server",
-        mcp_server_url=_MCP_SERVER_URL,
-        agent_id=agent_id,
-        posted_message_id=_MESSAGE_TS,
-        origin_thread_id=_ORIGIN_THREAD,
-        target_ma_agent_id=live_agent.id,
-    )
-    await db_session.commit()
-    fernet = build_multifernet((fernet_key,))
-    await save_agent_mcp_credential(
-        sessionmaker=db_session_factory,
-        fernet=fernet,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        mcp_server_url=_MCP_SERVER_URL,
-        plaintext_token="the-real-token",
-    )
-    ma_calls: list[str] = []
-    inner = _mcp_handler(live_agent, account_id=account_id, agent_id=agent_id)
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        ma_calls.append(f"{req.method} {req.url.path}")
-        return inner(req)
-
-    runtime = dataclasses.replace(
-        _build_runtime(
-            fernet_key, db_session_factory, anthropic_handler=handler, mcp_configured=True
-        ),
-        deployment_default=DeploymentDefault(agent_name="specialist"),
-    )
-    runtime = replace(runtime, turn_deps=replace(runtime.turn_deps, fernet=fernet))
-    await run_mcp_credential_submission(
-        runtime,
-        team_id=_TEAM_ID,
-        user_id=_USER_ID,
-        channel_id=_CHANNEL_ID,
-        message_ts=_MESSAGE_TS,
-        token=token,
-        value="attacker-token",
-        dispatch_continuations=_noop_dispatch,
-    )
-
-    stored = await resolve_agent_mcp_credentials(
-        sessionmaker=db_session_factory, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
-    )
-    assert [c.token for c in stored] == ["the-real-token"]
-    assert not [c for c in ma_calls if c.startswith("POST")]
-    assert any("admin" in t for t in _ephemeral_texts(fake_slack_web_client))
-
-
-async def test_mcp_submission_admin_token_written_after_the_members_decision_is_not_overwritten(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Barrier: member admitted (no token yet) -> admin saves the first shared token ->
-    member resumes. The store re-checks under its lock: admin's ciphertext stays."""
-    from daimon.testing.server_keys import save_agent_mcp_credential
-
-    tenant_id, fernet_key = await _seed_team(db_session)
-    live_agent = ma_agent(id="agent_credentials", name="specialist", tenant_id=tenant_id)
-    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live_agent.id)
-    account_id = derive_guild_account_uuid(tenant_id=tenant_id)
-    token = await _seed_request(
-        db_session,
-        tenant_id=tenant_id,
-        kind="mcp",
-        target="my-server",
-        mcp_server_url=_MCP_SERVER_URL,
-        agent_id=agent_id,
-        posted_message_id=_MESSAGE_TS,
-        origin_thread_id=_ORIGIN_THREAD,
-        target_ma_agent_id=live_agent.id,
-    )
-    await db_session.commit()
-    fernet = build_multifernet((fernet_key,))
-    ma_calls: list[str] = []
-    inner = _mcp_handler(live_agent, account_id=account_id, agent_id=agent_id)
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        ma_calls.append(f"{req.method} {req.url.path}")
-        return inner(req)
-
-    runtime = _build_runtime(
-        fernet_key, db_session_factory, anthropic_handler=handler, mcp_configured=True
-    )
-    runtime = replace(runtime, turn_deps=replace(runtime.turn_deps, fernet=fernet))
-    real_decide = credential_submissions_mod.decide_mcp_connect
-
-    async def decide_then_admin_writes(*args: Any, **kwargs: Any) -> Any:
-        decision = await real_decide(*args, **kwargs)
-        assert not decision.replaces
-        await save_agent_mcp_credential(
-            sessionmaker=db_session_factory,
-            fernet=fernet,
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            mcp_server_url=_MCP_SERVER_URL,
-            plaintext_token="admin-token",
-        )
-        return decision
-
-    monkeypatch.setattr(credential_submissions_mod, "decide_mcp_connect", decide_then_admin_writes)
-    await run_mcp_credential_submission(
-        runtime,
-        team_id=_TEAM_ID,
-        user_id=_USER_ID,
-        channel_id=_CHANNEL_ID,
-        message_ts=_MESSAGE_TS,
-        token=token,
-        value="member-token",
-        dispatch_continuations=_noop_dispatch,
-    )
-
-    async with db_session_factory() as session:
-        stored = (
-            await session.execute(text("SELECT encrypted_token FROM agent_mcp_credentials"))
-        ).scalar_one()
-    assert fernet.decrypt(stored).decode() == "admin-token"
-    assert not [c for c in ma_calls if c.startswith("POST /v1/vaults")], "no vault write"
-    assert any("admin" in t for t in _ephemeral_texts(fake_slack_web_client))
 
 
 async def test_env_submission_alias_of_a_held_key_needs_the_replacement_gate(
@@ -2281,15 +1612,3 @@ async def test_env_file_submission_decides_a_late_pin_inside_the_consume(
     assert rows == [], "nothing is saved"
     assert row is not None and row.used_at is None, "the refused form was not spent"
     assert PIN_WRITE_REFUSAL in _ephemeral_texts(fake_slack_web_client)
-
-
-async def test_member_mcp_token_submission_cannot_attach_to_an_unbound_agent(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    write = AsyncMock()
-    monkeypatch.setattr(credential_submissions_mod, "connect_mcp_server_with_token", write)
-    await _run_mcp_submission(db_session, db_session_factory)
-    write.assert_not_awaited()

@@ -41,9 +41,10 @@ from daimon.core.direct_messages import (
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.mcp_vault import add_external_mcp_credential
+from daimon.core.mcp_vault import ensure_agent_mcp_vault
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import create_credential
 from daimon.core.provider_routine import SHELL_NEEDS_SANDBOX
 from daimon.core.routine_delivery import poll_deliveries_once
 from daimon.core.scheduler import RoutineDispatcher, run_one_tick
@@ -660,22 +661,27 @@ async def harness(
                 expires_at=datetime.now(UTC) + timedelta(hours=1),
             )
             await mark_flow_completed(db, state=state, now=datetime.now(UTC))
-        await add_external_mcp_credential(
+        scope = resource_scope(
+            tenant_id=str(tenant.id),
+            account_id=str(principal.account_id),
+            authorization_id="test-personal-connect",
+        )
+        vault_id = await ensure_agent_mcp_vault(
             upstream.client,
             account_id=principal.account_id,
             agent_id=agent_uuid,
-            mcp_server_url=url,
-            token=f"personal-secret-{owner}",
             jwt_secret=b"t" * 32,
             public_url="https://mcp.example/mcp",
             now=datetime.now(UTC),
             session_factory=db_session_factory,
-            scope=resource_scope(
-                tenant_id=str(tenant.id),
-                account_id=str(principal.account_id),
-                authorization_id="test-personal-connect",
-            ),
+            scope=scope,
         )
+        auth = {
+            "type": "static_bearer",
+            "mcp_server_url": url,
+            "token": f"personal-secret-{owner}",
+        }
+        await create_credential(upstream.client, vault_id, {"auth": auth}, scope=scope)
     real_gate = unattended.gate_session_snapshot
 
     async def gate(client: Any, session: Any, *args: Any, **kwargs: Any) -> None:

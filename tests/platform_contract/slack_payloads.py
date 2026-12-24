@@ -238,7 +238,6 @@ def _credential_modal(kind: CredentialRequestKind) -> Any:
         message_ts="1.2",
         target=targets[kind],
         agent_name="research-bot",
-        mcp_server_url="https://mcp.example.com",
     )
 
 
@@ -246,7 +245,6 @@ _CREDENTIAL_KINDS: tuple[CredentialRequestKind, ...] = (
     "env",
     "env_file",
     "connect",
-    "mcp",
     "repo",
     "skill_repo",
 )

@@ -18,7 +18,7 @@ import pytest
 from daimon.adapters.teams import card, memory, privacy_card, routines_card, setup_card
 from daimon.adapters.teams.billing_panel import Lookup, checkout_card
 from daimon.adapters.teams.billing_panel import panel_card as billing_card
-from daimon.adapters.teams.credential_requests import credential_form, oauthdialog
+from daimon.adapters.teams.credential_requests import credential_form
 from daimon.adapters.teams.help import COMMAND_HELP, help_card
 from daimon.adapters.teams.here import here_card
 from daimon.adapters.teams.privacy_panel import NAME_MISMATCH
@@ -52,6 +52,7 @@ from daimon.core.confirmation import (
     write_body_size,
 )
 from daimon.core.continuity.messages import ConfigurationChange
+from daimon.core.credential_requests import RETIRED_KINDS
 from daimon.core.github_repo_auth import RepoAccess
 from daimon.core.here_card import assemble_here_card
 from daimon.core.ma import SessionDeletionReport
@@ -366,7 +367,7 @@ def _posted(kind: str, state: CardState) -> Mapping[str, object]:
         _request(kind),
         state=state,
         outcome=change if state in ("applied", "partial") else None,
-        refusal="token_rejected" if state == "refused" else None,
+        refusal="replacement_admin_required" if state == "refused" else None,
     )
     return build_adaptive_card(posted, token="t" * 43 if state == "requested" else None)
 
@@ -515,9 +516,10 @@ MESSAGES: dict[str, Callable[[], MessageSource]] = {
     ),
     **{
         f"posted_{kind}_{state}": lambda kind=kind, state=state: _posted(kind, state)
-        for kind in ("env", "mcp", "mcp_oauth", "repo", "skill_repo")
+        for kind in ("env", "repo", "skill_repo")
         for state in get_args(CardState)
     },
+    **{f"posted_{kind}": lambda kind=kind: _posted(kind, "expired") for kind in RETIRED_KINDS},
     **{
         f"confirmation_{state}": lambda state=state: _confirmation(state)
         for state in get_args(ConfirmationCardState)
@@ -539,7 +541,6 @@ DIALOGS: dict[str, Callable[[], AdaptiveCard | TaskModuleResponse]] = {
         EMOJI * 1000,
     ),
     "credential_form": lambda: credential_form(_request("env"), EMOJI * 100),
-    "credential_oauth": lambda: oauthdialog(_request("mcp_oauth"), URL),
 }
 
 

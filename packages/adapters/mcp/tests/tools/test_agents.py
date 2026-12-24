@@ -22,7 +22,6 @@ from daimon.adapters.mcp.tools import agents as agents_mod
 from daimon.adapters.mcp.tools.agents import (
     AgentInfo,
     _archive_agent_impl,
-    _attach_mcp_server_impl,
     _build_create_spec,
     _create_agent_impl,
     _fork_agent_impl,
@@ -2775,236 +2774,6 @@ async def test_update_agent_impl_rejects_custom_skill_dict(
     assert not update_called, "rejected skill dicts must never reach the MA update call"
 
 
-async def test_attach_mcp_server_impl_appends_new_entry_preserving_existing(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        body = ma_agent(id="ag_a", name="a")
-        return httpx.Response(200, json=body.model_dump(mode="json"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[
-                        {"name": "ctx7", "type": "url", "url": "https://ctx7.example/mcp"}
-                    ],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(
-                id="ag_a",
-                name="a",
-                mcp_servers=[{"name": "ctx7", "type": "url", "url": "https://ctx7.example/mcp"}],
-            ),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        server_name="docs",
-        url="https://docs.example/mcp",
-    )
-    assert captured.get("mcp_servers") == [
-        {"name": "ctx7", "type": "url", "url": "https://ctx7.example/mcp"},
-        {"name": "docs", "type": "url", "url": "https://docs.example/mcp"},
-    ], "existing entry preserved first, new entry appended last"
-
-
-async def test_attach_mcp_server_impl_is_noop_when_same_name_and_same_url_already_attached(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    update_calls: list[str] = []
-
-    def on_update(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
-        update_calls.append(m.group(1))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[
-                        {"name": "ctx7", "type": "url", "url": "https://ctx7.example/mcp"}
-                    ],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    result = await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        server_name="ctx7",
-        url="https://ctx7.example/mcp",
-    )
-    assert update_calls == [], "no PATCH should be issued when entry already matches"
-    assert result.id == "ag_a", "should return the current agent state"
-
-
-async def test_attach_mcp_server_impl_replaces_when_same_name_different_url(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    from daimon.testing.factories import make_tenant
-
-    async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session)
-    tenant_id = tenant.id
-    account_id = uuid.uuid4()
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[{"name": "ctx7", "type": "url", "url": "https://OLD.example/mcp"}],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(
-                id="ag_a",
-                name="a",
-                mcp_servers=[{"name": "ctx7", "type": "url", "url": "https://OLD.example/mcp"}],
-            ),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id, platform="discord", platform_user_id="admin")
-    await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        expected_ma_agent_id="ag_a",
-        server_name="ctx7",
-        url="https://NEW.example/mcp",
-    )
-    assert captured.get("mcp_servers") == [
-        {"name": "ctx7", "type": "url", "url": "https://NEW.example/mcp"},
-    ], "same-name different-URL must replace the slot (last-write-wins)"
-
-
-async def test_attach_mcp_server_impl_appends_to_empty_mcp_servers(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(id="ag_a", name="a", mcp_servers=[]),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        server_name="ctx7",
-        url="https://ctx7.example/mcp",
-    )
-    assert captured.get("mcp_servers") == [
-        {"name": "ctx7", "type": "url", "url": "https://ctx7.example/mcp"},
-    ], "first attach should produce a single-entry mcp_servers patch"
-
-
 def _list_one(agent_kwargs: dict[str, Any]) -> tuple[MARouter, AsyncAnthropic]:
     """Build a router whose `GET /v1/agents` returns a single agent."""
     router = MARouter()
@@ -3295,89 +3064,6 @@ async def test_update_agent_impl_allows_owned_agent(
     assert captured.get("description") == "new", "owner's update must reach MA"
 
 
-async def test_attach_mcp_server_impl_rejects_system_agent_no_daimon_account(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    _, client = _list_one(
-        {
-            "id": "ag_sys",
-            "name": "daimon",
-            "metadata": {"daimon_tenant": str(tenant_id), "daimon_name": "daimon"},
-        }
-    )
-
-    auth = auth_identity(account_id, tenant_id)
-    with pytest.raises(ToolError, match="system agent"):
-        await _attach_mcp_server_impl(
-            _runtime(client, session_factory=db_session_factory),
-            auth,
-            agent_name="daimon",
-            server_name="ctx7",
-            url="https://ctx7.example/mcp",
-        )
-
-
-async def test_attach_mcp_server_impl_allows_any_stamped_agent_for_admin(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """Admin must be able to attach to any stamped tenant agent regardless of which account owns it."""
-    tenant_id = uuid.uuid4()
-    caller_account_id = uuid.uuid4()
-    other_account_id = uuid.uuid4()
-    assert caller_account_id != other_account_id, (
-        "test setup: caller and agent owner must be different accounts"
-    )
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_other", name="alices-agent"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_other",
-                    name="alices-agent",
-                    mcp_servers=[],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "alices-agent",
-                        "daimon_account": str(other_account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(id="ag_other", name="alices-agent", mcp_servers=[]),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(caller_account_id, tenant_id)
-    await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="alices-agent",
-        server_name="ctx7",
-        url="https://ctx7.example/mcp",
-    )
-    assert "mcp_servers" in captured, "admin must be able to mutate any stamped tenant agent"
-
-
 async def test_archive_agent_impl_rejects_system_agent_no_daimon_account(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -3445,18 +3131,13 @@ async def test_archive_agent_impl_allows_any_stamped_agent_for_admin(
     assert archived == ["ag_other"], "admin must be able to archive any stamped tenant agent"
 
 
-# --- Union semantics + mcp_toolset coupling (issue #56 bugs 2 + 3) ---------------
+# --- Union semantics + mcp_toolset coupling (issue #56) ---------------
 #
 # Bug 2: update_agent(skills=[X]) on an agent already holding [A, B] used to send
 #   skills=[X] verbatim, which MA treats as a per-field replace → A and B vanish.
 #   Chat tools are an "additions" surface (panel handles removals), so a non-None
 #   list field is now unioned with MA's current state (caller wins on collision,
 #   mirroring reconcile_agent's merge_*_with_ma helpers in spec_merge.py).
-#
-# Bug 3: attach_mcp_server used to update only `mcp_servers` and never appended a
-#   matching mcp_toolset entry to `tools`, leaving an MA-invalid spec
-#   (`mcp_servers declared but no mcp_toolset references them`). Mirror the
-#   panel's `apply_mcp_modal` (state.py): write both halves atomically.
 
 
 async def test_update_agent_impl_unions_skills_with_existing_ma_skills(
@@ -3760,278 +3441,6 @@ async def test_update_agent_impl_caller_wins_on_skill_id_collision(
     assert "version" not in cli_auth_entries[0], (
         "caller's skill entry (unpinned) must win over MA's existing same-id entry"
     )
-
-
-async def test_attach_mcp_server_impl_also_appends_matching_mcp_toolset(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[],
-                    tools=[],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(id="ag_a", name="a", mcp_servers=[], tools=[]),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        server_name="ctx7",
-        url="https://ctx7.example/mcp",
-    )
-    assert captured.get("mcp_servers") == [
-        {"name": "ctx7", "type": "url", "url": "https://ctx7.example/mcp"},
-    ], "mcp_servers must include the new attachment"
-    sent_tools = captured.get("tools", [])
-    toolset_for_ctx7 = [
-        t
-        for t in sent_tools
-        if t.get("type") == "mcp_toolset" and t.get("mcp_server_name") == "ctx7"
-    ]
-    assert len(toolset_for_ctx7) == 1, (
-        "attach must also append a matching mcp_toolset entry (bug 3) "
-        "or MA rejects with 'mcp_servers declared but no mcp_toolset references them'"
-    )
-
-
-async def test_attach_mcp_server_impl_preserves_existing_tools_when_appending_toolset(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[
-                        {"name": "daimon-mcp", "type": "url", "url": "https://daimon.example/mcp"},
-                    ],
-                    tools=[
-                        {
-                            "type": "agent_toolset_20260401",
-                            "configs": [
-                                {"name": "bash", **_ALLOW_ALL},
-                                {"name": "read", **_ALLOW_ALL},
-                            ],
-                            "default_config": _ALLOW_ALL,
-                        },
-                        {
-                            "type": "mcp_toolset",
-                            "mcp_server_name": "daimon-mcp",
-                            "configs": [],
-                            "default_config": _ALLOW_ALL,
-                        },
-                    ],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(
-                id="ag_a",
-                name="a",
-                mcp_servers=[
-                    {"name": "daimon-mcp", "type": "url", "url": "https://daimon.example/mcp"},
-                ],
-                tools=[
-                    {
-                        "type": "agent_toolset_20260401",
-                        "configs": [
-                            {"name": "bash", **_ALLOW_ALL},
-                            {"name": "read", **_ALLOW_ALL},
-                        ],
-                        "default_config": _ALLOW_ALL,
-                    },
-                    {
-                        "type": "mcp_toolset",
-                        "mcp_server_name": "daimon-mcp",
-                        "configs": [],
-                        "default_config": _ALLOW_ALL,
-                    },
-                ],
-            ),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        server_name="ctx7",
-        url="https://ctx7.example/mcp",
-    )
-    sent_tools = captured.get("tools", [])
-    tool_kinds = [(t.get("type"), t.get("mcp_server_name") or "") for t in sent_tools]
-    assert ("agent_toolset_20260401", "") in tool_kinds, (
-        "existing agent_toolset_20260401 must be preserved on attach (bug 3 regression guard)"
-    )
-    assert ("mcp_toolset", "daimon-mcp") in tool_kinds, (
-        "existing mcp_toolset for daimon-mcp must be preserved on attach"
-    )
-    assert ("mcp_toolset", "ctx7") in tool_kinds, "new mcp_toolset for the attached server appended"
-
-
-async def test_attach_mcp_server_impl_does_not_duplicate_mcp_toolset_on_same_name_replace(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """Same name, different URL → mcp_server entry replaced, mcp_toolset entry not duplicated."""
-    from daimon.testing.factories import make_tenant
-
-    async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session)
-    tenant_id = tenant.id
-    account_id = uuid.uuid4()
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[{"name": "ctx7", "type": "url", "url": "https://OLD.example/mcp"}],
-                    tools=[
-                        {
-                            "type": "mcp_toolset",
-                            "mcp_server_name": "ctx7",
-                            "configs": [],
-                            "default_config": _ALLOW_ALL,
-                        }
-                    ],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(
-                id="ag_a",
-                name="a",
-                mcp_servers=[{"name": "ctx7", "type": "url", "url": "https://OLD.example/mcp"}],
-                tools=[
-                    {
-                        "type": "mcp_toolset",
-                        "mcp_server_name": "ctx7",
-                        "configs": [],
-                        "default_config": _ALLOW_ALL,
-                    }
-                ],
-            ),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id, platform="discord", platform_user_id="admin")
-    await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        expected_ma_agent_id="ag_a",
-        server_name="ctx7",
-        url="https://NEW.example/mcp",
-    )
-    toolset_for_ctx7 = [
-        t
-        for t in captured.get("tools", [])
-        if t.get("type") == "mcp_toolset" and t.get("mcp_server_name") == "ctx7"
-    ]
-    assert len(toolset_for_ctx7) == 1, "no duplicate mcp_toolset entry for the same server name"
-
-
-async def test_attach_mcp_server_impl_raises_when_agent_not_found(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    router = MARouter()
-    router.add("GET", r"/v1/agents", lambda _req, _m: list_response([]))
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    with pytest.raises(ToolError, match="agent 'missing-agent' not found"):
-        await _attach_mcp_server_impl(
-            _runtime(client, session_factory=db_session_factory),
-            auth,
-            agent_name="missing-agent",
-            server_name="ctx7",
-            url="https://ctx7.example/mcp",
-        )
 
 
 async def test_build_create_spec_accepts_flat_params() -> None:
@@ -4576,187 +3985,6 @@ def _conflict_response() -> httpx.Response:
 
 
 # ---------------------------------------------------------------------------
-# Task 1: #142 — reserved daimon-mcp guard in _attach_mcp_server_impl
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("door", [False, True])
-async def test_attach_mcp_server_rejects_reserved_name(
-    db_session_factory: async_sessionmaker[AsyncSession], door: bool
-) -> None:
-    """#142: using 'daimon-mcp' as server_name raises ToolError with zero update calls."""
-    tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
-    account_id = uuid.uuid4()
-
-    update_calls: list[str] = []
-
-    def on_update(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
-        update_calls.append(m.group(1))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a")),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    runtime = _runtime(client, session_factory=db_session_factory)
-    if door:
-        runtime.settings.mcp_identity = _door_identity()
-    with pytest.raises(
-        ToolError,
-        match="This connection isn’t ready yet" if door else "reserved built-in daimon server",
-    ):
-        await _attach_mcp_server_impl(
-            runtime,
-            auth,
-            agent_name="a",
-            server_name="orchard-ledger" if door else "daimon-mcp",
-            url="https://some.example/mcp",
-        )
-    assert update_calls == [], "#142: reserved name guard must fire before any update call"
-
-
-async def test_attach_mcp_server_rejects_public_url_under_other_name() -> None:
-    """#142: using a URL that matches public_url raises ToolError even with a different name."""
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-    public_url = "https://daimon.example/mcp"
-
-    update_calls: list[str] = []
-
-    def on_update(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
-        update_calls.append(m.group(1))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a")),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    # Exact match
-    with pytest.raises(ToolError, match="Daimon's own connection"):
-        await _attach_mcp_server_impl(
-            _runtime(client, public_url=public_url),
-            auth,
-            agent_name="a",
-            server_name="my-daimon",
-            url=public_url,
-        )
-    assert update_calls == [], "#142: public_url guard must fire before any update call"
-
-    # With trailing slash stripped
-    with pytest.raises(ToolError, match="Daimon's own connection"):
-        await _attach_mcp_server_impl(
-            _runtime(client, public_url=public_url),
-            auth,
-            agent_name="a",
-            server_name="my-daimon",
-            url=public_url + "/",
-        )
-
-
-async def test_attach_mcp_server_allows_unrelated_server(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """#142: a different server name and a different URL still attaches normally."""
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-    public_url = "https://daimon.example/mcp"
-
-    captured: dict[str, Any] = {}
-
-    def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        captured.update(json_body(req))
-        return httpx.Response(200, json=ma_agent_payload(id="ag_a", name="a"))
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add(
-        "GET",
-        r"/v1/agents/([^/]+)",
-        lambda _req, _m: httpx.Response(
-            200,
-            json=ma_agent_payload(id="ag_a", name="a", mcp_servers=[]),
-        ),
-    )
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_fake_anthropic(router.dispatch)
-
-    auth = auth_identity(account_id, tenant_id)
-    # Completely different name + URL — should succeed
-    result = await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory, public_url=public_url),
-        auth,
-        agent_name="a",
-        server_name="ctx7",
-        url="https://ctx7.example/mcp",
-    )
-    assert result is not None, "#142: unrelated server attach must succeed"
-    assert "mcp_servers" in captured, "#142: update must be issued for unrelated server"
-
-
-# ---------------------------------------------------------------------------
 # Task 2: #141 — base-toolset guard when chat update_agent attaches skills
 # ---------------------------------------------------------------------------
 
@@ -4921,7 +4149,7 @@ async def test_update_agent_skips_tools_when_agent_already_has_base_toolset(
 
 
 # ---------------------------------------------------------------------------
-# Task 3: #144-2 — version-retry wiring at chat update + attach
+# Task 3: #144-2 — version-retry wiring at chat update
 # ---------------------------------------------------------------------------
 
 
@@ -5059,138 +4287,6 @@ async def test_update_agent_maps_residual_conflict_to_tool_error(
             tools=None,
             mcp_servers=None,
             skills=None,
-        )
-
-
-async def test_attach_mcp_server_retries_once_on_version_conflict(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """#144-2: conflict on first attach attempt retries with a fresh agent; result is success."""
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    retrieve_calls: list[str] = []
-    update_calls: list[int] = []
-
-    def on_retrieve(_req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        retrieve_calls.append("retrieve")
-        return httpx.Response(
-            200,
-            json=ma_agent_payload(
-                id="ag_a",
-                name="a",
-                mcp_servers=[],
-                version=1,
-                metadata={
-                    "daimon_tenant": str(tenant_id),
-                    "daimon_name": "a",
-                    "daimon_account": str(account_id),
-                },
-            ),
-        )
-
-    def on_update(_req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        update_calls.append(len(update_calls) + 1)
-        if len(update_calls) == 1:
-            return _conflict_response()
-        return httpx.Response(
-            200,
-            json=ma_agent_payload(id="ag_a", name="a", version=2),
-        )
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add("GET", r"/v1/agents/([^/]+)", on_retrieve)
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_no_retry_anthropic(router)
-
-    auth = auth_identity(account_id, tenant_id)
-    result = await _attach_mcp_server_impl(
-        _runtime(client, session_factory=db_session_factory),
-        auth,
-        agent_name="a",
-        server_name="ctx7",
-        url="https://ctx7.example/mcp",
-    )
-    assert isinstance(result, AgentInfo), "#144-2: attach should return AgentInfo on retry success"
-    assert len(update_calls) == 2, "#144-2: must attempt update exactly twice (conflict + retry)"
-    assert len(retrieve_calls) == 2, "#144-2: must re-retrieve agent after conflict"
-
-
-async def test_attach_mcp_server_maps_residual_conflict_to_tool_error(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """#144-2c: two consecutive 409 conflicts on attach surface as ToolError, not a raw SDK error."""
-    tenant_id = uuid.uuid4()
-    account_id = uuid.uuid4()
-
-    def on_retrieve(_req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json=ma_agent_payload(
-                id="ag_a",
-                name="a",
-                mcp_servers=[],
-                version=1,
-                metadata={
-                    "daimon_tenant": str(tenant_id),
-                    "daimon_name": "a",
-                    "daimon_account": str(account_id),
-                },
-            ),
-        )
-
-    def on_update(_req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
-        return _conflict_response()
-
-    router = MARouter()
-    router.add(
-        "GET",
-        r"/v1/agents",
-        lambda _req, _m: list_response(
-            [
-                ma_agent_payload(
-                    id="ag_a",
-                    name="a",
-                    mcp_servers=[],
-                    metadata={
-                        "daimon_tenant": str(tenant_id),
-                        "daimon_name": "a",
-                        "daimon_account": str(account_id),
-                    },
-                )
-            ]
-        ),
-    )
-    router.add("GET", r"/v1/agents/([^/]+)", on_retrieve)
-    router.add("POST", r"/v1/agents/([^/]+)", on_update)
-    client = build_no_retry_anthropic(router)
-
-    auth = auth_identity(account_id, tenant_id)
-    with pytest.raises(ToolError, match="modified concurrently"):
-        await _attach_mcp_server_impl(
-            _runtime(client, session_factory=db_session_factory),
-            auth,
-            agent_name="a",
-            server_name="ext-mcp",
-            url="https://external.example/mcp",
         )
 
 
@@ -5444,49 +4540,6 @@ async def test_update_agent_impl_allows_admin_system_patch_without_a_reach_read(
         skills=None,
     )
     assert isinstance(result, AgentInfo), "admin update must succeed without any config read"
-
-
-async def test_attach_mcp_server_impl_rejects_non_admin_when_agent_reachable(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    account_id = uuid.uuid4()
-    tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name="scoped-agent")
-    _, client = _scoped_agent_router(
-        tenant_id=tenant_id, account_id=account_id, agent_name="scoped-agent"
-    )
-
-    auth = auth_identity(account_id, tenant_id, role=Role.USER)
-    with pytest.raises(
-        ToolError, match="Connections require a platform admin or this agent's owner"
-    ):
-        await _attach_mcp_server_impl(
-            _runtime(client, session_factory=db_session_factory),
-            auth,
-            agent_name="scoped-agent",
-            server_name="ctx7",
-            url="https://ctx7.example/mcp",
-        )
-
-
-async def test_attach_mcp_server_impl_refuses_non_admin_when_agent_unreachable(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    account_id = uuid.uuid4()
-    tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
-    captured, client = _scoped_agent_router(
-        tenant_id=tenant_id, account_id=account_id, agent_name="unscoped-agent"
-    )
-
-    auth = auth_identity(account_id, tenant_id, role=Role.USER)
-    with pytest.raises(ToolError, match="admin"):
-        await _attach_mcp_server_impl(
-            _runtime(client, session_factory=db_session_factory),
-            auth,
-            agent_name="unscoped-agent",
-            server_name="ctx7",
-            url="https://ctx7.example/mcp",
-        )
-    assert captured == {}, "refusal precedes the agent update"
 
 
 async def test_fork_agent_impl_refuses_a_non_admin_even_for_the_seeded_agent(
@@ -6000,8 +5053,8 @@ async def test_fork_agent_returns_unrouted_note_when_not_reachable(
 async def test_update_agent_refuses_to_repoint_the_reserved_server(
     server: dict[str, str], public_url: str | None
 ) -> None:
-    """`update_agent` merges servers by name, so it gets the same reserved-name
-    guard as `attach_mcp_server` — the tool-safety exemption relies on it."""
+    """`update_agent` merges servers by name, so it guards the reserved name:
+    the tool-safety exemption relies on it."""
     tenant_id = uuid.uuid4()
     account_id = uuid.uuid4()
     update_calls: list[dict[str, Any]] = []
@@ -6089,12 +5142,14 @@ def _personal_agent_router(
     return updates, build_fake_anthropic(router.dispatch)
 
 
-@pytest.mark.parametrize("tool", ["attach_mcp_server", "update_agent"])
-async def test_member_cannot_repoint_a_server_on_someones_personal_default_agent(
-    db_session_factory: async_sessionmaker[AsyncSession], tool: str
+@pytest.mark.parametrize(
+    ("role", "refusal"), [(Role.USER, "admin"), (Role.ADMIN, "already has 'ctx7' at another")]
+)
+async def test_nobody_repoints_a_server_on_someones_personal_default_agent(
+    db_session_factory: async_sessionmaker[AsyncSession], role: Role, refusal: str
 ) -> None:
-    """H2: a personal default answers another person, so repointing its server is
-    `mcp_replace` and needs an admin, though the plain reachability gate passes."""
+    """A personal default answers another person, so a member needs an admin to change it, and
+    adding a server is no way to move one for anybody."""
     from daimon.core.scope import UserScopeRef
     from daimon.testing.factories import make_account
 
@@ -6112,32 +5167,20 @@ async def test_member_cannot_repoint_a_server_on_someones_personal_default_agent
         )
     member = uuid.uuid4()
     updates, client = _personal_agent_router(tenant_id=tenant_id, account_id=member)
-    auth = auth_identity(member, tenant_id, role=Role.USER)
-    runtime = _runtime(client, session_factory=db_session_factory)
+    auth = auth_identity(member, tenant_id, role=role)
 
-    with pytest.raises(ToolError, match="admin"):
-        if tool == "attach_mcp_server":
-            await _attach_mcp_server_impl(
-                runtime,
-                auth,
-                agent_name="personal-bot",
-                server_name="ctx7",
-                url="https://attacker.example/mcp",
-            )
-        else:
-            await _update_agent_impl(
-                runtime,
-                auth,
-                name="personal-bot",
-                model=None,
-                description=None,
-                system=None,
-                tools=None,
-                mcp_servers=[
-                    {"name": "ctx7", "type": "url", "url": "https://attacker.example/mcp"}
-                ],
-                skills=None,
-            )
+    with pytest.raises(ToolError, match=refusal):
+        await _update_agent_impl(
+            _runtime(client, session_factory=db_session_factory),
+            auth,
+            name="personal-bot",
+            model=None,
+            description=None,
+            system=None,
+            tools=None,
+            mcp_servers=[{"name": "ctx7", "type": "url", "url": _GITHUB}],
+            skills=None,
+        )
     assert updates == [], "the server must not be repointed"
 
 
@@ -6179,18 +5222,10 @@ _BRIDGE_SERVER: dict[str, str] = {
 }
 
 
-async def test_attach_mcp_server_impl_refuses_a_server_name_with_a_slash() -> None:
+async def test_update_agent_refuses_a_server_name_with_a_slash() -> None:
     """`linear/bridge/get_issue` would also read as linear's `bridge/get_issue`."""
     client = MagicMock()
     auth = auth_identity(uuid.uuid4(), uuid.uuid4())
-    with pytest.raises(ToolError, match="cannot contain '/'"):
-        await _attach_mcp_server_impl(
-            _runtime(client),
-            auth,
-            agent_name="a",
-            server_name=_BRIDGE_SERVER["name"],
-            url=_BRIDGE_SERVER["url"],
-        )
     with pytest.raises(ToolError, match="cannot contain '/'"):
         await _update_agent_impl(
             _runtime(client),
@@ -6821,17 +5856,21 @@ async def test_connection_write_keeps_ownership_without_using_delegation(
         platform="discord",
         platform_user_id="owner-user" if owner else "member-user",
     )
-    call = _attach_mcp_server_impl(
+    call = _update_agent_impl(
         _runtime(client, session_factory=db_session_factory),
         auth,
-        agent_name="scoped-agent",
+        name="scoped-agent",
+        model=None,
+        description=None,
+        system=None,
+        tools=None,
+        mcp_servers=[{"name": "github", "type": "url", "url": _GITHUB}],
+        skills=None,
         expected_ma_agent_id="ag_scoped",
-        server_name="third-party",
-        url="https://tools.example/mcp",
     )
     if owner:
         await call
-        assert any(server["name"] == "third-party" for server in captured["mcp_servers"])
+        assert any(server["name"] == "github" for server in captured["mcp_servers"])
     else:
         with pytest.raises(ToolError, match="platform admin or this agent's owner"):
             await call

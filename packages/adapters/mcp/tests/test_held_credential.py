@@ -382,8 +382,6 @@ def test_allowlist_excludes_the_administrative_and_directory_tools() -> None:
         "delete_routine",
         "get_routine",
         "request_agent_key",
-        "request_mcp_token",
-        "request_mcp_oauth",
         "get_cli_token",
         "delete_report",
         "add_skill",

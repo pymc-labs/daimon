@@ -433,7 +433,7 @@ async def test_connect_at_the_ordinary_limit_keeps_link_before_editor_refusal(
         if link_status == 409
         else b'{"detail":"Cannot attach connections: the merged set (21) exceeds this '
         b"organization's per-agent connection limit (20). Nothing was changed on "
-        b"'helper'. Attach fewer, or use detach_mcp_server before adding more.\"}"
+        b"'helper'. Attach fewer.\"}"
     )
     expected_order = [
         "POST /oauth/token",
