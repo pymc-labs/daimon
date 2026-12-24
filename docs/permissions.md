@@ -97,7 +97,8 @@ Only human admins can edit rules, and each edit is audited. The
 `set_agent_tool_rule` MCP tool takes an exact `server/tool` key, bound to the
 agent and server URL. Renaming the server or changing its URL breaks the match. Enable
 [`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules)
-to use agent rules. Tool safety defaults on. Agent rules default off.
+to use agent rules. Tool safety defaults on. Agent rules default off; a connection's
+`ask` and `deny` always count.
 
 - **Scope.** Channel rules cover the channel and its threads. `deny` beats
   `ask`, which beats `allow`. The operator's deny list beats all.
