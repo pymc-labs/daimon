@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.core._models import Connection, Workflow, WorkflowRun
 from daimon.core.connections import chat_cards, standing
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.posted_controls import PostedCard
@@ -22,7 +22,7 @@ from daimon.testing.factories import make_platform_principal
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.workflows import make_world
 from fastmcp.exceptions import ToolError
-from sqlalchemy import select, update
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..hub.test_connections import Server
@@ -105,6 +105,14 @@ async def test_a_steps_tool_is_refused_while_the_connection_refuses_it(
     assert held.server.calls == [], "nothing was reached"
 
 
+async def _run_of(session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
+    """The workflow of the one run there is, and the person it runs for."""
+    row = (
+        await session.execute(text("SELECT workflow_id, run_as_account_id FROM workflow_runs"))
+    ).one()
+    return row.workflow_id, row.run_as_account_id
+
+
 async def test_a_step_whose_owner_was_erased_tells_the_admins_what_the_workflow_lost(
     db_session: AsyncSession,
 ) -> None:
@@ -115,15 +123,13 @@ async def test_a_step_whose_owner_was_erased_tells_the_admins_what_the_workflow_
     async with sm.begin() as session:
         await set_role(session, turns.ana.id, Role.ADMIN)
         await set_dm_enabled(session, tenant_id=turns.tenant.id, enabled=True)
-        run = (await session.execute(select(WorkflowRun))).scalars().one()
-        await session.execute(
-            update(Workflow).where(Workflow.id == run.workflow_id).values(visibility="shared")
-        )  # shared, it outlives its owner
-        owner = run.run_as_account_id
-        assert owner is not None
+        workflow, owner = await _run_of(session)
+        await session.execute(  # shared, it outlives its owner
+            text("UPDATE workflows SET visibility = 'shared' WHERE id = :id"), {"id": workflow}
+        )
         await standing.allow(
             session, tenant_id=turns.tenant.id, account_id=owner, agent_id=AGENT,
-            kind="workflow", place_id=str(run.workflow_id), connection_ids=[held.conn.id],
+            kind="workflow", place_id=str(workflow), connection_ids=[held.conn.id],
         )  # fmt: skip
     await purge_account(sm=sm, account_id=owner, doors=(), confirmation=None)
 
@@ -154,13 +160,12 @@ async def test_a_step_reaches_a_connection_of_its_owner_only_with_the_workflow_s
 ) -> None:
     scene, held, step = await _step(db_session, None)
     async with scene.sessions.begin() as session:
-        run = (await session.execute(select(WorkflowRun))).scalars().one()
-        owner = run.run_as_account_id
-        assert owner is not None
+        workflow, owner = await _run_of(session)
         for share in await store.list_shares(session, tenant_id=held.conn.tenant_id):
             await store.drop_share(session, tenant_id=held.conn.tenant_id, share_id=share.id)
         await session.execute(  # their own and no one else's, so a yes is needed
-            update(Connection).where(Connection.id == held.conn.id).values(added_by=owner)
+            text("UPDATE connections SET added_by = :me WHERE id = :id"),
+            {"me": owner, "id": held.conn.id},
         )
 
     with pytest.raises(ToolError):
@@ -170,7 +175,7 @@ async def test_a_step_reaches_a_connection_of_its_owner_only_with_the_workflow_s
     async with scene.sessions.begin() as session:
         await standing.allow(
             session, tenant_id=held.conn.tenant_id, account_id=owner, agent_id=AGENT,
-            kind="workflow", place_id=str(run.workflow_id), connection_ids=[held.conn.id],
+            kind="workflow", place_id=str(workflow), connection_ids=[held.conn.id],
         )  # fmt: skip
     await scene.call("use_tool", SEARCH, identity=step)
     assert held.server.calls == [("search", {"q": "x"})], "with it the step reads"

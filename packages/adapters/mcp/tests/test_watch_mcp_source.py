@@ -43,7 +43,7 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
     run_poll,
 )
-from daimon.core._models import Connection, ConnectionConsent
+from daimon.core._models import ConnectionConsent
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_servers import definition_servers
 from daimon.core.audience_facts import RoomFacts
@@ -72,7 +72,7 @@ from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
-from sqlalchemy import select, text, update
+from sqlalchemy import select, text
 from starlette.applications import Starlette
 
 from .test_watch_polling import attended_owner, runtime_watch  # noqa: F401
@@ -1363,7 +1363,8 @@ async def test_a_poll_without_the_watch_s_yes_reaches_nothing(bridge, monkeypatc
         (share,) = await list_shares(db, tenant_id=held.conn.tenant_id)
         await drop_share(db, tenant_id=held.conn.tenant_id, share_id=share.id)
         await db.execute(
-            update(Connection).where(Connection.id == held.conn.id).values(added_by=me)
+            text("UPDATE connections SET added_by = :me WHERE id = :id"),
+            {"me": me, "id": held.conn.id},
         )
     created = await create(bridge)
     watch = await get(bridge, created.watch_id)
