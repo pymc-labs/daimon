@@ -47,6 +47,18 @@ _SCOPED = (
     "packages/core/tests/workflows/test_agent_step.py::"
     "test_a_scoped_call_goes_out_unwatched_only_when_its_arguments_fit",
 )
+_DATA = "tests/integration/test_workflow_step_data.py::"
+_DATA_PUBLISH = _W + "test_data_tools.py::"
+_DATA_WRITES = (
+    _DATA + "test_live_step_reads_and_makes_only_its_scoped_write",
+    _DATA + "test_step_without_a_live_scope_only_reads",
+)
+_DATA_REFUSED = (
+    _DATA_PUBLISH + "test_publishing_refuses_a_data_tool_that_could_not_run",
+    _DATA_PUBLISH + "test_a_poll_cannot_call_a_data_tool",
+    _DATA_PUBLISH + "test_data_tools_work_only_on_discord",
+    _DATA_PUBLISH + "test_data_tools_need_a_claude_step",
+)
 _SKILLS = (
     _W + "test_agent_step.py::test_a_step_loads_its_skills_as_published_until_republished",
     f"{_V}[a poll wait and skills the library has]",
@@ -727,6 +739,24 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "packages/adapters/cli/tests/commands/test_artifacts_import.py::"
         "test_a_lock_pins_only_a_sealed_private_workflow_version",
     ),
+    "An Agent step on Claude can use a company data server": _DATA_WRITES[0],
+    "The agent must be allowed to use that server": _DATA
+    + "test_running_step_loses_the_data_server_at_once",
+    "The step changes company data only through `writes_to`": _DATA_WRITES,
+    "A `writes` setting is not enough.": _DATA_WRITES[1],
+    "Actions that need a person, file edits and personal Google tools stay closed.": (
+        _DATA_WRITES[0],
+        _DATA_REFUSED[0],
+    ),
+    "A test run only reads.": _DATA_WRITES[1],
+    "Publish again to let a step use tools added to the server": _DATA
+    + "test_a_version_published_without_the_data_server_never_gets_it",
+    "Publish refuses a company data tool in an Action or a poll.": _DATA_REFUSED,
+    "It also refuses one in a step with no place": _DATA_REFUSED,
+    "If the server's answer to a change is lost": _DATA
+    + "test_a_lost_answer_says_the_change_may_be_made_and_is_not_sent_again",
+    "Daimon does not send it again.": _DATA
+    + "test_a_lost_answer_says_the_change_may_be_made_and_is_not_sent_again",
     "An ask in a thread tags the people it asks.": (
         _THREAD_TAGS,
         _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",
