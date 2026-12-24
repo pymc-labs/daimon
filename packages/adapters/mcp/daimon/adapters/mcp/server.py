@@ -61,6 +61,7 @@ from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransfo
 from daimon.adapters.mcp.skill_files import build_skill_files_route
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.staged import mount_staged_routes, register_staged_tools
+from daimon.adapters.mcp.tool_titles import ToolTitles
 from daimon.adapters.mcp.tools import (
     agent_chat,
     agents,
@@ -181,6 +182,7 @@ from daimon.core.ops_events import drain_ops_events
 from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 from daimon.core.workflows.agent_step import running_step_tools
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
@@ -580,6 +582,8 @@ def create_mcp_app(
             running_step=partial(running_step_tools, effective_sessionmaker),
         )
     )
+    # Last, so the search tools the transform above adds get theirs too.
+    mcp.add_transform(ToolTitles(DAIMON_TOOL_TITLES))
 
     # The file store is independent of Gemini: it backs upload_file (below)
     # and the three generation tools alike, so it is always constructed.

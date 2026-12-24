@@ -152,6 +152,16 @@ def test_reviewed_words_round_trip_and_bind_the_registration() -> None:
     assert registration_digest(read) == "ZBxeVTE3puIWpS2jw1ZK7V5AhwhoqRmMPJYrX6LvvjU"
 
 
+def test_titles_are_optional_words_that_do_not_bind_the_registration() -> None:
+    """An entry written before titles loads as it did, and rewording one closes no approval."""
+    without, titled = _server(), _server(titles={"find": "Find a record"})
+    assert without.door.titles == {}
+    assert "titles" not in without.model_dump(mode="json")["door"]
+    assert titled.door.titles == {"find": "Find a record"}, "a tool may be left out"
+    assert DoorServer.model_validate(titled.model_dump()) == titled
+    assert registration_digest(titled) == registration_digest(without)
+
+
 _WORDING = "use only Latin letters"
 _CANCEL = "reads like Daimon's own Cancel"
 _PATH = "must name one argument"

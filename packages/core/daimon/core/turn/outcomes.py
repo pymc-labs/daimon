@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -128,6 +128,10 @@ class TurnObservation:
     """Progress plans resolved on for this turn: its card draws the agent's plan."""
     tool_server_names: bool = field(default=True, kw_only=True)
     """Whether tool lines name the MCP server a tool belongs to."""
+    tool_titles: Mapping[str, Mapping[str, str]] = field(
+        default_factory=dict[str, Mapping[str, str]], kw_only=True
+    )
+    """Each attached server's reviewed tool titles, by server name then tool name."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""
@@ -492,6 +496,12 @@ def tool_server_names_shown() -> bool:
     """Whether the running turn's tool lines name the MCP server (unless a setting hides it)."""
     observation = current_outcome.get()
     return observation is None or observation.tool_server_names
+
+
+def server_tool_title(server: str, tool: str) -> str | None:
+    """The title the running turn knows for ``server``'s ``tool``."""
+    observation = current_outcome.get()
+    return None if observation is None else observation.tool_titles.get(server, {}).get(tool)
 
 
 def finish_with_error(exc: BaseException) -> None:

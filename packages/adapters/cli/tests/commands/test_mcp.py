@@ -705,7 +705,9 @@ _OFFLINE_LIMIT = (
 )
 _OTHER_RECEIVERS = "Other receivers may already have unavailable permissions or destinations.\n"
 _FILE_ERROR = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
-_FILE_SHAPE = "Give a reviewed JSON file with tools, cannot_undo and optional cards and from_apps."
+_FILE_SHAPE = (
+    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps and titles."
+)
 _TOOLS_ERROR = "Invalid tools. List each tool once with read, write, needs_a_person or file_edit."
 _WARNINGS_ERROR = "Invalid cannot_undo. List each irreversible write once."
 _STDIN_ERROR = "Give the deployment choices as one JSON object on standard input."
@@ -834,7 +836,8 @@ def _assert_registration_refusal(result: Result, code: int, message: str) -> Non
 def _expected_check(declaration: dict[str, Any], count: str = "3 tools") -> str:
     digest = registration_digest(DoorServer.model_validate(declaration))
     return (
-        f"Checked {count} against the reviewed file. All names, kinds, order, warnings, cards and app uses match.\n"
+        f"Checked {count} against the reviewed file. "
+        "All names, kinds, order, warnings, cards, app uses and titles match.\n"
         f"Registration digest: {digest}\n" + _OTHER_RECEIVERS + _OFFLINE_LIMIT
     )
 
@@ -847,6 +850,7 @@ def _expected_differences(
     warnings: str = "[]",
     cards: str = "[]",
     app_uses: str = "[]",
+    titles: str = "[]",
     order: str = "no",
 ) -> str:
     return (
@@ -857,6 +861,7 @@ def _expected_differences(
         f"Changed warnings: {warnings}\n"
         f"Changed cards: {cards}\n"
         f"Changed app uses: {app_uses}\n"
+        f"Changed titles: {titles}\n"
         f"Tool order changed: {order}\n"
         "Review the differences and run this check again. Nothing was changed.\n" + _OFFLINE_LIMIT
     )
@@ -978,7 +983,10 @@ def test_reviewed_cards_survive_entry_and_comparison(
         "private": False,
         "fields": [["name", "Name"]],
     }
-    reviewed = _reviewed_document() | {"cards": {"change_record": words}}
+    reviewed = _reviewed_document() | {
+        "cards": {"change_record": words},
+        "titles": {"change_record": "Change a record"},
+    }
     reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
     result = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
     assert result.exit_code == 0, result.stderr
@@ -993,6 +1001,22 @@ def test_reviewed_cards_survive_entry_and_comparison(
     check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
     assert check.exit_code == 1
     assert check.stdout == _expected_differences(cards='["change_record"]')
+    words["private"] = False
+    reviewed["titles"] = {"change_record": "Edit a record"}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert check.exit_code == 1
+    assert check.stdout == _expected_differences(titles='["change_record"]')
+    reviewed["titles"] = {"change_record": "Change\na record"}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    _assert_registration_refusal(
+        bad,
+        2,
+        "Invalid titles. Name a listed tool and give it at most "
+        "40 Latin letters, digits and plain punctuation.",
+    )
+    reviewed["titles"] = {"change_record": "Change a record"}
     words["private"] = "withheld"
     reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
     refusal = (

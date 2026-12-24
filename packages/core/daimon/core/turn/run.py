@@ -2110,6 +2110,8 @@ async def run_prepared_turn_impl(
     )
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
+        if deps.settings is not None:
+            observation.tool_titles = deps.settings.mcp_identity.tool_titles
     entry = _unattended_entry(origin, watch_row=watch_row, job_row=job_row)
     entry_policy = capability_policy(
         entry, routine_sandbox_tools=prepared.admission.routine_sandbox_tools
