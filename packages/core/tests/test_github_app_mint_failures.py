@@ -359,6 +359,56 @@ async def test_concurrent_grant_removal_uses_frozen_multi_mode_and_rolls_back(
     assert {row.installation_id for row in live if row.status == "delivered"} == {771, 772}
 
 
+@pytest.mark.asyncio
+async def test_a_grant_removed_before_delivery_revokes_every_new_token(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session never keeps a token for a repo its agent lost while it was being made."""
+    tenant_id, agent_id = await _seed_multi_installation_grants(
+        db_session_factory, repos=((771, 101, True), (772, 201, False))
+    )
+    monkeypatch.setattr(github_app_session, "build_app_jwt", _fake_jwt)
+    revoked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            revoked.append(request.headers["Authorization"])
+            return httpx.Response(204)
+        scope = json.loads(request.content)["repository_ids"]
+        return httpx.Response(201, json={"token": f"token-{scope[0]}"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        access = await prepare_app_access(
+            db_session_factory,
+            client,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            account_id=None,
+            provisional_session_id="pending-lost",
+            config=GithubAppSettings(app_id="123", private_key=SecretStr("unused")),
+            fernet=build_multifernet((Fernet.generate_key().decode(),)),
+            cache=PermissionCache(),
+        )
+        async with db_session_factory.begin() as session:
+            await session.execute(
+                delete(AgentGitHubGrant).where(
+                    AgentGitHubGrant.agent_id == agent_id, AgentGitHubGrant.repo_id == 101
+                )
+            )
+        with pytest.raises(ValueError, match="GitHub access changed during session delivery"):
+            await finish_app_delivery(
+                db_session_factory,
+                client,
+                access=access,
+                provisional_session_id="pending-lost",
+                session_id="live-lost",
+            )
+    assert sorted(revoked) == ["Bearer token-101", "Bearer token-201"]
+    async with db_session_factory() as session:
+        rows = (await session.scalars(select(GitHubIssuedToken))).all()
+    assert [row.status for row in rows] == ["revoked", "revoked"]
+
+
 def test_combine_refuses_single_vault_with_retained_multi_label() -> None:
     token = AppToken(uuid.uuid4(), "old-b", 772, (201,), "write", "GH_TOKEN_I772_0", 10, 0)
     previous = AppSessionAccess(

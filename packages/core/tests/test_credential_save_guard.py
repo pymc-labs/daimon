@@ -107,6 +107,10 @@ async def test_failed_save_finalizes_and_successful_retry_resumes_once(
     edit.assert_awaited_once()
     reason = edit.await_args.args[1]
     assert "Try again" in reason and "private-submitted-value" not in reason
+    if failure == "rejected":
+        assert reason == (
+            "That token was rejected: it cannot access the requested service. Try again."
+        )
     if failure == "cancelled":
         assert stopped.is_set(), "stop the old write before offering a retry"
     card = card_for_request(retry, state="requested", retry_reason=reason)

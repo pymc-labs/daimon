@@ -328,6 +328,26 @@ async def test_an_env_value_is_refused_without_encryption_keys(
     assert live is not None and live.used_at is None, "the request stays live for a retry"
 
 
+async def test_a_repo_token_is_refused_until_setup_is_finished(
+    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
+) -> None:
+    row = await _request(db_session_factory, account_id, kind="repo")
+    runtime = _runtime(db_session_factory)
+    keyless = dataclasses.replace(
+        runtime, turn_deps=dataclasses.replace(runtime.turn_deps, fernet=None)
+    )
+    async with _running(TeamsApiFake(), keyless) as (service, _):
+        refused = await post_activity(service, _submit(row.token))
+        await service.turns.drain(5)
+    assert refused["task"]["value"] == (
+        "Daimon isn't fully set up yet. Ask the operator to finish setup, "
+        "then try again. Nothing was saved."
+    )
+    async with db_session_factory() as session:
+        live = await peek_credential_request(session, token=row.token)
+    assert live is not None and live.used_at is None, "the request stays live for a retry"
+
+
 async def test_a_failed_open_answers_as_a_one_line_dialog(
     db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
 ) -> None:

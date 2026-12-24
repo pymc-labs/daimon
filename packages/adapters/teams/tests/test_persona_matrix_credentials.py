@@ -169,6 +169,8 @@ async def test_credential_request_persona_matrix(
             assert stored.used_at is not None and stored.outcome == "applied", stored
         else:
             assert stored.used_at is None and stored.outcome == "token_rejected", stored
+            card = json.dumps(fake.requests[-1].body, ensure_ascii=False)
+            assert "it cannot read the requested repo. Try again." in card, card
     else:
         assert "cannot be empty" not in json.dumps(submitted), submitted
         assert submitted["task"]["type"] == "message", submitted

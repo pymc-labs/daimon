@@ -1552,6 +1552,26 @@ async def test_an_mcp_served_skill_is_previewed_then_added_on_approval(
     ), "the ledger records the server, the URI and the manifest digest"
 
 
+async def test_a_server_nobody_connected_serves_no_skill(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither the agent nor the person asking has it, so nothing is read or uploaded."""
+    world, server = await _mcp_world(db_session_factory, monkeypatch)
+    auth, origin = await _chat_turn(world)
+
+    with pytest.raises(ToolError, match="'helper' has no connection named 'other'"):
+        await _add_skill_impl(
+            world.runtime,
+            auth,
+            agent_name="helper",
+            expected_ma_agent_id="agent_helper",
+            mcp_server="other",
+            mcp_skill="triage",
+            origin_context_id=origin,
+        )
+    assert server.requests == [] and world.created == [], "no server is asked"
+
+
 async def test_an_mcp_skill_needs_the_persons_approval(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
