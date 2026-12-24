@@ -78,7 +78,6 @@ log = structlog.get_logger(__name__)
 ConnectionStatus = Literal["ready", "waiting", "review", "paused"]
 ToolChoice = Literal["read", "change", "off"]
 
-_ASK_ADMIN: Final = "Ask an admin."
 REQUEST_GONE: Final = "This request is gone. Nothing changed."
 DECIDED: Final = "Someone already decided this. Nothing changed."
 _LOOSENESS: Final[dict[Changes, int]] = {"reads": 0, "ask": 1, "allowed": 2}

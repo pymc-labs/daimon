@@ -748,7 +748,7 @@ def _features(**values: str) -> FeatureSnapshot:
 
 @pytest.mark.parametrize("setting", ["on", "ask"])
 def test_connections_on_says_who_may_have_some(setting: str) -> None:
-    from daimon.core.self_knowledge import CONNECTIONS_HINT, GIVEN_CONNECTIONS_HINT
+    from daimon.core.self_knowledge import CONNECTIONS_HINT, RUN_CONNECTIONS_HINT
 
     features = _features(connections="on", agent_connections=setting)
 
@@ -764,7 +764,7 @@ def test_connections_on_says_who_may_have_some(setting: str) -> None:
         {"sender_foreign": True},
         {"shared_channel": True},
     ):
-        assert line(**given) == GIVEN_CONNECTIONS_HINT, f"only what was given: {given}"
+        assert line(**given) == RUN_CONNECTIONS_HINT, f"only what was given: {given}"
 
 
 @pytest.mark.parametrize(
