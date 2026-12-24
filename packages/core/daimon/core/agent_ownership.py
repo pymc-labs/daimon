@@ -331,6 +331,14 @@ async def agent_owner(
         return await agent_owners.owner_of(session, tenant_id, agent_id)
 
 
+async def owner_is_gone(
+    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> bool:
+    """Whether the agent had an owner whose account is gone and has none yet."""
+    async with sessionmaker() as session:
+        return await agent_owners.ownerless(session, tenant_id, agent_id)
+
+
 async def _audit(
     session: AsyncSession,
     tenant_id: uuid.UUID,

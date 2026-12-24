@@ -1787,6 +1787,7 @@ async def agents_owner(
         agent_owner,
         assign_agent_owner,
         clear_agent_owner,
+        owner_is_gone,
         remove_agent_co_owner,
     )
 
@@ -1817,7 +1818,13 @@ async def agents_owner(
         for co_owner in co_owners:
             console.print(f"{name}: co-owner {co_owner}", markup=False)
         if current is None and not co_owners:
-            console.print(f"{name}: no owner (admins only)", markup=False)
+            gone = await owner_is_gone(rt.sessionmaker, tenant_id=tenant_id, agent_id=agent_id)
+            console.print(
+                f"{name}: its owner's account is gone. Set a new owner."
+                if gone
+                else f"{name}: no owner (admins only)",
+                markup=False,
+            )
         return
     if change == "clear":
         confirm_or_abort(console, f"Clear {name}'s primary owner? Co-owners stay owners.", yes=yes)
