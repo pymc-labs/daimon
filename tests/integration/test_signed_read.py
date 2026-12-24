@@ -2206,7 +2206,6 @@ async def test_another_agent_in_a_private_chat_reads_in_its_own_session(world):
     assert switched.ma_session_id != first.ma_session_id
 
 
-@pytest.mark.xfail(strict=True, reason="its credential does not say that it is a private chat")
 async def test_a_rebuilt_private_session_reads_from_its_next_message(world):
     chats = await _private_chats(world)
     chat = await chats.open()
