@@ -9,6 +9,9 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.caller_proof import (
     REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_NO_ELIGIBLE_SPACE,
+    REFUSE_STEP_READERS,
+    REFUSE_STEP_RULES,
+    REFUSE_STEP_SPACE,
     CallerProof,
     CallerRefused,
 )
@@ -45,6 +48,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 _READ = Read()
 _NO_SPACE = CallerRefused("no_eligible_space", REFUSE_NO_ELIGIBLE_SPACE)
+#: Why a workflow step's call is refused, for the person who has to fix its workflow.
+_STEP_REFUSALS = {
+    "policy_denied": CallerRefused("policy_denied", REFUSE_STEP_RULES),
+    "space_denied": CallerRefused("no_eligible_space", REFUSE_STEP_SPACE),
+    "not_internal": CallerRefused("not_internal", REFUSE_STEP_READERS),
+}
 _UNAVAILABLE = CallerRefused("discord_access_unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
 
 
@@ -104,7 +113,10 @@ async def room_read_scope(
             session, caller=proof.call_place, operation=operation, live=live
         )
         if isinstance(facts, EvidenceRefused):
-            return _UNAVAILABLE if facts.reason == "unavailable" else _NO_SPACE
+            if facts.reason == "unavailable":
+                return _UNAVAILABLE
+            step = proof.caller_kind == "run"
+            return _STEP_REFUSALS.get(facts.reason, _NO_SPACE) if step else _NO_SPACE
         caller = (
             ObserverCaller("run", None) if test_run else UnattendedCaller(proof.caller_kind, None)
         )

@@ -119,12 +119,12 @@ from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.workflows.runs import StepChange
 from daimon.core.workflows.step_data import (
     RunningStep,
     at_live_place,
     running_step,
     step_may_write,
-from daimon.core.workflows.runs import StepChange
 )
 from daimon_door import (
     Document,
@@ -165,13 +165,13 @@ class PrivateReadDecision:
     asked: tuple[Conversation, datetime] | None = field(default=None, repr=False)
     """Where and when a person asked about a file or their teams, to keep the answer by."""
     signing_at: datetime | None = None
+    change: StepChange | None = None
+    """A workflow step's change, which the relay saves before it sends it."""
 
 
 async def gather_routine_evidence(
     session: AsyncSession,
     *,
-    change: StepChange | None = None
-    """A workflow step's change, which the relay saves before it sends it."""
     credential: SessionCredential,
     routine_execution: tuple[UUID, UUID],
     routine: RoutineRow,
@@ -731,10 +731,12 @@ async def _decide_unattended_room(
     ):
         raise ReadRefused("access")
     write = step is not None and tool_name in run_writes(declaration)
-    if not write and tool_name not in declared_door_choice(registration, declaration).reads:
+    read = tool_name in declared_door_choice(registration, declaration).reads
+    if step is None and not read:
         raise ReadRefused("access")
-    if step is not None and not step.lists(registration.name, tool_name):
-        raise ReadRefused("access")
+    # One answer for a tool that isn't there and one the step doesn't have.
+    if step is not None and not ((read or write) and step.lists(registration.name, tool_name)):
+        raise ReadRefused("access", REFUSE_STEP_TOOL)
     (workspace,) = declaration.workspaces
     platform, _, guild_id = workspace.partition(":")
     if platform != "discord" or not guild_id:
@@ -742,7 +744,7 @@ async def _decide_unattended_room(
     try:
         exact = prepare_arguments(registration.name, tool_name, arguments_json) if write else None
     except ValueError:
-        raise ReadRefused("invalid") from None
+        raise ReadRefused("invalid", REFUSE_STEP_ARGUMENTS) from None
     scope_of = resource_scope(
         tenant_id=str(tenant_id),
         account_id=str(credential.account_id),
@@ -889,7 +891,9 @@ async def _decide_unattended_room(
                 raise ReadRefused("access", REFUSE_STEP_AUTHOR)
     if exact is not None:
         assert step is not None
-        if not scope.all_readers_internal or not await step_may_write(
+        if not scope.all_readers_internal:
+            raise ReadRefused("access", REFUSE_STEP_GUESTS)
+        if not await step_may_write(
             sessions,
             settings,
             step,
@@ -959,7 +963,7 @@ async def _decide_unattended_room(
             document_text(document).encode("utf-8"),
             deadline,
             signed_arguments=exact.ordered if exact is not None else None,
-        )
             change=step.change(f"{registration.name}/{tool_name}", exact.match_hash)
             if step is not None and exact is not None
             else None,
+        )
