@@ -739,3 +739,12 @@ async def test_an_operator_s_servers_go_to_who_could_ask_their_agents(install: I
     assert yes == {install.people[0].account_id}, "the routine that reads them goes on"
     assert await install.levels(pack) == {"summary": "ask", "book": "ask", "wipe": "none"}
     assert (await install.levels(ledger))["summary"] == "full", "a read of the declaration"
+
+
+async def test_an_address_of_daimon_s_own_is_no_connection(install: Install) -> None:
+    """The operator took the server away, and the agent still holds its relay address."""
+    url = relay_url("https://daimon.example.com/mcp", "gone")
+    install.agent(name="gone", url=url)
+    await install.sweep()
+    assert [server["url"] for server in install.servers()] == [url]
+    assert await install.held() == []

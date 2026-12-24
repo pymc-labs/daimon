@@ -25,7 +25,7 @@ from daimon.core.defaults.rename_agents import agent_scope
 from daimon.core.features.model_input import is_isolated
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED
-from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_identity import relay_base, relay_url
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.mux_compat import retrieve_agent, update_agent
 from daimon.core.stores.agent_avatars import normalize_agent_name
@@ -151,7 +151,8 @@ def _is_built_in(name: str) -> bool:
 
 def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
     """A name or address that is Daimon's or the operator's, though the definition holds it
-    wrongly: Daimon's own server, a door, or a relay of a public address used before."""
+    wrongly: Daimon's own server, a door, a relay address no server has any more, or a relay of a
+    public address used before."""
     path = urlsplit(url).path.rstrip("/")
     return (
         get_mcp_server_name_rejection(name) is not None
@@ -159,6 +160,7 @@ def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
         or declared.looks_declared(
             settings.mcp_identity, public_url, name=name, key=free_key(name, ()), url=url
         )
+        or url.startswith(relay_base(public_url))
         or any(
             path == urlsplit(relay_url(public_url, server.name)).path
             for server in (*settings.mcp_identity.doors, *settings.mcp_identity.ordinary_servers)
