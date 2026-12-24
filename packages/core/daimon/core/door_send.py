@@ -14,6 +14,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNVERIFIED_COMPANY_EMAIL,
     REFUSE_WRITE_NEEDS_PERSON,
 )
+from daimon.core.company_data_calls import note
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
@@ -67,6 +68,7 @@ _CONFIRM_IN_CHAT = "A person needs to request and confirm this in chat."
 
 def refuse_write(reason: str, message: str = REFUSE_WRITE_NEEDS_PERSON) -> Refusal:
     log.info("door.write_refused", reason=reason)
+    note("failed" if reason in ("unavailable", "claim_not_sent") else "refused", reason)
     return Refusal(message, "")
 
 

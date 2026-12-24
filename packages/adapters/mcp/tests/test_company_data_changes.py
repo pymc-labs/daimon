@@ -28,7 +28,7 @@ from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .test_agent_company_data import ASKER, GRANT, GUILD, SESSION, Setup
+from .test_agent_company_data import ASKER, GRANT, GUILD, SESSION, Setup, _calls
 from .test_agent_company_data import certified_room as certified_room
 from .test_agent_company_data import chat as chat
 from .test_agent_company_data import evidence_time as evidence_time
@@ -269,6 +269,20 @@ async def test_what_an_app_may_not_change_is_never_stored(
     refused, said = await prepare(on, tool, arguments=arguments)
     assert refused and why in said and "Nothing changed." in said, said
     assert await rows(on) == []
+    async with asyncio.timeout(5):
+        while not (counted := await _calls(on)):
+            await asyncio.sleep(0.05)
+    (call,) = counted
+    assert (call.tool, call.outcome) == ("other" if tool == "invented" else tool, "refused")
+    assert call.reason == (
+        "change_needs_chat" if why == CHAT else "tool" if "use this tool" in why else "not_prepared"
+    )
+
+
+async def test_a_prepared_change_is_not_a_call_yet(on: Setup) -> None:
+    assert not (await prepare(on))[0]
+    await asyncio.sleep(0)
+    assert await _calls(on) == []
 
 
 async def test_switched_off_prepares_and_lists_nothing(chat: Setup) -> None:
@@ -452,16 +466,19 @@ def test_only_an_app_that_always_asks_is_told_to_call(
     assert hub_changes._app_asks(ctx) is asks  # type: ignore[arg-type]
 
 
+REFUSED = ("refused", "not_prepared")
+
+
 @pytest.mark.parametrize("chat", ["connected-teams"], indirect=True)
 @pytest.mark.parametrize(
-    ("arguments", "teams", "is_error", "refusal"),
+    ("arguments", "teams", "is_error", "refusal", "counted"),
     [
-        ({"team": "Sales"}, ["Marketing", "Sales"], False, None),
-        ({"team": "Sales"}, ["Marketing"], False, "That team isn't connected."),
-        ({"team": "Sales"}, [], False, "That team isn't connected."),
-        ({"team": "Sales"}, [], True, "Try again."),
-        ({"team": "Sales"}, None, False, "Try again."),
-        ({}, ["Marketing", "Sales"], False, "Call connected_teams"),
+        ({"team": "Sales"}, ["Marketing", "Sales"], False, None, None),
+        ({"team": "Sales"}, ["Marketing"], False, "That team isn't connected.", REFUSED),
+        ({"team": "Sales"}, [], False, "That team isn't connected.", REFUSED),
+        ({"team": "Sales"}, [], True, "Try again.", ("tool_error", None)),
+        ({"team": "Sales"}, None, False, "Try again.", ("failed", "invalid_response")),
+        ({}, ["Marketing", "Sales"], False, "Call connected_teams", REFUSED),
     ],
     ids=["connected", "unknown", "none", "failed", "malformed", "unnamed"],
 )
@@ -471,6 +488,7 @@ async def test_prepare_checks_the_named_team_as_the_person_without_recording_a_r
     teams: list[str] | None,
     is_error: bool,
     refusal: str | None,
+    counted: tuple[str, str | None] | None,
 ) -> None:
     on.answer.update(
         isError=is_error,
@@ -483,6 +501,10 @@ async def test_prepare_checks_the_named_team_as_the_person_without_recording_a_r
     else:
         assert refused and said.startswith("Nothing changed.") and refusal in said
         assert await rows(on) == []
+        async with asyncio.timeout(5):
+            while not (calls := await _calls(on)):
+                await asyncio.sleep(0.05)
+        assert [(call.tool, call.outcome, call.reason) for call in calls] == [("share", *counted)]
     if arguments:
         [(query, document)] = on.team_queries
         assert query == {"tool": "share"}

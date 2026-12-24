@@ -38,7 +38,8 @@ from daimon.adapters.mcp.personal_decision import (
     PersonalRefused,
     Step,
 )
-from daimon.adapters.mcp.personal_relay import exchange_personal, refusal_answer
+from daimon.adapters.mcp.personal_relay import exchange_personal, note_refused, refusal_answer
+from daimon.core.company_data_calls import note, open_call
 from daimon.core.config import DoorServer, Settings
 from daimon.core.door_arguments import edit_words, prepare_edit_arguments
 from daimon.core.door_registration import (
@@ -179,6 +180,8 @@ class FileDesk:
             raise ChangeRefused(OFF)
         if tool is None:
             raise ChangeRefused(f"{NOTHING} Files can't be opened from apps here.")
+        if (call := open_call()) is not None:
+            call.tool = tool  # Daimon picks the tool that tells what the file is.
         decision = await self._admit(driver, token, target, tool, {"file": file}, "facts")
         reply = await exchange_personal(decision, signer=self._signer, transport=self._transport)
         said, facts = _said(reply), reply.file
@@ -355,6 +358,7 @@ class FileDesk:
         """Read the outline of a file that is open here. Only Daimon enforces this permission."""
         where, file = self._where(driver, target), arguments.get("file")
         if not isinstance(file, str):
+            note("refused", "file_not_open")
             raise ChangeRefused(NOT_OPEN)
 
         async def step(db: AsyncSession, _decision: PersonalDecision) -> None:
@@ -363,6 +367,7 @@ class FileDesk:
             )
             if not isinstance(found, Permission):
                 raise _Closed(found)
+            _note_sitting(found.id)
 
         try:
             decision = await self._admit(driver, token, target, tool, arguments, "file", step)
@@ -388,6 +393,7 @@ class FileDesk:
             ).encode()
             exact = prepare_edit_arguments(where.server, tool, raw)
         except (ValueError, RecursionError) as wrong:
+            note("refused", "invalid")
             raise ChangeRefused(edit_words(wrong)) from None
         async with self._sessions.begin() as db:
             found = await store.usable(
@@ -395,6 +401,7 @@ class FileDesk:
             )
         if not isinstance(found, Permission):
             raise await self._ended(where, found)
+        _note_sitting(found.id)
         recorded: list[store.Attempt] = []
 
         async def step(db: AsyncSession, _decision: PersonalDecision) -> None:
@@ -459,6 +466,7 @@ class FileDesk:
 
     async def _ended(self, where: Conversation, why: store.Closed) -> ChangeRefused:
         """Why the file is not open, in the same words for a read and an edit."""
+        note("refused", "file_not_open")
         if why == "changed":
             await self._gone(where, "agent_changed")
         return ChangeRefused(NOT_OPEN if why == "none" else EDIT_REFUSED[why])
@@ -492,6 +500,7 @@ class FileDesk:
                 file_use=use,
             )
         except PersonalRefused as refused:
+            note_refused(refused)
             if refused.reason in ("connection", "membership") and isinstance(
                 entrance, AgentChatDriver
             ):
@@ -501,6 +510,11 @@ class FileDesk:
             if refused.reason == "tool":
                 raise ChangeRefused(f"{NOTHING} You can't use this tool here.") from None
             raise ChangeRefused(f"{NOTHING} {refusal_answer(refused.reason)[1]}") from None
+
+
+def _note_sitting(permission: uuid.UUID) -> None:
+    if (call := open_call()) is not None:
+        call.sitting_id = permission
 
 
 def _words(said: tuple[bool, str] | None) -> str:

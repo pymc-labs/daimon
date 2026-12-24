@@ -4072,6 +4072,14 @@ class RetentionSettings(BaseModel):
         ge=0,
         description="Days to keep a channel's last known name after it was last seen.",
     )
+    company_data_calls_days: int = Field(
+        default=90,
+        ge=0,
+        description=(
+            "Days to keep the record of calls to company-data servers: who called which tool, "
+            "where, and how it ended."
+        ),
+    )
     archived_tenants_days: int = Field(
         default=30,
         ge=0,

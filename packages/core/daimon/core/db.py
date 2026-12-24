@@ -45,6 +45,7 @@ _ROLE_TIMEOUTS: dict[DatabaseRole, dict[str, str]] = {
         "statement_timeout": "0",
     },
 }
+_WRITER_TIMEOUTS = {"lock_timeout": "2000", "statement_timeout": "10000"}
 _APP_TIMEOUT_POLICY = "daimon_app_timeout_policy"
 
 
@@ -89,6 +90,26 @@ async def allow_provider_transaction_idle(session: AsyncSession) -> None:
             FROM pg_settings
             WHERE name = 'idle_in_transaction_session_timeout' AND source = 'client'
         """)
+    )
+
+
+def build_writer_engine(url: str, *, apply_role_timeouts: bool = False) -> AsyncEngine:
+    """One connection for a background writer, so it never takes one from a request.
+
+    Each statement commits by itself: a writer whose network stops holds no row lock. The server
+    ends a statement that waits, so nothing waits behind it either.
+    """
+    return create_async_engine(
+        url,
+        pool_size=1,
+        max_overflow=0,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        hide_parameters=True,
+        isolation_level="AUTOCOMMIT",
+        connect_args={
+            "server_settings": (_KEEPALIVES if apply_role_timeouts else {}) | _WRITER_TIMEOUTS
+        },
     )
 
 

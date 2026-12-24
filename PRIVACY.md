@@ -40,6 +40,11 @@ organisation a Teams deployment serves), Daimon stores:
 - **Security audit.** Tool names, outcomes, reason codes, timestamps and
   tenant, account, platform-user and agent identifiers. Arguments, messages,
   credentials and response bodies are excluded.
+- **Calls to company data.** For each call to a signed company-data server: the
+  time, the tool, the account, agent and routine identifiers, whether it came
+  from a room, a private chat or your own app, how it ended and how long it
+  took. Arguments, answers, file names and room names are excluded. Deleting
+  your account removes your identifier from these rows.
 - **Failure records.** When an answer, direct message, routine, delivery, watch
   or follow-up fails: the kind of failure, a short reason code, the time, and
   the agent, routine, channel and account identifiers. Messages, tool
@@ -100,6 +105,7 @@ workspace retired.
 | Thread mappings, turn outcomes, the shared journal, private chat context, web threads, and agent chat conversations with their charts | 365 days after last activity | [Conversation history kept](docs/features.md#conversation-history-kept) |
 | Gemini conversation history | 30 days after last activity | [`DAIMON_GEMINI__RECORDS_RETENTION_DAYS`](docs/configuration.md#daimon_gemini__records_retention_days) |
 | Monitored conversations | 90 days | [`DAIMON_MONITORING__RETENTION_DAYS`](docs/configuration.md#daimon_monitoring__retention_days) |
+| Calls to company data | 90 days | [`DAIMON_RETENTION__COMPANY_DATA_CALLS_DAYS`](docs/configuration.md#daimon_retention__company_data_calls_days) |
 | Failure records | 30 days | [`DAIMON_OPS_EVENTS__RETENTION_DAYS`](docs/configuration.md#daimon_ops_events__retention_days) |
 | Deleted web threads | 30 days | [`DAIMON_RETENTION__DELETED_THREADS_DAYS`](docs/configuration.md#daimon_retention__deleted_threads_days) |
 | Finished task requests | 30 days | [`DAIMON_RETENTION__TASK_CONTINUATIONS_DAYS`](docs/configuration.md#daimon_retention__task_continuations_days) |

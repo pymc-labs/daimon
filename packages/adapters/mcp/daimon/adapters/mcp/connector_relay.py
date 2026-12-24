@@ -13,7 +13,7 @@ import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal, cast
@@ -43,6 +43,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_WRITE_NEEDS_PERSON,
 )
+from daimon.core.company_data_calls import CallLog, OpenCall, called_tool, note, open_call
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -340,6 +341,7 @@ def _hosted_refusal(
     # A fail-closed answer is already a normal MCP result, so the hosted
     # failure wrapper leaves it alone and does not report a connector error.
     log_hosted_refusal(key, method, reason)
+    note("refused", reason)
     return _hosted_result(request_id, method, text)
 
 
@@ -390,12 +392,14 @@ class ConnectorRelay:
         world: FakeWorld | None = None,
         signed_door: SignedDoor | None = None,
         load_hosted_agent: LoadHostedAgent | None = None,
+        calls: CallLog | None = None,
     ) -> None:
         self._auth, self._settings, self._sessionmaker = auth, settings, sessionmaker
         self._public_url = public_url
         self._route_prefix = urlsplit(public_url).path.rstrip("/") + RELAY_PATH
         self._load, self._token_for, self._post_card = load_connectors, token_for, post_card
         self._load_hosted_agent = load_hosted_agent
+        self._calls = calls
         self._open, self._clock, self._monotonic = open_session, clock, monotonic
         self._tools = tools or ToolsCache(clock=monotonic)
         self._world, self._signed_door = world, signed_door
@@ -498,9 +502,53 @@ class ConnectorRelay:
         pending = self._handle_message(
             key, claims, turn, credential, message, raw_body, declared, relay_off, progress
         )
-        if not hosted_request:
-            return await pending
-        return await self._hosted_answer(key, claims, turn, message, pending, progress)
+        who = turn or _chat_turn(claims)
+        with self._recorded(key, who, claims, message) if declared else nullcontext():
+            response = await (
+                self._hosted_answer(key, claims, turn, message, pending, progress)
+                if hosted_request
+                else pending
+            )
+            if (call := open_call()) is not None and call.outcome is None:
+                note("refused", "not_served")
+        return response
+
+    def _recorded(
+        self,
+        key: str,
+        who: RelayTurn | None,
+        claims: Mapping[str, object],
+        message: Mapping[str, JsonValue],
+    ) -> AbstractContextManager[object]:
+        """Record a tool call to a declared receiver, whatever becomes of it."""
+        if (
+            self._calls is None
+            or who is None
+            or message["method"] != "tools/call"
+            or "id" not in message
+            or is_eval_tenant(who.tenant_id)
+        ):
+            return nullcontext()
+        params = message.get("params")
+        server, tool = called_tool(
+            self._settings.mcp_identity.doors,
+            key,
+            params.get("name") if isinstance(params, dict) else None,
+        )
+        routine, kind = _uuid(claims.get("routine_id")), claims.get(SESSION_KIND_CLAIM)
+        return self._calls.call(
+            OpenCall(
+                tenant_id=who.tenant_id,
+                account_id=who.requester,
+                agent_id=who.agent_id,
+                server=server,
+                tool=tool,
+                place=kind if kind in ("private", "room") else None,
+                entry="routine" if routine else "workflow" if who.workflow_run_id else "chat",
+                routine_id=routine,
+                platform=who.platform,
+            )
+        )
 
     async def _hosted_answer(
         self,
@@ -575,6 +623,7 @@ class ConnectorRelay:
                 rpc_error_code=rpc_code if isinstance(rpc_code, int) else None,
                 reason=reason,
             )
+        note("failed", reason)
         if turn is not None:
             self._report(turn, code, key, reason)
         else:
@@ -728,6 +777,8 @@ class ConnectorRelay:
         if origin is None or connector is None:
             return Response(status_code=403 if origin is None else 404)
         assert turn is not None
+        if (call := open_call()) is not None:
+            call.counted = False  # The agent's own connector of the same name takes it.
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
         if origin_place(origin) == "channel" and identity_relay_urls(
@@ -839,6 +890,7 @@ class ConnectorRelay:
                 if self._calls_declared_write(
                     key, message, claims, room_only=credential.routine_execution is None
                 ) and (self._signed_door is None or not may_send_write(credential)):
+                    note("refused", "needs_person")
                     params = message.get("params")
                     tool = params.get("name") if isinstance(params, dict) else None
                     if (
@@ -855,6 +907,7 @@ class ConnectorRelay:
                         SessionRequest(credential, *served, message, raw_body)
                     )
             if method == "tools/call":
+                note("refused", "other_workspace")
                 return receiver_tool_error(request_id, REFUSED_TEXT)
         if method == "tools/list":
             return _reply(request_id, {"tools": []})
@@ -1233,6 +1286,7 @@ def build_connector_relay(
     public_url: str,
     *,
     signed_door: SignedDoor | None = None,
+    calls: CallLog | None = None,
 ) -> ConnectorRelay:
     """The relay over this server's runtime: the agent's source spec, R1 tokens, own cards."""
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -1327,4 +1381,5 @@ def build_connector_relay(
         world=runtime.eval_world,
         signed_door=signed_door,
         load_hosted_agent=load_hosted_agent,
+        calls=calls,
     )

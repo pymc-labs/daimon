@@ -3024,6 +3024,52 @@ class CompanyDataChange(Base):
     data: Mapped[str | None]
 
 
+class CompanyDataCall(Base):
+    """One call to a company-data server: who, which tool, where and how it ended.
+
+    Ids, fixed words and times only: no argument, answer, file or room name. A tool nobody
+    declared is `other`. `sitting_id` groups the edits made under one permission for a file and
+    points at nothing. A confirmed change from a person's own app has that change's id. Deleting
+    an account keeps the row and clears `account_id`.
+    """
+
+    __tablename__ = "company_data_calls"
+    __table_args__ = (
+        CheckConstraint(
+            "outcome IN ('answered','tool_error','refused','failed','unknown')",
+            name="ck_company_data_calls_outcome",
+        ),
+        CheckConstraint(
+            "entry IN ('chat','routine','workflow','coding_tool')",
+            name="ck_company_data_calls_entry",
+        ),
+        CheckConstraint("place IN ('room','private','app')", name="ck_company_data_calls_place"),
+        # One tool over time, and which tools a workspace never calls.
+        Index("ix_company_data_calls_tool", "tenant_id", "tool", "at"),
+        # Everything a workspace did in a time window.
+        Index("ix_company_data_calls_time", "tenant_id", "at"),
+        # A person's calls in time order, and the account's deletion.
+        Index("ix_company_data_calls_account", "account_id", "at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    at: Mapped[datetime]
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountSetNull]
+    agent_id: Mapped[uuid.UUID | None]
+    server: Mapped[str]
+    tool: Mapped[str]
+    place: Mapped[str | None]
+    entry: Mapped[str]
+    routine_id: Mapped[uuid.UUID | None]
+    platform: Mapped[str]
+    outcome: Mapped[str]
+    reason: Mapped[str | None]
+    sitting_id: Mapped[uuid.UUID | None]
+    ms: Mapped[int | None]
+    server_ms: Mapped[int | None]
+
+
 class HubOAuthKv(Base):
     """Backing table for the hub login proxies' key-value store.
 

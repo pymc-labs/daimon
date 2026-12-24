@@ -28,6 +28,7 @@ from daimon.core.ops_events_sweep import sweep_ops_events
 from daimon.core.stores import (
     agent_chat_conversations,
     agent_posts,
+    company_data_calls,
     delivered_files,
     door_offers,
     erasure_work,
@@ -276,6 +277,22 @@ async def _archived_tenants(
         raise Incomplete(f"{failed} tenants failed")
 
 
+async def _company_data_calls(
+    sm: async_sessionmaker[AsyncSession], days: int, now: datetime
+) -> None:
+    total = 0
+    while True:
+        async with sm.begin() as session:
+            removed = await company_data_calls.prune_calls(
+                session, before=now - timedelta(days=days)
+            )
+        total += removed
+        if removed < company_data_calls.PRUNE_BATCH:
+            break
+    if total:
+        log.info("company_data_calls.deleted", count=total, days=days)
+
+
 async def _uploads(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
     removed = await _drain(
         sm, file_uploads.delete_stale_unowned_uploads, created_before=now - UNOWNED_UPLOAD_LIFETIME
@@ -359,6 +376,9 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
     ) -> None:
         await _archived_tenants(sm, settings, keep.archived_tenants_days, now)
 
+    async def calls(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
+        await _company_data_calls(sm, keep.company_data_calls_days, now)
+
     async def uploads(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await _uploads(sm, now)
 
@@ -386,6 +406,7 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
         ("security_audit", keep.security_audit_days, security, RERUN_EVERY),
         *((name, days, _aged_rule(name, days, step), RERUN_EVERY) for name, days, step in aged),
         ("conversations", 1, _conversations, RERUN_EVERY),
+        ("company_data_calls", keep.company_data_calls_days, calls, RERUN_EVERY),
         ("file_uploads", 1, uploads, RERUN_EVERY),
         ("web_logins", 1, logins, RERUN_EVERY),
         ("agent_chat_bundles", 1, chat_bundles, HOURLY),
