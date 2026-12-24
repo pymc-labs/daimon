@@ -1545,6 +1545,7 @@ async def create_session(
                     agent_id=agent.id,
                     skill_id=unresolved[0],
                     version=unresolved[1],
+                    causes=backend_refusal_causes(error),
                 )
                 raise skill_unavailable(
                     skill_id=unresolved[0],
