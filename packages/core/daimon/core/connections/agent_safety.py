@@ -37,11 +37,14 @@ from daimon.core.connections.model import Actor, Offered, Reach, Refused
 from daimon.core.connections.words import USES
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
+    WILDCARD_TOOL,
+    ResolvedAgentToolRule,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
     ToolVerdict,
     decide_tool_call,
+    stricter_agent_tool_rule,
 )
 from daimon.core.turn.approvals import (
     ConnectionCardFor,
@@ -85,20 +88,22 @@ async def safety_of(
     *,
     reads: bool,
 ) -> ToolVerdict:
-    """What `inner_verdict` finds for one call, with its reason."""
+    """What `inner_verdict` finds for one call, with its reason. The agent's rule for the tool
+    and for `<name>/*` counts whatever the two switches say: with them off, only an "ask" or a
+    "deny" does, and the stricter of the rule and tool safety's own answer wins."""
     place = turn.place
-    rule, unread = await rule_for(
-        policy,
-        call,
-        agent_rule_lookup(
-            sessions,
-            tenant_id=place.tenant_id,
-            agent_id=turn.agent_id,
-            server_urls={reach.handle: reach.connection.url},
-            channel_id=channel_for_tool_rules(
-                platform=place.platform, channel_id=place.room_id, private_dm_id=None
-            ),
+    lookup = agent_rule_lookup(
+        sessions,
+        tenant_id=place.tenant_id,
+        agent_id=turn.agent_id,
+        server_urls={reach.handle: reach.connection.url},
+        channel_id=channel_for_tool_rules(
+            platform=place.platform, channel_id=place.room_id, private_dm_id=None
         ),
+    )
+    rule, unread = await rule_for(policy, call, lookup, always=True)
+    every, every_unread = await rule_for(
+        policy, call.model_copy(update={"tool_name": WILDCARD_TOOL}), lookup, always=True
     )
     decided = decide_tool_call(
         policy,
@@ -107,7 +112,24 @@ async def safety_of(
         agent_rule=rule,
         annotations=ToolAnnotations(read_only_hint=reads),
     )
-    return read_error_verdict(decided, attended=place.attended) if unread else decided
+    if unread or every_unread:
+        return read_error_verdict(decided, attended=place.attended)
+    return _tightened(decided, stricter_agent_tool_rule(rule, every), attended=place.attended)
+
+
+def _tightened(
+    decided: ToolVerdict, rule: ResolvedAgentToolRule | None, *, attended: bool
+) -> ToolVerdict:
+    """`decided`, or what an "ask" or "deny" rule makes of it; a stored "allow" never loosens."""
+    if rule is None or decided.outcome == "deny":
+        return decided
+    if rule.rule == "deny":
+        return ToolVerdict(outcome="deny", effect=decided.effect, reason="agent_rule_deny")
+    if rule.rule == "ask" and decided.outcome == "allow":
+        return ToolVerdict(
+            outcome="ask" if attended else "deny", effect=decided.effect, reason="agent_rule_ask"
+        )
+    return decided
 
 
 async def connection_card(
