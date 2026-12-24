@@ -59,7 +59,7 @@ Until a connection is shared, only the person who added it can use it.
 
 ## Share a connection
 
-The person who added a connection, or an admin, shares it with named people, a Space (on Discord) or everyone. On Teams, name a person as Teams shows them or by work email. An admin approves each share, and an admin's own share applies at once.
+The person who added a connection, or an admin, shares it with named people, a Space (on Discord) or everyone. On Teams, use the person's full name or work email. An admin approves each share, and an admin's own share applies at once.
 
 Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them.
 
