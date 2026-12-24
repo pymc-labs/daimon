@@ -58,7 +58,6 @@
           },
           "personal_memory": false,
           "platform": "discord",
-          "room_routine": null,
           "routine_destination": "none",
           "routine_id": "00000000-0000-0000-0000-000000000003",
           "runs_as_user": "u1",
@@ -75,6 +74,7 @@
             "unattended_writes": []
           },
           "trigger_message": "trigger",
+          "unattended_room": null,
           "usage_record_factory": {
             "bindings": {
               "agent_id": "<id:1>",
