@@ -56,6 +56,7 @@ from daimon.core.agent_pins import (
 from daimon.core.connections.connect_card import CONNECT_KINDS
 from daimon.core.credential_requests import (
     CredentialRequestKind,
+    read_button_value,
 )
 from daimon.core.credential_submit import begin_oauth_submit
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
@@ -230,7 +231,8 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
     message_ts = str(container.get("message_ts") or "")
     trigger_id = str(payload.get("trigger_id") or "")
     actions: list[dict[str, Any]] = payload.get("actions") or []
-    token = str(actions[0].get("value") or "") if actions else ""
+    value = str(actions[0].get("value") or "") if actions else ""
+    token, choice = read_button_value(value)
 
     if not (team_id and user_id and channel_id and message_ts and trigger_id and token):
         return
@@ -295,6 +297,7 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
             channel_id=channel_id,
             message_ts=message_ts,
             trigger_id=trigger_id,
+            choice=choice,
         )
         return
 

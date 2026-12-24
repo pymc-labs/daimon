@@ -1625,7 +1625,7 @@ class SlackApp:
             from daimon.adapters.slack.agent_setup.github_requests import handle_action
 
             self._spawn(handle_action(self.runtime, payload))
-        elif action_id == SLACK_CREDENTIAL_ACTION_ID:
+        elif action_id.partition(":")[0] == SLACK_CREDENTIAL_ACTION_ID:
             self._spawn(handle_credential_request_click(self.runtime, payload))
         elif action_id == ACTION_UPDATE:
             self._spawn(handle_github_update_click(self.runtime, payload))

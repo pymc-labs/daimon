@@ -3,6 +3,7 @@ pressed, and what comes back is drawn. A key or a sign-in link reaches nobody el
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from dataclasses import dataclass, replace
@@ -28,14 +29,20 @@ from daimon.core.config import CryptoSettings, McpIdentitySettings
 from daimon.core.connections import connect, requests
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
+from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
-from daimon.core.credential_requests import CredentialRequestKind, mint_request_token
+from daimon.core.credential_requests import (
+    CredentialRequestKind,
+    build_button_value,
+    mint_request_token,
+)
 from daimon.core.github_credentials import build_multifernet, decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.posted_controls import ALREADY_USED_MESSAGE, WRONG_REQUESTER_MESSAGE
+from daimon.core.posted_controls import WRONG_REQUESTER_MESSAGE, card_for_request
+from daimon.core.posted_controls.slack_blocks import build_card_blocks
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners
 from daimon.core.stores import connection_requests as queue
@@ -51,11 +58,11 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.testing.connect_contract import CONTRACT, Card, Places, Told, Who
 from daimon.testing.connection_server import (
     KEY,
     URL,
     ConnectionServer,
-    Wants,
     finish_sign_in,
     public_address,
     ready_turns,
@@ -111,7 +118,7 @@ class Scene:
     tenant_id: uuid.UUID
     accounts: dict[str, uuid.UUID]
 
-    def click(self, user: str, row: CredentialRequestRow, *, ts: str = _CARD_TS) -> dict[str, Any]:
+    def click(self, user: str, action: dict[str, Any], *, ts: str = _CARD_TS) -> dict[str, Any]:
         return {
             "type": "block_actions",
             "team": {"id": _TEAM},
@@ -120,7 +127,7 @@ class Scene:
             "container": {"message_ts": ts},
             "message": {"ts": ts},
             "trigger_id": "TRIGGER_TEST",
-            "actions": [{"action_id": "credential_request", "value": row.token}],
+            "actions": [action],
         }
 
     async def post(
@@ -160,19 +167,24 @@ class Scene:
             Actor(person, admin=user == ADMIN),
             url=URL,
             name=None,
-            conversation=None,
+            here=Here(),
         )
         assert isinstance(found, Proposed), found
         return await self.post(user, found)
 
-    async def press(self, user: str, row: CredentialRequestRow) -> None:
-        await handle_credential_request_click(self.runtime, self.click(user, row))
+    async def press(self, user: str, row: CredentialRequestRow, choice: str | None = None) -> None:
+        choice = "me" if choice is None and row.connection_id is None else choice
+        action = {
+            "action_id": "credential_request", "value": build_button_value(row.token, choice),
+        }  # fmt: skip
+        await handle_credential_request_click(self.runtime, self.click(user, action))
 
     async def enter(self, user: str, row: CredentialRequestRow, key: str = KEY) -> None:
         """The key form, sent."""
         await run_connect_submission(
             self.runtime, team_id=_TEAM, user_id=user, channel_id=_CHANNEL,
-            message_ts=_CARD_TS, token=row.token, value=key,
+            message_ts=_CARD_TS, value=key,
+            token=build_button_value(row.token, "me" if row.connection_id is None else None),
         )  # fmt: skip
 
     def private(self) -> str:
@@ -240,10 +252,11 @@ class Scene:
 
 @pytest.fixture
 async def scene(
-    db_session_factory: async_sessionmaker[AsyncSession], fake_slack_web_client: FakeSlackWebClient
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: FakeSlackWebClient,
 ) -> Scene:
     _admins_only(fake_slack_web_client.mock)
-    sessions, server, state = db_session_factory, ConnectionServer(), FakeMAState()
+    sessions, server, state = committing_sessionmaker, ConnectionServer(), FakeMAState()
     key = Fernet.generate_key().decode()
     fernet = build_multifernet((key,))
     settings = make_settings().model_copy(update={"crypto": CryptoSettings(keys=(SecretStr(key),))})
@@ -307,29 +320,6 @@ async def scene(
     return Scene(runtime, deps, server, fake_slack_web_client, tenant.id, accounts)
 
 
-@pytest.mark.parametrize("wants", ["none", "key", "person"])
-@pytest.mark.parametrize("who", [ADMIN, OWNER, MEMBER])
-async def test_one_card_ends_in_the_agent_going_on(scene: Scene, who: str, wants: Wants) -> None:
-    """Each row of who asks and what the server wants, from the card to the work that waited."""
-    scene.server.wants = wants
-    row = await scene.card(who)
-    await scene.press(who, row)
-    if wants == "key":
-        assert len(scene.forms()) == 1 and not scene.private(), "the key form opens at once"
-        await scene.enter(who, row)
-    elif wants == "person":
-        assert not scene.forms()
-        link = next(link for link in self_links(scene) if link.startswith(_ROOT))
-        assert link not in scene.card_now(), "the card everyone sees never holds the link"
-        assert (await finish_sign_in(scene.deps, link)).kind == "done"
-    if wants != "person":
-        assert scene.private() == "" and scene.card_now(), "the card itself says it"
-
-    words = [(scene.accounts[who], _THREAD, _WORK)]
-    assert await scene.goes_on() == words, "once, as the asker, in their thread"
-    assert await scene.open_requests() == [] == await scene.admin_cards(), "it is theirs alone"
-
-
 def self_links(scene: Scene) -> list[str]:
     """Every url a button in a private notice carried."""
     posts = scene.slack.mock.requests.get(("POST", _EPHEMERAL_URL), [])
@@ -342,6 +332,85 @@ def self_links(scene: Scene) -> list[str]:
     ]
 
 
+@dataclass
+class _Chat:
+    """The scene as the shared contract sees it: a thread both people read."""
+
+    scene: Scene
+    platform = "slack"
+
+    @property
+    def deps(self) -> CallDeps:
+        return self.scene.deps
+
+    @property
+    def server(self) -> ConnectionServer:
+        return self.scene.server
+
+    def person(self, who: Who) -> Person:
+        user = ADMIN if who == "admin" else MEMBER
+        return Person(self.scene.tenant_id, self.scene.accounts[user], "slack", user, _TEAM)
+
+    def places(self) -> Places:
+        return {
+            "channel_id": _CHANNEL, "parent_channel_id": _CHANNEL, "origin_thread_id": _THREAD,
+            "posted_message_id": _CARD_TS,
+        }  # fmt: skip
+
+    @staticmethod
+    def _posted(row: CredentialRequestRow) -> list[dict[str, Any]]:
+        return build_card_blocks(card_for_request(row, state="requested"), token=row.token)
+
+    async def card(self, row: CredentialRequestRow) -> Card:
+        updates = _chat_updates(self.scene.slack)
+        blocks = updates[-1]["blocks"] if updates else self._posted(row)
+        return Card(
+            "\n".join(
+                part["text"]
+                for block in blocks
+                for part in (block.get("text"), *block.get("elements", []))
+                if part and part["type"] == "mrkdwn"
+            ),
+            tuple(button["text"]["text"] for button in _buttons(blocks)),
+        )
+
+    async def press(
+        self, who: Who, row: CredentialRequestRow, label: str, key: str | None = None
+    ) -> Told:
+        scene, user = self.scene, ADMIN if who == "admin" else MEMBER
+        before, asked = len(scene.private()), len(scene.forms())
+        links = set(self_links(scene))
+        # The card as posted: an old copy of it on somebody's screen may be pressed too.
+        [action] = [b for b in _buttons(self._posted(row)) if b["text"]["text"] == label]
+        await handle_credential_request_click(scene.runtime, scene.click(user, action))
+        if key is not None and len(scene.forms()) > asked:
+            form = scene.forms()[-1].kwargs["json"]["view"]
+            await run_connect_submission(
+                scene.runtime, team_id=_TEAM, user_id=user, value=key,
+                **json.loads(form["private_metadata"]),
+            )  # fmt: skip
+        link = next((n for n in self_links(scene) if n not in links), None)
+        return Told("" if link else scene.private()[before:].strip(), link)
+
+
+def _buttons(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = (block["elements"] for block in blocks if block["type"] == "actions")
+    return [button for row in rows for button in row]
+
+
+@pytest.mark.parametrize("rule", CONTRACT, ids=lambda rule: rule.__name__)
+async def test_the_card_does_what_it_does_in_every_chat(scene: Scene, rule: Any) -> None:
+    await rule(_Chat(scene))
+
+
+async def test_the_buttons_of_a_card_route_to_one_handler_by_ids_of_their_own(
+    scene: Scene,
+) -> None:
+    row = await scene.card(OWNER)
+    ids = [b["action_id"] for b in _buttons(_Chat(scene)._posted(row))]
+    assert len(set(ids)) == 3 and {i.partition(":")[0] for i in ids} == {"credential_request"}
+
+
 async def test_the_key_form_is_the_connect_form_of_this_card(scene: Scene) -> None:
     scene.server.wants = "key"
     row = await scene.card(OWNER)
@@ -349,7 +418,7 @@ async def test_the_key_form_is_the_connect_form_of_this_card(scene: Scene) -> No
     [opened] = scene.forms()
     view = opened.kwargs["json"]["view"]
     expected = build_credential_modal(
-        kind="connect", token=row.token, channel_id=_CHANNEL, message_ts=_CARD_TS,
+        kind="connect", token=f"{row.token}:me", channel_id=_CHANNEL, message_ts=_CARD_TS,
         target=row.target, agent_name="helper",
     )  # fmt: skip
     assert view == expected and view["callback_id"] == "credential_request__connect"
@@ -390,21 +459,13 @@ async def test_a_press_from_another_conversation_is_no_longer_valid(scene: Scene
     scene.clear()
     await run_connect_submission(
         scene.runtime, team_id=_TEAM, user_id=OWNER, channel_id="C_ELSEWHERE",
-        message_ts=_CARD_TS, token=row.token, value=KEY,
+        message_ts=_CARD_TS, token=f"{row.token}:me", value=KEY,
     )  # fmt: skip
     assert scene.private() and await scene.connection() is None and not await scene.used(row)
     await press_connection_card(
         scene.runtime, scene.slack.client, row=row, team_id=_TEAM, user_id=OWNER,
-        channel_id="C_ELSEWHERE", message_ts=_CARD_TS, trigger_id="T",
+        channel_id="C_ELSEWHERE", message_ts=_CARD_TS, trigger_id="T", choice="me",
     )  # fmt: skip
-
-
-async def test_a_second_press_says_the_card_was_used(scene: Scene) -> None:
-    row = await scene.card(OWNER)
-    await scene.press(OWNER, row)
-    scene.clear()
-    await scene.press(OWNER, row)
-    assert ALREADY_USED_MESSAGE in scene.private()
 
 
 async def test_a_requester_who_no_longer_manages_the_connection_is_refused(scene: Scene) -> None:
@@ -438,9 +499,7 @@ async def test_a_later_person_signs_in_once(scene: Scene) -> None:
             state="approved", requested_by=scene.accounts[ADMIN],
         )  # fmt: skip
     person = Person(scene.tenant_id, scene.accounts[MEMBER], "slack", MEMBER, _TEAM)
-    card = await connect.sign_in_card(
-        scene.deps, Actor(person, admin=False), conn, conversation=None
-    )
+    card = await connect.sign_in_card(scene.deps, Actor(person, admin=False), conn, here=Here())
     assert isinstance(card, Proposed)
     row = await scene.post(MEMBER, card, card.kind)
     await scene.press(MEMBER, row)

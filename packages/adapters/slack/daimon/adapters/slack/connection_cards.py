@@ -25,6 +25,7 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.model import Actor, Person, Refused
+from daimon.core.credential_requests import build_button_value, read_button_value
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
@@ -107,6 +108,7 @@ async def answer(
     user_id: str,
     channel_id: str,
     message_ts: str,
+    choice: str | None,
     key: str | None = None,
 ) -> None:
     """Press a connection's card as `user_id`, and show the presser the answer. The click was
@@ -128,7 +130,7 @@ async def answer(
         actor = await _presser(
             runtime, client, tenant_id=row.tenant_id, team_id=team_id, user=user_id
         )
-        step = await connect.press(deps, actor, row.token, key=key)
+        step = await connect.press(deps, actor, row.token, choice=choice, key=key)
     except Exception as err:
         # Boundary: class name only, as the exception may carry the submitted key.
         log.warning("connection_cards.press_failed", err_type=type(err).__name__)
@@ -157,15 +159,16 @@ async def press_connection_card(
     channel_id: str,
     message_ts: str,
     trigger_id: str,
+    choice: str | None,
 ) -> None:
     """The press on a connection's card, once its requester and expiry are checked: the key form
-    where the card asks for one, else the press."""
-    if connect.wants_key(row):
+    where the card asks for one, which keeps the button's `choice`, else the press."""
+    if connect.wants_key(row, choice):
         await client.views_open(  # pyright: ignore[reportUnknownMemberType]
             trigger_id=trigger_id,
             view=build_credential_modal(
                 kind="connect",
-                token=row.token,
+                token=build_button_value(row.token, choice),
                 channel_id=channel_id,
                 message_ts=message_ts,
                 target=row.target,
@@ -175,7 +178,7 @@ async def press_connection_card(
         return
     await answer(
         runtime, client, row, team_id=team_id, user_id=user_id,
-        channel_id=channel_id, message_ts=message_ts,
+        channel_id=channel_id, message_ts=message_ts, choice=choice,
     )  # fmt: skip
 
 
@@ -189,7 +192,9 @@ async def run_connect_submission(
     token: str,
     value: str,
 ) -> None:
-    """The key form's submit, after the ack closed it: the press again, with the key typed."""
+    """The key form's submit, after the ack closed it: the press again, with the key typed.
+    `token` is what the pressed button held, its choice too."""
+    token, choice = read_button_value(token)
     client = await resolve_web_client(runtime, team_id=team_id)
     if client is None:
         return
@@ -206,7 +211,7 @@ async def run_connect_submission(
         return
     await answer(
         runtime, client, row, team_id=team_id, user_id=user_id,
-        channel_id=channel_id, message_ts=message_ts, key=value,
+        channel_id=channel_id, message_ts=message_ts, choice=choice, key=value,
     )  # fmt: skip
 
 
