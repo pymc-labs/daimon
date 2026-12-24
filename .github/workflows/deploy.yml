@@ -259,13 +259,29 @@ jobs:
           # A previous attempt may have passed the gates and published some or
           # all of this commit's tags. Use those exact manifests on a rerun.
           reuse_staging_tag() {
-            local package="$1" tag_ref="$2" tag current
+            local package="$1" tag_ref="$2" tag current error
             REUSED_REF=""
             tag="${tag_ref##*:}"
+            error="$RUNNER_TEMP/staging-tag.err"
             if ! current="$(gcloud artifacts tags list --package="$package" --repository="$REPO" \
               --location="$REGION" --project="$PROJECT_ID" \
               --filter="name=\"projects/$PROJECT_ID/locations/$REGION/repositories/$REPO/packages/$package/tags/$tag\"" \
-              --limit=1 --format='value(version)')"; then
+              --limit=1 --format='value(version)' 2>"$error")"; then
+              # Artifact Registry returns 404 when the package has never been pushed.
+              # Confirm the repository exists before treating that as a missing tag.
+              if grep -Fq "/projects/$PROJECT_ID/locations/$REGION/repositories/$REPO/packages/$package/tags" "$error" \
+                && grep -Fq '"code": 404' "$error" \
+                && grep -Fq '"message": "Requested entity was not found."' "$error" \
+                && grep -Fq '"status": "NOT_FOUND"' "$error"; then
+                if gcloud artifacts repositories describe "$REPO" --location="$REGION" \
+                  --project="$PROJECT_ID" --format='value(name)' >/dev/null \
+                  2>"$RUNNER_TEMP/staging-repository.err"; then
+                  return 0
+                fi
+                cat "$RUNNER_TEMP/staging-repository.err" >&2
+                return 1
+              fi
+              cat "$error" >&2
               echo "Could not inspect canonical tag for $package" >&2
               return 1
             fi
@@ -313,7 +329,7 @@ jobs:
               echo "Prebuilt digests need the selective main CI path" >&2
               exit 1
             fi
-            # A run tag, never the SHA tag: these builds pass no gate before they push.
+            # Any build uses a run tag; only the post-gate step writes SHA tags.
             echo "prebuilt=false" >> "$GITHUB_OUTPUT"
             select_manual_image() {
               local name="$1" package="$2" tag_ref="$3"
@@ -394,9 +410,9 @@ jobs:
           scripts/ci/iap-ssh-key.sh run "$IAP_SSH_STATE" 180 "$REPO_NAME" "$ZONE" \
             >"$IAP_SSH_STATE/launcher.log" 2>&1 < /dev/null &
 
-      # Manual staging deploys and rebuild promotes still build from the pinned SHA.
-      # Main CI passes the images it built and reuses the deployed ones that did
-      # not change, so it builds here only an image neither covers. No provenance
+      # Manual staging deploys reuse tested tags, building any missing images from
+      # the pinned SHA. Rebuild promotes build from that SHA. Main CI selects
+      # missing tags from candidates, deployed images or builds. No provenance
       # or SBOM attestations: they would turn the push into an image index, while
       # existing consumers expect a plain image manifest.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
