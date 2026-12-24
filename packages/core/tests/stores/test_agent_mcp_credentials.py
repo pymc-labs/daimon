@@ -763,7 +763,7 @@ async def test_a_token_deleted_before_the_mirror_takes_the_lock_is_not_written_b
     """The detach deletes the stored token, then each vault copy under the vault lock.
 
     A mirror that read the token before the delete must read again under that
-    lock, or it writes the deleted token back (`forget_mirrored_mcp_token`).
+    lock, or it writes the deleted token back.
     """
     from contextlib import asynccontextmanager
 
@@ -876,8 +876,7 @@ def test_every_mirror_reads_the_tokens_under_the_vault_lock() -> None:
     """Rule contract: a copy of the agent's stored tokens or a person's grants into
     a vault reads them under the vault lock, through `mirror_stored_credentials`.
 
-    `forget_mirrored_mcp_token` clears each copy under that lock after the
-    stored token is deleted, so a writer that read the tokens first writes a
+    A deleted token's copies are cleared under that lock, so a writer that read the tokens first writes a
     removed token back. Found in `create_session` and both shared-vault paths
     after `sync_agent_mcp_credentials` alone was fixed.
     """

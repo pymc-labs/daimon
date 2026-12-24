@@ -499,8 +499,7 @@ async def test_ensure_agent_mcp_vault_rebind_preserves_external_mcp_credentials(
 
     The per-agent vault holds the daimon-mcp credential AND any external
     MCP credentials added separately (GitHub Copilot via
-    add_github_copilot_credential, plus user-added MCPs via
-    add_external_mcp_credential). When daimon's public_url changes across
+    add_github_copilot_credential, plus a person's own servers). When daimon's public_url changes across
     deploys, NO credentials are deleted — we just create a fresh credential
     at the new URL. The prior daimon-mcp credential is left as an inert orphan;
     user-added external creds are left strictly alone.
@@ -622,9 +621,6 @@ async def test_ensure_agent_mcp_vault_oauth_callback_path_mints_claimless_jwt(
     claims = pyjwt.decode(token, secret, algorithms=["HS256"], options={"verify_exp": False})
     assert "platform" not in claims, "oauth callback path stays claim-less"
     assert "guild_id" not in claims, "oauth callback path stays claim-less"
-
-
-# ----- add_external_mcp_credential -----
 
 
 # ----- NEW: SC-1, SC-3c, SC-4 regression tests -----

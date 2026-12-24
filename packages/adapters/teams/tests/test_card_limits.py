@@ -519,7 +519,10 @@ MESSAGES: dict[str, Callable[[], MessageSource]] = {
         for kind in ("env", "repo", "skill_repo")
         for state in get_args(CardState)
     },
-    **{f"posted_{kind}": lambda kind=kind: _posted(kind, "expired") for kind in RETIRED_KINDS},
+    **{
+        f"posted_{kind}": lambda kind=kind: _posted(kind, "expired")
+        for kind in sorted(RETIRED_KINDS)
+    },
     **{
         f"confirmation_{state}": lambda state=state: _confirmation(state)
         for state in get_args(ConfirmationCardState)
