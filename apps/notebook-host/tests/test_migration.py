@@ -215,31 +215,67 @@ def test_migrate_cleans_disposable_leftovers_after_final_tree_already_promoted(
     _assert_no_leftovers(tmp_path)
 
 
+def _flat_scratch(tmp_path: Path, slug: str) -> Path:
+    """The scratch folder as the flat layout made it: links, and what the notebook wrote."""
+    scratch = tmp_path / f"{slug}_workspace"
+    scratch.mkdir(mode=0o755)
+    (scratch / "data").symlink_to(Path("..") / f"{slug}.data")
+    (scratch / f"{slug}.py").symlink_to(Path("..") / f"{slug}.py")
+    (scratch / "out.csv").write_bytes(b"generated")
+    return scratch
+
+
 def test_migrate_keeps_notebooks_whose_slug_ends_in_workspace(tmp_path: Path) -> None:
-    """A slug may end in `_workspace`; its nested tree is a notebook, not flat debris.
-
-    Covers a notebook already on the nested layout, one migrated from a flat
-    source in the same call, and a real flat leftover that must still go.
-    """
+    """A slug may end in `_workspace`; its nested tree is a notebook, not flat debris."""
     nested = tmp_path / "analysis_workspace"
-    nested.mkdir()
+    for name in ("data", "workspace", "home"):
+        (nested / name).mkdir(parents=True)
     (nested / "notebook.py").write_bytes(b"kept source")
-    (nested / "data").mkdir()
     (nested / "data" / "x.csv").write_bytes(b"col1\n1\n")
-    (nested / "workspace").mkdir()
-    (nested / "home").mkdir()
-    (tmp_path / "report_workspace.py").write_bytes(b"flat source")
-    (tmp_path / "a_workspace").mkdir()
-    (tmp_path / "a_workspace" / "junk").write_bytes(b"disposable")
+    attachments_only = tmp_path / "draft_workspace"
+    (attachments_only / "data").mkdir(parents=True)
+    attachments_only.chmod(0o755)
 
-    migrated = _migrate(tmp_path)
-    assert _migrate(tmp_path) == [], "a second boot must not migrate or delete anything"
+    assert _migrate(tmp_path) == []
 
-    assert migrated == ["report_workspace"]
     assert (nested / "notebook.py").read_bytes() == b"kept source"
     assert (nested / "data" / "x.csv").read_bytes() == b"col1\n1\n"
-    assert (tmp_path / "report_workspace" / "notebook.py").read_bytes() == b"flat source"
-    assert not (tmp_path / "a_workspace").exists(), "the flat disposable workspace must be removed"
+    assert attachments_only.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("slug", ["report", "notebook"])
+def test_migrate_moves_a_notebook_onto_the_name_of_another_ones_scratch(
+    tmp_path: Path, slug: str
+) -> None:
+    """`report_workspace.py` takes the path that the scratch folder of `report` held."""
+    for name in (slug, f"{slug}_workspace"):
+        (tmp_path / f"{name}.py").write_bytes(name.encode())
+    (tmp_path / f"{slug}.data").mkdir()
+    (tmp_path / f"{slug}.data" / "x.csv").write_bytes(b"kept")
+    _flat_scratch(tmp_path, slug)
+    _flat_scratch(tmp_path, f"{slug}_workspace")
+
+    assert _migrate(tmp_path) == [slug, f"{slug}_workspace"]
+    assert _migrate(tmp_path) == [], "a second boot must not migrate or delete anything"
+
+    for name in (slug, f"{slug}_workspace"):
+        assert (tmp_path / name / "notebook.py").read_bytes() == name.encode()
+        assert not (tmp_path / name / "out.csv").exists()
+    assert (tmp_path / slug / "data" / "x.csv").read_bytes() == b"kept"
+    assert not (tmp_path / f"{slug}_workspace_workspace").exists()
+
+
+def test_migrate_resumes_a_staged_notebook_whose_name_a_scratch_folder_holds(
+    tmp_path: Path,
+) -> None:
+    staging = tmp_path / ".migrating-report_workspace"
+    for name in ("data", "workspace", "home"):
+        (staging / name).mkdir(parents=True)
+    (staging / "notebook.py").write_bytes(b"staged source")
+    _flat_scratch(tmp_path, "report")
+
+    assert _migrate(tmp_path) == ["report_workspace"]
+    assert (tmp_path / "report_workspace" / "notebook.py").read_bytes() == b"staged source"
 
 
 # ─── state 6: both a staging dir and a completed final dir exist ───────────
