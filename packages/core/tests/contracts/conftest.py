@@ -1,8 +1,7 @@
 """Contract test fixtures for live MA API assertions.
 
 All tests in this package are gated by @pytest.mark.contract and skip when
-DAIMON_TEST_ANTHROPIC_API_KEY is not set. Module-scoped cleanup runs
-delete_entire_workspace_for_testing before and after each test module.
+DAIMON_TEST_ANTHROPIC_API_KEY is not set. Each module deletes only what it created.
 """
 
 from __future__ import annotations
@@ -23,10 +22,9 @@ import uvicorn
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import Settings
-from daimon.core.ma import delete_entire_workspace_for_testing
 from daimon.core.skill_zip import build_skill_zip
+from daimon.testing.anthropic_ledger import recording_client
 from daimon.testing.ma import require_api_key
-from daimon.testing.workspace_sentinel import require_disposable_workspace
 
 # Each test module in this package must set:
 #   pytestmark = pytest.mark.contract
@@ -34,23 +32,11 @@ from daimon.testing.workspace_sentinel import require_disposable_workspace
 
 
 @pytest_asyncio.fixture(scope="module")
-async def anthropic_client() -> AsyncAnthropic:
-    """Real AsyncAnthropic client from env var. Skips if key is missing."""
-    key = require_api_key()
-    return AsyncAnthropic(api_key=key)
-
-
-@pytest_asyncio.fixture(scope="module", autouse=True)
-async def _cleanup(anthropic_client: AsyncAnthropic) -> AsyncIterator[None]:  # pyright: ignore[reportUnusedFunction]
-    """Module-scoped cleanup: delete all workspace resources before and after."""
-    await require_disposable_workspace(anthropic_client)
-    await delete_entire_workspace_for_testing(
-        anthropic_client, i_understand_this_destroys_all_tenants=True
-    )
-    yield
-    await delete_entire_workspace_for_testing(
-        anthropic_client, i_understand_this_destroys_all_tenants=True
-    )
+async def anthropic_client() -> AsyncIterator[AsyncAnthropic]:
+    """A real client from the env var; skips without it. What the module's tests create
+    through it is deleted after the module, and nothing else is."""
+    async with recording_client(require_api_key()) as client:
+        yield client
 
 
 @pytest_asyncio.fixture(scope="module")

@@ -46,10 +46,9 @@ and lose the old server's tools when its connection is removed.
   membership.
 - Routines on OpenAI or Gemini agents cannot read from the receiver. Review
   those routines before the switch.
-- Supported room writes require a person's approval. Private chats allow
-  only Gmail drafts. Writes with private approval cards are unavailable, so
-  Drive sharing through Daimon stops when you switch. Update saved
-  instructions and name affected tools in the outage announcement.
+- Supported writes in rooms and private chats require a person's approval.
+  A write whose card is marked private works only in a private chat. Update
+  saved instructions and name affected tools in the outage announcement.
 - Gmail drafts are available in live Claude Discord DMs. Declare
   `google_mail_draft` as a write and allow it in policy. The person needs a
   verified company address from step 14 and Google enabled in a member Space.

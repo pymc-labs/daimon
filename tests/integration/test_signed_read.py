@@ -2606,6 +2606,37 @@ def _rpc_error(code, message):
     return json.dumps({"jsonrpc": "2.0", "id": relay.CALL["id"], "error": error}).encode()
 
 
+@asynccontextmanager
+async def _stale_discord_facts(world):
+    from sqlalchemy import text
+
+    tenant = {"tenant": world.room.tenant_id}
+    async with world.sessions.begin() as db:
+        fresh_until = await db.scalar(
+            text("SELECT fresh_until FROM discord_audience_state WHERE tenant_id = :tenant"),
+            tenant,
+        )
+        await db.execute(
+            text(
+                "UPDATE discord_audience_state SET fresh_until = now() - interval '1 minute' "
+                "WHERE tenant_id = :tenant"
+            ),
+            tenant,
+        )
+    await mark_material_change(world.sessions, tenant["tenant"])
+    try:
+        yield
+    finally:
+        async with world.sessions.begin() as db:
+            await db.execute(
+                text(
+                    "UPDATE discord_audience_state SET fresh_until = :fresh_until "
+                    "WHERE tenant_id = :tenant"
+                ),
+                tenant | {"fresh_until": fresh_until},
+            )
+
+
 async def _live_dm_draft(world, spaces):
     from daimon.adapters.mcp import door_transport
     from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
@@ -2656,9 +2687,12 @@ async def _live_dm_draft(world, spaces):
         },
     }
     world.wire.replies.append(relay._json_reply(json.dumps(saved).encode()))
-    with capture_logs() as logs:
-        status, content = await call()
+    async with _stale_discord_facts(world):
+        bot_reads = world.discord.bot_reads
+        with capture_logs() as logs:
+            status, content = await call()
     assert status == 200 and json.loads(content) == saved
+    assert world.discord.bot_reads > bot_reads
     assert len(relay._events(logs, "door.write_signed")) == 1
     assert relay._read_events(logs, "door.write_signed") == relay._read_events(
         logs, "door.write_released"
@@ -2722,7 +2756,8 @@ async def _live_dm_draft(world, spaces):
         assert status == 200 and json.loads(content)["result"] == definite
         assert len(world.wire.posts) == before + 1
 
-    await refused(REFUSE_WRITE_NEEDS_PERSON, "another_write")
+    # An attended private write reaches the claim, which finds no approved row.
+    await refused("A person needs to request and confirm this in chat.", "another_write")
     await refused("I can’t use this data server here.", "no_such_tool")
     async with world.sessions() as db:
         pin, _, _ = await identify_private_read(db, credential=credential)
@@ -2769,8 +2804,14 @@ async def _live_dm_draft(world, spaces):
             )
             db.add(rule)
         try:
-            await refused(REFUSE_WRITE_NEEDS_PERSON)
-            assert await listed_draft() is not in_space
+            if action == "deny" and target == draft:
+                async with _stale_discord_facts(world):
+                    bot_reads = world.discord.bot_reads
+                    await refused(REFUSE_WRITE_NEEDS_PERSON)
+                    assert world.discord.bot_reads > bot_reads
+            else:
+                await refused(REFUSE_WRITE_NEEDS_PERSON)
+            assert not await listed_draft()
         finally:
             async with world.sessions.begin() as db:
                 await db.delete(rule)
@@ -2803,6 +2844,8 @@ async def _live_dm_draft(world, spaces):
 
     try:
         await _set_spaces(world.room, {"guest": spaces["guest"]})
+        await refused(REFUSE_NO_ELIGIBLE_SPACE)
+        await _set_spaces(world.room, {"member": spaces["member"] | {"mcp_servers": {}}})
         await refused(REFUSE_NO_ELIGIBLE_SPACE)
     finally:
         await _set_spaces(world.room, spaces)

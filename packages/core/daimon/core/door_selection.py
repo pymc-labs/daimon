@@ -38,7 +38,6 @@ from daimon.core.place_decision import (
     Placed,
     PlaceDecision,
     Restriction,
-    Unplaced,
     Unreadable,
     decide_operation,
     is_receiver_tool_restricted,
@@ -554,7 +553,7 @@ async def placed_doors(
         if private_listing or room_routine:
             private = private_listing and _private_person(request.caller)
             declared = declared_door_choice(registration, declaration, private=private)
-            writes = private_writes(declared, declaration) if private else ()
+            writes = declared.writes if private else ()
             if declared.reads or writes:
                 choices.append(DoorChoice(registration, declared.reads, writes))
             continue
@@ -640,7 +639,7 @@ async def listed_session_tools(
     """Filter the declaration using the stored conversation or the pre-create claim."""
     from daimon.core.door_comparison import installed_door_registration
 
-    room: ThreadSessionRow | str | None = None
+    mapping: ThreadSessionRow | str | None = None
     origin: TurnOriginRow | str = "missing"
     async with read_only_snapshot(sessions) as db:
         thread_id = await thread_id_for_chat_grant(
@@ -649,20 +648,22 @@ async def listed_session_tools(
             account_id=credential.account_id,
             grant=credential.grant,
         )
-        if (
+        kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
+        private = kind == "private" and credential.routine_execution is None
+        room_eligible = (
             credential.session_kind == "room"
             and credential.hold is None
             and credential.routine_execution is None
-            and thread_id is not None
-        ):
-            room = await read_execution_mapping(
+        )
+        if thread_id is not None and (room_eligible or (private and credential.hold is None)):
+            mapping = await read_execution_mapping(
                 db,
                 tenant_id=credential.tenant_id,
                 account_id=credential.account_id,
                 thread_id=thread_id,
                 lock=False,
             )
-            if isinstance(room, ThreadSessionRow):
+            if room_eligible and isinstance(mapping, ThreadSessionRow):
                 origin = await read_execution_origin(
                     db,
                     tenant_id=credential.tenant_id,
@@ -670,8 +671,6 @@ async def listed_session_tools(
                     grant=credential.grant,
                     lock="none",
                 )
-    kind = credential.session_kind if thread_id is None else session_kind_for_thread(thread_id)
-    private = kind == "private" and credential.routine_execution is None
     reads = tuple(
         name
         for name, tool_kind in declaration.door.tools
@@ -681,14 +680,21 @@ async def listed_session_tools(
         and operator_permits_door_read(policy, server=declaration.name, tool=name, arguments=None)
     )
 
+    choice = declared_door_choice(registration, declaration, private=True)
     offered = tuple(
         name
-        for name in private_writes(
-            declared_door_choice(registration, declaration, private=True), declaration
-        )
+        for name in private_writes(choice, declaration)
         if private_write_permitted(policy, server=declaration.name, tool=name)
     )
-    if private and credential.hold is None and offered:
+    if private and credential.hold is None and choice.writes:
+        agent_id = ""
+        if isinstance(mapping, ThreadSessionRow) and mapping.ma_agent_id is not None:
+            agent_id = mapping.ma_agent_id
+            if credential.agent_id != derive_agent_uuid(
+                tenant_id=mapping.tenant_id, ma_agent_id=agent_id
+            ):
+                return reads
+        # Before the session row exists, the pause and claim enforce the agent's rules.
         caller = CallPlace(
             credential.tenant_id,
             "turn",
@@ -700,17 +706,19 @@ async def listed_session_tools(
             thread_id,
             attended=True,
         )
-        # Before creation the grant has a derived agent ID. Space rules already apply,
-        # and the provider pause and call check rules for the executing agent too.
         permitted = [
             name
             for name in offered
             if await private_write_place_permits(
-                sessions, caller, registration, agent_id="", tool=name
+                sessions, caller, registration, agent_id=agent_id, tool=name, clock=clock
             )
             is True
         ]
-        return (*reads, *permitted)
+        carded = await _carded_private_writes(
+            sessions, caller, choice, declaration, agent_id=agent_id, policy=policy, clock=clock
+        )
+        return (*reads, *permitted, *carded)
+    room = mapping if room_eligible else None
     if (
         reads
         and isinstance(room, ThreadSessionRow)
@@ -778,6 +786,41 @@ async def listed_session_tools(
     return reads
 
 
+async def _carded_private_writes(
+    sessions: async_sessionmaker[AsyncSession],
+    caller: CallPlace,
+    choice: DoorChoice,
+    declaration: DoorServer,
+    *,
+    agent_id: str,
+    policy: ToolSafetyPolicy,
+    clock: Callable[[], dt.datetime],
+) -> tuple[str, ...]:
+    """The carded writes this private chat may ask about. Issue decides each one again."""
+    other_writes = private_writes(choice, declaration)
+    carded = tuple(tool for tool in choice.writes if tool not in other_writes)
+    if not carded or declaration.channel_scoped or not _nonblank(caller.asker_user_id):
+        return ()
+    registration = choice.registration
+    decision = await decide_operation(
+        sessions,
+        caller,
+        Operation(agent_id, registration.name, registration.local_url, listing=True),
+        clock=clock,
+    )
+    if not _private_write_space_allows(decision, registration.name):
+        return ()
+    # The verified private grant can list before its new session row exists. Placement can
+    # read the person's Space rules without the thread ID that live approval requires.
+    return tuple(
+        tool
+        for tool in carded
+        if private_write_permitted(
+            policy, server=declaration.name, tool=tool, restrictions=decision.restrictions
+        )
+    )
+
+
 def private_draft_permitted(
     policy: ToolSafetyPolicy,
     *,
@@ -816,6 +859,7 @@ async def private_write_place_permits(
     *,
     agent_id: str,
     tool: str,
+    clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
 ) -> bool | Unreadable:
     """Keep a failed place read available to the pause checking the write. It is truthy, so
     compare the answer with True."""
@@ -823,11 +867,19 @@ async def private_write_place_permits(
         sessions,
         caller,
         Operation(agent_id, registration.name, registration.local_url, tool=tool),
-        clock=lambda: dt.datetime.now(dt.UTC),
+        clock=clock,
     )
     if isinstance(decision, Unreadable):
         return decision
-    if not isinstance(decision, (Placed, Unplaced)):
+    if not (
+        isinstance(decision, Placed)
+        and decision.classification == "private"
+        and (
+            # The relay checks fresh Discord facts before allowing a draft or file edit.
+            decision.reason == spaces.STALE
+            or _private_write_space_allows(decision, registration.name)
+        )
+    ):
         return False
     rule = receiver_restriction(decision.restrictions, server=registration.name, tool=tool)
     return (
@@ -836,6 +888,15 @@ async def private_write_place_permits(
         else not is_receiver_tool_restricted(
             decision.restrictions, server=registration.name, tool=tool
         )
+    )
+
+
+def _private_write_space_allows(decision: PlaceDecision, server: str) -> TypeGuard[Placed]:
+    return (
+        isinstance(decision, Placed)
+        and decision.classification == "private"
+        and decision.reason != spaces.STALE
+        and any(server in space.servers for space in decision.spaces)
     )
 
 

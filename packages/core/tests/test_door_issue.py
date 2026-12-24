@@ -12,7 +12,6 @@ from uuid import uuid4
 import pytest
 from daimon.core._models import AgentMcpCredential, WriteProof
 from daimon.core.caller_proof import (
-    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
     REFUSE_WRITE_NEEDS_PERSON,
 )
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
@@ -268,8 +267,7 @@ async def _invite_write_guest(setup) -> None:
 
 @pytest.mark.parametrize("case", ["staff", "post", "later page", "press"])
 async def test_card_pages_and_press_need_a_staff_room(read_setup, issuer, case):
-    from daimon.core.door_execution import ExecutionRefused
-    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.door_issue import IssuedApproval, WriteAuthorityRefused, issue_approval
     from daimon.core.stores import write_proofs as proof
 
     await _place_write_room(read_setup, pinned=case != "staff")
@@ -291,7 +289,7 @@ async def test_card_pages_and_press_need_a_staff_room(read_setup, issuer, case):
         assert fragment.outcome is proof.Outcome.FRAGMENT_RECORDED
         await _invite_write_guest(read_setup)
         read_setup.queue()
-        with pytest.raises(ExecutionRefused):
+        with pytest.raises(WriteAuthorityRefused, match="^policy_denied$"):
             await result.apply_live(lambda compare: proof.BeforePost(row_id, 1, compare=compare))
         (stored,) = await _rows(read_setup)
         assert not stored.card.posted and stored.card.message_ids == ("333",)
@@ -311,7 +309,7 @@ async def test_card_pages_and_press_need_a_staff_room(read_setup, issuer, case):
     if case == "press":
         await _invite_write_guest(read_setup)
         read_setup.queue()
-        with pytest.raises(ExecutionRefused):
+        with pytest.raises(WriteAuthorityRefused, match="^policy_denied$"):
             await result.apply_live(press)
         assert (await _rows(read_setup))[0].status == "pending"
         return
@@ -450,7 +448,7 @@ async def test_a_failed_access_check_asks_the_person_to_try_again(
         deadline=asyncio.get_running_loop().time() + 10,
     )
     assert isinstance(refused, Refusal)
-    assert refused.title == REFUSE_DISCORD_ACCESS_UNAVAILABLE
+    assert refused.title == REFUSE_WRITE_RETRY
 
 
 @pytest.mark.parametrize(

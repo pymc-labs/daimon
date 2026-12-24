@@ -521,7 +521,6 @@ async def decide_room_write(
     turn_ends_at: float,
     clock: Callable[[], datetime],
 ) -> ToolConfirmationResult:
-    from daimon.core import door_issue
     from daimon.core.door_comparison import installed_door_registration
     from daimon.core.door_issue import IssuedApproval, issue_approval
     from daimon.core.door_selection import declared_door_choice
@@ -529,8 +528,7 @@ async def decide_room_write(
     from daimon.core.stores.audience_facts import FACTS_WAIT_S
 
     if (
-        (pin.private and not door_issue.PRIVATE_WRITES_OPEN)
-        or snapshot.receiver_vault_id is None
+        snapshot.receiver_vault_id is None
         or not snapshot.declared_receivers
         or call.tool_name
         not in declared_door_choice(registration, declaration, private=pin.private).writes

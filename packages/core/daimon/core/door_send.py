@@ -8,42 +8,44 @@ from math import isfinite
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core import door_issue
-from daimon.core.caller_proof import (
-    REFUSE_DISCORD_ACCESS_UNAVAILABLE,
-    REFUSE_UNVERIFIED_COMPANY_EMAIL,
-    REFUSE_WRITE_NEEDS_PERSON,
-)
+from daimon.core.caller_proof import REFUSE_WRITE_NEEDS_PERSON
 from daimon.core.company_data_calls import note
 from daimon.core.config import DoorServer, Settings
 from daimon.core.db import read_only_snapshot
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.discord_admission import DiscordAdmission
-from daimon.core.door_approval import WRITE_ALREADY_DONE, WRITE_CHECK_FIRST
+from daimon.core.dm_access import private_turn_hold_refusal
+from daimon.core.door_approval import (
+    APPROVAL_UNAVAILABLE,
+    NO_COMPANY_EMAIL,
+    WRITE_ALREADY_DONE,
+    WRITE_CHECK_FIRST,
+    approval_refusal_message,
+)
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.door_decision import ReadRefused
 from daimon.core.door_execution import (
     LEASE_MARGIN,
     ExecutionFacts,
     ExecutionPin,
-    ExecutionRefused,
     Sessions,
     run_proof_transaction,
 )
 from daimon.core.door_issue import (
-    WriteAuthorityRefused,
+    WRITE_EXECUTION_REFUSALS,
     WriteDocument,
+    WriteIdentity,
     identify_write,
     write_comparison,
 )
 from daimon.core.door_registration import DoorRegistration
-from daimon.core.door_teams import TEAM_LEFT
 from daimon.core.door_write_face import Refusal
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.stores import UnflushedReadState, mux_state, write_proofs
 from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.domain import WriteProofRow
+from daimon.core.stores.turn_origins import read_execution_origin
 from daimon.core.turn.errors import AdmissionDenied
 from daimon_door import CardWrite, Document
 from sqlalchemy.exc import MultipleResultsFound
@@ -75,10 +77,7 @@ def refuse_write(reason: str, message: str = REFUSE_WRITE_NEEDS_PERSON) -> Refus
 def may_send_write(credential: SessionCredential) -> bool:
     """A person's own turn in a room or private chat. A routine's credential is neither."""
     return (
-        (
-            credential.session_kind == "room"
-            or (credential.session_kind == "private" and door_issue.PRIVATE_WRITES_OPEN)
-        )
+        credential.session_kind in ("room", "private")
         and credential.hold is None
         and credential.routine_execution is None
     )
@@ -105,6 +104,70 @@ async def claim_write(
     ready_by = min(deadline, asyncio.get_running_loop().time() + FACTS_WAIT_S)
     confirmed: tuple[WriteDocument, float, ExecutionFacts] | None = None
     acknowledged: WriteProofRow | None = None
+    target: WriteIdentity | None = None
+
+    async def refusal_message(reason: str) -> str:
+        try:
+            async with asyncio.timeout_at(ready_by), read_only_snapshot(sessions) as db:
+                if target is None:
+                    # Stop can remove the execution stamp. The scoped origin and token
+                    # still identify the turn's approvals for wording only.
+                    origin = await read_execution_origin(
+                        db,
+                        tenant_id=credential.tenant_id,
+                        account_id=credential.account_id,
+                        grant=credential.grant,
+                        lock="none",
+                    )
+                    if isinstance(origin, str):
+                        return APPROVAL_UNAVAILABLE if origin != "missing" else _CONFIRM_IN_CHAT
+                    if origin.thread_id.startswith("dm:") != (credential.session_kind == "private"):
+                        return _CONFIRM_IN_CHAT
+                else:
+                    origin = target.original.origin
+                prior = await write_proofs.prior_send_approval(
+                    db,
+                    tenant=credential.tenant_id,
+                    account=credential.account_id,
+                    agent=credential.agent_id,
+                    origin=origin.id,
+                    token=credential.jti,
+                    server=registration.name,
+                    tool=tool,
+                    arguments=arguments,
+                )
+                if (
+                    prior in ("approved", "retired", "failed")
+                    and target is None
+                    and credential.session_kind == "private"
+                ):
+                    hold = await private_turn_hold_refusal(
+                        db,
+                        tenant_id=credential.tenant_id,
+                        platform="discord",
+                        user_id=credential.asker_user_id or "",
+                        source_channel_id=None,
+                    )
+                    reason = hold or reason
+        except Exception as error:
+            if not (isinstance(error, TimeoutError) or is_database_io_failure(error)):
+                raise
+            return APPROVAL_UNAVAILABLE
+        if prior in ("claimed", "unconfirmed"):
+            return WRITE_CHECK_FIRST
+        if prior == "done":
+            return WRITE_ALREADY_DONE
+        if prior == "expired":
+            return approval_refusal_message("expired")
+        if prior is not None or reason in (
+            "unavailable",
+            "synchronizing",
+            "stale",
+            NO_COMPANY_EMAIL,
+            "team_left",
+        ):
+            return approval_refusal_message(reason)
+        return _CONFIRM_IN_CHAT
 
     def remember(build: WriteDocument, cutoff: float, current: ExecutionFacts) -> None:
         nonlocal confirmed
@@ -136,8 +199,11 @@ async def claim_write(
                 on_confirm=remember,
             )
 
+        assert target is not None
+        subject = target.subject
+
         def build(compare: write_proofs.CompareAuthority) -> write_proofs.Claim:
-            return write_proofs.Claim(target.subject, arguments.ordered.encode(), compare=compare)
+            return write_proofs.Claim(subject, arguments.ordered.encode(), compare=compare)
 
         result = await run_proof_transaction(
             sessions,
@@ -155,8 +221,10 @@ async def claim_write(
                 write_proofs.Outcome.WAIT: WRITE_CHECK_FIRST,
                 write_proofs.Outcome.UNCONFIRMED: WRITE_CHECK_FIRST,
                 write_proofs.Outcome.ALREADY_DONE: WRITE_ALREADY_DONE,
-            }.get(result.outcome, _CONFIRM_IN_CHAT)
-            return refuse_write(result.outcome.value, message)
+            }.get(result.outcome)
+            return refuse_write(
+                result.outcome.value, message or await refusal_message(result.outcome.value)
+            )
 
         row = acknowledged
         if row is None or row.claimed_at is None or confirmed is None:
@@ -191,22 +259,12 @@ async def claim_write(
             if acknowledged.claimed_at is not None:
                 await settle_write(sessions, acknowledged, write_proofs.WriteResolution.SUPPRESSED)
             return refuse_write("claim_not_sent", WRITE_NOT_SENT)
-        if isinstance(
-            error, (ExecutionRefused, ReadRefused, AdmissionDenied, WriteAuthorityRefused)
-        ):
-            return refuse_write(
-                error.reason,
-                {
-                    "unavailable": REFUSE_DISCORD_ACCESS_UNAVAILABLE,
-                    door_issue.NO_COMPANY_EMAIL: REFUSE_UNVERIFIED_COMPANY_EMAIL,
-                    "team_left": TEAM_LEFT,
-                }.get(error.reason, _CONFIRM_IN_CHAT),
-            )
+        if isinstance(error, (*WRITE_EXECUTION_REFUSALS, ReadRefused, AdmissionDenied)):
+            return refuse_write(error.reason, await refusal_message(error.reason))
         if isinstance(error, (UnflushedReadState, MultipleResultsFound, ValueError)):
             return refuse_write("invalid", _CONFIRM_IN_CHAT)
-        if is_database_io_failure(error):
-            # Nothing is sent before the claim's commit is acknowledged.
-            return refuse_write("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+        if isinstance(error, TimeoutError) or is_database_io_failure(error):
+            return refuse_write("unavailable", await refusal_message("unavailable"))
         raise
 
 
