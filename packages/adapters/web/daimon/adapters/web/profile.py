@@ -282,11 +282,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             name=person.display_name,
             memory=[MemoryOut(agent=ref(names, m.agent_id), files=list(m.paths)) for m in memory],
             connections=[
-                *(
-                    ConnectionOut(kind=c.kind, label=c.label, key=c.key)
-                    for c in accounts
-                    if c.kind != "mcp"
-                ),
+                *(ConnectionOut(kind=c.kind, label=c.label, key="") for c in accounts),
                 *(ConnectionOut(kind="connection", label=c.name, key=str(c.id)) for c in signed_in),
             ],
             sign_ins=[

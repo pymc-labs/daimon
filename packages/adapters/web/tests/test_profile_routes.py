@@ -35,7 +35,8 @@ from daimon.core.stores import (
     workspace_members,
 )
 from daimon.core.stores import connections as connections_store
-from daimon.core.stores.domain import CHAT_PLATFORMS, Platform, WebPersonRow
+from daimon.core.stores.domain import CHAT_PLATFORMS, FeatureTarget, Platform, WebPersonRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.web_admin import token_sha256
 from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
 from daimon.testing.factories import (
@@ -186,6 +187,10 @@ async def test_a_person_sees_and_ends_their_sign_in_to_a_connection(rig: Rig) ->
     async with rig.open() as (client, ws):
         other = await funded_workspace(rig.factory)
         async with rig.factory.begin() as db:
+            await set_feature_value(
+                db, tenant_id=ws.tenant_id, target=FeatureTarget("workspace"), key="connections",
+                value="off", set_by=None, surface="web",
+            )  # fmt: skip
             mine = await connections_store.create_connection(
                 db, tenant_id=ws.tenant_id, key="docs", name="Docs", url="https://docs.example.com/mcp",
                 sign_in="person", signed_server=None, added_by=None,

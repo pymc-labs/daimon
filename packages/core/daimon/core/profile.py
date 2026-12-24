@@ -7,9 +7,9 @@ manages a person's data on their behalf.
 
 Memory is the personal store each agent keeps for the person, with Anthropic or, for an
 agent whose record is Daimon's, in Daimon's own database (`stores.selfhosted_memory`). A
-connected account is a saved Microsoft 365 or Slack access, or an MCP server the person signed
-in to. Disconnecting deletes what Daimon holds; it does not ask the other service to revoke the
-grant.
+connected account is a saved Microsoft 365 or Slack access; `connections.sign_in` has the
+person's sign-ins to connections. Disconnecting deletes what Daimon holds; it does not ask the
+other service to revoke the grant.
 """
 
 from __future__ import annotations
@@ -22,12 +22,9 @@ import anthropic
 from anthropic import AsyncAnthropic
 from daimon.core.authz import Subject
 from daimon.core.errors import UserFacingError
-from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.mcp_vault import hold_agent_vault_lock
 from daimon.core.memory_store import AnthropicMemoryStore
 from daimon.core.memory_view import delete_memory_records
-from daimon.core.mux_backend import platform_scope, resource_scope
-from daimon.core.mux_compat import delete_credential, list_credentials, list_vaults
+from daimon.core.mux_backend import resource_scope
 from daimon.core.platform_words import words_for
 from daimon.core.stores import (
     agent_memory_stores,
@@ -36,12 +33,11 @@ from daimon.core.stores import (
     tenants,
     web_identities,
 )
-from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores import microsoft_user_tokens as microsoft_store
 from daimon.core.stores import slack_user_tokens as slack_store
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
-type ConnectionKind = Literal["microsoft", "slack", "mcp"]
+type ConnectionKind = Literal["microsoft", "slack"]
 
 
 class ProfileRefused(UserFacingError):
@@ -141,16 +137,10 @@ async def forget_personal_memory(
 
 @dataclass(frozen=True, slots=True)
 class Connection:
-    """Something connected to the person's account that they can disconnect.
-
-    `key` names it to `disconnect`: the server URL for an MCP sign-in, else empty.
-    `agent_id` is set only for an MCP sign-in.
-    """
+    """Something connected to the person's account that they can disconnect."""
 
     kind: ConnectionKind
     label: str
-    key: str = ""
-    agent_id: uuid.UUID | None = None
 
 
 _TOKEN_LABELS: dict[ConnectionKind, str] = {
@@ -162,7 +152,7 @@ _TOKEN_LABELS: dict[ConnectionKind, str] = {
 async def list_connections(
     session: AsyncSession, *, subject: Subject, tenant_id: uuid.UUID, account_id: uuid.UUID
 ) -> list[Connection]:
-    """Saved Microsoft 365 and Slack access, and MCP sign-ins, in this workspace."""
+    """Saved Microsoft 365 and Slack access in this workspace."""
     _own_data(subject)
     principals = [
         p
@@ -189,14 +179,6 @@ async def list_connections(
             is not None
         ):
             found.append(Connection("slack", _TOKEN_LABELS["slack"]))
-    for sign_in in await flows_store.list_account_sign_ins(
-        session, tenant_id=tenant_id, account_id=account_id
-    ):
-        found.append(
-            Connection(
-                "mcp", sign_in.server_name, key=sign_in.mcp_server_url, agent_id=sign_in.agent_id
-            )
-        )
     return found
 
 
@@ -230,62 +212,6 @@ async def disconnect_token(
                 )
                 deleted += 1
     return deleted
-
-
-async def disconnect_mcp_sign_in(
-    client: AsyncAnthropic,
-    *,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    subject: Subject,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    server_url: str,
-) -> bool:
-    """Delete the person's own OAuth credential for one server on one agent.
-
-    Removes it from each of the person's vaults for the agent (a Slack-turn vault included)
-    under the vault lock, then clears the completed mark so the server counts as signed out.
-    False when the person had no such sign-in. A token the agent shares is not theirs and stays.
-    """
-    _own_data(subject)
-    async with sessionmaker() as session:
-        mine = await flows_store.list_account_sign_ins(
-            session, tenant_id=tenant_id, account_id=account_id
-        )
-    if not any(s.agent_id == agent_id and same_mcp_url(s.mcp_server_url, server_url) for s in mine):
-        return False
-    prefix = f"daimon-mcp:{account_id}:{agent_id}"
-    listing = platform_scope("daimon.core.profile:disconnect_mcp_sign_in")
-    vault_ids = [
-        vault.id
-        async for vault in list_vaults(client, scope=listing)
-        if vault.archived_at is None
-        and (vault.display_name == prefix or vault.display_name.startswith(prefix + ":"))
-    ]
-    owner = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
-    async with hold_agent_vault_lock(sessionmaker, account_id=account_id, agent_id=agent_id):
-        for vault_id in vault_ids:
-            held = [
-                credential.id
-                async for credential in list_credentials(client, vault_id, scope=owner)
-                if credential.auth.type == "mcp_oauth"
-                and same_mcp_url(credential.auth.mcp_server_url, server_url)
-            ]
-            for credential_id in held:
-                try:
-                    await delete_credential(client, vault_id, credential_id, scope=owner)
-                except anthropic.NotFoundError:
-                    continue
-    async with sessionmaker() as session, session.begin():
-        await flows_store.forget_account_sign_in(
-            session,
-            tenant_id=tenant_id,
-            account_id=account_id,
-            agent_id=agent_id,
-            server_url=server_url,
-        )
-    return True
 
 
 async def unlink_web_sign_in(
