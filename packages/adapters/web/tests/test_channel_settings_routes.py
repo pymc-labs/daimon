@@ -55,7 +55,9 @@ async def test_the_channel_settings_carry_a_link_and_the_tool_rule_state(
         settings = (await admin.client.get("/api/channels/c1/settings")).json()
 
     assert settings["link"] is not None and settings["link"].endswith("/c1")
-    assert settings["tool_rules"]["editable"] is False, "tool safety is off here"
+    assert settings["tool_rules"]["editable"] is True, (
+        "an admin may keep rules for a connection with tool safety off"
+    )
 
 
 async def test_workspace_defaults_give_value_and_source_apart(

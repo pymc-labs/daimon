@@ -517,7 +517,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
             approvals=approvals,
             skills=[SkillJson(skill_id=s.skill_id, name=s.name) for s in skills],
             tool_rules=ToolRulesJson(
-                editable=tool_safety() and is_admin(caller.role),
+                editable=is_admin(caller.role),
                 rules=[
                     ToolRuleJson(
                         agent=r.agent_name,

@@ -6,6 +6,7 @@ import pytest
 from daimon.core import web_roles_rules
 from daimon.core.config import Settings
 from daimon.core.stores import web_audit
+from daimon.core.stores.connections import create_connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
@@ -49,8 +50,15 @@ async def test_an_admin_sets_a_rule_for_chat_and_routines_and_clears_it(
     assert made.status_code == 200, made.text
     assert listed.json() == {
         "active": True,
+        "connection_urls": [],
         "rules": [
-            {"tool": "notes/write", "rule": "ask", "scope": "chat_and_routines", "revision": 1}
+            {
+                "tool": "notes/write",
+                "rule": "ask",
+                "scope": "chat_and_routines",
+                "revision": 1,
+                "active": True,
+            }
         ],
     }
     assert stale.status_code == 409, "a rule read before another change is refused"
@@ -81,6 +89,44 @@ async def test_members_cannot_read_or_change_rules_and_off_means_no_changes(
         off = await client.put("/api/agents/ag_w/tool-rules", json=body, headers=OWN)
         state = await client.get("/api/agents/ag_w/tool-rules")
     assert off.status_code == 422 and state.json()["active"] is False
+
+
+async def test_a_connections_rules_are_kept_and_listed_with_tool_safety_off(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Claim 6: with the switches off only the rules for a connection's address can be kept."""
+    plain = {"type": "url", "name": "plain", "url": "https://plain.example.com/mcp"}
+    agents, owner, _other = await agent_people(db_session, mcp_servers=[*_SERVERS, plain])
+    await make_admin(db_session_factory, owner)
+    async with db_session_factory.begin() as session:
+        await create_connection(
+            session, tenant_id=owner.tenant_id, key="notes", name="Notes", sign_in="none",
+            url=_SERVERS[0]["url"], signed_server=None, added_by=owner.account_id,
+        )  # fmt: skip
+    token = await sign_in_token(db_session_factory, owner)
+    body = {"tool": "notes/write", "rule": "deny", "scope": "chat", "expected_revision": 0}
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        made = await client.put("/api/agents/ag_w/tool-rules", json=body, headers=OWN)
+        every = await client.put(
+            "/api/agents/ag_w/tool-rules", json={**body, "tool": "notes/*"}, headers=OWN
+        )
+        other = await client.put(
+            "/api/agents/ag_w/tool-rules", json={**body, "tool": "plain/write"}, headers=OWN
+        )
+        listed = await client.get("/api/agents/ag_w/tool-rules")
+        cleared = await client.put(
+            "/api/agents/ag_w/tool-rules", json={**body, "rule": None, "expected_revision": 1},
+            headers=OWN,
+        )  # fmt: skip
+    assert made.status_code == 200 and every.status_code == 200, (made.text, every.text)
+    assert other.status_code == 422, "a server that is no connection is still refused"
+    assert other.json()["detail"] == "Tool rules are off on this install."
+    seen = listed.json()
+    assert seen["active"] is False and seen["connection_urls"] == [_SERVERS[0]["url"]]
+    assert [(r["tool"], r["active"]) for r in seen["rules"]] == [
+        ("notes/*", True), ("notes/write", True),
+    ]  # fmt: skip
+    assert cleared.status_code == 200, "and the rule is cleared the same way"
 
 
 async def test_a_rule_write_needs_the_edit_capability(
