@@ -104,6 +104,7 @@ from daimon.core.turn.approvals import (
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.shared_connections import moved_row
 from daimon.testing.wire import compare_wire, recorded_transport
 from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
@@ -1128,23 +1129,19 @@ async def test_a_running_turn_keeps_a_server_that_became_a_connection(rig: Rig) 
             url=_UP,
             sign_in="person",
             signed_server=None,
-            changes="allowed",
             added_by=None,
-            for_agents=True,
             approve_until=now,
         )
-        await connection_moves.save(
-            session,
+        row = moved_row(
             tenant_id=rig.tenant_id,
             agent_id=_MA_AGENT,
-            agent_name="Researcher",
             name=_KEY,
             url=_UP,
             entry={"toolsets": [toolset]},
             connection_id=conn.id,
-            own_connection_id=None,
-            now=now + dt.timedelta(seconds=5),
+            moved_at=now + dt.timedelta(seconds=5),
         )
+        await connection_moves.save(session, row)
     rig.connectors = {}  # it left the definition
     assert _result(await rig.send("tools/list"))["tools"], "the turn finishes with what it had"
 

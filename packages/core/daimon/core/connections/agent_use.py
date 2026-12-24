@@ -13,7 +13,7 @@ name that does not exist.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Final, Literal, Protocol
@@ -25,6 +25,7 @@ from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.caller import is_live_person_turn
 from daimon.core.channel_audience import ChannelAudience, settled_audience
 from daimon.core.config import Settings
+from daimon.core.connections import moved
 from daimon.core.connections.access import Sessions, on_the_team, reachable
 from daimon.core.connections.model import Person, Reach, Refused, own_account
 from daimon.core.connections.people import person_of
@@ -42,10 +43,17 @@ from daimon.core.place_decision import (
     one_guest_space,
     one_internal_space,
 )
-from daimon.core.stores import agent_owners, artifact_pages, connection_consents, web_chat
+from daimon.core.stores import (
+    agent_owners,
+    artifact_pages,
+    connection_consents,
+    connection_moves,
+    web_chat,
+)
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_consents import ConsentKey, PlaceKind
+from daimon.core.stores.connection_moves import MoveRow
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.connector_tokens import get_connector_token
 from daimon.core.stores.credential_requests import get_credential_request_by_idempotency_key
@@ -536,14 +544,19 @@ async def _read(
         if room.kind == "outsiders" and turn.asked and not team
         else ()
     )
+    async with sessions() as session:
+        rows = await connection_moves.list_moves(
+            session, tenant_id=tenant_id, agent_id=turn.agent_id
+        )
+        own = await moved.signed_in(session, rows, None if person is None else person.account_id)
     if person is None:
-        return AgentUse(room, guests, _closed(turn, room, allowed=False))
+        return AgentUse(room, _called(guests, rows, own), _closed(turn, room, allowed=False))
     yeses = await _yeses(sessions, turn, now)
     changers = await member_owners(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
     on = turn.own and not changers and changers is not None
     on = on and features.get("agent_connections").value == "on"
     allowed = on or yeses.all
-    reaches = await reachable(sessions, person, now=now)
+    reaches = _called(await reachable(sessions, person, now=now), rows, own)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
         replace(reach, reads_only=_guests_read(reach, room))
@@ -562,7 +575,7 @@ async def _read(
         )
     ]
     known = {reach.connection.id for reach in usable}
-    more = (reach for reach in guests if reach.connection.id not in known)
+    more = _called([reach for reach in guests if reach.connection.id not in known], rows, own)
     lacking = (
         ()
         if turn.task is None
@@ -575,6 +588,15 @@ async def _read(
         )
     )
     return AgentUse(room, (*usable, *more), _closed(turn, room, allowed=allowed), lacking)
+
+
+def _called(
+    reaches: Sequence[Reach], rows: Sequence[MoveRow], signed_in: Collection[uuid.UUID]
+) -> tuple[Reach, ...]:
+    """These under the names the agent knew them by before they were connections."""
+    keys = {reach.connection.id: reach.connection.key for reach in reaches}
+    words = moved.handles(rows, keys, signed_in)
+    return tuple(replace(reach, called=words.get(reach.connection.id)) for reach in reaches)
 
 
 def asks_first(reach: Reach, *, shared_by_changers: bool) -> bool:

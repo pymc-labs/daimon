@@ -85,6 +85,7 @@ from daimon.core.session_snapshot import (
     private_chat_shared_memory_read_only,
     session_mcp_servers,
 )
+from daimon.core.stores import connection_moves
 from daimon.core.stores.agent_notices import record_agent_notices, take_agent_notices
 from daimon.core.stores.domain import TaskContinuationRow, TransferKind
 from daimon.core.stores.gemini_runtime_state import complete
@@ -800,9 +801,18 @@ async def _connections(
         assert ask is not None, "passed only with it"
         try:
             await recheck()
-            # None named yet: the move writes which of an agent's servers gave context.
+            # Only what was a server of this agent, which was asked before each message then.
+            async with deps.sessionmaker() as session:
+                moved = await connection_moves.list_moves(
+                    session, tenant_id=tenant_id, agent_id=turn.agent_id
+                )
+            had = {row.connection_id for row in moved if row.entry and not row.undone_at}
             return await ask(
-                turn, deps.tool_safety, connections=(), thread_scope=thread_scope, prompt=prompt
+                turn,
+                deps.tool_safety,
+                connections=had - {None},
+                thread_scope=thread_scope,
+                prompt=prompt,
             )
         # Boundary, as in `mcp_context`: a read that fails costs the turn its context only.
         except Exception as err:

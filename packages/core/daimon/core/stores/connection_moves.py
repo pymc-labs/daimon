@@ -29,43 +29,23 @@ class MoveRow(BaseModel):
     name: str
     agent_name: str
     url: str
-    entry: dict[str, Any]
+    entry: dict[str, Any] | None
+    safety: dict[str, Any]
     connection_id: uuid.UUID | None
     own_connection_id: uuid.UUID | None
-    needs: Need | None
-    told_at: datetime | None
-    undone_at: datetime | None
+    stopped: list[str] = []
+    needs: Need | None = None
+    told_at: datetime | None = None
+    undone_at: datetime | None = None
     moved_at: datetime
 
 
-async def save(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: str,
-    agent_name: str,
-    name: str,
-    url: str,
-    entry: dict[str, Any],
-    connection_id: uuid.UUID,
-    own_connection_id: uuid.UUID | None,
-    now: datetime,
-) -> None:
+async def save(session: AsyncSession, row: MoveRow) -> None:
     """Note a move, in place of an earlier one of the same agent and name."""
-    values: dict[str, Any] = {
-        "agent_name": agent_name,
-        "url": url,
-        "entry": entry,
-        "connection_id": connection_id,
-        "own_connection_id": own_connection_id,
-        "needs": None,
-        "told_at": None,
-        "undone_at": None,
-        "moved_at": now,
-    }
+    values = row.model_dump()
     await session.execute(
         insert(ConnectionMove)
-        .values(tenant_id=tenant_id, agent_id=agent_id, name=name, **values)
+        .values(values)
         .on_conflict_do_update(constraint="pk_connection_moves", set_=values)
     )
 
@@ -122,22 +102,26 @@ async def set_needs(session: AsyncSession, *, connection_id: uuid.UUID, needs: N
             ConnectionMove.connection_id == connection_id,
             ConnectionMove.needs.is_distinct_from(needs),
         )
-        .values(needs=needs)
+        .values(needs=needs, told_at=None if needs else ConnectionMove.told_at)
     )
 
 
 async def claim_untold(
     session: AsyncSession, *, platform: str, now: datetime
 ) -> dict[uuid.UUID, list[MoveRow]]:
-    """What admins on `platform` have to do and were not told, by workspace, claimed."""
+    """The moves admins on `platform` were not told of, by workspace, claimed. A workspace waits
+    until its first sweep is over (`open_until`), so its admins get one message."""
     rows = await session.scalars(
         update(ConnectionMove)
         .where(
-            ConnectionMove.needs.is_not(None),
             ConnectionMove.told_at.is_(None),
             ConnectionMove.undone_at.is_(None),
             ConnectionMove.tenant_id.in_(
-                select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
+                select(Tenant.id).where(
+                    Tenant.platform == platform,
+                    Tenant.archived_at.is_(None),
+                    Tenant.servers_open_until.is_(None) | (Tenant.servers_open_until <= now),
+                )
             ),
         )
         .values(told_at=now)
@@ -160,10 +144,11 @@ async def unclaim(session: AsyncSession, *, tenant_id: uuid.UUID, claimed_at: da
 
 async def unlisted(session: AsyncSession, *, now: datetime) -> list[tuple[uuid.UUID, uuid.UUID]]:
     """The moved connections whose first good listing is still approved as it is, as
-    `(workspace, connection)`."""
+    `(workspace, connection)`. A signed one is not among them: only a call for a person can ask
+    it (`calls`)."""
     rows = await session.execute(
         select(Connection.tenant_id, Connection.id)
-        .where(Connection.approve_until > now, Connection.for_agents)
+        .where(Connection.approve_until > now, Connection.sign_in != "signed")
         .order_by(Connection.created_at)
     )
     return [(tenant_id, connection_id) for tenant_id, connection_id in rows]

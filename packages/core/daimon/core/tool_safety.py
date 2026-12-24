@@ -881,6 +881,12 @@ def _listed(keys: tuple[str, ...], *, server_name: str, tool_name: str) -> bool:
     return f"{server_name}/{tool_name}" in keys or server_name in keys
 
 
+def operator_names_write(policy: ToolSafetyPolicy, *, server_name: str, tool_name: str) -> bool:
+    """Whether the operator lists the tool, or its server, among the writes that may run where
+    nobody watches. `*` names none."""
+    return _listed(policy.unattended_writes, server_name=server_name, tool_name=tool_name)
+
+
 def operator_denied_key(
     policy: ToolSafetyPolicy,
     *,

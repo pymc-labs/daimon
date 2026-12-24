@@ -28,7 +28,7 @@ from daimon.core.connections.agent_safety import (
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.decide import Via, decide_call
 from daimon.core.connections.model import Offered, Reach, Refused
-from daimon.core.stores import agent_tool_rules
+from daimon.core.stores import agent_tool_rules, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, Level
 from daimon.core.stores.domain import Role, TurnOriginRow
@@ -44,6 +44,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.approvals import interactive_decider
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.shared_connections import moved_row
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
@@ -527,6 +528,28 @@ async def test_a_rule_for_another_address_does_not_count_while_the_switches_are_
     await _keep(asking, "tracker/*", "deny", url="https://other.example.com/mcp")
     decide = inner_verdict(asking.sessions, OFF, asking.turn())
     assert await decide(_tracker(connection()), READ, {}) == "allow"
+
+
+@pytest.mark.parametrize("held_by", ["rule", "operator"])
+async def test_a_rule_for_a_name_from_before_the_move_still_holds(
+    asking: World, held_by: str
+) -> None:
+    """The connection was `issues` on some agent: a rule or an operator's list for that name
+    counts beside those for its own, the strictest of all."""
+    await _keep(asking, "tracker/*", "allow")
+    kept = connection().model_copy(
+        update={"id": asking.ids["tracker"], "tenant_id": asking.tenant.id}
+    )
+    async with asking.sessions.begin() as session:
+        row = moved_row(tenant_id=asking.tenant.id, name="issues", connection_id=kept.id)
+        await connection_moves.save(session, row)
+    policy = OFF
+    if held_by == "rule":
+        await _keep(asking, "issues/list_issues", "deny")
+    else:
+        policy = ToolSafetyPolicy(enabled=True, denied=("issues/list_issues",))
+    decide = inner_verdict(asking.sessions, policy, asking.turn())
+    assert await decide(_tracker(kept), READ, {}) == "deny"
 
 
 class _Down:

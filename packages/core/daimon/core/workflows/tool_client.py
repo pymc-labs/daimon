@@ -16,7 +16,7 @@ from daimon.core.agent_servers import reached_by
 from daimon.core.call_place import CallPlace
 from daimon.core.config import PollableTool, Settings
 from daimon.core.connections import calls
-from daimon.core.connections.agent_safety import connection_rule, inner_verdict
+from daimon.core.connections.agent_safety import connection_rule, inner_verdict, names_of
 from daimon.core.connections.agent_use import AgentTurn, owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.decide import Rule
@@ -102,6 +102,7 @@ NO_SIGN_IN: Final = (
 )
 _NO_SIGN_IN_STEP: Final = "Ask an admin to connect {server} for the agent."
 _SIGN_IN_REFUSED: Final = (401, 403)
+_LOOSEST: Final = ("allow", "ask", "deny")
 
 
 def failure_kind(err: McpCallError) -> str:
@@ -160,11 +161,11 @@ class McpToolClient:
     async def server_url(self, work: StepWork, server: str) -> str | None:
         if server == DAIMON_SERVER_NAME:
             return self._own_url()
-        _, agent = await self._agent(work)
+        agent_id, agent = await self._agent(work)
         urls = [str(s.url) for s in agent.mcp_servers if s.name == server]
         if urls or self.connections is None:
             return urls[0] if len(urls) == 1 else None
-        return await connection_address(self.sm, work.run, server)
+        return await connection_address(self.sm, work.run, agent_id, server)
 
     async def call(
         self,
@@ -192,7 +193,7 @@ class McpToolClient:
                 ) from None
             names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
             if not names and self.connections is not None:
-                held = await connection_at(self.sm, work.run, url)
+                held = await connection_at(self.sm, work.run, agent_id, url)
                 if held is not None:
                     return await self._call_connection(
                         self.connections,
@@ -271,7 +272,11 @@ class McpToolClient:
 
         async def verdict(reach: Reach, offered: Offered, _: object) -> Rule:
             url, name = reach.connection.url, offered.name
-            return await self._rule(work, agent_id, reach.handle, name, url, channel, held=True)
+            rules: list[Rule] = [
+                await self._rule(work, agent_id, server, name, url, channel, held=True)
+                for server in await names_of(self.sm, reach)
+            ]
+            return max(rules, key=_LOOSEST.index)
 
         async def sending() -> None:
             if claim is not None and not await claim():
@@ -451,7 +456,7 @@ class McpPollClient:
         urls = [str(s.url) for s in record.mcp_servers if s.name == server]
         if not urls and self.connections is not None:
             held = await reached_by(self.sm, tenant_id=tenant_id, account_id=person)
-            conn = next((s.connection for s in held if s.name == server), None)
+            conn = next((s.connection for s in held if s.name_for(agent_id) == server), None)
             if conn is not None:
                 async with self.sm() as s:
                     tenant = await get_tenant(s, tenant_id)

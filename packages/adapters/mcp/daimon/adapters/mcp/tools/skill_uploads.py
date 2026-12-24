@@ -498,7 +498,7 @@ async def _load_mcp_skill(
         reached = await reached_by(
             runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
         )
-        if all(held.name != server for held in reached):
+        if all(held.name_for(str(agent.id)) != server for held in reached):
             raise ToolError(f"'{agent_name}' has no connection named '{server}'.")
         copied = await copy_connection_skill(
             runtime, auth, agent_id=agent.id, connection=server, skill=skill

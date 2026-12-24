@@ -52,18 +52,20 @@ def address_of(conn: ConnectionRow) -> str:
     return f"{_ADDRESS}{conn.id}"
 
 
-async def connection_address(sm: Sessions, run: RunRow, server: str) -> str | None:
-    """The address of the connection called `server` that the person the run runs as reaches."""
+async def connection_address(sm: Sessions, run: RunRow, agent_id: str, server: str) -> str | None:
+    """The address of the connection the agent calls `server` that the person the run runs as
+    reaches."""
     held = await reached_by(sm, tenant_id=run.tenant_id, account_id=run.run_as_account_id)
-    return next((address_of(s.connection) for s in held if s.connection and s.name == server), None)
+    meant = (s.connection for s in held if s.name_for(agent_id) == server)
+    return next((address_of(conn) for conn in meant if conn is not None), None)
 
 
-async def connection_at(sm: Sessions, run: RunRow, address: str) -> str | None:
-    """The name of the connection at `address` that the person the run runs as reaches: its own
-    address (`address_of`), or, for a call approved while the server was still in the agent's
-    definition, the server's URL."""
+async def connection_at(sm: Sessions, run: RunRow, agent_id: str, address: str) -> str | None:
+    """The agent's name for the connection at `address` that the person the run runs as reaches:
+    its own address (`address_of`), or, for a call approved while the server was still in the
+    agent's definition, the server's URL."""
     servers = await reached_by(sm, tenant_id=run.tenant_id, account_id=run.run_as_account_id)
-    held = [(s.name, s.connection) for s in servers if s.connection is not None]
+    held = [(s.name_for(agent_id), s.connection) for s in servers if s.connection is not None]
     names = [name for name, conn in held if address_of(conn) == address] or [
         name for name, conn in held if same_ascii_mcp_url(conn.url, address)
     ]

@@ -70,6 +70,7 @@ class ConnectionRow(BaseModel):
     answers_per_person: bool = False
     kept_to_spaces: bool = False
     withdrawn: bool = False
+    approve_until: datetime | None = None
     added_by: uuid.UUID | None
     created_at: datetime
 
@@ -155,9 +156,10 @@ async def create_connection(
     signed_server: str | None,
     skills: SkillsMode = "review",
     added_by: uuid.UUID | None,
+    approve_until: datetime | None = None,
 ) -> ConnectionRow:
     """Add a connection. Raises `ConnectionTaken` when the key is in use; an address may have
-    any number of connections."""
+    any number of connections. `approve_until` is the move's (`connections.move`)."""
     orm = Connection(
         tenant_id=tenant_id,
         key=key,
@@ -167,6 +169,7 @@ async def create_connection(
         signed_server=signed_server,
         skills=skills,
         added_by=added_by,
+        approve_until=approve_until,
     )
     try:
         async with session.begin_nested():
@@ -290,6 +293,40 @@ async def set_key(
 ) -> bool:
     """Store the connection's key, already encrypted (`encrypt_token`); None removes it."""
     return await _update_connection(session, tenant_id, connection_id, key_ciphertext=ciphertext)
+
+
+async def set_sign_in(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, sign_in: SignIn
+) -> bool:
+    return await _update_connection(session, tenant_id, connection_id, sign_in=sign_in)
+
+
+async def leave_to_admins(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
+) -> bool:
+    """Nobody but the admins manages the connection from now on."""
+    return await _update_connection(session, tenant_id, connection_id, added_by=None)
+
+
+async def set_approve_until(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID, until: datetime
+) -> bool:
+    return await _update_connection(session, tenant_id, connection_id, approve_until=until)
+
+
+async def end_approve_until(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
+) -> datetime | None:
+    """Take a moved connection's `approve_until`, so one listing alone is approved by it. None
+    when another took it."""
+    until = await session.scalar(
+        select(Connection.approve_until)
+        .where(Connection.tenant_id == tenant_id, Connection.id == connection_id)
+        .with_for_update()
+    )
+    if until is not None:
+        await _update_connection(session, tenant_id, connection_id, approve_until=None)
+    return until
 
 
 async def set_skills_mode(
@@ -574,12 +611,13 @@ async def set_tool(
     connection_id: uuid.UUID,
     name: str,
     level: Level,
-    by: uuid.UUID,
+    by: uuid.UUID | None,
     now: datetime,
     digest: str | None = None,
 ) -> bool:
-    """An admin's decision on a tool, for every wording of it, or only the wording `digest`; no
-    access holds for every wording. False when the tool is not listed."""
+    """The decision of an admin, or of the move (`by` None), on a tool, for every wording of it, or
+    only the wording `digest`; no access holds for every wording. False when the tool is not
+    listed."""
     named = (
         ConnectionTool.tenant_id == tenant_id,
         ConnectionTool.connection_id == connection_id,

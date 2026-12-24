@@ -1,37 +1,75 @@
-"""What an agent's definition said of each tool of a server, read once for whoever needs it."""
+"""What an agent's definition and rules said of each tool of a server becomes its level."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from daimon.core.connections.moved import Level, Said, said, terms
-from daimon.core.stores.connections import asks_for
+from daimon.core.connections.moved import Safety, Said, level, said, same_terms
+from daimon.core.stores.connection_moves import MoveRow
+from daimon.core.stores.connections import Level
+from daimon.core.tool_safety import ResolvedAgentToolRule, ToolSafetyPolicy
+from daimon.testing.shared_connections import moved_row
 
 RUN: dict[str, Any] = {"enabled": True, "permission_policy": {"type": "always_allow"}}
 ASK: dict[str, Any] = {"enabled": True, "permission_policy": {"type": "always_ask"}}
 OFF: dict[str, Any] = {**RUN, "enabled": False}
 
 
-@pytest.mark.parametrize(
-    ("default", "tool", "level", "others"),
-    [(RUN, ASK, "ask", "run"), (ASK, RUN, "run", "ask"), (RUN, OFF, "off", "run")],
-)
-def test_a_tool_has_its_own_level_and_the_rest_the_servers(
-    default: dict[str, Any], tool: dict[str, Any], level: Level, others: Level
-) -> None:
-    what = said({"toolsets": [{"default_config": default, "configs": [{"name": "t", **tool}]}]})
-    assert (what.level("t"), what.level("any other")) == (level, others), "one level per tool"
-
-    changes, asks = terms(what, late=False, asked=True)
-    assert changes == "allowed", "whoever could use it still can"
-    assert [asks_for(asks, name) for name in ("t", "any other")] == [
-        level == "ask",
-        others == "ask",
-    ], "what asked a person before still does"
-    assert terms(what, late=True, asked=False) == ("ask", ()), "a server nobody reviewed"
+def _row(
+    default: dict[str, Any] = RUN, tools: dict[str, dict[str, Any]] | None = None, **safety: Any
+) -> MoveRow:
+    configs = [{"name": name, **config} for name, config in (tools or {}).items()]
+    safety = {"policy": ToolSafetyPolicy(enabled=True)} | safety
+    entry = {"toolsets": [{"default_config": default, "configs": configs}]}
+    return moved_row(entry=entry, safety=Safety(**safety).model_dump(mode="json"))
 
 
 @pytest.mark.parametrize("toolsets", [[], [{}, {}]])
 def test_a_server_whose_tools_the_provider_left_out_has_none_on(toolsets: list[object]) -> None:
     assert said({"toolsets": toolsets}) == Said({}, "off"), "as the provider reads it"
+
+
+def _rule(kind: Any) -> ResolvedAgentToolRule:
+    return ResolvedAgentToolRule(rule=kind, scope="chat")
+
+
+@pytest.mark.parametrize(
+    ("rows", "tool", "expected"),
+    [
+        ([_row(tools={"get_page": OFF})], "get_page", "none"),
+        ([_row(ASK, {"get_page": RUN}, asked=True)], "get_page", "full"),
+        ([_row(ASK, asked=True)], "get_page", "ask"),
+        ([_row(ASK)], "get_page", "full"),  # Daimon's own rules answered it on Claude
+        ([_row()], "get_page", "full"),
+        ([_row()], "delete_page", "ask"),
+        ([_row(policy=ToolSafetyPolicy())], "delete_page", "full"),
+        (
+            [_row(policy=ToolSafetyPolicy(enabled=True, denied=("docs/get_page",)))],
+            "get_page",
+            "ask",
+        ),
+        ([_row(rules={"get_page": _rule("deny")})], "get_page", "none"),
+        ([_row(rules={"*": _rule("ask")})], "get_page", "ask"),
+        ([_row(OFF), _row()], "get_page", "full"),
+        ([_row(OFF), _row(OFF)], "get_page", "none"),
+        ([_row(ASK, asked=True), _row()], "get_page", "ask"),
+    ],
+)
+def test_a_tool_does_no_more_than_it_did(
+    rows: Sequence[MoveRow], tool: str, expected: Level
+) -> None:
+    assert level(rows, tool, None) == expected
+
+
+def test_a_write_the_operator_let_runs_do_goes_on_in_runs() -> None:
+    policy = ToolSafetyPolicy(enabled=True, unattended_writes=("docs/create_page",))
+    assert level([_row(policy=policy)], "create_page", None) == "full"
+    assert level([_row(policy=policy)], "delete_page", None) == "ask"
+
+
+def test_two_agents_share_a_connection_only_where_every_tool_is_the_same() -> None:
+    assert same_terms(_row(), _row(tools={"get_page": RUN}))
+    assert not same_terms(_row(), _row(tools={"get_page": OFF}))
+    assert not same_terms(_row(), _row(rules={"*": _rule("ask")}))
