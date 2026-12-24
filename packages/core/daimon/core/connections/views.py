@@ -116,11 +116,16 @@ def _entry(
 
 
 async def listing(
-    sessions: Sessions, actor: Actor, *, now: datetime, only: frozenset[uuid.UUID] | None = None
+    sessions: Sessions,
+    actor: Actor,
+    *,
+    now: datetime,
+    only: frozenset[uuid.UUID] | None = None,
+    managed: bool = False,
 ) -> list[Entry]:
     """The connections the reader sees, in the workspace's order: all of them for an admin,
-    otherwise those they reach. `only` is what a room may hear of (`agent_use.shown_in`), each
-    as anyone who only reaches it sees it."""
+    otherwise those they reach, and with `managed` those they only manage. `only` is what a
+    room may hear of (`agent_use.shown_in`), each as anyone who only reaches it sees it."""
     person = actor.person
     reach = only
     if only is None and not actor.admin:
@@ -130,7 +135,8 @@ async def listing(
         shares = await store.list_shares(session, tenant_id=person.tenant_id)
         entries: list[Entry] = []
         for conn in connections:
-            if (reach is not None and conn.id not in reach) or not (
+            own = managed and only is None and conn.added_by == person.account_id
+            if (reach is not None and conn.id not in reach and not own) or not (
                 only is None or conn.id in only
             ):
                 continue
@@ -138,8 +144,8 @@ async def listing(
             skills = await store.list_skills(
                 session, tenant_id=conn.tenant_id, connection_id=conn.id
             )
-            managed = only is None and manages(actor, conn)
-            entries.append(_entry(actor, conn, shares, tools, skills, managed))
+            theirs = only is None and manages(actor, conn)
+            entries.append(_entry(actor, conn, shares, tools, skills, theirs))
     return entries
 
 
@@ -153,9 +159,10 @@ async def named(
 ) -> Entry | Refused:
     """The connection the reader names, by handle, else by a name only one has. Only what they
     see is searched, so nobody learns of one they do not reach; `only` is `listing`'s, and in a
-    room a hidden one gets the same answer as one that does not exist. A card and the call it
+    room a hidden one gets the same answer as one that does not exist. One the reader manages
+    only as an agent's (`for_agents`) is found too. A card and the call it
     approves both find it here."""
-    entries = await listing(sessions, actor, now=now, only=only)
+    entries = await listing(sessions, actor, now=now, only=only, managed=True)
     return pick(entries, name, missing=UNKNOWN if only is None else PRIVATE_ONLY)
 
 

@@ -72,7 +72,8 @@ async def _reaching(
 
 async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tuple[Reach, ...]:
     """Every connection of the person's workspace they reach, by key. The adder reaches
-    theirs as the tester until a share is approved. A paused one is among them: `decide`
+    theirs as the tester until a share is approved, but one the move made for agents
+    (`for_agents`) is theirs to manage and in reach of nobody. A paused one is among them: `decide`
     refuses it, and `review` offers none of its tools or skills."""
     async with sessions() as session:
         connections = await store.list_connections(session, tenant_id=person.tenant_id)
@@ -88,7 +89,11 @@ async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tup
         )
         for conn in connections
     )
-    return tuple(r for r in found if r.shares or r.connection.added_by == person.account_id)
+    return tuple(
+        r
+        for r in found
+        if r.shares or (r.connection.added_by == person.account_id and not r.connection.for_agents)
+    )
 
 
 async def agents_shared(

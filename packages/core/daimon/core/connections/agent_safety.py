@@ -36,6 +36,7 @@ from daimon.core.connections.decide import Rule
 from daimon.core.connections.manage_card import TOO_LONG, manage_card
 from daimon.core.connections.model import Actor, Offered, Reach, Refused
 from daimon.core.connections.words import USES
+from daimon.core.stores.connections import asks_for
 from daimon.core.stores.turn_origins import get_live_origin
 from daimon.core.tool_safety import (
     CONNECTION_MANAGE_TOOLS,
@@ -62,8 +63,9 @@ _NAME_WIDTH: Final = 80
 
 def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn) -> Verdict:
     """Tool safety for the tools behind `use_tool` and `make_change` in this turn: the
-    operator's lists and the agent's and the channel's rules, read for each call. Whether the
-    tool reads is what an admin approved, never what its server says now."""
+    operator's lists, the agent's and the channel's rules, read for each call, and what asks
+    first on the connection (`Reach.asks`). Whether the tool reads is what an admin approved,
+    never what its server says now."""
 
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
         place = turn.place
@@ -95,6 +97,8 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
         )
         if unread:
             decided = read_error_verdict(decided, attended=place.attended)
+        if decided.outcome == "allow" and asks_for(reach.asks, tool.name):
+            return "ask"
         return decided.outcome
 
     return verdict

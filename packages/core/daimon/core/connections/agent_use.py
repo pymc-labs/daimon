@@ -473,9 +473,10 @@ async def _read(
             given=True,
             called=held_as.name,
             outside=held_as.outside,
+            asks=held_as.asks,
             signer=turn.signs_in(conn) if conn.id in signs_in else None,
         )
-        for conn, held_as in held
+        for conn, held_as in store.answering(held, signs_in)
     }
     taken = {reach.handle for reach in given.values()}
     own = () if person is None else await reachable(sessions, person, now=now)

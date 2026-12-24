@@ -165,8 +165,9 @@ class Reach:
     it was shared with can use it: they try it out, and every tool is offered to them.
     `shares` are the approved shares that name the person. `given` marks one an agent holds:
     `called` is its own name for it, `outside` whether it may use it where people from outside
-    read, and `signer` the person whose own sign-in it may use, None for nobody's. The person who
-    gave it is a `tester` too."""
+    read, `asks` the tools that ask before each call (`stores.connections.asks_for`), and `signer`
+    the person whose own sign-in it may use, None for nobody's. The person who gave it is a
+    `tester` too."""
 
     connection: ConnectionRow
     tester: bool
@@ -174,6 +175,7 @@ class Reach:
     given: bool = False
     called: str | None = None
     outside: bool = False
+    asks: tuple[str, ...] = ()
     signer: Person | None = None
 
     @property

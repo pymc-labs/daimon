@@ -114,8 +114,8 @@ async def given_servers(
             ),
             False,
         )
-        for conn, held in await store.agent_connections(
-            session, tenant_id=tenant_id, agent_id=agent_id
+        for conn, held in store.answering(
+            await store.agent_connections(session, tenant_id=tenant_id, agent_id=agent_id)
         )
     ]
 
