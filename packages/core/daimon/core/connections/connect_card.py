@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple
 
 from daimon.core.stores.connections import SignIn
@@ -28,10 +29,12 @@ _APPROVES: Final = "Sharing it approves its tools: reads with full access, chang
 
 
 class CardAction(NamedTuple):
-    """One button; `choice` is None on a card with one."""
+    """One button; `choice` is None on a card with one. `in_place` where a press is all it takes:
+    no form and no link of its presser's own follows it."""
 
     label: str
     choice: Choice | None = None
+    in_place: bool = False
 
 
 class Shown(BaseModel):
@@ -44,7 +47,7 @@ class Shown(BaseModel):
     `admin` is whether its person is an admin, for whom a share stands at once and approves
     tools: `approves` names them in lines, `named` holds the wordings those are. Both are empty
     until the server lists them. `choice` is what they pressed, kept while they enter a key or
-    sign in."""
+    sign in. `pressed` and `pressed_at` are a press that is being answered (`connect.hold`)."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -60,6 +63,8 @@ class Shown(BaseModel):
     approves: tuple[str, ...] = ()
     named: tuple[str, ...] | None = None
     choice: Literal["everyone", "me"] | None = None
+    pressed: Choice | None = None
+    pressed_at: datetime | None = None
 
 
 def plain(text: str, limit: int = _NAME_CHARS) -> str:
@@ -85,10 +90,11 @@ def actions(kind: str, shown: Shown | None) -> tuple[CardAction, ...]:
     if not shown.connects:
         return (CardAction("🔐 Enter it privately"),)
     everyone = f"For {plain(shown.space)}" if shown.space_id else "For everyone here"
+    at_once = shown.needs is None
     return (
-        CardAction(everyone, "everyone"),
-        CardAction("Only for me", "me"),
-        CardAction("Cancel", "cancel"),
+        CardAction(everyone, "everyone", at_once),
+        CardAction("Only for me", "me", at_once),
+        CardAction("Cancel", "cancel", True),
     )
 
 

@@ -4,6 +4,7 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 import type { Me } from "@/lib/types"
 import { PLATFORMS } from "@/modules/channels/lib"
 import type { DeletePreview, Profile } from "@/pages/Profile"
+import { signedInTo } from "./integrations"
 import { unauthorized, wait } from "./util"
 import { me, PEOPLE, WORKSPACES } from "./world"
 
@@ -21,9 +22,7 @@ const state: Profile = {
     { agent: mmm, files: ["/priors.md"] },
   ],
   connections: [
-    { kind: "microsoft", label: "Microsoft 365", agent: null, key: "" },
-    { kind: "mcp", label: "Linear", agent: daimon, key: "https://mcp.linear.app/sse" },
-    { kind: "mcp", label: "Notion", agent: daimon, key: "https://mcp.notion.com/mcp" },
+    { kind: "microsoft", label: "Microsoft 365", key: "" },
   ],
   sign_ins: [],
   chat_accounts: [{ platform: "discord", name: "maya.l" }],
@@ -105,6 +104,7 @@ export const profileHandlers: HttpHandler[] = [
     const user = me()
     return HttpResponse.json({
       ...state,
+      connections: [...state.connections, ...(user ? signedInTo(user.id) : [])],
       name: user?.name ?? "",
       sign_ins: (user?.identities ?? []).map((i, n) => ({ id: `i${n}`, provider: i.provider, label: i.label })),
     })
@@ -118,8 +118,8 @@ export const profileHandlers: HttpHandler[] = [
   }),
   http.post("/api/profile/connections/disconnect", async ({ request }) => {
     await wait(300)
-    const b = (await request.json()) as { kind: string; agent_id?: string; key?: string }
-    const i = state.connections.findIndex((c) => c.kind === b.kind && (c.agent?.id ?? undefined) === (b.agent_id ?? undefined) && c.key === (b.key ?? ""))
+    const b = (await request.json()) as { kind: string }
+    const i = state.connections.findIndex((c) => c.kind === b.kind)
     if (i < 0) return GONE()
     state.connections.splice(i, 1)
     return HttpResponse.json({ ok: true })

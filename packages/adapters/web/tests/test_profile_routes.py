@@ -22,6 +22,7 @@ from daimon.core.features.registry import BACKEND_NAMES
 from daimon.core.platform_words import WORDS
 from daimon.core.stores import (
     accounts,
+    connector_tokens,
     erasure_capture,
     erasure_work,
     mcp_tokens,
@@ -33,6 +34,7 @@ from daimon.core.stores import (
     web_sessions,
     workspace_members,
 )
+from daimon.core.stores import connections as connections_store
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform, WebPersonRow
 from daimon.core.web_admin import token_sha256
 from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
@@ -176,6 +178,41 @@ async def test_the_profile_lists_the_persons_own_sign_ins_and_keys(rig: Rig) -> 
     assert [k["id"] for k in body["keys"]] == [str(mine)], f"only their own keys list: {body}"
     assert len(body["sign_ins"]) == 1, f"one sign-in is linked: {body}"
     assert body["memory"] == [] and body["connections"] == [], f"nothing else is held: {body}"
+
+
+async def test_a_person_sees_and_ends_their_sign_in_to_a_connection(rig: Rig) -> None:
+    """Only the person's own sign-in lists, under the connection's name, and only it ends:
+    also where Connections is off, as here."""
+    async with rig.open() as (client, ws):
+        other = await funded_workspace(rig.factory)
+        async with rig.factory.begin() as db:
+            mine = await connections_store.create_connection(
+                db, tenant_id=ws.tenant_id, key="docs", name="Docs", url="https://docs.example.com/mcp",
+                sign_in="person", signed_server=None, added_by=None,
+            )  # fmt: skip
+            await connections_store.create_connection(
+                db, tenant_id=ws.tenant_id, key="open", name="Open", url="https://open.example.com/mcp",
+                sign_in="none", signed_server=None, added_by=None,
+            )  # fmt: skip
+            for account in (ws.person.account_id, other.person.account_id):
+                await connector_tokens.upsert_connector_token(
+                    db, tenant_id=ws.tenant_id, account_id=account, agent_id=mine.id,
+                    server_url=mine.url, access_token_encrypted=b"t", refresh_token_encrypted=None,
+                    token_endpoint="https://auth.example.com/token", client_id="c",
+                    client_secret_encrypted=None, token_endpoint_auth_method="none", scope=None,
+                    resource=None, expires_at=None, refresh_owner="daimon", now=datetime.now(UTC),
+                )  # fmt: skip
+        body = (await client.get("/api/profile")).json()
+        ended = await client.delete(f"/api/integrations/connections/{mine.id}/sign-in")
+        after = (await client.get("/api/profile")).json()
+        async with rig.factory() as db:
+            others = await connector_tokens.has_token(
+                db, agent_id=mine.id, account_id=other.person.account_id
+            )
+    assert body["connections"] == [{"kind": "connection", "label": "Docs", "key": str(mine.id)}], (
+        body
+    )
+    assert (ended.status_code, after["connections"], others) == (204, [], True), ended.text
 
 
 async def test_a_person_revokes_their_own_key_and_never_anothers(rig: Rig) -> None:

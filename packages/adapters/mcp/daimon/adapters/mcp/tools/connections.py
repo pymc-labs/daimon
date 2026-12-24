@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated
 
+import httpx
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -26,6 +27,7 @@ from daimon.adapters.mcp.tools.setup_target import (
     origin_channel_id,
     resolve_setup_agent,
 )
+from daimon.adapters.mcp.tools.teams._directory import people_here
 from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import calls, inbox, requests, review, views, words
 from daimon.core.connections.agent_use import (
@@ -54,7 +56,17 @@ from daimon.core.connections.model import (
     shown_address,
     shown_host,
 )
-from daimon.core.connections.people import NO_SPACE_MEMBERS, PEOPLE, SPACE_MEMBERS, is_id, written
+from daimon.core.connections.people import (
+    NO_SPACE_MEMBERS,
+    ONE_PERSON,
+    PEOPLE,
+    SPACE_MEMBERS,
+    Listed,
+    can_name,
+    is_id,
+    named,
+    shown,
+)
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_words import space_for
@@ -66,6 +78,7 @@ from daimon.core.stores.identity import (
     get_or_create_platform_principal,
     platform_external_ids,
 )
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.spaces import space_ids
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -74,6 +87,7 @@ from pydantic import BaseModel, Field
 _NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
 _NOT_HERE = "Connections can only be managed from a chat by a person."
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
+_NOBODY_LISTED = "The chat app did not say who is here, so nothing was done. Try again in a moment."
 _CALLS_SHOWN = 30
 
 
@@ -83,7 +97,10 @@ Handle = Annotated[
 ]
 People = Annotated[
     tuple[str, ...],
-    Field(description="User ids as the chat platform writes them. Not mentions or names."),
+    Field(
+        description="User ids as the chat platform writes them. Not mentions or names. Where "
+        "people never see an id: each person's full name or work email address."
+    ),
 ]
 Everyone = Annotated[bool, Field(description="Everyone, not one person or one Space.")]
 SpaceName = Annotated[str | None, Field(description="The name of a Space.")]
@@ -310,6 +327,28 @@ def _said(lines: list[tuple[str, Outcome]]) -> str:
     return "\n".join(texts)
 
 
+async def _persons(
+    runtime: McpRuntime, auth: AuthIdentity, platform: str, said: Sequence[str]
+) -> list[Listed]:
+    """Each person named: by their id, or by name or email address where people go by name."""
+    if not all(can_name(platform, person) for person in said):
+        raise ToolError(f"Name a person by their {PEOPLE[platform].ask}.")
+    ids = {person: Listed(person) for person in said if is_id(platform, person)}
+    if len(ids) == len(set(said)):
+        return list(ids.values())
+    try:
+        here = await people_here(runtime, auth)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise ToolError(_NOBODY_LISTED) from exc
+    found: list[Listed] = []
+    for person in said:
+        match = ids.get(person) or named(platform, person, here)
+        if isinstance(match, Refused):
+            raise ToolError(match.text)
+        found.append(match)
+    return found
+
+
 async def _targets(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -319,17 +358,17 @@ async def _targets(
     space: str | None,
     share: bool = False,
 ) -> list[_Target]:
-    """Who a share is for: each person by their platform's user id, everyone, a Space by name.
+    """Who a share is for: each person as `_persons` finds them, everyone, a Space by name.
     Sharing reaches a member of the workspace who has not used Daimon yet: their principal is
     made."""
     found: list[_Target] = []
     platform = auth.platform or ""
     if space is not None and platform not in SPACE_MEMBERS:
         raise ToolError(NO_SPACE_MEMBERS)
+    # Before the session: Teams may be asked who is here.
+    persons = {p.user_id: p for p in await _persons(runtime, auth, platform, people)}
     async with runtime.session_factory() as session:
-        for user_id in dict.fromkeys(people):
-            if not is_id(platform, user_id):
-                raise ToolError(f"Name a person by their {PEOPLE[platform].ask}.")
+        for user_id, person in persons.items():
             principal = await find_platform_principal(
                 session, tenant_id=auth.tenant_id, platform=platform, external_id=user_id
             )
@@ -342,21 +381,26 @@ async def _targets(
                 principal = await get_or_create_platform_principal(
                     session, tenant_id=auth.tenant_id, platform=platform, external_id=user_id
                 )
-                await session.commit()
-            found.append(
-                _Target(
-                    written(platform, user_id) or "One person",
-                    "person",
-                    person_id=principal.account_id,
+            if share and person.name is not None:  # so a list can say who has it
+                await upsert_user_names(
+                    session,
+                    tenant_id=auth.tenant_id,
+                    platform=platform,
+                    names={user_id: KnownName(person.name)},
                 )
+            await session.commit()
+            names = await shown(
+                session, tenant_id=auth.tenant_id, platform=platform, user_ids=[user_id]
             )
+            label = person.name or names.get(user_id) or ONE_PERSON
+            found.append(_Target(label, "person", person_id=principal.account_id))
         if everyone:
             found.append(_Target("Everyone", "everyone"))
         if space is not None:
-            named = (await space_ids(session, tenant_id=auth.tenant_id)).named
-            if space not in named:
+            spaces = (await space_ids(session, tenant_id=auth.tenant_id)).named
+            if space not in spaces:
                 raise ToolError(NO_SPACE)
-            found.append(_Target(space, "space", space_id=named[space]))
+            found.append(_Target(space, "space", space_id=spaces[space]))
     if not found:
         raise ToolError(CHOOSE)
     return found
@@ -372,8 +416,11 @@ async def _share_lines(
             platform=platform,
             account_ids={s.person_id for s in shares if s.person_id is not None},
         )
-        named = (await space_ids(session, tenant_id=tenant_id)).named
-    spaces = {space_id: label for label, space_id in named.items()}
+        who_is = await shown(
+            session, tenant_id=tenant_id, platform=platform, user_ids=users.values()
+        )
+        spaces_here = (await space_ids(session, tenant_id=tenant_id)).named
+    spaces = {space_id: label for label, space_id in spaces_here.items()}
 
     def who(share: store.ShareRow) -> str:
         match share.audience:
@@ -382,10 +429,8 @@ async def _share_lines(
             case "space":
                 return (share.space_id and spaces.get(share.space_id)) or "A Space"
             case "person":
-                return (
-                    written(platform, share.person_id and users.get(share.person_id))
-                    or "One person"
-                )
+                user_id = None if share.person_id is None else users.get(share.person_id)
+                return ONE_PERSON if user_id is None else who_is.get(user_id, ONE_PERSON)
 
     return [ShareLine(who=who(s), state=s.state) for s in shares]
 
@@ -451,6 +496,17 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
             platform=platform,
             account_ids={a.share.person_id for a in asked if a.share and a.share.person_id},
         )
+        asked_by = {
+            a.request.id: a.request.requester_platform_user_id
+            for a in asked
+            if a.request.requester_platform == platform
+        }
+        names = await shown(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            user_ids=[*users.values(), *asked_by.values()],
+        )
     return ConnectionList(
         connections=lines,
         coding_tool=coding_tool,
@@ -461,16 +517,11 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
                 kind=a.request.kind,
                 detail=inbox.detail(
                     a,
-                    who=written(platform, users.get(a.share.person_id))
+                    who=names.get(users.get(a.share.person_id, ""))
                     if a.share and a.share.person_id
                     else None,
                 ),
-                asked_by=written(
-                    platform,
-                    a.request.requester_platform_user_id
-                    if a.request.requester_platform == platform
-                    else None,
-                ),
+                asked_by=names.get(asked_by.get(a.request.id) or ""),
             )
             for a in asked
         ],
@@ -551,10 +602,17 @@ async def list_connection_calls_impl(
             runtime.client, tenant_id=tenant_id, records=runtime.session_factory
         )
     }
+    async with runtime.session_factory() as session:
+        names = await shown(
+            session,
+            tenant_id=tenant_id,
+            platform=actor.person.platform,
+            user_ids=[c.platform_user_id for c in recent],
+        )
     return [
         CallLine(
             at=c.at.isoformat(timespec="minutes"),
-            who=written(actor.person.platform, c.platform_user_id),
+            who=names.get(c.platform_user_id or ""),
             agent=calls.agent_label(c.agent_id, agent_names),
             connection=c.connection_key,
             tool=c.tool,
@@ -786,7 +844,9 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def list_connection_calls(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Annotated[str | None, Field(description="Only this connection.")] = None,
-        person: Annotated[str | None, Field(description="Only this person's user id.")] = None,
+        person: Annotated[
+            str | None, Field(description="Only this person, named as in share_connection.")
+        ] = None,
     ) -> list[CallLine]:
         """Admin only: the latest uses of connections, newest first, with the agent that made
         each (agent is empty for a person's own use, who is the person it was for) and whether

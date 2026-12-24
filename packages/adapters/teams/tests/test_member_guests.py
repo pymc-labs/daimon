@@ -1,0 +1,236 @@
+"""The roster of each team keeps whether a person is a guest, and "everyone here" follows it."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+from daimon.adapters.teams.installations import TeamInstalls
+from daimon.adapters.teams.member_sync import TeamMembers, sdk_roster
+from daimon.core.connections.access import reachable
+from daimon.core.connections.model import Person
+from daimon.core.stores import connections as store
+from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.sim.network import ProviderNetwork
+from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
+from microsoft_teams.api import UninstalledActivity
+from microsoft_teams.apps import App
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .conftest import (
+    ENTRA_TENANT_ID,
+    TeamsApiFake,
+    build_teams_runtime,
+    make_channel_activity,
+    post_activity,
+    running_service,
+)
+
+_NOW = datetime(2026, 5, 1, tzinfo=UTC)
+_ELSEWHERE = str(uuid.UUID(int=99))
+MEMBER, GUEST, ANONYMOUS, OUTSIDER, SILENT, UNLISTED = (
+    str(uuid.UUID(int=n)) for n in range(10, 16)
+)
+
+Sessions = async_sessionmaker[AsyncSession]
+
+
+class Organisation:
+    """A Teams organisation with a connection shared with everyone and a person for each user
+    id; its member list is written only by `TeamMembers`, from the simulated rosters."""
+
+    def __init__(self, sessions: Sessions, teams: BotFrameworkAPI, app: App) -> None:
+        self.sessions, self.teams, self.app = sessions, teams, app
+        self.people: dict[str, Person] = {}
+        self.woken = 0
+
+    async def start(self, *users: str) -> None:
+        async with self.sessions.begin() as session:
+            tenant = await make_tenant(session, platform="teams", workspace_id=ENTRA_TENANT_ID)
+            adder = await make_account(session, tenant=tenant)
+            connection = await store.create_connection(
+                session, tenant_id=tenant.id, key="docs", name="Docs",
+                url="https://docs.example.com/mcp", sign_in="none", signed_server=None,
+                added_by=adder.id,
+            )  # fmt: skip
+            await store.add_share(
+                session, tenant_id=tenant.id, connection_id=connection.id, audience="everyone",
+                state="approved", requested_by=adder.id,
+            )  # fmt: skip
+            for user in users:
+                account = await make_account(session, tenant=tenant)
+                await make_platform_principal(
+                    session, platform="teams", external_id=user, tenant=tenant, account=account
+                )
+                self.people[user] = Person(tenant.id, account.id, "teams", user, ENTRA_TENANT_ID)
+        self.tenant_id, self.connection_id, self.adder_id = tenant.id, connection.id, adder.id
+        self.sync = TeamMembers(
+            self.sessions, sdk_roster(self.app),
+            tenant_id=tenant.id, entra_tenant_id=ENTRA_TENANT_ID, team_gap_s=0,
+        )  # fmt: skip
+
+    async def install(self, team: str, *roster: dict[str, Any]) -> None:
+        self.teams.rosters[team] = list(roster)
+        async with self.sessions.begin() as session:
+            await record_teams_installation(
+                session, tenant_id=self.tenant_id, team_id=team, group_id=f"g-{team}", name=team
+            )
+
+    async def uninstall(self, team: str) -> None:
+        def woken() -> None:
+            self.woken += 1
+
+        installs = TeamInstalls(
+            self.sessions, cast(Any, None), tenant_id=self.tenant_id,
+            entra_tenant_id=ENTRA_TENANT_ID, teams_changed=woken,
+        )  # fmt: skip
+        payload = {
+            "type": "installationUpdate", "action": "remove", "id": "a1", "channelId": "msteams",
+            "from": {"id": "29:admin"}, "recipient": {"id": "28:bot"},
+            "conversation": {
+                "id": team, "conversationType": "channel", "tenantId": ENTRA_TENANT_ID,
+            },
+            "channelData": {"team": {"id": team}},
+        }  # fmt: skip
+        context = SimpleNamespace(activity=UninstalledActivity.model_validate(payload))
+        await installs.on_uninstall(cast(Any, context))
+
+    async def share_with(self, user: str) -> None:
+        async with self.sessions.begin() as session:
+            await store.add_share(
+                session, tenant_id=self.tenant_id, connection_id=self.connection_id,
+                audience="person", person_id=self.people[user].account_id, state="approved",
+                requested_by=self.adder_id,
+            )  # fmt: skip
+
+    async def reaches(self, user: str) -> bool:
+        return bool(await reachable(self.sessions, self.people[user], now=_NOW))
+
+    async def guests(self) -> dict[str, bool | None]:
+        async with self.sessions() as session:
+            rows = await session.execute(
+                text("SELECT platform_user_id, is_guest FROM workspace_members")
+            )
+            return {user: guest for user, guest in rows.tuples()}
+
+
+@pytest.fixture
+async def organisation(
+    db_session: AsyncSession, db_session_factory: Sessions, stub_bot_token: None
+) -> AsyncIterator[Organisation]:
+    del db_session, stub_bot_token
+    teams = BotFrameworkAPI(tenant=ENTRA_TENANT_ID)
+    network = ProviderNetwork({teams.host: teams})
+    with network.installed():
+        app = App(client_id="bot", client_secret="s", tenant_id=ENTRA_TENANT_ID)
+        yield Organisation(db_session_factory, teams, app)
+
+
+async def test_a_round_records_who_is_a_guest(organisation: Organisation) -> None:
+    o = organisation
+    await o.start(MEMBER, GUEST, ANONYMOUS, OUTSIDER, SILENT, UNLISTED)
+    await o.install(
+        "t1",
+        roster_member(MEMBER, tenant=ENTRA_TENANT_ID),
+        roster_member(GUEST, role="guest", tenant=ENTRA_TENANT_ID),
+        roster_member(ANONYMOUS, role="anonymous"),
+        roster_member(OUTSIDER, tenant=_ELSEWHERE),
+        roster_member(SILENT, role=None),
+        {"id": "28:bot", "name": "daimon"},
+    )
+    assert await o.sync.read_once(), "no team came or went meanwhile"
+
+    assert await o.guests() == {
+        MEMBER: False, GUEST: True, ANONYMOUS: True, OUTSIDER: True, SILENT: None,
+    }, "the bot is nobody"  # fmt: skip
+    reached = {user for user in o.people if await o.reaches(user)}
+    assert reached == {MEMBER}, "only a listed member the roster says is not a guest is the team"
+
+
+async def test_every_page_of_every_team_is_read(organisation: Organisation) -> None:
+    o = organisation
+    await o.start()
+    many = [str(uuid.UUID(int=n)) for n in range(1000, 1600)]
+    await o.install("t1", *(roster_member(user) for user in many))
+    await o.install("t2", roster_member(MEMBER))
+    await o.sync.read_once()
+    assert await o.guests() == dict.fromkeys([*many, MEMBER], False), "601 people in two teams"
+
+
+async def test_someone_in_no_team_any_more_loses_what_was_shared_with_them(
+    organisation: Organisation,
+) -> None:
+    o = organisation
+    await o.start(MEMBER, GUEST, UNLISTED)
+    for user in o.people:
+        await o.share_with(user)
+    await o.install("t1", roster_member(MEMBER), roster_member(GUEST, role="guest"))
+    await o.install("t2", roster_member(MEMBER))
+    await o.sync.read_once()
+
+    o.teams.rosters["t1"] = []
+    del o.teams.rosters["t2"]
+    await o.sync.read_once()
+    assert set(await o.guests()) == {MEMBER, GUEST}, "a team that cannot be read proves nothing"
+    assert await o.reaches(GUEST), "so nobody lost their share"
+
+    o.teams.rosters["t2"] = [roster_member(MEMBER)]
+    await o.sync.read_once()
+    assert await o.guests() == {MEMBER: False}, "the guest is in no team now"
+    assert not await o.reaches(GUEST), "the share by name is gone"
+    assert await o.reaches(UNLISTED), "a person no team ever listed did not leave"
+
+
+async def test_removing_the_app_from_a_team_is_not_its_people_leaving(
+    organisation: Organisation,
+) -> None:
+    o = organisation
+    await o.start(MEMBER, GUEST)
+    await o.share_with(GUEST)
+    await o.install("t1", roster_member(MEMBER))
+    await o.install("t2", roster_member(GUEST, role="guest"))
+    await o.sync.read_once()
+    await o.uninstall("t2")
+    assert (await o.guests(), o.woken) == ({}, 1), "the list starts over, soon"
+    await o.sync.read_once()
+    assert await o.guests() == {MEMBER: False}, "the team that is left"
+    assert await o.reaches(GUEST), "what was shared by name stays"
+
+
+async def test_a_read_that_an_uninstall_overtakes_is_dropped(organisation: Organisation) -> None:
+    o = organisation
+    await o.start()
+    await o.install("t1", roster_member(MEMBER))
+    await o.install("t2", roster_member(GUEST, role="guest"))
+    read = o.sync._roster
+
+    async def slow(team: str) -> Any:
+        people = await read(team)
+        if team == "t2":
+            await o.uninstall("t2")
+        return people
+
+    o.sync._roster = slow
+    assert not await o.sync.read_once(), "read again"
+    assert await o.guests() == {}, "nothing of the older read is written"
+
+
+async def test_someone_joining_a_team_wakes_a_round(
+    db_session_factory: Sessions, provisioned_tenant: None, entra_env: None, stub_bot_token: None
+) -> None:
+    del provisioned_tenant, entra_env, stub_bot_token
+    async with running_service(build_teams_runtime(db_session_factory), TeamsApiFake()) as service:
+        members = service.turns._members
+        assert members is not None and not members._woken.is_set(), "nothing happened yet"
+        joined = make_channel_activity() | {
+            "type": "conversationUpdate", "membersAdded": [{"id": "29:new"}],
+            "channelData": {"team": {"id": "t1"}, "eventType": "teamMemberAdded"},
+        }  # fmt: skip
+        await post_activity(service, joined)
+        assert members._woken.is_set(), "a joiner is read soon, not in hours"

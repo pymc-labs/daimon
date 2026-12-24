@@ -76,10 +76,9 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
     Not an account from another organisation (`foreign_home_id`, recorded once Slack or Teams
     shows one asking: a Slack Connect or other-organisation user), and not a person who only
     visits the web app. Where the Discord server names internal roles, the person must hold
-    one now (`person_standing`); a standing nobody can read counts as no. On Slack the member
-    list must say the person is not a guest (single-channel guests included): not listed, or
-    not recorded, counts as no. A guest inside the same Teams workspace is not recorded
-    anywhere yet, so they count as the team; Teams' member list comes in a later part."""
+    one now (`person_standing`); a standing nobody can read counts as no. On Slack and Teams
+    the member list must say the person is not a guest (Slack's single-channel guests
+    included): not listed, or not recorded, counts as no."""
     async with sessions() as session:
         tenant_id, account_id = person.tenant_id, person.account_id
         if await agent_owners.has_foreign_principal(session, tenant_id, account_id):
@@ -92,9 +91,9 @@ async def on_the_team(sessions: Sessions, person: Person) -> bool:
         tenant = await get_tenant(session, tenant_id)
         if tenant is None:
             return False
-        if tenant.platform == "slack":
+        if tenant.platform in ("slack", "teams"):
             users = await platform_external_ids(
-                session, tenant_id=tenant_id, platform="slack", account_ids=[account_id]
+                session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[account_id]
             )
             user_id = users.get(account_id)
             guest = (

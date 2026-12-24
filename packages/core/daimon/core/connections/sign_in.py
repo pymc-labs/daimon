@@ -159,3 +159,14 @@ async def end(session: AsyncSession, person: Person, conn: ConnectionRow) -> boo
         return False
     await token_store.delete_connector_token(session, tenant_id=person.tenant_id, token_id=row.id)
     return True
+
+
+async def held(session: AsyncSession, person: Person) -> list[ConnectionRow]:
+    """The connections this person is signed in to with their own account, in the workspace's
+    order, also those they no longer reach."""
+    return [
+        conn
+        for conn in await connections_store.list_connections(session, tenant_id=person.tenant_id)
+        if conn.sign_in == "person"
+        and await token_store.has_token(session, agent_id=conn.id, account_id=person.account_id)
+    ]

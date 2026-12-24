@@ -12,11 +12,12 @@ that a person let an agent use their connections in one place: a conversation, a
 watch, a workflow or a channel. `connections.outside` lets one be used where people from
 outside read; a signed connection copies what the operator's settings say of its server
 (`answers_per_person`, `kept_to_spaces`, `withdrawn`). `workspace_members.is_guest` records
-whether Slack lists a member as a guest (empty: not recorded), so "everyone here" can leave out
-a guest of the same workspace. `connection_moves` keeps each server an agent had that became a
-connection, exact enough to put back, and `connections.approve_until` lets the first listing of one
-in. `tenants.servers_open_until` is until when a server found in a definition is moved with its
-tools approved as they are: a week for the workspaces that exist now, never for later ones.
+whether Slack or Teams lists a member as a guest (empty: not recorded), so "everyone here" can
+leave out a guest of the same workspace. `connection_moves` keeps each server an agent had that
+became a connection, exact enough to put back, and `connections.approve_until` lets the first
+listing of one in. `tenants.servers_open_until` is until when a server found in a definition is
+moved with its tools approved as they are: a week for the workspaces that exist now, never for
+later ones.
 `agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
 without an owner instead of an admin-only one.
 The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`

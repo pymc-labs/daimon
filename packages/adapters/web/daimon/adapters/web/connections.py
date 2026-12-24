@@ -18,7 +18,7 @@ from typing import Annotated, Literal
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web.admin_common import listed_agents, names_by_account
 from daimon.adapters.web.agent_access import actor_of, agents_client, change_deps, edit_refusal
-from daimon.adapters.web.caller import WebCaller, requires
+from daimon.adapters.web.caller import WebCaller, current_caller, requires
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_editing
@@ -764,9 +764,13 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return Link(link=link)
 
     @router.delete(f"{base}/{{connection_id}}/sign-in", status_code=204)
-    async def end_sign_in(connection_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
+    async def end_sign_in(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID, caller: Annotated[WebCaller, Depends(current_caller)]
+    ) -> Response:
+        """Only the caller's own sign-in ends, so this works with Connections off too: the
+        profile lists it either way."""
         actor = await asker(caller)
-        await calls.end_sign_in(deps(), actor.person, connection_id)
+        await calls.end_sign_in(runtime.sessionmaker, actor.person, connection_id)
         await settle(actor, "sign_out", Done())
         return Response(status_code=204)
 

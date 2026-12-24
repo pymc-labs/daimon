@@ -31,9 +31,6 @@
   "DELETE /api/agents/{agent_id}/keys/{key}": {
    "tool": "remove_agent_key"
   },
-  "DELETE /api/agents/{agent_id}/mcp/{key}/token": {
-   "tool": "detach_mcp_server"
-  },
   "DELETE /api/agents/{agent_id}/nodes/data_server/tokens/{token_id}": {
    "gap": "data-server node token revoke; move nodes.data_server to core first"
   },
@@ -540,9 +537,6 @@
   },
   "PUT /api/agents/{agent_id}/keys/{key}": {
    "tool": "request_agent_key"
-  },
-  "PUT /api/agents/{agent_id}/mcp/{key}/token": {
-   "tool": "request_mcp_token"
   },
   "PUT /api/agents/{agent_id}/nodes/data_server/tools": {
    "gap": "data-server node tool switches; move nodes.data_server to core first"

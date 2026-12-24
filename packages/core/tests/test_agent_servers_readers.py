@@ -118,9 +118,6 @@ ALLOWED: dict[str, tuple[str, ...]] = {
         MCP + "tools/skill_uploads.py",
         MCP + "watch_polling.py",
     ),
-    "shows who signed in to a definition's server, which a connection keeps for itself": (
-        WEB + "integrations.py",
-    ),
 }
 
 

@@ -1,6 +1,7 @@
 """What the one card that connects a server does, the same in every chat: from the card to the
 work that goes on. Each adapter's tests run `CONTRACT` through its own drawing and presses, in a
-channel and in a private chat, and `PRIVATE_CONTRACT` where a private chat goes on by itself."""
+channel and in a private chat, and `PERSONAL_CONTRACT` where a private chat goes on by itself.
+`PRIVATE_CONTRACT` adds the rules of a chat Daimon keeps a conversation for (Discord, Slack)."""
 
 from __future__ import annotations
 
@@ -164,9 +165,10 @@ async def _post(
         )
 
 
-async def _asked(
+async def asked(
     chat: ConnectChat, who: Who, *, space: tuple[uuid.UUID, str] | None = None, room: bool = True
 ) -> CredentialRequestRow:
+    """The card a person's agent asks them with."""
     here = Here(chat.places(who)["origin_thread_id"], READERS if room else None, space)
     actor = Actor(chat.person(who), admin=who == "admin")
     found = await connect.propose(chat.deps, actor, url=URL, name="Tracker", here=here)
@@ -210,7 +212,7 @@ _NOTHING: Final = _Left([], [], 0, 0, [])
 
 
 async def for_everyone_by_an_admin(chat: ConnectChat) -> None:
-    row = await _asked(chat, "admin")
+    row = await asked(chat, "admin")
     card = await chat.card(row)
     assert card.buttons == (EVERYONE, ME, CANCEL), "every answer is on the one card"
     for word in ("Connect Tracker?", "mcp.tracker.example.com", READERS, "find_bug", "file_bug"):
@@ -223,7 +225,7 @@ async def for_everyone_by_an_admin(chat: ConnectChat) -> None:
 
 async def for_everyone_by_a_member(chat: ConnectChat) -> None:
     """Theirs at once; the admins are asked, and nothing waits for them."""
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     assert await chat.press("member", row, EVERYONE) == Told()
     left = await _left(chat, "member")
     assert left == _done(chat, "member", ("everyone", "pending"), requests=1)
@@ -232,7 +234,7 @@ async def for_everyone_by_a_member(chat: ConnectChat) -> None:
 
 async def only_for_me(chat: ConnectChat) -> None:
     """Nobody is asked anything, an admin's card neither, and the yes runs out in a day."""
-    row = await _asked(chat, "admin")
+    row = await asked(chat, "admin")
     assert await chat.press("admin", row, ME) == Told()
     assert await _left(chat, "admin") == _done(chat, "admin")
     assert "Tracker is connected for you." in (await chat.card(row)).words
@@ -241,7 +243,7 @@ async def only_for_me(chat: ConnectChat) -> None:
 
 async def cancelled(chat: ConnectChat) -> None:
     chat.server.wants = "key"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     assert await chat.press("member", row, CANCEL) == Told(), "and no key is asked for"
     assert await _left(chat, "member") == _NOTHING
     assert "Tracker is not connected." in (await chat.card(row)).words
@@ -249,7 +251,7 @@ async def cancelled(chat: ConnectChat) -> None:
 
 
 async def with_no_readers_to_name(chat: ConnectChat) -> None:
-    row = await _asked(chat, "member", room=False)
+    row = await asked(chat, "member", room=False)
     card = await chat.card(row)
     assert "can read" not in card.words and card.buttons == (EVERYONE, ME, CANCEL)
 
@@ -257,7 +259,7 @@ async def with_no_readers_to_name(chat: ConnectChat) -> None:
 async def with_a_key(chat: ConnectChat) -> None:
     """The form follows the press, and keeps what the press chose."""
     chat.server.wants = "key"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     wrong = await chat.press("member", row, EVERYONE, "sk-wrong")
     assert wrong.words and await _left(chat, "member") == _NOTHING, "a wrong key saves nothing"
     assert (await chat.card(row)).buttons == (EVERYONE, ME, CANCEL), "and is typed again"
@@ -270,7 +272,7 @@ async def with_a_key(chat: ConnectChat) -> None:
 async def with_a_sign_in(chat: ConnectChat) -> None:
     """The link is the presser's alone, and what the press chose holds once they are back."""
     chat.server.wants = "person"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     told = await chat.press("member", row, EVERYONE)
     assert told.link is not None and told.link not in (await chat.card(row)).words
     left = await _left(chat, "member")
@@ -282,7 +284,7 @@ async def with_a_sign_in(chat: ConnectChat) -> None:
 
 async def pressed_twice(chat: ConnectChat) -> None:
     """At once and once more: the first answer is the only one."""
-    row = await _asked(chat, "admin")
+    row = await asked(chat, "admin")
     await asyncio.gather(*(chat.press("admin", row, ME) for _ in range(2)))
     assert await _left(chat, "admin") == _done(chat, "admin")
     assert (await chat.press("admin", row, EVERYONE)).words, "the presser is told"
@@ -292,7 +294,7 @@ async def pressed_twice(chat: ConnectChat) -> None:
 async def pressed_by_another_person(chat: ConnectChat) -> None:
     """An admin neither: a yes is the asker's own."""
     chat.server.wants = "key"
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     for label in (EVERYONE, ME, CANCEL):
         assert (await chat.press("admin", row, label, KEY)).words
     for who in ("admin", "member"):
@@ -301,7 +303,7 @@ async def pressed_by_another_person(chat: ConnectChat) -> None:
 
 
 async def pressed_too_late(chat: ConnectChat) -> None:
-    row = await _asked(chat, "member")
+    row = await asked(chat, "member")
     async with chat.deps.upstream.sessions.begin() as session:
         await session.execute(
             text("UPDATE credential_requests SET expires_at = now() - interval '1 minute'")
@@ -415,15 +417,10 @@ class _AsksFirst(httpx.AsyncByteStream):
         yield sse_response(turn_events(agent_text=ANSWER)).content
 
 
-async def private_rooms(
-    sessions: async_sessionmaker[AsyncSession],
-    people: dict[Who, Person],
-    *,
-    workspace_id: str,
-    channels: dict[Who, str],
-    routes: dict[Who, str],
+async def private_turns(
+    sessions: async_sessionmaker[AsyncSession], people: dict[Who, Person]
 ) -> PrivateRooms:
-    """Each person's private conversation with `AGENT`, moved from the channel `SOURCE`."""
+    """The turns `AGENT` runs for these people, with no conversation yet."""
     tenant_id = people["member"].tenant_id
     async with sessions.begin() as session:
         tenant = await get_tenant(session, tenant_id)
@@ -469,6 +466,20 @@ async def private_rooms(
         ),
     )
     rooms = PrivateRooms(deps, sent, {}, calls)
+    return rooms
+
+
+async def private_rooms(
+    sessions: async_sessionmaker[AsyncSession],
+    people: dict[Who, Person],
+    *,
+    workspace_id: str,
+    channels: dict[Who, str],
+    routes: dict[Who, str],
+) -> PrivateRooms:
+    """Each person's private conversation with `AGENT`, moved from the channel `SOURCE`."""
+    rooms = await private_turns(sessions, people)
+    deps, tenant_id = rooms.turns, people["member"].tenant_id
     for who, person in people.items():
         user = person.platform_user_id
         admission = await admit(
@@ -491,7 +502,7 @@ _PrivateRule = Callable[[PrivateChat], Awaitable[None]]
 async def _asked_and_pressed(chat: PrivateChat, wants: Wants) -> str | None:
     """A member connects the server for themselves; the link they sign in with, if any."""
     chat.server.wants = wants
-    row = await _asked(chat, "member", room=False)
+    row = await asked(chat, "member", room=False)
     told = await chat.press("member", row, ME, KEY if wants == "key" else None)
     assert told.link or not told.words, f"nothing went wrong: {told.words}"
     return told.link
@@ -514,7 +525,7 @@ def _goes_on(wants: Wants) -> _PrivateRule:
 
 
 async def pressed_twice_goes_on_once(chat: PrivateChat) -> None:
-    row = await _asked(chat, "member", room=False)
+    row = await asked(chat, "member", room=False)
     await asyncio.gather(*(chat.press("member", row, ME) for _ in range(2)))
     await asyncio.gather(chat.poll(), chat.poll())
     assert len(chat.rooms.asked()) == 1, "two presses and two polls are one turn"
@@ -546,7 +557,7 @@ async def _sealed(chat: PrivateChat) -> None:
 def _over(end: _PrivateRule) -> _PrivateRule:
     async def rule(chat: PrivateChat) -> None:
         """What was asked in a private chat ends with it, whatever the person had done by then."""
-        waiting = await _asked(chat, "member", room=False)
+        waiting = await asked(chat, "member", room=False)
         link = await _asked_and_pressed(chat, "person")
         assert link is not None, "they are asked to sign in"
         await end(chat)
@@ -580,17 +591,22 @@ def _over_after_the_press(end: _PrivateRule) -> _PrivateRule:
     return rule
 
 
-_ENDS: Final = (_switched_off, _deleted, _sealed)
-PRIVATE_CONTRACT: Final[tuple[_PrivateRule, ...]] = (
+PERSONAL_CONTRACT: Final[tuple[_PrivateRule, ...]] = (
     *(_goes_on(wants) for wants in ("none", "key", "person")),
     pressed_twice_goes_on_once,
-    *(_over(end) for end in _ENDS),
-    *(_over_after_the_press(end) for end in _ENDS),
+    _over(_switched_off),
+    _over_after_the_press(_switched_off),
+)
+#: A chat Daimon keeps a conversation for may also be deleted, or its source channel sealed.
+PRIVATE_CONTRACT: Final[tuple[_PrivateRule, ...]] = (
+    *PERSONAL_CONTRACT,
+    *(rule(end) for rule in (_over, _over_after_the_press) for end in (_deleted, _sealed)),
 )
 
 __all__ = [
     "AGENT",
     "CONTRACT",
+    "PERSONAL_CONTRACT",
     "PRIVATE_CONTRACT",
     "WORK",
     "Card",
@@ -598,5 +614,7 @@ __all__ = [
     "PrivateRooms",
     "Told",
     "Who",
+    "asked",
     "private_rooms",
+    "private_turns",
 ]

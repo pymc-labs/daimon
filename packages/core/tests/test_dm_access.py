@@ -27,6 +27,7 @@ from daimon.core.dm_access import (
     lookup_dm_groups,
     member_roles,
     permits_dm,
+    private_chat_over,
     resolve_groups,
     roles_by_membership,
     sender_admission,
@@ -96,6 +97,31 @@ async def test_decide_dm_with_dms_off_refuses(db_session_factory):
         await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
     decision = await decide(db_session_factory, tenant, agents)
     assert decision.route == DmRefused("no_agent"), "DMs off admit nobody"
+
+
+@pytest.mark.parametrize(
+    ("platform", "thread", "over"),
+    [
+        ("teams", "a:chat", True),
+        ("teams", "a:chat;setup=1", False),
+        ("teams", "", False),
+        ("teams", "19:room@thread.tacv2;messageid=1", False),
+        ("teams", "19:group@thread.v2", False),
+        ("slack", "dm:1", True),
+        ("discord", "dm:1", True),
+        ("slack", "1700000000.000100", False),
+        ("discord", "222", False),
+    ],
+)
+async def test_only_a_private_chat_ends_when_dms_go_off(db_session_factory, platform, thread, over):
+    tenant, account, _ = await seed(db_session_factory)
+    place = {"tenant_id": tenant.id, "account_id": account.id, "platform": platform}
+    async with db_session_factory.begin() as session:
+        if platform == "teams":
+            assert await private_chat_over(session, **place, scope_id=thread) is None, "DMs are on"
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=False)
+        why = await private_chat_over(session, **place, scope_id=thread)
+    assert (why is not None and "are off here" in why) is over, why
 
 
 @pytest.mark.parametrize(("platform", "on"), [("discord", True), ("slack", True), ("teams", True)])

@@ -5,6 +5,7 @@ are the core's; the presses are tested in the Discord adapter."""
 from __future__ import annotations
 
 import re
+import uuid
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -17,6 +18,7 @@ import yarl
 from aioresponses import aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools import connection_forms as forms
+from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import DiscordSettings, McpIdentitySettings, WebSettings
 from daimon.core.connections.agent_use import YOUR_OWN
 from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
@@ -35,6 +37,7 @@ from daimon.testing.connection_server import (
 from daimon.testing.crypto import make_fernet
 from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.shared_helpers import walk
+from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -86,7 +89,7 @@ class Scene:
         )
 
     def link(self, row: CredentialRequestRow) -> str:
-        page = f"https://app.example.com/w/{self.turns.tenant.id}/integrations/mcp"
+        page = f"https://app.example.com/w/{self.turns.tenant.id}/integrations/connections"
         return f"{page}?request={row.idempotency_key}"
 
     async def add(
@@ -224,12 +227,31 @@ async def test_the_web_chat_gets_a_link_to_the_same_request(scene: Scene) -> Non
     await _link_only(scene, await scene.web(), "by yourself")
 
 
-async def test_a_teams_private_chat_gets_the_link_and_the_person_writes_again(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
+@pytest.mark.parametrize("theirs", [True, False], ids=["the asker's", "somebody else's"])
+async def test_a_teams_private_chat_gets_the_card_when_it_is_the_askers(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], theirs: bool
 ) -> None:
-    scene = await _scene(committing_sessionmaker, "teams")
-    scene.turns.runtime = replace(scene.turns.runtime, teams_client=MagicMock())
-    await _link_only(scene, await scene.turns.turn(), "write to you")
+    scene, person = await _scene(committing_sessionmaker, "teams"), str(uuid.uuid4())
+    teams, chat = BotFrameworkAPI(tenant="entra"), "a:their-chat"
+    teams.rosters[chat] = [roster_member(person if theirs else str(uuid.uuid4()))]
+
+    async def route(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "login.microsoftonline.com":
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        return await teams.handle(request)
+
+    client = TeamsBotClient(
+        httpx.AsyncClient(transport=httpx.MockTransport(route)),
+        client_id="app", client_secret="secret", tenant_id="entra",
+    )  # fmt: skip
+    scene.turns.runtime = replace(scene.turns.runtime, teams_client=client)
+    origin = await scene.turns.turn(parent_channel_id=chat, thread_id=chat)
+    said = await scene.add(origin, scene.auth(external_id="entra", platform_user_id=person))
+    [row] = await scene.requests()
+    assert (scene.link(row) in said) is not theirs, said
+    assert theirs or "by yourself" in said, "the link goes on by itself too"
+    assert (row.posted_message_id is not None) is theirs and row.channel_id == chat
+    assert len(teams.activities) == theirs, "somebody else's chat gets no card"
 
 
 async def test_a_private_chat_gets_the_card(scene: Scene) -> None:

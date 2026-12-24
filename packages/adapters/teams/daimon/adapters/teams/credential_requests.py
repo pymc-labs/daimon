@@ -7,7 +7,8 @@ request yields one write however often its dialog is submitted. The secret
 lives only in the submit payload: never logged, echoed, prefilled or put on a
 card. Env values and `.env` contents take a multi-line field (a dialog has no
 file input, so the file is pasted), MCP and GitHub tokens a password field;
-MCP OAuth hands out a private sign-in link. A GitHub token is checked against
+MCP OAuth hands out a private sign-in link. A connection's card is checked here and answered by
+`connection_cards`. A GitHub token is checked against
 its repo before the consume: no private reply can reach the requester once
 the dialog has closed.
 """
@@ -18,7 +19,7 @@ import dataclasses
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Literal, Unpack
+from typing import Literal, Unpack, cast, get_args
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -33,7 +34,9 @@ from daimon.adapters.teams.card_actions import (
     dialog_notice,
     error_text,
     submitted_fields,
+    toast,
 )
+from daimon.adapters.teams.connection_cards import WORKING, TeamsConnectionCards, link_card
 from daimon.adapters.teams.credential_repos import attach_imported_skills, store_agent_pat
 from daimon.adapters.teams.identity import DENIED
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TeamsSender
@@ -48,11 +51,15 @@ from daimon.core.agent_pins import (
 )
 from daimon.core.agent_reach import load_target_facts
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.connections import connect
+from daimon.core.connections.connect_card import CONNECT_KINDS, Choice
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.continuity.messages import ConfigurationChange, render_env_import_rejected
 from daimon.core.credential_flow import CardEdit, refuse_spent, submit_env, submit_env_file
 from daimon.core.credential_requests import (
+    build_button_value,
+    read_button_value,
     split_skill_repo_target,
 )
 from daimon.core.credential_submit import (
@@ -123,6 +130,8 @@ from daimon.core.stores.agent_files import (
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow, RepoAccessProof
 from daimon.core.teams_threads import conversation_of
 from microsoft_teams.api import (
+    AdaptiveCardInvokeActivity,
+    AdaptiveCardInvokeResponse,
     Attachment,
     InvokeActivity,
     MessageActivityInput,
@@ -150,7 +159,7 @@ SUBMIT = "credential_submit"
 Dispatch = Callable[[uuid.UUID, str, str | None], Awaitable[None]]
 Refusal = Literal["invalid", "wrong_org", "wrong_requester", "expired", "used"]
 
-# Not here on purpose: watch keys and connections' key and sign-in forms are Discord only.
+# Not here on purpose: watch keys are Discord only, and a connection's card has its own answers.
 _FORM_KINDS = ("env", "env_file", "mcp", "repo", "skill_repo")
 _REPO_KINDS = ("repo", "skill_repo")
 #: Slack's cap: a GitHub token is short.
@@ -193,7 +202,7 @@ def refusal(
     now: datetime,
 ) -> Refusal | None:
     """Why this clicker may not use `row` here; None when they may."""
-    if row.kind not in (*_FORM_KINDS, "mcp_oauth"):
+    if row.kind not in (*_FORM_KINDS, "mcp_oauth", *CONNECT_KINDS):
         return "invalid"
     if row.tenant_id != tenant_id or row.platform != "teams":
         return "wrong_org"
@@ -205,6 +214,12 @@ def refusal(
     if row.expires_at <= now:
         return "expired"
     return "used" if row.used_at is not None else None
+
+
+def read_choice(value: str) -> Choice | None:
+    """What a connection's button answers, as its card wrote it."""
+    _, choice = read_button_value(value)
+    return cast(Choice, choice) if choice in get_args(Choice) else None
 
 
 def _secret_input(kind: str) -> TextInput:
@@ -230,7 +245,7 @@ def _secret_input(kind: str) -> TextInput:
     github = kind in _REPO_KINDS
     return TextInput(
         id="secret",
-        label="Token",
+        label="Key" if kind == "connect" else "Token",
         placeholder="github_pat_…" if github else None,
         style="Password",
         is_required=True,
@@ -241,6 +256,10 @@ def _secret_input(kind: str) -> TextInput:
 def _title(row: CredentialRequestRow) -> str:
     if row.kind == "mcp_oauth":
         return f"Connect {row.target}"
+    if row.kind == "connect":
+        return "Shared key"
+    if row.kind == "connection_sign_in":
+        return f"Sign in to {row.target}"
     if row.kind == "env":
         return f"{row.target} for {row.target_name or 'the agent'}"
     if row.kind == "mcp":
@@ -248,8 +267,11 @@ def _title(row: CredentialRequestRow) -> str:
     return "Keys from a file" if row.kind == "env_file" else "Your GitHub token"
 
 
-def credential_form(row: CredentialRequestRow, error: str | None = None) -> TaskModuleResponse:
-    """The private form for one request: the card's facts and one input. Never prefilled."""
+def credential_form(
+    row: CredentialRequestRow, error: str | None = None, *, choice: str | None = None
+) -> TaskModuleResponse:
+    """The private form for one request: the card's facts and one input. Never prefilled.
+    `choice` is what the pressed button of a connection's card answers."""
     # One block per line: a TextBlock does not reliably break on a single newline.
     # A paragraph break in the error is a blank line's gap between its blocks.
     body: list[CardElement] = []
@@ -260,12 +282,15 @@ def credential_form(row: CredentialRequestRow, error: str | None = None) -> Task
         body += lines
     body.append(_secret_input(row.kind))
     facts = teams_wording(card_for_request(row, state="requested")).facts
+    if row.kind == "connect":
+        facts = (f"Everyone who uses {row.target} through Daimon uses this key.",)
     if row.kind == "skill_repo":
         facts = ("Skill repo only — the working repo does not change.", *facts)
     if row.kind in _REPO_KINDS:
         facts = (*facts, "A fine-grained token with read access to the repo.")
     body += [TextBlock(text=fact, is_subtle=True, size="Small", wrap=True) for fact in facts]
-    save = SubmitAction(title="Save", data=SubmitData(SUBMIT, {"token": row.token}))
+    token = build_button_value(row.token, choice)
+    save = SubmitAction(title="Save", data=SubmitData(SUBMIT, {"token": token}))
     title = _title(row)
     return dialog(title, AdaptiveCard(body=body, actions=[save], fallback_text=title))
 
@@ -286,9 +311,7 @@ def _notice(text: str, row: CredentialRequestRow | None = None) -> TaskModuleRes
     return dialog_notice(_REQUEST_TITLE if row is None else _title(row), text)
 
 
-async def _guarded(
-    work: Awaitable[TaskModuleResponse], failed: TaskModuleResponse
-) -> TaskModuleResponse:
+async def _guarded[T](work: Awaitable[T], failed: T) -> T:
     """Invoke boundary. The failing frames hold the submitted value, so only the
     error's class name is recorded: no traceback, no Sentry event.
 
@@ -314,6 +337,9 @@ class TeamsCredentialRequests:
         self._sender = sender
         self._spawn = spawn
         self._dispatch = dispatch
+        self.connections = TeamsConnectionCards(
+            runtime, sender=sender, spawn=spawn, edit=self._edit
+        )
 
     async def on_dialog_open(
         self, ctx: ActivityContext[TaskFetchInvokeActivity]
@@ -325,13 +351,35 @@ class TeamsCredentialRequests:
     ) -> TaskModuleInvokeResponse:
         return await _guarded(self._submit(ctx.activity), dialog_message(FAILED))
 
+    async def on_press(
+        self, activity: AdaptiveCardInvokeActivity, custom_id: str
+    ) -> AdaptiveCardInvokeResponse:
+        """A press on a connection's card that needs no dialog: answered now, acted on after."""
+        return await _guarded(self._press(activity, custom_id), toast(FAILED))
+
+    async def _press(
+        self, activity: AdaptiveCardInvokeActivity, custom_id: str
+    ) -> AdaptiveCardInvokeResponse:
+        actor, row, reason = await self._checked(activity, {"token": custom_id})
+        choice = read_choice(custom_id)
+        if actor is None:
+            return toast(DENIED)
+        if row is not None and reason == "expired":
+            self._spawn(self._edit(row, "expired", activity.service_url), name="teams.cred.edit")
+            return toast(card_text(card_for_request(row, state="expired")))
+        if row is None or reason is not None:
+            return toast(_MESSAGES[reason or "invalid"])
+        if row.kind != "connect" or choice is None or connect.wants_key(row, choice):
+            return toast(NO_LONGER_VALID_MESSAGE)
+        return toast(await self.connections.answer_later(activity, actor, row, choice))
+
     async def _checked(
         self, activity: InvokeActivity, fields: Mapping[str, object]
     ) -> tuple[Actor | None, CredentialRequestRow | None, Refusal | None]:
         """The verified clicker, the request row, and why it is refused."""
         actor = await card_actor(self._runtime, activity)
-        token = fields.get("token")
-        if actor is None or not isinstance(token, str) or not token:
+        token, _ = read_button_value(str(fields.get("token") or ""))
+        if actor is None or not token:
             return actor, None, "invalid"
         async with self._runtime.sessionmaker() as session:
             row = await store.peek_credential_request(session, token=token)
@@ -347,7 +395,8 @@ class TeamsCredentialRequests:
         return actor, row, reason
 
     async def _open(self, activity: TaskFetchInvokeActivity) -> TaskModuleResponse:
-        actor, row, reason = await self._checked(activity, submitted_fields(activity.value.data))
+        fields = submitted_fields(activity.value.data)
+        actor, row, reason = await self._checked(activity, fields)
         if actor is None:
             return _notice(DENIED)
         if row is not None and reason == "expired":
@@ -358,6 +407,9 @@ class TeamsCredentialRequests:
         if row is None or reason is not None:
             # Untitled by the row: a stranger's refusal must not name its target.
             return _notice(_MESSAGES[reason or "invalid"])
+        if row.kind in CONNECT_KINDS:
+            choice = read_choice(str(fields.get("token") or ""))
+            return await self._open_connection(activity, actor, row, choice)
         if row.kind == "mcp_oauth":
             return await self._start_oauth(row, activity.service_url)
         if row.kind == "repo":
@@ -376,6 +428,44 @@ class TeamsCredentialRequests:
             ):
                 return _notice(_SHARED_AGENT, row)
         return credential_form(row)
+
+    async def _open_connection(
+        self,
+        activity: InvokeActivity,
+        actor: Actor,
+        row: CredentialRequestRow,
+        choice: Choice | None,
+    ) -> TaskModuleResponse:
+        """The key form, or the presser's own sign-in link."""
+        if connect.wants_key(row, choice):
+            return credential_form(row, choice=choice)
+        step = await self.connections.answer(activity, actor, row, choice)
+        if step is None:
+            return _notice(WORKING, row)
+        if step.link is not None:
+            return dialog(_title(row), link_card(row, step.link))
+        if step.row is not None and step.kind == "done":
+            # Nothing was left to enter: they signed in elsewhere since the card was posted.
+            return _notice(card_text(card_for_request(step.row, state=step.state)), row)
+        return _notice(step.text, row)
+
+    async def _submit_key(
+        self,
+        activity: InvokeActivity,
+        actor: Actor,
+        row: CredentialRequestRow,
+        choice: Choice | None,
+        key: str,
+    ) -> TaskModuleResponse:
+        """The press again, with the key typed. A key the server refuses is typed again."""
+        step = await self.connections.answer(activity, actor, row, choice, key)
+        if step is None:
+            return dialog_message(WORKING)
+        if step.kind == "done":
+            return TaskModuleResponse()
+        if step.row is None:
+            return credential_form(row, step.text, choice=choice)
+        return dialog_message(step.text)
 
     async def _start_oauth(
         self, row: CredentialRequestRow, service_url: str | None
@@ -420,9 +510,12 @@ class TeamsCredentialRequests:
         actor, row, reason = await self._checked(activity, fields)
         if actor is None:
             return dialog_message(DENIED)
+        secret = str(fields.get("secret") or "")
+        if row is not None and reason is None and row.kind == "connect":
+            choice = read_choice(str(fields.get("token") or ""))
+            return await self._submit_key(activity, actor, row, choice, secret)
         if row is None or reason is not None or row.kind not in _FORM_KINDS:
             return dialog_message(NO_LONGER_VALID_MESSAGE)
-        secret = str(fields.get("secret") or "")
         if not secret.strip():
             return credential_form(row, "Value cannot be empty — try again.")
         if row.kind == "env_file" and len(secret.encode()) > MAX_ENV_FILE_BYTES:

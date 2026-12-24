@@ -14,6 +14,7 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.tools import connections as tool
+from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import HubSettings, McpIdentitySettings
 from daimon.core.connections import calls
 from daimon.core.connections.calls import CallDeps
@@ -25,10 +26,12 @@ from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.identity import find_platform_principal
+from daimon.core.stores.teams_installations import record_teams_installation
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
+from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import SecretStr
@@ -244,6 +247,67 @@ async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
     object.__setattr__(nobody, "platform_user_id", None)
     with pytest.raises(ToolError, match="from a chat by a person"):
         await tool.list_connections_impl(scene.runtime, nobody)
+
+
+async def test_on_teams_a_person_is_shared_with_by_name(scene: Scene) -> None:
+    """Nobody sees an id on Teams, so the rosters say who a name is: one person, or a question."""
+    ada, sam, other = (str(uuid.uuid4()) for _ in range(3))
+    teams = BotFrameworkAPI(tenant="entra")
+    teams.rosters["t1"] = [
+        roster_member(ada, name="Ada Lovelace", email="ada@example.com"),
+        roster_member(sam, name="Sam Lee", email="sam@example.com"),
+    ]
+    teams.rosters["t2"] = [
+        roster_member(ada, name="Ada Lovelace", email="ada@example.com"),
+        roster_member(other, name="Sam Lee", email="sam.lee@example.com"),
+    ]
+
+    async def route(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "login.microsoftonline.com":
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        return await teams.handle(request)
+
+    runtime = scene.runtime
+    runtime.teams_client = TeamsBotClient(
+        httpx.AsyncClient(transport=httpx.MockTransport(route)),
+        client_id="app", client_secret="secret", tenant_id="entra",
+    )  # fmt: skip
+    admin = replace(scene.admin, platform="teams", platform_user_id=str(uuid.uuid4()))
+    handle = await _added_by(scene, admin)
+    async with runtime.session_factory.begin() as session:
+        for team in ("t1", "t2"):
+            await record_teams_installation(
+                session, tenant_id=scene.tenant_id, team_id=team, group_id=f"g-{team}", name=team
+            )
+        for person in (ada, sam, other):
+            await members.upsert_member(
+                session, tenant_id=scene.tenant_id, platform_user_id=person, is_admin=False,
+                now=NOW,
+            )  # fmt: skip
+
+    async def share(*people: str) -> str:
+        return await tool.share_connection_impl(
+            runtime, admin, people=people, connection=handle, everyone=False, space=None
+        )
+
+    assert await share("Ada Lovelace") == "Shared."
+    with pytest.raises(ToolError, match="2 people here are called Sam Lee"):
+        await share("Sam Lee")
+    with pytest.raises(ToolError, match="Nobody here is called Grace"):
+        await share("Grace")
+    await share("sam@example.com")
+    seen = await tool.show_connection_impl(runtime, admin, handle)
+    assert {line.who for line in seen.shares} == {"Ada Lovelace", "Sam Lee"}, "shown by name"
+    async with runtime.session_factory() as session:
+        found = await find_platform_principal(
+            session, tenant_id=scene.tenant_id, platform="teams", external_id=other
+        )
+    assert found is None, "the other Sam Lee got nothing"
+
+    del teams.rosters["t2"]
+    with pytest.raises(ToolError, match="did not say who is here"):
+        await share("Ada Lovelace")
+    assert teams.violations == []
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])

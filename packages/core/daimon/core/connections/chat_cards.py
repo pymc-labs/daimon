@@ -54,6 +54,8 @@ UNAVAILABLE: Final = "This card is unavailable. Open the connection requests in 
 GONE: Final = "This request is gone. Nothing changed."
 NO_ADMIN: Final = "Ask an admin to ask Daimon for the open connection requests."
 USE_IT: Final = "Use it from your coding tool."
+#: Teams has no sign-in for coding tools: a connection is used through an agent there.
+USE_IT_IN_CHAT: Final = "Ask an agent here to use it."
 #: How long a request waits for its cards before the requester is told no admin can get it.
 TELL_AFTER: Final = timedelta(hours=1)
 
@@ -140,7 +142,7 @@ def request_card(
     (`connections.move`): the admin lets everyone here use it, or picks people in the web app."""
     rid = entry.request.id
     if used_by:
-        url = None if web is None else web.mcp_server()
+        url = None if web is None else web.connections()
         choose = () if url is None else (CardButton(label="Choose", style="link", url=url),)
         everyone = CardButton(label="Everyone here", style="primary", custom_id=_id(rid, "approve"))
         return _card(
@@ -160,7 +162,7 @@ def request_card(
         if entry.first_share
         else (CardButton(label="Approve", style="primary", custom_id=_id(rid, "approve")),)
     )
-    url = None if web is None else web.mcp_server()
+    url = None if web is None else web.connections()
     return _card(
         f"🔐 {_ask(entry)}",
         tuple(_facts(entry, asker=asker, who=who, owner=owner)),
@@ -451,9 +453,13 @@ async def _tell_requester(
         return None
 
 
-def shared_card(name: str, *, agent: bool, address: str | None) -> PostedCard:
+def shared_card(
+    name: str, *, agent: bool, address: str | None, platform: str | None = None
+) -> PostedCard:
     """What the person a share names reads: what is shared, and where they use it."""
     what = "The agent" if agent else "The connection"
+    if platform == "teams":
+        return _card(f"🔗 {what} {name} is shared with you.", () if agent else (USE_IT_IN_CHAT,))
     facts = (USE_IT, *(() if address is None else (f"Address to add to it: {address}",)))
     return _card(f"🔗 {what} {name} is shared with you.", facts)
 
@@ -487,7 +493,12 @@ async def _tell_share(
     if user is None or name is None:
         log.info("connection.share_not_told", share_id=str(share.id), reached=user is not None)
         return 0
-    card = shared_card(name, agent=agent is not None, address=hub_address(settings, platform))
+    card = shared_card(
+        name,
+        agent=agent is not None,
+        address=hub_address(settings, platform),
+        platform=platform,
+    )
     try:
         return int(await send(tenant_id, user, card) is not None)
     except Exception as err:

@@ -31,9 +31,8 @@ from daimon.core import (
 )
 from daimon.core.agent_catalog import CatalogModel
 from daimon.core.agent_changes import AgentChangeDeps, Change, Draft
-from daimon.core.agent_editing import DOOR_CONNECTION_REFUSAL, AgentEditError
+from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_view import (
     AgentConfigDoc,
     AgentSummary,
@@ -45,7 +44,6 @@ from daimon.core.channel_backend import NO_CAPTURE, AgentBackendRefused, make_ba
 from daimon.core.constants import DEFAULT_AGENT_MODEL, MODEL_DISPLAY_NAMES
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import list_skills_lenient_cached
 from daimon.core.model_presets import ModelSelection
 from daimon.core.model_switch import SwitchRefusal, preview_or_refusal
@@ -57,7 +55,6 @@ from daimon.core.models_catalog import (
 )
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_drafts as drafts_store
-from daimon.core.stores import agent_mcp_credentials as credentials_store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.tenant_summary import load_tenant_summary
@@ -84,7 +81,6 @@ class Template(BaseModel):
     purpose: str
     icon: str
     skills: int
-    servers: int
     model: str
 
 
@@ -131,17 +127,12 @@ class SkillFilesBody(BaseModel):
     ] = Field(min_length=1, max_length=100)
 
 
-class TokenBody(BaseModel):
-    token: str = Field(min_length=1, max_length=4096)
-
-
 _BLANK = Template(
     id="blank",
     name="Blank",
     purpose="",
     icon="square-dashed",
     skills=0,
-    servers=0,
     model=MODEL_DISPLAY_NAMES.get(DEFAULT_AGENT_MODEL, DEFAULT_AGENT_MODEL),
 )
 
@@ -180,7 +171,6 @@ def _template_doc(spec: AgentSpec) -> Template:
         purpose=spec.description or "",
         icon="sparkles",
         skills=len(spec.skills),
-        servers=len(spec.mcp_servers or []),
         model=MODEL_DISPLAY_NAMES.get(model, model),
     )
 
@@ -499,56 +489,6 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-
-    async def server_url(caller: WebCaller, agent_id: str, key: str) -> tuple[uuid.UUID, str]:
-        """The agent's id as the credential store keys it, and the URL of its server ``key``."""
-        d = deps()
-        agent = await agent_editing.load_editable_agent(
-            d.edit, actor=actor_of(caller), ma_agent_id=agent_id
-        )
-        server = next((s for s in agent.mcp_servers if s.name == key), None)
-        if server is None:
-            raise HTTPException(status_code=404, detail="No such server.")
-        return derive_agent_uuid(
-            tenant_id=caller.person.tenant_id, ma_agent_id=agent.id
-        ), server.url
-
-    @router.put("/{agent_id}/mcp/{key}/token")
-    async def save_token(  # pyright: ignore[reportUnusedFunction]
-        caller: Editor, agent_id: str, key: str, body: TokenBody
-    ) -> dict[str, bool]:
-        try:
-            owner_id, url = await server_url(caller, agent_id, key)
-        except AgentEditError as exc:
-            raise edit_refusal(exc) from exc
-        if key in runtime.settings.mcp_identity.door_names:
-            raise HTTPException(status_code=422, detail=DOOR_CONNECTION_REFUSAL)
-        await save_agent_mcp_credential(
-            sessionmaker=runtime.sessionmaker,
-            fernet=runtime.fernet,
-            tenant_id=caller.person.tenant_id,
-            agent_id=owner_id,
-            mcp_server_url=url,
-            plaintext_token=body.token.strip(),
-        )
-        return {"ok": True}
-
-    @router.delete("/{agent_id}/mcp/{key}/token")
-    async def remove_token(  # pyright: ignore[reportUnusedFunction]
-        caller: Editor, agent_id: str, key: str
-    ) -> dict[str, bool]:
-        try:
-            owner_id, url = await server_url(caller, agent_id, key)
-        except AgentEditError as exc:
-            raise edit_refusal(exc) from exc
-        async with runtime.sessionmaker.begin() as session:
-            await credentials_store.delete_credential(
-                session,
-                tenant_id=caller.person.tenant_id,
-                agent_id=owner_id,
-                mcp_server_url=url,
-            )
-        return {"ok": True}
 
     @router.get("/{agent_id}/versions")
     async def versions(caller: Viewer, agent_id: str) -> list[AgentVersionDoc]:  # pyright: ignore[reportUnusedFunction]

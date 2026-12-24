@@ -1,9 +1,9 @@
-// Integrations: chat installs, GitHub, tool servers and API tokens for Fernhill Labs.
+// Integrations: chat installs, GitHub, connections and API tokens for Fernhill Labs.
 import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type {
   AgentShares, ApiToken, Asked, Audience, AudienceOptions, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
-  Decision, Github, Level, Mcp, McpExpiry, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
+  Decision, Github, Level, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
 } from "@/modules/integrations/types"
 import { forbidden, wait } from "./util"
 import { AGENTS, connectionsMode, me, PEOPLE } from "./world"
@@ -43,19 +43,6 @@ const github: Github = {
   ],
 }
 
-const mcp: Mcp = {
-  servers: [
-    { id: "a1b2c3d4e5f6", name: "Linear", url: "https://mcp.linear.app/sse", signed_in: 5, agents: [
-      { id: "ag_default", name: "Daimon", shared: false, signed_in: 4 }, { id: "ag_sales", name: "Sales Desk", shared: false, signed_in: 1 },
-    ] },
-    { id: "b2c3d4e5f6a1", name: "Notion", url: "https://mcp.notion.com/mcp", signed_in: 3, agents: [{ id: "ag_default", name: "Daimon", shared: false, signed_in: 3 }] },
-    { id: "c3d4e5f6a1b2", name: "Warehouse", url: "https://warehouse.fernhill.example/mcp", signed_in: 0, agents: [
-      { id: "ag_mmm", name: "MMM Analyst", shared: true, signed_in: 0 }, { id: "ag_pricing", name: "Pricing Analyst", shared: true, signed_in: 0 },
-    ] },
-  ],
-}
-const expiry: McpExpiry = { complete: true, servers: [{ id: "a1b2c3d4e5f6", expired: 2, people: ["Tomás Okafor", "Owen Brooks"] }] }
-
 const SCOPES = [
   { id: "tenant:read", label: "Read the workspace summary" }, { id: "channels:write", label: "Change channel settings" },
   { id: "agents:archive", label: "Archive channel copies" }, { id: "promo:redeem", label: "Redeem promo codes" },
@@ -75,8 +62,6 @@ let n = 0
 const tokenHandlers: HttpHandler[] = [
   http.get("/api/integrations/workspaces", async () => { await wait(); return admin() ? HttpResponse.json(workspaces) : forbidden() }),
   http.get("/api/integrations/github", async () => { await wait(); return admin() ? HttpResponse.json(github) : forbidden() }),
-  http.get("/api/integrations/mcp", async () => { await wait(); return admin() ? HttpResponse.json(mcp) : forbidden() }),
-  http.get("/api/integrations/mcp/expiry", async () => { await wait(1400); return admin() ? HttpResponse.json(expiry) : forbidden() }),
   http.get("/api/integrations/tokens", async () => {
     await wait()
     const body: Tokens = { configured: true, scopes: SCOPES, days: 30, tokens }
@@ -168,7 +153,7 @@ const recs: Rec[] = [
     id: "cn_tickets", name: "Ticket tracker", url: "https://tickets.example.com/mcp", sign_in: "person", signed_server: null, skills: "free", paused: false,
     added_by: person("p_priya"), created_at: ago(24 * 9), key: false, shares: [share("space", SPACES[0]), share("person", person("p_jonas"))],
     tools: [tool("find_tickets", "Search tickets by text, owner or status.", "read"), tool("open_ticket", "Open a new ticket.", "change"), tool("comment", "Add a comment to a ticket.", "change")],
-    skill_list: [{ uri: "skill://tickets/triage", name: "Triage", state: "approved" }], knowledge: [], signed_in: new Set(["p_priya"]),
+    skill_list: [{ uri: "skill://tickets/triage", name: "Triage", state: "approved" }], knowledge: [], signed_in: new Set(["p_priya", "p_maya"]),
     calls: [call(0.9, "p_priya", "find_tickets"), call(8, "p_jonas", "open_ticket")],
   },
   {
@@ -205,6 +190,8 @@ const reqs: Req[] = [
 
 const AUDIENCE_NAME = (s: Share) => (s.audience === "everyone" ? "Everyone" : (s.person ?? s.space)!.name)
 const find = (id: unknown) => recs.find((r) => r.id === id)
+/** The connections a person has signed in to, as the profile lists them. */
+export const signedInTo = (person: string) => recs.filter((r) => r.sign_in === "person" && r.signed_in.has(person)).map((r) => ({ kind: "connection" as const, label: r.name, key: r.id }))
 const approved = (r: Rec) => r.shares.some((s) => s.state === "approved")
 const inSpace = (pid: string, sid: string | undefined) => !!sid && (IN_SPACE[pid] ?? []).includes(sid)
 const reaches = (r: Rec, pid: string) => !r.paused && !r.withdrawn && r.shares.some((s) => s.state === "approved" && (s.audience === "everyone" || s.person?.id === pid || inSpace(pid, s.space?.id)))

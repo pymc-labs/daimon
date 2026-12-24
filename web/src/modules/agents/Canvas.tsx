@@ -4,21 +4,21 @@ import {
   Background, BackgroundVariant, BaseEdge, type Edge, type EdgeProps, getViewportForBounds, Handle, type InternalNode, type Node, Position, ReactFlow, useEdgesState,
   useInternalNode, useNodesState, useReactFlow, useStore,
 } from "@xyflow/react"
-import { Blocks, Brain, ChevronDown, ChevronUp, Cpu, KeyRound, Maximize, Minus, Plug, Plus, ScrollText, Sparkles, Users, Wrench } from "lucide-react"
+import { Blocks, Brain, Cable, ChevronDown, ChevronUp, Cpu, KeyRound, Maximize, Minus, Plug, Plus, ScrollText, Sparkles, Users, Wrench } from "lucide-react"
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react"
 
 import { BrandIcon } from "@/components/brand"
 import { AgentAvatar, Ago, Avatar, Money } from "@/components/common"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { modelLabel } from "@/lib/format"
 import { useTheme } from "@/lib/theme-context"
 import { cn } from "@/lib/utils"
 import { pressProps } from "@/lib/filters"
+import { useFeatures, useFeatureSchema } from "@/modules/features/api"
 import { useAgentKeys, useCodingKeys, useKnowledge } from "./setup/api"
 import { GithubFacts } from "./setup/GithubPanel"
 import { Dot, Locked, Pill, PlaceIcon, RuleChip } from "./bits"
 import { bounds, depLine, layoutNarrow, layoutRing, spine, spoke, type Box, type Group, type Pt, type Size } from "./layout"
-import { EFFORT_LABEL, placeName, priceLine } from "./lib"
+import { CONNECTIONS_KEY, EFFORT_LABEL, placeName, priceLine } from "./lib"
 import { nodeId, nodeUi } from "./nodes/registry"
 import type { Agent, AgentConfig, AgentNode as ConnectionNode, Catalog } from "./types"
 import { useWheelZoom } from "./zoom"
@@ -328,17 +328,8 @@ function McpNode({ id }: { id: string }) {
   const { config } = useCanvas()
   const s = config.mcp_servers.find((x) => `mcp:${x.key}` === id)
   if (!s) return null
-  const cred = s.credential === "expired" ? <span className="text-[11px] font-medium text-destructive">Expired</span>
-      : s.credential === "missing" ? <span className="text-[11px] font-medium text-warning">Not signed in</span> : null
   return (
-    <Card
-      id={id}
-      className="w-64"
-      icon={<Plug />}
-      title={s.name}
-      count={s.listed === false ? "Not listed" : s.tools.length}
-      action={cred && <Tooltip><TooltipTrigger asChild><span className="flex items-center">{cred}</span></TooltipTrigger><TooltipContent>Sign in again</TooltipContent></Tooltip>}
-    >
+    <Card id={id} className="w-64" icon={<Plug />} title={s.name} count={s.listed === false ? "Not listed" : s.tools.length}>
       <div className="py-1">
         {s.tools.map((t) => (
           <Row key={t.name} k={`${id}/${t.name}`}>
@@ -347,6 +338,19 @@ function McpNode({ id }: { id: string }) {
           </Row>
         ))}
       </div>
+    </Card>
+  )
+}
+
+/** The agent's one setting for connections: the card says it, the panel changes it. */
+function ConnectionsNode() {
+  const { agent } = useCanvas()
+  const schema = useFeatureSchema()
+  const view = useFeatures({ agent: agent.id }).data?.features.find((f) => f.key === CONNECTIONS_KEY)
+  const label = view?.unavailable ? "Unavailable" : schema.data?.find((s) => s.key === CONNECTIONS_KEY)?.values.find((o) => o.value === view?.value)?.label
+  return (
+    <Card id="connections" icon={<Cable />} title="Connections">
+      <div className="p-3 text-sm font-medium">{label ?? <span className="text-xs font-normal text-faint">{view ? "" : "Loading"}</span>}</div>
     </Card>
   )
 }
@@ -362,7 +366,7 @@ function PlatformNode({ id }: { id: string }) {
 
 const NODE_TYPES = {
   agent: AgentNode, instructions: InstructionsNode, model: ModelNode, places: PlacesNode,
-  skills: SkillsNode, tools: ToolsNode, people: PeopleNode, keys: KeysNode, coding: CodingNode, knowledge: KnowledgeNode, github: GithubNode, mcp: ({ id }: { id: string }) => <McpNode id={id} />,
+  skills: SkillsNode, tools: ToolsNode, people: PeopleNode, keys: KeysNode, coding: CodingNode, knowledge: KnowledgeNode, github: GithubNode, connections: ConnectionsNode, mcp: ({ id }: { id: string }) => <McpNode id={id} />,
   platform: ({ id }: { id: string }) => <PlatformNode id={id} />,
 }
 
@@ -423,10 +427,11 @@ const groups = (agent: Agent, conns: string[]): Group[] => {
 /** Below this canvas width the editor is one column. */
 const NARROW = 760
 
-/** MCP servers no node claims, then each attached node. */
-function connections(agent: Agent, config: AgentConfig): { id: string; type: "mcp" | "platform" }[] {
+/** The Connections card, then the servers still in the definition that no node claims, then each attached node. */
+function connections(agent: Agent, config: AgentConfig): { id: string; type: "connections" | "mcp" | "platform" }[] {
   const claimed = new Set(agent.nodes.flatMap((n: ConnectionNode) => (n.server ? [n.server] : [])))
   return [
+    { id: "connections", type: "connections" as const },
     ...config.mcp_servers.filter((s) => !claimed.has(s.key)).map((s) => ({ id: `mcp:${s.key}`, type: "mcp" as const })),
     ...agent.nodes.filter((n) => n.server).map((n) => ({ id: nodeId(n.kind), type: "platform" as const })),
   ]

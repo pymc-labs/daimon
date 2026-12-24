@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 import pytest
@@ -21,12 +23,15 @@ from daimon.core.connections.model import Actor, Refused
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.posted_controls.cards import card_for_request, card_text
+from daimon.core.posted_controls.cards import ALREADY_USED_MESSAGE, card_for_request, card_text
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_consents import ConsentKey
-from daimon.core.stores.credential_requests import create_credential_request
+from daimon.core.stores.credential_requests import (
+    create_credential_request,
+    peek_credential_request,
+)
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.testing.connection_server import (
     KEY,
@@ -39,6 +44,7 @@ from daimon.testing.connection_server import (
 )
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from .conftest import AGENT_ID, NOW, World
 from .support import named_space
@@ -383,6 +389,61 @@ async def test_a_card_works_once_and_for_its_person_only(scene: Scene) -> None:
 def replace_address(found: Any) -> Proposed:
     assert isinstance(found, Proposed), found
     return found
+
+
+async def test_a_press_that_comes_second_leaves_the_first_ones_answer(scene: Scene) -> None:
+    """Both saw an open card, and the first was done before the second looked for the server."""
+    admin = scene.who("admin")
+    row, sessions = await scene.card(admin), scene.deps.upstream.sessions
+    first: list[Step] = []
+
+    class Overtaken:
+        """The sessions of the second press: the first press runs once it has read the card."""
+
+        begin = sessions.begin
+
+        @asynccontextmanager
+        async def __call__(self) -> AsyncIterator[AsyncSession]:
+            async with sessions() as session:
+                yield session
+            if not first:
+                first.append(await scene.press(admin, row))
+
+    late = replace(
+        scene.deps, upstream=replace(scene.deps.upstream, sessions=cast(Any, Overtaken()))
+    )
+    second = await connect.press(late, admin, row.token, choice="me")
+    assert [step.kind for step in first] == ["done"]
+    assert (second.kind, second.text, second.row) == ("refused", ALREADY_USED_MESSAGE, None)
+    async with sessions() as session:
+        kept = await peek_credential_request(session, token=row.token)
+    assert kept is not None and kept.outcome == "applied", "the card says what the first did"
+
+
+async def test_a_press_whose_process_died_is_answered_later_and_once(scene: Scene) -> None:
+    """The chat app was answered first, and nothing else happened."""
+    admin, now = scene.who("admin"), [NOW]
+    deps = replace(scene.deps, upstream=replace(scene.deps.upstream, clock=lambda: now[0]))
+    row = await scene.card(admin)
+    assert await connect.hold(deps, row, "me")
+    assert not await connect.hold(deps, row, "everyone"), "a second press waits for the first"
+    assert await connect.held(deps, "discord") == [], "it may still be running"
+    now[0] += timedelta(minutes=2)
+    assert await connect.held(deps, "slack") == [], "another adapter's"
+    [(found, choice)] = await connect.held(deps, "discord")
+    assert (found.token, choice) == (row.token, "me")
+    assert await connect.held(deps, "discord") == [], "one process takes it"
+    assert (await connect.press(deps, admin, found.token, choice=choice)).kind == "done"
+    now[0] += timedelta(minutes=2)
+    assert await connect.held(deps, "discord") == [] and not await connect.hold(deps, row, "me")
+    assert len(await scene.goes_on()) == 1
+
+
+async def test_a_press_that_failed_can_be_made_again(scene: Scene) -> None:
+    row = await scene.card(scene.who("admin"))
+    assert await connect.hold(scene.deps, row, "me")
+    await connect.let_go(scene.deps, row)
+    assert await connect.hold(scene.deps, row, "everyone")
 
 
 async def test_a_refused_key_can_be_entered_again(
