@@ -9124,6 +9124,50 @@ class ConnectionConsent(Base):
     allowed_at: Mapped[TsNow]
 
 
+RUN_ASK_KINDS: Final = ("routine", "watch", "workflow")
+RUN_ASK_STATES: Final = ("pending", "allowed", "declined", "failed")
+
+
+class ConnectionRunAsk(Base):
+    """A routine, watch or workflow that was refused a connection for want of its owner's yes
+    (`pending`: the owner is asked once), that its owner allowed (`allowed`), whose owner said
+    not now or took it back (`declined`), or that cannot use it any more (`failed`: the owner or,
+    with none, the admins are told once). `carded_at`
+    is when that message was claimed; the row outlives its owner's account, which leaves
+    `account_id` empty. It ends with the task or the connection."""
+
+    __tablename__ = "connection_run_asks"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "agent_id",
+            "kind",
+            "place_id",
+            "connection_id",
+            name="uq_connection_run_asks_task",
+        ),  # fmt: skip
+        Index("ix_connection_run_asks_place", "kind", "place_id"),
+        _one_of("kind", RUN_ASK_KINDS, "connection_run_asks"),
+        _one_of("state", RUN_ASK_STATES, "connection_run_asks"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL")
+    )
+    agent_id: Mapped[str]
+    kind: Mapped[str]
+    place_id: Mapped[str]
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE")
+    )
+    state: Mapped[str] = mapped_column(server_default="pending")
+    created_at: Mapped[TsNow]
+    carded_at: Mapped[datetime | None]
+    retry_at: Mapped[datetime | None]
+
+
 class WorkspaceMoveMap(Base):
     """One resource copied to another Anthropic workspace, old ID to new.
 

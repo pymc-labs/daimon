@@ -28,8 +28,8 @@ from typing import Final, Literal
 import httpx
 import structlog
 from daimon.core.config import Settings
-from daimon.core.connections import review, sign_in
-from daimon.core.connections.access import reachable
+from daimon.core.connections import review, sign_in, standing
+from daimon.core.connections.access import Sessions, reachable
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
 from daimon.core.connections.decide import (
     Reason,
@@ -522,7 +522,30 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     found = use.find(key) if isinstance(use, AgentUse) else use
     if isinstance(found, Reach):
         return found
+    await _note_run(sessions, caller.turn, use.lacking if isinstance(use, AgentUse) else (), key)
     raise _Stop("not_here", found.text)
+
+
+async def _note_run(
+    sessions: Sessions, turn: AgentTurn, lacking: tuple[Reach, ...], key: str
+) -> None:
+    """A run that lacks its owner's yes for the connection it named leaves a note, so the owner
+    is asked once; a run with nobody to run for tells the admins what it lost. The agent reads
+    the same refusal either way."""
+    if turn.task is None:
+        return
+    if turn.person is None:
+        await standing.owner_gone(
+            sessions, tenant_id=turn.place.tenant_id, agent_id=turn.agent_id, task=turn.task
+        )
+    elif lacked := next((reach for reach in lacking if reach.handle == key), None):
+        await standing.ask(
+            sessions,
+            person=turn.person,
+            agent_id=turn.agent_id,
+            task=turn.task,
+            connection_id=lacked.connection.id,
+        )
 
 
 async def _used[T](

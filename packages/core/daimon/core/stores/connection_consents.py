@@ -19,7 +19,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal, cast
 
-from daimon.core._models import Connection, ConnectionConsent
+from daimon.core._models import Connection, ConnectionConsent, ConnectionRunAsk
+from daimon.core.stores import connection_run_asks as asks
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from sqlalchemy import CursorResult, delete, func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -120,19 +121,41 @@ async def end_for_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id
     await session.execute(
         delete(ConnectionConsent).filter_by(tenant_id=tenant_id, agent_id=agent_id)
     )
+    await session.execute(
+        delete(ConnectionRunAsk).filter_by(tenant_id=tenant_id, agent_id=agent_id)
+    )
 
 
 async def end_for_place(session: AsyncSession, *, kind: PlaceKind, place_id: str) -> None:
     """The routine, watch, workflow or channel is gone. Ids of tasks are unique, so the
     place alone names its yeses."""
     await session.execute(delete(ConnectionConsent).filter_by(kind=kind, place_id=place_id))
+    if kind in asks.TASKS:
+        await asks.delete_for_task(session, kind=cast(asks.TaskKind, kind), place_id=place_id)
+
+
+async def end_for_task_connection(
+    session: AsyncSession, *, kind: PlaceKind, place_id: str, connection_id: uuid.UUID
+) -> None:
+    """The person took back a task's yes for one connection."""
+    await session.execute(
+        delete(ConnectionConsent).filter_by(
+            kind=kind, place_id=place_id, connection_id=connection_id
+        )
+    )
 
 
 async def end_for_person(
     session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, connection_id: uuid.UUID
 ) -> None:
     """The person no longer reaches the connection: their yeses for it go, so a later share
-    does not bring them back."""
+    does not bring them back. A task of theirs that held one cannot use it any more."""
+    await asks.fail_allowed(
+        session,
+        ConnectionRunAsk.tenant_id == tenant_id,
+        ConnectionRunAsk.account_id == account_id,
+        ConnectionRunAsk.connection_id == connection_id,
+    )
     await session.execute(
         delete(ConnectionConsent).filter_by(
             tenant_id=tenant_id, account_id=account_id, connection_id=connection_id
@@ -151,12 +174,22 @@ async def end_for_share(
     """An approved share of the connection ended. Who loses their yeses for it: the named
     person; for a share to everyone or a Space, every person but whoever added the connection,
     who still reaches it. Someone who still reaches it another way is asked again, which a
-    yes taken too far would not allow. A channel's yes with no person ends with the switch."""
+    yes taken too far would not allow. A channel's yes with no person ends with the switch. A
+    task that held one of them cannot use the connection any more."""
+    adder = select(Connection.added_by).where(Connection.id == connection_id).scalar_subquery()
+    lost = [
+        ConnectionRunAsk.tenant_id == tenant_id,
+        ConnectionRunAsk.connection_id == connection_id,
+    ]
+    if audience == "person":
+        lost.append(ConnectionRunAsk.account_id == person_id)
+    else:
+        lost.append(ConnectionRunAsk.account_id.is_distinct_from(adder))
+    await asks.fail_allowed(session, *lost)
     stmt = delete(ConnectionConsent).filter_by(tenant_id=tenant_id, connection_id=connection_id)
     if audience == "person":
         stmt = stmt.filter_by(account_id=person_id)
     else:
-        adder = select(Connection.added_by).where(Connection.id == connection_id).scalar_subquery()
         stmt = stmt.where(
             ConnectionConsent.account_id.is_not(None),
             ConnectionConsent.account_id.is_distinct_from(adder),
@@ -171,6 +204,14 @@ async def end_for_outside(session: AsyncSession, *, connection_id: uuid.UUID) ->
             ConnectionConsent.connection_id == connection_id, ConnectionConsent.account_id.is_(None)
         )
     )
+
+
+async def list_for_place(
+    session: AsyncSession, *, kind: PlaceKind, place_id: str
+) -> list[ConnectionConsent]:
+    """Who said yes, to which connection, in the routine, watch or workflow."""
+    rows = await session.scalars(select(ConnectionConsent).filter_by(kind=kind, place_id=place_id))
+    return list(rows)
 
 
 async def list_people(session: AsyncSession, *, tenant_id: uuid.UUID) -> set[uuid.UUID]:

@@ -388,11 +388,14 @@ def _runs_here(reach: Reach, room: Room, *, yes: bool = False, channel: bool = F
 @dataclass(frozen=True, slots=True)
 class AgentUse:
     """What the agent may use now. `usable` is all that a list or a search may show; `closed` is
-    why nothing more of the person's can be used now, the same whatever they have."""
+    why nothing more of the person's can be used now, the same whatever they have. `lacking` is
+    what a task would use here with its person's yes, which it does not have: only the task's
+    owner is told of it, never the agent."""
 
     room: Room
     usable: tuple[Reach, ...]
     closed: str | None
+    lacking: tuple[Reach, ...] = ()
 
     @property
     def note(self) -> str | None:
@@ -501,7 +504,18 @@ async def _read(
     ]
     known = {reach.connection.id for reach in usable}
     more = (reach for reach in guests if reach.connection.id not in known)
-    return AgentUse(room, (*usable, *more), _closed(turn, room, allowed=allowed))
+    lacking = (
+        ()
+        if turn.task is None
+        else tuple(
+            reach
+            for reach in reaches
+            if reach.connection.id not in known
+            and _runs_here(reach, room, yes=True)
+            and not (turn.common and reach.own_account)
+        )
+    )
+    return AgentUse(room, (*usable, *more), _closed(turn, room, allowed=allowed), lacking)
 
 
 def asks_first(reach: Reach, *, shared_by_changers: bool) -> bool:
@@ -522,7 +536,7 @@ def _closed(turn: AgentTurn, room: Room, *, allowed: bool) -> str | None:
     if turn.person is None:
         return NOBODY
     if not turn.asks:
-        return IN_A_RUN if turn.place.entry == "routine" else YOUR_OWN
+        return IN_A_RUN if turn.task is not None or turn.place.entry == "routine" else YOUR_OWN
     return None if allowed else ASK_FIRST
 
 
