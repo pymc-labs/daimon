@@ -43,7 +43,7 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
     run_poll,
 )
-from daimon.core._models import ConnectionConsent
+from daimon.core._models import Connection, ConnectionConsent
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_servers import definition_servers
 from daimon.core.audience_facts import RoomFacts
@@ -72,7 +72,7 @@ from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from starlette.applications import Starlette
 
 from .test_watch_polling import attended_owner, runtime_watch  # noqa: F401
@@ -1354,6 +1354,30 @@ async def test_a_watch_with_its_owners_key_keeps_it_on_a_connection(bridge, monk
     assert executed(await bridge.journal(), "fixture_counter_read") == 1, "paused for it too"
     assert held.server.calls == [], "the connection's own key was never used"
     assert await held.records() == [("fixture-bridge/fixture_counter_read", "ran")]
+
+
+async def test_a_poll_without_the_watch_s_yes_reaches_nothing(bridge, monkeypatch):
+    held = await through_a_connection(bridge, "agent", monkeypatch)
+    me = bridge.native.owner_account_id
+    async with bridge.runtime.session_factory.begin() as db:  # theirs alone, so a yes is needed
+        (share,) = await list_shares(db, tenant_id=held.conn.tenant_id)
+        await drop_share(db, tenant_id=held.conn.tenant_id, share_id=share.id)
+        await db.execute(
+            update(Connection).where(Connection.id == held.conn.id).values(added_by=me)
+        )
+    created = await create(bridge)
+    watch = await get(bridge, created.watch_id)
+    assert await run_poll(bridge.runtime, watch.id, await lease(bridge.runtime, watch))
+    assert len(held.server.calls) == 1, "with the yes it reads"
+    async with bridge.runtime.session_factory.begin() as db:
+        await connection_consents.end_for_task_connection(
+            db, account_id=me, kind="watch", place_id=str(watch.id), connection_id=held.conn.id
+        )
+
+    assert not await run_poll(bridge.runtime, watch.id, await lease(bridge.runtime, watch))
+
+    row = await get(bridge, watch.id)
+    assert row.status == "active" and len(held.server.calls) == 1, "it waits, reaching nothing"
 
 
 @pytest.mark.parametrize("closed", ["pause", "reword"])

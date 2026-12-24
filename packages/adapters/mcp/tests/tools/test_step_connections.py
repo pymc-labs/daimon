@@ -8,11 +8,12 @@ from typing import Any
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.core._models import Workflow, WorkflowRun
+from daimon.core._models import Connection, Workflow, WorkflowRun
 from daimon.core.connections import chat_cards, standing
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.posted_controls import PostedCard
 from daimon.core.purge import purge_account
+from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
@@ -146,3 +147,30 @@ async def test_a_step_whose_owner_was_erased_tells_the_admins_what_the_workflow_
     assert [(user, text.split(" cannot")[1]) for user, text in sent if "cannot" in text] == [
         ("u-ana", " use Docs any more")
     ], "once, to the admin"
+
+
+async def test_a_step_reaches_a_connection_of_its_owner_only_with_the_workflow_s_yes(
+    db_session: AsyncSession,
+) -> None:
+    scene, held, step = await _step(db_session, None)
+    async with scene.sessions.begin() as session:
+        run = (await session.execute(select(WorkflowRun))).scalars().one()
+        owner = run.run_as_account_id
+        assert owner is not None
+        for share in await store.list_shares(session, tenant_id=held.conn.tenant_id):
+            await store.drop_share(session, tenant_id=held.conn.tenant_id, share_id=share.id)
+        await session.execute(  # their own and no one else's, so a yes is needed
+            update(Connection).where(Connection.id == held.conn.id).values(added_by=owner)
+        )
+
+    with pytest.raises(ToolError):
+        await scene.call("use_tool", SEARCH, identity=step)
+    assert held.server.calls == [], "without the yes nothing was reached"
+
+    async with scene.sessions.begin() as session:
+        await standing.allow(
+            session, tenant_id=held.conn.tenant_id, account_id=owner, agent_id=AGENT,
+            kind="workflow", place_id=str(run.workflow_id), connection_ids=[held.conn.id],
+        )  # fmt: skip
+    await scene.call("use_tool", SEARCH, identity=step)
+    assert held.server.calls == [("search", {"q": "x"})], "with it the step reads"
