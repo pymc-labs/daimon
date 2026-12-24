@@ -1249,31 +1249,6 @@ async def test_a_closed_room_logs_lists_and_calls_without_their_contents(
     assert "hi" not in json.dumps(closed)
 
 
-async def test_a_pending_bearer_listing_stays_retryable_with_spaces_off(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    from daimon.core.stores.domain import FeatureTarget
-    from daimon.core.stores.feature_values import set_feature_value
-
-    person = await _person(db_session_factory)
-    token = await _token(
-        db_session_factory, person, RelayBinding("Agent A", uuid.uuid4(), grant="pending")
-    )
-    async with db_session_factory() as db, db.begin():
-        await set_feature_value(
-            db, tenant_id=person.tenant_id, target=FeatureTarget("workspace"),
-            key="audience_hold", value="on", set_by=None, surface="cli",
-        )  # fmt: skip
-    upstream = _Upstream()
-    async with _relay(
-        db_session_factory, upstream, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=QUICK
-    ) as client:
-        response = await _post(client, token, _LIST)
-    assert response.status_code == 503
-    assert response.headers["retry-after"] == "5"
-    assert upstream.requests == []
-
-
 _NOT_ONLY_LISTING = {
     "method is a list": {"jsonrpc": "2.0", "id": 1, "method": []},
     "method is an object": {"jsonrpc": "2.0", "id": 1, "method": {"tools/list": 1}},

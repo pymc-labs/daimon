@@ -1,1 +1,1 @@
-- **Connector tools close when outsiders can view a room.** With Rooms with outside people on, signed-identity servers withhold tools in rooms with outside or unknown readers even when Spaces is off. Marked team rooms keep their existing behavior with Spaces off.
+- **Signed-identity tool servers close when outsiders can view a room.** With Rooms with outside people on, these servers withhold their tools in rooms with outside or unknown readers, even when Spaces is Off. Other connectors do not change. Marked team rooms keep their tools with Spaces Off.

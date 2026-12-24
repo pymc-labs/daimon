@@ -877,7 +877,7 @@ def build_identity_relay_route(
                     "mcp_identity.room_closed",
                     server=server.name,
                     tenant_id=str(tenant_id),
-                    tool=called_tool(parsed),
+                    tool=_tool_name(parsed),
                     reason=close_reason,
                 )
                 return reply

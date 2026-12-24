@@ -45,9 +45,10 @@ from a person with no internal role stays inside that room. The choice covers th
 room and its public threads. A private thread, a DM and every other room keep
 their own rules.
 
-When Rooms with outside people is on, signed-identity tool servers offer no tools
-in rooms outside people can see or whose audience is unknown, even with Spaces off.
-With Spaces on, marked team rooms also have no tools from these servers. A thread
+When Rooms with outside people is on, signed-identity tool servers close some rooms.
+They offer no tools in a room that outside people can see, or whose readers are
+not known. That holds with Spaces Off too. With Spaces On, marked team rooms also
+have no tools from these servers. A thread
 uses its parent room for this check. Staff can use the data server under the
 [Space rules](#data-servers-in-rooms).
 
