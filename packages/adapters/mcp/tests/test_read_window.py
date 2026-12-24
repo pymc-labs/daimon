@@ -35,6 +35,7 @@ class _Place(SimpleNamespace):
     stops at `limit`, as discord.py's does."""
 
     async def history(self, *, limit: int | None, **_: object) -> AsyncIterator[SimpleNamespace]:
+        # synthetic: Discord documents an empty history, not a refusal, without this permission.
         if getattr(self, "history_forbidden", False):
             raise discord.Forbidden(
                 cast(Any, SimpleNamespace(status=403, reason="Forbidden")),
@@ -50,6 +51,7 @@ class _Place(SimpleNamespace):
             yield _message(self, at)
 
     async def archived_threads(self, *, limit: int | None, **_: object) -> AsyncIterator[_Place]:
+        # documented: listing public archived threads needs Read Message History.
         if getattr(self, "archive_forbidden", False):
             raise discord.Forbidden(
                 cast(Any, SimpleNamespace(status=403, reason="Forbidden")),
@@ -228,6 +230,15 @@ async def test_a_refused_parent_page_names_that_room_and_read_permission(refusal
 
     with pytest.raises(ToolError, match="can't read #p2"):
         await _walk([first, refused], bot_read_status=status)
+
+
+async def test_an_excluded_room_is_not_asked_for_its_archive() -> None:
+    kept = _place(1, SINCE)
+    left_out = _place(2, archive_forbidden=True, history_forbidden=True)
+
+    window = await _walk([kept, left_out], exclude=frozenset({str(left_out.id)}))
+
+    assert [row.channel for row in window.messages] == [str(kept.id)]
 
 
 async def test_a_refused_thread_history_names_the_thread_and_view_permission() -> None:

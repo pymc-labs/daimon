@@ -120,7 +120,7 @@ async def walk_window(
         for t in await active():
             found[str(t.id)] = t
         for parent in parents:
-            if not hasattr(parent, "archived_threads"):
+            if str(parent.id) in exclude or not hasattr(parent, "archived_threads"):
                 continue
             try:
                 async for t in parent.archived_threads(limit=None):
