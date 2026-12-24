@@ -35,9 +35,10 @@ vocabulary the call record uses."""
 
 Reason = Literal["ran"] | Code
 
-Via = Literal["use_tool", "make_change", "direct"]
+Via = Literal["use_tool", "make_change", "direct", "run", "read"]
 """How a tool was called: with `use_tool`, which only reads; with `make_change`, which a person
-approves first; or by its own name, which only a coding tool can."""
+approves first; by its own name, which only a coding tool can; or by Daimon itself, in a
+workflow's run (`run`), or where it only reads (`read`: a poll, a watch, a briefing)."""
 Rule = Literal["allow", "ask", "deny"]
 """What tool safety says of one call an agent makes."""
 
@@ -112,7 +113,9 @@ def decide_via(
     """Whether a tool `decide_call` lets run may run `via` the tool it was called with. A known
     read (`Offered.reads`) needs no approval, nor does a change on a connection given to the agent
     that allows changes, once its tools were reviewed; `rule` can only tighten that. `attended` is
-    False where nobody is there to approve. Every change with a person's own access is approved."""
+    False where nobody is there to approve; for a `run`, it says a person approved this very call.
+    A `read` runs a known read and nothing else.
+    Every change with a person's own access is approved."""
     if rule == "deny":
         return _refuse("rule_denied", f"A rule stops this tool here. {_HELP}")
     if via == "direct":
@@ -120,9 +123,11 @@ def decide_via(
     reads = tool.reads and rule == "allow"
     allowed = reach.given and not reach.tester and reach.connection.changes == "allowed"
     free = reads or (rule == "allow" and allowed)
-    if via == "use_tool" and free:
+    if (via == "use_tool" and free) or (via == "run" and (free or attended)):
         return RUN
-    if reads or (free and not attended):
+    if via == "read":
+        return RUN if reads else _refuse("nobody_here", f"This may change something. {_HELP}")
+    if via != "run" and (reads or (free and not attended)):
         return _refuse(
             "needs_use_tool", "This needs no approval. Call use_tool with the same values."
         )

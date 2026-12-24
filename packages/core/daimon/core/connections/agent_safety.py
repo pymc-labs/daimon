@@ -42,6 +42,7 @@ from daimon.core.tool_safety import (
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
+    ToolVerdict,
     decide_tool_call,
 )
 from daimon.core.turn.approvals import (
@@ -66,38 +67,49 @@ def inner_verdict(sessions: Sessions, policy: ToolSafetyPolicy, turn: AgentTurn)
     tool reads is what an admin approved, never what its server says now."""
 
     async def verdict(reach: Reach, tool: Offered, arguments: Mapping[str, JsonValue]) -> Rule:
-        place = turn.place
         call = ToolCall(
             tool_use_id="connection",
             server_name=reach.handle,
             tool_name=tool.name,
             input=dict(arguments),
         )
-        rule, unread = await rule_for(
-            policy,
-            call,
-            agent_rule_lookup(
-                sessions,
-                tenant_id=place.tenant_id,
-                agent_id=turn.agent_id,
-                server_urls={reach.handle: reach.connection.url},
-                channel_id=channel_for_tool_rules(
-                    platform=place.platform, channel_id=place.room_id, private_dm_id=None
-                ),
-            ),
-        )
-        decided = decide_tool_call(
-            policy,
-            call,
-            attended=place.attended,
-            agent_rule=rule,
-            annotations=ToolAnnotations(read_only_hint=tool.reads),
-        )
-        if unread:
-            decided = read_error_verdict(decided, attended=place.attended)
-        return decided.outcome
+        return (await safety_of(sessions, policy, turn, reach, call, reads=tool.reads)).outcome
 
     return verdict
+
+
+async def safety_of(
+    sessions: Sessions,
+    policy: ToolSafetyPolicy,
+    turn: AgentTurn,
+    reach: Reach,
+    call: ToolCall,
+    *,
+    reads: bool,
+) -> ToolVerdict:
+    """What `inner_verdict` finds for one call, with its reason."""
+    place = turn.place
+    rule, unread = await rule_for(
+        policy,
+        call,
+        agent_rule_lookup(
+            sessions,
+            tenant_id=place.tenant_id,
+            agent_id=turn.agent_id,
+            server_urls={reach.handle: reach.connection.url},
+            channel_id=channel_for_tool_rules(
+                platform=place.platform, channel_id=place.room_id, private_dm_id=None
+            ),
+        ),
+    )
+    decided = decide_tool_call(
+        policy,
+        call,
+        attended=place.attended,
+        agent_rule=rule,
+        annotations=ToolAnnotations(read_only_hint=reads),
+    )
+    return read_error_verdict(decided, attended=place.attended) if unread else decided
 
 
 async def connection_card(
@@ -188,4 +200,5 @@ __all__ = [
     "connection_card",
     "connection_card_lookup",
     "inner_verdict",
+    "safety_of",
 ]

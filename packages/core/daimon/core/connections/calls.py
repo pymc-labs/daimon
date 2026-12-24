@@ -101,6 +101,8 @@ _KEY_LIMIT: Final = 64
 #: A listing is asked quickly: one dead server must not hold up every listing of a person's
 #: connections. A call keeps the interactive limits.
 LISTING_LIMITS: Final = Limits(INTERACTIVE_LIMITS.max_response_bytes, 10.0)
+#: An agent waits as long as its provider lets a tool run: slow reports take minutes.
+AGENT_LIMITS: Final = Limits(INTERACTIVE_LIMITS.max_response_bytes, 300.0)
 #: How long a listing that failed is answered as failed without asking again.
 LISTING_RETRY_S: Final = 30.0
 
@@ -157,10 +159,12 @@ channel's rules, as for a server attached to the agent."""
 @dataclass(frozen=True, slots=True)
 class ByAgent:
     """An agent's use in its running turn: with the access of the person who asks (`turn.person`),
-    or as itself on a connection given to it."""
+    or as itself on a connection given to it. `approved` is for a call Daimon makes for the agent
+    (`via` is `run`): a person approved exactly this one."""
 
     turn: AgentTurn
     verdict: Verdict
+    approved: bool = False
 
 
 Caller = Person | ByAgent
@@ -338,15 +342,24 @@ async def recent(
 
 class _Stop(Exception):
     """A use that ends here, with the record's `code` and the person's `text`. `sign_in` is
-    the connection whose sign-in is missing: its text, with a link, is made when it is told."""
+    the connection whose sign-in is missing: its text, with a link, is made when it is told.
+    `again` and `sent` are what `Refused` says."""
 
     def __init__(
-        self, code: CallReason, text: str, *, sign_in: ConnectionRow | None = None
+        self,
+        code: CallReason,
+        text: str,
+        *,
+        sign_in: ConnectionRow | None = None,
+        again: bool = False,
+        sent: bool = False,
     ) -> None:
         super().__init__(text)
         self.code: CallReason = code
         self.text = text
         self.sign_in = sign_in
+        self.again = again
+        self.sent = sent
 
 
 def _unreached(outcome: NeedsSignIn | Refused) -> _Stop:
@@ -361,7 +374,7 @@ def _unreached(outcome: NeedsSignIn | Refused) -> _Stop:
 
 
 def _no_answer(conn: ConnectionRow) -> _Stop:
-    return _Stop("failed", f"{conn.name} did not answer. Try again in a moment.")
+    return _Stop("failed", f"{conn.name} did not answer. Try again in a moment.", again=True)
 
 
 def _maybe_done(conn: ConnectionRow) -> _Stop:
@@ -369,6 +382,7 @@ def _maybe_done(conn: ConnectionRow) -> _Stop:
     return _Stop(
         "failed",
         f"{conn.name} did not confirm this. It may have happened. Check before you try again.",
+        sent=True,
     )
 
 
@@ -574,7 +588,7 @@ async def _used[T](
     except _Stop as stop:
         await _record(deps, caller, key, tool, stop.code, reach)
         if stop.sign_in is None or reach is None:
-            return Refused(stop.text)
+            return Refused(stop.text, stop.again, stop.sent)
         return Refused(await how_to_sign_in(deps, caller, reach))
     await _record(deps, caller, key, tool, "ran", reach)
     return done
@@ -661,6 +675,29 @@ async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | No
     return review.instructions(reach, listed, await _tool_rows(deps, reach.connection))
 
 
+async def readable(
+    deps: CallDeps, caller: ByAgent, connection_key: str, tool: str
+) -> review.Listed | Refused:
+    """The tool as its server lists it now, where the agent may call it and it only reads: for
+    a use that checks its arguments or wording first. Nothing is recorded."""
+    try:
+        reach = await _reach(deps, caller, connection_key[:_KEY_LIMIT])
+        if (gate := decide_read(reach)).verdict == "refuse":
+            raise _Stop(gate.code, gate.text)
+        assert reach is not None, "a missing reach was refused above"
+        listed = await _listed(deps, caller, reach, patient=True)
+        rows = await _tool_rows(deps, reach.connection)
+        standing = review.tool_standing(reach, listed, rows, tool)
+        if (decision := decide_call(reach, standing)).verdict == "refuse":
+            raise _Stop(decision.code, decision.text)
+        assert isinstance(standing, Offered), "anything else was refused above"
+        if (decision := decide_via(reach, standing, "read")).verdict == "refuse":
+            raise _Stop(decision.code, decision.text)
+    except _Stop as stop:
+        return Refused(stop.text, stop.again)
+    return next(entry for entry in listed if entry.get("name") == tool)
+
+
 async def call(
     deps: CallDeps,
     caller: Caller,
@@ -669,14 +706,18 @@ async def call(
     arguments: Mapping[str, JsonValue],
     *,
     via: Via,
+    timeout_s: float | None = None,
+    sending: Callable[[], Awaitable[None]] | None = None,
 ) -> Result | Refused:
     """Call `tool` of the connection `connection_key` for `caller`, as `via` was called. The
     caller has already had an agent's `make_change` approved by the person. A refusal, a missing
     sign-in and a server that does not answer all come back as `Refused` with the text for
-    the person; a tool's own error is a result."""
+    the person; a tool's own error is a result. `timeout_s` ends the call sooner than its limits;
+    `sending` runs once the server is reached, right before the call goes out, and what it raises
+    ends the use with nothing sent or recorded."""
 
-    if via == "direct" and isinstance(caller, ByAgent):
-        raise ValueError("an agent uses a connection with use_tool or make_change only")
+    if (via == "direct") is isinstance(caller, ByAgent) and via not in ("use_tool", "make_change"):
+        raise ValueError("an agent calls with use_tool or make_change, a coding tool by name")
 
     async def work(reach: Reach) -> Result:
         conn = reach.connection
@@ -689,20 +730,25 @@ async def call(
         attended = True
         if isinstance(caller, ByAgent):
             rule = await caller.verdict(reach, standing, arguments)
-            attended = caller.turn.person is not None
+            attended = caller.turn.person is not None or caller.approved
         decision = decide_via(reach, standing, via, rule=rule, attended=attended)
         if decision.verdict == "refuse":
             raise _Stop(decision.code, decision.text)
         sent = False
+        limits = AGENT_LIMITS if isinstance(caller, ByAgent) else INTERACTIVE_LIMITS
         try:
-            async with AsyncExitStack() as stack:
+            async with asyncio.timeout(timeout_s), AsyncExitStack() as stack:
                 opened = await open_upstream(
-                    deps.upstream, _access(caller, reach), conn, stack=stack
+                    deps.upstream, _access(caller, reach), conn, stack=stack, limits=limits
                 )
                 if not isinstance(opened, McpToolSession):
                     raise _unreached(opened)
+                if sending is not None:
+                    await sending()
                 sent = True
                 return await opened.call_tool_result(tool, arguments)
+        except TimeoutError as err:
+            raise (_maybe_done if sent and not standing.reads else _no_answer)(conn) from err
         except McpCallError as err:
             if (
                 sent
@@ -894,6 +940,7 @@ async def read_knowledge(
 
 
 __all__ = [
+    "AGENT_LIMITS",
     "KNOWLEDGE_MAX_BYTES",
     "LISTING_LIMITS",
     "LISTING_RETRY_S",
@@ -920,6 +967,7 @@ __all__ = [
     "list_tools",
     "read_knowledge",
     "read_skill",
+    "readable",
     "recent",
     "record",
     "sign_in_link",

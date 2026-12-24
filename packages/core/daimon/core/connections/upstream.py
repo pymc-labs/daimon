@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import assert_never
 
@@ -83,9 +83,12 @@ class NeedsSignIn:
 
 @dataclass(frozen=True, slots=True)
 class Refused:
-    """`text` is the plain reason, for the person."""
+    """`text` is the plain reason, for the person. `again` says a later try may get past it, `sent`
+    that a change went out and may have happened."""
 
     text: str
+    again: bool = field(default=False, compare=False)
+    sent: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
