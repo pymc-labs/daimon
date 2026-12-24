@@ -759,6 +759,11 @@ async def test_after_a_read_the_server_itself_refuses_everything_else(chat: Setu
         "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
     )
     assert not refused and "waits" in said
+    sent = chat.seen.count("tools/call")
+    change = {"connection": "company", "tool": "edit", "arguments": {"title": "9 clicks"}}
+    for name in ("use_tool", "make_change"):
+        assert (await chat.call(name, bearer, **change))[0], "nor a change of its own"
+    assert chat.seen.count("tools/call") == sent
 
 
 async def test_a_persons_own_app_reads_by_connection_as_that_person(chat: Setup) -> None:
