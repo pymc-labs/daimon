@@ -17,7 +17,7 @@ from datetime import datetime
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls, review
-from daimon.core.connections.access import list_shares, reachable, shareable_agent, spaces_of
+from daimon.core.connections.access import agent_share_refusal, list_shares, reachable, spaces_of
 from daimon.core.connections.agent_use import PRIVATE_ONLY, UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.declared import within
@@ -36,7 +36,6 @@ from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.stores import connections as store
-from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.connections import (
     ConnectionRow,
     ConnectionSkillRow,
@@ -345,11 +344,9 @@ async def agent_shares(
     """One agent's shares. The caller has checked the reader may change the agent."""
     held_by = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
     async with sessions() as session:
-        policy = await load_access_policy(session, tenant_id=tenant_id)
+        refusal = await agent_share_refusal(session, tenant_id, agent)
         shares = await store.list_shares(session, tenant_id=tenant_id)
-    return AgentShares(
-        tuple(s for s in shares if s.agent_id == held_by), shareable_agent(policy, agent)
-    )
+    return AgentShares(tuple(s for s in shares if s.agent_id == held_by), refusal)
 
 
 __all__ = [

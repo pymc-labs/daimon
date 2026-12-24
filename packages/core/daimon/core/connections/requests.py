@@ -19,7 +19,7 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import inbox
-from daimon.core.connections.access import list_shares, set_space_entry, shareable_agent
+from daimon.core.connections.access import agent_share_refusal, list_shares, set_space_entry
 from daimon.core.connections.declared import looks_declared, within
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -57,7 +57,6 @@ from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
     PolicyMovedOn,
-    load_access_policy,
 )
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_requests import ConnectionRequestRow, RequestKind
@@ -704,14 +703,6 @@ async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
     return Done(f"{conn.name} is removed.")
 
 
-async def _agent_refusal(
-    deps: Deps, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
-) -> str | None:
-    async with deps.sessions() as session:
-        policy = await load_access_policy(session, tenant_id=tenant_id)
-    return shareable_agent(policy, agent)
-
-
 async def share_agent(
     deps: Deps,
     actor: Actor,
@@ -726,11 +717,9 @@ async def share_agent(
     async with deps.sessions() as session:
         problem = await _audience_problem(
             session, actor.person.tenant_id, audience, person_id, space_id
-        )
+        ) or await agent_share_refusal(session, actor.person.tenant_id, agent)
     if problem is not None:
         return Refused(problem)
-    if (refusal := await _agent_refusal(deps, actor.person.tenant_id, agent)) is not None:
-        return Refused(refusal)
     me = actor.person.account_id
     if actor.admin and person_id == me:
         return Refused("You already see every agent from your coding tool.")
@@ -848,7 +837,8 @@ async def _agent_problem(deps: Deps, tenant_id: uuid.UUID, request_id: uuid.UUID
     )
     if agent is None:
         return "This agent is gone. Decline the request."
-    return await _agent_refusal(deps, tenant_id, agent)
+    async with deps.sessions() as session:
+        return await agent_share_refusal(session, tenant_id, agent)
 
 
 async def _carry_out(

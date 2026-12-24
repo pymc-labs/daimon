@@ -11,9 +11,10 @@ import type { AgentShares as Data, Share, ShareBody } from "./types"
 /** Who an agent is shared with. An agent that cannot be shared says why instead. */
 export function AgentShares({ id, ro }: { id: string; ro?: boolean }) {
   const can = useCan()
-  const on = can("connections.use")
   // An admin already sees every shareable agent from their coding tool.
   const me = useMe().data
+  // Nobody signs in from a coding tool on Teams, so there is nothing to share.
+  const on = can("connections.use") && me?.workspace.platform !== "teams"
   const path = `/api/agents/${id}/shares`
   const q = useQuery({ queryKey: [...KEY, "agent", id], queryFn: () => api.get<Data>(path), enabled: on, retry: false })
   const add = useWrite((b: ShareBody) => api.post<Share>(path, b), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))

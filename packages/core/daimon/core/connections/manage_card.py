@@ -20,7 +20,7 @@ from daimon.core.agent_github import agent_name_of
 from daimon.core.config import McpIdentitySettings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words
 from daimon.core.connections import inbox, requests, views
-from daimon.core.connections.access import Sessions, list_shares
+from daimon.core.connections.access import Sessions, agent_share_refusal, list_shares
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     NOT_YOURS,
@@ -369,6 +369,10 @@ async def _share_agent(on: _Reading, sent: _ShareAgent) -> ConnectionCard | Refu
     agent = await on.agent(sent.agent, sent.expected_ma_agent_id)
     if isinstance(agent, Refused):
         return agent
+    async with on.sessions() as session:
+        refusal = await agent_share_refusal(session, on.tenant_id, agent)
+    if refusal is not None:
+        return Refused(refusal)
     who = await on.audience(sent)
     if isinstance(who, Refused):
         return who

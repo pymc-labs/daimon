@@ -157,7 +157,7 @@ An admin or the agent's owner chooses Ask first or Blocked. An operator sets it 
 
 ## Share an agent
 
-A person who may change an agent shares it with named people, a Space or everyone. An admin approves each share. Each person it is shared with reaches the agent from their coding tool.
+A person who may change an agent shares it with named people, a Space or everyone. An admin approves each share. Each person it is shared with reaches the agent from their coding tool. Coding tools have no sign-in on Microsoft Teams, so agents are not shared there.
 
 ## Use connections from a coding tool
 

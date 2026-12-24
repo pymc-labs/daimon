@@ -273,6 +273,23 @@ async def agents_shared(
     )
 
 
+#: Chat apps whose people have no way to sign in to Daimon from a coding tool.
+NO_CODING_TOOL_SIGN_IN: Final = frozenset({"teams"})
+
+
+async def agent_share_refusal(
+    session: AsyncSession, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
+) -> str | None:
+    """Why the agent cannot be shared in this workspace now; None when it can."""
+    tenant = await get_tenant(session, tenant_id)
+    if tenant is not None and tenant.platform in NO_CODING_TOOL_SIGN_IN:
+        return (
+            f"People here cannot sign in to Daimon from a coding tool, so {agent.name} cannot be "
+            "shared. They can ask it in chat."
+        )
+    return shareable_agent(await load_access_policy(session, tenant_id=tenant_id), agent)
+
+
 def shareable_agent(policy: TenantAccessPolicy, agent: BetaManagedAgentsAgent) -> str | None:
     """Why the agent cannot be shared, in words for the person who asked; None when it can.
     An agent kept to some channels can: a share lets the person use it from the hub only."""
@@ -285,6 +302,8 @@ def shareable_agent(policy: TenantAccessPolicy, agent: BetaManagedAgentsAgent) -
 
 
 __all__ = [
+    "NO_CODING_TOOL_SIGN_IN",
+    "agent_share_refusal",
     "agents_shared",
     "list_shares",
     "on_the_team",

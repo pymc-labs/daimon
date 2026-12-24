@@ -7,8 +7,11 @@ import dataclasses
 import uuid
 
 import pytest
+import sqlalchemy as sa
+from daimon.core._models import Tenant
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import inbox, keys, requests, views
+from daimon.core.connections.manage_card import manage_card
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     GONE,
@@ -43,6 +46,7 @@ from daimon.core.stores.connections import (
     ToolNote,
 )
 from daimon.core.stores.security_audit import list_events
+from daimon.core.tool_safety import ToolCall
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import JsonValue
 
@@ -373,6 +377,31 @@ async def test_an_admin_is_not_offered_a_share_of_an_agent(world: World) -> None
     assert refused == Refused("You already see every agent from your coding tool.")
     async with world.deps.sessions() as session:
         assert await store.list_shares(session, tenant_id=world.tenant_id) == []
+
+
+async def test_no_agent_is_shared_where_coding_tools_have_no_sign_in(world: World) -> None:
+    async with world.deps.sessions.begin() as session:
+        await session.execute(
+            sa.update(Tenant).where(Tenant.id == world.tenant_id).values(platform="teams")
+        )
+    agent = await retrieve_agent(
+        world.deps.client, AGENT_ID, scope=resource_scope(tenant_id=str(world.tenant_id))
+    )
+    refused = Refused(
+        "People here cannot sign in to Daimon from a coding tool, so helper cannot be shared. "
+        "They can ask it in chat."
+    )
+    sent: dict[str, object] = {
+        "agent": "helper", "everyone": True, "expected_ma_agent_id": AGENT_ID,
+    }  # fmt: skip
+    for actor in (world.member, world.admin):
+        assert refused == await requests.share_agent(world.deps, actor, agent, audience="everyone")
+        assert refused == await manage_card(
+            world.deps.sessions, world.deps.identity, world.deps.client, actor,
+            ToolCall(tool_use_id="t", server_name="daimon", tool_name="share_agent", input=sent),
+        )  # fmt: skip
+    shown = await views.agent_shares(world.deps.sessions, world.tenant_id, agent)
+    assert (shown.shares, shown.refusal) == ((), refused.text)
 
 
 async def test_nobody_adds_a_signed_connection_by_hand(world: World) -> None:

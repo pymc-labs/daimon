@@ -20,6 +20,7 @@ from typing import Final, Literal, Protocol
 import structlog
 from daimon.core.config import Settings, env_admits
 from daimon.core.connections import inbox, requests, run_cards, words
+from daimon.core.connections.access import NO_CODING_TOOL_SIGN_IN
 from daimon.core.connections.deps import hub_address
 from daimon.core.connections.inbox import Asked
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
@@ -54,7 +55,7 @@ UNAVAILABLE: Final = "This card is unavailable. Open the connection requests in 
 GONE: Final = "This request is gone. Nothing changed."
 NO_ADMIN: Final = "Ask an admin to ask Daimon for the open connection requests."
 USE_IT: Final = "Use it from your coding tool."
-#: Teams has no sign-in for coding tools: a connection is used through an agent there.
+#: Where coding tools have no sign-in: a connection is used through an agent there.
 USE_IT_IN_CHAT: Final = "Ask an agent here to use it."
 #: How long a request waits for its cards before the requester is told no admin can get it.
 TELL_AFTER: Final = timedelta(hours=1)
@@ -458,7 +459,7 @@ def shared_card(
 ) -> PostedCard:
     """What the person a share names reads: what is shared, and where they use it."""
     what = "The agent" if agent else "The connection"
-    if platform == "teams":
+    if platform in NO_CODING_TOOL_SIGN_IN:
         return _card(f"🔗 {what} {name} is shared with you.", () if agent else (USE_IT_IN_CHAT,))
     facts = (USE_IT, *(() if address is None else (f"Address to add to it: {address}",)))
     return _card(f"🔗 {what} {name} is shared with you.", facts)
