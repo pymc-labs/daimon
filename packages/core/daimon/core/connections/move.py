@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 import anthropic
 import structlog
+from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken, MultiFernet
 from daimon.core.agent_editing import ma_tool_to_param
@@ -30,12 +31,14 @@ from daimon.core.channel_backend import agent_native_provider
 from daimon.core.config import Settings
 from daimon.core.connections import moved, review
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.deps import build
 from daimon.core.connections.requests import free_key, is_door
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.features.model_input import is_isolated
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_oauth.connector_tokens import REFRESH_LEASE
 from daimon.core.mcp_server_url import same_mcp_url
@@ -59,7 +62,7 @@ from daimon.core.stores.connections import ConnectionAgentRow, ConnectionRow, Si
 from daimon.core.stores.domain import AgentMcpCredentialRow, ConnectorTokenRow
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from daimon.core.web_roles_rules import is_admin, role_of_account
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -119,18 +122,30 @@ def _reserved(name: str, url: str, settings: Settings, public_url: str) -> bool:
 
 
 async def before_turn(
-    deps: CallDeps | None, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
+    agent: BetaManagedAgentsAgent,
+    *,
+    tenant_id: uuid.UUID,
+    settings: Settings | None,
+    sessions: async_sessionmaker[AsyncSession],
+    client: AsyncAnthropic,
+    fernet: MultiFernet | None,
+    cache: ResolverCache | None = None,
 ) -> BetaManagedAgentsAgent:
     """The agent a turn begins on: moved first where its definition still holds an outside server.
     The server is not asked, so a slow one holds up no turn. What cannot be moved now stays as
     it is and the turn goes on."""
-    if deps is None or not outside_servers(agent, deps.settings):
+    if settings is None or not outside_servers(agent, settings):
         return agent
+    agent_id = str(agent.id)
+    deps = build(sessions=sessions, client=client, fernet=fernet, settings=settings)
     try:
-        return await move_agent(deps, tenant_id, str(agent.id)) or agent
+        moved_agent = await move_agent(deps, tenant_id, agent_id)
     except Exception:  # named boundary: a move that fails must not cost the person their turn
-        log.warning("connections.move_failed", agent_id=str(agent.id), exc_info=True)
+        log.warning("connections.move_failed", agent_id=agent_id, exc_info=True)
         return agent
+    if cache is not None:
+        cache.agents.pop((tenant_id, agent_id), None)
+    return moved_agent or agent
 
 
 async def move_agent(
@@ -589,12 +604,14 @@ async def _tell_routine_owners(
 @dataclass(frozen=True, slots=True)
 class Undone:
     """What `undo` did for one agent: the servers back in its definition, those it left as
-    another server has the name now, and those whose key was changed since the move."""
+    another server has the name now, and those whose key was changed since the move. `failed`:
+    nothing was done, and running it again may."""
 
     agent_name: str
     back: tuple[str, ...]
     left: tuple[str, ...]
     new_keys: tuple[str, ...]
+    failed: bool = False
 
 
 async def undo(deps: CallDeps, tenant_id: uuid.UUID) -> list[Undone]:
@@ -603,9 +620,16 @@ async def undo(deps: CallDeps, tenant_id: uuid.UUID) -> list[Undone]:
     connections stay. Safe to repeat."""
     async with deps.upstream.sessions() as session:
         rows = await moves.list_moves(session, tenant_id=tenant_id)
-    agents = dict.fromkeys(row.agent_id for row in rows if row.undone_at is None)
-    done = [await _undo_agent(deps, tenant_id, agent_id) for agent_id in agents]
-    return [each for each in done if each is not None]
+    done: list[Undone] = []
+    for agent_id, name in {r.agent_id: r.agent_name for r in rows if r.undone_at is None}.items():
+        try:
+            undone = await _undo_agent(deps, tenant_id, agent_id)
+        except Exception:  # named boundary: one agent must not stop the others
+            log.warning("connections.undo_failed", agent_id=agent_id, exc_info=True)
+            undone = Undone(name, (), (), (), failed=True)
+        if undone is not None:
+            done.append(undone)
+    return done
 
 
 async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Undone | None:

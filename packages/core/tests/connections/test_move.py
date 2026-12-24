@@ -467,9 +467,12 @@ async def test_a_server_found_later_waits_for_an_admin(install: Install) -> None
     await install.sweep()  # closes the workspace
     install.agent()
     agent = await move.before_turn(
-        install.deps,
-        install.tenant_id,
         BetaManagedAgentsAgent.model_validate(install.state.agents[AGENT_ID]),
+        tenant_id=install.tenant_id,
+        settings=install.deps.settings,
+        sessions=install.sessions,
+        client=install.deps.changes.client,
+        fernet=FERNET,
     )
 
     assert agent.mcp_servers == [] and install.servers() == []
@@ -526,7 +529,7 @@ async def test_an_agent_deleted_halfway_leaves_nothing_given(install: Install) -
 async def test_many_tools_and_a_plan_that_changes_nothing(install: Install) -> None:
     install.agent(tools={"tool_1": OFF})
     install.tools = [f"tool_{n}" for n in range(500)]
-    [planned] = await move_sweep.plan(install.deps, install.tenant_id)
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
     assert planned.tools is not None and len(planned.tools) == 500
     assert planned.tools[1] == ("tool_1", "change", "off")
     assert await install.held() == [] and len(install.servers()) == 1, "a dry run changes nothing"

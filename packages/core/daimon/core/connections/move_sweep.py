@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import Final
@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import structlog
+from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import InvalidToken
 from daimon.core.connections import moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
@@ -20,6 +21,7 @@ from daimon.core.connections.model import Changes, GivenTo, Person, SignIn, Tool
 from daimon.core.connections.move import (
     APPROVE_FOR,
     Place,
+    Server,
     move_agent,
     outside_servers,
     over_https,
@@ -251,60 +253,79 @@ class Planned:
     changes: Changes
     tools: tuple[tuple[str, ToolKind, moved.Level], ...] | None
     """Each tool, read or change, and what the definition says of it; None with no answer."""
-    sign_in_again: int
+    sign_in_again: tuple[str, ...]
+    """The people, by platform user id, whose sign-in only the provider holds."""
     needs: Need | None
 
 
-async def plan(deps: CallDeps, tenant_id: uuid.UUID) -> list[Planned]:
-    """What `sweep` would move in one workspace. Changes nothing."""
-    sessions = deps.upstream.sessions
-    agents = await list_agents_by_tenants(
-        deps.changes.client, tenant_ids=[tenant_id], records=sessions
+async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
+    """What `sweep` would move in these workspaces. Changes nothing."""
+    by_tenant = await list_agents_by_tenants(
+        deps.changes.client, tenant_ids=tenants, records=deps.upstream.sessions
     )
-    found: list[Planned] = []
-    for agent in agents[tenant_id]:
-        ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id))
-        for server in outside_servers(agent, deps.settings):
-            async with sessions() as session:
-                saved = await read_saved(session, tenant_id, ours, server.url)
-                place = await Place.read(session, deps, tenant_id, agent)
-            what = moved.said(server.entry)
-            changes, _ = moved.terms(what, late=place.late, asked=not place.on_claude)
-            # As the agent holds it now: people's sign-ins are kept under the agent's own id.
-            conn = ConnectionRow(
-                id=ours,
-                tenant_id=tenant_id,
-                key=server.name,
-                name=server.name,
-                url=saved.holders[0].server_url if saved.holders else over_https(server.url),
-                sign_in=saved.sign_in,
-                signed_server=None,
-                key_ciphertext=None if saved.key is None else saved.key.encrypted_token,
-                changes=changes,
-                skills="review",
-                paused=False,
-                added_by=place.manager,
-                created_at=place.now,
-            )
-            people = [row.account_id for row in saved.holders if row.account_id is not None]
-            look = await _look(deps, conn, people, plain=_plain(server.url))
-            hints = what.trusted_hints
-            found.append(
-                Planned(
-                    agent.name,
-                    server.name,
-                    server.url,
-                    look.sign_in,
-                    bool(saved.holders) and saved.sign_in != "person",
-                    changes,
-                    None
-                    if look.listed is None
-                    else tuple(
-                        (note.name, review.kind_found(note, hints=hints), what.level(note.name))
-                        for note in review.tool_notes(review.one_per_name(look.listed))
-                    ),
-                    len(saved.lost) if saved.sign_in == "person" else 0,
-                    look.needs,
-                )
-            )
-    return found
+    slots = asyncio.Semaphore(_AT_ONCE)
+
+    async def one(tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, server: Server) -> Planned:
+        async with slots:
+            return await _planned(deps, tenant_id, agent, server)
+
+    return await asyncio.gather(
+        *(
+            one(tenant_id, agent, server)
+            for tenant_id, agents in by_tenant.items()
+            for agent in agents
+            for server in outside_servers(agent, deps.settings)
+        )
+    )
+
+
+async def _planned(
+    deps: CallDeps, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent, server: Server
+) -> Planned:
+    ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id))
+    async with deps.upstream.sessions() as session:
+        saved = await read_saved(session, tenant_id, ours, server.url)
+        place = await Place.read(session, deps, tenant_id, agent)
+        lost = [
+            (await get_account_with_tenant(session, account_id=account_id), account_id)
+            for account_id in (saved.lost if saved.sign_in == "person" else ())
+        ]
+    what = moved.said(server.entry)
+    changes, _ = moved.terms(what, late=place.late, asked=not place.on_claude)
+    # As the agent holds it now: people's sign-ins are kept under the agent's own id.
+    conn = ConnectionRow(
+        id=ours,
+        tenant_id=tenant_id,
+        key=server.name,
+        name=server.name,
+        url=saved.holders[0].server_url if saved.holders else over_https(server.url),
+        sign_in=saved.sign_in,
+        signed_server=None,
+        key_ciphertext=None if saved.key is None else saved.key.encrypted_token,
+        changes=changes,
+        skills="review",
+        paused=False,
+        added_by=place.manager,
+        created_at=place.now,
+    )
+    people = [row.account_id for row in saved.holders if row.account_id is not None]
+    look = await _look(deps, conn, people, plain=_plain(server.url))
+    tools: tuple[tuple[str, ToolKind, moved.Level], ...] | None = None
+    if look.listed is not None:
+        tools = tuple(
+            (note.name, review.kind_found(note, hints=what.trusted_hints), what.level(note.name))
+            for note in review.tool_notes(review.one_per_name(look.listed))
+        )
+    return Planned(
+        agent_name=agent.name,
+        server=server.name,
+        url=server.url,
+        sign_in=look.sign_in,
+        own=bool(saved.holders) and saved.sign_in != "person",
+        changes=changes,
+        tools=tools,
+        sign_in_again=tuple(
+            sorted((row and row.platform_user_id) or str(each) for row, each in lost)
+        ),
+        needs=look.needs,
+    )

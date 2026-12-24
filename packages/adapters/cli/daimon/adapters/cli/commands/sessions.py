@@ -28,8 +28,10 @@ from daimon.adapters.cli.sessions_bootstrap import (
 from daimon.adapters.cli.tenant import discover_tenant
 from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.config import get_repo_memory_settings, load_settings
+from daimon.core.connections.move import before_turn
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import platform_scope
 from daimon.core.session_ports_compat import retrieve_session_record
@@ -124,6 +126,16 @@ async def sessions_create(
         door_names=rt.settings.mcp_identity.door_names,
     )
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent_row.id))
+    keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
+    agent_row = await before_turn(
+        agent_row,
+        tenant_id=tenant_id,
+        settings=rt.settings,
+        sessions=rt.sessionmaker,
+        client=rt.anthropic,
+        fernet=build_multifernet(keys) if keys else None,
+        cache=rt.resolver_cache,
+    )
     toolset, identity = await place_session(
         rt.sessionmaker,
         rt.settings,

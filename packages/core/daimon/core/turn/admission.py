@@ -1897,6 +1897,17 @@ async def _admit_gates(
         raise MAResolverMissError(
             kind="environment", tenant_id=tenant_id, daimon_tag=config.environment_name
         )
+    from daimon.core.connections.move import before_turn
+
+    agent = await before_turn(
+        agent,
+        tenant_id=tenant_id,
+        settings=deps.settings,
+        sessions=deps.sessionmaker,
+        client=deps.anthropic,
+        fernet=deps.fernet,
+        cache=deps.resolver_cache,
+    )
 
     # --- Agent pin: an operator can tie an agent to named channels because of
     # what its credentials reach. It runs after the cascade because it depends

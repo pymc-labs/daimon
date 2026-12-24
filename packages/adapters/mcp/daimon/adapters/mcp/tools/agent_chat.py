@@ -132,6 +132,7 @@ from daimon.core.agent_pins import agent_pin_names as core_agent_pin_names
 from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.billing import BillingConfig
 from daimon.core.config import get_repo_memory_settings
+from daimon.core.connections.move import before_turn
 from daimon.core.defaults.ma_index import find_environment_by_daimon_tag
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_BUDGET_CHANNEL,
@@ -1043,6 +1044,14 @@ async def _start_turn_impl(
             if await _bound_seal(runtime, auth) != seal:
                 raise ToolError(_SEAL_CHANGED_DURING_START_MSG)
 
+        ma_agent = await before_turn(
+            ma_agent,
+            tenant_id=auth.tenant_id,
+            settings=runtime.settings,
+            sessions=runtime.session_factory,
+            client=runtime.client,
+            fernet=runtime.fernet,
+        )
         toolset, identity = await place_session(
             runtime.session_factory,
             runtime.settings,
