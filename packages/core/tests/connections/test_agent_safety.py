@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from daimon.core._models import TurnOrigin
+from daimon.core._models import PlatformChannelName, TurnOrigin
 from daimon.core.authz import Subject
 from daimon.core.confirmation import (
     ConfirmationPrompt,
@@ -18,7 +18,7 @@ from daimon.core.confirmation import (
     card_words,
     prompt_for_tool_call,
 )
-from daimon.core.connections import agent_safety, agent_use
+from daimon.core.connections import agent_safety, agent_use, standing
 from daimon.core.connections.agent_safety import (
     connection_card,
     connection_card_lookup,
@@ -30,6 +30,7 @@ from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.routines import create_routine
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
     APPROVAL_SKIPPABLE_TOOLS,
@@ -43,6 +44,7 @@ from daimon.core.turn.approvals import interactive_decider
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.shared_helpers import settings as make_settings
 from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import NOW, connection
@@ -118,6 +120,55 @@ async def test_the_first_question_says_what_the_yes_allows(asking: World) -> Non
     assert prompt.title == "Let Analyst use your connections in this conversation?"
     assert prompt.consequence == note, "one line, the same on every provider"
     assert "anything" not in str(prompt), "the model's words are not on it"
+
+
+async def _routine(world: World, **fields: Any) -> uuid.UUID:
+    """The asker's routine called "Weekly report", with this agent, answering in a channel."""
+    made: dict[str, Any] = {
+        "tenant_id": world.tenant.id, "created_by_user_id": "u1", "agent_id": AGENT,
+        "agent_name": "Analyst", "cron_expr": "0 9 * * 1", "timezone_": "UTC",
+        "trigger_message": "Write it", "name": "Weekly report", "destination_kind": "channel",
+        "destination_id": "100", "channel_id": "100",
+    }  # fmt: skip
+    async with world.sessions.begin() as session:
+        row = await create_routine(session, **(made | fields))
+        await session.execute(
+            insert(PlatformChannelName)
+            .values(tenant_id=world.tenant.id, platform="discord", channel_id="100", name="growth")
+            .on_conflict_do_nothing()
+        )
+    return row.id
+
+
+async def test_a_routine_card_names_the_routine_the_connection_and_where_answers_go(
+    asking: World,
+) -> None:
+    """Claim 3: the yes is for this routine and this connection, from the database."""
+    await _routine(asking)
+    call = _call(FIRST, connection="Tracker", routine="weekly REPORT", origin_context_id="x")
+    card = await _card(asking, call)
+    assert isinstance(card, ConnectionCard), card
+    assert card.title == "Let Weekly report use your Tracker?"
+    assert card.note == "Its answers go to #growth."
+    assert card.denied == "Weekly report cannot use your Tracker"
+
+
+async def test_a_routine_card_is_only_for_their_own_routine_and_a_connection_they_have(
+    asking: World,
+) -> None:
+    """Claim 3 and 7: another person's routine, another agent's, none by that name and a name
+    that is not a connection of theirs are each refused, none telling which is which."""
+    await _routine(asking, created_by_user_id="u9")
+    await _routine(asking, agent_id="agent_other", name="Other agent's")
+    ask = {"connection": "Tracker", "origin_context_id": "x"}
+    for routine in ("Weekly report", "Other agent's", "None"):
+        card = await _card(asking, _call(FIRST, routine=routine, **ask))
+        assert card == Refused(standing.NO_ROUTINE), routine
+    await _routine(asking)
+    nothing = _call(FIRST, connection="Nothing", routine="Weekly report")
+    assert await _card(asking, nothing) == Refused(agent_use.UNKNOWN)
+    room = await _card(asking, _call(FIRST, routine="Weekly report", **ask), room=True)
+    assert room == Refused(agent_use.UNKNOWN), "a room is never told of one that is theirs alone"
 
 
 @pytest.mark.parametrize(

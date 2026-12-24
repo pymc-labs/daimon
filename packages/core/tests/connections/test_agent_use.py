@@ -43,8 +43,8 @@ from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.factories import (
     make_account,
-    make_task_continuation,
     make_platform_principal,
+    make_task_continuation,
     make_tenant,
     make_web_person,
     mark_principal_foreign,

@@ -38,6 +38,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.connections import agent_use as rule
+from daimon.core.connections import standing
 from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.upstream import UpstreamDeps
@@ -50,6 +51,7 @@ from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import open_request
 from daimon.core.stores.domain import AccountRow, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, cancel, list_cards
+from daimon.core.stores.routines import create_routine, list_routines_for_tenant
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import delete_origin
@@ -443,6 +445,42 @@ async def test_the_first_yes_and_a_change_run_once_a_person_approved_them(
     shown = await _approved(scene, provider, "use_my_connections", first)
     assert "- Tracker (tracker)" in shown, f"after the yes it lists what she has: {shown}"
     assert "create_issue (changes things)" in shown, "with what each tool does"
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_a_press_lets_one_routine_use_one_connection_and_nothing_else(
+    scene: Scene, provider: Provider
+) -> None:
+    """Claims 3 and 4: the yes is the routine's, for the connection the card named, kept until
+    she stops it; it opens no conversation, no other routine and no other connection."""
+    origin = await scene.turns.turn()
+    async with scene.sessions.begin() as session:
+        for name in ("Weekly report", "Daily digest"):
+            await create_routine(
+                session, tenant_id=scene.turns.tenant.id, created_by_user_id="u-ana",
+                agent_id=AGENT, agent_name="Analyst", cron_expr="0 9 * * 1", timezone_="UTC",
+                trigger_message="Write it", name=name, destination_kind="channel",
+                destination_id="100", channel_id="100",
+            )  # fmt: skip
+    await _session(scene, provider)
+    conn = await scene.connection()
+    ask = {"origin_context_id": str(origin.id), "connection": "Tracker", "routine": "Weekly report"}
+    done = await _approved(scene, provider, "use_my_connections", ask)
+    assert done == "Weekly report can use your Tracker now."
+    async with scene.sessions() as session:
+        routines = {r.name: str(r.id) for r in await list_routines_for_tenant(
+            session, tenant_id=scene.turns.tenant.id
+        )}  # fmt: skip
+        key = standing.key_of(
+            tenant_id=scene.turns.tenant.id, account_id=scene.turns.ana.id, agent_id=AGENT,
+            kind="routine", place_id=routines["Weekly report"],
+        )  # fmt: skip
+        now = datetime.now(UTC)
+        assert set(await connection_consents.held(session, key, now=now)) == {conn.id}
+        other = replace(key, place_id=routines["Daily digest"])
+        assert await connection_consents.held(session, other, now=now) == {}
+        here = replace(key, kind="conversation", platform="discord", place_id=DM)
+        assert await connection_consents.held(session, here, now=now) == {}, "not this chat"
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)

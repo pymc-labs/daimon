@@ -14,15 +14,32 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final, Literal, cast
 
 import structlog
-from daimon.core.connections.access import Sessions
-from daimon.core.connections.model import Person
+from daimon.core._models import PlatformChannelName
+from daimon.core.config import Settings
+from daimon.core.confirmation import card_words
+from daimon.core.connections.access import Sessions, reachable
+from daimon.core.connections.agent_use import (
+    UNKNOWN,
+    YOUR_OWN,
+    AgentTurn,
+    agent_use,
+    pick,
+    shown_in,
+)
+from daimon.core.connections.model import Person, Reach, Refused
+from daimon.core.cron_words import routine_phrase
+from daimon.core.rule_views import routine_destination_channel
 from daimon.core.stores import connection_consents, connection_run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_run_asks import AskState, RunAskRow, TaskKind
+from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.routines import list_routines_for_tenant
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
@@ -30,6 +47,8 @@ log = structlog.get_logger(__name__)
 #: What the run's agent reads where a connection is not usable: the same for one the owner has
 #: not allowed, one they cannot use and one that does not exist, so it tells nothing.
 LOST: Final = "The person this runs for cannot use {name} any more."
+
+NO_ROUTINE: Final = "You have no routine of that name with this agent. Check your routines."
 
 UseState = Literal["allowed", "waiting", "declined", "lost"]
 _STATE: Final[dict[AskState, UseState]] = {
@@ -184,14 +203,91 @@ async def uses(
     return sorted(found, key=lambda use: use.name.casefold())
 
 
+@dataclass(frozen=True)
+class RoutineYes:
+    """What the person is asked to let one of their routines use: the routine, the connection,
+    and the words of the card."""
+
+    routine: RoutineRow
+    reach: Reach
+    where: str
+
+    @property
+    def name(self) -> str:
+        return self.routine.name or routine_phrase(self.routine.cron_expr, self.routine.timezone)
+
+
+async def routine_yes(
+    sessions: Sessions,
+    settings: Settings,
+    turn: AgentTurn,
+    *,
+    connection: str,
+    routine: str,
+    now: datetime,
+) -> RoutineYes | Refused:
+    """The routine and the connection a person's yes is asked for, from what the agent named.
+    Only their own routine with this agent, and only a connection they may name where they
+    ask; each is refused in the words any name that is not theirs gets."""
+    person = turn.person
+    if person is None or not turn.asks:
+        return Refused(YOUR_OWN)
+    use = await agent_use(sessions, settings, turn, now=now)
+    if isinstance(use, Refused):
+        return use
+    shown, _ = await shown_in(sessions, person, turn.place, now=now)
+    reaches = [
+        reach
+        for reach in await reachable(sessions, person, now=now)
+        if shown is None or reach.connection.id in shown
+    ]
+    found = pick(reaches, connection, missing=UNKNOWN)
+    if isinstance(found, Refused):
+        return found
+    async with sessions() as session:
+        routines = [
+            row
+            for row in await list_routines_for_tenant(session, tenant_id=person.tenant_id)
+            if row.created_by_user_id == person.platform_user_id and row.agent_id == turn.agent_id
+        ]
+        named = [row for row in routines if str(row.id) == routine or _is_called(row, routine)]
+        if len(named) != 1:
+            return Refused(NO_ROUTINE)
+        where = await _where(session, named[0], person.platform)
+    return RoutineYes(named[0], found, where)
+
+
+def _is_called(row: RoutineRow, wanted: str) -> bool:
+    return bool(row.name) and row.name.casefold() == wanted.strip().casefold()
+
+
+async def _where(session: AsyncSession, row: RoutineRow, platform: str) -> str:
+    """Where a routine's answers go, in a person's words."""
+    channel = routine_destination_channel(row)
+    if channel is None:
+        return "you in a private message"
+    name = await session.scalar(
+        select(PlatformChannelName.name).where(
+            PlatformChannelName.tenant_id == row.tenant_id,
+            PlatformChannelName.platform == platform,
+            PlatformChannelName.channel_id == channel,
+            PlatformChannelName.status == "named",
+        )
+    )
+    return f"#{card_words(name, limit=80)}" if name else "its channel"
+
+
 __all__ = [
     "LOST",
+    "NO_ROUTINE",
+    "RoutineYes",
     "Use",
     "UseState",
     "allow",
     "ask",
     "key_of",
     "owner_gone",
+    "routine_yes",
     "stop",
     "uses",
 ]
