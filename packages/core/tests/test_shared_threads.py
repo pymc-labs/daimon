@@ -1001,7 +1001,7 @@ def _seed_vault(fake: _Fake, display_name: str, *creds: tuple[str, str, str]) ->
 async def test_a_shared_session_authenticates_agent_wide_servers_only(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant = await make_tenant(db_session)
     alice = await make_account(db_session, tenant=tenant)
@@ -1060,8 +1060,8 @@ async def test_a_shared_session_authenticates_agent_wide_servers_only(
 async def test_a_reused_shared_session_follows_agent_token_changes(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
     from daimon.core.stores import agent_mcp_credentials as cred_store
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant = await make_tenant(db_session)
     alice = await make_account(db_session, tenant=tenant)
@@ -1119,7 +1119,7 @@ async def test_a_shared_session_without_a_shared_vault_is_left_alone(
 ) -> None:
     """A session created before shared vaults existed mounts none; MA fixes
     `vault_ids` at create, so reuse never creates or fills one it cannot see."""
-    from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant = await make_tenant(db_session)
     alice = await make_account(db_session, tenant=tenant)
@@ -1183,7 +1183,7 @@ async def test_two_shared_threads_get_separate_vaults(
 async def test_a_per_caller_session_never_gets_a_shared_vault(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant = await make_tenant(db_session)
     alice = await make_account(db_session, tenant=tenant)

@@ -30,7 +30,6 @@ from daimon.core.anthropic_guard import (
     without_anthropic,
 )
 from daimon.core.connector_relay import Connector, connectors_of, harness_connectors
-from daimon.core.mcp_attach import build_attached_spec
 from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.testing.factories import make_account, make_tenant
@@ -553,7 +552,18 @@ async def test_a_server_joins_an_agent_daimon_keeps_itself(
         return read(held)["docs"]
 
     shown = BetaManagedAgentsAgent.model_validate(made.native)
-    servers, tools = build_attached_spec(shown, server_name="docs", url=DOCS)
+
+    def with_server(name: str, url: str) -> tuple[list[Any], list[Any]]:
+        """Its lists with one more server, as a write through this shape sends them."""
+        servers = [server.model_dump(mode="json") for server in shown.mcp_servers]
+        tools = [tool.model_dump(mode="json") for tool in shown.tools]
+        policy = {"permission_policy": {"type": "always_allow"}}
+        return (
+            [*servers, {"type": "url", "name": name, "url": url}],
+            [*tools, {"type": "mcp_toolset", "mcp_server_name": name, "default_config": policy}],
+        )
+
+    servers, tools = with_server("docs", DOCS)
     await write(mcp_servers=servers, tools=tools)
     held = await spec()
     assert (held.mcp_servers or ())[1] == WIKI, "its key and its rules stay"
@@ -573,7 +583,7 @@ async def test_a_server_joins_an_agent_daimon_keeps_itself(
         if tool.type != "mcp_toolset" or tool.mcp_server_name != "docs"
     ]
     await write(tools=[*others, docs])
-    servers, tools = build_attached_spec(shown, server_name="news", url="https://news.example.com")
+    servers, tools = with_server("news", "https://news.example.com")
     await write(mcp_servers=servers, tools=tools)
     assert allowed(await spec()) == Connector("docs", DOCS, "ask", {"wipe": "disabled"})
 

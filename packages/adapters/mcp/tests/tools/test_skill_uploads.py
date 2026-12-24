@@ -34,7 +34,6 @@ from daimon.adapters.mcp.tools.skill_uploads import (
     _add_skill_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core import mcp_identity
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.github_credentials import encrypt_token
@@ -61,6 +60,7 @@ from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.mcp_skills import SkillsServer, skill_md
+from daimon.testing.server_keys import save_agent_mcp_credential
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError

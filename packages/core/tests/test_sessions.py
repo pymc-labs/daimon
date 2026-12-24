@@ -20,7 +20,6 @@ from anthropic.types.beta import (
 )
 from cryptography.fernet import Fernet
 from daimon.core._models import GitHubAppSessionVault
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.config import GithubAppSettings, McpSettings
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.defaults.metadata import (
@@ -52,6 +51,7 @@ from daimon.core.turn_hold import TurnHold
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.server_keys import save_agent_mcp_credential
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     NotHandled,

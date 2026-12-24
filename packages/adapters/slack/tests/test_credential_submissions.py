@@ -1841,9 +1841,9 @@ async def test_mcp_submission_member_cannot_overwrite_the_shared_token_of_a_conn
 
     from daimon.core.agent_mcp_credentials import (
         resolve_agent_mcp_credentials,
-        save_agent_mcp_credential,
     )
     from daimon.core.scope import DeploymentDefault
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant_id, fernet_key = await _seed_team(db_session)
     live_agent = ma_agent(
@@ -1916,7 +1916,7 @@ async def test_mcp_submission_admin_token_written_after_the_members_decision_is_
 ) -> None:
     """Barrier: member admitted (no token yet) -> admin saves the first shared token ->
     member resumes. The store re-checks under its lock: admin's ciphertext stays."""
-    from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant_id, fernet_key = await _seed_team(db_session)
     live_agent = ma_agent(id="agent_credentials", name="specialist", tenant_id=tenant_id)

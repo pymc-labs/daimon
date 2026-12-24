@@ -13,7 +13,12 @@ from cryptography.fernet import MultiFernet
 from daimon.core.config import McpOAuthClientSettings
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.github_credentials import decrypt_token
-from daimon.core.mcp_oauth.flow import McpOAuthFlowError, generate_pkce
+from daimon.core.mcp_oauth.flow import (
+    McpOAuthFlowError,
+    McpOAuthIncompleteFlowError,
+    generate_pkce,
+    registered_client,
+)
 from daimon.core.mcp_oauth.handshake import (
     begin_mcp_oauth_flow,
     callback_url,
@@ -84,6 +89,17 @@ async def test_begin_flow_binds_the_requesters_identity_and_a_verifier(
     assert flow.redirect_uri == f"{_ROOT}/oauth/mcp/callback"
     assert len(flow.code_verifier) >= 43, "a PKCE verifier is minted per flow"
     assert flow.expires_at == _NOW + timedelta(minutes=10)
+
+
+async def test_registered_client_refuses_a_flow_that_skipped_start(
+    db_session: AsyncSession,
+) -> None:
+    request = await _request(db_session)
+    flow = await begin_mcp_oauth_flow(
+        db_session, request=request, app_root_url=_ROOT, now=_NOW, state="st_1"
+    )
+    with pytest.raises(McpOAuthIncompleteFlowError):
+        registered_client(flow, fernet=make_fernet())
 
 
 async def test_begin_flow_refuses_a_request_of_another_kind(db_session: AsyncSession) -> None:

@@ -2222,8 +2222,8 @@ async def test_mcp_modal_member_cannot_overwrite_the_shared_token_of_a_connected
 
     from daimon.core.agent_mcp_credentials import (
         resolve_agent_mcp_credentials,
-        save_agent_mcp_credential,
     )
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     url = "https://ext.example.com/mcp"
     row = await _seed_mcp_request(db_session_factory, mcp_server_url=url, with_origin=True)
@@ -2291,7 +2291,7 @@ async def test_mcp_modal_admin_token_written_after_the_members_decision_is_not_o
     """Barrier: member admitted (no token yet) -> admin saves the first shared token ->
     member resumes. The store re-checks under its lock: admin's ciphertext stays."""
     from daimon.adapters.discord import credential_modals
-    from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+    from daimon.testing.server_keys import save_agent_mcp_credential
     from sqlalchemy import text as sql_text
 
     url = "https://ext.example.com/mcp"

@@ -16,7 +16,6 @@ import httpx
 import pytest
 import structlog.testing
 from cryptography.fernet import MultiFernet
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_oauth import connector_tokens as refresh_service
 from daimon.core.mcp_oauth.connector_tokens import (
@@ -45,6 +44,7 @@ from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthGrantRow
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.server_keys import save_agent_mcp_credential
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _URL = "https://mcp.example.com/mcp"

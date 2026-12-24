@@ -539,8 +539,6 @@ async def test_own_endpoint_alias_deny_is_read_without_reserved_rule_index() -> 
         set(CONFIRMED_DAIMON_TOOLS)
         | set(PUBLISH_TOOLS)
         | {
-            "attach_mcp_server",
-            "detach_mcp_server",
             "update_agent",
             "request_agent_key",
             "remove_agent_key",

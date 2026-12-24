@@ -588,7 +588,6 @@ async def test_a_tools_edit_that_changes_the_set_rewrites_the_guidance(
         agent=agent,
         patch=agent_editing.AgentPatch(tools=[toolset(after)], merge="replace"),  # type: ignore[list-item]
         label="agent-a",
-        mcp_replace_allowed=False,
     )
     [payload] = sent
     assert payload["system"] == apply_credential_guidance("My own instructions", new_tools=after)

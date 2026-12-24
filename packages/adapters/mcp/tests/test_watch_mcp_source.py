@@ -43,7 +43,6 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
     run_poll,
 )
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_servers import definition_servers
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
@@ -66,6 +65,7 @@ from daimon.testing import ma_agent
 from daimon.testing.asgi import INIT_BODY, asgi_lifespan
 from daimon.testing.db import statements
 from daimon.testing.mcp_fixture_server import build_fixture_server
+from daimon.testing.server_keys import save_agent_mcp_credential
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.shared_helpers import settings as make_settings
 from daimon.testing.wire import compare_wire

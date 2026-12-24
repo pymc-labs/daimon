@@ -42,7 +42,7 @@ def test_every_later_state_renders_without_a_form_button(kind: str, state: str) 
 
 def test_a_form_button_without_its_token_is_refused() -> None:
     with pytest.raises(ValueError, match="token"):
-        build_adaptive_card(build("mcp", "requested"))
+        build_adaptive_card(build("env", "requested"))
 
 
 def test_an_env_file_card_asks_for_a_paste_on_teams() -> None:

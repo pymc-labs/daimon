@@ -17,8 +17,6 @@ from daimon.core.agent_mcp_credentials import (
 )
 from daimon.core.github_app_session import AppSessionAccess, AppToken, add_app_credentials
 from daimon.core.mcp_auth import CHAT_TOKEN_TTL, mint_chat_mcp_token, mint_jwt
-from daimon.core.mcp_oauth.models import ClientRegistration, TokenResponse
-from daimon.core.mcp_oauth.vault import put_mcp_oauth_credential
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
     _ensure_agent_mcp_vault_locked,
@@ -280,78 +278,6 @@ async def test_mirror_404_rechecks_once_and_preserves_a_persons_oauth_grant():
             scope=SCOPE,
         )
     equal_requests(old, new)
-
-
-@pytest.mark.parametrize("resource,token_scope", [(None, None), (SERVER, "read write")])
-async def test_oauth_conflict_retries_the_same_requests_and_access_checks(resource, token_scope):
-    record = credential("grant", {"type": "mcp_oauth", "mcp_server_url": SERVER})
-    replies = [
-        ("GET", "/v1/vaults/vault/credentials", 200, page([])),
-        (
-            "POST",
-            "/v1/vaults/vault/credentials",
-            409,
-            {"type": "error", "error": {"type": "conflict_error", "message": "race"}},
-        ),
-        ("GET", "/v1/vaults/vault/credentials", 200, page([])),
-        ("POST", "/v1/vaults/vault/credentials", 200, record),
-    ]
-    old, new = script(replies), script(replies)
-    checks = []
-
-    async def allowed():
-        checks.append(True)
-
-    auth = {
-        "type": "mcp_oauth",
-        "mcp_server_url": SERVER,
-        "access_token": "dummy-access",
-        "expires_at": NOW + dt.timedelta(seconds=600),
-        "refresh": {
-            "client_id": "client",
-            "refresh_token": "dummy-refresh",
-            "token_endpoint": "https://example.test/token",
-            "token_endpoint_auth": {"type": "none"},
-        },
-    }
-    if token_scope:
-        auth["refresh"]["scope"] = token_scope
-    if resource:
-        auth["refresh"]["resource"] = resource
-    async with old.client() as before, new.client() as after:
-        from anthropic import ConflictError
-
-        for attempt in range(2):
-            _ = [row async for row in before.beta.vaults.credentials.list(vault_id="vault")]
-            try:
-                await before.beta.vaults.credentials.create(
-                    vault_id="vault", auth=auth, display_name=f"oauth:{SERVER}"
-                )
-            except ConflictError:
-                assert attempt == 0
-        assert (
-            await put_mcp_oauth_credential(
-                after,
-                vault_id="vault",
-                mcp_server_url=SERVER,
-                tokens=TokenResponse(
-                    access_token="dummy-access",
-                    refresh_token="dummy-refresh",
-                    expires_in=600,
-                    scope=token_scope,
-                ),
-                client=ClientRegistration(client_id="client"),
-                token_endpoint="https://example.test/token",
-                resource=resource,
-                now=NOW,
-                before_write=allowed,
-                scope=SCOPE,
-            )
-            == "grant"
-        )
-    equal_requests(old, new)
-    assert [request.body for request in new.requests] == [request.body for request in old.requests]
-    assert checks == [True] * 4
 
 
 async def test_app_credentials_keep_environment_nulls_cleanup_and_delivery_callbacks():

@@ -20,7 +20,6 @@ from daimon.core.agent_mcp_credentials import (
     ResolvedMcpCredential,
     mirror_credentials_into_vault,
     resolve_agent_mcp_credentials,
-    save_agent_mcp_credential,
     sync_agent_mcp_credentials,
 )
 from daimon.core.github_credentials import build_multifernet
@@ -28,6 +27,7 @@ from daimon.core.mcp_vault import chat_mcp_credential
 from daimon.core.stores import agent_mcp_credentials as cred_store
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.server_keys import save_agent_mcp_credential
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,

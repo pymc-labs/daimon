@@ -2225,7 +2225,7 @@ async def test_request_mcp_token_refuses_overwriting_the_shared_token_for_a_url(
 ) -> None:
     """The agent-wide token for a URL is mirrored to every caller: overwriting it is a replace."""
     from cryptography.fernet import Fernet, MultiFernet
-    from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant = await make_tenant(db_session)
     await db_session.commit()

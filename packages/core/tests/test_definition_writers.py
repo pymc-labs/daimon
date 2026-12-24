@@ -30,7 +30,6 @@ OTHERS: dict[str, tuple[str, ...]] = {
     "adds no server": (
         CORE + "defaults/preflight.py",
         CORE + "defaults/rename_agents.py",
-        CORE + "mcp_attach.py",
         CORE + "reader_agent.py",
         CORE + "server_skills/anthropic.py",
         CORE + "skill_sync/orchestrator.py",

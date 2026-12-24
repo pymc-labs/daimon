@@ -341,8 +341,8 @@ async def test_detach_mcp_server_impl_forgets_the_shared_token_for_that_url(
     from cryptography.fernet import Fernet, MultiFernet
     from daimon.core.agent_mcp_credentials import (
         resolve_agent_mcp_credentials,
-        save_agent_mcp_credential,
     )
+    from daimon.testing.server_keys import save_agent_mcp_credential
 
     tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
     account_id = uuid.uuid4()
