@@ -877,7 +877,7 @@ def create_mcp_app(
         if identity.doors:
             if signer is not None:
                 from daimon.adapters.mcp.company_data_changes import ChangeDesk
-                from daimon.adapters.mcp.door_relay import build_door_handler
+                from daimon.adapters.mcp.door_relay import at_its_level, build_door_handler
                 from daimon.adapters.mcp.file_access import FileDesk
                 from daimon.adapters.mcp.personal_decision import decide_personal
                 from daimon.core.connections.calls import refusal
@@ -885,12 +885,19 @@ def create_mcp_app(
 
                 # The session relay and personal tools share one Discord reader.
                 discord = DiscordAdmission(effective_settings, effective_sessionmaker)
-                signed_room = build_door_handler(
+                assert runtime.connections is not None, "built above"
+                allowed = partial(refusal, runtime.connections)
+                signed_room = at_its_level(
+                    build_door_handler(
+                        settings=effective_settings,
+                        discord=discord,
+                        signer=signer,
+                        client=effective_anthropic,
+                        sessions=effective_sessionmaker,
+                    ),
                     settings=effective_settings,
-                    discord=discord,
-                    signer=signer,
-                    client=effective_anthropic,
                     sessions=effective_sessionmaker,
+                    refused=partial(allowed, attached=True),
                 )
                 app.state.decide_personal = partial(
                     decide_personal,
@@ -904,13 +911,12 @@ def create_mcp_app(
                     register_agent_company_data_tools,
                 )
 
-                assert runtime.connections is not None, "built above"
                 desk = ChangeDesk(
                     effective_sessionmaker,
                     settings=effective_settings,
                     signer=signer,
                     decide=app.state.decide_personal,
-                    allowed=partial(refusal, runtime.connections),
+                    allowed=allowed,
                 )
                 app.state.change_desk = desk
                 files = FileDesk(

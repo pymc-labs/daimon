@@ -302,6 +302,7 @@ async def apply_update_ops(
     hold: TurnHold | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
     settings: Settings | None = None,
+    attached: bool = True,
 ) -> AppliedOps | SessionBusy:
     """Run `ops` against the live session and return what it runs afterwards.
 
@@ -309,7 +310,8 @@ async def apply_update_ops(
     and each one folds its result into the snapshot, so a `SessionBusy` return
     still reports everything that landed before MA refused. `applied` is
     coarse — the axes an op touches, not the exact fields that differed; the
-    caller intersects it with its own decision's reasons.
+    caller intersects it with its own decision's reasons. Without `attached`, a data server
+    the session still has goes with its next change of servers.
     """
     scope = session_scope(
         tenant_id=tenant_id, account_id=account_id, call_site="session_update_ops:apply_update_ops"
@@ -467,7 +469,7 @@ async def apply_update_ops(
                 # The hashes below stay those of the ordinary arrays.
                 pairs = ()
                 trimmed: set[str] = set()
-                if recorded.receiver_bindings and isinstance(settings, Settings):
+                if attached and recorded.receiver_bindings and isinstance(settings, Settings):
                     from daimon.core.door_comparison import installed_door_pairs
                     from daimon.core.door_selection import report_receiver_name_conflict
 

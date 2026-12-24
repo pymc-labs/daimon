@@ -2807,7 +2807,10 @@ async def run_prepared_turn_impl(
                                 and mapping.platform == "discord"
                                 and mapping.thread_id == thread_id
                                 and mapping.effective_config is not None
-                                and mapping.effective_config.declared_receivers
+                                and (
+                                    mapping.effective_config.declared_receivers
+                                    or admission.uses_connections
+                                )
                                 and lease is not None
                                 and lease.slot.thread.channel.channel_id
                                 == (mapping.channel_id or "")

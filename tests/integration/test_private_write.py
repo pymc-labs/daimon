@@ -275,9 +275,9 @@ async def _say(world: World, chat, suffix, *, on_agent=None):
     return reply
 
 
-def _asks(tool, arguments=ARGUMENTS):
+def _asks(tool, arguments=ARGUMENTS, *, server="tools"):
     return session_turn_sse(
-        make_mcp_tool_use(event_id="ask", name=tool, mcp_server_name="tools", input=arguments),
+        make_mcp_tool_use(event_id="ask", name=tool, mcp_server_name=server, input=arguments),
         make_status_idle(event_id="pause", stop_reason=make_requires_action(event_ids=["ask"])),
         make_agent_message(event_id="answer", text="Finished"),
         make_status_idle(event_id="end", stop_reason=make_end_turn()),
@@ -1395,3 +1395,39 @@ async def test_a_private_message_becomes_a_card_a_press_and_one_write(
         assert verified.document.place.kind == "private"
         assert CARDS[tool]["done"] in http.text(http.messages[row.card.message_ids[-1]])
     assert http.button("approve") is None and http.button("deny") is None
+
+
+@pytest.mark.parametrize("tool", WRITES)
+async def test_a_private_change_through_the_connection_shows_the_same_card(
+    world, private_chat, tool
+):
+    """Where connections are on, the chat has no server attached: `make_change` names the tool."""
+    await _start(world)
+    await world.connect(tool, level="ask", writes=WRITES)
+    await _open(world)
+    assert not world.shared_auth, "nothing is attached"
+    http, bot, cog = private_chat()
+    cards, results = bot._room_write_cards, []
+    change = {"connection": world.connected.key, "tool": tool, "arguments": ARGUMENTS}
+
+    async def send():
+        results.append(await world.through_connection("make_change", tool, ARGUMENTS))
+
+    world.while_running, world.own_connector_call = send, True
+    world.next_stream = _asks("make_change", change, server="daimon-mcp")
+    async with asyncio.timeout(20), asyncio.TaskGroup() as tasks:
+        turn = tasks.create_task(cog.on_message(http.says("Save this change", 730000000000000091)))
+        await http.enabled.wait()
+        message, _ = http.button("approve")
+        assert "Save this change?" in http.text(message) and "First" in http.text(message)
+        assert not _sent(world)
+        assert await cards.handle_press(http.press("approve"))
+        await turn
+        await asyncio.gather(*cards._refreshing.values())
+
+    (row,) = await _rows(world)
+    assert row.status == "done" and not results[0].get("isError"), results
+    (verified,) = _sent(world)
+    assert (verified.tool, verified.arguments) == (tool, ARGUMENTS)
+    assert isinstance(verified.document.operation, CardWrite)
+    assert verified.document.place.kind == "private"

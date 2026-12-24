@@ -591,7 +591,11 @@ def _door_request(
 
             candidates = tuple(
                 item
-                for item, _ in routine_read_receivers(settings, candidates, admission.agent.name)
+                for item, _ in routine_read_receivers(
+                    settings,
+                    candidates,
+                    None if admission.uses_connections else admission.agent.name,
+                )
             )
             if not candidates:
                 return None
@@ -610,6 +614,7 @@ def _door_request(
                 attended=relay is None,
                 routine_id=relay.routine_id if relay is not None else None,
             ),
+            attach=not admission.uses_connections,
         )
     if (
         platform != "discord"
@@ -675,7 +680,7 @@ def _door_request(
         held=admission.hold.channel_id if admission.hold else None,
         attended=True,
     )
-    return DoorRequest(settings, candidates, caller)
+    return DoorRequest(settings, candidates, caller, attach=not admission.uses_connections)
 
 
 def _unchanged_mount_admission(

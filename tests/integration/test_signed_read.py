@@ -31,6 +31,7 @@ from daimon.core.caller_proof import (
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
 from daimon.core.config import McpIdentitySettings
+from daimon.core.connections import declared, review
 from daimon.core.direct_messages import (
     DirectMessageAccessRevoked,
     DirectMessageMembershipUnknown,
@@ -44,6 +45,7 @@ from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_execution import LEASE_MARGIN, ExecutionRefused, identify_private_read
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.door_selection import PERSONAL_GOOGLE_TOOLS
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import RECEIVER_SESSION_CLAIM, encode_seed, generate_signing_key
@@ -65,13 +67,14 @@ from daimon.core.session_snapshot import (
     hash_mcp_servers,
     hash_tools,
 )
-from daimon.core.stores import audience_facts, discord_raw_facts, mux_state
+from daimon.core.stores import audience_facts, connections, discord_raw_facts, mux_state
 from daimon.core.stores.access_policy import lock_policy_writes_exclusive
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.direct_messages import get_conversation, set_dm_enabled
 from daimon.core.stores.discord_admission_kv import DiscordAdmissionStore, mark_material_change
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.external_ids import unlink
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.lead_intake import read_routine_execution
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.ops_events import list_issue_events
@@ -98,6 +101,7 @@ from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
 from daimon.core.workspace_transfer import PreparedReplacement
+from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.builders import (
     admit_chat,
     new_routine_execution,
@@ -489,6 +493,45 @@ class World:
                 json=body,
             )
         return response.status_code, response.content
+
+    async def connect(self, tool=None, *, level="full", writes=()):
+        """Turn connections on, for the agent too, with `level` for `tool` of the server."""
+        names, tenant_id = ("read", *writes), self.room.tenant_id
+        await declared.refresh(self.sessions, self.settings.mcp_identity)
+        async with self.sessions.begin() as db:
+            for key, target in (
+                ("connections", FeatureTarget("workspace")),
+                ("agent_connections", FeatureTarget("agent", agent_id=AGENT)),
+            ):
+                await set_feature_value(
+                    db, tenant_id=tenant_id, target=target, key=key, value="on",
+                    set_by=None, surface="cli",
+                )  # fmt: skip
+            (conn,) = await connections.list_connections(db, tenant_id=tenant_id)
+            self.connected = conn
+            self.listed = [{"name": name, "inputSchema": {"type": "object"}} for name in names]
+            await review.note_listing(db, conn, self.listed)
+            if tool is not None:
+                await connections.set_tool(
+                    db, tenant_id=tenant_id, connection_id=conn.id, name=tool, level=level,
+                    by=None, now=datetime.now(UTC),
+                )  # fmt: skip
+
+    async def through_connection(self, tool, called, arguments):
+        """The agent calls the server by its connection, with the session's own token."""
+
+        async def answer(request):
+            body = await request.json()
+            result = {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": self.listed}}
+            said = relay.RESULT.replace(b'"id":9', f'"id":{json.dumps(body["id"])}'.encode())
+            listing = json.dumps(result).encode()
+            return relay._json_reply(listing if body["method"] == "tools/list" else said)
+
+        self.wire.replies.extend([answer] * 5)
+        change = {"connection": self.connected.key, "tool": called, "arguments": arguments}
+        reply = await call_mcp_tool(self.app, token=self.ordinary[-1], name=tool, arguments=change)
+        self.wire.replies.clear()
+        return reply["result"]
 
     async def mint(self, *, now=None, **changes):
         """An ordinary chat credential of the same person and agent."""
@@ -1953,6 +1996,37 @@ async def _assert_approval_token(world, prepared):
     assert mounted is not None and mounted.grant == snapshot.chat_session_id
     carried = jwt.decode(world.shared_auth["token"], options={"verify_signature": False})
     assert carried["jti"] == str(mounted.jti)
+
+
+async def test_no_session_gets_the_server_where_it_is_a_connection(world):
+    await world.start(management=True)
+
+    async def admission():
+        place = FeaturePlace(world.room.tenant_id, "discord", agent_id=AGENT, channel_id=GENERAL)
+        features = await resolve_features(world.sessions, world.settings, place)
+        return replace(world.admission, features=features)
+
+    attached = await world.bind(await admission())
+    assert attached.snapshot.receiver_bindings and len(world.creates) == 1
+    kind = jwt.decode(world.ordinary[-1], options={"verify_signature": False})["session_kind"]
+    await world.connect()
+    connected = await admission()
+
+    # The switch gives the session Daimon's connection tools, and that update drops the server.
+    updated = await world.bind(connected)
+    assert updated.reused and updated.ma_session_id == attached.ma_session_id
+    sent = world.transport.updates[-1]["agent"]
+    assert [server["name"] for server in sent["mcp_servers"]] == ["daimon-mcp"]
+    assert {tool.get("mcp_server_name") for tool in sent["tools"]} <= {None, "daimon-mcp"}
+    assert updated.snapshot.receiver_bindings == ()
+
+    fresh = await world.bind(connected, reuse_existing=False)
+    body = world.creates[-1]
+    servers = body["agent"]["mcp_servers"]
+    assert [server["name"] for server in servers] == ["daimon-mcp"]
+    assert fresh.snapshot.receiver_bindings == () and len(world.creates) == 2
+    claims = jwt.decode(world.ordinary[-1], options={"verify_signature": False})
+    assert claims["session_kind"] == kind, "its connections still know which room this is"
 
 
 @pytest.mark.parametrize("sealed", [False, True], ids=["unsealed", "sealed"])

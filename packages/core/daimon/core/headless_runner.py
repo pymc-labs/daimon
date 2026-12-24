@@ -727,7 +727,7 @@ async def run_turn_impl(
                 )
             )
         )
-        toolset, identity = DEFAULT_TOOLSET, DEFAULT_IDENTITY
+        toolset, identity, attach = DEFAULT_TOOLSET, DEFAULT_IDENTITY, True
         if session_factory is not None:
             place = FeaturePlace.of(
                 tenant_id,
@@ -739,11 +739,14 @@ async def run_turn_impl(
             )
             toolset, identity = await place_session(session_factory, feature_settings, place, agent)
             memory_on = toolset.memory_on
-            fragments = (
-                await resolve_features(
-                    session_factory, feature_settings, place, keys=("origin_fragments",)
-                )
-            ).on("origin_fragments")
+            features = await resolve_features(
+                session_factory,
+                feature_settings,
+                place,
+                keys=("origin_fragments", "connections"),
+            )
+            fragments = features.on("origin_fragments")
+            attach = not features.on("connections")
         create = functools.partial(
             create_session,
             anthropic,
@@ -815,7 +818,11 @@ async def run_turn_impl(
             from daimon.core.door_selection import room_routine_request
 
             request = room_routine_request(
-                feature_settings, room_routine, agent=agent, account_id=account_id
+                feature_settings,
+                room_routine,
+                agent=agent,
+                account_id=account_id,
+                attach=attach,
             )
             if request is not None:
 

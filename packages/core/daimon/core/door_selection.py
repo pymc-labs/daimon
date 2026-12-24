@@ -78,6 +78,9 @@ class DoorRequest:
     caller: CallPlace
     run_account: uuid.UUID | None = None
     room_writes: bool = True
+    attach: bool = True
+    """False where connections are on: the session's credential still proves who asks and where,
+    and the server is used through its connection."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,15 +120,16 @@ def door_declaration(settings: Settings, registration: DoorRegistration) -> Door
 
 
 def routine_read_receivers(
-    settings: Settings, candidates: Collection[DoorRegistration], agent_name: str
+    settings: Settings, candidates: Collection[DoorRegistration], agent_name: str | None
 ) -> tuple[tuple[DoorRegistration, DoorServer], ...]:
-    """A private routine can discover only declared, unscoped reads for its agent."""
+    """A private routine can discover only declared, unscoped reads for its agent, or for any
+    agent (None) where the server is used through its connection."""
     return tuple(
         (registration, door)
         for registration in candidates
         if (door := door_declaration(settings, registration)) is not None
         and door.channel_scoped is False
-        and agent_name in door.agents
+        and (agent_name is None or agent_name in door.agents)
         and any(kind == "read" for _, kind in door.door.tools)
     )
 
@@ -553,11 +557,18 @@ def is_room_routine(caller: CallPlace) -> bool:
 
 
 def room_routine_request(
-    settings: Settings, caller: CallPlace, *, agent: BetaManagedAgentsAgent, account_id: uuid.UUID
+    settings: Settings,
+    caller: CallPlace,
+    *,
+    agent: BetaManagedAgentsAgent,
+    account_id: uuid.UUID,
+    attach: bool = True,
 ) -> DoorRequest | None:
     candidates = eligible_door_registrations(settings)
-    if is_room_routine(caller) and eligible_agent_doors(settings, agent, candidates=candidates):
-        return DoorRequest(settings, candidates, caller, run_account=account_id)
+    if is_room_routine(caller) and eligible_agent_doors(
+        settings, agent, candidates=candidates, any_agent=not attach
+    ):
+        return DoorRequest(settings, candidates, caller, run_account=account_id, attach=attach)
     return None
 
 
@@ -571,7 +582,7 @@ async def placed_doors(
 ) -> tuple[DoorChoice, ...]:
     private_listing = _private_catalogue_caller(request.caller)
     room_routine = is_room_routine(request.caller)
-    if not request.candidates or not (
+    if not (request.attach and request.candidates) or not (
         _personal_caller(request.caller) or private_listing or room_routine
     ):
         return ()

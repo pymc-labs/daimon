@@ -745,10 +745,14 @@ async def readable(
     return next(entry for entry in listed if entry.get("name") == tool)
 
 
-async def refusal(deps: CallDeps, person: Person, connection_key: str, tool: str) -> str | None:
+async def refusal(
+    deps: CallDeps, person: Person, connection_key: str, tool: str, *, attached: bool = False
+) -> str | None:
     """Why this person may not use this tool from an app now, None where they may: for a change
     or a file that Daimon sends by another way than `call`, checked again right before it does.
-    The caller knows whether the tool works from an app. Nothing is recorded."""
+    `attached`: an agent asks for them in a session that has the server from before, which has
+    a card for a change and none for a read. The caller knows whether the tool works from there.
+    Nothing is recorded."""
     try:
         reach = await _reach(deps, person, connection_key)
         if (gate := decide_read(reach)).verdict == "refuse":
@@ -757,7 +761,9 @@ async def refusal(deps: CallDeps, person: Person, connection_key: str, tool: str
         listed = await _listed(deps, person, reach, patient=True)
         rows = await _tool_rows(deps, reach.connection)
         standing = review.tool_standing(reach, listed, rows, tool)
-        decision = decide_call(reach, standing, "make_change", app=True)
+        reads = attached and standing is not None and standing.reads
+        via = "use_tool" if reads else "make_change"
+        decision = decide_call(reach, standing, via, app=not attached)
     except _Stop as stop:
         return stop.text
     return None if decision.verdict == "run" else decision.text
