@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_turn_cost import LateTurnCosts
 from daimon.core.usage_totals import ProviderUsageTotals
@@ -38,7 +39,7 @@ def _settle(costs: LateTurnCosts, reading: UsageObservation) -> None:
 async def test_a_refused_edit_is_retried_and_a_newer_revision_wins() -> None:
     shown, answers = list[float](), [False, True, True]
 
-    async def show(debit: float) -> bool:
+    async def show(debit: float, *, estimated: bool = False) -> bool:
         shown.append(debit)
         return answers.pop(0)
 
@@ -57,7 +58,7 @@ async def test_a_refused_edit_is_retried_and_a_newer_revision_wins() -> None:
 async def test_a_footer_past_its_rereads_takes_no_debit() -> None:
     now, shown = [0.0], list[float]()
 
-    async def show(debit: float) -> bool:
+    async def show(debit: float, *, estimated: bool = False) -> bool:
         shown.append(debit)
         return True
 
@@ -80,7 +81,7 @@ async def test_overlapping_settles_make_one_edit_at_a_time_and_the_newest_debit_
     """A repeat or newer debit while an edit runs starts no second edit; the newest lands last."""
     gate, shown, running, peak = asyncio.Event(), list[float](), [0], [0]
 
-    async def show(debit: float) -> bool:
+    async def show(debit: float, *, estimated: bool = False) -> bool:
         running[0] += 1
         peak[0] = max(peak[0], running[0])
         shown.append(debit)
@@ -110,7 +111,7 @@ async def test_a_final_debit_settled_during_the_last_retry_of_an_older_one_is_sh
     """The edit in flight ran out of tries for the older debit; the newest gets its own."""
     calls, gate = list[float](), asyncio.Event()
 
-    async def show(debit: float) -> bool:
+    async def show(debit: float, *, estimated: bool = False) -> bool:
         calls.append(debit)
         if len(calls) == 4:  # the last try of the first debit
             await gate.wait()
@@ -127,3 +128,47 @@ async def test_a_final_debit_settled_during_the_last_retry_of_an_older_one_is_sh
     gate.set()
     await costs.wait()
     assert calls == [0.02] * 4 + [0.025], calls
+
+
+async def test_an_estimate_shows_as_one_until_the_exact_report_replaces_it() -> None:
+    from daimon.core.pricing import format_cost
+
+    shown = list[str | None]()
+
+    async def show(debit: float, *, estimated: bool = False) -> bool:
+        shown.append(format_cost(debit, estimated=estimated))
+        return True
+
+    costs, first = LateTurnCosts(), _reading(1)
+    totals = ProviderUsageTotals().add_observation(first)
+    costs.turn_debit(totals, markup=Decimal(1), show=show)
+    _settle(costs, _reading(2).model_copy(update={"estimated": True}))
+    await costs.wait()
+    _settle(costs, _reading(2, final=True))  # the same debit, now reported
+    await costs.wait()
+    assert shown == ["$0.02 (estimate)", "$0.02"], shown
+    # Settled before the footer rendered: it renders marked.
+    later, estimate = LateTurnCosts(), _reading(2).model_copy(update={"estimated": True})
+    _settle(later, estimate)
+    reading = ProviderUsageTotals().add_observation(_reading(1))
+    assert later.turn_debit(reading, markup=Decimal(1), show=show) == 0.02
+    assert later.estimated(reading)
+
+
+@pytest.mark.timeout(5)
+async def test_wait_yields_to_a_finished_edits_removal() -> None:
+    """An edit can be done while the callback that forgets it is still queued."""
+
+    async def show(debit: float, *, estimated: bool = False) -> bool:
+        return True
+
+    costs = LateTurnCosts()
+    costs.turn_debit(
+        ProviderUsageTotals().add_observation(_reading(1)), markup=Decimal(1), show=show
+    )
+    before = asyncio.all_tasks()
+    _settle(costs, _reading(2, final=True))
+    (task,) = asyncio.all_tasks() - before
+    while not task.done():
+        await asyncio.sleep(0)
+    await costs.wait()

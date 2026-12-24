@@ -9,12 +9,10 @@ one POST against an injected `httpx.AsyncClient`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Final, cast
 
 import httpx
-import jwt
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.core.errors import DaimonError
 
 TOKEN_EXCHANGE_GRANT: Final = "urn:ietf:params:oauth:grant-type:token-exchange"
@@ -49,31 +47,6 @@ class ExchangeClient:
     client_id: str
     client_secret: str
     scope: str
-
-
-def sign_subject_token(
-    *,
-    key: Ed25519PrivateKey,
-    issuer: str,
-    audience: str,
-    subject: str,
-    workspace: str,
-    now: datetime,
-    jti: str,
-) -> str:
-    """The JWT an exchange presents: who (`sub`) in which workspace (`ws`), each as
-    `<platform>:<id>`, signed EdDSA like a caller identity."""
-    issued = int(now.timestamp())
-    claims = {
-        "iss": issuer,
-        "aud": audience,
-        "iat": issued,
-        "exp": issued + int(SUBJECT_TOKEN_TTL.total_seconds()),
-        "jti": jti,
-        "sub": subject,
-        "ws": workspace,
-    }
-    return jwt.encode(claims, key, algorithm="EdDSA", headers={"typ": "JWT"})
 
 
 async def exchange_subject_token(

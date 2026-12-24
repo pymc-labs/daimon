@@ -175,6 +175,14 @@ _DISCORD_FACTS = (
     "is_thread_member",
 )
 
+#: Every true/false answer to the facts, bar the ones that give a channel thread facts.
+_DISCORD_COMBINATIONS = [
+    values
+    for values in itertools.product((False, True), repeat=len(_DISCORD_FACTS))
+    if (facts := dict(zip(_DISCORD_FACTS, values, strict=True)))["is_thread"]
+    or not (facts["is_private_thread"] or facts["is_thread_member"])
+]
+
 
 def _slack_client(facts: dict[str, bool]) -> MagicMock:
     client = MagicMock()
@@ -293,7 +301,7 @@ def _discord_place(facts: dict[str, bool]) -> tuple[MagicMock, MagicMock, MagicM
             if facts["is_private_thread"]
             else discord.ChannelType.public_thread
         )
-        not_found = discord.NotFound(MagicMock(status=404, reason="Not Found"), "no member")
+        not_found = discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
         channel.fetch_member = AsyncMock(
             return_value=member if facts["is_thread_member"] else None,
             side_effect=None if facts["is_thread_member"] else not_found,
@@ -303,15 +311,11 @@ def _discord_place(facts: dict[str, bool]) -> tuple[MagicMock, MagicMock, MagicM
     return channel, source, member
 
 
-@pytest.mark.parametrize(
-    "values", list(itertools.product((False, True), repeat=len(_DISCORD_FACTS)))
-)
+@pytest.mark.parametrize("values", _DISCORD_COMBINATIONS)
 async def test_discord_save_and_delivery_agree_with_the_rule(
     values: tuple[bool, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     facts = dict(zip(_DISCORD_FACTS, values, strict=True))
-    if not facts["is_thread"] and (facts["is_private_thread"] or facts["is_thread_member"]):
-        pytest.skip("thread facts do not apply to a channel")
     expected = discord_creator_may_post(**facts)
     channel, source, member = _discord_place(facts)
     saved = await _mcp_discord_saves(channel, member, facts, monkeypatch)
@@ -414,17 +418,13 @@ async def test_each_slack_surface_follows_the_rules_answer(
 
 
 @pytest.mark.parametrize("answer", [True, False])
-@pytest.mark.parametrize(
-    "values", list(itertools.product((False, True), repeat=len(_DISCORD_FACTS)))
-)
+@pytest.mark.parametrize("values", _DISCORD_COMBINATIONS)
 async def test_each_discord_surface_follows_the_rules_answer(
     values: tuple[bool, ...], answer: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """As for Slack, on every Discord path. The web app offers channels only and asks
     the rule through `discord_deliverable_channels`."""
     facts = dict(zip(_DISCORD_FACTS, values, strict=True))
-    if not facts["is_thread"] and (facts["is_private_thread"] or facts["is_thread_member"]):
-        pytest.skip("thread facts do not apply to a channel")
 
     def rule(**_facts: bool) -> bool:
         return answer

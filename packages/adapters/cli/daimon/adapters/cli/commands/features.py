@@ -43,7 +43,7 @@ from daimon.core.features.service import (
     read_features,
 )
 from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.features.surface import source_text, view_json
+from daimon.core.features.surface import present, source_text, view_json
 from daimon.core.routine_sandbox import routine_place
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.identity import get_or_create_cli_principal
@@ -108,6 +108,7 @@ def _edit_deps(rt: CliRuntime) -> AgentEditDeps:
         client=rt.anthropic,
         session_factory=rt.sessionmaker,
         public_url=str(url) if url is not None else None,
+        door_names=rt.settings.mcp_identity.door_names,
         denied_tools=rt.settings.tool_safety.denied,
         resolver_cache=rt.resolver_cache,
         deployment_default=rt.deployment_default,
@@ -182,8 +183,8 @@ async def _read(
         if agent_id
         else None
     )
-    return await read_features(
-        rt.sessionmaker, rt.settings, place, keys=keys, agent_builtins=builtins
+    return present(
+        await read_features(rt.sessionmaker, rt.settings, place, keys=keys, agent_builtins=builtins)
     )
 
 
@@ -537,7 +538,11 @@ def features_import_env_command() -> None:
 
     async def run() -> None:
         settings = load_settings()
-        async with build_runtime(settings) as rt, rt.sessionmaker() as session, session.begin():
+        async with (
+            build_runtime(settings, role="migrate") as rt,
+            rt.sessionmaker() as session,
+            session.begin(),
+        ):
             count = await import_env(session, settings)
         console.print(f"wrote {count} setting(s)")
 

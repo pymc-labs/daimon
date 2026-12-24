@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from daimon.core.confirmation import (
     ToolRuleCardReference,
     prompt_for_tool_call,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.posted_controls.confirmation import (
     NOT_YOURS_MESSAGE,
     ConfirmationCardState,
@@ -33,19 +35,32 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.testing.coordination import (
+    MEMBERSHIP_APPROVAL_CASES,
+    RETIREMENT_CASES,
+    SHUTDOWN_CASES,
+    ApprovalRace,
+    check_rule_shutdown,
+)
 
 _tool_rule_card_reference = partial(
     ToolRuleCardReference,
     agent_id="ma-1",
     agent_name="Helper",
-    tool_key="linear/create_issue",
+    tool_key="issues/create_issue",
     server_url="https://example.test/mcp",
 )
 
 
+def _said(kwargs: Mapping[str, Any]) -> str:
+    """The words of the card a call sent; a card carries no content or embed."""
+    assert "embed" not in kwargs and "content" not in kwargs
+    return "\n".join(component_text(kwargs["view"].to_components()))
+
+
 def _prompt(*, expires_in: timedelta = timedelta(minutes=10)) -> ConfirmationPrompt:
     call = ToolCall(
-        tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={"title": "Bug"}
+        tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "Bug"}
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="111", now=datetime.now(UTC))
     return prompt.model_copy(update={"expires_at": datetime.now(UTC) + expires_in})
@@ -78,7 +93,7 @@ def test_a_pending_card_shows_the_write_and_two_buttons() -> None:
         build_confirmation_card(prompt, state="pending", token="tok_abcdefgh"), prompt
     )
     texts = _texts(view)
-    assert texts[0] == '**Create issue "Bug"?**'
+    assert texts[0] == '**Create issue "Bug" on issues?**'
     assert texts[-2] == "-# Only <@111> can approve or deny"
     assert texts[-1].startswith("-# Expires <t:")
     assert [b.label for b in _buttons(view)] == ["Approve", "Deny", "Details"]
@@ -112,7 +127,7 @@ async def test_tool_words_stay_literal_in_title_and_details(value: str, safe: st
     click = _interaction(999)
     await _buttons(view)[2].callback(click)
     kwargs = click.response.send_message.await_args.kwargs
-    assert click.response.send_message.await_args.kwargs["embed"].description == (f"File: {safe}")
+    assert _said(click.response.send_message.await_args.kwargs) == (f"File: {safe}")
     assert kwargs["ephemeral"] is True
     assert kwargs["allowed_mentions"].to_dict() == {"parse": []}
 
@@ -175,9 +190,9 @@ async def _post_and_click(
     stranger = _interaction(999)
     await (approve if choice == "approve" else deny).callback(stranger)
     stranger.response.send_message.assert_awaited_once()
-    assert stranger.response.send_message.await_args.kwargs[
-        "embed"
-    ].description == NOT_YOURS_MESSAGE.format(requester="<@111>")
+    assert _said(stranger.response.send_message.await_args.kwargs) == NOT_YOURS_MESSAGE.format(
+        requester="<@111>"
+    )
     assert stranger.response.send_message.await_args.kwargs["ephemeral"] is True
     assert stranger.response.send_message.await_args.kwargs["allowed_mentions"].users is False
     assert not waiting.done(), "a stranger's click answers nothing"
@@ -249,7 +264,7 @@ async def test_always_button_refuses_requester_without_admin_rights(
     monkeypatch.setattr(confirmation_module, "save_always_allow", save)
     click = _interaction(111)
     await _buttons(view)[2].callback(click)
-    assert click.followup.send.await_args.kwargs["embed"].description == (
+    assert _said(click.followup.send.await_args.kwargs) == (
         "Only an admin can allow this for everyone.\n"
         "Ask an admin, or use Approve for just this time."
     )
@@ -269,7 +284,7 @@ async def test_always_defers_before_live_admin_check(monkeypatch: pytest.MonkeyP
     click = _interaction(222)
     click.response.defer.side_effect = lambda: order.append("defer")
 
-    async def subject(_clicker: str) -> Subject:
+    async def subject(_clicker: str, _db: object = None) -> Subject:
         order.append("admin")
         return Subject(is_admin=True, platform_user_id="222")
 
@@ -287,7 +302,7 @@ async def test_always_defers_before_live_admin_check(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("save failed"), asyncio.CancelledError()])
-async def test_always_save_failure_marks_edit_done_and_approves_once(
+async def test_always_save_failure_approves_once(
     monkeypatch: pytest.MonkeyPatch, failure: BaseException
 ) -> None:
     prompt = _prompt().model_copy(
@@ -313,49 +328,70 @@ async def test_always_save_failure_marks_edit_done_and_approves_once(
         await view._on_always(click)
     assert await drain_card_edits(1) == 0
     assert answer.result() == "approved"
-    assert view.answered_edit_done.is_set()
     assert "-# Approved once by <@222>" in _texts(
         click.edit_original_response.await_args.kwargs["view"]
     )
 
 
-async def test_blocked_always_save_does_not_block_retirement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    prompt = _prompt().model_copy(
-        update={
-            "tool_rules_enabled": True,
-            "tool_rule": _tool_rule_card_reference(tenant_id=uuid.uuid4()),
-        }
-    )
-    channel = MagicMock()
+@pytest.mark.parametrize("mode", MEMBERSHIP_APPROVAL_CASES)
+async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
+    from daimon.core.config import TurnSettings
+
+    race = ApprovalRace(db_session_factory, mode, "222")
+    prompt = await race.prompt(_prompt(), platform="discord", workspace_id="987654321")
+    assert prompt.tool_rule is not None
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.guild.id = 987654321
+    channel.guild.owner_id = 999
+    member = MagicMock(spec=discord.Member)
+    member.id = 222
+    member.bot = False
+    member.guild = channel.guild
+    member.roles = []
+    member.guild_permissions = discord.Permissions(administrator=mode == "native")
+
+    async def fetch(user_id):
+        assert user_id == 222
+        if race.release.is_set():
+            if mode == "departed":
+                raise discord.NotFound(MagicMock(status=404, reason="gone"), {"code": 10007})
+            if mode == "lookup-failed":
+                raise discord.HTTPException(MagicMock(status=503, reason="busy"), "busy")
+        return member
+
+    channel.guild.fetch_member = AsyncMock(side_effect=fetch)
+    runtime = MagicMock(sessionmaker=db_session_factory)
+    runtime.settings.turn = TurnSettings(channel_backends=False)
+    runtime.settings.discord = None
     message = SimpleNamespace(id=123, edit=AsyncMock())
     channel.send = AsyncMock(return_value=message)
-    waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
-    while not channel.send.await_count:
-        await asyncio.sleep(0)
+    hook = discord_confirmation_hook(channel, runtime=runtime, tenant_id=prompt.tool_rule.tenant_id)
+    waiting = asyncio.create_task(hook(prompt))
+    async with asyncio.timeout(2):
+        while not channel.send.await_count:
+            await asyncio.sleep(0)
     view = channel.send.await_args.kwargs["view"]
-    view._rule_factory = MagicMock()
-    view._rule_subject = AsyncMock(return_value=Subject(is_admin=True, platform_user_id="222"))
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    await race.arm(monkeypatch, confirmation_module, prompt)
+    interaction = _interaction(222)
+    click = asyncio.create_task(_buttons(view)[2].callback(interaction))
 
-    async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        entered.set()
-        await release.wait()
-        return "saved"
+    def rendered():
+        if message.edit.await_count:
+            return _said(message.edit.await_args.kwargs)
+        return _said(interaction.edit_original_response.await_args.kwargs)
 
-    monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
-    click = asyncio.create_task(view._on_always(_interaction(222)))
-    await entered.wait()
-    result = await asyncio.wait_for(waiting, 1)
-    assert isinstance(result, ApprovedConfirmation)
-    await asyncio.wait_for(result.retire_unsent(), 0.5)
-    assert not click.done()
-    release.set()
-    await click
-    assert await drain_card_edits(1) == 0
-    assert _texts(message.edit.await_args.kwargs["view"])[0] == "**Stopped**"
+    def notice():
+        assert interaction.followup.send.await_args.kwargs["ephemeral"] is True
+        return _said(interaction.followup.send.await_args.kwargs)
+
+    await race.check(prompt, waiting, click, rendered, notice)
+    if mode == "cancel-live":
+        assert "-# Always allowed by <@222>" in _texts(
+            interaction.edit_original_response.await_args.kwargs["view"]
+        )
+    if mode in RETIREMENT_CASES:
+        message.edit.assert_awaited_once()
+        assert interaction.edit_original_response.await_count <= 1
 
 
 @pytest.mark.parametrize("save_result", ["saved", "stale"])
@@ -381,11 +417,19 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
     release = asyncio.Event()
 
     async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        waiting.cancel()
         entered.set()
         await release.wait()
         return save_result
 
+    claim = confirmation_module.settle_local_admin_confirmation
+
+    def claim_and_cancel(*args):
+        refusal = claim(*args)
+        if refusal is None:
+            waiting.cancel()
+        return refusal
+
+    monkeypatch.setattr(confirmation_module, "settle_local_admin_confirmation", claim_and_cancel)
     monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
     interaction = _interaction(222)
     click = asyncio.create_task(view._on_always(interaction))
@@ -397,16 +441,18 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
     await click
     assert await drain_card_edits(1) == 0
     assert _texts(message.edit.await_args.kwargs["view"])[0] == "**Stopped**"
-    assert interaction.edit_original_response.await_count == 1
+    assert interaction.edit_original_response.await_count <= 1
+    for edit in interaction.edit_original_response.await_args_list:
+        assert "-# Approved once by <@222>" in _texts(edit.kwargs["view"])
     if save_result == "stale":
-        assert interaction.followup.send.await_args.kwargs["embed"].description.startswith(
+        assert _said(interaction.followup.send.await_args.kwargs).startswith(
             "Approved this time only."
         )
     else:
         interaction.followup.send.assert_not_awaited()
 
 
-async def test_always_edit_after_discord_token_lifetime_stays_approved_once(
+async def test_expired_interaction_updates_the_posted_card_after_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prompt = _prompt().model_copy(
@@ -415,27 +461,54 @@ async def test_always_edit_after_discord_token_lifetime_stays_approved_once(
             "tool_rule": _tool_rule_card_reference(tenant_id=uuid.uuid4()),
         }
     )
-    answer: asyncio.Future[ConfirmationAnswer] = asyncio.get_running_loop().create_future()
-    view = confirmation_module._ConfirmationView(
-        build_confirmation_card(prompt, state="pending", token="tok_abcdefgh", allow_always=True),
-        prompt,
-        answer,
-        rule_factory=MagicMock(),
-        rule_subject=AsyncMock(return_value=Subject(is_admin=True, platform_user_id="222")),
-    )
-    monkeypatch.setattr(confirmation_module, "save_always_allow", AsyncMock(return_value="saved"))
-    clock = iter([0.0, 901.0])
-    monkeypatch.setattr(confirmation_module, "monotonic", lambda: next(clock))
-    logger = MagicMock()
-    monkeypatch.setattr(confirmation_module, "log", logger)
+    channel = MagicMock()
+    message = SimpleNamespace(id=125, edit=AsyncMock())
+    channel.send = AsyncMock(return_value=message)
+    entered, release = asyncio.Event(), asyncio.Event()
+    clock = [0.0]
+
+    async def save(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return "saved"
+
+    monkeypatch.setattr(confirmation_module, "save_always_allow", save)
+    monkeypatch.setattr(confirmation_module, "monotonic", lambda: clock[0])
+    waiting = asyncio.create_task(discord_confirmation_hook(channel)(prompt))
     click = _interaction(222)
-    await view._on_always(click)
-    assert await drain_card_edits(1) == 0
-    assert click.edit_original_response.await_count == 1
-    assert "-# Approved once by <@222>" in _texts(
-        click.edit_original_response.await_args.kwargs["view"]
-    )
-    logger.info.assert_called_once_with("tool_confirmation.always_edit_token_expired")
+    handler = None
+    try:
+        async with asyncio.timeout(2):
+            while not channel.send.await_count:
+                await asyncio.sleep(0)
+            view = channel.send.await_args.kwargs["view"]
+            view._rule_factory = MagicMock()
+            view._rule_subject = AsyncMock(
+                return_value=Subject(is_admin=True, platform_user_id="222")
+            )
+            handler = asyncio.create_task(_buttons(view)[2].callback(click))
+            await entered.wait()
+            assert isinstance(await waiting, ApprovedConfirmation)
+            assert await drain_card_edits(1) == 0
+            click.edit_original_response.assert_awaited_once()
+            assert "-# Approved once by <@222>" in _texts(
+                click.edit_original_response.await_args.kwargs["view"]
+            )
+            clock[0] = 901.0
+            release.set()
+            await handler
+            assert await drain_card_edits(1) == 0
+            click.edit_original_response.assert_awaited_once()
+            message.edit.assert_awaited_once()
+            assert "-# Always allowed by <@222>" in _texts(message.edit.await_args.kwargs["view"])
+            assert message.edit.await_args.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+    finally:
+        release.set()
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        if handler is not None:
+            await asyncio.gather(handler, return_exceptions=True)
+        await drain_card_edits(1)
 
 
 async def test_approved_card_can_retire_stopped_before_allow_is_sent() -> None:
@@ -489,8 +562,8 @@ async def test_a_cancelled_wait_retires_the_card() -> None:
 
 
 async def _run_turn_with_stalled_card_retire(
-    hook: object, monkeypatch: pytest.MonkeyPatch
-) -> tuple[float, object]:
+    hook: object, monkeypatch: pytest.MonkeyPatch, shown: asyncio.Event, retiring: asyncio.Event
+) -> object:
     """Drive a real turn whose write card is up when a 100ms deadline hits,
     with the platform stalled on the card edit that retires it."""
     import daimon.core.turn.driver as driver_mod
@@ -503,6 +576,7 @@ async def _run_turn_with_stalled_card_retire(
     from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.core.turn.approvals import interactive_decider
     from daimon.core.turn.posture import BillingExempt, PolicyApproval
+    from daimon.testing.stopped_clock import stopped_clock
     from daimon.testing.turn_fakes import (
         FakeAnthropic,
         RecordingLifecycle,
@@ -521,7 +595,7 @@ async def _run_turn_with_stalled_card_retire(
                     type="agent.mcp_tool_use",
                     name="create_issue",
                     input={"title": "x"},
-                    mcp_server_name="linear",
+                    mcp_server_name="issues",
                     processed_at=at,
                 )
             ),
@@ -545,28 +619,33 @@ async def _run_turn_with_stalled_card_retire(
             ),
         ]
     ]
-    started = asyncio.get_running_loop().time()
-    final = await asyncio.wait_for(
-        run_turn_on_leg(
-            anthropic=fa,  # type: ignore[arg-type]
-            session_id="sess_1",
-            user_message="file a bug",
-            lifecycle=RecordingLifecycle(),
-            cancel=asyncio.Event(),
-            render_interval_s=0.001,
-            billing=BillingExempt(reason="cli-operator-run"),
-            tool_confirmation=PolicyApproval(
-                decide=interactive_decider(
-                    ToolSafetyPolicy(enabled=True),
-                    requester_platform_user_id="111",
-                    confirm=hook,  # type: ignore[arg-type]
-                )
-            ),
-            deadline=datetime.now(UTC) + timedelta(milliseconds=100),
-        ),
-        timeout=5,
-    )
-    elapsed = asyncio.get_running_loop().time() - started
+    with stopped_clock() as clock:
+        async with asyncio.TaskGroup() as tasks:
+            turning = tasks.create_task(
+                run_turn_on_leg(
+                    anthropic=fa,  # type: ignore[arg-type]
+                    session_id="sess_1",
+                    user_message="file a bug",
+                    lifecycle=RecordingLifecycle(),
+                    cancel=asyncio.Event(),
+                    render_interval_s=0.001,
+                    billing=BillingExempt(reason="cli-operator-run"),
+                    tool_confirmation=PolicyApproval(
+                        decide=interactive_decider(
+                            ToolSafetyPolicy(enabled=True),
+                            requester_platform_user_id="111",
+                            confirm=hook,  # type: ignore[arg-type]
+                        )
+                    ),
+                    deadline=at + timedelta(milliseconds=100),
+                    now=lambda: at,
+                ),
+            )
+            await clock.finish(shown.wait())
+            await clock.advance(0.101)
+            await clock.finish(retiring.wait())
+            await clock.advance(0.201)
+            final = await clock.finish(turning)
     sent = [
         e
         for _sid, batch in fa.beta.sessions.events.sent_events
@@ -574,7 +653,7 @@ async def _run_turn_with_stalled_card_retire(
         if e["type"] == "user.tool_confirmation"
     ]
     assert all(e["result"] != "allow" for e in sent), "a stalled cleanup never lets the write run"
-    return elapsed, final
+    return final
 
 
 async def test_a_stalled_discord_retire_cannot_hold_the_turn_past_its_budget(
@@ -584,18 +663,25 @@ async def test_a_stalled_discord_retire_cannot_hold_the_turn_past_its_budget(
 
     monkeypatch.setattr(hook_mod, "RETIRE_TIMEOUT_S", 60.0)  # the driver's budget must bound it
 
+    shown, retiring = asyncio.Event(), asyncio.Event()
+
     async def stalled_edit(**_kwargs: object) -> None:
+        retiring.set()
         await asyncio.Event().wait()  # Discord never answers
 
     channel = MagicMock()
-    channel.send = AsyncMock(return_value=MagicMock(edit=stalled_edit))
 
-    elapsed, final = await _run_turn_with_stalled_card_retire(
-        discord_confirmation_hook(channel), monkeypatch
+    async def post(**_kwargs: object) -> MagicMock:
+        shown.set()
+        return MagicMock(edit=stalled_edit)
+
+    channel.send = AsyncMock(side_effect=post)
+
+    final = await _run_turn_with_stalled_card_retire(
+        discord_confirmation_hook(channel), monkeypatch, shown, retiring
     )
 
     assert final.error is not None and final.error.kind == "ceiling"  # type: ignore[attr-defined]
-    assert elapsed < 1.5, f"took {elapsed:.2f}s"
     await asyncio.sleep(0)
     assert not [t for t in asyncio.all_tasks() if t.get_name() == "turn.decide_blocked"]
 
@@ -616,8 +702,8 @@ async def test_upload_card_and_details_are_scannable() -> None:
     await _buttons(view)[2].callback(click)
     click.response.send_message.assert_awaited_once()
     assert click.response.send_message.await_args.kwargs["ephemeral"] is True
-    assert click.response.send_message.await_args.kwargs["embed"].description == "Title: Bug"
-    assert "```" not in click.response.send_message.await_args.kwargs["embed"].description
+    assert _said(click.response.send_message.await_args.kwargs) == "Title: Bug"
+    assert "```" not in _said(click.response.send_message.await_args.kwargs)
 
 
 async def test_admin_confirmation_rechecks_each_click_before_settlement() -> None:
@@ -642,7 +728,7 @@ async def test_admin_confirmation_rechecks_each_click_before_settlement() -> Non
         denied = _interaction(111)
         await _buttons(view)[0].callback(denied)
         assert (
-            denied.response.send_message.await_args.kwargs["embed"].description
+            _said(denied.response.send_message.await_args.kwargs)
             == "Current admin permission required."
         )
         denied.response.edit_message.assert_not_awaited()
@@ -850,7 +936,7 @@ async def test_lead_details_send_max_escape_heavy_evidence_in_bounded_pages() ->
     click = _interaction(222)
     await _buttons(_lead_view(prompt))[-1].callback(click)
     click.response.defer.assert_awaited_once()
-    pages = [sent.kwargs["embed"].description for sent in click.followup.send.await_args_list]
+    pages = [_said(sent.kwargs) for sent in click.followup.send.await_args_list]
     assert 1 < len(pages) <= confirmation_module.DETAILS_MAX_PAGES
     assert all(len(page) <= confirmation_module.DETAILS_PAGE_LIMIT for page in pages)
     assert all(not page.endswith("\\") or page.endswith("\\\\") for page in pages)
@@ -871,7 +957,7 @@ async def test_lead_details_are_refused_to_a_clicker_who_cannot_read_the_lead() 
     prompt = _lead_prompt("Private enquirer evidence that must stay hidden.")
     click = _interaction(333)
     await _buttons(_lead_view(prompt, allowed=False))[-1].callback(click)
-    sent = [call.kwargs["embed"].description for call in click.followup.send.await_args_list]
+    sent = [_said(call.kwargs) for call in click.followup.send.await_args_list]
     assert sent == [confirmation_module.LEAD_DETAILS_REFUSED_MESSAGE]
     click.response.send_message.assert_not_awaited()
 
@@ -881,7 +967,7 @@ async def test_lead_details_without_a_reader_check_are_refused() -> None:
     card = build_confirmation_card(prompt, state="pending", token="tok_abcdefgh")
     click = _interaction(333)
     await _buttons(build_confirmation_view(card, prompt))[-1].callback(click)
-    sent = [call.kwargs["embed"].description for call in click.followup.send.await_args_list]
+    sent = [_said(call.kwargs) for call in click.followup.send.await_args_list]
     assert sent == [confirmation_module.LEAD_DETAILS_REFUSED_MESSAGE]
 
 
@@ -908,9 +994,7 @@ async def test_lead_details_reload_on_every_click_and_ignore_cached_prompt_lines
     for version in (1, 2):
         click = _interaction(222)
         await _buttons(view)[-1].callback(click)
-        assert click.followup.send.await_args.kwargs["embed"].description == (
-            f"live evidence v{version}"
-        )
+        assert _said(click.followup.send.await_args.kwargs) == (f"live evidence v{version}")
     assert load.await_count == 2
 
 
@@ -918,18 +1002,18 @@ def test_an_approval_card_shows_the_call_exactly() -> None:
     """The card must show what will run, not a reworded copy of the call."""
     call = ToolCall(
         tool_use_id="tu_1",
-        server_name="linear",
+        server_name="issues",
         tool_name="create_issue",
-        input={"title": "Move the Slack bot to Teams", "description": "Not Discord"},
+        input={"title": "Move the bot to support", "description": "Keep the old channel"},
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="111", now=datetime.now(UTC))
     card = build_confirmation_card(prompt, state="pending", token="tok_abcdefgh")
     view = build_confirmation_view(card, prompt)
 
-    assert 'Create issue "Move the Slack bot to Teams"?' in _texts(view)[0]
+    assert 'Create issue "Move the bot to support" on issues?' in _texts(view)[0]
     assert card.detail_lines == (
-        "Title: Move the Slack bot to Teams",
-        "Description: Not Discord",
+        "Title: Move the bot to support",
+        "Description: Keep the old channel",
     )
 
 
@@ -1013,8 +1097,10 @@ async def test_a_card_still_open_replies_once_mentioning_only_its_requester(monk
     answer = await discord_confirmation_hook(channel)(prompt)
     assert answer == "expired"
     (call,) = message.reply.await_args_list
-    assert call.args == (f"<@{prompt.requester_platform_user_id}>",)
-    assert call.kwargs["embed"].description == "This is still waiting for your click."
+    assert call.args == (), "a card carries no content: the mention rides in its text"
+    assert _said(call.kwargs) == (
+        f"<@{prompt.requester_platform_user_id}> This is still waiting for your click."
+    )
     mentions = call.kwargs["allowed_mentions"].to_dict()
     assert mentions.get("parse") == ["users"] and call.kwargs["mention_author"] is False
 
@@ -1155,7 +1241,7 @@ async def test_always_click_carries_the_clicks_own_channel_as_its_origin(
                 tenant_id=uuid.uuid4(),
                 agent_id="ma-1",
                 agent_name="Helper",
-                tool_key="linear/create_issue",
+                tool_key="issues/create_issue",
                 server_url="https://example.test/mcp",
             ),
         }
@@ -1200,11 +1286,16 @@ class _RoomWorld:
         from daimon.core.channel_audience import ChannelAudience
 
         self.contained = False
+        self.unreadable = False
+        self.reads = 0
         self.mode = mode
 
         async def fact(
             session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
         ) -> Any:
+            self.reads += 1
+            if self.unreadable:
+                raise RuntimeError("audience unavailable")
             return ChannelAudience(
                 contained=self.contained, known=True, narrow=False, source="live"
             )
@@ -1291,24 +1382,164 @@ async def test_a_card_in_mode_off_or_shadow_posts_in_a_contained_room(
             await waiting
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("failure", [False, True], ids=["outsider", "unreadable"])
 async def test_the_answer_and_the_retire_edits_of_a_card_are_gated_too(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, mode: str, failure: bool
 ) -> None:
-    world = _RoomWorld(monkeypatch)
+    from daimon.core.posted_controls.lifecycle import queue_card_edit
+
+    world = _RoomWorld(monkeypatch, mode=mode)
     channel, check = world.hook_channel()
     monkeypatch.setattr(confirmation_module, "_card_audience_check", lambda *a, **k: check)
     message = channel.send.return_value
     waiting = asyncio.create_task(discord_confirmation_hook(channel)(_agent_written_prompt()))
-    while not channel.send.await_count:
-        await asyncio.sleep(0)
-    view = channel.send.await_args.kwargs["view"]
-    world.contained = True  # an outsider joined while the card waited
     click = _interaction(111)
-    await _buttons(view)[0].callback(click)
-    click.response.edit_message.assert_not_awaited()
-    notice = click.response.send_message.await_args.kwargs
-    assert notice["ephemeral"] is True
-    result = await asyncio.wait_for(waiting, timeout=1)
-    assert isinstance(result, ApprovedConfirmation), "the person's answer still counts"
-    await result.retire_unsent()
-    message.edit.assert_not_awaited()
+    release = asyncio.Event()
+    operation = None
+
+    async def behind_previous_edit(view, edit):
+        nonlocal operation
+        entered = asyncio.Event()
+        release.clear()
+
+        async def previous():
+            entered.set()
+            await release.wait()
+
+        queue_card_edit(
+            previous(),
+            card_key=view.card_key,
+            failure_errors=(RuntimeError,),
+            failed_event="test.previous_edit_failed",
+        )
+        await entered.wait()
+        operation = asyncio.create_task(edit())
+        await asyncio.sleep(0)
+        assert not operation.done()
+        world.contained = not failure
+        world.unreadable = failure
+        release.set()
+        await operation
+        assert await drain_card_edits(1) == 0
+        world.contained = False
+        world.unreadable = False
+
+    try:
+        async with asyncio.timeout(3):
+            while not channel.send.await_count:
+                await asyncio.sleep(0)
+            view = channel.send.await_args.kwargs["view"]
+            initial_reads = world.reads
+            assert initial_reads == (0 if mode == "off" else 1)
+            await behind_previous_edit(view, lambda: _buttons(view)[0].callback(click))
+            result = await waiting
+            assert isinstance(result, ApprovedConfirmation)
+            assert result.answer == "approved"
+            answer_edits = (
+                click.response.edit_message.await_count + click.edit_original_response.await_count
+            )
+            assert answer_edits == int(mode != "on")
+            assert world.reads == initial_reads + int(mode != "off")
+            if mode == "off":
+                click.response.edit_message.assert_awaited_once()
+                click.response.defer.assert_not_awaited()
+            else:
+                click.response.defer.assert_awaited_once_with()
+                click.response.edit_message.assert_not_awaited()
+            if mode == "on":
+                assert click.followup.send.await_args.kwargs["ephemeral"] is True
+            else:
+                click.followup.send.assert_not_awaited()
+            await behind_previous_edit(view, result.retire_unsent)
+            assert message.edit.await_count == int(mode != "on")
+            assert world.reads == initial_reads + 2 * int(mode != "off")
+            if mode != "on":
+                assert "Stopped" in _said(message.edit.await_args.kwargs)
+    finally:
+        release.set()
+        if operation is not None:
+            await asyncio.gather(operation, return_exceptions=True)
+        if not waiting.done():
+            waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await drain_card_edits(1)
+
+
+@pytest.mark.parametrize("blocked", ["defer", "audience", None])
+async def test_a_deferred_approval_press_keeps_the_card_retired(monkeypatch, blocked):
+    channel = MagicMock()
+    message = SimpleNamespace(id=123, edit=AsyncMock())
+    posted, entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    checks = 0
+
+    async def send(**kwargs):
+        posted.set()
+        return message
+
+    async def check():
+        nonlocal checks
+        checks += 1
+        if blocked == "audience" and checks == 2:
+            entered.set()
+            await release.wait()
+
+    async def defer():
+        if blocked == "defer":
+            entered.set()
+            await release.wait()
+
+    channel.send = AsyncMock(side_effect=send)
+    monkeypatch.setattr(confirmation_module, "_card_audience_check", lambda *a, **k: check)
+    waiting = asyncio.create_task(discord_confirmation_hook(channel)(_agent_written_prompt()))
+    await posted.wait()
+    view = channel.send.await_args.kwargs["view"]
+    interaction = _interaction(111)
+    interaction.response.defer.side_effect = defer
+    click = asyncio.create_task(_buttons(view)[0].callback(interaction))
+    retirement = None
+    try:
+        result = await waiting
+        assert isinstance(result, ApprovedConfirmation)
+        if blocked is not None:
+            interaction.response.defer.assert_awaited_once_with()
+            await entered.wait()
+            retirement = asyncio.create_task(result.retire_unsent())
+            await asyncio.sleep(0)
+            assert view.retired
+            if blocked == "audience":
+                assert not retirement.done()
+                release.set()
+            await retirement
+            message.edit.assert_awaited_once()
+            assert _texts(message.edit.await_args.kwargs["view"])[0] == "**Stopped**"
+        release.set()
+        await click
+        interaction.response.defer.assert_awaited_once_with()
+        interaction.response.edit_message.assert_not_awaited()
+        interaction.followup.send.assert_not_awaited()
+        if blocked is None:
+            interaction.edit_original_response.assert_awaited_once()
+        else:
+            interaction.edit_original_response.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.gather(waiting, click, return_exceptions=True)
+        if retirement is not None:
+            await asyncio.gather(retirement, return_exceptions=True)
+
+
+@pytest.mark.parametrize("mode", SHUTDOWN_CASES)
+async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
+    from contextlib import nullcontext
+
+    from daimon.adapters.discord import runtime
+
+    settings = MagicMock()
+    settings.crypto.keys = ()
+    settings.notebook.publish_rate_per_hour = 10
+    settings.anthropic.skills_requests_per_minute = 10
+    monkeypatch.setattr(runtime, "hold_worker_owner", lambda *_args, **_kwargs: nullcontext())
+    await check_rule_shutdown(
+        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=2
+    )

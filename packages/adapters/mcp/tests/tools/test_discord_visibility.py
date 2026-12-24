@@ -10,13 +10,14 @@ import importlib.util
 import uuid
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import discord.http
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.discord._client import (
     _resolve_channel,
     _resolve_member,
@@ -253,6 +254,40 @@ async def _setup_channel_test(
         return c, channel_raw, member
 
 
+@pytest.mark.parametrize(
+    ("payload", "message", "unavailable"),
+    [
+        ({"code": 10007}, "caller is not a member of this guild", False),
+        ({"code": 10004}, "check your Discord membership", True),
+        ({"code": 10013}, "check your Discord membership", True),
+        ("<html>not found</html>", "check your Discord membership", True),
+    ],
+)
+async def test_resolve_member_404(
+    payload: dict[str, int] | str, message: str, unavailable: bool
+) -> None:
+    client = MagicMock()
+    guild = MagicMock(spec=discord.Guild)
+    client.fetch_guild = AsyncMock(return_value=guild)
+    guild.fetch_member = AsyncMock(
+        side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), payload)
+    )
+
+    with pytest.raises(ToolError, match=message) as caught:
+        await _resolve_member(client, "111", "42")
+
+    assert isinstance(caught.value, ToolFailedForNow) is unavailable
+
+
+async def test_resolve_member_guild_404_is_unavailable() -> None:
+    client = MagicMock()
+    client.fetch_guild = AsyncMock(
+        side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10004})
+    )
+    with pytest.raises(ToolFailedForNow, match="check your Discord membership"):
+        await _resolve_member(client, "111", "42")
+
+
 async def test_member_permissions_come_from_the_guild_payload_roles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -365,15 +400,24 @@ async def test_thread_denied_when_parent_denies_view_channel(
 
 
 # ---------------------------------------------------------------------------
-# Test 3: private thread, no manage_threads, thread-members 404 -> same error string
+# Test 3: private thread, no manage_threads, thread-members 404
 # ---------------------------------------------------------------------------
 
 
-async def test_private_thread_denied_when_not_member_and_no_manage_threads(
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"code": 10007}, "missing view_channel permission"),
+        ({"code": 10004}, "check your Discord thread membership"),
+        ({"code": 10013}, "check your Discord thread membership"),
+        ("<html>not found</html>", "check your Discord thread membership"),
+    ],
+)
+async def test_private_thread_requires_known_membership(
     monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, int] | str,
+    message: str,
 ) -> None:
-    """Private thread (type 12), caller lacks manage_threads, thread-members returns 404
-    -> ToolError with IDENTICAL string (no existence leak) AND handler saw the route."""
 
     thread_members_route_hit = False
 
@@ -390,7 +434,7 @@ async def test_private_thread_denied_when_not_member_and_no_manage_threads(
             return _thread_payload(thread_type=12)  # private thread
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
             thread_members_route_hit = True
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(MagicMock(status=404), payload)
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     c, thread, member = await _setup_thread_test(monkeypatch, handler)
@@ -403,7 +447,8 @@ async def test_private_thread_denied_when_not_member_and_no_manage_threads(
     )
     thread.guild._add_channel(parent)  # pyright: ignore[reportPrivateUsage]
 
-    with pytest.raises(ToolError, match="missing view_channel permission"):
+    expected = ToolError if payload == {"code": 10007} else ToolFailedForNow
+    with pytest.raises(expected, match=message):
         await _check_thread_view(c, thread, member, "42")
 
     assert thread_members_route_hit, (

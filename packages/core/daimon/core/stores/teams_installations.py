@@ -106,6 +106,6 @@ async def delete_teams_installation(
     archived = await session.execute(
         update(Tenant)
         .where(Tenant.id == tenant_id, Tenant.archived_at.is_(None))
-        .values(archived_at=func.now())
+        .values(archived_at=func.now(), retired_at=None)
     )
     return cast(CursorResult[Any], archived).rowcount > 0

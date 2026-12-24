@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from daimon.adapters.discord.agent_setup import permissions_view
 from daimon.adapters.discord.agent_setup.permissions_view import (
     COPY_LABEL,
     RELEASE_LABEL,
@@ -19,6 +20,7 @@ from daimon.adapters.discord.agent_setup.permissions_view import (
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import OPEN_RULE, AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.channel_rules import ChannelRuleStatus
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -169,8 +171,11 @@ async def test_a_member_who_lost_manage_server_changes_nothing(
     ), "the refusal is audited"
 
 
+@pytest.mark.parametrize("removal_fails", [False, True], ids=["success", "copy-remains"])
 async def test_own_readers_refuse_a_shared_agent_then_copy_it_and_release(
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    removal_fails: bool,
 ) -> None:
     async with db_session_factory() as session, session.begin():
         tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
@@ -194,9 +199,17 @@ async def test_own_readers_refuse_a_shared_agent_then_copy_it_and_release(
     assert "also answers outside this channel" in _text(screen), "the refusal says why"
     assert "Nothing was changed" in _text(screen)
 
+    failure = AgentDiscardFailedError("team-alpha")
+    if removal_fails:
+        monkeypatch.setattr(permissions_view, "set_channel_rule", AsyncMock(side_effect=failure))
+
     copied = _interaction()
     await _button(screen, COPY_LABEL).callback(copied)
     screen = copied.response.edit_message.call_args.kwargs["view"]
+    if removal_fails:
+        assert str(failure) in _text(screen)
+        assert "Nothing was changed" not in _text(screen)
+        return
     assert "Made team-alpha, a copy of shared, for this channel." in _text(screen)
     assert (
         "Own agents only: only this channel's agents read and post here.\n\n-# Made team-alpha"
@@ -348,6 +361,9 @@ async def test_here_confidential_shortcut_rechecks_admin(
         assert (await load_access_policy(session, tenant_id=tenant.id)).channel_rules[
             str(CHANNEL_ID)
         ].readers == "own"
+    edit = admin.edit_original_response.await_args.kwargs
+    assert isinstance(edit["view"], discord.ui.LayoutView), "the /here card stays a card"
+    assert edit["content"] is None and edit["embeds"] == []
 
 
 async def test_team_role_picker_saves_internal_roles_only_and_follows_the_internal_set(

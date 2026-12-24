@@ -1,0 +1,90 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "O7uTlS-__frbMeZo2bn31rW3Tty7gkG57O54C7RlJ2E",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-070",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[\"chat:workspace-1:thread-0\"],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "arguments": {
+      "query": "launch"
+    },
+    "outcome": "ran",
+    "reading": {
+      "caller": {
+        "attended": true,
+        "entry": "turn",
+        "kind": "live",
+        "person": {
+          "account": "00000000-0000-4000-8000-0000000000a2",
+          "email": null,
+          "email_how": null,
+          "github_id": null
+        }
+      },
+      "operation": {
+        "kind": "read"
+      },
+      "place": {
+        "all_readers_internal": false,
+        "history": {
+          "closed_threads": [
+            "chat:workspace-1:thread-0"
+          ],
+          "open_threads": [],
+          "rooms": [
+            "chat:workspace-1:room-1"
+          ],
+          "unlisted_threads": "closed"
+        },
+        "kind": "space",
+        "outcome": "placed",
+        "own": null,
+        "policy_rev": 7,
+        "private_coverage": null,
+        "reader_emails": null,
+        "room": "room-1",
+        "spaces": [
+          {
+            "name": "alpha",
+            "settings": {
+              "folders": [
+                "folder-a"
+              ]
+            },
+            "standing": "member"
+          }
+        ],
+        "thread": null
+      },
+      "server": "acme-records"
+    },
+    "signed_arguments": null,
+    "tool": "records_search",
+    "tools_run": 1
+  },
+  "issuer": "daimon-examples",
+  "name": "history-closed",
+  "needs_a_person": [
+    "records_share"
+  ],
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[\\\"chat:workspace-1:thread-0\\\"],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiTzd1VGxTLV9fZnJiTWVabzJibjMxclczVHR5N2drRzU3TzU0QzdSbEoyRSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA3MCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.bJDhKxl-erQh4uZa8r0FKzvSsuyypZFnOsx24l6zQsR8dvbNxi7JqWzYjWvhkLCz3LI93ImUA7jVZaBk3q-BBw",
+  "verify_at": 1797206401,
+  "why": "a room with a thread Daimon shut and every unlisted thread closed",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add",
+    "records_share"
+  ]
+}

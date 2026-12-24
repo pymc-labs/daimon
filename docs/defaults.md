@@ -58,7 +58,7 @@ platform adds it to the session instead.
 <!-- /knowledge -->
 
 - It fills only the room left under the 50-skill limit, and counts before a
-  channel's skills.
+  channel's skills. A skill left to the loader takes none.
 - Only the Anthropic backend gets it.
 - A skill the provider refuses at session start is dropped for an hour, with a
   warning.
@@ -193,7 +193,8 @@ grant no permissions.
 ## Rename an agent
 
 Agent names are identity, so `daimon agents update` refuses a rename. Rename an
-agent you own, keeping its id, keys, memory and sessions:
+agent you own, whichever model it runs on and wherever its record is kept,
+keeping its id, keys, memory and sessions:
 
 ```bash
 daimon agents rename OLD NEW --guild GUILD_ID --dry-run

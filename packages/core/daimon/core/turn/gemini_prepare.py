@@ -18,7 +18,10 @@ from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice, provider_cost_of
 from daimon.core.session_compat import ChangeReason, ReplaceSession
 from daimon.core.shared_threads import shared_owner
+from daimon.core.skill_loading import loadable_digest, loader_refs
+from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.turn.admission import reauthorize
+from daimon.core.turn.agent_notices import DELIVERY_UNKNOWN_NOTICE
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini import (
@@ -44,16 +47,22 @@ from daimon.core.turn.replace_binding import (
     recorded_facts,
     replace_binding,
 )
-from daimon.core.turn.session_skills import SessionSkillFiles, tell_left_out, turn_session_skills
+from daimon.core.turn.session_skills import (
+    SessionSkillFiles,
+    fetches_skill_files,
+    session_channel_skills,
+    tell_left_out,
+    tell_skill_notices,
+    turn_session_skills,
+)
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
-from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import ProviderBinding, Session, SessionSpec
 from mux.contracts.usage import UsageObservation
-from mux.drivers.gemini import compile_environment
+from mux.drivers.gemini import GeminiManagedAgents, compile_environment
 from mux.errors import (
     BindingConflict,
     ContinuityLost,
@@ -66,6 +75,7 @@ from mux.profiles.gemini import INLINE_REUSE, SESSION_NAMESPACE, WITHHOLD_BUILTI
 from mux.state.lease import Slot
 from mux.state.operations import request_digest
 from mux.state.store import ERA_REF, StateStore, adopted_identity
+from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger(__name__)
 SETUP_REF = "environment_setup"
@@ -198,7 +208,9 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         or request.deps.state_store is not journal.state_store
     ):
         raise UnsupportedCapability(("gemini_pinned_deployment",), PROFILE)
-    if admission.channel_skills and (
+    split = session_channel_skills(request)
+    downloads = bool(split.loadable) and fetches_skill_files(request, INLINE_REUSE)
+    if split.attached and (
         deployment.max_output_tokens is not None
         if installs_skills
         else target is None or "skills" not in target.declared_drops
@@ -247,10 +259,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     # A model interaction (an output cap) has no sandbox to set up.
     compiled = (
         {}
-        if deployment.max_output_tokens is not None
+        if deployment.max_output_tokens is not None or deployment.self_hosted is not None
         else compile_environment(deployment.environment)
     )
     setup = "" if compiled in ({}, {"type": "remote", "sources": []}) else request_digest(compiled)
+    loadable = loadable_digest(split.loadable)
 
     # A routine fire without its opt-in runs a session that leaves the agent's built-in
     # tools out of every interaction, as Managed Agents disables them on its session.
@@ -273,7 +286,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 spec = spec.model_copy(update={"system": variant})
             agent = await backend.agents.create(scope, spec, key=f"{binding_id}{era}:agent")
         environment = (
-            await backend.environments.create(
+            deployment.self_hosted
+            or await backend.environments.create(
                 scope, deployment.environment, key=f"{binding_id}{era}:environment"
             )
             if deployment.max_output_tokens is None
@@ -316,6 +330,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if files is not None:
             await tell_left_out(request, files, session.native)
+        await tell_skill_notices(request, split, session.native)
         return session.binding.model_copy(
             update={
                 "legacy_account_id": None if shared is not None else scope.account_id,
@@ -323,6 +338,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     **session.binding.native_refs,
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
+                    **({"plan_digest": loadable} if loadable else {}),
+                    **loader_refs(split.identity, split.loadable, downloads=downloads),
                 },
             }
         )
@@ -352,7 +369,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         if prior is None
         else binding_decision(
             replace(recorded_facts(prior), environment=prior.native_refs.get(SETUP_REF, "")),
-            # Gemini records no model, plan or scope ref: those follow config_revision.
+            # Gemini records no model or scope ref: those follow config_revision. Its plan
+            # is the skills it loads, so a changed set replaces it.
             BindingFacts(
                 profile=PROFILE,
                 provider=INLINE_REUSE.provider,
@@ -364,7 +382,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 ),
                 account_scope="",
                 model="",
-                plan_digest="",
+                plan_digest=loadable,
                 environment=setup,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,
@@ -409,15 +427,35 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         session_ref = ref_of(binding)
     else:
-        session = await _readable_session(backend, scope, ref_of(prior), binding_id=prior.id)
+        ref = ref_of(prior)
+        unresolved = False
+        try:
+            session = await _readable_session(backend, scope, ref, binding_id=prior.id)
+        except UnsupportedCapability as error:
+            if error.missing != ("unreconciled_delivery",):
+                raise
+            session, unresolved = None, True
         if session is None:
-            # The last reply's interaction cannot be read, and a new one would chain on
-            # it. Start a fresh session from the stored transcript instead.
+            # Do not chain another question onto an unknown send or unreadable history.
+            # Start from the transcript of confirmed interactions.
             binding, continuity = await replaced(
-                OldSession(binding=prior, ref=ref_of(prior), backend=backend),
-                ("history_unreadable",),
+                OldSession(binding=prior, ref=ref, backend=backend),
+                ("delivery_unknown",) if unresolved else ("history_unreadable",),
             )
             session_ref = ref_of(binding)
+            if unresolved:
+                try:
+                    async with request.deps.sessionmaker.begin() as db:
+                        await record_agent_notices(
+                            db,
+                            tenant_id=request.tenant_id,
+                            platform=request.platform,
+                            thread_id=request.thread_id,
+                            agent_id=admission.agent.id,
+                            texts=(DELIVERY_UNKNOWN_NOTICE,),
+                        )
+                except SQLAlchemyError as error:
+                    log.warning("turn.gemini_delivery_notice_failed", error=type(error).__name__)
         else:
             binding = prior
             if (
@@ -443,17 +481,18 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         scope, session_ref, PATH.removeprefix("/workspace/"), env.body if env else None
     )
 
-    async def record(*, observation: UsageObservation) -> bool:
+    def checked_price(observation: UsageObservation) -> ProviderPrice | None:
         if observation.session != session_ref or observation.model is None:
             raise ScopeViolation(observation.id, "Gemini billing received foreign usage")
-        _warn_on_grounding(observation, tenant_id=request.tenant_id, binding_id=binding_id)
         # A moving alias has no verified resolved-price identity in this slice.
         # Preserve its counts in the outbox; never settle it using a guessed tariff.
-        price = (
-            None
-            if observation.model.id == "gemini-flash-latest"
-            else usage.prices.get(observation.model.id)
-        )
+        if observation.model.id == "gemini-flash-latest":
+            return None
+        return usage.prices.get(observation.model.id)
+
+    async def record(*, observation: UsageObservation) -> bool:
+        price = checked_price(observation)
+        _warn_on_grounding(observation, tenant_id=request.tenant_id, binding_id=binding_id)
         settled = await record_provider_usage(
             sessionmaker=request.deps.sessionmaker,
             binding_id=binding_id,
@@ -472,6 +511,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         await _settle_hold(usage.accounting, observation, price)
         return settled
 
+    async def unbilled(*, observation: UsageObservation) -> bool:
+        """A reply no person pays for still ends its cap hold."""
+        await _settle_hold(usage.accounting, observation, checked_price(observation))
+        return True
+
     return PreparedTurn(
         admission=replace(current, backend_revision=config),
         ma_session_id=session_ref.id,
@@ -481,6 +525,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         session_account_id=request.session_account_id,
         _scope=scope if shared is not None else None,
         _record=record,
+        observe_unbilled=unbilled,
         backend=backend,
         session_ref=session_ref,
         runtime=runtime if admission.backend_revision_origin == "agent" else None,
@@ -552,7 +597,7 @@ async def _settle_hold(
 
 
 async def _readable_session(
-    backend: ManagedAgents, scope: Scope, ref: ResourceRef, *, binding_id: str
+    backend: GeminiManagedAgents, scope: Scope, ref: ResourceRef, *, binding_id: str
 ) -> Session | None:
     """The reused session, or None when its last interaction cannot be read in time.
 
@@ -569,7 +614,7 @@ async def _readable_session(
     deadline = asyncio.timeout(PRIOR_READ_BUDGET_S)
     try:
         async with deadline:
-            return await backend.sessions.retrieve(scope, ref)
+            return await backend.sessions.retrieve(scope, ref, for_reuse=True)
     except TimeoutError:
         if not deadline.expired():
             raise

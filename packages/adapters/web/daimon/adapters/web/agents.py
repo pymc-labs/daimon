@@ -17,24 +17,21 @@ from daimon.adapters.web.agent_access import (
     edit_refusal,
     viewer_of,
 )
-from daimon.adapters.web.agent_audit import recorded
 from daimon.adapters.web.caller import WebCaller
 from daimon.adapters.web.channel_names import channel_names
 from daimon.adapters.web.model_preview import ModelPreview, preview_doc, refused_doc
 from daimon.adapters.web.nodes import AgentNode, agent_nodes, build_nodes, tenant_workspace
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import (
-    agent_admin,
     agent_catalog,
     agent_changes,
     agent_editing,
-    agent_model_names,
     agent_skill_files,
     agent_view,
 )
 from daimon.core.agent_catalog import CatalogModel
 from daimon.core.agent_changes import AgentChangeDeps, Change, Draft
-from daimon.core.agent_editing import AgentEditError
+from daimon.core.agent_editing import DOOR_CONNECTION_REFUSAL, AgentEditError
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_view import (
@@ -46,13 +43,18 @@ from daimon.core.agent_view import (
 )
 from daimon.core.channel_backend import NO_CAPTURE, AgentBackendRefused, make_backend_service
 from daimon.core.constants import DEFAULT_AGENT_MODEL, MODEL_DISPLAY_NAMES
-from daimon.core.defaults.ma_index import list_agents_by_tenant, list_skills_lenient
+from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import list_skills_lenient_cached
 from daimon.core.model_presets import ModelSelection
 from daimon.core.model_switch import SwitchRefusal, preview_or_refusal
-from daimon.core.models_catalog import catalog_model, list_model_choices, priced_claude_ids
+from daimon.core.models_catalog import (
+    catalog_model,
+    editor_models,
+    other_provider_value,
+    priced_claude_ids,
+)
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_drafts as drafts_store
 from daimon.core.stores import agent_mcp_credentials as credentials_store
@@ -60,7 +62,6 @@ from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.tenant_summary import load_tenant_summary
 from fastapi import APIRouter, HTTPException
-from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
@@ -116,12 +117,6 @@ class ApplyBody(BaseModel):
     note: str | None = None
 
 
-class HelpersBody(BaseModel):
-    """The agents that should be the agent's helpers, by agent id."""
-
-    helpers: list[str]
-
-
 class RevertBody(BaseModel):
     version: int
 
@@ -162,25 +157,17 @@ async def _picked_elsewhere(
 
     Refused (403) unless the shared catalog offers it to this workspace now.
     """
-    named = next(
-        (
-            entry.model
-            for entry in agent_model_names.agent_catalog()
-            if model in (entry.model.id, f"{entry.model.provider}:{entry.model.id}")
-            and entry.model.provider != DEFAULT_BACKEND
-        ),
-        None,
-    )
+    named = other_provider_value(model)
     if named is None:
         return None
     enabled = d.backends is not None and d.backends.enabled
-    policy = (
-        await d.backends.tenant_policy(caller.person.tenant_id)
+    offer = (
+        await d.backends.model_offer(caller.person.tenant_id)
         if d.backends is not None and enabled
         else None
     )
     try:
-        return catalog_model(f"{named.provider}:{named.id}", tenant=policy)
+        return catalog_model(named, offer=offer)
     except AgentBackendRefused as exc:
         raise HTTPException(status_code=403, detail="That model isn't allowed here.") from exc
 
@@ -244,7 +231,7 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
     async def list_agents(caller: Viewer) -> list[AgentSummary]:  # pyright: ignore[reportUnusedFunction]
         d = deps()
         tenant_id = caller.person.tenant_id
-        agents = await runtime.agents.agents(d.view.client, tenant_id)
+        agents = await runtime.agents.agents(d.view.client, tenant_id, records=runtime.sessionmaker)
         facts = await agent_view.load_agent_facts(
             d.view,
             tenant_id=tenant_id,
@@ -297,17 +284,17 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
                 now=runtime.now(),
             )
         backends = make_backend_service(
-            runtime.sessionmaker, runtime.settings.turn, capture_source=NO_CAPTURE
+            runtime.sessionmaker,
+            runtime.settings.turn,
+            capture_source=NO_CAPTURE,
+            deployment=runtime.settings,
         )
-        policy = await backends.tenant_policy(tenant_id) if backends.enabled else None
-        offered = [c.model for c in list_model_choices(tenant=policy, default=None)]
+        offer = await backends.model_offer(tenant_id) if backends.enabled else None
         platform, found = await channel_names(
             runtime, tenant_id, {c.channel_id for c in summary.channels}
         )
         return Catalog(
-            models=agent_catalog.models_of(
-                agent_model_names.agent_catalog(), offered=offered, priced=priced_claude_ids()
-            ),
+            models=editor_models(offer=offer, priced=priced_claude_ids()),
             skills=agent_catalog.skills_of(
                 rows, tenant_id=tenant_id, descriptions=runtime.skill_descriptions
             ),
@@ -482,32 +469,6 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
         runtime.agents.forget(caller.person.tenant_id)
         return await view_of(caller, agent_id)
 
-    @router.put("/{agent_id}/helpers")
-    async def set_helpers(caller: Editor, agent_id: str, body: HelpersBody) -> AgentDetail:  # pyright: ignore[reportUnusedFunction]
-        """A seeded agent's helper list, which no draft can carry; an admin's only."""
-        actor = actor_of(caller)
-        client = deps().edit.client
-        try:
-            agent_admin.require_admin(actor, "Changing helpers")
-            roster = await list_agents_by_tenant(client, tenant_id=actor.tenant_id)
-            agent = next((a for a in roster if a.id == agent_id), None)
-            if agent is not None and agent_editing.system_agent_rejection(agent) is None:
-                raise AgentEditError(
-                    "Change this agent's helpers on its canvas, then apply.", kind="invalid"
-                )
-            await agent_admin.set_helpers(
-                runtime.sessionmaker,
-                actor=actor,
-                ma_agent_id=agent_id,
-                helper_ids=body.helpers,
-                roster=roster,
-                audited=recorded(runtime, caller, "Changed agent helpers"),
-            )
-        except AgentEditError as exc:
-            raise edit_refusal(exc) from exc
-        runtime.agents.forget(caller.person.tenant_id)
-        return await view_of(caller, agent_id)
-
     @router.get("/{agent_id}/skills/{skill_id}/files")
     async def skill_files(  # pyright: ignore[reportUnusedFunction]
         caller: Editor, agent_id: str, skill_id: str, version: str | None = None
@@ -560,6 +521,8 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             owner_id, url = await server_url(caller, agent_id, key)
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
+        if key in runtime.settings.mcp_identity.door_names:
+            raise HTTPException(status_code=422, detail=DOOR_CONNECTION_REFUSAL)
         await save_agent_mcp_credential(
             sessionmaker=runtime.sessionmaker,
             fernet=runtime.fernet,

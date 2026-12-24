@@ -9,11 +9,9 @@ a 1:1 chat fails this test until it is classified, so it cannot slip past a gues
 from __future__ import annotations
 
 import ast
+import functools
 
-from .test_no_foreign_platform_names import (
-    _REPO,  # pyright: ignore[reportPrivateUsage]
-    _docstring_ids,  # pyright: ignore[reportPrivateUsage]
-)
+from daimon.testing.source_scan import REPO_ROOT, docstring_ids
 
 _ROOTS = (
     "packages/adapters/mcp/daimon",
@@ -51,10 +49,10 @@ _CLASSIFIED: dict[tuple[str, str], str] = {
     (_TEAMS + "commands.py", "I've answered `{name}` in our 1:1 chat."): (
         "a guest is answered with NO_CHAT_ACROSS_ORGS first"
     ),
-    (_TEAMS + "context.py", "Files can't be attached in a group chat. Mention it only if"): (
-        "a guest gets _GROUP_FILES_HINT_FOREIGN"
+    (_CORE + "chat_history.py", "Files can't be attached in a group chat. Mention it only if"): (
+        "a guest gets _TEAMS_GROUP_FILES_HINT_FOREIGN"
     ),
-    (_TEAMS + "context.py", "Files can't be attached in a group chat. This person is from"): (
+    (_CORE + "chat_history.py", "Files can't be attached in a group chat. This person is from"): (
         "the guest's own hint: it tells the model not to suggest a 1:1 chat"
     ),
     (_TEAMS + "installations.py", "The documented deep link"): "operator text, not shown",
@@ -75,13 +73,14 @@ _CLASSIFIED: dict[tuple[str, str], str] = {
 }
 
 
+@functools.cache
 def _mentions() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for root in _ROOTS:
-        for path in sorted((_REPO / root).rglob("*.py")):
+        for path in sorted((REPO_ROOT / root).rglob("*.py")):
             tree = ast.parse(path.read_text())
-            docstrings = _docstring_ids(tree)
-            rel = path.relative_to(_REPO).as_posix()
+            docstrings = docstring_ids(tree)
+            rel = path.relative_to(REPO_ROOT).as_posix()
             found += [
                 (rel, node.value)
                 for node in ast.walk(tree)

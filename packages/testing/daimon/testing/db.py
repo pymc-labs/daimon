@@ -4,6 +4,7 @@ Import these into a package conftest to make them discoverable by pytest:
 
     # tests/conftest.py
     from daimon.testing.db import (  # noqa: F401
+        committing_sessionmaker,
         db_clean,
         db_committing_engine,
         db_committing_pool,
@@ -59,16 +60,19 @@ Model:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import secrets
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Literal, cast
+from types import CoroutineType
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
@@ -83,6 +87,7 @@ from sqlalchemy.exc import ArgumentError, DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncEngine,
+    AsyncResult,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -101,6 +106,23 @@ _WIPE_ATTEMPTS = 3
 _CREATE_CHUNK_SIZE = 8
 _DROP_CHUNK_SIZE = 4
 _LOCK_TIMEOUT = "60s"
+_SQLALCHEMY_EXIT_TIMEOUT_S = 2.0
+
+
+@contextmanager
+def statements(engine: AsyncEngine) -> Iterator[list[str]]:
+    """Record each statement sent on an engine's connections, in order."""
+    seen: list[str] = []
+
+    def record(_conn: object, _cursor: object, statement: str, *_: object) -> None:
+        seen.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    try:
+        yield seen
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
+
 
 # nodeid of the last test that used the DB in this worker; named in the error
 # when the next test's wipe times out on a lock that test left behind.
@@ -664,7 +686,10 @@ async def db_nullpool_engine(
         require_owned_sessionmaker(engine)
         yield engine
     finally:
-        await engine.dispose()
+        try:
+            await _wait_for_sqlalchemy_exits()
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -701,7 +726,10 @@ async def db_committing_pool(
         await _record_session_baseline(engine, db_schema)
         yield engine
     finally:
-        await engine.dispose()
+        try:
+            await _wait_for_sqlalchemy_exits()
+        finally:
+            await engine.dispose()
 
 
 @pytest_asyncio.fixture
@@ -905,6 +933,38 @@ def _forget_touched_connections(pool: Pool) -> None:
         touched.clear()
 
 
+# What a connection says when a cancelled query broke it, as opposed to a test's own mistake.
+_BROKEN_CONNECTION = (
+    asyncpg.InternalClientError,
+    asyncpg.InterfaceError,
+    asyncpg.PostgresConnectionError,
+)
+
+
+async def _session_state_leaks(raw: Any, pool: Pool) -> list[str]:  # noqa: ANN401
+    """What ``raw`` keeps from a test, one phrase each."""
+    row = await raw.fetchrow(_SESSION_STATE_SQL)
+    found: list[str] = []
+    baseline = _POOL_BASELINES.get(pool, {})
+    for name in _WATCHED_GUCS:
+        if name in baseline and row[name] != baseline[name]:
+            found.append(f"{name} is {row[name]!r}, not {baseline[name]!r}")
+    if row["temp_objects"]:
+        found.append(f"{row['temp_objects']} temp object(s)")
+    if row["channels"]:
+        found.append("LISTEN channel(s)")
+    if row["advisory_locks"]:
+        found.append(f"{row['advisory_locks']} session-level advisory lock(s)")
+    return found
+
+
+async def _reset_session_state(raw: Any) -> None:  # noqa: ANN401
+    await raw.execute("RESET ALL")
+    await raw.execute("DISCARD TEMP")
+    await raw.execute("UNLISTEN *")
+    await raw.execute("SELECT pg_advisory_unlock_all()")
+
+
 async def _repair_touched_connections(pool: Pool) -> list[str]:
     """Check every connection the test touched against a fresh session; reset the ones that differ.
 
@@ -921,24 +981,18 @@ async def _repair_touched_connections(pool: Pool) -> list[str]:
         raw = record.driver_connection  # pyright: ignore[reportUnknownMemberType]
         if record.in_use or raw is None or raw.is_closed():  # pyright: ignore[reportUnknownMemberType]
             continue
-        row = await raw.fetchrow(_SESSION_STATE_SQL)  # pyright: ignore[reportUnknownMemberType]
-        found: list[str] = []
-        baseline = _POOL_BASELINES.get(pool, {})
-        for name in _WATCHED_GUCS:
-            if name in baseline and row[name] != baseline[name]:
-                found.append(f"{name} is {row[name]!r}, not {baseline[name]!r}")
-        if row["temp_objects"]:
-            found.append(f"{row['temp_objects']} temp object(s)")
-        if row["channels"]:
-            found.append("LISTEN channel(s)")
-        if row["advisory_locks"]:
-            found.append(f"{row['advisory_locks']} session-level advisory lock(s)")
-        if found:
-            leaks.append(", ".join(found))
-            await raw.execute("RESET ALL")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("DISCARD TEMP")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("UNLISTEN *")  # pyright: ignore[reportUnknownMemberType]
-            await raw.execute("SELECT pg_advisory_unlock_all()")  # pyright: ignore[reportUnknownMemberType]
+        try:
+            found = await _session_state_leaks(raw, pool)
+            if found:
+                leaks.append(", ".join(found))
+                await _reset_session_state(raw)
+        except _BROKEN_CONNECTION as error:
+            if isinstance(error, asyncpg.InterfaceError) and not raw.is_closed():
+                raise  # Another query still runs on it: the test left a task behind.
+            # A query the test cancelled can leave the driver mid-protocol, or the server
+            # closing the session. That connection is no evidence of a leak, but it must
+            # not serve the next test: drop it from the pool.
+            record.invalidate()
     return leaks
 
 
@@ -1041,14 +1095,52 @@ async def _drain_background_tasks() -> None:
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices
     from daimon.core.ops_events import drain_ops_events
+    from daimon.core.posted_controls.tool_rule_confirmation import drain_rule_saves
     from daimon.core.turn.outcomes import drain_outcomes
 
+    if remaining := await drain_rule_saves(0.1):
+        raise RuntimeError(f"{remaining} rule saves still own the test database")
     await cancel_and_wait_pending_agent_faces()
     await drain_outcomes()
     await drain_ops_events()
     await drain_budget_notices()
     await platform_names.settle()
     platform_names.forget_all()
+    await _wait_for_sqlalchemy_exits()
+
+
+_SQLALCHEMY_EXIT_COROUTINES = {
+    AsyncSession.close.__code__,
+    AsyncConnection.close.__code__,
+    AsyncResult.close.__code__,  # pyright: ignore[reportUnknownMemberType]
+}
+_SQLALCHEMY_SESSION_FILE = AsyncSession.__aexit__.__code__.co_filename
+# A stuck exit fails the test that left it, once. Later tests share the event loop.
+_reported_exits: WeakSet[asyncio.Task[Any]] = WeakSet()
+
+
+async def _wait_for_sqlalchemy_exits() -> None:
+    """Wait for shielded SQLAlchemy exits that can outlive their cancelled callers."""
+    closing: dict[asyncio.Task[Any], str] = {}
+    for task in asyncio.all_tasks():
+        coroutine = task.get_coro()
+        if not isinstance(coroutine, CoroutineType) or task in _reported_exits:
+            continue
+        code = coroutine.cr_code
+        # sessions.begin() shields go(), which ends the transaction and then
+        # awaits its own session close. A streaming connection shields result.close().
+        if code in _SQLALCHEMY_EXIT_COROUTINES or (
+            code.co_filename == _SQLALCHEMY_SESSION_FILE
+            and code.co_qualname == "_AsyncSessionContextManager.__aexit__.<locals>.go"
+        ):
+            closing[task] = f"{task.get_name()} ({code.co_qualname})"
+    if not closing:
+        return
+    _, pending = await asyncio.wait(closing, timeout=_SQLALCHEMY_EXIT_TIMEOUT_S)
+    if pending:
+        _reported_exits.update(pending)
+        names = ", ".join(sorted(closing[task] for task in pending))
+        raise AssertionError(f"SQLAlchemy context exit did not finish: {names}")
 
 
 # What the fingerprint covers in one schema: columns (type, nullability, default,
@@ -1147,27 +1239,25 @@ async def _ready_ddl_schema(worker: _WorkerEngine, url: str) -> _DdlSchema:
     transaction that ``db_session`` rolls back, and Postgres rolls DDL back with
     it. A test that commits anyway (``session.commit()``, ``engine.begin()``)
     leaves rows and maybe a changed shape; the next test rewipes the rows,
-    restarts the sequences a test advanced, and rebuilds the schema when the
+    restarts every sequence, and rebuilds the schema when the
     shape differs from the baseline.
     """
     ddl = worker.ddl
     if ddl is not None and await _schema_fingerprint(ddl.engine, ddl.name) == ddl.baseline:
         async with ddl.engine.begin() as conn:
             await truncate_all(conn, ddl.name, lock_timeout="5s")
-            # A rolled-back nextval() still advances its sequence; a private
-            # schema would have started every test at 1.
-            advanced = (
-                await conn.execute(
-                    text(
-                        "SELECT sequencename FROM pg_sequences "
-                        "WHERE schemaname = :schema AND last_value IS NOT NULL"
-                    ),
-                    {"schema": ddl.name},
+            # A rolled-back nextval() still advances its sequence, and setval(..., false)
+            # moves one that pg_sequences still shows as unused; a private schema would
+            # have started every test at the start value. Restart them all.
+            _check_identifier(ddl.name)
+            await conn.execute(
+                text(
+                    "DO $$ DECLARE s record; BEGIN FOR s IN SELECT sequencename FROM pg_sequences"
+                    f" WHERE schemaname = '{ddl.name}' LOOP EXECUTE format("
+                    f"'ALTER SEQUENCE %I.%I RESTART', '{ddl.name}', s.sequencename);"
+                    " END LOOP; END $$"
                 )
-            ).scalars()
-            for sequence in list(advanced):
-                quoted = sequence.replace('"', '""')
-                await conn.execute(text(f'ALTER SEQUENCE "{ddl.name}"."{quoted}" RESTART'))
+            )
         return ddl
     if ddl is not None:
         await _drop_schema(ddl.engine, ddl.name)
@@ -1267,3 +1357,70 @@ async def db_session_factory(
     commits are visible to subsequent factory sessions within the same test.
     """
     return async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+
+
+@pytest_asyncio.fixture
+async def committing_sessionmaker(
+    db_engine: AsyncEngine,
+    db_clean: None,  # orders this factory after the per-test wipe
+) -> async_sessionmaker[AsyncSession]:
+    """Session factory on its own pool connection, apart from ``db_session``.
+
+    What it writes is seen from ``db_session`` only after a real COMMIT, so a
+    write path that forgets ``.begin()`` fails here where the shared-connection
+    ``db_session_factory`` would hide it. Every ``db_engine`` connection is
+    already pinned to the worker schema.
+    """
+    return async_sessionmaker(bind=db_engine, expire_on_commit=False)
+
+
+def fail_agent_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: Literal["list", "owns", "retrieve"],
+    error: Exception,
+) -> list[str]:
+    """Fail only this agent read's checkout, without opening a connection."""
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
+    original: Callable[..., Awaitable[object]] = getattr(SelfHostedAgents, operation)
+    checkouts: list[str] = []
+
+    def refuse() -> None:
+        checkouts.append(operation)
+        raise error
+
+    async def read(store: SelfHostedAgents, *args: object, **kwargs: object) -> object:
+        engine = create_async_engine("postgresql+asyncpg://")
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(engine.sync_engine.pool, "connect", refuse)
+                patch.setattr(store, "sessionmaker", async_sessionmaker(engine))
+                return await original(store, *args, **kwargs)
+        finally:
+            await engine.dispose()
+
+    monkeypatch.setattr(SelfHostedAgents, operation, read)
+    return checkouts
+
+
+def limit_retirement_phase_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the real batch types and their order for tests of retirement phases.
+
+    The full traversal and interruption tests use the complete production inventory.
+    """
+    from daimon.core.stores import tenant_retirement
+
+    tables = tenant_retirement.purge_tables()
+    first_generic = next(
+        table for table in tables if not tenant_retirement.is_identity_table(table)
+    )
+    names = {
+        first_generic.name,
+        "tenant_config",
+        "platform_principals",
+        "cli_principals",
+        "accounts",
+    }
+    selected = [table for table in tables if table.name in names]
+    assert {table.name for table in selected} == names
+    monkeypatch.setattr(tenant_retirement, "purge_tables", selected.copy)

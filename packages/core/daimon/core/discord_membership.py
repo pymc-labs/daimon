@@ -15,6 +15,8 @@ from typing import cast
 from uuid import UUID
 
 import httpx
+from daimon.core.discord_card import card_message_body
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.platform_groups import DISCORD_API
 
@@ -72,7 +74,7 @@ async def fetch_discord_member(
         return Membership()
     auth = {"Authorization": f"Bot {bot_token}"}
     member = await discord_get(http, f"guilds/{guild_id}/members/{user_id}", headers=auth)
-    if member.status_code == 404:
+    if classify_discord_member_404(member.status_code, member.content) == "not_member":
         return Membership(is_member=False)
     member.raise_for_status()
     data = cast("dict[str, object]", member.json())
@@ -184,10 +186,6 @@ async def verify_discord_source(
         raise StoreError("the source channel could not be verified; nothing was saved") from exc
 
 
-#: The Discord adapter's error card colour.
-_ERROR_COLOR = 0xE74C3C
-
-
 async def send_discord_error_dm(
     bot_token: str,
     user_id: str,
@@ -201,8 +199,7 @@ async def send_discord_error_dm(
     For hosts with no gateway client. Raises `httpx.HTTPError` or `ValueError`;
     neither carries the token or the text.
     """
-    embed = {"title": title[:256], "description": description[:4096], "color": _ERROR_COLOR}
-    await _send_dm(bot_token, user_id, {"embeds": [embed]}, transport)
+    await _send_dm(bot_token, user_id, card_message_body(description, title=title), transport)
 
 
 async def send_discord_dm(

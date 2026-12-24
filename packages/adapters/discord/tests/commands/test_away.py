@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from daimon.adapters.discord.commands.away import AwayCog
 from daimon.core.away import AwayKind
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import away as away_store
 from daimon.testing.factories import make_tenant
@@ -53,7 +54,7 @@ async def _status(factory: async_sessionmaker[AsyncSession]) -> AwayKind | None:
 def _said(interaction: Any) -> tuple[str, bool]:
     interaction.response.send_message.assert_awaited_once()
     kwargs = interaction.response.send_message.await_args.kwargs
-    return kwargs["embed"].description, kwargs["ephemeral"]
+    return "\n".join(component_text(kwargs["view"].to_components())), kwargs["ephemeral"]
 
 
 async def _away(interaction: Any, **words: Any) -> None:

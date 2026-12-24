@@ -18,6 +18,7 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import OPEN_READ_POLICY, ChannelReadPolicy
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.discord._client import (
     _fetch_known_channels,  # pyright: ignore[reportPrivateUsage]
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
@@ -44,6 +45,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.core.permissions import any_readers_limited
 from fastmcp.exceptions import ToolError
@@ -286,6 +288,7 @@ async def _get_message_impl(  # pyright: ignore[reportUnusedFunction]
                 str(channel.id),
                 str(channel.parent_id),
                 caller_checked=_history_allowed(channel, member),
+                public_thread=is_public_thread(channel),
             )
         else:
             _check_view_permission(channel, member)
@@ -405,6 +408,7 @@ async def _read_thread_impl(  # pyright: ignore[reportUnusedFunction]
             str(channel.id),
             str(channel.parent_id),
             caller_checked=_history_allowed(channel, member),
+            public_thread=is_public_thread(channel),
         )
 
         _check_history_permission(channel, member)
@@ -443,7 +447,7 @@ async def _list_threads_impl(  # pyright: ignore[reportUnusedFunction]
 
     Merges active threads (filtered by parent_id) with archived public threads.
     Private threads (type 12) are included only if the caller passes the
-    membership rule; silently omitted otherwise.
+    membership rule. If Discord cannot verify membership, ask the caller to retry.
     """
     _require_discord_identity(auth)
     guild_id = _require_guild_id(auth)
@@ -476,15 +480,27 @@ async def _list_threads_impl(  # pyright: ignore[reportUnusedFunction]
             if t.type is discord.ChannelType.private_thread:
                 try:
                     await _check_thread_view(c, t, member, _require_discord_identity(auth))
+                except ToolFailedForNow:
+                    raise
                 except ToolError:
                     continue  # silently omit (no existence leak)
             # A thread sealed on its own keeps even its name from outside turns.
-            if read_policy.allows(str(t.id), str(parent.id), caller_checked=history):
+            if read_policy.allows(
+                str(t.id),
+                str(parent.id),
+                caller_checked=history,
+                public_thread=is_public_thread(t),
+            ):
                 result.append(_to_thread_row(t))
 
         # Archived public threads (private=False is default)
         async for t in parent.archived_threads(limit=50):
-            if read_policy.allows(str(t.id), str(parent.id), caller_checked=history):
+            if read_policy.allows(
+                str(t.id),
+                str(parent.id),
+                caller_checked=history,
+                public_thread=is_public_thread(t),
+            ):
                 result.append(_to_thread_row(t))
 
         await read_policy.record_reach(runtime)
@@ -516,10 +532,17 @@ async def _list_visible_threads_impl(  # pyright: ignore[reportUnusedFunction]
             if t.type is discord.ChannelType.private_thread:
                 try:
                     await _check_thread_view(c, t, member, _require_discord_identity(auth))
+                except ToolFailedForNow:
+                    raise
                 except ToolError:
                     continue  # silently omit (no existence leak)
             history = _history_allowed(parent, member)
-            if read_policy.allows(str(t.id), str(parent.id), caller_checked=history):
+            if read_policy.allows(
+                str(t.id),
+                str(parent.id),
+                caller_checked=history,
+                public_thread=is_public_thread(t),
+            ):
                 result.append(_to_thread_row(t))
         # Archived public threads, as `_list_threads_impl` adds them under one parent: a
         # name must be judged against these too, or a channel could win a shared name.
@@ -531,7 +554,12 @@ async def _list_visible_threads_impl(  # pyright: ignore[reportUnusedFunction]
                 continue
             history = _history_allowed(parent, member)
             async for t in parent.archived_threads(limit=50):
-                if read_policy.allows(str(t.id), str(parent.id), caller_checked=history):
+                if read_policy.allows(
+                    str(t.id),
+                    str(parent.id),
+                    caller_checked=history,
+                    public_thread=is_public_thread(t),
+                ):
                     result.append(_to_thread_row(t))
         return result
 

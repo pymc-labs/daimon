@@ -1,12 +1,12 @@
 import {
-  AtSign, Bot, CircleCheck, CircleDashed, CircleHelp, CircleMinus, CircleSlash, CircleX, Clock, Code, Flag, Hand, Hourglass, LoaderCircle, RefreshCw, Repeat, Send, Shuffle, Split, TimerOff, UserCheck, Webhook,
+  AtSign, Bot, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleMinus, CircleSlash, CircleX, Clock, Code, Flag, Hand, Hourglass, LoaderCircle, RefreshCw, Repeat, Send, Shuffle, Split, TimerOff, UserCheck, Webhook,
   Minus, Pencil, Plus, Workflow as WorkflowIcon, Wrench, Zap, type LucideIcon,
 } from "lucide-react"
 
 import { absolute } from "@/lib/format"
 import { finishDeliver } from "./spec"
 import type { Effect } from "./review"
-import type { Catalog, GrantKind, Kind, Node, RunStatus, Spec, StepStatus, Trigger, TriggerKind } from "./types"
+import type { Catalog, GrantKind, Kind, Node, RunStatus, Spec, StepAnswer, StepStatus, Trigger, TriggerKind } from "./types"
 
 /** Each step kind: its icon, name and color (a strip on the card, the icon tint). */
 export const KIND: Record<Kind, { icon: LucideIcon; label: string; strip: string; text: string }> = {
@@ -67,6 +67,15 @@ export const STEP: Record<StepStatus, { icon: LucideIcon; label: string; cls: st
   unknown: { icon: CircleHelp, label: "Unknown", cls: "text-destructive" },
 }
 
+/** An item that succeeded by its ask's answer: not a green check unless it was approved. */
+export const ANSWER: Record<StepAnswer["kind"], { icon: LucideIcon; cls: string }> = {
+  approved: { icon: CircleCheck, cls: "text-success" },
+  declined: { icon: CircleX, cls: "text-destructive" },
+  timed_out: { icon: Clock, cls: "text-warning" },
+  chose: { icon: CircleDot, cls: "text-link" },
+  answered: { icon: CircleDot, cls: "text-link" },
+}
+
 /** An approver as the person sees it: a name, a role, or who the ask reaches. */
 export function approverLabel(a: string, catalog?: Catalog) {
   if (a === "thread") return "Anyone in the thread"
@@ -93,7 +102,12 @@ export function factsOf(n: Node, spec: Spec, catalog?: Catalog): string[] {
     case "approval": return [[n.approvers ?? []].flat().map((p) => approverLabel(p, catalog)).join(", ")]
     case "branch": return [`${n.cases?.length ?? 0} ${n.cases?.length === 1 ? "case" : "cases"}`, ...(n.else ? ["else"] : [])]
     case "wait": return [n.event ? `Until ${n.event.source}` : n.until ? "Until a time" : `For ${n.for ?? "?"}`]
-    case "for_each": return [`${n.concurrency ?? 1} at a time`]
+    case "for_each": {
+      // An ask per item says so, and how long each person has to answer.
+      const d = n.do, after = typeof d?.timeout === "string" ? d.timeout : d?.timeout?.after
+      if (d?.kind !== "approval") return [...(d ? [`${kindLabel(d)} per item`] : []), `${n.concurrency ?? 1} at a time`]
+      return [`${kindLabel(d)} per item`, ...(after ? [`Within ${after}`] : [])]
+    }
     case "transform": { const k = Object.keys(n.set ?? {}).length; return [`${k} ${k === 1 ? "field" : "fields"}`] }
     case "code": return ["Python", `Network ${n.network ?? "off"}`]
     case "workflow": return [n.workflow || "No workflow"]
@@ -113,6 +127,7 @@ export function factsOf(n: Node, spec: Spec, catalog?: Catalog): string[] {
 export const GRANT: Record<GrantKind, string> = {
   unattended_write: "Writes without approval", builtins: "Built-in tools", code_network: "Code with network", unverified_webhook: "Unverified webhook",
   budget_over_default: "Budget over default", untrusted_waiver: "Untrusted input waiver", scoped_write: "Writes within limits",
+  sealed: "Sealed runs",
 }
 export const EFFECT: Record<Effect, { icon: typeof Plus; cls: string; label: string }> = {
   added: { icon: Plus, cls: "text-success", label: "Added" }, changed: { icon: Pencil, cls: "text-muted-foreground", label: "Changed" }, removed: { icon: Minus, cls: "text-destructive", label: "Removed" },

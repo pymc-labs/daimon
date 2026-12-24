@@ -55,7 +55,7 @@ def _finish_creation(channel_id: int, task: asyncio.Task[discord.Webhook | None]
             )
 
 
-def _retry_after(exc: discord.HTTPException) -> float:
+def discord_retry_after(exc: discord.HTTPException) -> float:
     value: object = getattr(exc, "retry_after", None)
     if value is None:
         headers: object = getattr(exc.response, "headers", None)
@@ -347,7 +347,7 @@ class DiscordPostTransport:
                         hook = await parent.create_webhook(name=DISCORD_AGENT_WEBHOOK_NAME)
                     except discord.HTTPException as exc:
                         if exc.status == 429:
-                            retry_after = _retry_after(exc)
+                            retry_after = discord_retry_after(exc)
                             _unavailable_until[parent.id] = time.monotonic() + retry_after
                             _permission_backoff.discard(parent.id)
                             _log.warning(
@@ -590,4 +590,9 @@ def _replacement_send_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         send_kwargs.pop("view", None)
     if send_kwargs.get("embed") is None:
         send_kwargs.pop("embed", None)
+    # An edit clears content and embeds (`card.card_edit`); a new card sends neither.
+    if send_kwargs.get("embeds") == []:
+        send_kwargs.pop("embeds")
+    if "content" in send_kwargs and send_kwargs["content"] is None:
+        send_kwargs.pop("content")
     return send_kwargs

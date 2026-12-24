@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import cast
+import base64
+import hashlib
+from typing import TYPE_CHECKING, cast
+from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from mux.contracts.actions import UserMessage
 from mux.contracts.config import ConfigRevision
@@ -22,20 +25,30 @@ from mux.contracts.resources import (
     UpdateOperation,
     UpdatePlan,
 )
+from mux.drivers.selfhosted import wire
 from mux.drivers.selfhosted.context import Context
 from mux.drivers.selfhosted.transport import sandbox_id
-from mux.errors import ContinuityLost, MigrationUnsupported, OperationConflict, ScopeViolation
+from mux.errors import (
+    ContinuityLost,
+    MigrationUnsupported,
+    OperationConflict,
+    ProviderError,
+    ScopeViolation,
+)
 from mux.state.operations import request_digest
+
+if TYPE_CHECKING:
+    from mux.drivers.selfhosted.events import SelfHostedEvents
 
 
 class SelfHostedSessions:
     def __init__(self, context: Context) -> None:
         self._c = context
         self._creates: dict[tuple[str, str, str, str], tuple[str, Session]] = {}
+        # Archives this driver exported, by digest, until a restore takes them.
+        self._exported: dict[str, wire.WorkspaceArchive] = {}
         # Set by the driver after both ports have been constructed.
-        from mux.contracts.ports import Events
-
-        self.events: Events | None = None
+        self.events: SelfHostedEvents | None = None
 
     async def spec(self, scope: Scope, ref: ResourceRef) -> SessionSpec:
         binding = self._c.binding(scope, ref)
@@ -287,11 +300,59 @@ class SelfHostedSessions:
         self._c.binding(scope, ref)
         raise self._c.unsupported("session_delete")
 
+    @staticmethod
+    def _workspace_path(ref: ResourceRef) -> str:
+        return f"/v0/sessions/{quote(ref.id, safe='')}/workspace"
+
+    def _events(self) -> SelfHostedEvents:
+        if self.events is None:
+            raise RuntimeError("events port is not connected")
+        return self.events
+
+    async def _archive(self, ref: ResourceRef) -> wire.WorkspaceArchive:
+        """The session's working files, on a harness that lists them."""
+        events = self._events()
+        if "workspace" not in await events.capabilities(ref):
+            raise self._c.unsupported("workspace_export_import")
+        raw = await self._c.transport.request(
+            "GET",
+            self._workspace_path(ref),
+            session_id=ref.id,
+            after_seq=await events.cursor(ref),
+        )
+        try:
+            archive = wire.WorkspaceArchive.model_validate(raw)
+            data = base64.b64decode(archive.content_b64, validate=True)
+        except (ValidationError, ValueError):
+            raise ProviderError(
+                "upstream", retryable=False, native_code="malformed_workspace"
+            ) from None
+        if hashlib.sha256(data).hexdigest() != archive.sha256:
+            raise ProviderError("upstream", retryable=False, native_code="malformed_workspace")
+        return archive
+
     async def export(
         self, scope: Scope, ref: ResourceRef, *, requested: ExportRequirements, key: str
     ) -> SessionExport:
-        self._c.binding(scope, ref)
-        raise self._c.unsupported("workspace_export_import")
+        """Working files only, read while no turn runs: Daimon carries the transcript."""
+        binding = self._c.binding(scope, ref)
+        archive = await self._archive(ref)
+        more = archive.left_out_count - len(archive.left_out)
+        self._exported[archive.sha256] = archive
+        return SessionExport(
+            source=ref,
+            config_revision=binding.config_revision,
+            journal_cursor=str(await self._events().cursor(ref)),
+            manifest_digest=archive.sha256,
+            included=frozenset({"workspace"}),
+            excluded=requested.include - {"workspace"},
+            consistency="quiescent",
+            losses=(
+                "runtime",
+                *(f"left_out:{path}" for path in archive.left_out),
+                *((f"left_out_more:{more}",) if more > 0 else ()),
+            ),
+        )
 
     async def restore(
         self,
@@ -302,8 +363,30 @@ class SelfHostedSessions:
         accept_losses: frozenset[str],
         key: str,
     ) -> RestoreReceipt:
+        """A new session under `key` holding the export's files, read again from its source
+        unless this driver exported them."""
         self._c.check(scope, export.source, "session")
-        raise self._c.unsupported("workspace_export_import")
+        if unaccepted := set(export.losses) - accept_losses:
+            raise ContinuityLost(export.source.id, tuple(sorted(unaccepted)))
+        archive = self._exported.pop(export.manifest_digest, None)
+        archive = archive or await self._archive(export.source)
+        if archive.sha256 != export.manifest_digest:
+            raise ContinuityLost(export.source.id, ("working files changed since export",))
+        session = await self.create(scope, target, key=key)
+        restore = wire.WorkspaceRestore(content_b64=archive.content_b64, sha256=archive.sha256)
+        try:
+            await self._c.transport.request(
+                "POST",
+                self._workspace_path(session.ref),
+                body=restore.model_dump(mode="json"),
+                session_id=session.ref.id,
+                after_seq=0,  # a new session has no events yet
+            )
+        except ProviderError as exc:
+            # The session is named by `key`, so a retry finds it already holding the files.
+            if exc.native_error_code != "session_used":
+                raise
+        return RestoreReceipt(operation_id=key, session=session.ref, accepted_losses=export.losses)
 
     async def migrate(
         self, scope: Scope, ref: ResourceRef, target: ConfigRevision, *, expected: int, key: str

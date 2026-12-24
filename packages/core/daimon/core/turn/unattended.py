@@ -52,7 +52,7 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
     tenant_relay_catalogues,
 )
-from daimon.core.membership_subject import resolve_subject
+from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.mux_backend import resource_scope
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.tool_safety import (
@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.authz import AgentRef, Subject
     from daimon.core.membership import MembershipResolver
+    from daimon.core.routine_approval import ApprovalCheck
     from daimon.core.routine_sandbox import RoutineSandbox
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.turn.admission import Admission
@@ -94,31 +95,31 @@ if TYPE_CHECKING:
 
 
 def is_provider_turn(admission: Admission) -> bool:
-    """A turn on another model provider (not Managed Agents, not the selfhosted loop)."""
+    """A turn on another model provider than Managed Agents: OpenAI, Gemini or a
+    self-hosted harness."""
     from mux.profiles import MANAGED_AGENTS
-    from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 
     revision = admission.backend_revision
-    return revision is not None and revision.profile not in (
-        MANAGED_AGENTS.profile_id,
-        SELFHOSTED_LOOP.profile_id,
-    )
+    return revision is not None and revision.profile != MANAGED_AGENTS.profile_id
 
 
 @asynccontextmanager
-async def unattended_provider_origin(
+async def provider_origin(
     sessionmaker: async_sessionmaker[AsyncSession],
     admission: Admission,
     *,
     tenant_id: uuid.UUID,
     platform: str,
     thread_id: str,
+    attended: bool,
 ) -> AsyncIterator[TurnOriginRow]:
-    """An `attended=False` origin for a provider turn nobody watches, for its lifetime.
+    """An origin for a provider turn its caller registered none for, for its lifetime.
 
-    The MCP server judges each gated call by its origin (`origin.attended`), so
-    the call reaches the unattended verdict at once. Managed Agents turns keep
-    no origin: their session gate already decides.
+    The MCP server judges each gated call by its origin (`origin.attended`), so a
+    turn nobody watches reaches the unattended verdict at once, and a sealed or
+    read-only turn's credential binds to it. A turn with no origin channel (a wizard's
+    submit) is placed at its thread, as a private chat is, never at the channel it is
+    charged to. Managed Agents turns keep no origin: their session gate already decides.
     """
     from daimon.core.stores.domain import Role
     from daimon.core.turn_origin import turn_origin
@@ -128,14 +129,14 @@ async def unattended_provider_origin(
         tenant_id=tenant_id,
         account_id=admission.account_id,
         platform=platform,
-        parent_channel_id=admission.origin_channel_id or admission.budget_channel_id or thread_id,
+        parent_channel_id=admission.origin_channel_id or thread_id,
         thread_id=thread_id,
         responder_ma_agent_id=admission.agent.id,
         responder_name=admission.config.agent_name or admission.agent.name,
         role=Role.USER,
         sender_foreign=admission.hold is not None,
         shared_channel=admission.shared_channel,
-        attended=False,
+        attended=attended,
     ) as origin:
         yield origin
 
@@ -151,13 +152,30 @@ def without_builtins(spec: AgentSpec) -> AgentSpec:
 SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
 
 
-def require_explicit_execution(profile_id: str, *, sandbox: bool) -> None:
-    """Refuse a provider whose hosted shell is implicit (OpenAI) unless built-ins are granted.
+def shell_always_on(profile_id: str) -> bool:
+    """A provider whose hosted shell runs whatever the agent lists (OpenAI).
 
-    Its empty agent.tools readback does not prove execution is off. Preflight reads the same
-    rule, so a workflow step is refused before its run starts.
+    Its empty agent.tools readback does not prove execution is off. A self-hosted
+    harness has the same readback, but the host denies its built-ins on each request
+    nobody waits on (`ConfiguredTransport`), so a turn there runs without them.
     """
-    if get_profile(profile_id).implicit_execution and not sandbox:
+    from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
+
+    return get_profile(profile_id).implicit_execution and profile_id != SELFHOSTED_LOOP.profile_id
+
+
+def runs_scope_timers(profile_id: str) -> bool:
+    """Whether a DM or channel timer can fire on `profile_id`: any provider whose shell can be
+    left out of a turn nobody waits on (Managed Agents, Gemini, a self-hosted harness)."""
+    return not shell_always_on(profile_id)
+
+
+def require_explicit_execution(profile_id: str, *, sandbox: bool) -> None:
+    """Refuse a provider whose shell is always on (`shell_always_on`) unless built-ins
+    are granted. Preflight reads the same rule, so a workflow step is refused before its
+    run starts.
+    """
+    if shell_always_on(profile_id) and not sandbox:
         raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
 
 
@@ -258,6 +276,9 @@ def owner_principal_check(
                 user_id=owner_user_id,
                 require_fresh=True,
             )
+            refusal = membership_refusal(subject)
+            if refusal == "membership_unavailable":
+                raise AdmissionDenied(reason=refusal)
             held = (now, subject)
         ok = holds_agent_roles(policy, agent.names, held[1])
         if not ok:
@@ -383,6 +404,7 @@ def unattended_posture(
     relay_token: RelayToken | None = None,
     step_tools: StepTools | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approval: ApprovalCheck | None = None,
 ) -> PolicyApproval:
     """How an unattended turn on `session` answers its pauses.
 
@@ -397,6 +419,7 @@ def unattended_posture(
     can be opted in. `owner_tools` are protected tools whose owner a verified rule counts
     as present (`compute_sessions.agent_chat_owner`); every deny and ask still decides
     them, and the session keeps asking on each, so this posture sees every call.
+    `routine_approval` is a routine fire's approved writes (`daimon.core.routine_approval`).
     """
     posture = PolicyApproval(
         decide=unattended_decider(
@@ -417,6 +440,7 @@ def unattended_posture(
             else None,
             daimon_rules=True,
             owner_tools=owner_tools,
+            routine_approval=routine_approval,
             annotations_for=annotations_for
             or session_annotations(
                 policy,

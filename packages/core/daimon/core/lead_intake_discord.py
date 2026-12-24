@@ -30,7 +30,9 @@ from daimon.core.channel_visibility import (
     send_refusal,
 )
 from daimon.core.discord_membership import discord_get
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake_access import WRITE_FACTS_UNKNOWN, NativeChannel
+from daimon.core.lead_intake_service import FailedForNow
 
 #: Text and announcement channels; forum and media channels; public, private and
 #: announcement threads.
@@ -69,11 +71,15 @@ class RestNativeLeadPermissions:
                 self._seen[channel_id] = None
         return self._seen[channel_id]
 
-    async def _get(self, path: str) -> _Json | None:
+    async def _get(self, path: str, *, membership: bool = False) -> _Json | None:
         """A Discord object, or None when it is missing or Daimon may not see it."""
         response = await discord_get(self.client, path)
-        if response.status_code in (403, 404):
+        if response.status_code == 403 or (not membership and response.status_code == 404):
             return None
+        if membership and response.is_error:
+            if classify_discord_member_404(response.status_code, response.content) == "not_member":
+                return None
+            raise FailedForNow("membership_unavailable")
         response.raise_for_status()
         body: object = response.json()
         return cast(_Json, body) if isinstance(body, dict) else None
@@ -84,10 +90,14 @@ class RestNativeLeadPermissions:
         if self._unreadable:
             raise _Unreadable
         if self._member is None:
-            member = await self._get(f"guilds/{self.guild_id}/members/{self.user_id}")
-            guild = await self._get(f"guilds/{self.guild_id}")
+            member = await self._get(
+                f"guilds/{self.guild_id}/members/{self.user_id}", membership=True
+            )
+            guild = await self._get(f"guilds/{self.guild_id}", membership=True)
             roles = await discord_get(self.client, f"guilds/{self.guild_id}/roles")
-            if roles.status_code in (403, 404) or member is None or guild is None:
+            if roles.is_error and roles.status_code != 403:
+                raise FailedForNow("membership_unavailable")
+            if roles.status_code == 403 or member is None or guild is None:
                 self._unreadable = True  # not a member now, or the server's roles are closed
                 raise _Unreadable
             roles.raise_for_status()
@@ -147,11 +157,24 @@ class RestNativeLeadPermissions:
                 if joined is None:
                     path = f"channels/{channel_id}/thread-members/{self.user_id}"
                     response = await discord_get(self.client, path)
-                    if response.status_code == 403:
-                        raise _Unreadable  # Daimon may not list the thread: as the chat path
-                    if response.status_code != 404:
-                        response.raise_for_status()
-                    joined = response.status_code != 404
+                    if (
+                        classify_discord_member_404(response.status_code, response.content)
+                        == "not_member"
+                    ):
+                        joined = False
+                    else:
+                        if response.status_code == 403:
+                            raise _Unreadable
+                        if response.status_code == 404:
+                            try:
+                                error: object = response.json()
+                            except ValueError:
+                                error = None
+                            if isinstance(error, dict) and cast(_Json, error).get("code") == 10003:
+                                raise _Unreadable  # The thread is gone.
+                        if not response.is_success:
+                            raise FailedForNow("membership_unavailable")
+                        joined = True
                 return joined
 
             manages = admin or bool(bits & DISCORD_MANAGE_THREADS)

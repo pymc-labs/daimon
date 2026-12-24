@@ -20,6 +20,7 @@ OperatorScope = Literal[
     "promo:redeem",
     "promo:create",
     "issues:read",
+    "artifacts:data",
     "away:write",
     "token:renew",
 ]
@@ -29,6 +30,8 @@ archives the agent copied for an isolated channel as it closes;
 ``promo:redeem`` redeems a promo code for the tenant; ``promo:create`` issues,
 lists and revokes promo codes for the whole deployment, so only the CLI mints it;
 ``issues:read`` reads the workspace's overview and its failures and warnings;
+``artifacts:data`` lists pages and reads and writes their data as the minting admin,
+never publishing, downloading source, deleting or transferring one;
 ``away:write`` replaces the away statuses a feed pushes for the workspace;
 ``token:renew`` lets the token swap itself for a fresh one near its expiry, and is
 never held together with a deployment scope."""

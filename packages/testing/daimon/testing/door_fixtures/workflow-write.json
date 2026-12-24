@@ -1,0 +1,91 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "05fClebPDAJ_HHERBeb_ui-1tQl0TBbLaajWHDZ4miY",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-051",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"entry\":\"run\",\"kind\":\"unattended\",\"person\":null},\"operation\":{\"by\":\"routine\",\"kind\":\"gate_off\",\"op\":\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "arguments": {
+      "table": "launches",
+      "values": [
+        {
+          "column": "Name",
+          "new": "Beta"
+        }
+      ]
+    },
+    "outcome": "ran",
+    "reading": {
+      "caller": {
+        "attended": false,
+        "entry": "run",
+        "kind": "unattended",
+        "person": null
+      },
+      "operation": {
+        "by": "routine",
+        "kind": "gate_off",
+        "op": "v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI"
+      },
+      "place": {
+        "all_readers_internal": false,
+        "history": {
+          "closed_threads": [],
+          "open_threads": [],
+          "rooms": [
+            "chat:workspace-1:room-1"
+          ],
+          "unlisted_threads": "closed"
+        },
+        "kind": "space",
+        "outcome": "placed",
+        "own": null,
+        "policy_rev": 7,
+        "private_coverage": null,
+        "reader_emails": null,
+        "room": "room-1",
+        "spaces": [
+          {
+            "name": "alpha",
+            "settings": {
+              "folders": [
+                "folder-a"
+              ]
+            },
+            "standing": "member"
+          }
+        ],
+        "thread": null
+      },
+      "server": "acme-records"
+    },
+    "signed_arguments": "{\"table\":\"launches\",\"values\":[{\"column\":\"Name\",\"new\":\"Beta\"}]}",
+    "tool": "records_add",
+    "tools_run": 1
+  },
+  "issuer": "daimon-examples",
+  "name": "workflow-write",
+  "needs_a_person": [
+    "records_share"
+  ],
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_add\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"entry\\\":\\\"run\\\",\\\"kind\\\":\\\"unattended\\\",\\\"person\\\":null},\\\"operation\\\":{\\\"by\\\":\\\"routine\\\",\\\"kind\\\":\\\"gate_off\\\",\\\"op\\\":\\\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"values\\\":[{\\\"column\\\":\\\"Name\\\",\\\"new\\\":\\\"Beta\\\"}]}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiMDVmQ2xlYlBEQUpfSEhFUkJlYl91aS0xdFFsMFRCYkxhYWpXSERaNG1pWSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA1MSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.3cVvJNQ6l0-FIlCnynOTQ4xfoZrs9Eh2F_i7jeyRkFUzbfTWvkP_MIrUVLQAprbelFGPezRNXSFD-rrUFLgfDA",
+  "verify_at": 1797206401,
+  "why": "a workflow action's write, as a routine's: naming nobody",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add",
+    "records_share"
+  ]
+}

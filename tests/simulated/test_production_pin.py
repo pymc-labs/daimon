@@ -22,7 +22,7 @@ async def test_a_turn_with_channel_and_agent_backends_off(
         w.script.add(Turn("Found the launch notes.", tool, input_tokens=1500, output_tokens=90))
 
         shown = await d.say("find the launch notes")
-        assert shown[0].startswith("\nThinking"), f"the turn shows progress first: {shown}"
+        assert shown[0].startswith("**Thinking**"), f"the turn shows progress first: {shown}"
         assert "Found the launch notes." in answer_of(shown), f"the reply is posted: {shown}"
         metered, billed = await metering(w, d.tenant_id, "anthropic")
         assert metered == billed, f"a turn is metered as it ends: {metered} != {billed}"

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import discord
+import pytest
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.core.config import ThreadNamingSettings
 from daimon.core.ma_resolver import new_resolver_cache
@@ -239,3 +242,58 @@ async def test_a_thread_another_bot_opened_is_found_and_a_failed_lookup_is_logge
         ("discord.thread_lookup_failed", 502, None),
         ("discord.thread_lookup_failed", None, "ClientConnectionError"),
     ], "a missing thread stays quiet; a failure to reach Discord is logged"
+
+
+@pytest.mark.parametrize(
+    ("change", "original"),
+    [
+        ({}, True),
+        ("thread-opened", True),
+        ("link-preview", True),
+        ({"content": "Another question"}, False),
+        ({"content": None}, False),
+        ({"edited_timestamp": "2026-12-23T00:00:00+00:00"}, False),
+        ({"edited_timestamp": "absent"}, False),
+        ({"attachments": []}, False),
+        ({"attachments": None}, False),
+        ({"attachments": [{}]}, False),
+        ({"attachments": [{"id": "9"}]}, False),
+    ],
+    ids=[
+        "repeated",
+        "thread-opened",
+        "link-preview",
+        "new-text",
+        "no-text",
+        "edited",
+        "no-edit-time",
+        "file-removed",
+        "no-file-list",
+        "no-file-id",
+        "file-replaced",
+    ],
+)
+async def test_only_an_update_that_repeats_the_message_keeps_it_original(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    change: dict[str, Any] | str,
+    original: bool,
+) -> None:
+    bot = _bot(db_session_factory)
+    if isinstance(change, str):
+        fixture = Path(__file__).with_name("fixtures") / "message-updates.json"
+        data: dict[str, Any] = json.loads(fixture.read_text())["updates"][change]["d"]
+        before_content = data["content"]
+        before_attachments: list[SimpleNamespace] = []
+    else:
+        before_content = "A question"
+        before_attachments = [SimpleNamespace(id=8)]
+        data = {"content": before_content, "edited_timestamp": None, "attachments": [{"id": "8"}]}
+        data |= change
+    bot._unedited[5] = MagicMock(
+        spec=discord.Message, content=before_content, attachments=before_attachments
+    )
+    if data["edited_timestamp"] == "absent":
+        del data["edited_timestamp"]
+    payload = MagicMock(spec=discord.RawMessageUpdateEvent, message_id=5, data=data)
+    bot._forget_if_edited(payload)
+    assert (5 in bot._unedited) is original

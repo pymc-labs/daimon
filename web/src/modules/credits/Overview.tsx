@@ -19,10 +19,10 @@ function OverviewBody({ data }: { data: Overview }) {
     <div className="mx-auto max-w-[1040px]">
       <StatStrip stats={[
         { label: "Balance", value: <Money usd={data.balance_usd} /> },
-        { label: "Spent, last 30 days", value: <Money usd={data.spent_usd} /> },
+        { label: "Spent, last 30 days", value: <Money usd={data.spent_usd} estimated={data.spent_estimated} /> },
         { label: "Replies, last 30 days", value: data.turns.toLocaleString("en") },
-        { label: `Spent in ${month}`, value: <Money usd={data.spent_month_usd} /> },
-        { label: "Projected month", value: <Money usd={data.projected_month_usd} /> },
+        { label: `Spent in ${month}`, value: <Money usd={data.spent_month_usd} estimated={data.month_estimated} /> },
+        { label: "Projected month", value: <Money usd={data.projected_month_usd} estimated={data.month_estimated} /> },
         { label: "Funding", value: data.funding === "prepaid" ? "Prepaid" : "Paid by the operator" },
       ]} />
       <Section title="Daily spend" aside="Last 30 days">
@@ -67,7 +67,7 @@ function DailyChart({ data }: { data: Overview["daily"] }) {
             content={({ active, payload }) => active && payload?.[0] ? (
               <div className="rounded-md border bg-popover px-2.5 py-1.5 text-xs shadow-md">
                 <div className="text-muted-foreground">{payload[0].payload.label}</div>
-                <div className="font-medium tabular">{usd(payload[0].value as number)}</div>
+                <div className="font-medium tabular">{usd(payload[0].value as number, payload[0].payload.estimated)}</div>
               </div>
             ) : null}
           />

@@ -40,6 +40,10 @@ from daimon.adapters.mcp.tools.agent_chat import (
     _start_turn_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.after_company_data import (
+    AFTER_COMPANY_DATA_ALLOWLIST,
+    AFTER_COMPANY_DATA_REFUSAL,
+)
 from daimon.core.authz import Subject
 from daimon.core.config import McpSettings
 from daimon.core.defaults.metadata import (
@@ -66,6 +70,7 @@ from daimon.core.turn.io import TurnEvent
 from daimon.testing import ma_agent, ma_environment, with_coordinator, with_hidden_capability
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma import MARouter
+from daimon.testing.settings_mock import bare_settings
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
@@ -433,15 +438,13 @@ def _runtime(
     *,
     public_url: str | None = None,
 ) -> McpRuntime:
-    settings = MagicMock()
+    settings = bare_settings()
     settings.tool_safety = policy
-    settings.mcp = McpSettings(public_url=public_url, jwt_secret=None)
-    settings.features = {}
-    settings.github.fallback_pat = None
+    settings.mcp = McpSettings(public_url=public_url)
     return McpRuntime(
         session_factory=factory,
         client=build_fake_anthropic(fake.router().dispatch),  # type: ignore[arg-type]
-        settings=settings,  # type: ignore[arg-type]
+        settings=settings,
         deployment_default=DeploymentDefault(environment_name="production"),
     )
 
@@ -2398,3 +2401,81 @@ def test_every_surface_that_starts_turns_waits_for_them_the_same_way() -> None:
         for claim, test in AWAIT_TURN_CLAIMS.items():
             assert claim in doc, f"{module}: await_turn no longer says {claim!r}"
             assert callable(globals().get(test)), f"{claim!r} has no test named {test}"
+
+
+# --- after the conversation has read company data -----------------------------
+
+
+_WRITES_ALLOWED = ToolSafetyPolicy(enabled=True, unattended_writes=("*",))
+_POST = ("daimon-mcp", "send_message", {"channel_id": "C1", "content": "x"})
+
+
+async def _read_company_data(factory: async_sessionmaker[AsyncSession]) -> None:
+    await _record(factory, "sevt_earlier")
+    async with factory.begin() as db:
+        assert await session_settle_state.mark_company_data_read(db, managed_session_id=_SESSION)
+
+
+def _sink(name: str) -> Call:
+    return ("daimon-mcp", name, {})
+
+
+@pytest.mark.parametrize("read", [False, True], ids=["never-read", "after-a-read"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        _POST,
+        _sink("create_thread"),
+        _sink("send_direct_message"),
+        _sink("artifact_db_write"),
+        _sink("create_routine"),
+        _sink("create_workflow"),
+        _sink("save_agent_skill_files"),
+        _sink("memory_create"),
+        _sink("web_fetch"),
+        _sink("start_turn"),
+        _sink("a_tool_added_later"),
+        ("daimon-mcp", "call_tool", {"name": "send_message", "arguments": {}}),
+        ("linear", "create_issue", {}),
+        ("linear", "get_issue", {"id": "the answer"}),
+    ],
+    ids=lambda call: f"{call[0]}-{call[2].get('name') or call[1]}",
+)
+async def test_after_a_company_data_read_nothing_leaves_the_conversation(
+    call: Call, read: bool, factory: async_sessionmaker[AsyncSession]
+) -> None:
+    if read:
+        await _read_company_data(factory)
+    fake = FakeSession(script=[[call]]).with_daimon()
+    runtime = _runtime(fake, factory, _WRITES_ALLOWED, public_url=_PUBLIC)
+    await _continue_turn_impl(runtime, _auth(), _SESSION, "hi")
+    await _settle(runtime)
+    assert [c["result"] for c in fake.confirmations] == ["deny" if read else "allow"]
+    if read:
+        assert fake.confirmations[0]["deny_message"] == AFTER_COMPANY_DATA_REFUSAL
+
+
+async def test_after_a_company_data_read_the_listed_reads_still_run(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _read_company_data(factory)
+    names = sorted(AFTER_COMPANY_DATA_ALLOWLIST)
+    proxied: Call = ("daimon-mcp", "call_tool", {"name": "read_company_data", "arguments": {}})
+    fake = FakeSession(script=[[*(_sink(name) for name in names), proxied]]).with_daimon()
+    runtime = _runtime(fake, factory, _WRITES_ALLOWED, public_url=_PUBLIC)
+    await _continue_turn_impl(runtime, _auth(), _SESSION, "hi")
+    await _settle(runtime)
+    assert [c["result"] for c in fake.confirmations] == ["allow"] * (len(names) + 1)
+
+
+async def test_the_refusal_outlives_later_messages_and_a_restart(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _read_company_data(factory)
+    fake = FakeSession(script=[[_POST]]).with_daimon()
+    for _ in range(2):
+        runtime = _runtime(fake, factory, _DISABLED, public_url=_PUBLIC)
+        await _continue_turn_impl(runtime, _auth(), _SESSION, "now post it")
+        await _settle(runtime)
+        _restart()
+    assert [c["result"] for c in fake.confirmations] == ["deny", "deny"]

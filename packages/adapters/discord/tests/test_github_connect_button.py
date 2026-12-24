@@ -9,6 +9,7 @@ import discord
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.discord import github_connect_button as button_module
+from daimon.core.discord_card import component_text
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.testing.shared_helpers import Sessions as _Sessions
 from pydantic import SecretStr
@@ -91,8 +92,17 @@ async def test_another_member_is_told_who_to_ask_and_gets_no_link(
     audit.assert_not_awaited()
     interaction.guild.fetch_member.assert_not_awaited()
     kwargs = interaction.followup.send.await_args.kwargs
-    assert kwargs["embed"].description == "Ask <@456> or an owner of ResearchBot."
-    assert kwargs["ephemeral"] is True and "view" not in kwargs
+    assert (
+        "\n".join(component_text(kwargs["view"].to_components()))
+        == "Ask <@456> or an owner of ResearchBot."
+    )
+    assert kwargs["ephemeral"] is True and "embed" not in kwargs
+
+
+def _link(view: discord.ui.LayoutView) -> str | None:
+    """The URL of the card's one link button."""
+    button = next(c for c in view.walk_children() if isinstance(c, discord.ui.Button))
+    return button.url
 
 
 @pytest.mark.asyncio
@@ -108,7 +118,7 @@ async def test_an_owner_of_the_agent_is_shown_the_link_and_the_click_is_audited(
     assert owner_check.await_args.kwargs["caller"].platform_user_id == "999"
     assert refusal.await_args.args[1].id == 456
     assert bind.await_args.kwargs["requester_platform_user_id"] == "456"
-    assert interaction.followup.send.await_args.kwargs["view"].children[0].url == (
+    assert _link(interaction.followup.send.await_args.kwargs["view"]) == (
         "https://mcp.test/oauth/github/connect/private-link-token"
     )
     event = audit.await_args.kwargs
@@ -130,7 +140,7 @@ async def test_a_live_admin_who_is_not_the_requester_is_shown_the_link(
     await button._reveal(interaction)  # pyright: ignore[reportPrivateUsage]
     bind.assert_awaited_once()
     owner_check.assert_not_awaited()
-    assert interaction.followup.send.await_args.kwargs["view"].children[0].url
+    assert _link(interaction.followup.send.await_args.kwargs["view"])
 
 
 @pytest.mark.asyncio
@@ -148,9 +158,9 @@ async def test_an_owner_clicking_after_the_requester_lost_the_agent_is_refused(
     await button._reveal(interaction)  # pyright: ignore[reportPrivateUsage]
     bind.assert_not_awaited()
     audit.assert_not_awaited()
-    assert interaction.followup.send.await_args.kwargs["embed"].description == (
-        "Ask whoever manages ResearchBot to add repos."
-    )
+    assert "\n".join(
+        component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+    ) == ("Ask whoever manages ResearchBot to add repos.")
 
 
 @pytest.mark.asyncio
@@ -204,11 +214,14 @@ async def test_requester_gets_ephemeral_link_and_click_sets_followup(
     assert kwargs["ephemeral"] is True
     assert interaction.followup.send.await_args.args == ()
     assert (
-        kwargs["embed"].description
-        == "Nothing is connected yet.\n\nTap the button and tick the repos for ResearchBot. They stay until you remove them."
+        "\n".join(component_text(kwargs["view"].to_components()))
+        == "### Connect GitHub\n-# Daimon\nNothing is connected yet.\n\nTap the button and tick the repos for ResearchBot. They stay until you remove them."
     )
-    assert kwargs["embed"].to_dict()["author"]["name"] == "Daimon"
-    assert kwargs["view"].children[0].url == (
-        "https://mcp.test/oauth/github/connect/private-link-token"
+    assert "embed" not in kwargs
+    assert _link(kwargs["view"]) == ("https://mcp.test/oauth/github/connect/private-link-token")
+    assert (
+        next(
+            c for c in kwargs["view"].walk_children() if isinstance(c, discord.ui.Button)
+        ).emoji.name
+        == "🔗"
     )
-    assert kwargs["view"].children[0].emoji.name == "🔗"

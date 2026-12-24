@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Self
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.config import Settings
 from daimon.core.document_versions import (
@@ -158,7 +158,7 @@ class VersionButton(
             await hand_back(interaction, uuid.UUID(self.tenant_id), uuid.UUID(self.row_id))
         except Exception as err:  # dynamic-item dispatch swallows anything raised here
             log.exception("discord.document_versions.press_failed", err_type=type(err).__name__)
-            await interaction.followup.send(embed=build_notice_embed(_FAILED), ephemeral=True)
+            await interaction.followup.send(view=notice_card(_FAILED), ephemeral=True)
 
 
 async def hand_back(
@@ -179,9 +179,7 @@ async def hand_back(
         async with runtime.sessionmaker() as session:
             found = await store.stored_version(session, tenant_id=tenant_id, row_id=row_id)
     if found is None or found.channel_id != str(interaction.channel_id) or found.content is None:
-        await interaction.followup.send(
-            embed=build_notice_embed(GONE, neutral=True), ephemeral=True
-        )
+        await interaction.followup.send(view=notice_card(GONE), ephemeral=True)
         return
     await interaction.followup.send(
         file=discord.File(io.BytesIO(found.content), filename=found.filename), ephemeral=True

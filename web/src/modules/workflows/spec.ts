@@ -138,16 +138,18 @@ export const finishDeliver = (n: Node) => (typeof n.deliver === "object" ? n.del
 export function outputFields(n: Node): Record<string, Field> {
   switch (n.kind) {
     case "agent": case "code": return typeof n.output === "object" ? n.output : {}
-    case "approval": return { route: { enum: Object.keys(n.routes ?? { approve: 1, reject: 1 }) }, text: { type: "string" }, values: { type: "object" }, files: { type: "array" }, by: { type: "string" }, via: { type: "string" }, ...(n.form ?? {}) }
+    case "approval": return { route: { enum: n.options ?? Object.keys(n.routes ?? { approve: 1, reject: 1 }) }, text: { type: "string" }, values: { type: "object" }, files: { type: "array" }, by: { type: "string" }, via: { type: "string" }, ...(n.form ?? {}) }
     case "transform": return Object.fromEntries(Object.keys(n.set ?? {}).map((k) => [k, {}]))
     default: return {}
   }
 }
 
 const UNTRUSTED_OUT: Kind[] = ["action", "wait"]
-/** An approval that takes data (a form, text) from someone who may not be an owner or editor: what it returns is untrusted input. */
-export const humanAnswer = (n: Node) =>
-  n.kind === "approval" && (Object.keys(n.form ?? {}).length > 0 || n.answer === "text" || n.answer === "form") && [n.approvers ?? []].flat().some((a) => a !== "owner" && a !== "editors")
+/** An approval (or a For each asking each item) that takes data (a form, text) from someone who may not be an owner or editor: what it returns is untrusted input. */
+export const humanAnswer = (node: Node): boolean => {
+  const n = node.kind === "for_each" && node.do ? node.do : node
+  return n.kind === "approval" && (Object.keys(n.form ?? {}).length > 0 || n.answer === "text" || n.answer === "form") && [n.approvers ?? []].flat().some((a) => a !== "owner" && a !== "editors")
+}
 const untrustedOut = (n?: Node) => !!n && (UNTRUSTED_OUT.includes(n.kind) || humanAnswer(n))
 // Any workflow can be run by hand with inputs of the runner's own, so its inputs are never trusted.
 const hasUntrustedTrigger = (_spec: Spec) => true
@@ -210,6 +212,12 @@ export function titleOf(id: string, n?: Node) {
   return n?.title || (id.charAt(0).toUpperCase() + id.slice(1)).replace(/_/g, " ")
 }
 
+// As `validate.py` and `spec.py`: a waiver's longest reason, answers an ask already means, non-approval items at once.
+const MAX_WAIVER = 300
+const WAIVER_TOO_LONG = `A waiver's reason is at most ${MAX_WAIVER} characters`
+const RESERVED_ANSWERS = ["approve", "reject", "answer", "otherwise", "proposals", "fail", "timeout"]
+const MAX_ITEMS_AT_ONCE = 10
+
 export function validate(spec: Spec): Validation {
   const errors: Problem[] = []
   const warnings: Problem[] = []
@@ -218,7 +226,13 @@ export function validate(spec: Spec): Validation {
   const nodes = spec.nodes
   if (!nodes[spec.start]) err("start", `Start step missing: ${spec.start}`)
   if (!Object.values(nodes).some((n) => n.kind === "finish")) err("no_finish", "No Finish step")
+  if ((spec.untrusted_waiver?.length ?? 0) > MAX_WAIVER) err("waiver_too_long", WAIVER_TOO_LONG)
   if (spec.triggers?.some((t) => t.kind === "event" && !EVENT_SOURCE.test(t.source ?? ""))) err("bad_event_source", BAD_EVENT_SOURCE)
+  if (spec.sealed && spec.visibility !== "private") err("sealed_shared", "A sealed workflow needs visibility: private")
+  if (spec.sealed && (spec.label || spec.card)) err("sealed_label", "A sealed workflow's runs have no label or card")
+  if (spec.sealed && spec.triggers?.some((t) => t.kind === "call")) err("sealed_call", "Another workflow can't call a sealed one")
+  if (spec.sealed && Object.values(nodes).some((n) => n.kind === "finish" && Object.keys(n.state ?? {}).length > 0)) err("sealed_state", "A sealed workflow saves no state")
+  if (spec.retention_days != null && !spec.sealed) err("retention_unsealed", "Only a sealed workflow keeps runs for its own time")
   const seen = reachable(spec)
   const hidden = privateSteps(spec)
   for (const [id, n] of Object.entries(nodes)) {
@@ -241,6 +255,16 @@ export function validate(spec: Spec): Validation {
       else if (part === "output" && field && Object.keys(outputFields(nodes[sid])).length && !outputFields(nodes[sid])[field]) err("unknown_ref", `Unknown field: ${r}`, id)
     }
     if (n.kind === "for_each" && (n.concurrency ?? 1) > 5 && n.do?.kind === "agent") warn("cost", "Agent per item, high concurrency", id)
+    if (n.kind === "for_each" && n.do && n.do.kind !== "approval" && (n.concurrency ?? 1) > MAX_ITEMS_AT_ONCE) err("schema", `Agent, code, action, workflow and post items run at most ${MAX_ITEMS_AT_ONCE} at once; approval items up to 200`, id)
+    const ask = n.kind === "for_each" ? n.do : n
+    if (ask?.kind === "approval" && ask.options) {
+      const reserved = ask.options.filter((o) => RESERVED_ANSWERS.includes(o)).sort()
+      if (n.kind === "approval") err("approval_options", "Options are the answers of a choice run for each item; a step's choice has routes", id)
+      else if (ask.answer !== "choice") err("approval_options", "Options are the answers of a choice", id)
+      if (reserved.length) err("approval_options", `Options cannot be named ${reserved.join(", ")}: the engine answers with those`, id)
+    }
+    const agent = agentOf(n)
+    if (agent?.kind === "agent" && (agent.untrusted_waiver?.length ?? 0) > MAX_WAIVER) err("waiver_too_long", WAIVER_TOO_LONG, id)
   }
   const back = backEdges(spec)
   for (const e of allEdges(spec)) {
@@ -252,7 +276,7 @@ export function validate(spec: Spec): Validation {
   const { classes, grants } = safety(spec)
   for (const [id, c] of Object.entries(classes)) {
     // Scoped writes pin their destination, so only unscoped ones break the Rule of Two.
-    if (c.includes("U") && writes(nodes[id]!) && !boundBy(spec, id) && !nodes[id]!.untrusted_waiver) err("rule_of_two", "Untrusted input reaches a write", id)
+    if (c.includes("U") && writes(nodes[id]!) && !boundBy(spec, id) && !nodes[id]!.untrusted_waiver && !spec.untrusted_waiver) err("rule_of_two", "Untrusted input reaches a write", id)
   }
   return { errors, warnings, grants, classes }
 }
@@ -363,9 +387,11 @@ export function safety(spec: Spec) {
     if (n.kind === "code" && n.network === "on") grants.push({ kind: "code_network", node: id, detail: "Network on" })
     if (n.untrusted_waiver) grants.push({ kind: "untrusted_waiver", node: id, detail: n.untrusted_waiver })
   }
+  if (spec.untrusted_waiver) grants.push({ kind: "untrusted_waiver", detail: spec.untrusted_waiver })
   for (const t of spec.triggers ?? []) if (t.kind === "webhook" && !t.verify) grants.push({ kind: "unverified_webhook", detail: t.id })
   const budget = Math.max(spec.defaults?.budget_usd ?? 0, spec.limits?.budget_usd ?? 0)
   if (budget > 5) grants.push({ kind: "budget_over_default", detail: `${usd(budget)} a run` })
+  if (spec.sealed) grants.push({ kind: "sealed", detail: "Only the owner sees what its runs read and made" })
   return { classes, grants }
 }
 
@@ -374,7 +400,7 @@ export const problemsAt = (v: Validation | undefined, id: string) => [...(v?.err
 
 // ---------- Diff ----------
 
-const TOP: (keyof Spec)[] = ["name", "goal", "home", "visibility", "label", "inputs", "triggers", "concurrency", "defaults", "limits", "start"]
+const TOP: (keyof Spec)[] = ["name", "goal", "home", "visibility", "sealed", "retention_days", "label", "inputs", "triggers", "concurrency", "defaults", "limits", "untrusted_waiver", "start"]
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 export function diff(base: Spec | null, next: Spec): Change[] {

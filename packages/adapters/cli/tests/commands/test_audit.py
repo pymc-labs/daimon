@@ -88,7 +88,8 @@ async def test_prune_command_uses_configured_age_and_tenant(
             )
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role):
+        assert role == "migrate"
         yield SimpleNamespace(sessionmaker=sm)
 
     monkeypatch.setattr(audit, "build_runtime", runtime)

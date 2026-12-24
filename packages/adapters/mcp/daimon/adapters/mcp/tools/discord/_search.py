@@ -8,13 +8,14 @@ detected by body shape and raise a retry hint.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import discord
 import discord.http
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import OPEN_READ_POLICY, ChannelReadPolicy
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.discord._client import (
     _fetch_known_channels,  # pyright: ignore[reportPrivateUsage]
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
@@ -33,7 +34,9 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
+    _is_thread_member,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core.discord_card import component_text
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -79,9 +82,29 @@ class _SearchHit(BaseModel):
     # be withheld when the thread it references is sealed.
     type: int = 0
     message_reference: _SearchReference | None = None
+    # A card of Daimon's own has no content: its words are in its components
+    # (a card) or its embeds (one posted before cards).
+    components: list[dict[str, Any]] = []
+    embeds: list[dict[str, Any]] = []
+
+    def text(self) -> str:
+        """The hit's words: its content, else the card's text."""
+        if self.content:
+            return self.content
+        embed_text = [
+            str(part)
+            for embed in self.embeds
+            for part in (embed.get("title"), embed.get("description"))
+            if part
+        ]
+        return "\n".join([*component_text(self.components), *embed_text])
 
 
 _THREAD_CREATED = 18
+_PUBLIC_THREAD_TYPES = frozenset(
+    {discord.ChannelType.public_thread.value, discord.ChannelType.news_thread.value}
+)
+"""Public threads, forum posts and announcement threads: each lies in its parent's room."""
 
 
 def _names_a_withheld_thread(hit: _SearchHit, read_policy: ChannelReadPolicy) -> bool:
@@ -181,6 +204,7 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
                         ch_id,
                         str(guild_ch.parent_id),
                         caller_checked=_history_allowed(guild_ch, member),
+                        public_thread=guild_ch.type.value in _PUBLIC_THREAD_TYPES,
                     )
                 else:
                     _check_view_permission(guild_ch, member)
@@ -259,6 +283,10 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
         parent_by_channel_id: dict[str, str] = {
             t_id: t.parent_id for t_id, t in thread_by_id.items() if t.parent_id
         }
+        # Threads Discord says are public: each lies in its parent's room.
+        public_threads: set[str] = {
+            t_id for t_id, t in thread_by_id.items() if t.type in _PUBLIC_THREAD_TYPES
+        }
 
         for group in parsed.messages:
             # Hit selection: pick hit=true, fallback to group[0]
@@ -310,11 +338,10 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
                                 try:
                                     raw_thread = await _resolve_channel(c, ch_id)
                                     if isinstance(raw_thread, discord.Thread):
-                                        await raw_thread.fetch_member(int(user_id))
-                                        can_view = True
-                                    else:
-                                        can_view = False
-                                except (discord.NotFound, ToolError):
+                                        can_view = await _is_thread_member(raw_thread, int(user_id))
+                                except ToolFailedForNow:
+                                    raise
+                                except ToolError:
                                     can_view = False
                             else:
                                 can_view = True
@@ -326,18 +353,19 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
                     raw_ch = await _resolve_channel(c, ch_id)
                     if isinstance(raw_ch, discord.Thread):
                         parent_by_channel_id[ch_id] = str(raw_ch.parent_id)
-                        try:
-                            await _check_thread_view(c, raw_ch, member, user_id)
-                            _check_history_permission(raw_ch, member)
-                            can_view = True
-                        except ToolError:
-                            can_view = False
+                        if raw_ch.type.value in _PUBLIC_THREAD_TYPES:
+                            public_threads.add(ch_id)
+                        await _check_thread_view(c, raw_ch, member, user_id)
+                        _check_history_permission(raw_ch, member)
+                        can_view = True
                     elif isinstance(raw_ch, discord.DMChannel):
                         can_view = False
                     else:
                         _check_view_permission(raw_ch, member)
                         _check_history_permission(raw_ch, member)
                         can_view = True
+                except ToolFailedForNow:
+                    raise
                 except ToolError:
                     can_view = False
 
@@ -345,7 +373,10 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
             # the caller can view and read (View, History, thread membership, as computed
             # above for this very channel) is evidence enough for own-DM reach.
             can_view = can_view and read_policy.allows(
-                ch_id, parent_by_channel_id.get(ch_id), caller_checked=True
+                ch_id,
+                parent_by_channel_id.get(ch_id),
+                caller_checked=True,
+                public_thread=ch_id in public_threads,
             )
             view_cache[ch_id] = can_view
             if can_view:
@@ -364,7 +395,7 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
                     author_id=hit.author.id,
                     author_username=hit.author.username,
                     role="assistant" if hit.author.bot else "user",
-                    content=hit.content,
+                    content=hit.text(),
                     timestamp=hit.timestamp,
                     attachments=[
                         AttachmentRow(

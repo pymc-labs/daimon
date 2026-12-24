@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import structlog
+from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.untrusted import render_untrusted
 from mux.profiles import MANAGED_AGENTS
 from mux.profiles.selfhosted import LOOP
@@ -181,10 +182,13 @@ async def post_call_card(
 
     try:
         message_id = await post(requested_call_card(row))
-    except Exception:
-        # Any post failure (permissions, size, network) leaves no pressable card,
-        # so the record must not wait on one.
-        log.exception("host_call.post_failed", card_id=str(row.id))
+    except Exception as exc:
+        # Any post failure (permissions, size, network, an eval caller) leaves no pressable
+        # card, so the record must not wait on one. An eval's refused ask is routine.
+        if is_eval_tenant(row.tenant_id):
+            log.warning("host_call.post_failed", card_id=str(row.id), error=str(exc)[:200])
+        else:
+            log.exception("host_call.post_failed", card_id=str(row.id))
         async with sessionmaker.begin() as session:
             await cards.cancel(
                 session, tenant_id=row.tenant_id, card_id=row.id, outcome=NOT_RUN_TEXT
@@ -435,12 +439,15 @@ async def _run_one(
     from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
     from daimon.core.stores import host_call_cards as cards
     from daimon.core.stores.mcp_tokens import revoke_mcp_token
+    from daimon.core.turn.template_mcp import current_workflow_step
     from daimon.core.turn_origin import ExecutionFlags, current_execution_flags
 
     turn, grant = origin
-    # The confirmed call is as held, sealed and Slack-bound as the turn that runs it.
+    # The confirmed call is as held, sealed and Slack-bound as the turn that runs it, with its
+    # built-ins and workflow step, as that turn's own credential (`mint_chat_mcp_token`).
     flags = current_execution_flags.get() or ExecutionFlags()
     jti = uuid.uuid4()
+    item = row.reference.get("eval_item")
     async with runner.sessionmaker.begin() as session:
         minted = await mint_agent_mcp_token(
             session,
@@ -457,6 +464,9 @@ async def _run_one(
             hold=flags.hold,
             slack_turn_context_id=flags.slack_turn_context_id,
             seal_ids=flags.seal_ids,
+            host_builtins=flags.host_builtins,
+            workflow_execution=current_workflow_step(),
+            eval_item_id=uuid.UUID(item) if isinstance(item, str) else None,
         )
     claims = pyjwt.decode(
         minted, runner.secret, algorithms=["HS256"], options={"verify_exp": False}

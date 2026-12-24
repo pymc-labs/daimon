@@ -30,7 +30,7 @@ from daimon.adapters.discord.agent_setup.details_view import (
     SHOW_MORE_LABEL,
     DetailsView,
     build_details_container,
-    picture_details_embed,
+    picture_details_card,
 )
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
 from daimon.adapters.discord.agent_setup.state import PanelState
@@ -44,6 +44,7 @@ from daimon.core.agent_details import (
     SkillEntry,
     build_agent_details,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.github_repo_auth import RepoAccess
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -328,9 +329,11 @@ async def test_reset_avatar_button_updates_detail_image(
     confirmation.swap_to.assert_awaited_once()
 
 
-def test_picture_details_embed_keeps_visibility_guidance() -> None:
-    assert picture_details_embed().to_dict()["fields"][0]["value"] == (
-        "Anyone who sees a message can open the picture."
+def test_picture_details_card_keeps_visibility_guidance() -> None:
+    container = picture_details_card().to_component_dict()
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    assert "**Visibility**\nAnyone who sees a message can open the picture." in "\n".join(
+        component_text([container])
     )
 
 
@@ -837,7 +840,9 @@ async def test_coding_tools_refuses_a_live_member_with_the_explanatory_refusal(
     await button.callback(interaction)
 
     kwargs = interaction.response.send_message.call_args.kwargs
-    message = interaction.response.send_message.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert message == CODING_TOOLS_REFUSAL, "a member gets the refusal naming the way round it"
     assert message == (
         "Only an admin or this agent's owner can make a coding key.\n\n"
@@ -979,7 +984,9 @@ async def _click_coding_tools(
     sent = interaction.response.send_message.call_args
     content = sent.kwargs.get("content")
     if content is None:
-        assert sent.kwargs["embed"].description == CODING_TOOLS_REFUSAL
+        assert (
+            "\n".join(component_text(sent.kwargs["view"].to_components())) == CODING_TOOLS_REFUSAL
+        )
         return None
     return content[content.index("Bearer ") + len("Bearer ") :].split('"')[0].strip()
 
@@ -1147,3 +1154,54 @@ def test_open_in_web_link_button_follows_the_details_web_url(account_id: uuid.UU
     assert "Open in web" not in [
         item.label for item in _walk(plain) if isinstance(item, discord.ui.Button)
     ], "no web url, no button"
+
+
+def _model_view(count: int, *, query: str = "", account_id: uuid.UUID) -> DetailsView:
+    from daimon.core.model_switch import ModelPicker
+    from daimon.core.models_catalog import ModelChoice
+
+    choices = tuple(
+        ModelChoice(
+            id=f"m{i}", label=f"Model {i}", description=None, is_default=False, provider="openai"
+        )
+        for i in range(count)
+    )
+    state = _state(_details(), account_id=account_id)
+    state.model_picker = ModelPicker(choices=choices, current=choices[0].model)
+    state.model_query = query
+    return DetailsView(state, runtime=_make_runtime(settings=_mcp_settings()), allowed_user_id=42)
+
+
+def _model_options(view: DetailsView) -> list[str]:
+    select = next(
+        i for i in _walk(view) if isinstance(i, discord.ui.Select) and i.placeholder == "Model"
+    )
+    return [o.value for o in select.options]
+
+
+def _has_search(view: DetailsView) -> bool:
+    return any(isinstance(i, discord.ui.Button) and i.label == "Search models" for i in _walk(view))
+
+
+async def test_the_model_select_offers_search_only_past_its_25_options(
+    account_id: uuid.UUID,
+) -> None:
+    """A list that fits looks as before; a longer one lists the first 25 with a search."""
+    assert not _has_search(_model_view(25, account_id=account_id))
+    longer = _model_view(40, account_id=account_id)
+    assert _has_search(longer)
+    assert len(_model_options(longer)) == 25, "the first 25 show"
+
+
+async def test_a_search_lists_the_matches_of_the_whole_offer_and_says_when_none(
+    account_id: uuid.UUID,
+) -> None:
+    """A search finds a model past the first 25; a miss says so, and the search stays."""
+    view = _model_view(40, account_id=account_id)
+    view.swap_to = AsyncMock()  # pyright: ignore[reportAttributeAccessIssue]
+    await view._on_model_search(_admin_interaction(), "model 3")  # pyright: ignore[reportPrivateUsage]
+    found = view.swap_to.await_args.args[1]  # pyright: ignore[reportUnknownMemberType]
+    assert _model_options(found) == [f"openai:m{i}" for i in (3, *range(30, 40))]
+    missed = _model_view(40, query="zzz", account_id=account_id)
+    assert 'No model matches "zzz".' in _container_text(missed.children[0])
+    assert _has_search(missed), "the search stays to try again"

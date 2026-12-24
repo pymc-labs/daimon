@@ -1,23 +1,19 @@
 # MCP servers
 
-Connect Notion, Linear and other MCP servers to an agent, and set up sign-in for
-servers that need extra configuration. Read this if you administer agents or run
-the deployment.
+Agent and deployment admins can connect Notion, Linear and other MCP servers and configure
+sign-in where needed.
 
 ## Connect a server
 
-Ask the agent to connect a server. It posts a card only you can open. Adding a
-server to an agent that other people use needs a server admin, but anyone can
-sign in to a server the agent already has. GitHub repos use
-[GitHub](github.md), not a token.
+Ask the agent to connect a server. Only you can open its card. A server admin adds servers to
+shared agents. Anyone can sign in to a server already connected. Connect repos through
+[GitHub](github.md) without a token.
 
 - **Servers that take a bearer token (Linear).** You get a private token form.
-  Daimon checks the token against the server before storing it, and everyone who
-  talks to that agent shares it.
+  Daimon checks the token with the server before storing it. Everyone using that agent shares it.
 - **Servers that sign people in through a browser (Notion, Slack, Atlassian).**
-  You get a sign-in link. Daimon registers itself as an OAuth client, or uses
-  one you registered (see below). You approve in the browser, and the grant
-  lands in your own vault. Each person connects their own account.
+  Follow the sign-in link. Daimon registers an OAuth client or uses yours (see below).
+  Approve in the browser to save the grant in your vault. Each person connects their own account.
 
 The sign-in routes are `{origin}/oauth/mcp/start` and
 `{origin}/oauth/mcp/callback`. [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url)
@@ -28,9 +24,8 @@ Ask it to disconnect the server or connect again.
 
 ## Register a client for servers without dynamic registration
 
-Some authorization servers, including Microsoft Entra ID, do not let Daimon
-register itself. The sign-in page then says the server does not offer sign-in
-Daimon can drive. Register a client by hand and list it in
+Some authorization servers, including Microsoft Entra ID, block dynamic registration.
+The sign-in page reports that Daimon cannot drive sign-in. Register a client by hand and list it in
 [`DAIMON_MCP_OAUTH__CLIENTS`](configuration.md#daimon_mcp_oauth__clients) with
 the MCP servers it may serve. A sign-in uses the client only when the MCP server
 URL is listed (compared exactly, ignoring host case, a default port and a
@@ -79,8 +74,7 @@ to ask the operator. The log records `mcp_oauth.callback_failed` or
 
 A remote MCP server can ask Daimon to sign each request with the calling agent,
 the workspace and, for a person's turn, who asked and from which channel and
-message. Daimon signs on its own side, so the key never reaches the agent's
-sandbox.
+message. Daimon signs and keeps the key outside the agent's sandbox.
 
 1. Run `daimon mcp identity-keygen`. Store the printed
    `DAIMON_MCP_IDENTITY__SIGNING_KEY` line as a secret on the MCP service, and
@@ -100,6 +94,39 @@ sandbox.
    server's own URL, with no token. Daimon forwards each request with an
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
+See [Data servers in rooms](outside-people.md#data-servers-in-rooms).
+
+A `door` reserves the receiver's name and lists its tools by name and kind. Permissions
+default to `false`. Enabling `erasure` records applicable deletion requests.
+Neither `personal_claims` nor `private_answers` alone authorizes a read.
+An agent can use a data server alongside its other signed servers when each
+has a registered entry with `channel_scoped: false`. Remove a signed server's
+address from agents before deleting its entry.
+
+| Permission | What it covers | Effect on receiver credentials when changed |
+| --- | --- | --- |
+| `erasure` | Account deletion requests | Leaves the registration used to check credentials unchanged |
+| `personal_claims` | Reads by an agent that a signed-in person asks from a coding tool | Changes the registration used to check credentials |
+| `private_answers` | Comparison of a shared answer with what the asker can read privately | Changes the registration used to check credentials |
+
+Account deletion saves opted-in requests in its own transaction. The scheduler
+authorizes delivery separately.
+
+Personal reads require `door.personal_claims: true`, `channel_scoped: false`,
+a registered agent and a tool declared as `read`. List one workspace as
+`discord:<workspace_id>`. Use its external Discord ID in decimal digits without
+a leading zero and the receiver's exact name for `server`.
+
+In a coding tool, the agent reads as the requester. They must be signed in to the hub, belong
+to the workspace and belong to a Space that attaches the receiver.
+
+Doors are hidden from listings and the public settings dump. Keep the original
+configuration for backups. A door's own address, `<root>/mcp-identity/<name>`, always
+returns an empty 503. Sessions reach the door on `<root>/mcp/connectors/<name>`.
+
+<p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
+<p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
+
 The token carries these claims:
 
 | Claim | Value |
@@ -111,70 +138,170 @@ The token carries these claims:
 | `sub` | `<platform>:<user id>` of the person who asked |
 | `channel`, `msg` | the channel, thread or DM the asking message is in, and that message |
 | `room` | on Discord, with `channel`: the kind of place the answer goes to |
-| `routine` | with `"routine_claims": true`: the routine whose run posts to `channel` |
-| `wake` | with `"wake_claims": true`: why a call with no new message runs |
+| `room`, where `spaces` is On | for a running Discord turn that a person's own message started, in a room, thread, DM or held session: the room's kind from Spaces, or `contained` where Spaces cannot place the call. A DM held to a room signs that room's kind. Any other DM is `dm` only for a member of a Space, or for anyone while the access policy names no Space |
+| `room`, when reading `spaces` fails | for that same turn: `contained`, without an admin's team mark. Other calls sign `room` as without Spaces |
+| `routine` | the routine whose run posts to `channel` |
+| `wake` | why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
-| `chat` | with `"agent_chat_claims": true`: `agent`, in [an agent chat](unattended.md#an-agent-chat) |
+| `chat` | `agent`, in [an agent chat](unattended.md#an-agent-chat) |
 
-`room` is `dm` for a direct message. In a room it is `contained` or `narrow` as
+Without Spaces, `room` is `dm` for a DM. In a room it is `contained` or `narrow` as
 [Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,
 and `team` for any other room. Contained wins over narrow, and a room Daimon cannot judge
-is `contained`. Daimon judges the room again on every request, whatever that feature is
-set to.
+is `contained`. Daimon checks the room on every request with Spaces on or off.
 
 When Daimon opens a thread for its answer, `room` judges that thread while `channel` stays
 the message's channel; a new public thread reads as its channel. A routine that posts to a
 thread Daimon has not sorted yet, such as an archived one, signs `narrow`.
 
-On a server with `"routine_claims": true`, a routine run that posts
-to a Discord room carries `routine`, that room as `channel`, its `room` and its `owner`
-while that run is live. A DM run needs
-[`dm_routine_claims`](unattended.md#a-routine-in-its-owners-dm) too. Update all Daimon
-processes together. Agent chat and outsiders name no person.
+Signed servers receive every applicable claim and must ignore unused ones. A live routine run posting to a Discord room signs `routine`, `channel`,
+`room` and `owner`. A run in its owner's DM signs
+[as the owner](unattended.md#a-routine-in-its-owners-dm). Outsiders name no person.
 
 <!-- knowledge: web -->
 The web app's tool list names no person either.
 <!-- /knowledge -->
 
-On a server with `"wake_claims": true`, Daimon signs `wake` only for these turns:
+Daimon signs `wake` only for these turns:
 
 | Turn | `wake` | Signed with it |
 | --- | --- | --- |
-| A person's turn that is still running | `turn` | `sub`, `channel`, `msg` and `room`, as without the setting |
+| A person's turn that their own message started, while it runs and holds its session's grant, from its first call | `turn` | `sub`, `channel`, `msg` and `room` |
 | A queued turn that runs in its own thread, or a watch report in the new thread it opened | its reason: `timer`, `watch_fired`, `watch_report`, `job_finished`, `task_handoff`, `private_input_applied`, `github_access_ready` or `confirmed_call` | that thread as `channel`, its `room` judged as for a routine, no `sub` or `msg` |
-| A watch report in its owner's DM, with `dm_routine_claims` too | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
-| A helper, a timer in a DM or channel, a sender from another organisation | none | what it signs without the setting |
+| A watch report in its owner's DM | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
+| A person's turn without that grant, a helper, a timer in a DM or channel, a sender from another organisation | none | its other claims only |
 
-The settings are independent: `wake_claims` allows calls with no new message even with
-`routine_claims` off:
-
-| `routine_claims` | `wake_claims` | Calls with no new message the server can tell apart |
-| --- | --- | --- |
-| off | off | none |
-| on | off | routine runs |
-| off | on | running turns and queued turns in their thread |
-| on | on | all three |
-
-Update the server first, then all Daimon processes together, then turn `wake_claims` on;
-turn it off before rolling the server back. A call with `wake` never writes.
+Claims describe callers and grant nothing. Daimon forwards calls including writes regardless of claims.
+The server authorizes reads, writes and listings. See which claims each call carries in
+[Upgrade a signed server](unattended.md#upgrade-a-signed-server).
 
 Without `workspaces`, every workspace's agents reach the server. Request bodies over 4 MiB
 are refused.
 
-A channel turn of an agent with a relay server runs held: it posts only in its
-channel and its threads, sends no DMs and has no admin tools. The agent keeps no
-long-term memory, and its sessions are sealed to the channel.
+A relay defaults to `channel_scoped: true`. The agent posts only in its channel
+and threads, sends no DMs, and has no admin tools or long-term memory. Its
+sessions are sealed to the channel.
 
-Set `"channel_scoped": false` on a server that checks each call's asker and
-place itself. An agent whose relay servers all set it gets its normal memory and
-sessions, so what it learns can surface in its other channels. One server left
-at the default `true` still limits the agent. Existing conversations keep their
-limits until someone starts a new one with `/new`. Remove the key before rolling
-back to a release without it, which refuses to start on the unknown key.
+Set `channel_scoped: false` when the server checks the asker and place on every call.
+When all their relays set it, agents keep normal memory and sessions and can recall information in other channels.
+Existing conversations keep their limits until `/new`. Remove the key before rolling back to a release that rejects it.
 
-Only agents on Anthropic Managed Agents can use the relay. Self-hosted harness,
-GPT and Gemini agents cannot.
+Only agents on Anthropic Managed Agents can use the relay.
+
+### Prepare and check a signed receiver
+
+| Step | What to provide or expect |
+| --- | --- |
+| Review the tools | The receiver owner supplies one reviewed JSON file for all deployments. Keep tool order. List each irreversible write once, including an empty list when there are none. Include at least one read. Add `cards` for the writes a person may approve. Add `titles` to name a tool on the progress card. |
+| Supply deployment choices | Give the receiver name, HTTPS endpoint, issuer, one workspace and distinct approved agent names on standard input. A public CA certificate is optional. Omit unused fields instead of supplying null. |
+| Choose permissions | The optional `door` object accepts only `erasure`, `personal_claims` and `private_answers`. Each defaults to false. Only true choices appear in the printed entry. |
+| Check the workspace | The loader accepts Discord, Slack and Teams workspace names. Signed-read placement requires Discord and the exact workspace served by the receiver. Personal reads also require a canonical Discord ID and an HTTPS application root. |
+| Prepare the entry | Run with the target settings. On exit 0, review the single JSON element on standard output and the explanation and registration digest on standard error. Keep the other entries in the original server list. |
+| Compare the entry | Give the exact configured receiver name and the same reviewed file. A complete report on standard output compares names, kinds, order, irreversible warnings, cards, `from_apps` and titles. Both commands check enabled registration destinations. |
+| Interpret the result | Exit 0 means the entry passed or the tools matched. `--help` also exits 0 without checking. Exit 1 means a complete difference report or a registration refusal. Exit 2 means invalid input, incorrect usage, incomplete evidence or an output failure. Settings warnings appear on standard error. |
+| Handle incomplete output | Check the command's own exit code before using redirected output. If either stream fails, including a detected closed pipe, the command exits 2. Discard its output and run it again with working destinations. A failed standard error stream can leave no diagnostic. |
+| Before installation | A successful file check does not contact the receiver, verify saved connections or enable signed reads. Verify keys, live discovery, permissions, outbound protection and registration collisions separately. |
+| Read JSON safely | Both command inputs reject duplicate members. The deployment loader validates the last value of a repeated member. |
+
+```json
+{
+  "tools": [
+    ["find_record", "read"],
+    ["change_record", "write"],
+    ["remove_record", "needs_a_person"]
+  ],
+  "cannot_undo": ["remove_record"],
+  "cards": {
+    "change_record": {
+      "question": "Change this record?",
+      "button": "Change record",
+      "done": "Record changed.",
+      "private": false,
+      "fields": [
+        ["name", "Record"],
+        ["changes[]", "Change {n}"],
+        ["changes[].field", "Field {n}"],
+        ["changes[].value", "New value {n}"],
+        ["changes[].value[]", "New value {n}, one of several"]
+      ]
+    }
+  },
+  "titles": {
+    "find_record": "Find a record",
+    "change_record": "Change a record",
+    "remove_record": "Remove a record"
+  }
+}
+```
+
+If set, `from_apps` must classify every write.
+
+| `from_apps` value | For | Meaning |
+| --- | --- | --- |
+| `everyday`, `sensitive` | `write`, `needs_a_person` | The person confirms the change in their own app. |
+| `chat_only` | `write`, `needs_a_person` | The change needs a Daimon chat. |
+| `file` | `file_edit`, `read` | Works on one of the person's files. Required for `file_edit`. Declaring one does not enable it. |
+| `facts` | `read` | Names a file for Daimon. Hidden from agents. |
+
+Titles use up to 40 characters from Latin letters, digits and plain punctuation.
+Omitted tools show their code names spelled out. Upgrade every Daimon process
+that reads the entry before adding `titles`. Older releases refuse the entry.
+
+| Card member | Rule |
+| --- | --- |
+| `app_note` | Optional wording for a confirmation in the person's own app, up to 120 characters. |
+| `private` | Set this to `true` to offer the write only in private Discord chats. The write still needs permission. |
+| `question`, `button`, `done` | A question ending in `?`, the approving button and the words shown after success. Use letters of the Latin script, accented ones included (`Zapisz zmianę?`), digits and plain punctuation. |
+| `fields` | Pairs of an argument path and its label, in display order. `[]` marks a list, whose label needs one `{n}` for the item number. |
+| Labels | Two labels must differ in their letters. A different number, accent, case or punctuation is not enough, nor is `I` for `l`. |
+| Coverage | Label every argument the write accepts. A list or object that can be empty or null also needs a label for its own path. An argument without a label refuses the approval. So does a request too long for the card in any later state. The refusal names the write and the reason, never a value. |
+| Reserved words | Daimon adds a Cancel button and tags the asker in threads. Labels cannot read `Requester`. Buttons cannot read `Cancel`. |
+
+For writes using a team's saved connection, put `team` on the private approval card.
+Declare a `connected_teams` read taking `tool`.
+
+```json
+{"tool": "<the tool asked>", "connection": "<service name>", "teams": ["<name>"]}
+```
+
+In private chat, name a current team returned in the last 30 minutes.
+Without this read, approval works as usual.
+
+```json
+{
+  "name": "records",
+  "url": "https://records.example/mcp",
+  "issuer": "example-issuer",
+  "workspaces": ["discord:19"],
+  "agents": ["<approved name>"]
+}
+```
+
+```bash
+daimon mcp identity-entry reviewed.json < deployment-input.json
+daimon mcp identity-check-tools records reviewed.json
+```
+
+### Review outstanding account erasure
+
+Unlinking an identity, retiring a workspace or deleting it preserves applicable account deletion requests. The scheduler retries delivery after account deletion with its existing signing key. Limited startup can process enrolled or outstanding receiver work but skips regular retention.
+
+Tenant commands warn about outstanding requests for that workspace. List pending requests with valid deployment configuration and PostgreSQL read access to `accounts` and `erasure_work`.
+
+```bash
+daimon mcp identity-erasure-pending
+```
+
+Find failures by request ID in scheduler logs. Restore the original workspace, name, issuer, HTTPS origin and `erasure` setting, or the approved signing key. Restart the scheduler.
+
+To close one reviewed request despite unconfirmed deletion, use an interactive terminal with update access to `erasure_work`.
+
+```bash
+daimon mcp identity-erasure-acknowledge <request-id>
+```
+
+Security audit retention covers the database login, local operator label and database time recorded at acknowledgement. Shared logins cannot identify operators. An empty list cannot prove deletion.
 
 ### Servers that attribute writes to the requester
 
@@ -216,8 +343,9 @@ keys are removed under `_meta` of every method, not only tool calls.
 
 `"agent_chat"` carries no `requester_conversation` or wake link. Daimon sends it
 only to a server with `"agent_chat_requester": true`, off by default. Agent,
-coding and CLI keys name nobody. So does the turn after a send that failed with
-a server error, and an older conversation's first turn (logged as
+coding and CLI keys name nobody. So does a send while another turn still runs,
+the turn after a send that failed with a server error or timed out, and an older
+conversation's first turn (the last two logged as
 `agent_chat.requester_withheld`). Turn the option on only once every process
 runs this release: older ones send without clearing the record.
 
@@ -246,49 +374,10 @@ It needs the `watches` feature and `DAIMON_WATCHES__CALLBACK_BASE_URL`. In a Dis
 DM each post runs as a fresh private turn in that DM. A Slack DM, a helper or an owner
 at the watch limit gets none.
 
-A request body that is not JSON, repeats a key, cannot be re-encoded, or holds
-a tool call without object `params` is refused with a 400. GET and DELETE
-requests are forwarded without a body. Rotating
-the key means changing the secret and restarting the MCP service.
+Daimon returns 400 for non-JSON, duplicate keys, failed re-encoding or tool calls without object `params`.
+It forwards GET and DELETE without a body. To rotate the key, change the secret and restart the MCP service.
 
-## Add a skill a server serves
-
-A server that implements the MCP Skills extension (`io.modelcontextprotocol/skills`,
-protocol revision 2026-07-28) can serve skills. Ask the agent to add one by
-server and skill name, or by its `skill://` URI. It goes through the same
-preview and approval as any added skill, and becomes the agent's own.
-
-Daimon checks every file against the size and SHA-256 the server lists, and
-refuses a skill that fails or whose files are built per request. Adding it
-again publishes a new version only when its content changed.
-
-A server with a shared token is asked with it. A relay server is asked with a
-signed token naming the person asking and the channel. A server that signs
-each person in separately cannot serve skills to Daimon.
-
-<!-- knowledge: web -->
-### Follow a server's skills in the web app
-
-The agent editor's **Add skill** list offers the skills of the web app's
-[data server](web.md#connect-agents-to-a-data-server). An added skill joins the
-library read-only and follows the server.
-
-Daimon checks the server every 15 minutes, or on **Check now** in the library.
-A new version moves every agent that follows the skill. An agent that pins it
-shows **Update available** instead; following again moves it at once. A skill
-the server stops offering keeps its last version. **Fork** makes an editable
-copy, under a name you choose, that does not follow. Agents fixed by the
-server's settings show **Managed by settings** and never move.
-
-An update that adds or changes a script, or changes `allowed-tools`, waits
-until an admin approves it. Other changes, such as `.md` and `.txt` files,
-apply without approval.
-
-An agent switched to OpenAI or Gemini follows updates too. OpenAI uploads each
-version of a custom or channel skill, and a skill over its size limit is off
-there. Gemini carries the default skills only.
-Self-hosted channels use their deployment's own skills.
-<!-- /knowledge -->
+For server-provided skills, see [Skills served by MCP servers](mcp-skills.md).
 
 ## Give an agent Google Workspace access
 

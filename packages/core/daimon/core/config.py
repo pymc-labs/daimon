@@ -13,30 +13,42 @@ import json
 import os
 import re
 import ssl
+import unicodedata
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.features.registry import FEATURES, deployment_key, parse_deployment
-from daimon.core.features.removed import without_removed_features, without_removed_fields
-from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url
+from daimon.core.features.removed import (
+    without_removed_blocks,
+    without_removed_features,
+    without_removed_fields,
+    without_removed_server_fields,
+)
+from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_door_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
+from daimon.core.tool_titles import TITLE_MAX_CHARS
+from daimon_door import ToolKind, is_write, may_run_under_sitting, needs_exact_card, validate_tools
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
     PostgresDsn,
+    PrivateAttr,
     SecretStr,
+    StrictBool,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -60,6 +72,14 @@ class DatabaseSettings(BaseModel):
             "Postgres connection string for the test suite. Points at a "
             "dedicated database (e.g. daimon_test) so test runs never touch "
             "development data. Unset in production."
+        ),
+    )
+    apply_role_timeouts: bool = Field(
+        default=False,
+        description=(
+            "Enable PostgreSQL keepalives to drop dead connections, a 15-minute idle "
+            "transaction limit to release abandoned locks, and a 60-second app statement "
+            "limit to stop stalled SQL and lock waits."
         ),
     )
     pool_size: int = Field(
@@ -286,6 +306,15 @@ class McpSettings(BaseModel):
             "production)."
         ),
     )
+    skill_downloads_per_hour: int = Field(
+        default=60,
+        description=(
+            "Most skill file downloads (GET /skill-files) one skill of one tenant may "
+            "have per rolling hour. Each download reads the skill from the provider and "
+            "builds its archive in memory. Set to 0 to disable (not recommended in "
+            "production)."
+        ),
+    )
     coding_claim_attempts: int = Field(
         default=30,
         description=(
@@ -313,11 +342,12 @@ class McpSettings(BaseModel):
     bundle_ttl_days: int = Field(
         default=90,
         description=(
-            "How long an uploaded bundle object is retained on the Files API "
-            "before deletion. Deletion is performed by the scheduler's "
+            "How long an uploaded bundle is retained before deletion. A Claude "
+            "agent's object on the Files API is deleted by the scheduler's "
             "pending-file sweeper, not by this process directly — a "
             "deployment running no scheduler will never reclaim these "
-            "objects."
+            "objects. For an agent on another provider, Daimon keeps the "
+            "bundle itself and its retention sweep deletes it."
         ),
     )
     operator_calls_per_minute: int = Field(
@@ -513,11 +543,15 @@ class HubSettings(BaseModel):
             "http://127.0.0.1:*",
             "https://claude.ai/*",
             "https://claude.com/*",
+            "https://chatgpt.com/connector/oauth/*",
+            "https://www.cursor.com/agents/mcp/oauth/callback",
+            "https://vscode.dev/redirect",
         ],
         description=(
-            "Redirect URI patterns an MCP client may register with the hub login "
-            "mounts (wildcards allowed). Defaults cover coding agents on loopback "
-            "and claude.ai; widen only for a client you operate."
+            "Addresses a hub login may send a person back to. Wildcards are allowed. "
+            "An entry with an empty or root path allows every path on that host. "
+            "Defaults cover apps on the person's own computer, Claude, ChatGPT, Cursor in a "
+            "browser and VS Code. Setting this replaces the whole list."
         ),
     )
     jwt_signing_key: SecretStr | None = Field(
@@ -1076,9 +1110,18 @@ def origin_of(url: str) -> str:
     return f"{parts.scheme}://{host}{suffix}"
 
 
-WebProvider = Literal["discord", "slack", "microsoft"]
+WebProvider = Literal["discord", "slack", "microsoft", "google"]
 WebModuleKey = Literal[
-    "chat", "agents", "channels", "routines", "workflows", "credits", "integrations", "admin"
+    "chat",
+    "agents",
+    "channels",
+    "routines",
+    "workflows",
+    "artifacts",
+    "credits",
+    "integrations",
+    "admin",
+    "evals",
 ]
 _WEB_MODULES: tuple[WebModuleKey, ...] = (
     "chat",
@@ -1086,9 +1129,11 @@ _WEB_MODULES: tuple[WebModuleKey, ...] = (
     "channels",
     "routines",
     "workflows",
+    "artifacts",
     "credits",
     "integrations",
     "admin",
+    "evals",
 )
 
 
@@ -1100,6 +1145,27 @@ def _split_csv(value: object) -> object:
     if text.startswith("["):
         return json.loads(text)
     return tuple(part.strip() for part in text.split(",") if part.strip())
+
+
+# `https://{id}.pages.example.com`: a host per page; `https://pages.example.com` a shared one.
+_CONTENT_URL = re.compile(r"(https?)://(\{id\}\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)*)(:\d{1,5})?/?")
+_DOMAIN = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
+# A CSP source an operator adds: scheme, host (a leading `*.` allowed), optional port; or,
+# on an exact host, a path prefix ending in `/` (`https://img.example.com/acct/upload/`).
+_ASSET_HOST = re.compile(
+    r"https://(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?"
+    r"|https://[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?(/[A-Za-z0-9._~-]+)+/"
+)
+
+
+def _site_of(host: str) -> str:
+    """At least the registrable domain: the last two labels, or the whole host for an IP
+    or a single label. Two hosts that differ here are never the same site."""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return host
+    except ValueError:
+        return ".".join(host.split(".")[-2:])
 
 
 def _is_loopback_host(host: str | None) -> bool:
@@ -1182,13 +1248,24 @@ class WebSettings(BaseModel):
     modules: Annotated[tuple[WebModuleKey, ...], NoDecode] = Field(
         default=_WEB_MODULES,
         description=(
-            "Sections of the web app that are on, comma-separated: "
-            "chat, agents, channels, routines, workflows, credits, integrations, admin."
+            "Sections of the web app that are on, comma-separated: chat, agents, channels, "
+            "routines, workflows, artifacts, credits, integrations, admin, evals."
         ),
     )
     nodes: WebNodesSettings = Field(
         default_factory=WebNodesSettings,
         description="Connection nodes offered in the agent editor.",
+    )
+    google_client_id: str | None = Field(
+        default=None,
+        description=(
+            "Client ID of a Google OAuth client that lets guests sign in with their Google "
+            "account. Its redirect URI is `<public url>/auth/google/callback`. Members never "
+            "sign in this way. Set it with `google_client_secret`."
+        ),
+    )
+    google_client_secret: SecretStr | None = Field(
+        default=None, description="Client secret of that Google OAuth client."
     )
     session_ttl_days: int = Field(
         default=30,
@@ -1212,8 +1289,91 @@ class WebSettings(BaseModel):
             "Refused unless the public URL is localhost or a loopback address."
         ),
     )
+    artifact_content_url: str | None = Field(
+        default=None,
+        description=(
+            "Where artifact page code runs: a host per page "
+            "(`https://{id}.pages.example.com`, a wildcard DNS record and certificate) on a "
+            "domain of its own, other than the public URL's. Pages can then keep storage and "
+            "embed YouTube and Drive players. Unset: an opaque sandbox."
+        ),
+    )
+    artifact_content_shared_host: bool = Field(
+        default=False,
+        description=(
+            "Let `DAIMON_WEB__ARTIFACT_CONTENT_URL` be one host every page shares "
+            "(`https://pages.example.com`), on the public URL's site or another. Needs "
+            "`DAIMON_ARTIFACT_PAGES__WORKSPACES` to list workspaces, not `*`: their pages "
+            "then share browser storage and can set cookies for the parent domain."
+        ),
+    )
+    artifact_asset_hosts: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description=(
+            "More hosts artifact pages may load scripts, styles, fonts and images from, "
+            "comma-separated (`https://cdn.example.com`), or a path of a host, ending in `/`. "
+            "List only a source that never fetches other URLs, or pages could send data out "
+            "through it: a path is no barrier, since a service can fetch through its URL "
+            "options and browsers ignore the path after a redirect. On Cloudinary, turn on "
+            "strict transformations and turn off fetched URLs."
+        ),
+    )
+    artifact_site_url: HttpUrl | None = Field(
+        default=None,
+        description=(
+            "Where artifact pages live and are linked (`https://pages.example.com`), a host "
+            "that serves pages and nothing else. People without a chat sign-in sign in there "
+            "with Google, at `<site>/a/_auth/callback`. A request for `/a/<name>` there "
+            "redirects to the page imported from that address, renaming its `key` to `k`. "
+            "Members still open pages on the public URL. The web app needs the Google "
+            "client with it."
+        ),
+    )
+    artifact_db_pool_size: int = Field(
+        default=5,
+        ge=4,
+        description="Database connections kept for artifact page calls, apart from chat's.",
+    )
+    forwarded_allow_ips: str | None = Field(
+        default=None,
+        description=(
+            "Proxy addresses whose X-Forwarded-For and X-Forwarded-Proto are trusted, "
+            "comma-separated, or `*`. Set it to your reverse proxy so per-address limits "
+            "see the client's address. Unset, uvicorn's own `FORWARDED_ALLOW_IPS` applies."
+        ),
+    )
 
-    _split_lists = field_validator("modules", mode="before")(_split_csv)
+    _split_lists = field_validator("modules", "artifact_asset_hosts", mode="before")(_split_csv)
+
+    @field_validator(
+        "artifact_content_url",
+        "artifact_site_url",
+        "google_client_id",
+        "google_client_secret",
+        mode="before",
+    )
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+        return None if isinstance(raw, str) and not raw.strip() else value
+
+    @property
+    def google_configured(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret)
+
+    @field_validator("artifact_asset_hosts")
+    @classmethod
+    def _check_asset_hosts(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for host in value:
+            # Dot segments would climb out of the prefix to the host's proxy path.
+            dotted = any(part in (".", "..") for part in host.split("/")[3:])
+            if not _ASSET_HOST.fullmatch(host) or dotted:
+                raise ValueError(
+                    f"DAIMON_WEB__ARTIFACT_ASSET_HOSTS: {host!r} is not an https host such as "
+                    "https://cdn.example.com, or a path ending in / such as "
+                    "https://img.example.com/account/upload/"
+                )
+        return value
 
     @model_validator(mode="after")
     def _check_deployment(self) -> WebSettings:
@@ -1224,7 +1384,61 @@ class WebSettings(BaseModel):
             raise ValueError(
                 "DAIMON_WEB__DEV needs DAIMON_WEB__PUBLIC_URL to be localhost or a loopback address"
             )
+        if (self.google_client_id is None) != (self.google_client_secret is None):
+            raise ValueError(
+                "DAIMON_WEB__GOOGLE_CLIENT_ID and DAIMON_WEB__GOOGLE_CLIENT_SECRET go together"
+            )
+        if self.artifact_content_url is not None:
+            self._check_content_url(self.artifact_content_url)
+        if self.artifact_site_url is not None:
+            self._check_site_url(self.artifact_site_url)
         return self
+
+    @property
+    def pages_url(self) -> str:
+        """The origin page links name: the page site, else the public URL."""
+        return str(self.artifact_site_url or self.public_url).rstrip("/")
+
+    def _check_site_url(self, url: HttpUrl) -> None:
+        """The page site holds its own sign-in and cookie, so it is a host of its own. Its
+        Google client is checked where the web app serves it: every process links pages."""
+        if url.scheme != "https" and not self.dev:
+            raise ValueError("DAIMON_WEB__ARTIFACT_SITE_URL must be https")
+        if url.path not in (None, "", "/") or url.query or url.fragment:
+            raise ValueError("DAIMON_WEB__ARTIFACT_SITE_URL is an origin, with no path")
+        site = (url.host or "").lower()
+        found = _CONTENT_URL.fullmatch(self.artifact_content_url or "")
+        content = None if found is None else found[3]
+        if site == (self.public_url.host or "").lower() or (
+            content is not None and (site == content or site.endswith(f".{content}"))
+        ):
+            raise ValueError(
+                "DAIMON_WEB__ARTIFACT_SITE_URL must be another host than the public URL "
+                "and the content host"
+            )
+
+    def _check_content_url(self, url: str) -> None:
+        """Page code on the content host must never share the app's site: same-site
+        requests carry the app's cookies and count as the app's own."""
+        found = _CONTENT_URL.fullmatch(url)
+        shared = found is not None and found[2] is None
+        if found is None or (found[1] != "https" and not self.dev):
+            raise ValueError("DAIMON_WEB__ARTIFACT_CONTENT_URL must be https://{id}.host")
+        if shared and not self.artifact_content_shared_host:
+            raise ValueError(
+                "DAIMON_WEB__ARTIFACT_CONTENT_URL must be https://{id}.host, one host per page: "
+                "a single host shares storage across every page "
+                "(DAIMON_WEB__ARTIFACT_CONTENT_SHARED_HOST allows it)"
+            )
+        public_host = (self.public_url.host or "").lower()
+        if shared:
+            if found[3] == public_host:
+                raise ValueError("DAIMON_WEB__ARTIFACT_CONTENT_URL must be another host")
+        elif _site_of(found[3]) == _site_of(public_host):
+            raise ValueError(
+                "DAIMON_WEB__ARTIFACT_CONTENT_URL must be on another site than "
+                "DAIMON_WEB__PUBLIC_URL (another registrable domain)"
+            )
 
 
 def decode_github_app_private_key(value: object) -> object:
@@ -1530,43 +1744,9 @@ class McpCredentialBinding(BaseModel):
         return value
 
 
-class HarnessAuthBinding(McpCredentialBinding):
-    """Operator authority for a harness bearer variable or Entra audience."""
-
-    name: str = Field(min_length=1)
-    auth_mode: Literal["bearer_env", "entra"] = "bearer_env"
-
-    @model_validator(mode="after")
-    def valid_reference(self) -> HarnessAuthBinding:
-        from mux.drivers.selfhosted import SESSION_POOL_AUDIENCE, HarnessConfig
-
-        # A binding authorizes an audience/origin, not an environment's routing.
-        # Validate the fixed pool audience in its required routing mode here;
-        # the actual environment must still explicitly opt into session_pool.
-        HarnessConfig(
-            harness_url=self.origin,
-            auth_mode=self.auth_mode,
-            auth_ref=self.name,
-            session_pool=self.auth_mode == "entra" and self.name == SESSION_POOL_AUDIENCE,
-        )
-        if self.auth_mode == "bearer_env" and not self.name.startswith(
-            "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
-        ):
-            raise ValueError("Harness bearer binding requires an operator token variable")
-        return self
-
-
 class SelfHostedSettings(BaseModel):
-    """Operator opt-in for the self-hosted turn runtime."""
-
-    admission_enabled: bool = Field(
-        default=False,
-        description=(
-            "Allow explicitly configured selfhosted channels to pass backend admission. "
-            "Default false. Enabling this still requires the profile's usage observations "
-            "capability and a configured self-hosted core runtime."
-        ),
-    )
+    """Operator settings for self-hosted MCP connections; each tenant's harness is its
+    `daimon selfhosted init` setup."""
 
     single_tenant: bool = Field(
         default=False,
@@ -1583,25 +1763,6 @@ class SelfHostedSettings(BaseModel):
             "Loopback remains allowed; credential-bearing connections still require HTTPS."
         ),
     )
-
-    harness_auth_bindings: tuple[HarnessAuthBinding, ...] = Field(
-        default=(),
-        description=(
-            "JSON list of harness auth bindings: auth_mode (bearer_env or entra), name "
-            "(DAIMON_SELFHOSTED__HARNESS_TOKEN_* variable or exact Entra audience), "
-            "origin (exact HTTPS origin), tenants (UUID list). Unbound names and destinations "
-            "are refused before credential resolution. Wildcards require single_tenant."
-        ),
-    )
-
-    @field_validator("harness_auth_bindings")
-    @classmethod
-    def unique_harness_names(
-        cls, value: tuple[HarnessAuthBinding, ...]
-    ) -> tuple[HarnessAuthBinding, ...]:
-        if len({(binding.auth_mode, binding.name) for binding in value}) != len(value):
-            raise ValueError("Harness credential binding names must be unique")
-        return value
 
     mcp_credential_bindings: tuple[McpCredentialBinding, ...] = Field(
         default=(),
@@ -1626,8 +1787,7 @@ class SelfHostedSettings(BaseModel):
     @model_validator(mode="after")
     def wildcard_requires_single_tenant(self) -> SelfHostedSettings:
         if not self.single_tenant and any(
-            b.tenants == ("*",)
-            for b in (*self.mcp_credential_bindings, *self.harness_auth_bindings)
+            binding.tenants == ("*",) for binding in self.mcp_credential_bindings
         ):
             raise ValueError(
                 "Wildcard MCP credential bindings require a single-tenant installation"
@@ -1756,82 +1916,6 @@ class SentrySettings(BaseModel):
     )
 
 
-class SelfhostedModelPrice(BaseModel):
-    """One effective Azure tariff, in USD/M tokens."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    effective_from: date
-    input: Decimal = Field(gt=0, allow_inf_nan=False)
-    output: Decimal = Field(gt=0, allow_inf_nan=False)
-    cache_read: Decimal = Field(ge=0, allow_inf_nan=False)
-    valid_before: date | None = None
-
-    @model_validator(mode="after")
-    def validate_window(self) -> SelfhostedModelPrice:
-        if self.valid_before is not None and self.valid_before <= self.effective_from:
-            raise ValueError("pricing validity must extend beyond its effective date")
-        return self
-
-
-class SelfhostedBillingSettings(BaseModel):
-    """Explicit deployment identities and effective tariff history per model."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    admission_clock_skew_s: float = Field(
-        default=5,
-        ge=0,
-        le=60,
-        allow_inf_nan=False,
-        description=(
-            "Maximum harness clock lag in seconds when associating usage with an existing "
-            "tariff admission. Frozen at admission; default 5, maximum 60. "
-            "This tolerance never creates an admission or selects current prices."
-        ),
-    )
-
-    deployments: dict[str, str] = Field(
-        default_factory=dict,
-        description=(
-            "JSON object mapping selfhosted Azure deployment names to underlying model ids. "
-            "Targets must have configured tariffs and aliases cannot shadow another model. "
-            "The runtime must call the tariff admission gate before paid model work; "
-            "these settings alone do not enable refusal or execution."
-        ),
-    )
-    models: dict[str, list[SelfhostedModelPrice]] = Field(
-        default_factory=dict,
-        description=(
-            "JSON object keyed by underlying Azure OpenAI model id, each containing a list "
-            "of historical tariffs. Each requires effective_from (ISO date), input, output "
-            "and cache_read (USD per million tokens); optional valid_before expires a row. "
-            "A newer effective_from ends the previous open window. Retain historical rows. "
-            "Supply verified regional/contract rates; input/output must be positive. "
-            "Runtime admission must persist the selected tariff before paid work."
-        ),
-    )
-
-    @model_validator(mode="after")
-    def validate_tariffs(self) -> SelfhostedBillingSettings:
-        for model, history in self.models.items():
-            if not model.strip() or not history:
-                raise ValueError("models require a nonempty identity and tariff history")
-            ordered = sorted(history, key=lambda rate: rate.effective_from)
-            for previous, following in zip(ordered, ordered[1:], strict=False):
-                if previous.effective_from == following.effective_from or (
-                    previous.valid_before is not None
-                    and previous.valid_before > following.effective_from
-                ):
-                    raise ValueError("model tariff windows must not overlap")
-        for deployment, model in self.deployments.items():
-            if not deployment.strip() or model not in self.models:
-                raise ValueError("deployments must map to a priced underlying model")
-            if deployment in self.models and deployment != model:
-                raise ValueError("deployment alias cannot shadow another model")
-        return self
-
-
 class ProviderDailyCeilingSettings(BaseModel):
     """The most every tenant together may spend each UTC day on one model provider.
 
@@ -1860,6 +1944,15 @@ class ProviderDailyCeilingSettings(BaseModel):
             "UTC. 0 allows no Gemini turns."
         ),
     )
+    selfhosted: Decimal = Field(
+        default=Decimal("200"),
+        ge=0,
+        description=(
+            "Most all teams together may spend each UTC day on self-hosted models, in "
+            "provider USD as each request settled. Once reached, self-hosted turns are "
+            "refused until midnight UTC. 0 allows no self-hosted turns."
+        ),
+    )
 
 
 class BillingSettings(BaseModel):
@@ -1877,7 +1970,6 @@ class BillingSettings(BaseModel):
             "billing the tenant. 1.0 = pass-through."
         ),
     )
-    selfhosted: SelfhostedBillingSettings = Field(default_factory=SelfhostedBillingSettings)
     signup_credit: Decimal = Field(
         default=Decimal("10.00"),
         description=(
@@ -1910,6 +2002,16 @@ class BillingSettings(BaseModel):
             "the guard. Checked as each turn starts, never mid-turn; a model "
             "with no current tariff is refused. It resets at midnight UTC. 0 allows no "
             "OpenAI turns."
+        ),
+    )
+    selfhosted_daily_model_cap_usd: Decimal = Field(
+        default=Decimal("20"),
+        ge=0,
+        description=(
+            "Most a team may spend each UTC day on any one self-hosted model, in "
+            "provider USD at its listed price, counted across every agent turn. Checked as "
+            "each turn starts, never mid-turn. It resets at midnight UTC. 0 allows no "
+            "self-hosted turns."
         ),
     )
 
@@ -2305,6 +2407,88 @@ class ArtifactsSettings(BaseModel):
         return self
 
 
+class ArtifactPagesSettings(BaseModel):
+    """Caps for artifact pages, the pages agents publish. Data caps are per page, times its
+    data scale (1-10)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    html_bytes: int = Field(default=2 * 1024 * 1024, ge=1024, description="Largest page HTML.")
+    versions_kept: int = Field(default=20, ge=1, description="Versions kept per page.")
+    document_bytes: int = Field(default=64 * 1024, ge=1024, description="Largest data document.")
+    documents: int = Field(default=5000, ge=1, description="Documents per page at 1x data space.")
+    data_bytes: int = Field(
+        default=20 * 1024 * 1024, ge=1024, description="Data bytes per page at 1x data space."
+    )
+    list_documents: int = Field(default=1000, ge=1, description="Documents per list call.")
+    list_bytes: int = Field(default=4 * 1024 * 1024, ge=1024, description="Bytes per list call.")
+    events: int = Field(default=1000, ge=1, description="Events kept per page at 1x data space.")
+    events_bytes: int = Field(
+        default=4 * 1024 * 1024, ge=1024, description="Event bytes kept per page at 1x data space."
+    )
+    event_bytes: int = Field(default=64 * 1024, ge=1024, description="Largest single event.")
+    requests_per_minute: int = Field(
+        default=600, ge=1, description="Page API calls per page and viewer each minute."
+    )
+    asks_per_minute: int = Field(
+        default=10, ge=1, description="Page asks per page and viewer each minute."
+    )
+    shares_per_day: int = Field(
+        default=20, ge=1, description="New visitors each person may invite by sharing a page."
+    )
+    workspaces: Annotated[tuple[uuid.UUID, ...] | Literal["*"], NoDecode] = Field(
+        default=(),
+        description=(
+            "The workspaces that have artifacts: tenant UUIDs, comma-separated, or `*` for "
+            "every workspace. Elsewhere the feature, its pages, tools and skill do not exist. "
+            "Empty: no workspace."
+        ),
+    )
+    org_domains: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description=(
+            "Google Workspace domains of the organization that owns the listed workspaces, "
+            "comma-separated (`example.com`). A Google account of one, signing in on the page "
+            "site, opens the workspaces' pages as a member does, managing none. Needs "
+            "the page site and a list of workspaces, not `*`."
+        ),
+    )
+
+    _split_lists = field_validator("org_domains", mode="before")(_split_csv)
+
+    @field_validator("workspaces", mode="before")
+    @classmethod
+    def _split_workspaces(cls, value: object) -> object:
+        return "*" if isinstance(value, str) and value.strip() == "*" else _split_csv(value)
+
+    @field_validator("org_domains")
+    @classmethod
+    def _check_org_domains(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for domain in value:
+            if not _DOMAIN.fullmatch(domain):
+                raise ValueError(
+                    f"DAIMON_ARTIFACT_PAGES__ORG_DOMAINS: {domain!r} is not a lowercase domain "
+                    "such as example.com"
+                )
+        return value
+
+    @property
+    def listed(self) -> tuple[uuid.UUID, ...]:
+        """The workspaces named one by one; none for `*`."""
+        return () if self.workspaces == "*" else self.workspaces
+
+    def has_workspace(self, tenant_id: uuid.UUID) -> bool:
+        """Whether artifacts exist in the workspace (`DAIMON_ARTIFACT_PAGES__WORKSPACES`)."""
+        return self.workspaces == "*" or tenant_id in self.workspaces
+
+    def in_org_domain(self, email: str | None) -> bool:
+        return (email or "").rpartition("@")[2].lower() in self.org_domains
+
+    def is_org_address(self, tenant_id: uuid.UUID, email: str | None) -> bool:
+        """Whether `email` is in an org domain and the workspace is listed by name."""
+        return self.in_org_domain(email) and tenant_id in self.listed
+
+
 class DirectMessagePolicy(BaseModel):
     """Tenant recipient restrictions; platform membership is always required."""
 
@@ -2337,6 +2521,9 @@ def env_admits(
     return env_dm_policy(policies, tenant_id).allows(user_id)
 
 
+SignedServerName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+
+
 class SignedIdentityServer(BaseModel):
     """One remote MCP server reached through the identity relay.
 
@@ -2349,7 +2536,7 @@ class SignedIdentityServer(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    name: SignedServerName
     url: str
     auth: Literal["signed", "bearer"] = "signed"
     issuer: str = ""
@@ -2370,26 +2557,6 @@ class SignedIdentityServer(BaseModel):
     # requester kind `agent_chat`. Off by default: a server that does not know the kind
     # may refuse every call that carries it.
     agent_chat_requester: bool = False
-    # Sign a routine run that posts to a Discord room with its routine, that room and the
-    # room's kind (`daimon.core.signed_room.routine_room`). Off by default: a server that
-    # does not know the `routine` claim would read such a call as a person's.
-    routine_claims: bool = False
-    # Sign a call with no fresh message with why it runs (`wake`): a person's turn still
-    # running, or a queued continuation posting to its own thread, as a routine there would
-    # (`daimon.adapters.mcp.identity_relay`). Off by default, independent of routine_claims.
-    wake_claims: bool = False
-    # Also sign a routine posting to its owner's DM: its routine, the owner as the
-    # person, the owner's DM and room `dm`, only for a live fire of that routine,
-    # enabled and unedited since the fire began (`identity_relay._dm_routine_run`). The
-    # server then reads for the owner with nobody watching, from a stored prompt the
-    # model or an admin may have written. Off by default; needs routine_claims.
-    dm_routine_claims: bool = False
-    # Sign an agent-chat turn a person drives signed in to the hub with that person and
-    # `chat: agent`, with no channel or message, only on a session with no channel stamp
-    # (`daimon.adapters.mcp.identity_relay`). The server then reads as that person on
-    # Daimon's word, with no message to check. Off by default: a server that does not know
-    # the claim reads such a call as an unverified person's.
-    agent_chat_claims: bool = False
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2397,14 +2564,6 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("wake_tools needs requester_meta")
         if self.agent_chat_requester and not self.requester_meta:
             raise ValueError("agent_chat_requester needs requester_meta")
-        if self.routine_claims and self.auth != "signed":
-            raise ValueError("routine_claims needs a signed server")
-        if self.wake_claims and self.auth != "signed":
-            raise ValueError("wake_claims needs a signed server")
-        if self.agent_chat_claims and self.auth != "signed":
-            raise ValueError("agent_chat_claims needs a signed server")
-        if self.dm_routine_claims and not self.routine_claims:
-            raise ValueError("dm_routine_claims needs routine_claims")
         return self
 
     @model_validator(mode="after")
@@ -2448,9 +2607,373 @@ class SignedIdentityServer(BaseModel):
         return value
 
 
+#: Latin letters only, so declared words cannot reorder, hide or imitate text.
+_CARD_WORDS = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ,.'’()/&:–—-]*")
+_CARD_KEY = r"[A-Za-z_][A-Za-z0-9_-]*"
+#: One numbered list at most, whose items can each hold one more plain list.
+_CARD_PATH = re.compile(rf"{_CARD_KEY}(?:\.{_CARD_KEY})*(?:\[\](?:(?:\.{_CARD_KEY})+(?:\[\])?)?)?")
+_LOOK_ALIKES = str.maketrans("i10", "llo")
+#: The plain letter that each of these looks like. Other letters have it in their Unicode name.
+_NAMED_LETTERS = {
+    **{"ALPHA": "a", "BETA": "b", "SIX": "b", "ETH": "d", "SCHWA": "e", "KRA": "k", "IOTA": "l"},
+    **{"ESH": "l", "CLICK": "l", "ENG": "n", "THORN": "p", "WYNN": "p", "TWO": "s", "FIVE": "s"},
+    **{"UPSILON": "u", "VEND": "v", "OMEGA": "w", "CHI": "x", "GAMMA": "y", "EZH": "z"},
+}
+
+
+def _plain_letter(char: str) -> str | None:
+    """A Latin letter as the plain letters it reads as: `ł` as `l` and `æ` as `ae`."""
+    script, *words = unicodedata.name(char, "?").split()
+    if not char.isalpha() or script != "LATIN":
+        return None
+    plain = (_NAMED_LETTERS.get(word, word if len(word) < 3 else "") for word in words)
+    return next(filter(None, plain), char).casefold()
+
+
+def card_reading(words: str, *, allow_unnamed: bool = False) -> str | None:
+    """Fold card words to comparable letters, keeping word boundaries and punctuation.
+
+    Unnamed and punctuation-like letters have no safe reading for plain values.
+    Declared wording retains its existing comparisons with allow_unnamed.
+    """
+    if words.isascii():
+        return words.lower().translate(_LOOK_ALIKES)
+    # Check before case folding turns long s into s, despite its resemblance to f.
+    if not allow_unnamed and any(" LONG S " in f"{unicodedata.name(char, '')} " for char in words):
+        return None
+
+    plain: list[str] = []
+    for char in words.replace("’", "'").casefold():
+        if char.isalpha():
+            letter = _plain_letter(char)
+            if not allow_unnamed and (
+                letter is None
+                or not letter.isascii()
+                or "CLICK" in unicodedata.name(char, "")
+                # A compatibility spelling can expose embedded punctuation, as in ŀ.
+                or any(
+                    unicodedata.category(part).startswith(("P", "S", "Z", "Lm"))
+                    for part in unicodedata.normalize("NFKD", char)
+                )
+            ):
+                return None
+            plain.append(letter or char)
+        elif not unicodedata.category(char).startswith("M"):
+            # Case folding can decompose a letter, such as a dotted capital I.
+            plain.append(char)
+    return "".join(plain).translate(_LOOK_ALIKES)
+
+
+def _card_readings(words: str) -> set[str]:
+    """The letters a person may read: with `{n}` as `1`, and without any number."""
+    forms = (words.replace("{n}", "1"), re.sub(r"\{n\}|\d", "", words))
+    return {re.sub(r"[^a-z]", "", card_reading(form, allow_unnamed=True) or "") for form in forms}
+
+
+type AppUse = Literal["everyday", "sensitive", "file", "facts", "chat_only"]
+"""How one tool works from a person's own app: `everyday` and `sensitive` changes are confirmed
+there, a `file` tool works on one of the person's own files, `facts` names one file for Daimon
+alone, and `chat_only` never runs from an app."""
+_APP_USES: Final[Mapping[str, tuple[AppUse, ...]]] = {
+    "read": ("file", "facts"),
+    "file_edit": ("file",),
+    "write": ("everyday", "sensitive", "chat_only"),
+    "needs_a_person": ("everyday", "sensitive", "chat_only"),
+}
+
+
+class DoorCard(BaseModel):
+    """A receiver's words for one write. The card shows them beside the recorded values.
+
+    `fields` pairs each argument path with its label, in display order. `[]` marks a list,
+    and `{n}` in its label becomes the item's number. An empty list has no number.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    question: str = Field(max_length=254)
+    button: str = Field(max_length=78)
+    done: str = Field(max_length=254)
+    private: StrictBool
+    fields: tuple[tuple[str, str], ...]
+    # Left out of the registration digest while unset, so an old entry keeps its exact bytes.
+    app_note: str = Field(default="", max_length=120, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def _unmistakable(self) -> DoorCard:
+        if not self.question.endswith("?"):
+            raise ValueError("the question must end with ?")
+        labels = (label.replace("{n}", "1") for _, label in self.fields)
+        note = (self.app_note,) if self.app_note else ()
+        for words in (self.question[:-1], self.button, self.done, *note, *labels):
+            if not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in words)):
+                raise ValueError(
+                    f"{json.dumps(words)} must start with a letter or digit "
+                    "and use only Latin letters, digits and plain punctuation"
+                )
+        if "cancel" in _card_readings(self.button):
+            raise ValueError(f'the button "{self.button}" reads like Daimon\'s own Cancel')
+        if len(dict(self.fields)) != len(self.fields):
+            raise ValueError("each argument path takes one label")
+        used = {"", "requester"}
+        for path, label in self.fields:
+            if not _CARD_PATH.fullmatch(path):
+                raise ValueError(
+                    f"{json.dumps(path)} must name one argument, inside one numbered list at most"
+                )
+            if label.count("{n}") != int("[]" in path):
+                raise ValueError(
+                    f'the label "{label}" needs {{n}} once for a list and never for one value'
+                )
+            if used & (readings := _card_readings(label)):
+                raise ValueError(
+                    f'the label "{label}" must differ in its letters '
+                    "from every other label and from Requester"
+                )
+            used |= readings
+        return self
+
+
+class CardRefused(ValueError):
+    """Names a write and the rule its card breaks. Cards are reviewed words, not secrets."""
+
+
+def card_refusal(error: ValidationError) -> str | None:
+    """Name the write whose card is refused, and the rule, from a card or the whole settings."""
+    issues = error.errors(include_input=False)
+    for issue in issues:
+        if isinstance(refused := issue.get("ctx", {}).get("error"), CardRefused):
+            return str(refused)
+    issue = issues[0]
+    location = [str(part) for part in issue["loc"]]
+    if "cards" not in location[:2]:
+        return None
+    write, *member = location[location.index("cards") + 1 :] or [""]
+    subject = f"The card for {json.dumps(write)} is" if write else "The cards are"
+    place = f" at {json.dumps('.'.join(member))}" if member else ""
+    return f"{subject} refused{place}: {issue['msg'].removeprefix('Value error, ')}."
+
+
+class DoorSettings(BaseModel):
+    """A receiver's reviewed declarations. They grant no execution authority."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tools: tuple[tuple[str, ToolKind], ...]
+    cannot_undo: frozenset[str] = frozenset()
+    erasure: StrictBool = False
+    personal_claims: StrictBool = False
+    private_answers: StrictBool = False
+    cards: dict[str, DoorCard] = Field(
+        default_factory=dict[str, DoorCard], exclude_if=lambda cards: not cards
+    )
+    # Left out of the registration digest while unset, like the cards.
+    from_apps: dict[str, AppUse] = Field(
+        default_factory=dict[str, AppUse], exclude_if=lambda tools: not tools
+    )
+    titles: dict[str, str] = Field(
+        default_factory=dict[str, str], exclude_if=lambda titles: not titles
+    )
+    """What a person reads for a tool while it runs; one left out is named from its code."""
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def _declared_tools(cls, raw: object) -> tuple[tuple[str, ToolKind], ...]:
+        if type(raw) not in (list, tuple):
+            raise ValueError("invalid door tools")
+        pairs: list[tuple[str, ToolKind]] = []
+        for pair in cast("list[object] | tuple[object, ...]", raw):
+            if type(pair) not in (list, tuple):
+                raise ValueError("invalid door tools")
+            checked_pair = cast("list[object] | tuple[object, ...]", pair)
+            if len(checked_pair) != 2:
+                raise ValueError("invalid door tools")
+            name, kind = checked_pair
+            if type(name) is not str or type(kind) is not str:
+                raise ValueError("invalid door tools")
+            pairs.append((name, cast("ToolKind", kind)))
+        try:
+            return tuple(validate_tools(tuple(pairs)).items())
+        except ValueError:
+            raise ValueError("invalid door tools") from None
+
+    @field_validator("cannot_undo", mode="before")
+    @classmethod
+    def _declared_warnings(cls, raw: object, info: ValidationInfo) -> frozenset[str]:
+        if type(raw) not in (list, tuple, frozenset):
+            raise ValueError("invalid door cannot_undo")
+        names = cast("list[object] | tuple[object, ...] | frozenset[object]", raw)
+        if any(type(name) is not str for name in names):
+            raise ValueError("invalid door cannot_undo")
+        warnings = cast("list[str] | tuple[str, ...] | frozenset[str]", names)
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        if len(set(warnings)) != len(warnings) or any(
+            not needs_exact_card(declared.get(name)) for name in warnings
+        ):
+            raise ValueError("invalid door cannot_undo")
+        return frozenset(warnings)
+
+    @field_validator("cards")
+    @classmethod
+    def _cards_for_writes(
+        cls, cards: dict[str, DoorCard], info: ValidationInfo
+    ) -> dict[str, DoorCard]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        for name in cards:
+            if not needs_exact_card(declared.get(name)):
+                raise ValueError(f"{json.dumps(name)} is not a declared write")
+        return cards
+
+    @model_validator(mode="after")
+    def _whole_map(self) -> DoorSettings:
+        """Every change says how it works from a person's own app, or no tool says anything."""
+        declared = dict(self.tools)
+        changes = {name for name, kind in self.tools if is_write(kind)}
+        if (
+            "from_apps" in self.model_fields_set
+            or any(may_run_under_sitting(kind) for _, kind in self.tools)
+        ) and (
+            not changes <= self.from_apps.keys()
+            or any(
+                use not in _APP_USES.get(declared.get(name, ""), ())
+                for name, use in self.from_apps.items()
+            )
+        ):
+            raise ValueError("invalid door from_apps")
+        return self
+
+    @field_validator("titles")
+    @classmethod
+    def _titles_for_tools(cls, titles: dict[str, str], info: ValidationInfo) -> dict[str, str]:
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        for name, title in titles.items():
+            if (
+                name not in declared
+                or len(title) > TITLE_MAX_CHARS
+                or not _CARD_WORDS.fullmatch("".join("x" if _plain_letter(c) else c for c in title))
+            ):
+                raise ValueError("invalid door titles")
+        return titles
+
+    def public_card(self, tool: str) -> DoorCard | None:
+        """The words for a card that anyone in the thread may read."""
+        card = self.cards.get(tool)
+        return None if card is None or card.private else card
+
+    def card_in(self, tool: str, *, private: bool) -> DoorCard | None:
+        """The words this place may show. Only the asker's own chat may show a private card."""
+        return self.cards.get(tool) if private else self.public_card(tool)
+
+
+def valid_door_workspace(value: object) -> bool:
+    return (
+        type(value) is str
+        and re.fullmatch(r"(?:discord|slack|teams):[^\s\x00-\x1f\x7f-\x9f]+", value) is not None
+    )
+
+
+class DoorServer(SignedIdentityServer):
+    """A signed receiver reserved by name and excluded from ordinary selection."""
+
+    door: DoorSettings
+
+    @model_validator(mode="before")
+    @classmethod
+    def _raw_fields(cls, raw: object) -> object:
+        if not isinstance(raw, Mapping):
+            raise ValueError("invalid door registration")
+        fields = cast("Mapping[str, object]", raw)
+        for name in ("name", "url", "issuer", "audience"):
+            if name in fields and type(fields[name]) is not str:
+                raise ValueError("invalid door registration")
+        for name in ("channel_scoped", "requester_meta", "agent_chat_requester"):
+            if name in fields and type(fields[name]) is not bool:
+                raise ValueError("invalid door registration")
+        if "agents" in fields and (
+            type(fields["agents"]) not in (list, tuple)
+            or any(type(name) is not str for name in cast("list[object]", fields["agents"]))
+        ):
+            raise ValueError("invalid door registration")
+        return fields
+
+    @field_validator("workspaces", mode="before")
+    @classmethod
+    def _one_workspace(cls, raw: object) -> frozenset[str]:
+        if type(raw) not in (list, tuple, frozenset):
+            raise ValueError("invalid door workspace")
+        values = cast("list[object] | tuple[object, ...] | frozenset[object]", raw)
+        if len(values) != 1:
+            raise ValueError("invalid door workspace")
+        (workspace,) = values
+        if not valid_door_workspace(workspace):
+            raise ValueError("invalid door workspace")
+        return frozenset((cast("str", workspace),))
+
+    @model_validator(mode="after")
+    def _reserved(self) -> DoorServer:
+        if not valid_door_url(self.url):
+            raise ValueError("invalid door URL")
+        if is_daimon_server(self.name):
+            raise ValueError("invalid door name")
+        if self.auth != "signed" or not self.issuer.strip() or self.audience != self.name:
+            raise ValueError("invalid door audience")
+        if self.workspaces is None or len(self.workspaces) != 1:
+            raise ValueError("invalid door workspace")
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools:
+            raise ValueError("invalid door registration")
+        return self
+
+
+def _identity_server_item(raw: object) -> object:
+    """Select door validation only when the decoded member is present."""
+    if not isinstance(raw, Mapping) or "door" not in raw:
+        return cast("object", raw)
+    try:
+        return DoorServer.model_validate(raw)
+    except ValidationError as exc:
+        if refusal := card_refusal(exc):
+            raise CardRefused(refusal) from None
+        issue = exc.errors(include_input=False)[0]
+        location = issue["loc"]
+        message = issue["msg"]
+        if location[:2] == ("door", "cannot_undo"):
+            category = "cannot_undo"
+        elif location[:2] == ("door", "erasure"):
+            category = "erasure"
+        elif location[:2] == ("door", "personal_claims"):
+            category = "personal_claims"
+        elif location[:2] == ("door", "private_answers"):
+            category = "private_answers"
+        elif location[:2] == ("door", "from_apps") or message.endswith("invalid door from_apps"):
+            category = "from_apps"
+        elif location[:2] == ("door", "titles"):
+            category = "titles"
+        elif location[:1] == ("door",):
+            category = "registration" if raw["door"] is None else "tools"
+        elif location[:1] == ("workspaces",):
+            category = "workspace"
+        elif message.startswith("Value error, invalid door "):
+            category = message.removeprefix("Value error, invalid door ")
+        else:
+            category = "registration"
+        raise ValueError(f"invalid door {category}") from None
+
+
 class McpIdentitySettings(BaseModel):
+    """A signed receiver can declare three choices inside its `door` object
+    in `DAIMON_MCP_IDENTITY__SERVERS`. `erasure` covers account deletion
+    requests, `personal_claims` covers reads by an agent that a signed-in
+    person asks from a coding tool, and `private_answers` covers comparison with what the asker
+    can read privately. Each takes true or false and defaults to false.
+    With `erasure` enabled, account deletion records a request for the receiver.
+    Removing a linked identity, retiring a workspace or deleting it preserves
+    applicable requests until the person's account is deleted.
+    The scheduler authorizes delivery separately against the original declaration.
+    """
+
     # The key is a secret: a validation error must not echo it.
     model_config = ConfigDict(hide_input_in_errors=True)
+    _door_entries: tuple[tuple[int, DoorServer], ...] = PrivateAttr(default=())
 
     signing_key: SecretStr | None = Field(
         default=None,
@@ -2462,7 +2985,9 @@ class McpIdentitySettings(BaseModel):
             "by any service that connects to those servers."
         ),
     )
-    servers: Annotated[list[SignedIdentityServer], NoDecode] = Field(
+    servers: Annotated[
+        list[Annotated[SignedIdentityServer, BeforeValidator(_identity_server_item)]], NoDecode
+    ] = Field(
         default_factory=list[SignedIdentityServer],
         description=(
             "Remote MCP servers that opt in to signed identity. A JSON array; each entry has "
@@ -2488,18 +3013,9 @@ class McpIdentitySettings(BaseModel):
             'requester_kind "agent_chat": a turn a person started through the MCP hub, '
             "signed in with their platform login, then names that person with no place. "
             "Turns started with an agent, coding or CLI key name nobody. "
-            "Set agent_chat_claims to true for a signed server that accepts the chat claim: "
-            'such a turn is then signed with that person and chat "agent", with no channel '
-            "or message, unless its conversation carries a channel. The server reads as that "
-            "person on Daimon's sign-in alone. "
-            "Set routine_claims to true for a signed server that accepts the routine claim: "
-            "a routine run that posts to a Discord room then names its routine, that room "
-            "and the room's kind, and no person. "
-            "Set wake_claims to true for a signed server that accepts the wake claim: a "
-            "person's turn still running signs wake turn, and a continuation that runs in its "
-            "own Discord thread signs its reason, that thread and its kind, and no person. "
-            "The two settings are independent: with wake_claims on, the server can answer a "
-            "call that has no fresh message even with routine_claims off. "
+            "A signed server is also told why a call with no new message runs: a routine "
+            "run, a queued turn, a watch report, a person's turn still running, or an agent "
+            "chat a signed-in person drives. "
             "An agent using a server stays in its channel with no long-term memory, a fresh "
             "session per channel turn and no handoffs, because the server answers with what "
             "the channel's readers can read. Set channel_scoped to false for a server that "
@@ -2530,29 +3046,92 @@ class McpIdentitySettings(BaseModel):
         ),
     )
 
+    def model_post_init(self, _context: object) -> None:
+        """Keep the source positions while removing declarations from ordinary readers."""
+        all_servers = tuple(self.servers)
+        bearer_names = {server.name for server in all_servers if server.auth == "bearer"}
+        if not set(self.bearers) <= bearer_names:
+            raise ValueError(
+                "DAIMON_MCP_IDENTITY__BEARERS must name only servers whose auth is bearer"
+            )
+        self._door_entries = tuple(
+            (index, server)
+            for index, server in enumerate(all_servers)
+            if isinstance(server, DoorServer)
+        )
+        if self._door_entries:
+            self.servers = [server for server in all_servers if not isinstance(server, DoorServer)]
+
+    @property
+    def doors(self) -> tuple[DoorServer, ...]:
+        return tuple(server for _, server in self._door_entries)
+
+    @property
+    def tool_titles(self) -> dict[str, dict[str, str]]:
+        """Each attached server's reviewed tool titles, by server name."""
+        return {server.name: server.door.titles for server in self.doors if server.door.titles}
+
+    @property
+    def door_names(self) -> frozenset[str]:
+        return frozenset(server.name for server in self.doors)
+
+    @property
+    def ordinary_servers(self) -> tuple[SignedIdentityServer, ...]:
+        """The validated ordinary entries, checked again after public list mutation."""
+        selected = tuple(self.servers)
+        if any(
+            not isinstance(cast("object", server), SignedIdentityServer)
+            or isinstance(server, DoorServer)
+            for server in selected
+        ):
+            raise ValueError("invalid identity server selection")
+        reserved = self.door_names
+        if reserved and (
+            any(
+                server.name in reserved or (server.auth == "signed" and server.audience in reserved)
+                for server in selected
+            )
+            or bool(set(self.bearers) & reserved)
+        ):
+            raise ValueError("invalid identity server selection")
+        return selected
+
     @property
     def unscoped_names(self) -> frozenset[str]:
         """Names of the servers that opted out of channel scoping."""
-        return frozenset(s.name for s in self.servers if not s.channel_scoped)
+        return frozenset(s.name for s in self.ordinary_servers if not s.channel_scoped)
 
     @field_validator("servers", "bearers", mode="before")
     @classmethod
     def _parse_json(cls, value: object, info: ValidationInfo) -> object:
-        if not isinstance(value, str):
-            return value
-        if not value.strip():
-            return [] if info.field_name == "servers" else {}
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError as err:
-            raise ValueError(
-                f"DAIMON_MCP_IDENTITY__{(info.field_name or '').upper()} is not valid JSON "
-                f"(line {err.lineno}, column {err.colno})"
-            ) from None
+        if isinstance(value, str):
+            if not value.strip():
+                return [] if info.field_name == "servers" else {}
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as err:
+                raise ValueError(
+                    f"DAIMON_MCP_IDENTITY__{(info.field_name or '').upper()} is not valid JSON "
+                    f"(line {err.lineno}, column {err.colno})"
+                ) from None
+        return without_removed_server_fields(value) if info.field_name == "servers" else value
 
     @field_validator("servers")
     @classmethod
     def _unique_names(cls, value: list[SignedIdentityServer]) -> list[SignedIdentityServer]:
+        doors = {server.name for server in value if isinstance(server, DoorServer)}
+        if doors:
+            seen: set[str] = set()
+            for index, server in enumerate(value):
+                if server.name in seen:
+                    raise ValueError(f"servers[{index}]: invalid door name")
+                seen.add(server.name)
+                if (
+                    not isinstance(server, DoorServer)
+                    and server.auth == "signed"
+                    and server.audience in doors
+                ):
+                    raise ValueError(f"servers[{index}]: invalid door audience")
         if len({server.name for server in value}) != len(value):
             raise ValueError("signed-identity server names must be unique")
         return value
@@ -2569,7 +3148,9 @@ class McpIdentitySettings(BaseModel):
     @model_validator(mode="after")
     def _bearers_match_servers(self) -> McpIdentitySettings:
         """A key is usable and names a bearer server; a signed server never has one."""
-        bearer_servers = {server.name for server in self.servers if server.auth == "bearer"}
+        bearer_servers = {
+            server.name for server in self.ordinary_servers if server.auth == "bearer"
+        }
         if not set(self.bearers) <= bearer_servers:
             raise ValueError(
                 "DAIMON_MCP_IDENTITY__BEARERS must name only servers whose auth is bearer"
@@ -2583,41 +3164,22 @@ class McpIdentitySettings(BaseModel):
     @property
     def names_requester(self) -> bool:
         """Whether any server is sent the requester's identity (`requester_meta`)."""
-        return any(server.requester_meta for server in self.servers)
-
-    @property
-    def names_routine(self) -> bool:
-        """Whether any server is sent routine claims (`routine_claims`)."""
-        return any(server.routine_claims for server in self.servers)
-
-    @property
-    def names_dm_routine(self) -> bool:
-        """Whether any server is sent a DM routine's claims (`dm_routine_claims`)."""
-        return any(server.dm_routine_claims for server in self.servers)
-
-    @property
-    def names_dm_watch_report(self) -> bool:
-        """Whether any server is sent a DM watch report's claims: one with both
-        `dm_routine_claims` and `wake_claims`."""
-        return any(server.dm_routine_claims and server.wake_claims for server in self.servers)
+        return any(server.requester_meta for server in self.ordinary_servers)
 
     @property
     def names_agent_chat_requester(self) -> bool:
-        """Whether any server is sent the person behind an agent-chat turn, stamped
-        (`agent_chat_requester`) or signed (`agent_chat_claims`)."""
+        """Whether any server is sent the person behind an agent-chat turn: stamped
+        (`agent_chat_requester`), signed (every signed server), or named to a door that
+        takes `personal_claims`."""
         return any(
-            server.agent_chat_requester or server.agent_chat_claims for server in self.servers
-        )
-
-    @property
-    def signs_agent_chats(self) -> bool:
-        """Whether any server is signed the person behind an agent-chat turn."""
-        return any(server.agent_chat_claims for server in self.servers)
+            server.agent_chat_requester or server.auth == "signed"
+            for server in self.ordinary_servers
+        ) or any(door.door.personal_claims for door in self.doors)
 
     @property
     def needs_signing_key(self) -> bool:
         """Whether any server is sent a signed identity, which needs `signing_key`."""
-        return any(server.auth == "signed" for server in self.servers)
+        return any(server.auth == "signed" for server in self.ordinary_servers)
 
 
 class AgentIdentitySettings(BaseModel):
@@ -2792,6 +3354,15 @@ def _default_pollable_tools() -> list[PollableTool]:
             label=label,
         )
         for tool, label in (("read_thread", "Discord thread"), ("read_channel", "Discord channel"))
+    ] + [
+        PollableTool(
+            server="daimon-mcp",
+            tool="artifact_db_query",
+            credential="none",
+            returns_chat=False,
+            max_interval_floor_s=60,
+            label="Page data",
+        )
     ]
 
 
@@ -2833,7 +3404,8 @@ class WatchesSettings(BaseModel):
             "for MCP servers), returns_chat (required: true only for native readers, which "
             "drop Daimon's own messages), max_interval_floor_s (shortest interval, at "
             "least 60, default 300) and label (shown on the approval card). Native "
-            "entries must be read_thread or read_channel. Daimon's chat readers and chat_tools "
+            "entries must be read_thread, read_channel or artifact_db_query (a page's data, "
+            "read as the watch owner). Daimon's chat readers and chat_tools "
             "are refused on MCP servers. Credential owner polls with each watch owner's "
             "own read-only key, which they send once through a private form: for example "
             "a read-scoped API key the person creates on that server. Credential relay "
@@ -2844,7 +3416,8 @@ class WatchesSettings(BaseModel):
             "list does, and a server can still write when it says it only reads. A "
             "watch below a raised floor polls at the "
             "floor. Default (also used when the value is empty): read_thread and "
-            "read_channel on daimon-mcp, credential none, returns_chat true, floor 60. "
+            "read_channel on daimon-mcp, credential none, returns_chat true, floor 60, "
+            "and artifact_db_query with returns_chat false. "
             "Set [] to allow no polls."
         ),
     )
@@ -3134,6 +3707,192 @@ class ComputeSettings(BaseModel):
         return self
 
 
+class JudgeModelSetting(BaseModel):
+    backend: str | None = Field(
+        default=None, description="Provider that serves the model. Unset: the default one."
+    )
+    model: str = Field(description="Model id.")
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+
+
+class EvalsSettings(BaseModel):
+    signing_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Base64 Ed25519 private key (32 raw bytes) that signs exported eval bundles. "
+            "Unset: exports are unsigned."
+        ),
+    )
+    trusted_keys: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Base64 Ed25519 public keys trusted to sign eval bundles. Set: import takes only "
+            "bundles signed by one of them or by this deployment's signing key."
+        ),
+    )
+    source_label: str = Field(
+        default="daimon",
+        description="Label this deployment writes as the source of the bundles it exports.",
+    )
+    max_bundle_mb: int = Field(
+        default=128, gt=0, description="Largest eval bundle import or export handles, in MiB."
+    )
+    simulator_model: str | None = Field(
+        default=None,
+        description=(
+            "Anthropic model that answers eval world calls nobody recorded. Unset: the "
+            "side-call model."
+        ),
+    )
+    simulator_effort: Literal["none", "low", "medium", "high"] = Field(
+        default="low", description="Effort the eval world simulator runs at."
+    )
+    world_url: str | None = Field(
+        default=None,
+        description=(
+            "Base URL where eval sandbox gateways reach the eval worker's fake world, e.g. "
+            "http://eval-worker:8090. Unset: no sandbox can be enclosed."
+        ),
+    )
+    world_port: int = Field(
+        default=8090,
+        ge=1,
+        le=65535,
+        description="Port the eval worker serves its fake world on.",
+    )
+    world_host: str = Field(
+        default="0.0.0.0",
+        description=(
+            "Address the eval worker serves its fake world on: the interface its sandbox "
+            "pods reach. Default: every interface."
+        ),
+    )
+    environment_id: str | None = Field(
+        default=None,
+        description=(
+            "Self-hosted environment eval items run in, made in the provider's console. Items "
+            "on it run one at a time, across workers. Unset: live arms cannot run."
+        ),
+    )
+    environment_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Environment key the eval sandbox's executor polls that environment with. Unset: "
+            "live arms cannot run."
+        ),
+    )
+    sandbox_runtime: Literal["docker", "kubernetes"] | None = Field(
+        default=None,
+        description="Where eval sandbox pods run: a Docker host or a Kubernetes namespace.",
+    )
+    docker_host: str = Field(
+        default="unix:///var/run/docker.sock",
+        description=(
+            "Docker Engine for eval sandboxes: a unix socket, or tcp://host:2376 with the TLS "
+            "files."
+        ),
+    )
+    docker_network: str | None = Field(
+        default=None,
+        description=(
+            "Docker network for eval pods; it must reach the eval world URL. Unset: the default "
+            "bridge."
+        ),
+    )
+    docker_tls_ca: Path | None = Field(
+        default=None, description="CA file that signs the remote Docker host's certificate."
+    )
+    docker_tls_cert: Path | None = Field(
+        default=None, description="Client certificate file for the remote Docker host."
+    )
+    docker_tls_key: Path | None = Field(
+        default=None, description="Client key file for the remote Docker host."
+    )
+    kubernetes_namespace: str = Field(
+        default="daimon-evals",
+        description=(
+            "Namespace for eval sandbox pods, reached with the worker's in-cluster service account."
+        ),
+    )
+    sandbox_image: str | None = Field(
+        default=None,
+        description=(
+            "Eval sandbox image, pinned by digest (registry/daimon-eval-sandbox@sha256:...)."
+        ),
+    )
+    cli_image: str | None = Field(
+        default=None,
+        description=(
+            "Eval sandbox image built with the CLIs (the Dockerfile's `cli` target), pinned by "
+            "digest. Unset: CLI arms (Claude Code, Codex CLI) cannot run."
+        ),
+    )
+    ca_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "PEM RSA private key of the eval CA. Sandbox tools trust it; the gateway mints a "
+            "certificate per host with it. Unset: no sandbox can be enclosed."
+        ),
+    )
+    passthrough_hosts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Extra hosts the eval executor's own user may reach untouched, besides its "
+            "provider's control plane. Matched by TLS server name, not Host. Shells the executor "
+            "starts run as the agent and reach the fake world; commands it starts without a shell "
+            "run as the executor and reach these hosts."
+        ),
+    )
+    harness_config: dict[str, SecretStr] = Field(
+        default_factory=dict[str, SecretStr],
+        description=(
+            "Settings for the self-hosted harness in a harness arm's pod, as a JSON object of "
+            "its environment variables: its model endpoint and credentials. Add the endpoint's "
+            "host to DAIMON_EVALS__PASSTHROUGH_HOSTS. Default: {} (none)."
+        ),
+    )
+    codex_config: dict[str, SecretStr] = Field(
+        default_factory=dict[str, SecretStr],
+        description=(
+            "Settings for codex exec-server in an OpenAI arm's pod, as a JSON object of its "
+            "environment variables: CODEX_REMOTE_URL and CODEX_API_KEY. The URL is readable "
+            "inside the pod, so it carries no credential; the key reaches codex on stdin only. "
+            "Default: {} (none)."
+        ),
+    )
+    sandbox_rate_usd_per_hour: Decimal = Field(
+        default=Decimal("0"),
+        ge=0,
+        allow_inf_nan=False,
+        description="What an hour of one eval sandbox pod costs, billed as is without markup.",
+    )
+    judge_models: list[JudgeModelSetting] = Field(
+        default_factory=list[JudgeModelSetting],
+        description=(
+            "The judge panel for eval runs that name none: each model scores each item and the "
+            "panel votes. Every model needs a known price, and none may share a model or a "
+            "provider with an arm it judges. Empty: judging names its models."
+        ),
+    )
+    worker_concurrency: int = Field(
+        default=2, ge=1, le=32, description="Eval items one eval worker runs at once."
+    )
+    cli_config: dict[str, SecretStr] = Field(
+        default_factory=dict[str, SecretStr],
+        description=(
+            "Provider keys for CLI arms, as a JSON object of their environment variables: "
+            "ANTHROPIC_API_KEY for Claude Code, CODEX_API_KEY for Codex CLI. The pod's gateway "
+            "adds the arm's key to its provider calls; the CLI never holds it. Default: {} (none)."
+        ),
+    )
+    kappa_warn: float = Field(
+        default=0.4,
+        ge=-1,
+        le=1,
+        description="A judge whose kappa against human scores is below this is flagged.",
+    )
+
+
 class LongJobsSettings(BaseModel):
     max_deadline_minutes: int = Field(
         default=70,
@@ -3198,6 +3957,12 @@ class WorkflowsSettings(BaseModel):
     )
     payload_retention_days: int = Field(
         default=7, ge=1, description="Days a workflow trigger's received payloads are kept."
+    )
+    code_io_max_bytes: int = Field(
+        default=4 << 20, gt=0, description="Largest inputs or result a workflow code step takes."
+    )
+    run_output_max_bytes: int = Field(
+        default=64 << 20, gt=0, description="Most bytes of step results one workflow run holds."
     )
 
 
@@ -3365,6 +4130,14 @@ class RetentionSettings(BaseModel):
         ge=0,
         description="Days to keep a channel's last known name after it was last seen.",
     )
+    company_data_calls_days: int = Field(
+        default=90,
+        ge=0,
+        description=(
+            "Days to keep the record of calls to company-data servers: who called which tool, "
+            "where, and how it ended."
+        ),
+    )
     archived_tenants_days: int = Field(
         default=30,
         ge=0,
@@ -3378,7 +4151,27 @@ class RetentionSettings(BaseModel):
 
 
 class Settings(BaseSettings):
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "mcp_identity" and self.__dict__:
+            previous = self.__dict__.get("mcp_identity")
+            previous_names = (
+                previous.door_names
+                if isinstance(previous, McpIdentitySettings)
+                else frozenset[str]()
+            )
+            if previous_names != (
+                value.door_names if isinstance(value, McpIdentitySettings) else frozenset()
+            ):
+                raise ValueError("door membership requires fresh settings")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "mcp_identity" and self.mcp_identity.door_names:
+            raise ValueError("door membership requires fresh settings")
+        super().__delattr__(name)
+
     compute: ComputeSettings = Field(default_factory=ComputeSettings)
+    evals: EvalsSettings = Field(default_factory=EvalsSettings)
     long_jobs: LongJobsSettings = Field(default_factory=LongJobsSettings)
     workflows: WorkflowsSettings = Field(
         default_factory=WorkflowsSettings,
@@ -3544,6 +4337,7 @@ class Settings(BaseSettings):
             "Bounded image embeds still run when this is unset."
         ),
     )
+    artifact_pages: ArtifactPagesSettings = Field(default_factory=ArtifactPagesSettings)
     defaults_root: Path = Field(
         default_factory=lambda: Path("defaults"),
         description=(
@@ -3609,11 +4403,12 @@ class Settings(BaseSettings):
     @model_validator(mode="before")
     @classmethod
     def _drop_removed_fields(cls, values: object) -> object:
-        """A removed field left in the environment is ignored with a warning, not fatal."""
-        return (
-            without_removed_fields(cast("dict[str, object]", values))
-            if isinstance(values, dict)
-            else values
+        """A removed field or block left in the environment is ignored with a warning, not
+        fatal."""
+        if not isinstance(values, dict):
+            return values
+        return without_removed_blocks(
+            without_removed_fields(cast("dict[str, object]", values)), os.environ
         )
 
     @model_validator(mode="after")
@@ -3638,6 +4433,25 @@ class Settings(BaseSettings):
         if not was_set and raw is None:
             policy.__pydantic_fields_set__.discard("enabled")  # a default, not an operator value
         self.tool_safety = policy
+        return self
+
+    @model_validator(mode="after")
+    def _artifact_pages_listed(self) -> Settings:
+        """A shared content host shares storage and cookies across pages, and an org domain
+        makes people members of workspaces: both only for workspaces named one by one."""
+        pages = self.artifact_pages
+        if self.web is not None and self.web.artifact_content_shared_host and not pages.listed:
+            raise ValueError(
+                "DAIMON_WEB__ARTIFACT_CONTENT_SHARED_HOST needs "
+                "DAIMON_ARTIFACT_PAGES__WORKSPACES to list workspaces, not `*`"
+            )
+        if pages.org_domains and (
+            not pages.listed or self.web is None or self.web.artifact_site_url is None
+        ):
+            raise ValueError(
+                "DAIMON_ARTIFACT_PAGES__ORG_DOMAINS needs DAIMON_WEB__ARTIFACT_SITE_URL and "
+                "DAIMON_ARTIFACT_PAGES__WORKSPACES to list workspaces, not `*`"
+            )
         return self
 
     @model_validator(mode="after")
@@ -3667,6 +4481,14 @@ class Settings(BaseSettings):
         # Validation errors must never echo a raw value (crypto keys, API keys).
         hide_input_in_errors=True,
     )
+
+
+def serves_discord_guild(settings: Settings, guild_id: int) -> bool:
+    """Whether this deployment serves the guild. Non-production serves only configured ones."""
+    name = settings.environment.name
+    if not isinstance(name, str) or not name:  # pyright: ignore[reportUnnecessaryIsInstance]
+        return True
+    return settings.discord is not None and guild_id in settings.discord.command_guild_ids
 
 
 def load_settings(*, _env_file: str | None = ".env") -> Settings:
@@ -3723,6 +4545,41 @@ class FeatureEnvSettings(BaseSettings):
     )
 
 
+class ArtifactPagesEnvSettings(BaseSettings):
+    """Only `DAIMON_ARTIFACT_PAGES__*`, for a reader handed no `Settings`."""
+
+    artifact_pages: ArtifactPagesSettings = Field(default_factory=ArtifactPagesSettings)
+
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+class _DatabaseRoleSettings(BaseModel):
+    apply_role_timeouts: bool = False
+
+
+class _DatabaseRoleSettingsSource(BaseSettings):
+    """Database timeout toggle for entry points without full app settings."""
+
+    database: _DatabaseRoleSettings = Field(default_factory=_DatabaseRoleSettings)
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
+def load_database_role_timeouts() -> bool:
+    return _DatabaseRoleSettingsSource().database.apply_role_timeouts
+
+
 class _CryptoSettingsSource(BaseSettings):
     """Crypto-only settings for migrations and standalone store sessions."""
 
@@ -3774,39 +4631,3 @@ class _WatchesSettingsSource(BaseSettings):
 def load_watches_settings() -> WatchesSettings:
     """Read the producer gate without loading unrelated credentials or local dotenv files."""
     return _WatchesSettingsSource().watches
-
-
-class _SelfHostedSettingsSource(BaseSettings):
-    """Admission settings without unrelated API or database configuration."""
-
-    selfhosted: SelfHostedSettings = Field(default_factory=SelfHostedSettings)
-    model_config = SettingsConfigDict(
-        env_prefix="DAIMON_",
-        env_nested_delimiter="__",
-        env_file=".env",
-        extra="ignore",
-        hide_input_in_errors=True,
-    )
-
-
-def load_selfhosted_settings(*, _env_file: str | None = ".env") -> SelfHostedSettings:
-    """Read the operator admission switch without constructing provider clients."""
-    return _SelfHostedSettingsSource(_env_file=_env_file).selfhosted  # pyright: ignore[reportCallIssue]
-
-
-class _BillingSettingsSource(BaseSettings):
-    """Tariff discovery without unrelated provider or database configuration."""
-
-    billing: BillingSettings = Field(default_factory=BillingSettings)
-    model_config = SettingsConfigDict(
-        env_prefix="DAIMON_",
-        env_nested_delimiter="__",
-        env_file=".env",
-        extra="ignore",
-        hide_input_in_errors=True,
-    )
-
-
-def load_billing_settings(*, _env_file: str | None = ".env") -> BillingSettings:
-    """Read billing policy without constructing a host or provider clients."""
-    return _BillingSettingsSource(_env_file=_env_file).billing  # pyright: ignore[reportCallIssue]

@@ -260,6 +260,7 @@ async def test_real_gate_and_adapter_denial_have_no_native_sends_or_provider_roo
             runtime=SimpleNamespace(
                 turn_deps=deps,
                 sessionmaker=deps.sessionmaker,
+                deployment_default=deps.deployment_default,
                 settings=SimpleNamespace(discord=None),
             ),
             _wait_for_orphan_recovery=AsyncMock(),

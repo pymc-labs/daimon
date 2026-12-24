@@ -25,7 +25,7 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from .drive import SCOPE, Result, drive
 from .openai_fake import Persistence
 from .script import EARLIER, Clock, End, Script, piece
-from .wire import Progress, unavailable
+from .wire import Progress
 
 PROFILE = "selfhosted.loop"
 
@@ -137,8 +137,8 @@ class HarnessWire:
                 if drop == "read_error":
                     raise httpx.ReadError("connection reset mid-turn", request=request)
                 raise httpx.RemoteProtocolError("peer closed mid-chunk", request=request)
-            if self.progress.read_fails():
-                return unavailable(request)
+            if (failure := self.progress.read_failure()) is not None:
+                return failure
             # Each poll after the send is one script step.
             conn, _ = self.progress.connect()
             if conn.end in ("read_error", "protocol_error"):
@@ -159,6 +159,10 @@ class HarnessWire:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path == "/v0/healthz":
+            return httpx.Response(
+                200, json={"ok": True, "protocol": "daimon-harness/0", "version": "test"}
+            )
         if request.method == "GET" and path.endswith("/events"):
             return self.poll(request)
         body = json.loads(request.content) if request.content else {}
@@ -213,7 +217,7 @@ async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
             agents=cast(Agents, _Resources(agent)),
             environments=cast(Environments, _Resources(environment)),
             authorization=lambda scope, kind, id_: scope == SCOPE,
-            deployment="gpt-6-luna",
+            model="gpt-6-luna",
         )
         created = await backend.sessions.create(
             SCOPE,

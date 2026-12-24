@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TextIO
 
@@ -29,6 +29,7 @@ class NdjsonLifecycle:
     stdout: TextIO
     session_id: str
     turn_id: str
+    terminal_sent: bool = field(default=False, init=False)
 
     async def on_render(self, state: TurnState) -> None:
         return None
@@ -68,6 +69,7 @@ class NdjsonLifecycle:
         )
 
     def _emit(self, event: RunStreamEvent) -> None:
+        self.terminal_sent = self.terminal_sent or event.kind == "terminal"
         self.stdout.write(serialize_event(event) + "\n")
         self.stdout.flush()
 

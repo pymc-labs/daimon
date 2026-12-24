@@ -16,8 +16,8 @@ from unittest.mock import MagicMock
 import discord
 import pytest
 from daimon.adapters.discord.bot import (
-    _build_ready_embed,  # pyright: ignore[reportPrivateUsage]
-    _build_welcome_embed,  # pyright: ignore[reportPrivateUsage]
+    _build_ready_card,  # pyright: ignore[reportPrivateUsage]
+    _build_welcome_card,  # pyright: ignore[reportPrivateUsage]
     _responder_handle,  # pyright: ignore[reportPrivateUsage]
     _setting_up_message,  # pyright: ignore[reportPrivateUsage]
     admission_refusal_message,
@@ -31,6 +31,7 @@ from daimon.adapters.discord.privacy_panel.panel import (
     build_privacy_main_container,
 )
 from daimon.core.config import DiscordSettings
+from daimon.core.discord_card import component_text
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.purge import AccountPurgeResult, PurgeReport
 from pydantic import SecretStr
@@ -130,17 +131,23 @@ class TestSettingUpMessage:
         )
 
 
-class TestWelcomeAndReadyEmbeds:
+def _card_text(card: discord.ui.LayoutView) -> str:
+    """A card's words, and the proof it is one container with no stripe and no embed."""
+    (container,) = card.to_components()
+    assert container["type"] == 17
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    return "\n".join(component_text([container]))
+
+
+class TestWelcomeAndReadyCards:
     def test_setting_up_text_is_plain(self) -> None:
-        embed = _build_welcome_embed()
-        assert embed.title == "⏳ Setting up…"
-        assert embed.description == "Getting ready. This takes a moment."
-        assert not embed.fields, "no progress talk the reader cannot act on"
+        assert _card_text(_build_welcome_card()) == (
+            "### ⏳ Setting up…\nGetting ready. This takes a moment."
+        )
 
     def test_ready_text_names_what_it_does_one_thing_to_try_and_the_setup_phrase(self) -> None:
-        embed = _build_ready_embed("daimon")
-        assert embed.title == "👋 Daimon is ready"
-        assert embed.description == (
+        assert _card_text(_build_ready_card("daimon")) == (
+            "### 👋 Daimon is ready\n"
             "I answer questions about data and write code, charts and notebooks.\n"
             "Try it: mention `@daimon` with a question, "
             "or attach a CSV and ask me to summarise it.\n"
@@ -148,11 +155,11 @@ class TestWelcomeAndReadyEmbeds:
         )
 
     def test_ready_text_uses_the_configured_bot_name(self) -> None:
-        assert "`@daimon-staging`" in (_build_ready_embed("daimon-staging").description or "")
+        assert "`@daimon-staging`" in _card_text(_build_ready_card("daimon-staging"))
 
     def test_ready_text_adds_credit_only_when_known(self) -> None:
-        assert "credit" not in (_build_ready_embed("daimon").description or "")
-        with_credit = _build_ready_embed("daimon", credit=Decimal("10")).description or ""
+        assert "credit" not in _card_text(_build_ready_card("daimon"))
+        with_credit = _card_text(_build_ready_card("daimon", credit=Decimal("10")))
         assert "You have $10.00 of credit. Each answer shows what's left." in with_credit
 
 

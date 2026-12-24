@@ -40,6 +40,12 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.coordination import (
+    APPROVAL_CASES,
+    SHUTDOWN_CASES,
+    ApprovalRace,
+    check_rule_shutdown,
+)
 from microsoft_teams.api import (
     Account,
     AdaptiveCardInvokeActivity,
@@ -69,14 +75,14 @@ _tool_rule_card_reference = partial(
     ToolRuleCardReference,
     agent_id="ma-1",
     agent_name="Helper",
-    tool_key="linear/create_issue",
+    tool_key="issues/create_issue",
     server_url="https://example.test/mcp",
 )
 
 
 def _prompt(*, expires_in: timedelta = timedelta(minutes=10)) -> ConfirmationPrompt:
     call = ToolCall(
-        tool_use_id="tu_1", server_name="linear", tool_name="create_issue", input={"title": "Bug"}
+        tool_use_id="tu_1", server_name="issues", tool_name="create_issue", input={"title": "Bug"}
     )
     now = datetime.now(UTC)
     prompt = prompt_for_tool_call(call, requester_platform_user_id=AAD_OBJECT_ID, now=now)
@@ -220,7 +226,7 @@ async def test_always_ack_precedes_live_admin_check() -> None:
     checked = asyncio.Event()
     release = asyncio.Event()
 
-    async def subject(_clicker: str) -> Subject:
+    async def subject(_clicker: str, _db: object = None) -> Subject:
         checked.set()
         await release.wait()
         return Subject()
@@ -324,51 +330,253 @@ async def test_always_save_failure_marks_edit_done_and_approves_once(
     assert "Approved once by" in _json(sender, -1)
 
 
-async def test_blocked_always_save_does_not_block_retirement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    prompt = _prompt().model_copy(
-        update={
-            "tool_rules_enabled": True,
-            "tool_rule": _tool_rule_card_reference(tenant_id=uuid.uuid4()),
-        }
-    )
+@pytest.mark.parametrize("mode", APPROVAL_CASES)
+async def test_blocked_always_save_does_not_block_retirement(monkeypatch, db_session_factory, mode):
+    race = ApprovalRace(db_session_factory, mode, OTHER_AAD_OBJECT_ID)
+    prompt = await race.prompt(_prompt(), platform="teams", workspace_id=ENTRA_TENANT_ID)
+    assert prompt.tool_rule is not None
     sender = FakeSender()
     cards = TeamsConfirmationCards(sender)
-    waiting = asyncio.create_task(
-        cards.hook(conversation_id=CONVERSATION_ID, service_url=SERVICE_URL)(prompt)
+    runtime = MagicMock(sessionmaker=db_session_factory, group_members=GroupMembersCache())
+    runtime.settings.turn = TurnSettings(channel_backends=False)
+    runtime.settings.teams.tenant_id = ENTRA_TENANT_ID
+    runtime.settings.teams.admin_team_id = "0f2c8a51-7d3e-4b9a-8c61-2e5f4a9b7c10"
+    owners = frozenset({OTHER_AAD_OBJECT_ID}) if mode == "native" else frozenset()
+    runtime.team_owners = AsyncMock(return_value=owners)
+    runtime.team_members = AsyncMock(return_value=frozenset({OTHER_AAD_OBJECT_ID}))
+    hook = cards.hook(
+        conversation_id=CONVERSATION_ID,
+        service_url=SERVICE_URL,
+        team_group_id=runtime.settings.teams.admin_team_id,
+        runtime=runtime,
+        tenant_id=prompt.tool_rule.tenant_id,
     )
-    while not sender.sent:
-        await asyncio.sleep(0)
+    waiting = asyncio.create_task(hook(prompt))
+    async with asyncio.timeout(2):
+        while not sender.sent:
+            await asyncio.sleep(0)
     token_match = re.search(r'"token":"([^"]+)"', _json(sender, 0))
     assert token_match is not None
     token = token_match.group(1)
-    posted = cards._controls.cards[token]
-    object.__setattr__(posted, "rule_factory", MagicMock())
-    object.__setattr__(
-        posted,
-        "rule_subject",
-        AsyncMock(return_value=Subject(is_admin=True, platform_user_id=OTHER_AAD_OBJECT_ID)),
+    await race.arm(monkeypatch, confirmation_module, prompt)
+    action = _click(token, "always", OTHER_AAD_OBJECT_ID)
+    response = await cards.on_action(action)
+    assert response.value == "Checking you're an admin..."
+    (click,) = cards._always_tasks
+
+    def rendered():
+        return _json(sender, -1)
+
+    def notice():
+        return shown_text(action.send.await_args.args[0])
+
+    await race.check(prompt, waiting, click, rendered, notice)
+    if mode == "cancel-live":
+        assert f"Always allowed by {USER_NAME}" in rendered()
+    if mode != "construction-failure":
+        assert "Approved once by" in _json(sender, 1)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dm",
+        "group",
+        "departed",
+        "lookup-failed",
+        "dm-departed",
+        "dm-failed",
+        "later-team",
+        "no-match",
+        "incoming",
+        "stored",
+        "foreign-owner",
+        "marked-during-save",
+        "wrong-tenant",
+    ],
+)
+async def test_always_checks_the_clicker_in_the_current_workspace(
+    db_clean, db_committing_engine, case
+):
+    from dataclasses import replace
+
+    from daimon.adapters.teams.app import TeamsApp
+    from daimon.adapters.teams.direct_chats import BotNotInTeam, SdkDirectChats
+    from daimon.core._models import AgentToolRuleHistoryRecord
+    from daimon.core.native_admins import GroupLookupFailed
+    from daimon.core.stores import agent_tool_rules
+    from daimon.core.stores.identity import get_or_create_platform_principal, mark_principal_foreign
+    from daimon.core.stores.teams_installations import record_teams_chat, record_teams_installation
+    from sqlalchemy import func, select
+
+    from .conftest import GROUP_CHAT_ID, TEAM_GROUP_ID, THREAD_ID, build_teams_runtime
+
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    user = OTHER_AAD_OBJECT_ID
+    mode = "native" if case == "foreign-owner" else "complete"
+    race = ApprovalRace(factory, mode, user)
+    prompt = await race.prompt(_prompt(), platform="teams", workspace_id=ENTRA_TENANT_ID)
+    reference = prompt.tool_rule
+    assert reference is not None
+    tenant_id = reference.tenant_id
+    foreign_id = str(uuid.UUID(int=99))
+    search = case in {"later-team", "no-match"}
+    chat = case in {"dm", "group", "dm-departed", "dm-failed"} or search
+    conversation = GROUP_CHAT_ID if case == "group" else CONVERSATION_ID if chat else THREAD_ID
+    kind = "groupChat" if case == "group" else "personal" if chat else "channel"
+    first_group = str(uuid.UUID(int=51))
+    second_group = str(uuid.UUID(int=52))
+    async with factory.begin() as db:
+        principal = await get_or_create_platform_principal(
+            db, tenant_id=tenant_id, platform="teams", external_id=user
+        )
+        if case in {"stored", "foreign-owner"}:
+            await mark_principal_foreign(db, principal_id=principal.id, home_id=foreign_id)
+        if chat:
+            await record_teams_chat(db, tenant_id=tenant_id, conversation_id=conversation)
+        if search:
+            for name, group in (("A", first_group), ("B", second_group)):
+                await record_teams_installation(
+                    db, tenant_id=tenant_id, team_id=f"team-{name}", group_id=group, name=name
+                )
+
+    roster_reads: list[str] = []
+    chat_reads: list[tuple[str, str]] = []
+
+    async def roster(group: str) -> frozenset[str]:
+        roster_reads.append(group)
+        if search:
+            if group == first_group:
+                raise GroupLookupFailed("unavailable")
+            assert group == second_group
+            return frozenset() if case == "no-match" else frozenset({user})
+        assert group == TEAM_GROUP_ID
+        if len(roster_reads) == 2:
+            if case == "departed":
+                return frozenset()
+            if case == "lookup-failed":
+                raise GroupLookupFailed("unavailable")
+            if case == "marked-during-save":
+                async with factory.begin() as db:
+                    await mark_principal_foreign(db, principal_id=principal.id, home_id=foreign_id)
+        return frozenset({user})
+
+    async def member(
+        conversation_id: str, aad_object_id: str, *, strict: bool = False
+    ) -> str | None:
+        chat_reads.append((conversation_id, aad_object_id))
+        assert strict
+        if search:
+            raise BotNotInTeam
+        if len(chat_reads) == 2:
+            if case == "dm-departed":
+                return None
+            if case == "dm-failed":
+                raise TimeoutError("unavailable")
+        return "29:member"
+
+    runtime = build_teams_runtime(factory, admins=(user,) if mode == "native" else ())
+    runtime.settings.turn = TurnSettings(channel_backends=False)
+    runtime = replace(runtime, team_members=roster)
+    sender = FakeSender()
+    direct = MagicMock(spec=SdkDirectChats)
+    direct.member = AsyncMock(side_effect=member)
+    app = TeamsApp(
+        runtime=runtime,
+        sender=sender,
+        commands={},
+        bot_token=AsyncMock(return_value=None),
+        direct=direct,
     )
-    entered = asyncio.Event()
-    release = asyncio.Event()
+    cards = app.confirmations
+    hook = cards.hook(
+        conversation_id=conversation,
+        service_url=SERVICE_URL,
+        team_group_id=None if chat else TEAM_GROUP_ID,
+        runtime=app.runtime,
+        tenant_id=tenant_id,
+    )
+    waiting = asyncio.create_task(hook(prompt))
+    try:
+        async with asyncio.timeout(3):
+            while not cards._controls.cards:
+                if waiting.done():
+                    waiting.result()
+                    pytest.fail("the confirmation ended before posting")
+                await asyncio.sleep(0)
+            (token,) = cards._controls.cards
+            payload = make_card_action(VERB, "always", user=user, token=token)
+            payload["conversation"] = {
+                "id": conversation,
+                "conversationType": kind,
+                "tenantId": foreign_id if case == "wrong-tenant" else ENTRA_TENANT_ID,
+            }
+            payload["channelData"] = {
+                "tenant": {"id": foreign_id if case == "incoming" else ENTRA_TENANT_ID}
+            }
+            click = SimpleNamespace(
+                activity=AdaptiveCardInvokeActivity.model_validate(payload), send=AsyncMock()
+            )
+            await cards.on_action(click)
+            await asyncio.gather(*cards._always_tasks)
+            assert await drain_card_edits(1) == 0
 
-    async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        entered.set()
-        await release.wait()
-        return "saved"
+            refused = case in {
+                "incoming",
+                "stored",
+                "foreign-owner",
+                "wrong-tenant",
+                "no-match",
+            }
+            saved = case in {"dm", "group", "later-team"}
+            if refused:
+                assert token in cards._controls.cards
+                assert not waiting.done()
+                assert len(sender.sent) == 1
+            else:
+                assert token not in cards._controls.cards
+                result = await waiting
+                assert isinstance(result, ApprovedConfirmation)
+                assert result.answer == "approved"
+                if saved:
+                    assert "Always allowed by" in _json(sender, -1)
+                else:
+                    assert "Approved once by" in _json(sender, -1)
+                    assert "Always allowed by" not in _json(sender, -1)
+                    assert shown_text(click.send.await_args.args[0]) == (
+                        confirmation_module.SAVE_FAILED_MESSAGE
+                    )
 
-    monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
-    await cards.on_action(_click(token, "always", OTHER_AAD_OBJECT_ID))
-    await entered.wait()
-    result = await asyncio.wait_for(waiting, 1)
-    assert isinstance(result, ApprovedConfirmation)
-    await asyncio.wait_for(result.retire_unsent(), 0.5)
-    assert cards._always_tasks
-    release.set()
-    await asyncio.gather(*cards._always_tasks)
-    assert await drain_card_edits(1) == 0
-    assert "Stopped" in _json(sender, -1)
+            async with factory() as db:
+                rows = await agent_tool_rules.list_stored_rules(db, tenant_id=tenant_id)
+                history = await db.scalar(
+                    select(func.count())
+                    .select_from(AgentToolRuleHistoryRecord)
+                    .where(AgentToolRuleHistoryRecord.tenant_id == tenant_id)
+                )
+            assert history == len(rows) == int(saved)
+            if saved:
+                (row,) = rows
+                assert (row.rule, row.set_by, row.revision, row.scope) == ("allow", user, 1, "chat")
+                assert (row.agent_id, row.tool_key, row.channel_id) == (
+                    reference.agent_id,
+                    reference.tool_key,
+                    None,
+                )
+            if chat:
+                count = 1 if refused else 2
+                assert chat_reads == [(conversation, user)] * count
+                expected = [first_group, second_group] * count if search else []
+                assert roster_reads == expected
+            elif case in {"departed", "lookup-failed", "marked-during-save"}:
+                assert roster_reads == [TEAM_GROUP_ID, TEAM_GROUP_ID]
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+        await asyncio.gather(waiting, *cards._always_tasks, return_exceptions=True)
+        await drain_card_edits(1)
+        await runtime.http_client.aclose()
+        await runtime.anthropic.close()
 
 
 async def test_turn_cancel_after_always_settle_keeps_stopped_card(
@@ -401,11 +609,19 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
     release = asyncio.Event()
 
     async def blocked_save(*_args: object, **_kwargs: object) -> str:
-        waiting.cancel()
         entered.set()
         await release.wait()
         return "saved"
 
+    claim = cards._controls.claim_admin
+
+    def claim_and_cancel(*args):
+        refusal = claim(*args)
+        if refusal is None:
+            waiting.cancel()
+        return refusal
+
+    monkeypatch.setattr(cards._controls, "claim_admin", claim_and_cancel)
     monkeypatch.setattr(confirmation_module, "save_always_allow", blocked_save)
     await cards.on_action(_click(token, "always", OTHER_AAD_OBJECT_ID))
     await entered.wait()
@@ -850,3 +1066,17 @@ async def test_always_click_carries_the_clicks_own_conversation_as_its_origin(
     )
     assert bool(subject.inside) is inside
     assert bool(decision) is inside, decision.reason
+
+
+@pytest.mark.parametrize("mode", SHUTDOWN_CASES)
+async def test_runtime_drains_rule_saves_before_disposal(monkeypatch, mode):
+    from contextlib import nullcontext
+
+    from daimon.adapters.teams import runtime
+
+    settings = MagicMock()
+    settings.crypto.keys = ()
+    monkeypatch.setattr(runtime, "hold_owner_key", lambda *_args: nullcontext())
+    await check_rule_shutdown(
+        monkeypatch, runtime, lambda: runtime.build_runtime(settings), mode=mode, engines=2
+    )

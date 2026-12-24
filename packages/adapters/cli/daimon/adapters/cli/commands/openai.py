@@ -138,13 +138,15 @@ async def _seed_default_skills(
     matching what `daimon defaults apply` seeds on the Anthropic path.
 
     A skill a default agent limits to some platforms (`microsoft-365`) is left
-    out: only the Anthropic backend adds those, per session on their platforms.
+    out: only the Anthropic backend adds those, per session on their platforms. So is a
+    capability's skill (`WORKSPACE_SKILLS`), which follows that capability per session.
     """
     from daimon.core.defaults.loader import load_platform_skills, load_skill_paths
+    from daimon.core.features.registry import WORKSPACE_SKILLS
 
     limited = {
         ref.skill_id for refs in load_platform_skills(defaults_root).values() for ref in refs
-    }
+    } | set(WORKSPACE_SKILLS)
     refs: list[SkillRef] = []
     for skill_dir in load_skill_paths(defaults_root / "skills"):
         if skill_dir.name in limited:

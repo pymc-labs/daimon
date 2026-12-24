@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -10,6 +11,7 @@ import pytest
 from daimon.adapters.discord import workflow_delivery
 from daimon.adapters.discord.workflow_asks import claim_message
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.discord_card import component_text
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -165,7 +167,7 @@ async def test_ask_reviewer_in_a_thread_refuses_strangers_and_leaves_chat_alone(
     assert not await _claims(world, harness, DERICK, "lunch?", None), "other chat is a turn"
     assert await _claims(world, harness, STRANGER, "ship it", ask.message_id)
     refusal = harness.gateway.surviving_messages()[-1]
-    assert "Ask " in refusal.embed_texts[-1], refusal
+    assert "Ask " in component_text(json.loads(refusal.payload_json)["components"])[-1], refusal
     assert (await world.get(run.id)).status != "succeeded", "a stranger cannot answer"
     assert await _claims(world, harness, DERICK, "Ship it", ask.message_id)
     output = (await world.steps(run.id))["f"].output

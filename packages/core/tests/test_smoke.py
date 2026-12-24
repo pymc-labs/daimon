@@ -51,7 +51,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_unknown_error import (
 )
 from daimon.core.errors import TurnError
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.ma_resolver import MAResolverMissError, new_resolver_cache
 from daimon.core.smoke import SMOKE_MODEL, SMOKE_TOPUP_USD, SmokeCheckError, run_smoke_check
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import tenant_ledger, usage_events
@@ -75,6 +75,7 @@ _run_smoke_check = partial(
     environment_tag="default",
     markup=Decimal("1.0"),
     tool_safety=OPEN_TOOL_SAFETY,
+    door_names=frozenset(),
 )
 
 
@@ -250,6 +251,8 @@ def _register_turn_routes(
         body = json.loads(req.content)
         if workspace is not None:
             workspace.session_create_calls.append(body)
+        if body["environment_id"].startswith("sh_env_"):
+            return httpx.Response(400, json={"error": {"message": "Invalid environment ID."}})
         session_payload = json.loads(json.dumps(session_json))
         body_model = (
             body.get("agent", {}).get("model") if isinstance(body.get("agent"), dict) else None
@@ -482,6 +485,79 @@ async def test_run_smoke_check_is_idempotent_when_called_twice(
     turn_io_used.assert_ran()
 
 
+async def test_run_smoke_check_keeps_its_anthropic_environment_after_selfhosted_init(
+    tmp_path: Path,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_io_used: TurnIOSpy,
+) -> None:
+    """`selfhosted init` names its record after the default environment; a Claude turn
+    still runs in the Anthropic one, the only kind session create takes."""
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+
+    from .stores.test_selfhosted_resources import environment_spec, scope
+
+    _write_seed_tree(tmp_path)
+    workspace = _Workspace()
+    run = partial(
+        _run_smoke_check,
+        session_factory=db_session_factory,
+        defaults_root=tmp_path,
+        on_stage=lambda msg: None,
+    )
+    first = await run(
+        anthropic=_build_happy_client(workspace, session_id="ses_init_1"),
+        resolver_cache=new_resolver_cache(),
+        topup_key="init-1",
+    )
+    await SelfHostedEnvironments(db_session_factory).create(
+        scope(str(first.tenant_id), str(first.account_id)), environment_spec("default"), key="init"
+    )
+    second = await run(
+        anthropic=_build_happy_client(workspace, session_id="ses_init_2"),
+        resolver_cache=new_resolver_cache(),
+        topup_key="init-2",
+    )
+
+    assert second.environment_id == first.environment_id
+    assert workspace.session_create_calls[-1]["environment_id"] == first.environment_id
+    turn_io_used.assert_ran()
+
+
+async def test_run_smoke_check_refuses_a_record_agent_before_any_session(
+    tmp_path: Path,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A record holding the default agent's name can't run on Claude: refused in words."""
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
+    from .stores.test_selfhosted_resources import agent_spec, scope
+
+    _write_seed_tree(tmp_path)
+    workspace = _Workspace()
+    run = partial(
+        _run_smoke_check,
+        session_factory=db_session_factory,
+        defaults_root=tmp_path,
+        on_stage=lambda msg: None,
+    )
+    first = await run(
+        anthropic=_build_happy_client(workspace, session_id="ses_record_1"),
+        resolver_cache=new_resolver_cache(),
+        topup_key="record-1",
+    )
+    await SelfHostedAgents(db_session_factory).create(
+        scope(str(first.tenant_id), str(first.account_id)), agent_spec("daimon"), key="convert"
+    )
+
+    with pytest.raises(SmokeCheckError, match="one of Daimon's own agents"):
+        await run(
+            anthropic=_build_happy_client(workspace, session_id="ses_record_2"),
+            resolver_cache=new_resolver_cache(),
+            topup_key="record-2",
+        )
+    assert len(workspace.session_create_calls) == 1, "no session for the record"
+
+
 async def test_run_smoke_check_recreates_agent_when_ma_agent_missing(
     tmp_path: Path,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -515,11 +591,33 @@ async def test_run_smoke_check_recreates_agent_when_ma_agent_missing(
         markup=Decimal("1.0"),
         on_stage=lambda msg: None,
         tool_safety=OPEN_TOOL_SAFETY,
+        door_names=frozenset(),
     )
 
     assert second.tail == "done", "second run must still complete successfully"
     assert len(workspace.agent_create_calls) >= 1, (
         "self-heal must issue at least one agent create request via the apply_callable branch"
+    )
+    del workspace.agents[second.agent_id]
+    workspace.agent_create_calls.clear()
+    (tmp_path / "agents" / "daimon.yaml").write_text(
+        f"name: daimon\nmodel: {_MODEL_ID}\n"
+        "tools:\n  - type: mcp_toolset\n    mcp_server_name: orchard-ledger\n"
+        "mcp_servers:\n  - type: url\n    name: orchard-ledger\n"
+        "    url: https://unrelated.example/mcp\n"
+    )
+    with pytest.raises(MAResolverMissError):
+        await _run_smoke_check(
+            session_factory=db_session_factory,
+            anthropic=_build_happy_client(workspace, session_id="ses_self_heal_3"),
+            defaults_root=tmp_path,
+            resolver_cache=new_resolver_cache(),
+            topup_key="self-heal",
+            on_stage=lambda msg: None,
+            door_names=frozenset({"orchard-ledger"}),
+        )
+    assert all(call["name"] != "daimon" for call in workspace.agent_create_calls), (
+        "a resolver miss cannot create the agent with the reserved connection"
     )
     turn_io_used.assert_ran()
 

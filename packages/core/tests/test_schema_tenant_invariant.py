@@ -39,6 +39,8 @@ _TENANT_ID_EXEMPT: dict[str, str] = {
     "discord_worker_heartbeats": "process liveness for worker ownership; holds no tenant data",
     "provider_key_cooldowns": "a provider API key's rate-limit wait per model; keyed by key digest, holds no tenant data",
     "discord_gateway_lease": "one row per database: which process holds the Discord gateway; no tenant data",
+    "space_release_seen": "one row per running process and its schema level; holds no tenant data",
+    "space_schema_floor": "one row per database: the lowest schema level a process may run at",
     # Keyed by agent_id, which is uuid5(tenant_id, ma_agent_id) via
     # derive_agent_uuid — tenant-salted, so globally unique per tenant.
     "agent_google_binding": "keyed by tenant-salted agent_id (uuid5)",
@@ -64,6 +66,10 @@ _TENANT_ID_EXEMPT: dict[str, str] = {
     # The account fence for mux writers: a deleted account may have private state in
     # any tenant, and the fence must outlive the tenant the account was created in.
     "erased_account": "one bare account id per erased account; spans every tenant it was in",
+    "erasure_work": (
+        "deployment-wide receiver work survives tenant removal; the permanent "
+        "account and exact receiver identify it; no tenant-facing access"
+    ),
     # A web login groups one person's chat accounts across workspaces. Access
     # always joins through a tenant's web_identities row for an active member.
     "web_logins": "one web login spans every workspace its accounts reach",
@@ -118,9 +124,11 @@ _TENANT_ID_EXEMPT: dict[str, str] = {
     # per-tenant isolation is enforced at request time by the hub middleware
     # rather than by a column.
     "hub_oauth_kv": "OAuthProxy login state keyed by (collection, key); tenant lives in the token claims, not the row",
+    "file_grant_attempts": "keyed by grant_id (FK to file_grants.id, which names one tenant)",
     # Promo codes are created by the operator for the whole deployment and hold
     # no tenant data; each tenant's use of one is a promo_redemptions row, which
     # carries tenant_id.
+    "company_data_switch": "one row for this install; holds no tenant data",
     "deployment_identity": "one row naming this install; holds no tenant data",
     "promo_codes": "deployment-level operator codes; per-tenant redemptions carry tenant_id",
 }

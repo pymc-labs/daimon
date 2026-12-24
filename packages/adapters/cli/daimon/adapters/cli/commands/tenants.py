@@ -6,9 +6,11 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from types import EllipsisType
 from typing import Annotated, Literal
 
 import httpx
+import structlog
 import typer
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION, YES_OPTION
@@ -23,6 +25,8 @@ from daimon.core.access_policy import (
 )
 from daimon.core.billing import credit_note_slug, manual_credit
 from daimon.core.config import load_settings
+from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.errors import SettlePending, StoreError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.native_admins import verify_backend_actor
@@ -42,14 +46,25 @@ from daimon.core.stores.access_policy import (
     lock_access_policy,
     lock_policy_writes_exclusive,
     policy_write_transaction,
+    selfhosted_allowlist,
     set_access_policy,
 )
-from daimon.core.stores.domain import Platform, TenantBackendPolicy
+from daimon.core.stores.domain import Platform, TenantBackendPolicy, TenantDependentCounts
+from daimon.core.stores.erasure_capture import capture_workspace
+from daimon.core.stores.tenant_erasure import (
+    OperatorReview,
+    Retirement,
+    TenantDependentsError,
+    TenantMissingError,
+    has_preserved_receiver_work,
+    is_completed,
+    matches_retirement,
+)
 from daimon.core.stores.tenants import (
-    delete_tenant,
     get_tenant,
     get_tenant_dependent_counts,
     list_tenants_by_platform,
+    read_tenant_target,
     set_funding_mode,
     set_turn_cap,
 )
@@ -59,6 +74,8 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
+
+log = structlog.get_logger(__name__)
 
 tenants_app = typer.Typer(help="Tenants: list, credit, caps, funding and access policy, delete.")
 access_policy_app = typer.Typer(
@@ -95,6 +112,13 @@ def tenants_backend_policy_command(
             ),
         ),
     ] = None,
+    selfhosted_models: Annotated[
+        str | None,
+        typer.Option(
+            "--selfhosted-models",
+            help="Comma-separated self-hosted model ids ('*' matches any part), or 'all'.",
+        ),
+    ] = None,
     expected_revision: Annotated[str | None, typer.Option("--expected-revision")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     yes: Annotated[bool, YES_OPTION] = False,
@@ -114,6 +138,7 @@ def tenants_backend_policy_command(
                 snapshot=snapshot,
                 output=output,
                 backends=backends,
+                selfhosted_models=selfhosted_models,
                 expected_revision=expected_revision,
                 dry_run=dry_run,
                 yes=yes,
@@ -133,6 +158,7 @@ async def tenants_backend_policy(
     snapshot: Path | None = None,
     output: Path | None = None,
     backends: str | None = None,
+    selfhosted_models: str | None = None,
     expected_revision: str | None = None,
     dry_run: bool = False,
     yes: bool = False,
@@ -146,15 +172,22 @@ async def tenants_backend_policy(
             output is None
             or snapshot is not None
             or backends is not None
+            or selfhosted_models is not None
             or expected_revision is not None
         ):
             raise typer.BadParameter("snapshot requires only --output and --actor-user")
     elif snapshot is None or output is not None:
         raise typer.BadParameter("apply/revert require --snapshot; --output is snapshot-only")
-    elif (operation == "apply" and (backends is None or expected_revision is not None)) or (
-        operation == "revert" and (backends is not None or not expected_revision)
+    elif (
+        operation == "apply"
+        and (backends is None and selfhosted_models is None or expected_revision is not None)
+    ) or (
+        operation == "revert"
+        and (backends is not None or selfhosted_models is not None or not expected_revision)
     ):
-        raise typer.BadParameter("apply requires --backends; revert requires --expected-revision")
+        raise typer.BadParameter(
+            "apply requires --backends or --selfhosted-models; revert requires --expected-revision"
+        )
     tenant_id = await _existing_tenant_id(rt, platform=platform, external_id=external_id)
     saved = None
     if snapshot is not None:
@@ -173,7 +206,10 @@ async def tenants_backend_policy(
         ):
             raise typer.BadParameter("policy snapshot belongs to another tenant or workspace")
     service = channel_backend.make_backend_service(
-        rt.sessionmaker, rt.settings.turn, capture_source=channel_backend.NO_CAPTURE
+        rt.sessionmaker,
+        rt.settings.turn,
+        capture_source=channel_backend.NO_CAPTURE,
+        deployment=rt.settings,
     )
 
     async def actor() -> channel_backend.BackendActor:
@@ -206,24 +242,40 @@ async def tenants_backend_policy(
     try:
         # `--backends default` and a snapshot taken while defaulted both go back to
         # following the deployment default.
-        if operation == "apply":
-            proposed: tuple[Provider, ...] | None = (
+        proposed: tuple[Provider, ...] | None = None
+        change_backends = operation == "revert" or backends is not None
+        if operation == "apply" and change_backends:
+            proposed = (
                 None
                 if (backends or "").strip() == "default"
                 else TypeAdapter(tuple[Provider, ...]).validate_python(
                     tuple((backends or "").split(","))
                 )
             )
-        else:
+        elif operation == "revert":
             proposed = saved.enabled_backends if saved.explicit else None
+        # `--selfhosted-models all` offers every model; a revert restores the snapshot's list.
+        # Both lists are saved in one write, so a refusal keeps both as they were.
+        listed: tuple[str, ...] | None | EllipsisType = ...
+        if operation == "revert" and saved.selfhosted_models != before.selfhosted_models:
+            listed = saved.selfhosted_models
+        elif operation == "apply" and selfhosted_models is not None:
+            text = selfhosted_models.strip()
+            listed = None if text == "all" else tuple(text.split(","))
         if not dry_run:
             confirm_or_abort(
                 console, f"{operation} backend policy for {platform}:{external_id}?", yes=yes
             )
             verified = await actor()
-        result = await service.set_tenant_allowlist(
-            tenant_id, proposed, revision, verified, dry_run=dry_run
-        )
+        result = before
+        if change_backends:
+            result = await service.set_tenant_allowlist(
+                tenant_id, proposed, revision, verified, selfhosted_models=listed, dry_run=dry_run
+            )
+        elif listed is not ...:
+            result = await service.set_selfhosted_models(
+                tenant_id, listed, revision, verified, dry_run=dry_run
+            )
     except ValidationError as exc:
         raise typer.BadParameter("invalid backend allowlist") from exc
     readback = None
@@ -321,7 +373,7 @@ def tenants_delete_command(
     console = Console(highlight=False)
 
     async def _with_defaults() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await tenants_delete(
                 rt=rt,
                 console=console,
@@ -347,95 +399,210 @@ async def tenants_delete(
 ) -> None:
     validated_platform = _validate_platform(platform)
     tenant_id = derive_tenant_uuid(platform=validated_platform, workspace_id=external_id)
-
-    async with rt.sessionmaker() as session, session.begin():
-        counts = await get_tenant_dependent_counts(session, tenant_id=tenant_id)
-
-    if counts.total > 0 and not cascade:
-        raise StoreError(
-            f"tenant has dependents (use --cascade to force): "
-            f"routines={counts.routines}, "
-            f"usage_events={counts.usage_events}, "
-            f"payment_events={counts.payment_events}, "
-            f"tenant_ledger={counts.tenant_ledger}, "
-            f"tenant_user_caps={counts.tenant_user_caps}, "
-            f"agent_files={counts.agent_files}, "
-            f"agent_github_grants={counts.agent_github_grants}, "
-            f"tenant_config={counts.tenant_config}, "
-            f"channel_config={counts.channel_config}"
+    review = await _warn_before_retiring(
+        rt,
+        console,
+        tenant_id,
+        platform=platform,
+        external_id=external_id,
+        force=force,
+        kept=False,
+        cascade=cascade,
+    )
+    confirm_or_abort(console, f"Delete tenant {platform}:{external_id}?", yes=yes)
+    retirement, left = await _retire_and_clean(rt, review)
+    try:
+        await tenant_retirement.delete_after_retirement(
+            rt.sessionmaker,
+            retirement=retirement,
+            review=review,
+            doors=rt.settings.mcp_identity.doors,
         )
+    except tenant_retirement.TenantCommitUncertainError:
+        raise
+    except StoreError as error:
+        console.print("Retirement finished. The tenant was not deleted by this step.", markup=False)
+        if isinstance(error, TenantDependentsError):
+            raise StoreError(
+                f"tenant has dependents (use --cascade to force): {_count_string(error.counts)}"
+            ) from error
+        raise
 
-    if counts.total > 0:
-        console.print(
-            f"[yellow]blast radius for {platform}:{external_id}:[/yellow]\n"
-            f"  routines={counts.routines}, "
-            f"usage_events={counts.usage_events}, "
-            f"payment_events={counts.payment_events}, "
-            f"tenant_ledger={counts.tenant_ledger}, "
-            f"tenant_user_caps={counts.tenant_user_caps}, "
-            f"agent_files={counts.agent_files}, "
-            f"agent_github_grants={counts.agent_github_grants}, "
-            f"tenant_config={counts.tenant_config}, "
-            f"channel_config={counts.channel_config}"
-        )
-
-    await _warn_before_retiring(rt, console, tenant_id, force=force, kept=False)
-    confirm_or_abort(console, f"delete tenant {platform}:{external_id}?", yes=yes)
-
-    left = await _retire_and_clean(rt, tenant_id, force=force)
-    async with rt.sessionmaker() as session, session.begin():
-        await delete_tenant(session, tenant_id=tenant_id)
-
-    console.print(f"[green]✓ deleted tenant {platform}:{external_id}[/green]")
+    console.print(f"✓ deleted tenant {platform}:{external_id}", style="green", markup=False)
     _report_left(console, left)
+    await _report_erasure(rt, console, workspace=retirement.workspace)
+
+
+def _count_string(counts: TenantDependentCounts) -> str:
+    return (
+        f"routines={counts.routines}, "
+        f"usage_events={counts.usage_events}, "
+        f"payment_events={counts.payment_events}, "
+        f"tenant_ledger={counts.tenant_ledger}, "
+        f"tenant_user_caps={counts.tenant_user_caps}, "
+        f"agent_files={counts.agent_files}, "
+        f"agent_github_grants={counts.agent_github_grants}, "
+        f"tenant_config={counts.tenant_config}, "
+        f"channel_config={counts.channel_config}"
+    )
 
 
 async def _warn_before_retiring(
-    rt: CliRuntime, console: Console, tenant_id: uuid.UUID, *, force: bool, kept: bool
-) -> None:
-    """Refuse while usage is settling (unless forced) and show the balance at stake."""
-    async with rt.sessionmaker() as session:
-        settling = await tenant_retirement_store.has_pending_settle(session, tenant_id=tenant_id)
-        balance = await tenant_ledger.get_balance(session, tenant_id=tenant_id)
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    external_id: str,
+    force: bool,
+    kept: bool,
+    cascade: bool,
+) -> OperatorReview:
+    try:
+        async with read_only_snapshot(rt.sessionmaker) as session:
+            target = await read_tenant_target(session, tenant_id=tenant_id)
+            if target is None:
+                raise TenantMissingError(f"tenant {tenant_id} not found")
+            if target.platform != platform or target.external_id != external_id:
+                raise StoreError("I couldn't verify this tenant. Nothing was changed.")
+            capture_workspace(target.platform, target.external_id)
+            settling = await tenant_retirement_store.has_pending_settle(
+                session, tenant_id=tenant_id
+            )
+            balance = await tenant_ledger.get_balance(session, tenant_id=tenant_id)
+            counts = (
+                None if kept else await get_tenant_dependent_counts(session, tenant_id=tenant_id)
+            )
+    except TenantMissingError:
+        raise
+    except Exception as error:
+        if not isinstance(error, StoreError) and not is_database_io_failure(error):
+            raise
+        raise StoreError("I couldn't verify this tenant. Nothing was changed.") from error
+
+    if counts is not None and counts.total:
+        count_string = _count_string(counts)
+        if not cascade:
+            raise StoreError(f"tenant has dependents (use --cascade to force): {count_string}")
+        console.print(f"blast radius for {platform}:{external_id}:", style="yellow", markup=False)
+        console.print(f"  {count_string}", markup=False)
     if settling and not force:
         raise SettlePending(
             f"tenant {tenant_id} has usage waiting to settle; retry once it settles, "
             "or pass --force to go ahead and leave it unbilled"
         )
     if settling:
-        console.print("[yellow]usage still settling will go unbilled[/yellow]")
+        console.print("usage still settling will go unbilled", style="yellow", markup=False)
     if balance:
         fate = "is kept with the retired tenant" if kept else "is lost with the tenant"
-        console.print(f"[yellow]balance ${balance:.2f} {fate}[/yellow]")
+        console.print(f"balance ${balance:.2f} {fate}", style="yellow", markup=False)
 
-
-async def _retire_and_clean(rt: CliRuntime, tenant_id: uuid.UUID, *, force: bool) -> int:
-    """Retire the tenant, then try its upstream cleanup once. Returns what is left."""
-    if not await tenant_retirement.retire(rt.sessionmaker, tenant_id=tenant_id, force=force):
-        async with rt.sessionmaker() as session:
-            found = await get_tenant(session, tenant_id) is not None
-        raise StoreError(
-            f"tenant {tenant_id} was reinstalled, so it was not retired"
-            if found
-            else f"tenant {tenant_id} not found"
-        )
-    async with httpx.AsyncClient() as http:
-        deleters = tenant_retirement.deleters(
-            rt.anthropic, rt.settings, http, tenant_id, legacy_anthropic=rt.legacy_anthropic
-        )
-        await tenant_retirement.clean_upstream(
-            rt.sessionmaker, tenant_id=tenant_id, deleters=deleters
-        )
-    async with rt.sessionmaker() as session:
-        pending = await tenant_retirement_store.get_work(session, tenant_id=tenant_id)
-    return sum(len(items) for items in (pending or {}).values())
-
-
-def _report_left(console: Console, left: int) -> None:
-    if left:
+    console.print(
+        "This deletes the tenant's data in steps. Billing records and the balance stay."
+        if kept
+        else "This deletes the tenant and its data, including billing records and the balance.",
+        style="yellow",
+        markup=False,
+    )
+    warn = any(server.door.erasure is True for server in rt.settings.mcp_identity.doors)
+    if not warn:
+        try:
+            async with read_only_snapshot(rt.sessionmaker) as session:
+                warn = await has_preserved_receiver_work(session, target=target)
+        except Exception:
+            warn = True
+    if warn:
         console.print(
-            f"[yellow]{left} provider or host resources are still to delete; "
-            "the scheduler retries them.[/yellow]"
+            "Connected servers may also delete records belonging to the accounts removed.",
+            style="yellow",
+            markup=False,
+        )
+    return OperatorReview(
+        target=target, balance=balance, counts=counts, cascade=cascade, force=force
+    )
+
+
+async def _retire_and_clean(
+    rt: CliRuntime, review: OperatorReview
+) -> tuple[Retirement, int | None]:
+    tenant_id = review.target.tenant_id
+    try:
+        retirement = await tenant_retirement.retire_with_result(
+            rt.sessionmaker,
+            tenant_id=tenant_id,
+            doors=rt.settings.mcp_identity.doors,
+            force=review.force,
+            expected=review,
+        )
+    except TenantDependentsError as error:
+        raise StoreError(
+            f"tenant has dependents (use --cascade to force): {_count_string(error.counts)}"
+        ) from error
+    if retirement is None:
+        raise StoreError("This tenant changed during cleanup. This command stopped.")
+
+    try:
+        async with rt.sessionmaker() as session, session.begin():
+            batch = await tenant_retirement_store.read_provider_batch(
+                session,
+                tenant_id=tenant_id,
+                expected=retirement,
+            )
+        async with httpx.AsyncClient() as http:
+            deleters = tenant_retirement.deleters(
+                rt.anthropic, rt.settings, http, tenant_id, legacy_anthropic=rt.legacy_anthropic
+            )
+            await tenant_retirement.clean_upstream(
+                rt.sessionmaker,
+                tenant_id=tenant_id,
+                deleters=deleters,
+                expected=retirement,
+                batch=batch,
+            )
+        async with rt.sessionmaker() as session, session.begin():
+            left = await tenant_retirement_store.provider_count(
+                session, expected=retirement, batch=batch
+            )
+    except Exception as error:
+        log.warning(
+            "tenant_retirement.provider_status_unavailable",
+            phase="provider_cleanup",
+            error_type=type(error).__name__,
+        )
+        return retirement, None
+    return retirement, left
+
+
+def _report_left(console: Console, left: int | None) -> None:
+    if left is None:
+        console.print(
+            "I couldn't check provider cleanup. Check the tenant's cleanup queue.",
+            style="yellow",
+            markup=False,
+        )
+    elif left:
+        console.print(
+            f"{left} provider or host resources are still to delete; the scheduler retries them.",
+            style="yellow",
+            markup=False,
+        )
+
+
+async def _report_erasure(rt: CliRuntime, console: Console, *, workspace: str | None) -> None:
+    pending = await tenant_retirement.outstanding_erasure(rt.sessionmaker, workspace=workspace)
+    if pending is None:
+        console.print(
+            "I couldn't check connected-server deletions. "
+            "Run `daimon mcp identity-erasure-pending` to review them.",
+            style="yellow",
+            markup=False,
+        )
+    elif pending:
+        console.print(
+            "Connected servers still owe account deletions. "
+            "Run `daimon mcp identity-erasure-pending` to review them.",
+            style="yellow",
+            markup=False,
         )
 
 
@@ -451,7 +618,7 @@ def tenants_retire_command(
     console = Console(highlight=False)
 
     async def _run() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await tenants_retire(
                 rt=rt,
                 console=console,
@@ -474,13 +641,25 @@ async def tenants_retire(
     force: bool = False,
 ) -> None:
     tenant_id = derive_tenant_uuid(platform=_validate_platform(platform), workspace_id=external_id)
-    await _warn_before_retiring(rt, console, tenant_id, force=force, kept=True)
-    confirm_or_abort(
-        console, f"retire tenant {platform}:{external_id}? Its data is deleted.", yes=yes
+    review = await _warn_before_retiring(
+        rt,
+        console,
+        tenant_id,
+        platform=platform,
+        external_id=external_id,
+        force=force,
+        kept=True,
+        cascade=False,
     )
-    left = await _retire_and_clean(rt, tenant_id, force=force)
-    console.print(f"[green]✓ retired tenant {platform}:{external_id}[/green]")
+    confirm_or_abort(console, f"Retire tenant {platform}:{external_id}?", yes=yes)
+    retirement, left = await _retire_and_clean(rt, review)
+    label = f"{platform}:{external_id}"
+    if is_completed(review.target) and matches_retirement(review.target, retirement):
+        console.print(f"✓ tenant {label} is already retired", style="green", markup=False)
+    else:
+        console.print(f"✓ retired tenant {label}", style="green", markup=False)
     _report_left(console, left)
+    await _report_erasure(rt, console, workspace=retirement.workspace)
 
 
 @tenants_app.command("funding-mode")
@@ -998,6 +1177,13 @@ def tenants_access_policy_set_command(
             help="Let --clear drop agent rules too, leaving those agents running anywhere.",
         ),
     ] = False,
+    drop_selfhosted_models: Annotated[
+        bool,
+        typer.Option(
+            "--drop-selfhosted-models",
+            help="Let --clear drop the self-hosted model allowlist too, allowing every model.",
+        ),
+    ] = False,
     clear: Annotated[
         bool,
         typer.Option(
@@ -1016,7 +1202,9 @@ def tenants_access_policy_set_command(
     --invoker replaces the stored list.
     Rules are set with `daimon channels rule set` and `daimon agents rule set`.
     --clear drops the whole policy, rules included; with agent rules stored it
-    needs --drop-agent-rules, since those agents would then run anywhere.
+    needs --drop-agent-rules, since those agents would then run anywhere, and with
+    a self-hosted model allowlist --drop-selfhosted-models, since every model is
+    then allowed.
     """
     settings = load_settings()
     console = Console(highlight=False)
@@ -1037,6 +1225,7 @@ def tenants_access_policy_set_command(
                 clear_invoker_roles=clear_invoker_roles,
                 invoker_admin_bypass=invoker_admin_bypass,
                 drop_agent_rules=drop_agent_rules,
+                drop_selfhosted_models=drop_selfhosted_models,
                 clear=clear,
                 as_json=as_json,
             )
@@ -1068,6 +1257,7 @@ async def tenants_access_policy_set(
     clear_team_roles: bool = False,
     invoker_admin_bypass: bool | None = None,
     drop_agent_rules: bool = False,
+    drop_selfhosted_models: bool = False,
     clear: bool = False,
     as_json: bool = False,
 ) -> None:
@@ -1114,6 +1304,8 @@ async def tenants_access_policy_set(
         changes["invoker_admin_bypass"] = invoker_admin_bypass
     if drop_agent_rules and not clear:
         raise typer.BadParameter("--drop-agent-rules only applies to --clear")
+    if drop_selfhosted_models and not clear:
+        raise typer.BadParameter("--drop-selfhosted-models only applies to --clear")
     if clear and changes:
         raise typer.BadParameter("--clear can't be combined with other policy flags")
     if not clear and not changes:
@@ -1160,6 +1352,13 @@ async def tenants_access_policy_set(
                     f"--clear would drop every agent rule and leave {', '.join(dropped)} "
                     "running anywhere. Pass --drop-agent-rules to clear them too. Nothing "
                     "was changed."
+                )
+            allowlist = await selfhosted_allowlist(session, tenant_id=tenant_id)
+            if allowlist is not None and not drop_selfhosted_models:
+                raise typer.BadParameter(
+                    "--clear would drop the self-hosted model allowlist "
+                    f"({', '.join(allowlist) or 'no models'}) and allow every model. Pass "
+                    "--drop-selfhosted-models to clear it too. Nothing was changed."
                 )
             try:
                 lifted = (await load_access_policy(session, tenant_id=tenant_id)).backends_explicit

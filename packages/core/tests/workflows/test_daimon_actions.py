@@ -14,7 +14,7 @@ from daimon.core.tool_safety import (
     classify_tool,
     get_mcp_server_name_rejection,
 )
-from daimon.core.workflows.spec import ActionNode, Spec
+from daimon.core.workflows.spec import ActionNode, ForEachNode, Spec
 from daimon.core.workflows.taint import tool_facts, tool_label, untrusted_output
 from daimon.core.workflows.unattended import may_run_again
 from daimon.core.workflows.validate import validate_spec
@@ -45,6 +45,10 @@ def test_an_action_says_what_it_does_and_an_unknown_one_writes() -> None:
     count = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/count", args={})
     peek = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/peek", args={})
     assert not untrusted_output(count) and untrusted_output(peek), "an Action step reads the flag"
+    each = ForEachNode(kind="for_each", items="{{ inputs.rows }}", do=peek)
+    trusted_each = ForEachNode(kind="for_each", items="{{ inputs.rows }}", do=count)
+    assert untrusted_output(each), "a For each of an outside-content Action is outside content"
+    assert not untrusted_output(trusted_each), "a For each reads its Action's flag"
     assert tool_label(f"{DAIMON_ACTIONS_SERVER}/probe") == "Probe", "its title, not its id"
     probe = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/probe", args={})
     plain = ActionNode(kind="action", tool="notion/create_page", args={})

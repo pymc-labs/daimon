@@ -1,0 +1,10 @@
+{
+  "a new agent is listed": true,
+  "an archived agent is listed": false,
+  "id starts with agent_": true,
+  "name round-trips": true,
+  "retrieved id matches": true,
+  "update keeps the new system": true,
+  "update raises the version": true,
+  "version is an integer": true
+}

@@ -170,6 +170,7 @@ async def test_many_expired_apps_are_deleted_without_delaying_dispatch(monkeypat
         )
     apps = {row.app_name: row.id for row in rows.values()}
     inventory_started, inventory_finished = asyncio.Event(), asyncio.Event()
+    dispatched = asyncio.Event()
 
     def service_json(name):
         return {
@@ -193,7 +194,8 @@ async def test_many_expired_apps_are_deleted_without_delaying_dispatch(monkeypat
                     raise TimeoutError("remote-secret-body")
                 if inventory == "unexpected_error":
                     raise RuntimeError("remote-secret-body")
-                await asyncio.sleep(0.1)
+                # The listing answers only after dispatch has run beside it.
+                await dispatched.wait()
                 return httpx.Response(200, json={"services": [service_json(n) for n in apps]})
             finally:
                 inventory_finished.set()
@@ -248,8 +250,10 @@ async def test_many_expired_apps_are_deleted_without_delaying_dispatch(monkeypat
         nonlocal ticks_during_inventory
         if inventory_started.is_set() and not inventory_finished.is_set():
             ticks_during_inventory += 1
+            if ticks_during_inventory == 3:
+                dispatched.set()
 
-    async with asyncio.timeout(30):
+    async with asyncio.timeout(5):  # A sweep that holds up dispatch ends here.
         await main._run_loops(
             tick=tick,
             housekeeping=AsyncMock(),
@@ -265,7 +269,7 @@ async def test_many_expired_apps_are_deleted_without_delaying_dispatch(monkeypat
     assert all(row.state == "deleted" for row in rows.values())
     assert apps == {}
     if inventory == "slow":
-        assert ticks_during_inventory >= 3
+        assert dispatched.is_set()
         log.warning.assert_not_called()
     else:
         log.warning.assert_called_once_with("compute.inventory_retry")

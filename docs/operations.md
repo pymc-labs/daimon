@@ -1,13 +1,26 @@
 # Operations
 
-Run a Daimon deployment day to day: upgrade it, back it up, deploy without
-dropping turns, and read its logs, audit trail and operator tokens. For
-installation, see [self-hosting](self-hosting.md).
+[Back up](#create-a-backup) before upgrading. For installation, see [Self-hosting](self-hosting.md).
 
 ## Upgrade an installation
 
-Check out the new release, pull or build the image, apply migrations, then
-restart the services. Read the notes below for the releases they apply to.
+[Back up](#create-a-backup), review [routine migrations](self-hosting.md#upgrade-with-private-routine-data),
+[the history store's removal](self-hosting.md#remove-the-history-store) and the notes below, then check out the release. Keep your Compose project and
+Postgres volume. `init` migrates the database before workers start.
+
+| Installation | Upgrade |
+| --- | --- |
+| [Published images](self-hosting.md#run-a-published-image) | Update the override. Use the same profiles when pulling and starting the stack. |
+| Source build without profiles | Run the first command below. |
+| Source build with profiles | The second command includes Slack. Repeat `--profile` for each profile you use. Omitting a profile leaves its old containers running. |
+
+```bash
+docker compose up --build -d --timeout 95
+```
+
+```bash
+docker compose --profile slack up --build -d --timeout 95
+```
 
 `daimon smoke` verifies an Anthropic deployment: it provisions a dedicated
 smoke tenant, runs one billed turn and exits non-zero unless it was metered.
@@ -75,14 +88,10 @@ those tables.
 
 ## Deploy without dropping turns
 
-When a worker stops, it refuses new mentions and waits up to 60 seconds for
-turns in progress. After that it cancels what is left and allows five seconds
-for cleanup. Cancelling ends only this process's delivery. The provider
-session stays recoverable, not abandoned: the next process delivers the answer
-if the session finished, or marks the card interrupted and stops the session.
-
-In your Compose files, set `stop_grace_period: 90s` on Discord, Slack, Teams
-and the scheduler. Recreate with a CLI timeout above that:
+Compose gives workers 90 seconds to stop. They refuse new mentions, wait up
+to 60 seconds for active turns, then cancel remaining deliveries. On restart
+Daimon recovers finished answers or marks interrupted cards. Allow extra
+time when recreating services.
 
 ```bash
 docker compose up -d --remove-orphans --timeout 95
@@ -98,16 +107,21 @@ avoid the gap, start the new container beside the old one:
 docker compose up -d --no-deps --no-recreate --scale discord=2 discord
 ```
 
-Wait until the new container answers its liveness port, then stop and remove
-the old one with a 95-second timeout, and recreate the other services. Compose
-numbers the new container one higher than the highest existing one, so do not
-assume the name `daimon-discord-1`.
+Wait for the replacement's liveness port, then stop and remove the old
+container with a 95-second timeout. Check container names before stopping
+one. Both must share a database. The replacement waits for the old process
+to release its gateway lease after draining, or for its heartbeat to expire.
 
-Only one process holds the Discord gateway. The new process starts fully, then
-waits on a database lease. The old process keeps handling buttons for its
-in-flight turns while it drains, then releases the lease, and the new process
-connects at once. If the old process dies, the new one waits until its
-heartbeat expires. Both processes must share the same database.
+To catch missed mentions and replies, first run with replay off (the default)
+for a full replay window to record handled messages. For example, after
+five minutes set [`DAIMON_DISCORD__STARTUP_REPLAY_MINUTES=5`](configuration.md#daimon_discord__startup_replay_minutes)
+and recreate Discord. Repeat the warm-up after running a version without
+message receipts.
+
+At startup, Daimon scans only channels and threads where it recorded activity
+within that same window. With a five-minute window, it skips a channel last
+used six minutes earlier. To cover more channels, choose a longer window
+(up to 60 minutes) and warm up for the same length of time.
 
 ## Back up and recover
 
@@ -159,10 +173,9 @@ transcripts.
 
 ### Restore a database
 
-Keep adapters and the scheduler stopped. Create an empty database, then restore
-with the Postgres 18 client image or matching local tools. Pass `PGHOST`,
-`PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` through your secret store,
-not as command arguments.
+Stop adapters and the scheduler. Restore a trusted backup to an empty database
+using the Postgres 18 client image or matching local tools. Pass `PGHOST`,
+`PGPORT`, `PGUSER`, `PGPASSWORD` and `PGDATABASE` through your secret store.
 
 ```bash
 docker compose exec postgres sh -c 'createdb -U "$POSTGRES_USER" daimon_recovery'
@@ -171,27 +184,41 @@ docker compose --profile backup run --rm \
   backup restore /backups/<timestamp>
 ```
 
-With local client tools instead:
+With local client tools:
 
 ```bash
 DAIMON_RESTORE_DATABASE="$PGDATABASE" sh scripts/backup/postgres.sh restore backups/<timestamp>
 ```
 
-The command checks the checksum, requires the target name, refuses any database
-that already has tables, and restores in one transaction. It never drops data.
-Restore only trusted archives, because dumps contain executable SQL. On
-failure, find the cause before retrying.
+Restore checks the checksum and target name, refuses populated databases,
+and runs in one transaction. Dumps contain executable SQL. Diagnose failures
+before retrying.
 
-Then restore file stores and the original keys, point the application at the
-recovered database and start the matching release. Check `alembic_version`,
-row counts, and a sample of tenant, credential, routine and usage records.
-Confirm decryption and platform IDs before enabling traffic. If the original
-Managed Agents workspace survives, keep its mappings. If it was lost, do not
-resume routines until you have rebuilt the objects and remapped IDs.
+Restore file stores and keys. Point Daimon at the recovered database. Before
+starting services, void requests and open files that may have ended since
+the backup.
 
-Run `sh scripts/backup/drill.sh` to rehearse the commands against a disposable
-Postgres container. It does not prove your own recovery time or that your
-external stores and keys are complete, so also rehearse a real recovery set.
+```bash
+daimon company-data app-changes off
+```
+
+Start the matching release. Check `alembic_version`, row counts, decryption,
+platform IDs, and a sample of tenant, credential, routine and usage records
+before enabling traffic. If you lost the original Managed Agents workspace,
+rebuild its objects and remap IDs before resuming routines.
+
+After services are running, you can turn changes from apps back on.
+
+```bash
+daimon company-data app-changes on
+```
+
+Rehearse with the disposable Postgres container in the recovery drill, then
+with a real backup to check timing, external stores and keys.
+
+```bash
+sh scripts/backup/drill.sh
+```
 
 ### Move to another Anthropic workspace
 
@@ -252,6 +279,21 @@ window if a busy database fails it. To roll back, stop all processes and run
 `alembic downgrade -1` with the original keys available.
 
 ## Read the logs
+
+Replace `discord` with the affected service.
+
+```bash
+docker compose ps --all
+docker compose logs init
+docker compose logs --tail 100 discord
+```
+
+| Status | What to check |
+| --- | --- |
+| `init` exited with code 0 | Setup finished. Other exit codes block startup. Read its log, fix the error and rerun the upgrade. |
+| Starting | Wait for the first successful health check. |
+| Unhealthy | Repeated probes failed. Check the service log and configured port. |
+| Healthy | The probe succeeded. Check the log for connection or sign-in errors if replies still fail. |
 
 Discord, Slack, Teams, the scheduler and MCP write one JSON line per record,
 including records from libraries. `event` is the message. Each line has
@@ -326,8 +368,10 @@ without one. An operator token never changes issues.
 
 ## Audit security events
 
-Each authenticated MCP `tools/call` and `tools/list` request writes one
-tenant-scoped audit row: tenant, account, platform user and agent identifiers,
+Daimon queues events for authenticated MCP `tools/call` and `tools/list` requests.
+Queue overflow or a failed write can leave gaps.
+
+The event records tenant, account, platform user and agent identifiers,
 tool name, time, outcome and a reason code. A registered token adds its kind
 and `jti`. Arguments, messages, credentials, response bodies and error text
 are never stored. Refusals from access rules record `authz:<reason>`.
@@ -371,6 +415,7 @@ writers.
 
 ## Meter self-hosted harness usage
 
-Self-hosted Azure metering needs deployment-to-model mappings and verified
-rates in `DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS` and
-`DAIMON_BILLING__SELFHOSTED__MODELS`. See [billing](billing.md).
+Self-hosted turns are priced from the model list each tenant's harness serves,
+frozen at admission. Spend limits, allowances and summaries count each request
+at the cost it billed, infrastructure included. See
+[billing](billing.md#what-is-metered).

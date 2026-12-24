@@ -1,0 +1,1 @@
+- **Approval cards appear for agents that also use Daimon’s tools.** A requested change in a Discord room was refused before its card was posted unless the agent had no Daimon tools of its own.

@@ -31,7 +31,7 @@ from daimon.adapters.discord.output_delivery import (
     upload_limit,
 )
 from daimon.adapters.discord.post_transport import DiscordPostTransport, _webhooks
-from daimon.adapters.discord.theme import COLOR_RED
+from daimon.core.discord_card import component_text
 from daimon.core.document_versions import FOLD_MAX_BYTES
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.output_delivery import DeliverableFile, NoticedFiles
@@ -245,9 +245,9 @@ async def test_oversize_uses_guild_limit_posts_skip_notice_and_keeps_the_file() 
 
     thread.send.assert_awaited_once()
     assert not thread.send.await_args.args, "the notice is a card, not plain text"
-    card = thread.send.await_args.kwargs["embed"]
-    assert card.colour is not None and card.colour.value == COLOR_RED, "red like the error card"
-    notice = card.description
+    card = thread.send.await_args.kwargs["view"]
+    assert card.to_components()[0]["accent_color"] is None, "a card has no stripe"
+    notice = "\n".join(component_text(card.to_components()))
     assert "big_chart" in notice and "10 MB upload limit" in notice
     assert "still saved" in notice and "smaller version" in notice, (
         "the notice says the file was kept and how to get it"
@@ -311,7 +311,7 @@ async def test_an_unboosted_guild_skips_a_file_a_boosted_one_would_take_and_quot
     )
 
     thread.send.assert_awaited_once()
-    notice = thread.send.await_args.kwargs["embed"].description
+    notice = "\n".join(component_text(thread.send.await_args.kwargs["view"].to_components()))
     assert "40 MB" in notice and "10 MB upload limit" in notice
     assert deleted == [], "the file is kept, not downloaded or deleted"
 
@@ -379,7 +379,11 @@ async def test_oversize_file_kept_and_normal_file_attached_and_cleared() -> None
 
     sends = thread.send.await_args_list
     files = [call.kwargs["file"] for call in sends if "file" in call.kwargs]
-    notices = [call.kwargs["embed"].description for call in sends if "embed" in call.kwargs]
+    notices = [
+        "\n".join(component_text(call.kwargs["view"].to_components()))
+        for call in sends
+        if "view" in call.kwargs
+    ]
     assert [file.filename for file in files] == ["poster.png"], "the normal file is attached"
     assert len(notices) == 1 and "render.mp4" in notices[0]
     assert deleted == ["file_ok"], "only the delivered file leaves the listing"
@@ -429,9 +433,8 @@ async def test_missing_attach_permission_keeps_file_and_posts_one_notice() -> No
     assert deleted == [], "a failed upload remains listed for retry"
     assert 123 in notice_thread_ids
     assert thread.send.await_count == 3
-    card = thread.send.await_args_list[1].kwargs["embed"]
-    assert "Attach Files" in card.description
-    assert card.colour is not None and card.colour.value == COLOR_RED
+    card = thread.send.await_args_list[1].kwargs["view"]
+    assert "Attach Files" in "\n".join(component_text(card.to_components()))
 
 
 async def test_protected_thread_posts_nothing_and_keeps_file() -> None:
@@ -1157,13 +1160,21 @@ async def _overlapping_sweeps(
     order: list[str] = []
     for call in thread.send.await_args_list:
         file = call.kwargs.get("file")
-        order.append(file.filename if file is not None else call.kwargs["embed"].description)
+        order.append(
+            file.filename
+            if file is not None
+            else "\n".join(component_text(call.kwargs["view"].to_components()))
+        )
     return order
 
 
 def _assert_attributed(call: Any, *, user: int, asked: int) -> None:
     kwargs = call.kwargs
-    text = kwargs["content"] if "file" in kwargs else kwargs["embed"].description
+    text = (
+        kwargs["content"]
+        if "file" in kwargs
+        else "\n".join(component_text(kwargs["view"].to_components()))
+    )
     assert text.startswith(f"For <@{user}>"), "the post names whose turn made it"
     reference = kwargs["reference"]
     assert isinstance(reference, discord.MessageReference)
@@ -1198,7 +1209,9 @@ async def test_overlapping_turns_post_each_file_as_a_reply_to_its_own_turn() -> 
     _assert_attributed(bob_post, user=_BOB, asked=_BOB_ASKED)
     _assert_attributed(alice_post, user=_ALICE, asked=_ALICE_ASKED)
     _assert_attributed(bob_notice, user=_BOB, asked=_BOB_ASKED)
-    assert "`bob_dump.pdf` is 11 MB" in bob_notice.kwargs["embed"].description
+    assert "`bob_dump.pdf` is 11 MB" in "\n".join(
+        component_text(bob_notice.kwargs["view"].to_components())
+    )
 
 
 async def test_overlapping_turns_attach_each_file_to_its_own_answer() -> None:
@@ -1309,7 +1322,9 @@ async def test_a_dm_skips_a_file_over_discords_default_limit_and_keeps_it() -> N
         sleep=_no_sleep,
     )
 
-    notice = cast(AsyncMock, channel.send).await_args.kwargs["embed"].description
+    notice = "\n".join(
+        component_text(cast(AsyncMock, channel.send).await_args.kwargs["view"].to_components())
+    )
     assert "over the 10 MB upload limit" in notice, "a DM is held to Discord's default limit"
     assert deleted == [], "the oversize file stays in the session"
 
@@ -1813,7 +1828,9 @@ async def test_a_newer_version_takes_the_older_copy_off_its_answer_and_a_tap_giv
         (_press(sessions, guild_id=789), "another server"),
     ):
         refused = await _tap(elsewhere, get.custom_id)
-        assert refused["embed"].description == GONE, f"{why} gets the notice"
+        assert "\n".join(component_text(refused["view"].to_components())) == GONE, (
+            f"{why} gets the notice"
+        )
         assert "file" not in refused, f"{why} never gets the file, though it is kept"
 
     async with sessions.begin() as session:
@@ -1821,7 +1838,10 @@ async def test_a_newer_version_takes_the_older_copy_off_its_answer_and_a_tap_giv
             text("UPDATE delivered_files SET content = NULL WHERE id = :id"), {"id": old_row["id"]}
         )
     gone = await _tap(_press(sessions), get.custom_id)
-    assert gone["embed"].description == GONE and gone["ephemeral"] is True
+    assert (
+        "\n".join(component_text(gone["view"].to_components())) == GONE
+        and gone["ephemeral"] is True
+    )
 
 
 @pytest.mark.parametrize("failure", ["fetch", "read", "store", "edit_refused", "edit_lost"])

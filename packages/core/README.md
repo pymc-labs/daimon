@@ -40,8 +40,8 @@ archives; archive-preview integrity is always checked separately. Held agent
 versions retain their own mount names when channel pins name older versions.
 Clash checks use final bundle names. Explicit `source="custom"` skills named
 `pdf` or `docx` load normally; bare built-in IDs are skipped only without source
-metadata (or with `source="anthropic"`). Skills and paths are sorted. Decoded bytes are capped at 8 MiB per skill and
-24 MiB per turn, with bounded decompression; exceeding either refuses the turn.
+metadata (or with `source="anthropic"`). Skills and paths are sorted. Decoded bytes are capped at 28 MiB per skill and
+56 MiB per turn, with bounded decompression; a skill over either cap is skipped.
 Provider built-ins and unavailable channel pins are skipped. Platform/channel
 additions use the shared skill selection and count-cap helpers to fit the
 remaining room. `TurnTools.skipped` reports names and reasons for the host's

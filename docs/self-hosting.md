@@ -23,6 +23,11 @@ Then check these:
   [`DAIMON_DATABASE__POOL_SIZE`](configuration.md#daimon_database__pool_size)
   plus `DAIMON_DATABASE__MAX_OVERFLOW` connections. Count every worker and MCP
   instance against the Postgres limit.
+<!-- knowledge: web -->
+- **Artifact page connections.** The web process adds
+  [`DAIMON_WEB__ARTIFACT_DB_POOL_SIZE`](configuration.md#daimon_web__artifact_db_pool_size)
+  for artifact pages.
+<!-- /knowledge -->
 - **Operator alerts.** Set
   [`DAIMON_OPS__ALERT_WEBHOOK_URL`](configuration.md#daimon_ops__alert_webhook_url)
   to a private Discord webhook for alerts about installs, Stripe top-ups and
@@ -30,14 +35,25 @@ Then check these:
 - **Agent names and avatars.** Off by default. See
   [agent identity](agent-identity.md) before enabling
   [`DAIMON_AGENT_IDENTITY__ENABLED`](configuration.md#daimon_agent_identity__enabled).
+<!-- knowledge: web -->
+- **Reverse proxy.** The web process trusts `X-Forwarded-For` only from
+  [`DAIMON_WEB__FORWARDED_ALLOW_IPS`](configuration.md#daimon_web__forwarded_allow_ips),
+  loopback by default. Set it to your proxy's address, so rate limits count
+  each viewer, not the proxy.
+<!-- /knowledge -->
 
-Postgres backups and upgrades are in [operations](operations.md).
+Check `docker compose ps` after startup. Discord, Slack, Teams and the scheduler
+report healthy when their local HTTP listeners respond. Check the service logs
+for sign-in or connection failures even when the listener is healthy.
+
+See [operations](operations.md) for Postgres backups and upgrades.
 
 ## Run a published image
 
 Every tagged release is published as `ghcr.io/pymc-labs/daimon`. The application
 services (`init`, `mcp`, `discord`, `slack`, `teams`, `scheduler`) run that one
-image. Set the `image:` line for each in `docker-compose.override.yml`, which
+image. The `harness` profile has its own image, described in
+[self-hosted harness](self-hosted-harness.md#run-the-published-image). Set the `image:` line for each in `docker-compose.override.yml`, which
 Compose reads automatically:
 
 ```yaml
@@ -78,7 +94,8 @@ discards the pulled image.
 
 The image ships code only. `init` seeds `defaults/` from your checkout, so
 check out the matching tag first (`git checkout v0.3.0`). To upgrade, check out
-the next tag, edit the override and run the two commands again.
+the next tag, edit the override and run the two commands again, after the
+[upgrade notes](operations.md#upgrade-an-installation).
 
 ## Start Slack and Teams
 
@@ -130,10 +147,11 @@ Each of these is off until you set it up:
 | Watches | the `sidecar` and `watch-executor` services and their own database login | [Watches](watches.md) |
 | Compute sessions | a Google Cloud project and a session service account, on the MCP service and scheduler, then the `compute` feature turned on | [Compute sessions](compute.md) |
 | Long jobs | a tenant policy set by an admin | [Long jobs](long-jobs.md) |
-| Repository memory | an import of existing memory, then a switch on every process | [Repository memory](repo-memory.md) |
-| Context providers | a binding per tenant and an HTTPS provider | [Context providers](context-providers.md) |
+| Repository memory | an import of existing memory, then a switch on every process | [Repository memory](context.md#what-it-holds) |
+| Context providers | a binding per tenant and an HTTPS provider | [Context providers](context.md#bind-a-provider) |
 | Lead intake | `daimon leads configure` and the encryption keys above | [Lead intake](lead-intake.md) |
 | Cold Discord DMs | a DM agent named per server | [Direct messages](direct-messages.md) |
+| Self-hosted harness | two lines in `.env` and the `harness` profile | [Self-hosted harness](self-hosted-harness.md#start-the-harness-with-compose) |
 
 Discord role and membership checks run in the scheduler, MCP service and web
 app as well as the Discord service. Set `DAIMON_DISCORD__BOT_TOKEN` on all four
@@ -157,6 +175,23 @@ Two migrations need every old process stopped first:
 
 Do not reset an uncertain routine DM delivery to pending by hand: delivery is
 at most once.
+
+### Remove the history store
+
+Migration `0266_drop_history_store` drops the `history` schema with any copied chat, and
+the `vector` extension unless something else uses it. If you run the copy worker, stop it
+before you check out the release, since the new Compose file does not name it:
+
+```bash
+docker compose --profile history stop --timeout 30 history_sync
+```
+
+After the upgrade, `docker compose up -d --remove-orphans --timeout 95` deletes the stopped
+container. Missed the stop? The old worker keeps running and, for each workspace it copied,
+logs a failure every pass. If it holds a lock when `init` migrates, the migration fails
+after 5 seconds and changes nothing. Run that `up` command: it removes the worker and
+migrates again. No data is lost beyond the copied chat. Downgrading builds an empty store;
+copied rows do not come back.
 
 ## Store charts and artifacts
 

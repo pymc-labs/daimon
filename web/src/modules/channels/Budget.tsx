@@ -9,7 +9,7 @@ import { channelLabel, shortDate, usd } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { Field } from "@/modules/admin/shared"
 import { useChannels, useSave, type Outcome } from "./api"
-import { budgetStops, spentFor, WINDOWS } from "./lib"
+import { budgetStops, spentFor, spentIsEstimate, WINDOWS } from "./lib"
 import { Notice } from "./shared"
 import type { BudgetOnLimit, BudgetWindow, ChannelBudget, ChannelDetail } from "./types"
 
@@ -74,7 +74,7 @@ function BudgetForm({ c, onDone }: { c: ChannelDetail; onDone: () => void }) {
 
   const stop = async (amount: number, mode: BudgetOnLimit) => {
     if (mode === "alert" || !budgetStops(amount, spentFor(c, window))) return true
-    return confirm({ title: "Stop replies now?", body: `${usd(amount)} is at or below ${usd(spentFor(c, window))} spent.`, action: "Save", destructive: true })
+    return confirm({ title: "Stop replies now?", body: `${usd(amount)} is at or below ${usd(spentFor(c, window), spentIsEstimate(c, window))} spent.`, action: "Save", destructive: true })
   }
   const finish = (r: Outcome) => { setOut(r); if (!r.error) onDone() }
   const setIt = async () => {

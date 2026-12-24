@@ -162,7 +162,7 @@ async def test_privacy_purge_clears_identifiers_including_unlinked_tenants(
     for tid, aid in [(tenant.id, account.id), (other.id, account.id), (tenant.id, survivor.id)]:
         await make_security_audit_event(db_session, tenant_id=tid, account_id=aid)
     await db_session.commit()
-    await purge_account(sm=db_session_factory, account_id=account.id)
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=account.id)
     async with db_session_factory() as session:
         rows = await list_events(session, tenant_id=tenant.id)
         assert rows[0].account_id is None and rows[0].platform_user_id is None
@@ -192,7 +192,7 @@ async def test_tenant_delete_removes_audit_and_late_write_cannot_restore_it(db_s
     account = await make_account(db_session, tenant=tenant)
     await make_security_audit_event(db_session, tenant_id=tenant.id, account_id=account.id)
     await make_security_audit_event(db_session, tenant_id=other.id, account_id=account.id)
-    await delete_tenant(db_session, tenant_id=tenant.id)
+    await delete_tenant(db_session, tenant_id=tenant.id, doors=())
     assert await list_events(db_session, tenant_id=tenant.id) == []
     assert len(await list_events(db_session, tenant_id=other.id)) == 1
     late = await append_event(

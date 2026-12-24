@@ -15,6 +15,8 @@ from daimon.core.config import load_settings
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.ops_events import drain_ops_events
+from daimon.core.turn.lifecycle import finish_cleanup
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.types import Lifespan
@@ -33,7 +35,13 @@ def create_poll_app(
 
 def create_watch_executor_app() -> Starlette:
     settings = load_settings()
-    engine = build_engine(str(settings.database.url), pool_size=2, max_overflow=2)
+    engine = build_engine(
+        str(settings.database.url),
+        pool_size=2,
+        max_overflow=2,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
+    )
     sessions = build_session_factory(
         engine,
         crypto_keys=tuple(key.get_secret_value() for key in settings.crypto.keys),
@@ -55,7 +63,6 @@ def create_watch_executor_app() -> Starlette:
         try:
             yield
         finally:
-            await client.close()
-            await engine.dispose()
+            await finish_cleanup(drain_ops_events, client.close, engine.dispose)
 
     return create_poll_app(runtime, lifespan=lifespan)

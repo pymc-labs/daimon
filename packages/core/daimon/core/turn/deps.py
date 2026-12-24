@@ -141,6 +141,7 @@ class TurnDeps:
     openai_daily_model_cap_usd: Decimal | None = None
     # `DAIMON_BILLING__GEMINI_DAILY_MODEL_CAP_USD`, the same cap for Gemini models.
     gemini_daily_model_cap_usd: Decimal | None = None
+    selfhosted_daily_model_cap_usd: Decimal | None = None
     # `DAIMON_CHANNEL_OPENAI_PROJECT`: the project every call on the deployment's OpenAI
     # key names, and where its code defaults file their records (`runtime_defaults`).
     # None: the key's default project, under the fixed label, as before.
@@ -268,6 +269,7 @@ def build_turn_deps(
         preparation_gate=PreparationGate(_preparation_limit(settings)),
         openai_daily_model_cap_usd=settings.billing.openai_daily_model_cap_usd,
         gemini_daily_model_cap_usd=settings.billing.gemini_daily_model_cap_usd,
+        selfhosted_daily_model_cap_usd=settings.billing.selfhosted_daily_model_cap_usd,
         openai_project=_openai_project(settings),
         provider_ceiling=ProviderCeiling(settings.provider_daily_ceiling_usd.model_dump()),
         turn_context=(

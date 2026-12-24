@@ -23,11 +23,10 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.server.context import Context
 from fastmcp.server.transforms import Visibility
-from mcp.shared.exceptions import McpError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
 
-from .harness import auth_identity, production_identity_middleware
+from .harness import McpError, auth_identity, production_identity_middleware
 
 
 async def _list_tools(app: ASGIApp, *, token: str) -> list[str]:
@@ -264,8 +263,6 @@ async def test_identity_middleware_rejects_missing_tenant_id(
     async def whoami(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         auth = await ctx.get_state("auth")
         return f"account={auth.account_id}" if auth else "none"
-
-    from mcp.shared.exceptions import McpError
 
     # The middleware raises AuthorizationError on every request, including the
     # MCP initialize handshake. The Client.__aenter__ propagates this as McpError.
@@ -1228,17 +1225,16 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from typing import cast
-
-    from anthropic import AsyncAnthropic
     from daimon.core.anthropic_guard import require_anthropic_allowed
     from daimon.core.mux_backend import managed_agents
     from fastmcp.exceptions import ToolError
-    from mcp.shared.exceptions import McpError
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 
-    class NoAnthropic:
-        def __getattribute__(self, name: str) -> object:
-            raise AssertionError(f"selfhosted tool accessed Anthropic.{name}")
+    # A keyed install with no Claude agent: agent records stay reachable, any other
+    # request to Anthropic fails the test.
+    records = MARouter()
+    records.add_agent_list()
+    no_model = build_fake_anthropic(records.dispatch)
 
     import re
     from datetime import UTC, datetime
@@ -1253,17 +1249,25 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.scope import DeploymentDefault
     from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.agent_avatars import generate_default_png, replace_avatar
     from daimon.core.stores.file_uploads import create_upload, store_upload_content
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents
     from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
     from daimon.testing.factories import make_account, make_tenant
     from mux.contracts.ids import ModelRef, Scope
     from mux.contracts.resources import AgentSpec
-    from pydantic import PostgresDsn, SecretStr
+    from pydantic import HttpUrl, PostgresDsn, SecretStr
     from yarl import URL
 
     tenant_row = await make_tenant(db_session, platform="slack", workspace_id="T_TEST")
     account_row = await make_account(db_session, tenant=tenant_row)
+    avatar = await replace_avatar(
+        db_session,
+        tenant_id=tenant_row.id,
+        agent_name="local-agent",
+        png=generate_default_png("local-agent"),
+        source="upload",
+    )
     from daimon.testing.factories import make_platform_principal
 
     await make_platform_principal(
@@ -1314,7 +1318,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
     )
     runtime = McpRuntime(
         session_factory=sessionmaker,
-        client=cast(AsyncAnthropic, NoAnthropic()),
+        client=no_model,
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
             crypto=CryptoSettings(keys=(SecretStr(key),)),
@@ -1324,6 +1328,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
         deployment_default=DeploymentDefault(),
         fernet=fernet,
     )
+    runtime.settings.mcp.public_url = HttpUrl("https://daimon.example/mcp")
     token = AccessToken(
         token="t",
         client_id="c",
@@ -1366,7 +1371,7 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
 
     @mcp.tool
     async def legacy_resource() -> str:  # pyright: ignore[reportUnusedFunction]
-        managed_agents(cast(AsyncAnthropic, NoAnthropic()))
+        _ = managed_agents(no_model).sessions
         return "unexpected"
 
     register_channel_tools(mcp, runtime)
@@ -1378,12 +1383,12 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
 
     @mcp.resource("test://anthropic")
     async def provider_resource() -> str:  # pyright: ignore[reportUnusedFunction]
-        managed_agents(cast(AsyncAnthropic, NoAnthropic()))
+        _ = managed_agents(no_model).sessions
         return "unexpected"
 
     @mcp.prompt
     async def provider_prompt() -> str:  # pyright: ignore[reportUnusedFunction]
-        managed_agents(cast(AsyncAnthropic, NoAnthropic()))
+        _ = managed_agents(no_model).sessions
         return "unexpected"
 
     async with Client(mcp) as client:
@@ -1437,7 +1442,15 @@ async def test_selfhosted_mcp_dispatch_blocks_legacy_helpers_and_preserves_neutr
                 assert post.kwargs["json"]["text"] == "requested report\nrequested by someone", (  # pyright: ignore[reportUnknownMemberType]
                     "a post outside the requester's conversation says who asked"
                 )
-                assert "username" not in post.kwargs["json"]  # pyright: ignore[reportUnknownMemberType]
+                assert post.kwargs["json"]["username"] == "local-agent", (  # pyright: ignore[reportUnknownMemberType]
+                    "a self-hosted agent's post carries its name, as on every model"
+                )
+                assert (
+                    post.kwargs["json"]["icon_url"]
+                    == (  # pyright: ignore[reportUnknownMemberType]
+                        f"https://daimon.example/avatars/{avatar.token}/{avatar.sha256[:12]}.png"
+                    )
+                ), "and its picture"
                 if with_file:
                     uploaded = http.requests[("POST", URL("https://files.slack.com/upload/test"))][
                         0
@@ -1481,10 +1494,11 @@ def _make_host_memory_app(
     [
         ({"no_confirmation_surface": True}, True, True),
         ({}, False, False),
-        ({"no_confirmation_surface": True, "anthropic_disabled": True}, False, True),
+        ({"no_confirmation_surface": True, "anthropic_disabled": True}, True, True),
+        ({"anthropic_disabled": True}, True, True),
     ],
 )
-async def test_host_tool_visibility_when_credential_varies_then_provider_turns_only(
+async def test_host_tool_visibility_when_credential_varies_then_provider_and_selfhosted_turns_only(
     sessionmaker: async_sessionmaker[AsyncSession],
     extra: dict[str, object],
     memory: bool,

@@ -14,6 +14,7 @@ from daimon.core.helpers import (
     SELF_COST_UNKNOWN,
     _Desk,  # pyright: ignore[reportPrivateUsage]
     asks_copies,
+    copies_as_workers,
     helper_message,
 )
 from daimon.core.self_helpers import (
@@ -89,6 +90,17 @@ def test_copies_replace_a_native_self_roster_only_off_managed_agents() -> None:
     assert not asks_copies(
         _admission("openai.persistent_workspace", [{"type": "agent", "id": "agent_b"}])
     )
+
+
+def test_a_self_hosted_agents_copies_are_its_harness_workers() -> None:
+    copies = _admission("selfhosted.loop", [{"type": "self"}])
+    assert copies_as_workers(copies) and not asks_copies(copies)
+    assert not copies_as_workers(_admission("openai.persistent_workspace", [{"type": "self"}]))
+    assert not copies_as_workers(_admission("selfhosted.loop", [{"type": "agent", "id": "b"}]))
+    revision = SimpleNamespace(profile="selfhosted.loop")
+    agent = SimpleNamespace(id=LEAD, multiagent=None)
+    off = cast(Admission, SimpleNamespace(backend_revision=revision, agent=agent))
+    assert not copies_as_workers(off), "off unless the agent's settings turn them on"
 
 
 def test_a_copy_is_told_it_shares_no_files() -> None:
@@ -224,13 +236,17 @@ async def _ask_self(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow,
 def _desk(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow, runner: Any) -> _Desk:
     return _Desk(
         deps=deps_for(sm=sm),
-        request=cast(AdmitRequest, None),
+        request=cast(
+            AdmitRequest,
+            SimpleNamespace(
+                tenant_id=uuid.uuid4(), platform="slack", channel_id="C1", external_user_id="U1"
+            ),
+        ),
         origin=origin,
         asker_name="lead",
         deadline=datetime.now(UTC) + timedelta(minutes=5),
         confirm_write=None,
         provider_action=None,
-        no_anthropic=False,
         self_id=LEAD,
         runner=runner,
     )
@@ -254,6 +270,7 @@ async def _settled(
 @pytest.fixture
 def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(helpers, "POLL_S", 0.02)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
 
 
 @pytest.mark.usefixtures("fast_poll")
@@ -371,3 +388,42 @@ def test_running_copies_hold_budget_before_another_starts() -> None:
     assert desk.copies_refusal() is None, "4 spent plus 4 held is under the budget"
     desk.lanes.add("lane-2")
     assert desk.copies_refusal() == SELF_BUDGET_SPENT, "4 spent plus 8 held passes it"
+
+
+async def test_a_desk_polls_fast_only_while_an_ask_runs(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _desk_origin(sm)
+    monkeypatch.setattr(helpers, "POLL_S", 0.011)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.033)
+    real_sleep, pauses = asyncio.sleep, list[float]()
+
+    async def sleep(delay: float, *args: Any) -> None:
+        if delay in (0.011, 0.033):
+            pauses.append(delay)
+            delay = 0.001
+        await real_sleep(delay, *args)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        return "done", "ok", Decimal("0.1")
+
+    desk = _desk(sm, origin, runner)
+    serving = asyncio.create_task(desk.serve())
+    try:
+        while len(pauses) < 2:
+            await real_sleep(0.005)
+        await _ask_self(sm, origin, "go")
+        await _settled(sm, origin, 1)
+        seen = len(pauses)
+        while len(pauses) < seen + 2:
+            await real_sleep(0.005)
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        await desk.stop()
+    fast = pauses.index(0.011)
+    assert set(pauses[:fast]) == {0.033} and fast >= 2, "an idle turn reads every few seconds"
+    assert pauses[-1] == 0.033, "and goes back to that once no ask runs"

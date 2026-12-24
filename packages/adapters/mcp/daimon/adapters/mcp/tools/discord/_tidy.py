@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -35,6 +36,7 @@ from daimon.adapters.mcp.tools._tidy import (
     resolve_tidy_context,
     run_action,
 )
+from daimon.adapters.mcp.tools.discord._card import card_edit, card_view
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_discord_identity,  # pyright: ignore[reportPrivateUsage]
@@ -54,10 +56,12 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_send_permission,  # pyright: ignore[reportPrivateUsage]
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
     _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.adapters.mcp.tools.setup_target import HELPER_REFUSAL
 from daimon.core.agent_identity import identity_enabled_for
 from daimon.core.channel_tidy import TidyOperation, TidyTarget
+from daimon.core.discord_card import component_text
 from daimon.core.stores.agent_posts import AgentPostRow, get_post, list_posts_in, mark_deleted
 from daimon.core.stores.turn_origins import request_thread_archive, thread_archive_requested
 from fastmcp.exceptions import ToolError
@@ -84,6 +88,7 @@ def _recheck(runtime: McpRuntime, ctx: TidyContext, auth: AuthIdentity, target: 
         parent_channel_id=target.parent_id,
         category_id=str(channel.category_id) if channel.category_id else None,
         sealed=[(str(channel.id), target.parent_id)],
+        public_thread=is_public_thread(channel),
     )
 
 
@@ -113,7 +118,7 @@ async def _resolve_target(
     _check_send_permission(channel, member)
     require_not_escalation_channel(runtime, channel_id=str(channel.id), parent_channel_id=parent_id)
     await _require_discord_channel_writable(runtime, auth, channel, origin=ctx.origin)
-    ctx.read_policy.require(str(channel.id), parent_id)
+    ctx.read_policy.require(str(channel.id), parent_id, public_thread=is_public_thread(channel))
     if c.user is None:
         raise ToolError("internal: discord client has no user")
     return _Target(
@@ -258,14 +263,21 @@ async def _edit_message_impl(  # pyright: ignore[reportUnusedFunction]
             c, runtime, ctx, target, tool_name=tool, operation=operation, message_id=message_id
         )
         if read_old is not None:
-            read_old(message.content or None)
+            # A card of Daimon's own keeps its words in its components.
+            read_old(message.content or "\n".join(component_text(message.components)) or None)
         replacement: discord.Message | None = None
         extra_messages: list[discord.Message] = []
+
+        # A card can never be edited back into a plain message, so new words
+        # for one go into a card (`_card.card_edit`).
+        body: dict[str, Any] = (
+            card_edit(card_view(content)) if message.flags.components_v2 else {"content": content}
+        )
 
         async def act() -> None:
             nonlocal replacement
             if post.source == "turn":
-                # A status card is an embed with buttons, and an answer may
+                # A status card has buttons, and an answer may
                 # carry rendered table images: replacing only the text would
                 # leave the stale card or tables showing under it.
                 replacement = await edit_own_message(
@@ -276,10 +288,9 @@ async def _edit_message_impl(  # pyright: ignore[reportUnusedFunction]
                     identity_enabled=identity_enabled_for(
                         runtime.settings, "discord", auth.external_id
                     ),
-                    content=content,
-                    embeds=[],
+                    replacement_content=content,
+                    **{"embeds": [], "view": None, **body},
                     attachments=[],
-                    view=None,
                 )
             else:
                 replacement = await edit_own_message(
@@ -290,7 +301,8 @@ async def _edit_message_impl(  # pyright: ignore[reportUnusedFunction]
                     identity_enabled=identity_enabled_for(
                         runtime.settings, "discord", auth.external_id
                     ),
-                    content=content,
+                    replacement_content=content,
+                    **body,
                 )
 
         await run_action(

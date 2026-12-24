@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import uuid
+from pathlib import Path
 from typing import Any
 
 import jwt as pyjwt
@@ -13,10 +15,12 @@ from cryptography.hazmat.primitives import serialization
 from daimon.core.config import McpIdentitySettings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import (
+    WAKE_REASONS,
     IdentityClaims,
     IdentitySigner,
     RelayBinding,
     RequesterBodyError,
+    ReservedAudience,
     SigningKey,
     SigningKeyError,
     TurnPlace,
@@ -34,11 +38,12 @@ from daimon.core.mcp_identity import (
     requester_conversation,
     routine_conversation,
     routine_revision,
-    sign_identity,
     stamp_requester,
     watch_conversation,
 )
 from daimon.core.stores.domain import Role, TurnOriginRow, WatchRow
+from hypothesis import assume, example, given
+from hypothesis import strategies as st
 from pydantic import ValidationError
 
 NOW = dt.datetime(2026, 10, 1, 12, 0, tzinfo=dt.UTC)
@@ -105,7 +110,9 @@ def test_person_turn_claims_name_platform_ids(
     platform: str, user: str, ws: str, channel: str, msg: str
 ) -> None:
     key = generate_signing_key()
-    token = sign_identity(_claims(platform, user, ws, TurnPlace(channel, msg)), key=key, now=NOW)
+    token = IdentitySigner(key, door_names=frozenset()).token(
+        _claims(platform, user, ws, TurnPlace(channel, msg)), now=NOW
+    )
     header = pyjwt.get_unverified_header(token)
     payload = _decode(token, key)
     assert header == {"alg": "EdDSA", "typ": "JWT"}, "the header is fixed by the contract"
@@ -135,19 +142,39 @@ def test_continuation_without_a_message_keeps_channel_and_omits_msg() -> None:
 
 def _decode_with(claims: IdentityClaims) -> dict[str, Any]:
     key = generate_signing_key()
-    return _decode(sign_identity(claims, key=key, now=NOW), key)
+    return _decode(IdentitySigner(key, door_names=frozenset()).token(claims, now=NOW), key)
 
 
 def test_every_token_has_its_own_jti_so_a_server_can_refuse_a_replay() -> None:
     key = generate_signing_key()
-    signer = IdentitySigner(key)
+    signer = IdentitySigner(key, door_names=frozenset())
     claims = _claims("discord", "1", "2", TurnPlace("3", "4"))
     first, second = signer.token(claims, now=NOW), signer.token(claims, now=NOW)
     assert first != second, "the same claims at the same moment still get a new token"
     ids = {_decode(first, key)["jti"], _decode(second, key)["jti"]}
     assert len(ids) == 2 and all(len(i) == 32 for i in ids), "each token names its own jti"
-    fixed = _decode(sign_identity(claims, key=key, now=NOW, jti="given"), key)
+    fixed = _decode(signer.token(claims, now=NOW, jti="given"), key)
     assert fixed["jti"] == "given", "a caller may set the jti"
+
+
+@pytest.mark.parametrize(
+    ("address", "public_url", "expected"),
+    [
+        ("https://daimon.example.com/mcp-identity/pack", PUBLIC_URL, ()),
+        ("https://daimon.example.com/mcp-identity/scoped", PUBLIC_URL, ("scoped",)),
+        ("https://daimon.example.com/mcp-identity/missing", PUBLIC_URL, ("missing",)),
+        ("https://daimon.example.com/mcp-identity/receiver", PUBLIC_URL, ("receiver",)),
+        ("https://DAIMON.example.com/mcp-identity/scoped/", PUBLIC_URL, ("scoped",)),
+        ("https://service.example/mcp-identity/scoped", PUBLIC_URL, ()),
+        ("https://daimon.example.com/mcp-identity/scoped", None, ()),
+    ],
+)
+def test_scoped_relay_names(address, public_url, expected):
+    from daimon.core.relay_scope import scoped_relay_names
+
+    assert scoped_relay_names([address], public_url=public_url, unscoped=frozenset({"pack"})) == (
+        expected
+    )
 
 
 def test_relay_urls_are_only_this_deployments_relay() -> None:
@@ -330,8 +357,6 @@ def test_bearer_server_needs_workspaces_agents_and_a_matching_key() -> None:
         {k: v for k, v in _BEARER.items() if k != "agents"},
         {**_BEARER, "agents": []},
         {**_BEARER, "issuer": "x", "audience": "https://tools.example.com"},
-        {**_BEARER, "routine_claims": True},
-        {**_BEARER, "wake_claims": True},
     ):
         with pytest.raises(ValidationError):
             _settings([weaker], bearers={"internal": "k-1"})
@@ -756,18 +781,6 @@ def test_a_dm_routine_claim_is_refused_with_a_message_without_a_person_or_with_a
         _dm_routine_claims(place, user=user, wake=wake)
 
 
-def test_dm_routine_claims_are_off_by_default_and_need_routine_claims() -> None:
-    signed = {**_SERVER, "issuer": "i", "audience": "https://tools.example.com"}
-    plain = _settings([signed])
-    assert plain.servers[0].dm_routine_claims is False and not plain.names_dm_routine
-    routine = _settings([{**signed, "routine_claims": True}])
-    assert not routine.names_dm_routine, "routine claims alone sign no DM routine"
-    both = _settings([{**signed, "routine_claims": True, "dm_routine_claims": True}])
-    assert both.names_dm_routine, "an operator turns it on per server"
-    with pytest.raises(ValidationError, match="dm_routine_claims needs routine_claims"):
-        _settings([{**signed, "dm_routine_claims": True}])
-
-
 def test_agent_chat_requester_is_off_by_default_and_needs_requester_meta() -> None:
     (plain,) = _settings([_BEARER], bearers=json.dumps({"internal": "k-1"})).servers
     assert plain.agent_chat_requester is False, "a configured server sends no agent-chat person"
@@ -775,22 +788,16 @@ def test_agent_chat_requester_is_off_by_default_and_needs_requester_meta() -> No
         [{**_BEARER, "agent_chat_requester": True}], bearers=json.dumps({"internal": "k-1"})
     )
     assert on.names_agent_chat_requester, "an operator turns it on per server"
+    assert not _settings(
+        [_BEARER], bearers=json.dumps({"internal": "k-1"})
+    ).names_agent_chat_requester
+    signed = {**_SERVER, "issuer": "i", "audience": "https://tools.example.com"}
+    assert _settings([signed]).names_agent_chat_requester, "a signed server is sent the driver"
     with pytest.raises(ValidationError):
         _settings(
             [{**_BEARER, "requester_meta": False, "agent_chat_requester": True}],
             bearers=json.dumps({"internal": "k-1"}),
         )
-
-
-def test_agent_chat_claims_are_off_by_default_and_need_a_signed_server() -> None:
-    signed = {**_SERVER, "issuer": "i", "audience": "https://tools.example.com"}
-    plain = _settings([signed])
-    assert plain.servers[0].agent_chat_claims is False and not plain.names_agent_chat_requester
-    assert _settings([{**signed, "agent_chat_claims": True}]).names_agent_chat_requester, (
-        "the driver is recorded once a server is signed it"
-    )
-    with pytest.raises(ValidationError, match="agent_chat_claims needs a signed server"):
-        _settings([{**_BEARER, "agent_chat_claims": True}], bearers=json.dumps({"internal": "k-1"}))
 
 
 def test_an_agent_chat_is_signed_with_its_person_and_nothing_else() -> None:
@@ -1002,3 +1009,139 @@ def test_a_dm_watch_report_signs_its_owner_and_dm_with_its_wake() -> None:
             **base, platform_user_id=None, place=TurnPlace("77", None), room="dm",
             wake="watch_report",
         )  # fmt: skip
+
+
+@pytest.mark.parametrize("reason", sorted(WAKE_REASONS - {"turn"}))
+def test_a_continuation_never_carries_the_old_tokens_person(reason: str) -> None:
+    """A receiver refuses a continuation's reason beside the `sub` or `msg` an old token
+    named: given the person, the token still names nobody, and a message is refused."""
+    base: dict[str, Any] = {
+        "issuer": "i", "audience": "a", "agent_id": "ag", "platform": "discord",
+        "workspace_id": "1", "agent_name": "Agent", "platform_user_id": "42",
+        "wake": reason,
+    }  # fmt: skip
+    payload = caller_claims(**base, place=TurnPlace("thr", None), room="narrow").payload(
+        now=dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    )
+    assert {k: payload[k] for k in ("channel", "room", "wake")} == {
+        "channel": "thr",
+        "room": "narrow",
+        "wake": reason,
+    }
+    assert not {"sub", "msg", "owner", "routine"} & set(payload), "nobody, no message"
+    with pytest.raises(ValueError, match="continuation wake"):
+        caller_claims(**base, place=TurnPlace("thr", "m-1"), room="narrow")
+    if reason != "watch_report":
+        with pytest.raises(ValueError, match="continuation wake"):
+            caller_claims(**base, place=TurnPlace("77", None), room="dm")
+
+
+_DOCS = Path(__file__).resolve().parents[3] / "docs"
+#: The one docs table that lists every reason; the pages' other tables link to it.
+_REASON_LIST = "mcp-servers.md#let-a-server-verify-who-is-calling"
+#: The reasons a queued turn signs: every `wake` the signer accepts but a person's `turn`.
+_REASONS = WAKE_REASONS - {"turn"}
+
+
+def _table_rows(page: str, heading: str) -> list[list[str]]:
+    """The cells of each table row in `heading`'s section of a docs page."""
+    lines = (_DOCS / page).read_text().splitlines()
+    rows: list[list[str]] = []
+    for line in lines[lines.index(heading) + 1 :]:
+        if line.startswith("#"):
+            break
+        if line.startswith("|") and not line.startswith("| ---"):
+            rows.append([cell.strip() for cell in line.strip("|").split("|")])
+    return rows
+
+
+def _named(text: str) -> set[str]:
+    return set(re.findall(r"`([^`]+)`", text)) & _REASONS
+
+
+def test_door_permissions_distinguish_recording_from_read_authority() -> None:
+    document = (_DOCS / "mcp-servers.md").read_text()
+    before, after = document.split("| Permission | What it covers |", 1)
+    paragraph = " ".join(before.rstrip().rsplit("\n\n", 1)[-1].split())
+    assert "Declaring them alone enables no requests." not in " ".join(document.split())
+    assert "Enabling `erasure` records applicable deletion requests." in paragraph
+    assert "Neither `personal_claims` nor `private_answers` alone authorizes a read." in paragraph
+    assert (
+        "Account deletion saves opted-in requests in its own transaction. "
+        "The scheduler authorizes delivery separately." in " ".join(after.split())
+    )
+
+
+def test_the_docs_list_every_continuation_reason_in_one_place() -> None:
+    """The `wake` table lists exactly the reasons the signer accepts for a queued turn. The
+    tables of queued turns on the unattended page link to it and name no reason in their
+    callers, so a reason added or removed changes one list."""
+    (listed,) = [
+        re.findall(r"`([^`]+)`", cell)
+        for row in _table_rows("mcp-servers.md", "## Let a server verify who is calling")
+        for cell in row
+        if cell.startswith("its reason:")
+    ]
+    assert sorted(listed) == sorted(_REASONS), "docs/mcp-servers.md lists each reason once"
+    for heading in ("## Reads from a signed server", "### Upgrade a signed server"):
+        callers = [row[0] for row in _table_rows("unattended.md", heading)]
+        linked = [caller for caller in callers if f"]({_REASON_LIST})" in caller]
+        queued = [caller for caller in callers if "queued turn" in caller]
+        assert (len(queued), linked, [c for c in callers if _named(c)]) == (1, queued, []), (
+            f"{heading}: the queued-turn row links to the list"
+        )
+    upgrade = _table_rows("unattended.md", "### Upgrade a signed server")
+    assert [cell for row in upgrade for cell in row if _named(cell)] == [], "no reason named"
+
+
+def test_ordinary_identity_token_keeps_its_exact_bytes() -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    claims = IdentityClaims(
+        iss="iss-1", aud="billing", agent="agent-1", sub="discord:u-1", ws="discord:g-1"
+    )
+    token = IdentitySigner(key, door_names=frozenset()).token(claims, now=NOW, jti="fixed-jti")
+    assert (
+        token
+        == "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJpc3MtMSIsImF1ZCI6ImJpbGxpbmciLCJpYXQiOjE3OTA4NTYwMDAsImV4cCI6MTc5MDg1NjEyMCwiYWdlbnQiOiJhZ2VudC0xIiwic3ViIjoiZGlzY29yZDp1LTEiLCJ3cyI6ImRpc2NvcmQ6Zy0xIiwianRpIjoiZml4ZWQtanRpIn0.8PtJGo_FNhIqNhKVJdjhtWckoRcqvzefmgHdccvbd-2oo9F3NwU1JMquRsU_fReMymUa2EbIhMbXvRdDe4zEBQ"
+    ), "ordinary identity bytes stay unchanged"
+
+
+def test_reserved_audience_reaches_neither_identity_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = generate_signing_key()
+    signer = IdentitySigner(key, door_names=frozenset({"orchard-ledger"}))
+    encoded: list[object] = []
+    monkeypatch.setattr(pyjwt, "encode", lambda *args, **kwargs: encoded.append((args, kwargs)))
+    claims = IdentityClaims(iss="daimon", aud="orchard-ledger", agent="agent-1")
+    with pytest.raises(ReservedAudience, match="reserved identity audience"):
+        signer.token(claims, now=NOW, jti="fixed-jti")
+    with pytest.raises(ReservedAudience, match="reserved identity audience"):
+        signer.subject_token(
+            issuer="daimon",
+            audience="orchard-ledger",
+            subject="discord:u-1",
+            workspace="discord:1",
+            now=NOW,
+            jti="fixed-jti",
+        )
+    assert encoded == [], "neither payload reaches JWT signing"
+
+
+@given(st.text())
+@example("billing")
+@example("urn:billing")
+@example("//[billing]")
+@example("Orchard-ledger")
+@example("https://orchard.example/mcp")
+def test_every_other_audience_keeps_ordinary_issuance(audience: str) -> None:
+    assume(audience != "orchard-ledger")
+    signer = IdentitySigner(generate_signing_key(), door_names=frozenset({"orchard-ledger"}))
+    token = signer.token(
+        IdentityClaims(iss="daimon", aud=audience, agent="agent-1"),
+        now=NOW,
+        jti="fixed-jti",
+    )
+    assert pyjwt.decode(token, options={"verify_signature": False})["aud"] == audience

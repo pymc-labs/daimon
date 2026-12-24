@@ -41,7 +41,6 @@ from daimon.core.errors import DefaultsError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_skill, publish_skill_version
 from daimon.core.skill_zip import build_skill_zip
-from daimon.core.skills.attachments import delete_skill_unless_attached
 from daimon.core.stores.seeded_skills import load_seeded_skill, record_seeded_skill
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -58,6 +57,9 @@ async def reconcile_skill(
     db_session: AsyncSession | None = None,
     skills_view: list[SkillListResponse] | None = None,
 ) -> ResourceOutcome:
+    # Imported here: the skill services load the catalog, which loads this package.
+    from daimon.core.skills.attachments import delete_skill_unless_attached
+
     spec, _body = load_skill_spec(skill_dir)
     display_title = tenant_scoped_display_title(tenant_id=tenant_id, name=spec.name)
     # on_truncation="raise": seed is a create context — making decisions on a truncated

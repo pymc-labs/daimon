@@ -119,6 +119,15 @@ class SSE(httpx.AsyncByteStream):
         self.closed = True
 
 
+def approval_request(root: str = "root") -> dict:
+    return {
+        "type": "computer_use_approval_request",
+        "request_id": "approval",
+        "turn_id": root,
+        "request": {"type": "browser_origin_access", "origin": "https://example.com"},
+    }
+
+
 class Wire:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
@@ -127,8 +136,11 @@ class Wire:
         self.live: list[dict] = []
         self.sources: list[SSE] = []
         self.running = False
+        self.paused: str | None = None
+        self.pause_on_send = False
         self.waits = 0
         self.delay_stop = False
+        self.foreign_stop = False
         self.foreign_usage = False
         self.eof = False
         self.cancelled = False
@@ -157,7 +169,14 @@ class Wire:
             body = json.loads(request.content)
             if body["events"][0]["type"] == "agent.session.input.cancel":
                 self.running = False
+                self.paused = None
                 self.cancelled = True
+            elif (
+                body["events"][0]["type"]
+                == "agent.session.input.computer_use_approval_request_result"
+            ):
+                assert self.paused == "root"
+                self.paused = None
             else:
                 assert body == {
                     "events": [
@@ -180,6 +199,8 @@ class Wire:
                     ]
                 )
                 self.running = True
+                if self.pause_on_send:
+                    self.paused = "root"
             return httpx.Response(202, json={})
         if path == "/agents/sessions/session":
             return httpx.Response(
@@ -189,8 +210,10 @@ class Wire:
                     "agent": {"id": "agent", "model": "gpt-6-luna"},
                     "created_at": 0,
                     "environment": {"type": "openai_hosted", "id": "environment"},
-                    "status": "in_progress" if self.running else "idle",
-                    "required_actions": [],
+                    "status": "requires_action"
+                    if self.paused
+                    else ("in_progress" if self.running else "idle"),
+                    "required_actions": [approval_request(self.paused)] if self.paused else [],
                     "metadata": {"mux_tenant": "tenant"},
                 },
             )
@@ -201,6 +224,8 @@ class Wire:
             return httpx.Response(200, json=known[-1]) if known else httpx.Response(404, json={})
         if path.endswith("/turns/root"):
             self.waits += 1
+            if self.foreign_stop:
+                return httpx.Response(200, json=turn("another-root", "cancelled"))
             return httpx.Response(
                 200,
                 json=turn(
@@ -356,6 +381,92 @@ async def test_journal_failure_prevents_display_delivery(host):
     with pytest.raises(RuntimeError, match="journal unavailable"):
         await source.__anext__()
     await source.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False], ids=["stopped", "unconfirmed"])
+async def test_driver_cancels_and_observes_an_unanswered_provider_action(
+    host, monkeypatch, confirmed
+):
+    from anthropic import AsyncAnthropic
+    from daimon.core.turn import driver
+    from daimon.core.turn.posture import BillingExempt, RequireApproval
+    from daimon.testing.turn_fakes import RecordingLifecycle
+
+    io, _, wire, persistence = host
+    wire.foreign_stop = not confirmed
+    wire.pause_on_send = True
+    wire.live = [
+        wire.event("turn.in_progress", "running", turn=turn("root", "in_progress")),
+        wire.event(
+            "requires_action",
+            "paused",
+            session={"id": "session", "required_actions": [approval_request()]},
+        ),
+    ]
+    monkeypatch.setattr(driver, "turn_io", lambda *args, **kwargs: io)
+    async with AsyncAnthropic(api_key="offline") as client:
+        state = await driver.run_turn(
+            anthropic=client,
+            session_id="session",
+            user_message="second question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            billing=BillingExempt(reason="test"),
+            tool_confirmation=RequireApproval(),
+        )
+    assert state.error is not None and state.error.kind == "requires_action"
+    assert [kind for kind, _ in persistence.operations] == ["send", "cancel"]
+    assert wire.waits == 1
+    assert len(persistence.stops) == int(confirmed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "after_pause", ["running", "other-root", "other-action", "answered", "replayed"]
+)
+async def test_abandon_checks_the_live_pause_and_ignores_answered_history(host, after_pause):
+    io, _, wire, persistence = host
+    await send(io)
+    wire.paused = "root"
+    wire.live = [
+        wire.event("turn.in_progress", "running", turn=turn("root", "in_progress")),
+        wire.event(
+            "requires_action",
+            "paused",
+            session={"id": "session", "required_actions": [approval_request()]},
+        ),
+    ]
+    assert any(frame.type == "session.status_idle" for frame in await io.replay(timeout_s=2))
+    wire.live = []
+    if after_pause in ("answered", "replayed"):
+        await io.send(
+            [
+                {
+                    "type": "user.tool_confirmation",
+                    "tool_use_id": "openai:tool:approval",
+                    "result": "allow",
+                }
+            ]
+        )
+        if after_pause == "replayed":
+            # The journal retains the old pause even though the live session is running.
+            assert any(
+                frame.type == "session.status_idle" for frame in await io.replay(timeout_s=2)
+            )
+    elif after_pause in ("other-root", "other-action"):
+        wire.paused = "another-root"
+        if after_pause == "other-root":
+            wire.turns.append(turn("another-root", "waiting"))
+    else:
+        wire.paused = None
+
+    requests = len(wire.requests)
+    await io.abandon_native()
+    assert not wire.cancelled
+    assert all(kind != "cancel" for kind, _ in persistence.operations)
+    # Answered holds, including replayed history, do not even check for a live pause.
+    assert bool(wire.requests[requests:]) is (after_pause not in ("answered", "replayed"))
 
 
 @pytest.mark.asyncio
@@ -635,6 +746,29 @@ async def test_guard_when_meter_fails_then_keeps_the_last_known_total():
     capped = SpendGuard(limit_cents=10, price=_price(), notify=notify, clock=lambda: 0.0)
     assert await capped.exceeded(read) is True, "12 cents is over a 10 cent cap"
     assert capped.unread(TimeoutError()) is True, "a failed read keeps the cap that already fired"
+
+
+@pytest.mark.asyncio
+async def test_guard_when_one_request_is_unpriceable_then_counts_the_others():
+    """A request the tariff cannot price keeps its last known cost; the others count on."""
+
+    async def notify() -> None: ...
+
+    first = _observation(100, 20)  # 12 cents at $1000/M
+    unpriced = first.model_copy(update={"id": "u", "input_cache_write_tokens": 10})
+    later = first.model_copy(update={"id": "later", "output_tokens": 10})  # 11 cents
+    observed = [(first, unpriced)]
+
+    async def read():
+        return observed[-1]
+
+    now = [0.0]
+    price = _price(cache_write=None)
+    guard = SpendGuard(limit_cents=20, price=price, notify=notify, clock=lambda: now[0])
+    assert await guard.exceeded(read) is False, "12 cents counted"
+    now[0] = 5.0
+    observed.append((first, unpriced.model_copy(update={"revision": 2}), later))
+    assert await guard.exceeded(read) is True, "12 + 11 cents pass a 20 cent cap"
 
 
 def test_usage_past_the_priced_limit_when_no_long_rate_then_counts_at_the_base_rate():

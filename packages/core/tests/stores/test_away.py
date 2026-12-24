@@ -413,7 +413,7 @@ async def test_a_privacy_purge_previews_and_erases_the_persons_away_rows(
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=principal.account_id)
     report = await purge_principal(
-        sm=db_session_factory, principal_id=principal.id, kind="platform"
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
     )
 
     assert preview.away_statuses.count == 2, "their status and their back marker"

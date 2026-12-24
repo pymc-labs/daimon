@@ -3,8 +3,8 @@
 OpenAI's event stream replays nothing and keeps a connection alive with
 keep-alive frames, so a turn whose end it missed would wait out its deadline. An
 IO with `idle_check_s` makes the driver ask for the session status after that much
-silence: still running keeps waiting on the same fetch, a failed check is no
-verdict, and idle finishes through the replay. The fake here is mux turn I/O over
+silence: still running keeps waiting on the same fetch, a transient failure is
+no verdict, and idle finishes through the replay. The fake here is mux turn I/O over
 the fake Managed Agents client, opted in.
 """
 
@@ -23,7 +23,7 @@ from anthropic.types.beta.sessions import (
     BetaManagedAgentsSessionEvent,
 )
 from daimon.core.turn import driver
-from daimon.core.turn.io import TurnStream, turn_io
+from daimon.core.turn.io import TurnEvent, TurnStream, turn_io
 from daimon.core.turn.posture import BillingExempt
 from daimon.core.turn.state import TurnState
 from daimon.testing.turn_fakes import (
@@ -32,11 +32,19 @@ from daimon.testing.turn_fakes import (
     FakeAnthropic,
     RecordingLifecycle,
     YieldEvent,
+    run_turn_on_leg,
 )
 from daimon.testing.turn_leg import LEG_SCOPE
 from mux.contracts.receipts import StopObservation
+from mux.errors import ProviderError
 
-from .conftest import make_agent_message, make_end_turn, make_status_idle
+from .conftest import (
+    TurnCancelProbe,
+    future_deadline,
+    make_agent_message,
+    make_end_turn,
+    make_status_idle,
+)
 
 
 class IdleChecked:
@@ -44,9 +52,9 @@ class IdleChecked:
 
     idle_check_s = 0.05
 
-    def __init__(self, fake: FakeAnthropic, *, fail_first: bool = False, slow_s: float = 0):
+    def __init__(self, fake: FakeAnthropic, *, first_error: Exception | None = None):
         self.source = turn_io(cast(AsyncAnthropic, fake), "sess_1", scope=LEG_SCOPE)
-        self.fail_first, self.slow_s = fail_first, slow_s
+        self.first_error = first_error
         self.checks = 0
         self.replays = 0
 
@@ -58,13 +66,8 @@ class IdleChecked:
 
     async def status(self) -> str:
         self.checks += 1
-        if self.fail_first and self.checks == 1:
-            request = httpx.Request("GET", "https://api.openai.invalid/v1/agents/sessions/sess_1")
-            raise anthropic.APIStatusError(
-                "rate limited", response=httpx.Response(429, request=request), body=None
-            )
-        if self.slow_s:
-            await asyncio.sleep(self.slow_s)
+        if self.first_error is not None and self.checks == 1:
+            raise self.first_error
         return await self.source.status()
 
     async def replay(self, *, timeout_s: float = 30) -> list[BetaManagedAgentsSessionEvent]:
@@ -106,6 +109,40 @@ def _answered_but_silent(fake: FakeAnthropic) -> None:
     fake.beta.sessions.events.replay_events = [answer, done]
 
 
+async def test_ceiling_during_idle_read_cleanup(
+    monkeypatch: pytest.MonkeyPatch, turn_cancel_probe: TurnCancelProbe
+) -> None:
+    probe = turn_cancel_probe
+    fake = FakeAnthropic()
+    events = fake.beta.sessions.events
+    events.stream_scripts = [[BlockForever()]]
+    events.replay_events = [make_status_idle(event_id="idle", stop_reason=make_end_turn())]
+    fake.beta.sessions.retrieve_statuses = ["idle", "idle"]
+    io = IdleChecked(fake)
+    io.idle_check_s = 0
+    _install(monkeypatch, io)
+    lifecycle = RecordingLifecycle()
+
+    def select(name, task):
+        if name == "turn.stream_next" and len(probe.tasks[name]) == 1:
+            probe.arm(task, mode="driver")
+
+    probe.install_timers()
+    probe.install_streams()
+    probe.install_tasks(select)
+    async with asyncio.timeout(5):
+        state = await run_turn_on_leg(
+            fake, lifecycle=lifecycle, deadline=future_deadline(), render_interval_s=3600
+        )
+    assert (io.checks, io.replays) == (1, 0)
+    probe.assert_ceiling(state, lifecycle)
+    assert events.stream_calls == 1
+    assert lifecycle.reconnects == []
+    assert probe.close_started == probe.close_finished == [0]
+    probe.assert_join()
+    await probe.assert_clean()
+
+
 async def test_a_running_session_keeps_waiting_until_it_reports_idle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -124,35 +161,75 @@ async def test_a_running_session_keeps_waiting_until_it_reports_idle(
     assert fake.beta.sessions.events.stream_calls == 1, "idle finishes without reopening"
 
 
-async def test_a_failed_status_check_is_no_verdict_the_turn_still_succeeds(
+@pytest.mark.parametrize(
+    "error",
+    [
+        anthropic.APIStatusError(
+            "rate limited",
+            response=httpx.Response(
+                429, request=httpx.Request("GET", "https://api.openai.invalid")
+            ),
+            body=None,
+        ),
+        ProviderError("auth", retryable=True),
+        ProviderError("upstream", retryable=False),
+    ],
+)
+async def test_an_inconclusive_status_check_keeps_waiting(
     monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
 ) -> None:
     fake = FakeAnthropic()
     _answered_but_silent(fake)
     fake.beta.sessions.retrieve_statuses = ["idle", "idle"]
-    io = IdleChecked(fake, fail_first=True)
+    io = IdleChecked(fake, first_error=error)
     _install(monkeypatch, io)
     lifecycle = RecordingLifecycle()
     final = await _run(fake, lifecycle)
-    assert io.checks == 3, "the 429 was logged and the next check found it idle"
+    assert io.checks == 3
     assert final.error is None
     assert final.stop_reason is not None and final.stop_reason.type == "end_turn"
     assert len(lifecycle.terminal_success) == 1
 
 
+@pytest.mark.parametrize(
+    "error",
+    [None, ProviderError("auth", retryable=False), ProviderError("permission", retryable=False)],
+)
 async def test_an_event_arriving_during_the_check_is_folded_not_lost(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: ProviderError | None
 ) -> None:
-    """The fetch in flight survives the check: its terminal event ends the turn live."""
+    """The answer arrives while the status read is still in flight."""
     fake = FakeAnthropic()
     answer = make_agent_message(event_id="answer", text="ok")
     done = make_status_idle(event_id="done", stop_reason=make_end_turn())
-    fake.beta.sessions.events.stream_scripts = [
-        [YieldEvent(answer), DelayThenYield(seconds=0.08, event=done)]
-    ]
-    fake.beta.sessions.events.replay_events = []
-    fake.beta.sessions.retrieve_statuses = ["running", "running"]
-    io = IdleChecked(fake, slow_s=0.05)
+    fake.beta.sessions.events.stream_scripts = [[YieldEvent(answer), YieldEvent(done)]]
+    fake.beta.sessions.retrieve_statuses = ["running"]
+    checking, fetched = asyncio.Event(), asyncio.Event()
+
+    class DuringCheck(IdleChecked):
+        async def open_stream(self, *, read_timeout_s: float) -> TurnStream:
+            self.stream = await super().open_stream(read_timeout_s=read_timeout_s)
+            return self
+
+        def __aiter__(self) -> DuringCheck:
+            return self
+
+        async def __anext__(self) -> TurnEvent:
+            await checking.wait()
+            event = await anext(self.stream)
+            fetched.set()
+            return event
+
+        async def close(self) -> None:
+            await self.stream.close()
+
+        async def status(self) -> str:
+            checking.set()
+            await fetched.wait()
+            return await super().status()
+
+    io = DuringCheck(fake, first_error=error)
     _install(monkeypatch, io)
     lifecycle = RecordingLifecycle()
     final = await _run(fake, lifecycle)

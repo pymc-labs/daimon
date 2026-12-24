@@ -16,11 +16,11 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import daimon.adapters.discord.bot as discord_bot_module
 import discord
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import ThreadNamingSettings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid as _derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError, new_resolver_cache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
@@ -34,7 +34,10 @@ from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import mock_settings
 from mux.testing.drivers.anthropic.ma_models import ma_session
+from sqlalchemy import event
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.util import await_only
 
 from .harness import make_bot
 
@@ -152,7 +155,9 @@ class TestAgentResolveMiss:
         mock_create_session.assert_not_called()
         mock_run_turn.assert_not_called()
         message.channel.send.assert_called_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         assert sent_text == (
             "This channel's setup is out of date.\n\nAsk an admin to check `/agent-setup`."
         ), "should render the plain 'out of date' notice"
@@ -231,7 +236,9 @@ class TestPerMessageTenantResolution:
 
         mock_resolve_config.assert_not_called()
         message.channel.send.assert_awaited_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.await_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.await_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         assert "setting up" in sent_text.lower(), "pending guild must reply 'setting up'"  # pyright: ignore[reportUnknownMemberType]
 
 
@@ -263,65 +270,60 @@ class TestNonReadySelfHealGate:
         bot._post_to_guild = AsyncMock()  # type: ignore[method-assign]
         message = _make_channel_message(guild_id=int(guild_id))
 
-        status_update_open = asyncio.Event()
-        release_status_update = asyncio.Event()
-        background_connection_ids: set[int] = set()
-        foreground_connection_ids: set[int] = set()
-        original_execute = AsyncSession.execute
-        original_finish_messages = discord_bot_module.finish_messages
+        status_open: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        release_status = asyncio.Event()
+        background: list[int] = []
+        foreground: list[int] = []
 
-        async def hold_background_status_commit(
-            session: AsyncSession, statement: object, *args: object, **kwargs: object
-        ) -> object:
-            result_ = await original_execute(session, statement, *args, **kwargs)  # type: ignore[arg-type]
-            if "UPDATE tenants SET provision_status" in str(statement):
-                connection = await session.connection()
-                background_connection_ids.add(id(connection.sync_connection))
-                status_update_open.set()
-                await release_status_update.wait()
-            return result_
+        def observe(connection: Connection, _cursor: object, statement: str, *_: object) -> None:
+            sql = " ".join(statement.split())
+            driver_id = id(connection.connection.driver_connection)
+            if sql.startswith("UPDATE tenants SET ") and "provision_status" in sql:
+                assert connection.in_transaction()
+                background.append(driver_id)
+                assert not status_open.done()
+                status_open.set_result(None)
+                await_only(release_status.wait())
+            elif sql.startswith("UPDATE discord_message_admissions SET ") and "handled" in sql:
+                assert status_open.done() and not release_status.is_set()
+                foreground.append(driver_id)
+                release_status.set()
 
-        async def wait_for_background_status(*, embed: object) -> None:
-            await asyncio.wait_for(status_update_open.wait(), timeout=2)
+        async def wait_for_background_status(*, view: object) -> None:
+            pending: set[asyncio.Future[None]] = {status_open}
+            pending.update(bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+            while not status_open.done() and len(pending) > 1:
+                _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            assert status_open.done(), "the seed ended without writing provision_status"
 
-        async def finish_messages_during_status_update(
-            session: AsyncSession, *, tenant_id: object, message_ids: object
-        ) -> None:
-            await asyncio.wait_for(status_update_open.wait(), timeout=2)
-            connection = await session.connection()
-            foreground_connection_ids.add(id(connection.sync_connection))
-            await original_finish_messages(
-                session,
-                tenant_id=tenant_id,  # type: ignore[arg-type]
-                message_ids=message_ids,  # type: ignore[arg-type]
-            )
-            release_status_update.set()
-
-        message.channel.send.side_effect = wait_for_background_status
-        with (
-            patch.object(AsyncSession, "execute", hold_background_status_commit),
-            patch.object(
-                discord_bot_module, "finish_messages", finish_messages_during_status_update
-            ),
-        ):
+        send = AsyncMock(side_effect=wait_for_background_status)
+        engine = db_committing_engine.sync_engine
+        event.listen(engine, "after_cursor_execute", observe)
+        try:
+            with patch.object(message.channel, "send", send):
+                async with asyncio.timeout(4):
+                    await bot.on_message(message)
+        finally:
+            release_status.set()
             try:
-                await asyncio.wait_for(bot.on_message(message), timeout=5)
-                await asyncio.wait_for(_drain_bg_tasks(bot), timeout=5)
+                async with asyncio.timeout(4):
+                    await _drain_bg_tasks(bot)
             finally:
-                release_status_update.set()
-                await asyncio.wait_for(_drain_bg_tasks(bot), timeout=5)
+                event.remove(engine, "after_cursor_execute", observe)
 
         mock_resolve_config.assert_not_called()
-        assert len(background_connection_ids) == 1
-        assert len(foreground_connection_ids) == 1
-        assert background_connection_ids.isdisjoint(foreground_connection_ids), (
-            "background provisioning and foreground admission must use separate connections"
+        mock_reconcile.assert_awaited_once()
+        assert len(background) == len(foreground) == 1
+        assert background[0] != foreground[0], (
+            "background provisioning and foreground admission need separate connections"
         )
-        mock_reconcile.assert_awaited(), "failed guild must trigger a background re-seed"  # pyright: ignore[reportUnusedExpression]
-        message.channel.send.assert_awaited_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.await_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
-        assert "setting up" in sent_text.lower()  # pyright: ignore[reportUnknownMemberType]
-        assert "failed" not in sent_text.lower(), "'failed' must never be shown to the user"  # pyright: ignore[reportUnknownMemberType]
+        tenant = await get_tenant_liveness(db_session_factory, result.tenant_id)
+        assert tenant is not None and tenant.provision_status == "ready"
+        send.assert_awaited_once()
+        assert send.await_args is not None
+        sent_text = "\n".join(component_text(send.await_args.kwargs["view"].to_components()))
+        assert "setting up" in sent_text.lower()
+        assert "failed" not in sent_text.lower(), "'failed' must never be shown to the user"
 
     @patch("daimon.adapters.discord.bot.reconcile_tenant_defaults", new_callable=AsyncMock)
     @patch("daimon.core.turn.admission.resolve_config", new_callable=AsyncMock)
@@ -361,7 +363,9 @@ class TestNonReadySelfHealGate:
         mock_reconcile.assert_awaited()
         mock_resolve_config.assert_not_called()
         message.channel.send.assert_awaited_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.await_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.await_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         assert "setting up" in sent_text.lower()  # pyright: ignore[reportUnknownMemberType]
 
 

@@ -1,24 +1,29 @@
-"""Tests for the pure embed state machine."""
+"""Tests for the turn card's pure state machine and its message text."""
 
 from __future__ import annotations
 
 import dataclasses
 from typing import Literal
 
+import pytest
 from daimon.adapters.discord.embed import (
+    ANSWER_CHUNK_LIMIT,
+    CONTENT_LIMIT,
+    SUMMARY_LINE_MAX,
+    CardLineLook,
     EmbedEvent,
     EmbedState,
     TurnPhase,
+    card_content,
+    card_lines,
     embed_fields,
+    is_working_content,
+    summary_line,
     to_embed_data,
     update,
     update_activity,
-)
-from daimon.adapters.discord.lifecycle import build_discord_embed
-from daimon.adapters.discord.theme import (
-    COLOR_GREEN,
-    COLOR_IN_PROGRESS,
-    COLOR_RED,
+    with_summary,
+    without_summary_line,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
 
@@ -52,10 +57,13 @@ def test_max_length_error_notice_keeps_the_summary_line() -> None:
         notice=notice,
         balance_str="$9.95",
     )
-    embed = build_discord_embed(to_embed_data(state, now=12.0))
+    content = card_content(to_embed_data(state, now=12.0))
 
-    assert embed.description == notice
-    assert embed.footer.text == "test-agent\u2003\u200312s\u2003\u2003$0.05 used\u2003\u2003$9.95"
+    assert content == (
+        f"**Something went wrong.**\n{notice}\n"
+        "-# test-agent\u2003\u200312s\u2003\u2003$0.05 used\u2003\u2003$9.95"
+    ), "bold title, the notice, then the small summary line"
+    assert len(content) <= CONTENT_LIMIT
 
 
 def test_empty_notice_next_step_keeps_retry_text_and_metrics() -> None:
@@ -64,26 +72,32 @@ def test_empty_notice_next_step_keeps_retry_text_and_metrics() -> None:
         notice="Ask an admin to add credit.\n\n-# Ref TEST",
         balance_str="$9.95",
     )
-    embed = build_discord_embed(to_embed_data(state, now=12.0))
+    content = card_content(to_embed_data(state, now=12.0))
 
-    assert embed.description == "Ask an admin to add credit.\n\n-# Ref TEST"
-    assert embed.footer.text is not None
-    assert "$0.05 used" in embed.footer.text
-    assert embed.footer.text.endswith("$9.95")
+    body, summary = content.rsplit("\n", 1)
+    assert body == "**Something went wrong.**\nAsk an admin to add credit.\n\n-# Ref TEST"
+    assert summary.startswith("-# ") and "$0.05 used" in summary and summary.endswith("$9.95")
 
 
-def test_a_long_agent_name_gives_way_so_the_footer_fits() -> None:
+def test_a_long_agent_name_gives_way_so_the_summary_fits_under_a_full_chunk() -> None:
     state = dataclasses.replace(
-        _make_state(phase=TurnPhase.DONE, agent_name="a" * 2040, cost_str="$0.042"),
+        _make_state(phase=TurnPhase.DONE, agent_name="a_" * 1020, cost_str="$0.042"),
         balance_str="$41.20 left",
     )
-    embed = build_discord_embed(to_embed_data(state, now=12.0))
+    summary = summary_line(to_embed_data(state, now=12.0))
 
-    assert embed.footer.text is not None
-    assert len(embed.footer.text) == 2048, "Discord rejects a footer over 2,048 characters"
-    assert embed.footer.text.endswith(
-        "…\u2003\u200312s\u2003\u2003$0.042 used\u2003\u2003$41.20 left"
+    assert summary is not None and len(summary) <= SUMMARY_LINE_MAX
+    assert summary.endswith("…\u2003\u200312s\u2003\u2003$0.042 used\u2003\u2003$41.20 left")
+    assert "\\…" not in summary, "a cut never leaves an escape hanging"
+    assert len(with_summary("x" * ANSWER_CHUNK_LIMIT, summary)) <= CONTENT_LIMIT, (
+        "a full answer chunk still has room for the summary line"
     )
+
+
+def test_an_agent_name_cannot_break_the_summary_markdown() -> None:
+    state = _make_state(phase=TurnPhase.DONE, agent_name="**Ada_bot**\n# big", started_at=0.0)
+    summary = summary_line(to_embed_data(state, now=3.0))
+    assert summary == "-# \\*\\*Ada\\_bot\\*\\* \\# big\u2003\u20033s", "escaped, on one line"
 
 
 class TestUpdate:
@@ -137,24 +151,34 @@ class TestUpdateActivity:
 
 
 class TestToEmbedData:
-    def test_thinking_and_working_share_one_blue_color(self) -> None:
-        for phase in (TurnPhase.THINKING, TurnPhase.TOOL_RUNNING):
-            data = to_embed_data(_make_state(phase=phase))
-            assert data.color == COLOR_IN_PROGRESS == 0x3498DB, (
-                f"{phase} is in progress; the headline word, not the bar, tells the two apart"
-            )
+    def test_the_working_card_is_text_headline_drafts_blocks_footer(self) -> None:
+        state = dataclasses.replace(
+            _make_state(phase=TurnPhase.TOOL_RUNNING, started_at=100.0),
+            earlier_drafts=("Reading the logs",),
+            text_preview="Checking *the* logs",
+            plan_lines=("☑️ Read",),
+            tool_lines=("🔍 Reading a file",),
+            model_label="Opus 5.5",
+        )
+        content = card_content(to_embed_data(state, now=165.0))
+        assert content == (
+            "**Working on it…**\n"
+            "> Reading the logs\n"
+            "> Checking \\*the\\* logs\n"
+            "**Plan**\n-# ☑️ Read\n"
+            "**Details**\n-# 🔍 Reading a file\n"
+            "-# 1m 5s\u2003\u2003Opus 5.5"
+        ), "the embed's parts, in order, as message text"
+        assert is_working_content(content)
 
-    def test_done_phase_green_color(self) -> None:
-        state = _make_state(phase=TurnPhase.DONE)
-        data = to_embed_data(state)
-        assert data.color == COLOR_GREEN
-        assert data.color == 0x57F287
-
-    def test_error_phase_red_color(self) -> None:
-        state = _make_state(phase=TurnPhase.ERROR)
-        data = to_embed_data(state)
-        assert data.color == COLOR_RED
-        assert data.color == 0xED4245
+    def test_a_finished_card_is_its_body_over_the_summary(self) -> None:
+        state = _make_state(phase=TurnPhase.DONE, agent_name="Atlas")
+        data = to_embed_data(state, now=3.0)
+        assert card_content(data) == "-# Atlas\u2003\u20033s", "the answer goes above it"
+        done = dataclasses.replace(data, description="Done.")
+        assert card_content(done) == "Done.\n-# Atlas\u2003\u20033s", "a tool-only finish"
+        assert card_content(dataclasses.replace(done, footer=None)) == "Done."
+        assert not is_working_content(card_content(done))
 
     def test_in_progress_is_one_description_with_headline_tools_and_draft(self) -> None:
         state = dataclasses.replace(
@@ -165,7 +189,7 @@ class TestToEmbedData:
         data = to_embed_data(state, now=165.0)
         assert data.title == "Working on it…"
         assert data.description == "> Checking \\*the\\* logs"
-        assert data.details == "`☑️ Ran a command`\n`🔍 Reading a file`"
+        assert data.details == "-# ☑️ Ran a command\n-# 🔍 Reading a file"
 
     def test_in_progress_quotes_the_last_three_draft_lines_oldest_first(self) -> None:
         state = _make_state(phase=TurnPhase.THINKING)
@@ -173,40 +197,113 @@ class TestToEmbedData:
             state = update(state, EmbedEvent(kind="message", label=line))
         assert to_embed_data(state, now=1.0).description == "> two\n> three\n> four"
 
-    def test_three_worst_case_escaped_lines_fit_an_embed_description(self) -> None:
-        state = _make_state(phase=TurnPhase.THINKING)
+    def test_a_worst_case_card_fits_a_message_keeping_headline_and_footer(self) -> None:
+        state = _make_state(phase=TurnPhase.THINKING, started_at=100.0)
         for _ in range(3):
             state = update(state, EmbedEvent(kind="message", label="*" * 400))
             state = update(state, EmbedEvent(kind="message", label="`" * 400))
-        description = to_embed_data(state, now=1.0).description
-        assert len(description) <= 4096
+        state = dataclasses.replace(
+            state,
+            model_label="m" * 200,
+            plan_lines=("☑️ " + "x" * 60,) * 6,
+            tool_lines=("🔍 " + "y" * 90,) * 6,
+        )
+        content = card_content(to_embed_data(state, now=101.0))
+        lines = content.split("\n")
+        assert len(content) <= CONTENT_LIMIT, "Discord refuses a message over 2,000 characters"
+        assert lines[0] == "**Working on it…**" and lines[-1].startswith("-# 1s")
+        assert is_working_content(content)
 
-    def test_the_drafts_lead_then_the_plan_and_details_fields_in_code(self) -> None:
+    def test_the_drafts_lead_then_the_plan_and_details_as_small_grey_lines(self) -> None:
         state = dataclasses.replace(
             update(_make_state(phase=TurnPhase.THINKING), EmbedEvent(kind="message", label="one")),
-            plan_lines=("☑️ 2 done", "⏳ Fit *model*", "\u2007\u2007\u2007+1 more"),
+            plan_lines=("☑️ 2 done", "⏳ Fit *model*", "☐ Report", "+1 more"),
             tool_lines=("🔍 Reading a file",),
         )
         data = to_embed_data(state, now=1.0)
         assert data.description == "> one", "the description holds only the latest updates"
         assert embed_fields(data) == [
-            ("Plan", "`☑️ 2 done`\n`⏳ Fit *model*`\n`\u2007\u2007\u2007+1 more`"),
-            ("Details", "`🔍 Reading a file`"),
-        ], "the plan field comes before Details, each line inline code like the tool lines"
+            ("Plan", "-# ☑️ 2 done\n-# ⏳ Fit \\*model\\*\n-# ☐ Report\n-# \\+1 more"),
+            ("Details", "-# 🔍 Reading a file"),
+        ], "the plan comes before Details, each line small and grey like the tool lines"
 
     def test_a_worst_case_plan_fits_an_embed_field(self) -> None:
         state = _make_state(phase=TurnPhase.THINKING)
         state = dataclasses.replace(state, plan_lines=("☑️ " + "`" * 60 + "…",) * 6)
         plan = to_embed_data(state, now=1.0).plan
         assert plan is not None and len(plan) <= 1024, "Discord caps a field value at 1,024"
-        assert plan.count("`") == 12, "a backtick in a step cannot break out of its code"
+        assert plan.count("\\`") == plan.count("`") == 360, "every backtick is escaped"
 
-    def test_tool_line_markdown_stays_in_inline_code(self) -> None:
+    @pytest.mark.parametrize(
+        ("line", "drawn"),
+        [
+            ("🔍 Search *issue* <#123>", r"🔍 Search \*issue\* \<\#123\>"),
+            ("🔍 [x](https://e.example)", r"🔍 \[x\]\(https\://e.example\)"),
+            ("⏳ Check :warning: at 10:30", r"⏳ Check \:warning: at 10:30"),
+            ("🔍 __a__ ~~b~~ ||c|| `d`", r"🔍 \_\_a\_\_ \~\~b\~\~ \|\|c\|\| \`d\`"),
+            ("🔍 <@1> <@&2> <:x:3> @here", "🔍 \\<@1\\> \\<@&2\\> \\<\\:x:3\\> @\u200bhere"),
+            ("1. one", r"1\. one"),
+            ("- one", r"\- one"),
+            ("# one", r"\# one"),
+            ("+3 earlier", r"\+3 earlier"),
+        ],
+    )
+    def test_no_name_can_become_markup_a_mention_or_a_link(self, line: str, drawn: str) -> None:
         state = dataclasses.replace(
-            _make_state(phase=TurnPhase.TOOL_RUNNING),
-            tool_lines=("🔍 Search *issue* <#123>",),
+            _make_state(phase=TurnPhase.TOOL_RUNNING), tool_lines=(line,), plan_lines=(line,)
         )
-        assert to_embed_data(state).details == "`🔍 Search *issue* <#123>`"
+        data = to_embed_data(state)
+        assert data.details == data.plan == f"-# {drawn}"
+
+    def test_the_longest_plan_and_tool_lines_all_fit_under_the_headline(self) -> None:
+        """Six and six at the longest length core gives, and at worst every character escaped."""
+        plan = tuple("☑️ " + "p" * 60 + "…" for _ in range(6))
+        tools = tuple("⏳ " + "t" * 47 + "… (" + "s" * 20 + ")" for _ in range(6))
+        state = dataclasses.replace(
+            _make_state(phase=TurnPhase.TOOL_RUNNING, started_at=100.0),
+            model_label="m" * 200,
+            plan_lines=plan,
+            tool_lines=tools,
+        )
+        content = card_content(to_embed_data(state, now=3700.0))
+        assert len(content) <= CONTENT_LIMIT
+        assert content.count("\n-# ☑️") == content.count("\n-# ⏳") == 6, "no line gave way"
+        assert "`" not in content, "no code styling"
+        assert is_working_content(content)
+
+        worst = dataclasses.replace(
+            state,
+            plan_lines=tuple("☑️ " + "*" * 60 + "…" for _ in range(6)),
+            tool_lines=tuple("⏳ " + "*" * 47 + "… (" + "s" * 20 + ")" for _ in range(6)),
+        )
+        content = card_content(to_embed_data(worst, now=3700.0))
+        assert len(content) <= CONTENT_LIMIT
+        assert content.count("\n-# ☑️") == content.count("\n-# ⏳") == 6, "still none gave way"
+
+    @pytest.mark.parametrize(
+        ("look", "drawn"),
+        [
+            ("small", "-# ☑️ Read \\*a\\* file\n-# ☐ Next"),
+            ("plain", "☑️ Read \\*a\\* file\n☐ Next"),
+            ("block", "```\n☑️ Read *a* file\n☐ Next\n```"),
+        ],
+    )
+    def test_each_look_draws_the_same_lines_and_reads_as_a_working_card(
+        self, look: CardLineLook, drawn: str
+    ) -> None:
+        assert card_lines(("☑️ Read *a* file", "☐ Next"), look=look) == drawn
+        assert is_working_content(f"**Working on it…**\n**Plan**\n{drawn}\n-# 5s")
+
+    def test_a_card_drawn_in_code_before_this_look_is_still_a_working_card(self) -> None:
+        """Cards already posted when a new version starts must still be found and closed."""
+        assert is_working_content("**Working on it…**\n**Details**\n`🔍 Reading a file`\n-# 5s")
+
+    def test_a_tool_line_that_ends_like_a_time_is_not_the_summary_line(self) -> None:
+        state = dataclasses.replace(
+            _make_state(phase=TurnPhase.TOOL_RUNNING), tool_lines=("⏳ Wait 5s",)
+        )
+        content = card_content(to_embed_data(state))
+        assert without_summary_line(content) == content
 
     def test_footer_none_on_non_terminal(self) -> None:
         state = _make_state(phase=TurnPhase.THINKING)
@@ -268,7 +365,7 @@ class TestToEmbedData:
         done = to_embed_data(
             _make_state(phase=TurnPhase.DONE, agent_name="Atlas", started_at=0.0), now=3.0
         )
-        assert done.title == "", "done collapses to one line — no title, green bar signals success"
+        assert done.title == "", "done collapses to one line — no title"
         assert done.description == "", "done collapses — the activity trail drops away"
         assert done.footer is not None and "✅" not in done.footer, (
             "the one-line summary lives in the footer; success path has no checkmark"

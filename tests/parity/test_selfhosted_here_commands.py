@@ -5,6 +5,7 @@ from typing import Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.commands.here import HereCog
@@ -14,21 +15,30 @@ from daimon.adapters.teams.commands import CommandContext
 from daimon.adapters.teams.here import show_here
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.runtime import TeamsRuntime
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import DatabaseSettings, Settings
+from daimon.core.discord_card import component_text
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from pydantic import PostgresDsn
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
-class NoAnthropic:
-    def __getattribute__(self, name: str) -> object:
-        raise AssertionError(f"here accessed Anthropic.{name}")
+def _no_anthropic() -> AsyncAnthropic:
+    """A keyless install's client: any request to Anthropic fails the test."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"here reached Anthropic: {request.url}")
+
+    client = build_fake_anthropic(refuse)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    return client
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
@@ -58,7 +68,7 @@ async def test_here_command_resolves_local_card_without_anthropic(
     )
     runtime = SimpleNamespace(
         sessionmaker=db_session_factory,
-        anthropic=cast(AsyncAnthropic, NoAnthropic()),
+        anthropic=_no_anthropic(),
         deployment_default=DeploymentDefault(agent_name="Local Researcher"),
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@localhost/d")),
@@ -84,8 +94,9 @@ async def test_here_command_resolves_local_card_without_anthropic(
         interaction.edit_original_response = AsyncMock()
         await HereCog.here.callback(HereCog(interaction.client), interaction)  # pyright: ignore[reportCallIssue]
         interaction.edit_original_response.assert_awaited_once()
-        embed = interaction.edit_original_response.await_args.kwargs["embed"]
-        assert embed.title == "Local Researcher answers here"
+        view = interaction.edit_original_response.await_args.kwargs["view"]
+        (head, *_) = component_text(view.to_components())
+        assert head.startswith("### Local Researcher answers here"), head
     elif platform == "slack":
         client = MagicMock()
         client.conversations_info = AsyncMock(return_value={"channel": {"is_member": True}})

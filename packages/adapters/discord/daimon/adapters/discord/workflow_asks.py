@@ -13,7 +13,7 @@ import re
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.core.delivery import PLATFORM_LIMITS, fit
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.thread_naming import strip_mentions
@@ -33,10 +33,10 @@ _FAILED = "That didn't work. Try again."
 LIMITS = PLATFORM_LIMITS["discord"]
 
 
-def _card(claimed: Claimed) -> discord.Embed | None:
+def _card(claimed: Claimed) -> discord.ui.LayoutView | None:
     if claimed.text is None:
         return None
-    return build_notice_embed(claimed.text, neutral=claimed.status != "refused")
+    return notice_card(claimed.text)
 
 
 def _runtime(interaction: discord.Interaction) -> DiscordRuntime:
@@ -44,11 +44,11 @@ def _runtime(interaction: discord.Interaction) -> DiscordRuntime:
 
 
 async def _tell(interaction: discord.Interaction, claimed: Claimed) -> None:
-    embed = _card(claimed) or build_notice_embed("Your answer is in.", neutral=True)
+    card = _card(claimed) or notice_card("Your answer is in.")
     if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(view=card, ephemeral=True)
     else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(view=card, ephemeral=True)
 
 
 class AskModal(discord.ui.Modal):
@@ -222,6 +222,6 @@ async def claim_message(
     )
     if claimed is None:
         return False
-    if (embed := _card(claimed)) is not None:
-        await message.reply(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    if (card := _card(claimed)) is not None:
+        await message.reply(view=card, allowed_mentions=discord.AllowedMentions.none())
     return True

@@ -481,8 +481,7 @@ source hashes and assertions; unavailable surfaces remain typed PENDING.
 
 ## Agent backend staging QA preparation
 
-[The H6 packet](SECTION-H-STAGING-QA.md) defines the per-backend
-switch/turn/revert scoring, retained-thread controls, receipt chain and separate
-staging GO. Its [offline plan](fixtures/section_h/staging-plan.json) starts with
+For each backend, test a switch, a turn and a revert. Check existing threads
+and retain the receipts. The [offline plan](fixtures/section_h/staging-plan.json) starts with
 all owner/financial execution bindings unbound and zero earned points. It is
 preparation only and provides no live/staging entry point.

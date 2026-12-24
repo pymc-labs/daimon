@@ -1,63 +1,35 @@
 # Daimon
 
-Daimon is an open source data science agent for Discord, Slack and Microsoft
-Teams. Mention it in a channel and it runs the analysis in a thread, then posts
-back charts, models and a notebook that reproduces the result.
+Daimon is a governance layer for enterprise agent workflows. Define who can use an agent, which tools it can call and which actions require approval. Test those rules before rolling a workflow out to more teams.
 
-These docs are for people who run Daimon on their own infrastructure and for
-contributors. To use the hosted version, [add it to your
-server](https://daimon.decision.ai/) instead.
+## Evaluate it for your team
 
-## Start here
+- [Trace a shared calculation](how-daimon-works.md) from two conversations to one shared tool.
+- [Check who can use an agent](permissions.md), [who approves a change](approvals.md) and [what can run unattended](unattended.md).
+- [Review data isolation](isolation.md) and [what operators can audit](operations.md#audit-security-events).
+- [Build a workflow](workflows.md) and [verify its run record](workflows.md#cli).
 
-- **Try it locally:** [Quickstart](quickstart.md) gets a bot answering in
-  Discord with Docker Compose.
-- **Run it for a team:** [Self-hosting](self-hosting.md) covers a production
-  install, then [Model providers](providers.md),
-  [Operations](operations.md), [Operator tokens](operator-tokens.md) and
-  [Compute sessions](compute.md).
-- **Add a platform or tool:** [Slack](slack.md),
-  [Microsoft Teams](teams.md), [GitHub](github.md),
-  [MCP servers](mcp-servers.md) and the
-  [Claude Code plugin](plugin.md).
+## Try it
+
+- [Get a first reply in Discord](quickstart.md) with Docker Compose. Try the sample orders before connecting company data.
+- Connect [Slack](slack.md) or [Microsoft Teams](teams.md).
 <!-- knowledge: web -->
-- **Use it in a browser:** the [web app](web.md).
+- [Open the web app](web.md).
 <!-- /knowledge -->
-- **Shape what it does:** [Defaults](defaults.md) for agents and skills,
-  [Routines](routines.md), [Workflows](workflows.md),
-  [Advanced workflows](workflows-advanced.md) and [Watches](watches.md)
-  for scheduled work,
-  [Direct messages](direct-messages.md),
-  [Repository memory](repo-memory.md),
-  [Context providers](context-providers.md),
-  [Lead intake](lead-intake.md), [Away status](away.md) and [Ask a person](support.md). [Move routines in](routine-migration.md)
-  and [people in](people-migration.md) from another system.
+- [Connect a tool](mcp-servers.md).
+- [Add a skill a server serves](mcp-skills.md).
+- [Build a tool server](door-package.md) that Daimon calls with a signed identity.
 
-## Understand it
+## Run it yourself
 
-- [How Daimon works](how-daimon-works.md): the concepts, and where each is
-  covered.
-- [Architecture](architecture.md): the packages and how a message becomes a
-  turn.
-- [Isolation](isolation.md), [Permissions](permissions.md) and
-  [Admins](admins.md): who can see and do what.
-- [Who can read a lead](lead-intake-readers.md): why a lead's readers are its
-  sales channel's.
-- [Approvals](approvals.md): when an agent asks before it writes.
-- [Helpers and handoffs](helpers.md): agents working together.
-- [Rooms with outside people](outside-people.md): which Discord rooms are
-  contained or narrow, and what your own DM can read.
-- [Unattended turns](unattended.md): what runs with nobody watching.
-- [Billing](billing.md): how model calls are metered and gated.
-- [Allowances](allowances.md): per-person spend limits.
-- [Long jobs](long-jobs.md): approved work that runs on its own worker.
-- [Agent identity](agent-identity.md) and
-  [Managed agents](mux.md): how agents appear and run.
+[Choose a model provider](providers.md), [set up a deployment](self-hosting.md) and [set usage limits](billing.md). See the [architecture](architecture.md) for what runs where.
 
-## Look something up
+[Import people and routines](imports.md) from another system or [connect a context provider](context.md).
 
-- [Configuration](configuration.md): every environment variable.
-- [Features](features.md): every feature, its levels and values.
-- [MCP tools](mcp-tools.md): every tool the agent can call.
+[Move a workspace to a signed tool server](switch-day.md).
 
-Both are generated from the code and checked in CI.
+## Reference
+
+- [Configuration](https://pymc-labs.github.io/daimon/configuration/)
+- [Features](https://pymc-labs.github.io/daimon/features/)
+- [MCP tools](https://pymc-labs.github.io/daimon/mcp-tools/)

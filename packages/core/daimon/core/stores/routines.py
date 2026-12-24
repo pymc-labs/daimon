@@ -1,14 +1,10 @@
 """Routines store — CRUD plus concurrency-safe `claim_due_fireable` and
 `advance_stale` helpers.
 
-`claim_due_fireable` is a 2-step null-out: step 1 atomically claims a
-batch of due rows by `UPDATE ... WHERE id IN (SELECT id ... FOR UPDATE
-SKIP LOCKED LIMIT N)` and zeroes their `next_fire_at` (Postgres has no
-direct `UPDATE ... LIMIT`, hence the subquery). Step 2 walks the
-returned rows and recomputes `next_fire_at` per row from cron. A crash
-between the two phases leaves an orphan (`next_fire_at IS NULL`); the
-companion `advance_stale` call recovers those plus any rows whose
-`next_fire_at` slipped past the freshness cutoff.
+`claim_due_fireable` locks a batch of due routines and clears their
+`next_fire_at`, then recomputes each next slot from cron in the same
+transaction. `advance_stale` recovers rows left without a next slot
+if recomputing it failed, and advances slots past the freshness cutoff.
 """
 
 from __future__ import annotations
@@ -16,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import uuid as _uuid
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
 
@@ -30,6 +27,7 @@ from daimon.core.errors import RoutineAlreadyRunning, StoreError
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
+from daimon.core.stores import locked_batch_ids
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
@@ -39,7 +37,8 @@ from daimon.core.stores.domain import (
     RoutineRow,
 )
 from daimon.core.stores.security_audit import append_event
-from sqlalchemy import and_, delete, false, func, or_, select, text, true, update
+from daimon.core.stores.tenants import background_tenant_ids
+from sqlalchemy import and_, case, delete, false, func, or_, select, text, true, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -793,7 +792,12 @@ async def pause_for_lapsed_role(session: AsyncSession, row: RoutineRow, *, error
         "CursorResult[Any]",
         await session.execute(
             update(Routine)
-            .where(Routine.id == row.id, Routine.enabled.is_(True), _captured_routine(row))
+            .where(
+                Routine.id == row.id,
+                Routine.enabled.is_(True),
+                _writable_claim(row),
+                _captured_routine(row),
+            )
             .values(
                 enabled=False,
                 next_fire_at=None,
@@ -804,17 +808,7 @@ async def pause_for_lapsed_role(session: AsyncSession, row: RoutineRow, *, error
             )
         ),
     )
-    await session.execute(
-        update(Routine)
-        .where(
-            Routine.id == row.id,
-            Routine.tenant_id == row.tenant_id,
-            Routine.last_fired_at.is_not(None),
-            Routine.last_fired_at == row.last_fired_at,
-            Routine.last_finished_claim_at.is_distinct_from(Routine.last_fired_at),
-        )
-        .values(last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at)
-    )
+    await complete_claim(session, row)
     await session.flush()
     return result.rowcount == 1
 
@@ -884,6 +878,30 @@ async def mark_due(
 INTERRUPTED_ERROR: Final = "scheduler_shutdown"
 
 
+@dataclass(frozen=True)
+class _InFlightSkip:
+    skipped_from: datetime
+    finished_at: datetime
+    next_fire_at: datetime
+
+    def values(self) -> dict[str, datetime | str]:
+        return {
+            "next_fire_at": self.next_fire_at,
+            "last_skipped_from": self.skipped_from,
+            "last_skipped_until": self.finished_at,
+            "last_skip_reason": "in_flight",
+        }
+
+    def log(self, routine_id: _uuid.UUID) -> None:
+        log.info(
+            "scheduler.slots_skipped",
+            routine_id=str(routine_id),
+            skipped_from=self.skipped_from,
+            skipped_until=self.finished_at,
+            reason="in_flight",
+        )
+
+
 async def record_result(
     session: AsyncSession,
     routine_id: _uuid.UUID,
@@ -899,6 +917,7 @@ async def record_result(
     expected_row: RoutineRow | None = None,
     producing_agent_id: str | None = None,
     problem: str | None = None,
+    finished_at: datetime | None = None,
 ) -> bool:
     """Set `last_result_tail` and `last_error` in a single UPDATE.
 
@@ -930,6 +949,9 @@ async def record_result(
     columns are untouched — a routine without a destination, a failed fire,
     and an older scheduler all write exactly what they wrote before, and a
     result still pending from an earlier successful fire stays pending.
+
+    A dispatched success with a finish time advances elapsed slots in its guarded
+    completion write using the schedule returned from the locked content row.
     """
     preview = tail
     if tail is not None and len(tail) > LAST_RESULT_TAIL_MAX:
@@ -990,10 +1012,41 @@ async def record_result(
             # Persist the actual producer, including resolver self-healing, in
             # the same fenced write as its content. Delivery verifies THIS ID.
             values["agent_id"] = producing_agent_id
-    content = await session.execute(statement.values(**values))
     fired_row = expected_row or expected_private
+    if fired_row is not None:
+        statement = statement.where(Routine.id == fired_row.id, _writable_claim(fired_row))
+    statement = statement.values(**values)
+    slot = expected_row.last_fired_slot if expected_row is not None else None
+    skip = None
+    completion_time = None
+    if error is None and slot is not None and finished_at is not None:
+        # `synchronize_session=False`: as in `retention._delete_batch`.
+        stored = (
+            await session.execute(
+                statement.returning(Routine.next_fire_at, Routine.cron_expr, Routine.timezone),
+                execution_options={"synchronize_session": False},
+            )
+        ).one_or_none()
+        accepted = stored is not None
+        if stored is not None:
+            completion_time = finished_at
+            due, cron_expr, timezone = stored
+            if due is not None and slot < due <= finished_at:
+                try:
+                    next_fire_at = next_slot_at_or_after(cron_expr, timezone, finished_at)
+                except Exception as exc:
+                    log.warning(
+                        "scheduler.completion_schedule_failed",
+                        routine_id=str(routine_id),
+                        error_class=type(exc).__name__,
+                    )
+                else:
+                    skip = _InFlightSkip(due, finished_at, next_fire_at)
+    else:
+        content = await session.execute(statement)
+        accepted = cast(CursorResult[Any], content).rowcount == 1
     first_problem = False
-    if error is None and problem is not None and cast(CursorResult[Any], content).rowcount == 1:
+    if error is None and problem is not None and accepted:
         streak = await session.execute(
             update(Routine)
             .where(Routine.id == routine_id, Routine.last_problem.is_(None))
@@ -1006,20 +1059,16 @@ async def record_result(
             .execution_options(synchronize_session=False)
         )
         first_problem = cast(CursorResult[Any], streak).rowcount == 1
-    # Completion is independent of content/configuration fences: even a fire
-    # whose edited destination rejects its result has finished. Fence by claim
-    # time so an older completion cannot settle a newer claim.
-    completion = update(Routine).where(Routine.id == routine_id)
-    if fired_row is not None:
-        completion = completion.where(
-            Routine.tenant_id == fired_row.tenant_id,
-            Routine.last_fired_at == fired_row.last_fired_at,
+    if fired_row is None:
+        await session.execute(
+            update(Routine)
+            .where(Routine.id == routine_id)
+            .values(
+                last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at
+            )
         )
-    await session.execute(
-        completion.values(
-            last_finished_at=datetime.now(UTC), last_finished_claim_at=Routine.last_fired_at
-        )
-    )
+    elif fired_row.id == routine_id:
+        await complete_claim(session, fired_row, finished_at=completion_time, skip=skip)
     await session.flush()
     return first_problem
 
@@ -1047,7 +1096,9 @@ async def queue_failure_notice(
             update(Routine)
             .where(
                 Routine.id == routine_id,
-                _captured_routine(expected_row) if expected_row is not None else true(),
+                and_(_writable_claim(expected_row), _captured_routine(expected_row))
+                if expected_row is not None
+                else true(),
                 Routine.destination_kind.is_not(None),
                 or_(Routine.last_error.is_(None), Routine.last_error == INTERRUPTED_ERROR),
                 or_(
@@ -1161,12 +1212,10 @@ async def claim_routine_deliveries(
         select(Routine.id)
         .where(Routine.delivery_status == "pending", Routine.tenant_id.in_(tenant_ids))
         .order_by(Routine.last_fired_at.asc().nulls_first())
-        .limit(limit)
-        .with_for_update(skip_locked=True)
     )
     result = await session.execute(
         update(Routine)
-        .where(Routine.id.in_(due))
+        .where(Routine.id.in_(locked_batch_ids(due, limit)))
         .values(
             delivery_status="claimed",
             delivery_lease_owner=owner,
@@ -1359,27 +1408,22 @@ async def claim_due_fireable(
     """
     window_start = now - max_age
 
-    # Postgres does not support `UPDATE ... LIMIT`, so we select the ids in a
-    # subquery with FOR UPDATE SKIP LOCKED + LIMIT, then UPDATE the outer set.
-    id_subq = (
+    due = (
         select(Routine.id)
         .where(
             Routine.enabled.is_(True),
-            Routine.tenant_id.in_(select(Tenant.id).where(Tenant.archived_at.is_(None))),
+            Routine.tenant_id.in_(background_tenant_ids()),
             Routine.next_fire_at.is_not(None),
             or_(Routine.catch_up_policy == "run-once", Routine.next_fire_at >= window_start),
             Routine.id.not_in(exclude_ids),
             Routine.next_fire_at <= now,
         )
         .order_by(Routine.next_fire_at)
-        .limit(limit)
-        .with_for_update(skip_locked=True)
-        .scalar_subquery()
     )
 
     claim_stmt = (
         update(Routine)
-        .where(Routine.id.in_(id_subq))
+        .where(Routine.id.in_(locked_batch_ids(due, limit)))
         .values(
             next_fire_at=None,
             last_fired_at=now,
@@ -1423,20 +1467,72 @@ def _slot_moved_on(row: RoutineRow, slot: datetime) -> ColumnElement[bool]:
     )
 
 
-async def release_claimed_slot(session: AsyncSession, row: RoutineRow) -> bool:
-    """Give a slot claimed by `claim_due_fireable` back, so the next tick fires it.
+def _unfinished() -> ColumnElement[bool]:
+    return and_(
+        Routine.last_finished_at.is_(None),
+        Routine.last_finished_claim_at.is_(None),
+    )
 
-    For a fire that could not start through no fault of the routine: its feature could not
-    be read, or a shutdown stopped it before its agent received anything. Fenced by
-    `_slot_moved_on`: a routine edited, paused, resumed, deleted or claimed again since
-    keeps that change. "Run now" (`mark_due`) is no edit, and the restored slot still runs
-    it. Returns whether the slot was restored.
-    """
+
+def _open_claim(row: RoutineRow) -> ColumnElement[bool]:
+    """The same execution, still unfinished and not returned to the schedule."""
+    if row.last_fired_at is None:
+        return false()
+    slot = row.last_fired_slot
+    return and_(
+        Routine.id == row.id,
+        Routine.tenant_id == row.tenant_id,
+        Routine.last_fired_at == row.last_fired_at,
+        Routine.last_fired_slot.is_not_distinct_from(slot),
+        Routine.next_fire_at.is_distinct_from(slot) if slot is not None else true(),
+        _unfinished(),
+    )
+
+
+def _writable_claim(row: RoutineRow) -> ColumnElement[bool]:
+    """Content can be written only for a current, enabled execution."""
+    if row.last_fired_at is None:
+        return Routine.last_fired_at.is_(None)
+    return and_(_open_claim(row), Routine.enabled.is_(True))
+
+
+async def lock_unfinished_claim(session: AsyncSession, row: RoutineRow) -> bool | None:
+    """Lock the claim. Return None if lost, otherwise whether its content is current."""
+    eligible = and_(Routine.enabled.is_(True), _captured_routine(row))
+    return await session.scalar(select(eligible).where(_open_claim(row)).with_for_update())
+
+
+async def complete_claim(
+    session: AsyncSession,
+    row: RoutineRow,
+    *,
+    finished_at: datetime | None = None,
+    skip: _InFlightSkip | None = None,
+) -> None:
+    """Finish only this open claim, optionally advancing its locked schedule."""
+    statement = (
+        update(Routine)
+        .where(_open_claim(row))
+        .values(
+            last_finished_at=finished_at or datetime.now(UTC),
+            last_finished_claim_at=Routine.last_fired_at,
+        )
+    )
+    if skip is not None:
+        statement = statement.values(**skip.values())
+    completed = await session.execute(statement)
+    if skip is not None and cast(CursorResult[Any], completed).rowcount == 1:
+        skip.log(row.id)
+
+
+async def _return_slot(
+    session: AsyncSession, row: RoutineRow, *conditions: ColumnElement[bool]
+) -> bool:
     if row.last_fired_slot is None:
         return False
     result = await session.execute(
         update(Routine)
-        .where(_slot_moved_on(row, row.last_fired_slot))
+        .where(_slot_moved_on(row, row.last_fired_slot), *conditions)
         .values(next_fire_at=row.last_fired_slot)
         .execution_options(synchronize_session=False)
     )
@@ -1444,28 +1540,65 @@ async def release_claimed_slot(session: AsyncSession, row: RoutineRow) -> bool:
     return cast(CursorResult[Any], result).rowcount == 1
 
 
-async def record_cut_unless_given_back(session: AsyncSession, row: RoutineRow) -> bool:
-    """Record a run a shutdown stopped before its agent got anything as cut short, when its
-    slot may not have gone back: what `record_result` writes for `INTERRUPTED_ERROR`, in one
-    UPDATE fenced as `release_claimed_slot` is. A give-back that committed though its answer
-    was lost matches nothing, so the run runs again and is never also a failure; a routine
-    changed since its claim keeps that change. Returns whether the run was recorded.
-    """
-    if row.last_fired_slot is None:
-        return False
+async def release_claimed_slot(session: AsyncSession, row: RoutineRow) -> bool:
+    """Return an unchanged slot, including a recorded feature-read failure."""
+    return await _return_slot(session, row, _captured_routine(row))
+
+
+async def release_unstarted_slot(session: AsyncSession, row: RoutineRow) -> bool:
+    """A shutdown can return only an unfinished claim that still belongs to this fire."""
+    return await _return_slot(session, row, _captured_routine(row), _unfinished())
+
+
+async def _record_cut(session: AsyncSession, row: RoutineRow, finished_at: datetime) -> bool | None:
+    """Return None for a lost claim, False for completion alone, True for a recorded cut."""
+    slot = row.last_fired_slot
+    if slot is None:
+        return None
+    eligible = and_(_slot_moved_on(row, slot), _captured_routine(row))
     result = await session.execute(
         update(Routine)
-        .where(_slot_moved_on(row, row.last_fired_slot))
+        .where(_open_claim(row))
         .values(
-            last_result_tail=None,
-            last_error=func.coalesce(Routine.last_error, INTERRUPTED_ERROR),
-            last_finished_at=datetime.now(UTC),
+            last_result_tail=case((eligible, None), else_=Routine.last_result_tail),
+            last_error=case(
+                (eligible, func.coalesce(Routine.last_error, INTERRUPTED_ERROR)),
+                else_=Routine.last_error,
+            ),
+            last_finished_at=finished_at,
             last_finished_claim_at=Routine.last_fired_at,
         )
+        .returning(eligible)
         .execution_options(synchronize_session=False)
     )
+    matched = result.scalar_one_or_none()
     await session.flush()
-    return cast(CursorResult[Any], result).rowcount == 1
+    return None if matched is None else bool(matched)
+
+
+async def record_cut_unless_given_back(session: AsyncSession, row: RoutineRow) -> bool:
+    """Offer a cut notice only for a matching, unchanged, unreturned execution."""
+    return await _record_cut(session, row, datetime.now(UTC)) is True
+
+
+async def recover_interrupted_completion(
+    session: AsyncSession, row: RoutineRow, *, finished_at: datetime
+) -> bool | None:
+    """Complete an interrupted claim and report whether its content still belongs to it."""
+    return await _record_cut(session, row, finished_at)
+
+
+def _due_during_fire(through: datetime) -> ColumnElement[bool]:
+    """A due slot other than the occurrence the current claim gave back.
+
+    A dispatcher snapshot or an older settlement can outlive a committed return.
+    Compare the stored slots in the locking query, independently of finish markers.
+    A legacy NULL claimed slot supplies no evidence of a return.
+    """
+    return and_(
+        Routine.next_fire_at <= through,
+        Routine.next_fire_at.is_distinct_from(Routine.last_fired_slot),
+    )
 
 
 async def advance_stale(
@@ -1503,7 +1636,7 @@ async def advance_stale(
                         Routine.next_fire_at.is_(None),
                     ),
                 ),
-                and_(unchanged_active, Routine.next_fire_at <= now),
+                and_(unchanged_active, _due_during_fire(now)),
             ),
         )
         .order_by(
@@ -1551,41 +1684,33 @@ async def skip_slots_during_fire(
     routine_id: _uuid.UUID,
     finished_at: datetime,
     expected_updated_at: datetime,
+    expected_claim: RoutineRow | None = None,
 ) -> None:
-    """Skip slots due before completion, unless the user edited this run's schedule."""
-    orm = (
-        await session.execute(
-            select(Routine)
-            .where(
-                Routine.id == routine_id,
-                Routine.enabled.is_(True),
-                Routine.updated_at == expected_updated_at,
-                Routine.next_fire_at <= finished_at,
-            )
-            .with_for_update()
+    """Skip elapsed slots, checking claim ownership when a recovery claim is supplied."""
+    statement = select(Routine).where(
+        Routine.id == routine_id,
+        Routine.enabled.is_(True),
+        Routine.updated_at == expected_updated_at,
+        _due_during_fire(finished_at),
+    )
+    if expected_claim is not None:
+        slot = expected_claim.last_fired_slot
+        if slot is None:
+            return
+        statement = statement.where(
+            _slot_moved_on(expected_claim, slot),
+            _captured_routine(expected_claim),
         )
-    ).scalar_one_or_none()
+    orm = (await session.execute(statement.with_for_update())).scalar_one_or_none()
     if orm is None:
         return
     skipped_from = orm.next_fire_at
-    nxt = next_slot_at_or_after(orm.cron_expr, orm.timezone, finished_at)
-    await session.execute(
-        update(Routine)
-        .where(Routine.id == routine_id)
-        .values(
-            next_fire_at=nxt,
-            last_skipped_from=skipped_from,
-            last_skipped_until=finished_at,
-            last_skip_reason="in_flight",
-        )
+    assert skipped_from is not None  # The due predicate excludes NULL.
+    skip = _InFlightSkip(
+        skipped_from, finished_at, next_slot_at_or_after(orm.cron_expr, orm.timezone, finished_at)
     )
-    log.info(
-        "scheduler.slots_skipped",
-        routine_id=str(routine_id),
-        skipped_from=skipped_from,
-        skipped_until=finished_at,
-        reason="in_flight",
-    )
+    await session.execute(update(Routine).where(Routine.id == routine_id).values(**skip.values()))
+    skip.log(routine_id)
 
 
 SANDBOX_SETTER_ERASED: Final = "erased"

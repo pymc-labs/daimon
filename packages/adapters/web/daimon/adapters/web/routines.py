@@ -229,7 +229,7 @@ def routines_router(runtime: WebRuntime) -> APIRouter:
     async def usable_agents(db: AsyncSession, caller: WebCaller) -> list[BetaManagedAgentsAgent]:
         """The agents this person may chat with, which a member may also schedule."""
         tenant_id = caller.person.tenant_id
-        listed = await runtime.agents.agents(anthropic(), tenant_id)
+        listed = await runtime.agents.agents(anthropic(), tenant_id, records=runtime.sessionmaker)
         principal = await caller.principal(db)
         found = await chattable(
             db, listed, person=caller.person, role=caller.role, principal=principal

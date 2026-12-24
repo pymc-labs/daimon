@@ -19,9 +19,13 @@ import discord
 import pytest
 from daimon.adapters.discord.feedback_button import FeedbackButton
 from daimon.adapters.discord.support_escalation import SupportEscalateButton
-from daimon.adapters.discord.theme import COLOR_RED
-from daimon.adapters.discord.thread_handoff import HandOverButton, build_custom_id, hand_over_view
+from daimon.adapters.discord.thread_handoff import (
+    HandOverButton,
+    build_custom_id,
+    hand_over_controls,
+)
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.discord_card import component_text
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ScopeContext
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_notices import take_agent_notices
@@ -97,6 +101,7 @@ def _interaction(sessionmaker: async_sessionmaker[AsyncSession], tenant_id: Any)
     interaction.followup.send = AsyncMock()
     interaction.message.edit = AsyncMock()
     interaction.message.author.name = "Daimon"
+    interaction.message.components = []  # a notice posted as an embed, before cards
     interaction.message.webhook_id = None
     interaction.message.application_id = None
     interaction.delete_original_response = AsyncMock()
@@ -168,9 +173,9 @@ async def test_a_refused_click_answers_privately_and_writes_nothing(
 
     interaction.channel.send.assert_not_awaited()
     interaction.followup.send.assert_awaited_once()
-    refusal = interaction.followup.send.call_args.kwargs["embed"]
-    assert "only runs in other channels" in refusal.description
-    assert refusal.color is not None and refusal.color.value == COLOR_RED
+    refusal = interaction.followup.send.call_args.kwargs["view"]
+    assert "only runs in other channels" in "".join(component_text(refusal.to_components()))
+    assert "embed" not in interaction.followup.send.call_args.kwargs
     assert interaction.followup.send.call_args.kwargs["ephemeral"] is True
     async with db_session_factory() as session:
         binding = await get_binding(
@@ -221,9 +226,39 @@ async def test_a_click_removes_a_webhook_cards_button(
     interaction.message.edit.assert_not_awaited()
 
 
+async def test_a_click_on_a_card_keeps_the_card_and_drops_only_the_button(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await _seed(db_session)
+    interaction = _interaction(db_session_factory, tenant.id)
+    interaction.message.components = [
+        {
+            "type": 17,
+            "components": [
+                {"type": 10, "content": "### Switch agent"},
+                {"type": 10, "content": "research-bot now answers here."},
+                {"type": 14},
+                {"type": 1, "components": [{"type": 2, "label": "Switch to research-bot"}]},
+            ],
+        }
+    ]
+
+    await HandOverButton(agent_id="ag_research").callback(interaction)
+
+    (call,) = interaction.message.edit.await_args_list
+    edit = call.kwargs
+    assert edit["content"] is None
+    assert edit["embeds"] == []
+    components = edit["view"].to_components()
+    assert [part["type"] for part in components] == [17]
+    assert components[0]["accent_color"] is None
+    assert component_text(components) == ["### Switch agent\n\nresearch-bot now answers here."]
+    assert [child["type"] for child in components[0]["components"]] == [10]
+
+
 async def test_the_button_carries_the_agent_and_its_template_overlaps_no_other() -> None:
-    view = hand_over_view(agent_id="agent_011CSabc", agent_name="research-bot")
-    (button,) = view.children
+    (row,) = hand_over_controls(agent_id="agent_011CSabc", agent_name="research-bot")
+    (button,) = row.children
     custom_id = build_custom_id("agent_011CSabc")
     assert getattr(button, "custom_id", None) == custom_id
     assert HandOverButton.__discord_ui_compiled_template__.fullmatch(custom_id)

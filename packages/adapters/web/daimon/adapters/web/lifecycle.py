@@ -16,9 +16,15 @@ import structlog
 from daimon.adapters.web.chat_json import message_json
 from daimon.adapters.web.stream import TurnStream
 from daimon.adapters.web.stream_events import ReplyView, events_between, snapshot_events, view_of
-from daimon.core.stores.domain import WebCard, WebMessageRow, WebMessageStatus, WebOutputFile
+from daimon.core.stores.domain import (
+    WebArtifactRef,
+    WebCard,
+    WebMessageRow,
+    WebMessageStatus,
+    WebOutputFile,
+)
 from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_response
+from daimon.core.turn.state import ToolUseBlock, TurnState, extract_final_response, last_tool_index
 
 log = structlog.get_logger(__name__)
 
@@ -53,6 +59,7 @@ class WebTurnLifecycle(TurnLifecycle):
         self._view = ReplyView()
         self._hidden: frozenset[str] = frozenset()
         self._shown_text = ""
+        self._segment_tool_index = -1
         self._seen: dict[str, float] = {}
         self._took_ms: dict[str, int] = {}
         self._saved_at = clock()
@@ -60,8 +67,12 @@ class WebTurnLifecycle(TurnLifecycle):
         self.raised: WebCard | None = None
         # The files the turn made, set before it finishes.
         self.files: tuple[WebOutputFile, ...] = ()
+        # The pages the turn published, set before it finishes, for the reply's cards.
+        self.artifacts: tuple[WebArtifactRef, ...] = ()
         # What the turn cost, with the markup, set before it finishes; None while unknown.
         self.cost_usd: Decimal | None = None
+        # The requests `cost_usd` sums, which price it again when the reply is read.
+        self.usage_refs: list[dict[str, str]] = []
         self.finished = False
         stream.snapshot = lambda: snapshot_events(self._view)
 
@@ -80,7 +91,11 @@ class WebTurnLifecycle(TurnLifecycle):
             self._state.content,
             durations_ms=self._took_ms,
             hidden=self._hidden,
-            shown_text=self._shown_text,
+            shown_text=(
+                self._shown_text
+                if last_tool_index(self._state.content) == self._segment_tool_index
+                else ""
+            ),
         )
 
     async def _publish_changes(self) -> None:
@@ -123,6 +138,7 @@ class WebTurnLifecycle(TurnLifecycle):
         finished = (b.id for b in self._state.content if isinstance(b, ToolUseBlock))
         self._hidden = frozenset(i for i in finished if i in self._took_ms)
         self._shown_text = extract_final_response(self._state.content)
+        self._segment_tool_index = last_tool_index(self._state.content)
         self._view = ReplyView()  # the new reply starts empty in the browser
         self.reply_id = self.stream.reply_id = uuid.uuid4()
         self.stream.waiting = False

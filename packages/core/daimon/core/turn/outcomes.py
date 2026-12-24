@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -42,6 +42,8 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.usage import UsageObservation
 from mux.profiles import MANAGED_AGENTS, accounting_mode_for
 from pydantic import JsonValue
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -50,6 +52,7 @@ _MAX_PENDING = 256
 # The writer is detached from the turn, so a short checkout burst can be
 # tolerated without delaying the user. Keep a bound for a wedged database.
 _WRITE_TIMEOUT_S = 10.0
+_WRITE_LOCK_TIMEOUT_MS = 4000
 current_outcome: ContextVar[TurnObservation | None] = ContextVar("turn_outcome", default=None)
 
 
@@ -60,8 +63,20 @@ async def _write(sm: async_sessionmaker[AsyncSession], row: OutcomeRecord) -> No
         if isinstance(bind, AsyncConnection):
             sm = async_sessionmaker(bind.engine, expire_on_commit=False)
         async with asyncio.timeout(_WRITE_TIMEOUT_S):
-            async with sm() as session, session.begin():
-                await record(session, row)
+            for attempt in range(2):
+                try:
+                    async with sm.begin() as session:
+                        await session.execute(
+                            text("SELECT set_config('lock_timeout', :timeout, true)"),
+                            {"timeout": f"{_WRITE_LOCK_TIMEOUT_MS}ms"},
+                        )
+                        await record(session, row)
+                    return
+                except DBAPIError as exc:
+                    if attempt or getattr(exc.orig, "sqlstate", None) != "55P03":
+                        raise
+                    # PostgreSQL rejected the transaction on a lock timeout.
+                    # Replay the same frozen row in a fresh transaction.
     except Exception as exc:
         # Never log DB exception strings: SQL parameters can contain identifiers.
         log.warning(
@@ -112,7 +127,11 @@ class TurnObservation:
     progress_plans: bool = field(default=False, kw_only=True)
     """Progress plans resolved on for this turn: its card draws the agent's plan."""
     tool_server_names: bool = field(default=True, kw_only=True)
-    """Whether tool lines name the MCP server a tool belongs to."""
+    """Whether tool lines for untitled tools include their MCP server name."""
+    tool_titles: Mapping[str, Mapping[str, str]] = field(
+        default_factory=dict[str, Mapping[str, str]], kw_only=True
+    )
+    """Each attached server's reviewed tool titles, by server name then tool name."""
     alertable: bool = field(default=True, kw_only=True)
     """False for a turn nobody asked for (an unprompted reply): its failure is
     recorded in the outcome row but never logged as `turn.user_failure`."""
@@ -146,21 +165,6 @@ class TurnObservation:
     _samples: dict[tuple[str, str], UsageSample] = field(
         default_factory=lambda: dict[tuple[str, str], UsageSample]()
     )
-
-    def check_root_usage(self, root_turn_id: str, values: tuple[UsageObservation, ...]) -> None:
-        """Validate a delegated batch before its transaction, without capture."""
-        existing = tuple(sample.usage for sample in self._samples.values())
-        for value in (*existing, *values):
-            if (
-                not accounting_mode_for(value.session.provider).settles_natively
-                or value.session.tenant_id != str(self.tenant_id)
-                or (self.session_id is not None and value.session.id != self.session_id)
-                or value.turn_id != root_turn_id
-            ):
-                raise ValueError("root usage differs from the active outcome attribution")
-        for value in values:
-            existing = replace_observation(existing, value)
-        disjoint_observations(existing)
 
     def note_usage(
         self,
@@ -259,6 +263,13 @@ class TurnObservation:
                 if (sample.usage.session, sample.usage.id) in identities
             ]
         return samples
+
+    def usage_refs(self) -> list[dict[str, str]]:
+        """The requests `billed_cost` sums, as the outcome row stores them."""
+        return [
+            self._usage[(sample.usage.session.id, sample.usage.id)]
+            for sample in self._counted_samples()
+        ]
 
     def billed_cost(self, markup: Decimal) -> Decimal | None:
         """What the turn has cost so far, with the markup; None when nothing was metered or
@@ -399,9 +410,7 @@ class TurnObservation:
             recovered=recovered,
             error_class=type(terminal_error).__name__ if terminal_error else None,
             release=current_release(),
-            usage_refs=[
-                self._usage[(sample.usage.session.id, sample.usage.id)] for sample in samples
-            ],
+            usage_refs=self.usage_refs(),
             input_tokens=total(
                 lambda sample: (
                     provider_uncached_input_tokens(sample.usage, sample.provider_price)
@@ -484,9 +493,15 @@ def observe_turn(
 
 
 def tool_server_names_shown() -> bool:
-    """Whether the running turn's tool lines name the MCP server (unless a setting hides it)."""
+    """Whether the running turn's tool lines can include MCP server names."""
     observation = current_outcome.get()
     return observation is None or observation.tool_server_names
+
+
+def server_tool_title(server: str, tool: str) -> str | None:
+    """The title the running turn knows for ``server``'s ``tool``."""
+    observation = current_outcome.get()
+    return None if observation is None else observation.tool_titles.get(server, {}).get(tool)
 
 
 def finish_with_error(exc: BaseException) -> None:

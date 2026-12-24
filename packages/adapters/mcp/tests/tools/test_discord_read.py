@@ -21,6 +21,7 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef
 from daimon.core.config import (
@@ -29,6 +30,7 @@ from daimon.core.config import (
     DiscordSettings,
     Settings,
 )
+from daimon.core.discord_card import card_message_body
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role
 from daimon.core.untrusted import UNTRUSTED_NOTE
@@ -475,6 +477,10 @@ async def test_read_channel_bot_author_has_assistant_role(
         if route.path == "/channels/{channel_id}/messages":
             return [
                 _message_payload(message_id="2001", author_bot=True, content="bot says hi"),
+                {
+                    **_message_payload(message_id="2002", author_bot=True, content=""),
+                    **card_message_body("Nothing is connected yet.", title="Connect GitHub"),
+                },
             ]
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
@@ -482,9 +488,13 @@ async def test_read_channel_bot_author_has_assistant_role(
     result = await _read_channel_impl(
         _runtime_with_discord_token(), _auth(), channel_id="222", limit=50
     )
-    assert len(result.rows) == 1
+    assert len(result.rows) == 2
     assert result.rows[0].role == "assistant", "bot author must have role 'assistant'"
     assert result.rows[0].author_username == "caller"
+    card = next(row for row in result.rows if row.id == "2002")
+    assert card.content == "### Connect GitHub\nNothing is connected yet.", (
+        "a card of Daimon's own reads as its words, not as an empty message"
+    )
 
 
 async def test_read_channel_rejects_thread_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -775,7 +785,9 @@ async def test_get_message_thread_aware_denies_private_thread_non_member(
         if route.path == "/channels/{channel_id}/messages/{message_id}":
             raise AssertionError("must not fetch message when view denied")
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
@@ -998,7 +1010,9 @@ async def test_read_thread_private_thread_denies_non_member(
                 return _thread_payload(thread_type=12)
             return _text_channel_payload(channel_id="222")
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
@@ -1073,8 +1087,15 @@ async def test_list_threads_merges_active_and_archived(
         assert row.parent_id == "222"
 
 
+@pytest.mark.parametrize("whole_server", [True, False])
+@pytest.mark.parametrize(
+    "payload",
+    [{"code": 10007}, {"code": 10003}, {"code": 10004}, {"code": 10013}, "<html>gone</html>"],
+)
 async def test_list_threads_private_thread_membership_check(
     monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, int] | str,
+    whole_server: bool,
 ) -> None:
     """list_threads includes private threads only when caller passes membership check."""
 
@@ -1086,6 +1107,8 @@ async def test_list_threads_private_thread_membership_check(
             }
         if route.path == "/guilds/{guild_id}/members/{member_id}":
             return _member_payload()
+        if route.path == "/guilds/{guild_id}/channels":
+            return [_text_channel_payload(channel_id="222")]
         if route.path == "/channels/{channel_id}":
             return _text_channel_payload(channel_id="222")
         if route.path == "/guilds/{guild_id}/threads/active":
@@ -1098,13 +1121,25 @@ async def test_list_threads_private_thread_membership_check(
             }
         if route.path == "/channels/{channel_id}/threads/archived/public":
             return {"threads": [], "has_more": False}
-        # Private thread membership check — 404 = not a member
+        # Private thread membership check returns Unknown Member
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(MagicMock(status=404), payload)
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
-    rows = await _list_threads_impl(_runtime_with_discord_token(), _auth(), channel_id="222")
+
+    async def list_threads():
+        if whole_server:
+            return await _read_mod._list_visible_threads_impl(
+                _runtime_with_discord_token(), _auth()
+            )
+        return await _list_threads_impl(_runtime_with_discord_token(), _auth(), channel_id="222")
+
+    if payload not in ({"code": 10007}, {"code": 10003}):
+        with pytest.raises(ToolFailedForNow, match="Try again"):
+            await list_threads()
+        return
+    rows = await list_threads()
     # Public thread (444) included; private thread (445) excluded (membership 404)
     assert len(rows) == 1, "private thread should be silently omitted"
     assert rows[0].id == "444"

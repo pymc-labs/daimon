@@ -300,13 +300,13 @@ def test_render_handoff_acknowledged_waits_and_names_the_work() -> None:
 def test_render_handoff_acknowledged_after_a_move_has_a_summary_not_files() -> None:
     """A cross-provider move names the model and says the files stay behind."""
     assert render_handoff_acknowledged(
-        target_name="daimon-grove",
+        target_name="daimon-orchard",
         starts_now=True,
         moved_to="Gemini 4 Argon",
         readable=True,
         requested_work="test the addition agent with 245, 200, 300",
     ) == (
-        "daimon-grove is taking over on Gemini 4 Argon, starting now.\n"
+        "daimon-orchard is taking over on Gemini 4 Argon, starting now.\n"
         "It has a summary of this conversation; earlier files stay behind.\n"
         "First: test the addition agent with 245, 200, 300."
     )

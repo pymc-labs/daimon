@@ -5,6 +5,7 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 import type { ChatSession } from "@/lib/types"
 import type { Spec } from "@/modules/workflows/types"
 import type { Card, CardAnswer, FileOut, Msg, StreamEvent } from "@/modules/chat/types"
+import { artifactThread } from "./artifacts"
 import { forbidden, notFound, paged, sleep, sse, unauthorized, wait } from "./util"
 import { agent, AGENTS, me, session, SESSIONS, spend } from "./world"
 import { ask, DESCRIBED, draftOf, find as findWorkflow, mkDraft } from "./workflows"
@@ -78,6 +79,8 @@ const files = (kind: "mmm" | "pricing" | "general"): FileOut[] =>
 function seedThread(s: ChatSession): Msg[] {
   const t = new Date(s.updated_at).getTime()
   const at = (min: number) => new Date(t - min * 60_000).toISOString()
+  const seeded = artifactThread(s.id)
+  if (seeded) return seeded
   if (s.id === "s_q3") {
     return [
       { id: "m_q3_1", role: "user", content: "Summarize the Q3 media mix readout for Larkspur and flag where we should shift budget.", created_at: at(22) },
@@ -322,9 +325,9 @@ function continuation(pid: string, sid: string, card: Card, a: CardAnswer) {
 
 let chatPick: string | null = null
 const CHAT_MODELS = [
-  { value: "anthropic:claude-haiku-5-5", label: "Claude Haiku 5.5", price: "$1 / $5", provider: "anthropic" },
-  { value: "anthropic:claude-sonnet-5-5", label: "Claude Sonnet 5.5", price: "$3 / $15", provider: "anthropic" },
-  { value: "openai:gpt-6-luna", label: "GPT-6 Luna", price: "$2 / $10", provider: "openai" },
+  { value: "anthropic:claude-haiku-5-5", label: "Claude Haiku 5.5", price: "$1 / $5", provider: "anthropic", group: "Anthropic" },
+  { value: "anthropic:claude-sonnet-5-5", label: "Claude Sonnet 5.5", price: "$3 / $15", provider: "anthropic", group: "Anthropic" },
+  { value: "openai:gpt-6-luna", label: "GPT-6 Luna", price: "$2 / $10", provider: "openai", group: "OpenAI" },
 ]
 
 export const chatHandlers: HttpHandler[] = [

@@ -105,6 +105,15 @@ async def who_of(session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.U
     return Who(tenant_id, account_id, admin=is_admin(role), groups=groups)
 
 
+async def may_decide_publish(
+    session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> bool:
+    """Whether the account may decide a publish request now, as a press on its card does
+    (`service.decide_publish_request` as `who_of`): an admin or owner, not suspended."""
+    who = await who_of(session, tenant_id, account_id)
+    return who is not None and who.admin
+
+
 async def may_run(session: AsyncSession, workflow: WorkflowRow, account_id: uuid.UUID) -> bool:
     who = await who_of(session, workflow.tenant_id, account_id)
     if who is None:

@@ -24,9 +24,7 @@ from daimon.core.defaults.ma_index import (
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent
 
 if TYPE_CHECKING:
     pass
@@ -40,13 +38,7 @@ _log = structlog.get_logger()
 
 
 def owner_repo_from_url(url: str) -> str:
-    """Extract canonical ``owner/repo`` from a GitHub URL or short path.
-
-    Must stay byte-identical to
-    ``daimon.core.stores.agent_repo_binding._normalize_owner_repo`` — a probe
-    run against a differently-canonicalized string would verify a different
-    repo than the one the binding actually records.
-    """
+    """Extract canonical ``owner/repo`` from a GitHub URL or short path."""
     return (
         url.removeprefix("https://github.com/")
         .removeprefix("http://github.com/")
@@ -83,25 +75,13 @@ async def delete_agent(runtime: SlackRuntime, *, tenant_id: uuid.UUID, name: str
             f"*{name}* is a built-in agent and cannot be deleted. "
             "Make a copy first, then delete the copy."
         )
-    await archive_agent(
+    await agent_lifecycle.archive_agent_and_cleanup(
         runtime.anthropic,
-        agent.id,
-        scope=resource_scope(tenant_id=str(tenant_id)),
-        records=runtime.sessionmaker,
-    )
-    await agent_lifecycle.archive_memory_store_best_effort(
-        anthropic=runtime.anthropic,
-        sessionmaker=runtime.sessionmaker,
+        runtime.sessionmaker,
         tenant_id=tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-        log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
-    )
-    # After the MA archive, never before: a failure here leaves an archived
-    # agent with a stale rule and scope rows rather than a live agent with cleared ones.
-    # Deliberately unguarded — a failure must reach the action's error boundary
-    # rather than degrade silently.
-    await agent_lifecycle.forget_archived_agent(
-        runtime.sessionmaker, tenant_id=tenant_id, name=name, agent=agent
+        name=name,
+        agent=agent,
+        scope=resource_scope(tenant_id=str(tenant_id)),
     )
 
 

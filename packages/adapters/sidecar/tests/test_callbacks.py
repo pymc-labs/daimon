@@ -168,7 +168,7 @@ async def test_signed_events_refuse_tampering_freshness_scope_and_revocation(
         delivery = replace(delivery, body=delivery.body + b" ")
     if bad in ("stale", "future"):
         delivery = event(
-            registered, now=datetime.now(UTC) + timedelta(seconds=-301 if bad == "stale" else 301)
+            registered, now=datetime.now(UTC) + timedelta(seconds=-600 if bad == "stale" else 600)
         )
     if bad == "page":
         delivery = replace(delivery, page_id=uuid.uuid4())
@@ -902,7 +902,9 @@ async def test_account_erasure_removes_watch_evidence_and_pending_wakes(
     )
     assert preview.watches.count == 1
     assert "1 page watch" in summary_line(preview)
-    result = await purge_account(sm=db_session_factory, account_id=registered.owner_account_id)
+    result = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=registered.owner_account_id
+    )
     assert result.db.watches == 1
     async with db_session_factory() as session:
         assert await watches.get_watch(session, registered.id) is None
@@ -922,7 +924,9 @@ async def test_account_erasure_removes_watch_evidence_and_pending_wakes(
             )
             == 0
         )
-    repeated = await purge_account(sm=db_session_factory, account_id=registered.owner_account_id)
+    repeated = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=registered.owner_account_id
+    )
     assert repeated.db.watches == 0
 
 

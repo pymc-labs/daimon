@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils"
 import { useCatalog, useStep } from "../api"
 import { KIND, STEP } from "../kinds"
 import type { Proposal, RunDetail, RunEvent, StepDetail, StepRun } from "../types"
-import { clock, stepTitle, until } from "./lib"
+import { answerWord, clock, stepTitle, stillAsked, until } from "./lib"
 import { FileList, JsonTree, StepIcon } from "./parts"
 import { answerRows, sentRows } from "./rows"
 
@@ -39,7 +39,7 @@ export function StepView({ run, events, stepKey, now }: { run: RunDetail; events
       <PanelHead
         icon={K && <K.icon className={cn("size-4", K.text)} />}
         title={stepTitle(run.spec, s)}
-        subtitle={<span className="flex items-center gap-1.5"><StepIcon status={s.status} /><span className="text-foreground">{STEP[s.status].label}</span></span>}
+        subtitle={<span className="flex items-center gap-1.5"><StepIcon status={s.status} answer={s.answer} /><span className="text-foreground">{s.answer?.label ?? STEP[s.status].label}</span></span>}
         tags={<>{s.visit > 1 && <Tag>Visit {s.visit}</Tag>}{s.item && <Tag>Item {s.item.index + 1}</Tag>}{s.reused && <Tag>{s.reused === "pinned" ? "Pinned" : "Reused"}</Tag>}</>}
         actions={s.attempts.length > 1 && (
           <Select value={String(a?.n)} onValueChange={(v) => setAttempt(Number(v) === s.attempts.length ? null : v)}>
@@ -66,7 +66,7 @@ export function StepView({ run, events, stepKey, now }: { run: RunDetail; events
           ["Model", model && modelLabel(model)],
           ["Started", s.started_at && <Ago key="a" iso={s.started_at} />],
           ["Duration", took != null && <span key="d" className="tabular">{duration(took)}</span>],
-          ["Cost", (a?.cost_usd ?? s.cost_usd) > 0 && <Money key="c" usd={a?.cost_usd ?? s.cost_usd} />],
+          ["Cost", (a?.cost_usd ?? s.cost_usd) > 0 && <Money key="c" usd={a?.cost_usd ?? s.cost_usd} estimated={(a ?? s).cost_estimated} />],
           ["Session", a?.session && <Mono key="s">{a.session}</Mono>],
           ...waitFacts(s, now),
         ]} />
@@ -93,8 +93,14 @@ function waitFacts(s: StepRun, now: number): [string, React.ReactNode][] {
   if (!w) return []
   return [
     [w.kind === "approval" ? "Approvers" : "Asked", w.addressees.map((p) => p.name).join(", ")],
+    ["Answers", w.answers.length > 0 && (
+      <div key="n" className="space-y-1">
+        {w.answers.map((x, i) => <div key={i}>{x.by?.name} {answerWord({ ...w, status: "completed", decision: x.decision })?.toLowerCase()} <Ago iso={x.at} className="text-muted-foreground" /></div>)}
+      </div>
+    )],
+    ["Waiting on", w.status === "waiting" && w.answers.length > 0 && stillAsked(w)],
     ["Expires", w.status === "waiting" && w.expires_at && <span key="e" className="text-warning tabular">In {until(w.expires_at, now)}</span>],
-    ["Decision", w.decision && <span key="x" className="capitalize">{w.decision.replace(/_/g, " ")}</span>],
+    ["Decision", answerWord(w)],
     ["Decided by", w.decider?.name],
     ...sentRows(w.sent),
     ["Attached", w.attachments.length > 0 && <div key="a" className="-my-1"><FileList files={w.attachments} /></div>],
@@ -105,10 +111,13 @@ function waitFacts(s: StepRun, now: number): [string, React.ReactNode][] {
 function Summary({ run, s, d }: { run: RunDetail; s: StepRun; d: StepDetail }) {
   const items = run.steps.filter((x) => x.item && x.key.startsWith(`${s.key}[`))
   const [, setStep] = useParam("step")
+  // An ask has no summary of its own; what it asked stands in.
+  const asked = (d.input as { show?: unknown } | null)?.show
+  const text = d.summary ?? (s.wait && typeof asked === "string" ? asked : null)
   return (
     <>
       <PanelSection className="border-t-0">
-        {d.summary ? <p className="text-sm whitespace-pre-wrap">{d.summary}</p> : <p className="text-sm text-faint">No summary</p>}
+        {text ? <p className="text-sm whitespace-pre-wrap">{text}</p> : <p className="text-sm text-faint">No summary</p>}
       </PanelSection>
       {d.route && (
         <PanelSection title="Route">
@@ -120,8 +129,8 @@ function Summary({ run, s, d }: { run: RunDetail; s: StepRun; d: StepDetail }) {
           <div className="-mx-2">
             {items.map((i) => (
               <button key={i.key} onClick={() => setStep(i.key)} className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent">
-                <StepIcon status={i.status} /><span className="min-w-0 flex-1 truncate">{stepTitle(run.spec, i)}</span>
-                {i.cost_usd > 0 && <Money usd={i.cost_usd} className="text-xs text-muted-foreground" />}
+                <StepIcon status={i.status} answer={i.answer} /><span className="min-w-0 flex-1 truncate">{stepTitle(run.spec, i)}</span>
+                {i.wait ? <span className="shrink-0 text-xs text-muted-foreground">{i.answer?.label ?? answerWord(i.wait) ?? stillAsked(i.wait)}</span> : i.cost_usd > 0 && <Money usd={i.cost_usd} estimated={i.cost_estimated} className="text-xs text-muted-foreground" />}
               </button>
             ))}
           </div>

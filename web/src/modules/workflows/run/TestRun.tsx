@@ -143,7 +143,7 @@ export function SplitRun({ wf, live }: { wf: Workflow; live: TestRun }) {
         <RunBadge status={run.status} />
         <span className="font-medium tabular">Test run {run.number}</span>
         <Fact label="Duration" className="max-sm:hidden"><span className="tabular">{duration(took)}</span></Fact>
-        <Fact label="Cost" className="max-sm:hidden"><Money usd={run.cost_usd} /></Fact>
+        <Fact label="Cost" className="max-sm:hidden"><Money usd={run.cost_usd} estimated={run.cost_estimated} /></Fact>
         <span className="ml-auto flex items-center gap-1">
           <Button variant="outline" size="sm" onClick={() => setFork(true)}><FastForward />Run from here</Button>
           <Button variant="ghost" size="icon-sm" asChild aria-label="Open run"><Link to={`/workflows/${wf.id}/runs/${run.number}`}><ExternalLink /></Link></Button>

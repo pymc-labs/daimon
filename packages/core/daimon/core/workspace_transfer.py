@@ -73,6 +73,7 @@ from daimon.core.checkpoint_prompt import (
     is_handoff_filename,
 )
 from daimon.core.handoff_context import (
+    TOO_LARGE_TO_CARRY,
     is_worth_checkpointing,
     render_checkpoint_controls,
     render_handoff_framing,
@@ -208,7 +209,7 @@ _GAP_PHRASING: dict[GapReason | Literal["events_unavailable"], str] = {
     "session_dead": "the previous working files, because they had already closed",
     "checkpoint_failed": "the previous working files, because saving them did not finish",
     "checkpoint_timeout": "the previous working files, because saving them ran out of time",
-    "bundle_oversize": "the previous working files, because together they were too large to carry",
+    "bundle_oversize": TOO_LARGE_TO_CARRY,
     "upload_failed": "the previous working files, because the saved archive could not be "
     "transferred",
     "not_worth_checkpointing": "the previous working files, of which there were none yet",
@@ -839,6 +840,7 @@ def as_prepared_replacement(
         transfer_kind=transfer_kind,
         user_prefix=framing.user_prefix,
         system_blocks=framing.system.blocks if framing.system is not None else (),
+        has_previous_session=framing.has_previous_session,
     )
 
 

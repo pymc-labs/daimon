@@ -18,13 +18,19 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_view import AgentConfigDoc, SkillDoc
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
+from daimon.core.skill_listing import reads_catalog
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import (
     SkillIngestError,
     bundle_from_files,
     retained_archive_files,
 )
+from daimon.core.skills.selfhosted import (
+    SelfHostedSkillHost,
+    stored_version,
+)
 from daimon.core.stores import agent_drafts as drafts_store
+from daimon.core.stores.neutral_catalog import CatalogConflict
 from mux.contracts.errors import ScopeViolation
 from mux.errors import ProviderError
 from pydantic import BaseModel, ConfigDict
@@ -102,7 +108,7 @@ async def _attached_skill(
     raise AgentEditError("This skill is not on the agent.", kind="not_found")
 
 
-def _version_order(version: str) -> tuple[int, str]:
+def version_order(version: str) -> tuple[int, str]:
     """Versions are increasing numbers in a string; anything else sorts before them."""
     return (int(version), version) if version.isdigit() else (-1, version)
 
@@ -117,6 +123,12 @@ async def concrete_version(
     """
     if version != "latest":
         return version
+    if reads_catalog(deps.client, skill_id):
+        host = SelfHostedSkillHost(deps.session_factory, scope=actor.scope(), operation_key="read")
+        try:
+            return await host.latest_version(skill_id)
+        except CatalogConflict as exc:
+            raise AgentEditError("This skill has no version to read.", kind="invalid") from exc
     try:
         listed = [
             row.version
@@ -128,7 +140,7 @@ async def concrete_version(
         raise _unreadable(exc, skill_id=skill_id, step="versions") from exc
     if not listed:
         raise AgentEditError("This skill has no version to read.", kind="invalid")
-    return max(listed, key=_version_order)
+    return max(listed, key=version_order)
 
 
 async def download_files(
@@ -137,6 +149,12 @@ async def download_files(
     """The files of one version of ``skill_id``; a version of another skill is not found."""
     if not version or version == "latest":
         raise AgentEditError("This skill has no version to read.", kind="invalid")
+    if reads_catalog(deps.client, skill_id):
+        host = SelfHostedSkillHost(deps.session_factory, scope=actor.scope(), operation_key="read")
+        stored = await stored_version(host.catalog, host.scope, skill_id, version)
+        if stored is None:
+            raise AgentEditError("This skill's files can't be read.", kind="not_found")
+        return retained_archive_files(stored.bundle.zip_bytes)
     try:
         data = await download_skill_version(deps.client, skill_id, version, scope=actor.scope())
         return retained_archive_files(data)

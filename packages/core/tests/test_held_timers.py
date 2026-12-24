@@ -7,12 +7,16 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from daimon.core.channel_backend import set_channel_backend
 from daimon.core.continuity.watch_imports import ImportedTimer
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account, purge_principal
+from daimon.core.stores import agent_backends
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.held_timers import (
+    agent_runs_scope_timers,
     cancel_missing_timers,
     import_held_timer,
     list_unrunnable_timers,
@@ -21,7 +25,10 @@ from daimon.core.stores.held_timers import (
 from daimon.core.stores.task_continuations import record_continuation
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from mux.contracts.config import BackendConfig
-from mux.contracts.ids import ChannelRef
+from mux.contracts.ids import ChannelRef, Provider
+from mux.profiles.gemini import INLINE_REUSE_ID
+from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -78,7 +85,9 @@ async def test_erasing_an_account_removes_its_held_timers(
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
     assert preview.held_timers.count == 1, "the preview names the held timer"
 
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert report.db.held_timers == 1
     assert await count_rows(db_session_factory) == 1, "the other person's timer stays"
@@ -96,7 +105,7 @@ async def test_erasing_a_principal_removes_only_its_held_timers(
     await hold(db_session_factory, tenant, "1000")
 
     report = await purge_principal(
-        sm=db_session_factory, principal_id=principal.id, kind="platform"
+        doors=(), sm=db_session_factory, principal_id=principal.id, kind="platform"
     )
 
     assert report.db.held_timers == 1
@@ -164,6 +173,66 @@ async def test_dm_and_channel_timers_stay_held_for_an_agent_off_managed_agents(
         "t-room": None,
         "t-thread": "scheduled",
     }
+
+
+async def test_a_timer_is_held_only_where_the_backend_cannot_run_it(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Managed Agents, Gemini and a self-hosted agent run DM and channel timers; OpenAI does not."""
+    tenant = await make_tenant(db_session, workspace_id="700000102")
+    await db_session.commit()
+    await hold(db_session_factory, tenant, "room", place="channel")
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="900")
+
+    async def unrunnable() -> list[str]:
+        async with db_session_factory() as session:
+            return await list_unrunnable_timers(
+                session, tenant_id=tenant.id, agent_id="agent-1", agent_runs=True
+            )
+
+    cases: list[tuple[Provider, str, str, bool]] = [
+        ("selfhosted", "gateway/model", SELFHOSTED_LOOP.profile_id, False),
+        ("gemini", "gemini-2.5-pro", INLINE_REUSE_ID, False),
+        ("openai", "gpt-5", PERSISTENT_WORKSPACE.profile_id, True),
+    ]
+    for backend, model, profile, held in cases:
+        async with db_session_factory.begin() as session:
+            await set_channel_backend(
+                session, channel, BackendConfig(backend=backend, model=model, profile=profile)
+            )
+        assert await unrunnable() == (["t-room"] if held else []), backend
+
+
+@pytest.mark.parametrize(
+    ("backend", "runs"),
+    [(None, True), ("anthropic", True), ("selfhosted", True), ("gemini", True), ("openai", False)],
+)
+async def test_an_agent_runs_scope_timers_unless_its_shell_cannot_be_left_out(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    backend: Provider | None,
+    runs: bool,
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="700000102")
+    await db_session.commit()
+    agent = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent-1")
+    async with db_session_factory.begin() as session:
+        await agent_backends.put_revision(
+            session,
+            tenant_id=tenant.id,
+            agent_id=agent,
+            local=1,
+            backend=backend,
+            model=None if backend in (None, "anthropic") else "m",
+            digest="d",
+            previous_local=None,
+            agent_name="a",
+            preview_digest="d",
+        )
+    async with db_session_factory() as session:
+        assert (
+            await agent_runs_scope_timers(session, tenant_id=tenant.id, agent_id="agent-1") is runs
+        )
 
 
 async def test_a_channels_own_backend_wins_over_the_agents_for_its_timers(

@@ -361,13 +361,24 @@ async def test_a_transient_membership_error_puts_the_timer_back_not_skipped(
     delivery.channel.send.assert_not_awaited()
 
 
-async def test_a_definite_not_a_member_answer_still_skips(
+@pytest.mark.parametrize(
+    ("payload", "outcome"),
+    [
+        ({"code": 10007}, AdmissionDenied),
+        ({"code": 10004}, DeliveryRetry),
+        ({"code": 10013}, DeliveryRetry),
+        ("<html>not found</html>", DeliveryRetry),
+    ],
+)
+async def test_a_member_404_skips_only_for_unknown_member(
     db_session_factory: async_sessionmaker[AsyncSession],
+    payload: dict[str, int] | str,
+    outcome: type[Exception],
 ) -> None:
-    gone = discord.NotFound(MagicMock(status=404, reason="x"), "unknown member")
+    gone = discord.NotFound(MagicMock(status=404, reason="x"), payload)
     delivery = await _delivery(db_session_factory, member_error=gone)
 
-    with pytest.raises(AdmissionDenied):
+    with pytest.raises(outcome):
         await delivery.run(db_session_factory)
 
     delivery.run_turn.assert_not_awaited()

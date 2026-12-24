@@ -5,8 +5,12 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -17,7 +21,12 @@ from daimon.core.agent_record_ports import (
     RoutedEnvironments,
     RoutedResourceWalk,
 )
-from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
+from daimon.core.anthropic_guard import (
+    ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
+    AnthropicDisabled,
+    AnthropicUnconfigured,
+    without_anthropic,
+)
 from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -149,12 +158,70 @@ async def _tenant_scope(db_session: AsyncSession) -> Scope:
     return _scope(str(tenant.id), str(account.id))
 
 
+@pytest.mark.parametrize(
+    ("operation", "failure", "retryable"),
+    [
+        ("list", "server", True),
+        ("owns", "refused", False),
+        ("retrieve", "driver-timeout", True),
+        ("retrieve", "pool-timeout", True),
+    ],
+)
+async def test_local_agent_reads_preserve_database_failures(
+    monkeypatch, operation, failure, retryable
+):
+    from unittest.mock import AsyncMock
+
+    from daimon.core.channel_backend import backend_refusal_causes, transient_failure
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    driver = type("DriverError", (Exception,), {"sqlstate": "08006"})("private")
+    errors = {
+        "server": OperationalError("private", None, driver),
+        "refused": ConnectionRefusedError(),
+        "driver-timeout": TimeoutError(),
+        "pool-timeout": PoolTimeoutError(),
+    }
+    error = errors[failure]
+    scope = _scope(str(uuid4()), str(uuid4()))
+    agent_id = "dm_agent_local"
+    backend = managed_agents(
+        None,
+        scope=scope,
+        resources=frozenset({("agent", agent_id)}),
+        records=_unused_records(),
+    )
+    if operation == "retrieve":
+        monkeypatch.setattr(SelfHostedAgents, "owns", AsyncMock(return_value=True))
+    checkouts = fail_agent_checkout(monkeypatch, operation, error)
+
+    with pytest.raises(Exception) as raised:
+        if operation == "list":
+            await anext(backend.routed_agents.walk(scope, filters=AgentFilter()))
+        else:
+            ref = resource_ref(backend, "agent", agent_id, scope=scope)
+            await backend.agents.retrieve(scope, ref)
+
+    assert checkouts == [operation]
+    assert raised.value is error
+    assert transient_failure(raised.value) is retryable
+    if failure == "server":
+        cause = backend_refusal_causes(raised.value)[0]
+        assert cause["class"] == "sqlalchemy.exc.OperationalError"
+        assert cause["sqlstate"] == "08006"
+        assert "private" not in repr(cause)
+
+
 async def test_daimon_record_needs_no_anthropic(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """Create, read, version, list, walk and archive a Daimon record with Anthropic off."""
+    """Create, read, version, list, walk and archive a Daimon record with no Anthropic key,
+    in a self-hosted operation too."""
     scope = await _tenant_scope(db_session)
-    client = build_fake_anthropic(_refuse)
+    client = None
     with without_anthropic():
         creator = managed_agents(client, scope=scope, records=db_session_factory)
         agent = await creator.agents.create_owned(scope, _agent_spec(), key="agent")
@@ -190,7 +257,7 @@ async def test_daimon_record_needs_no_anthropic(
         walk = backend.extension(ResourceWalk, namespace="anthropic.resource_walk", version=1)
         walked = [item async for item in walk.environments(scope, filters=EnvironmentFilter())]
         await backend.agents.archive(scope, ref, key="archive")
-        with pytest.raises(AnthropicDisabled):
+        with pytest.raises(AnthropicUnconfigured):
             await backend.agents.retrieve(
                 scope, resource_ref(backend, "agent", "agent_remote", scope=scope)
             )
@@ -235,8 +302,8 @@ async def test_tenant_b_cannot_read_tenant_a_record(
         with pytest.raises(ProviderError) as refused:
             await read
         assert refused.value.category == "not_found", f"foreign record {refused.value}"
-    with without_anthropic():
-        listed = await backend.agents.list(other, filters=AgentFilter(), page=PageRequest())
+    keyless = managed_agents(None, scope=other, records=db_session_factory)
+    listed = await keyless.agents.list(other, filters=AgentFilter(), page=PageRequest())
     assert not listed.data, f"another tenant's records never list {listed}"
 
 
@@ -313,3 +380,121 @@ async def test_ma_record_requests_are_unchanged(
     assert after.requests == before.requests, "records must not change MA requests"
     assert plain == (["agent_remote"], ["env_remote"]), f"plain walk {plain}"
     assert routed == (["agent_remote", owned.ref.id], ["env_remote"]), f"merged walk {routed}"
+
+
+async def test_a_self_hosted_operation_reaches_ma_records_but_no_session(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """On a keyed install a self-hosted operation reads, edits and lists MA agent and
+    environment records exactly as any other; sessions stay refused."""
+    scope = await _tenant_scope(db_session)
+    outside, plain, routed = (_Trace(scope.tenant_id) for _ in range(3))
+    await _ma_calls(outside, scope, db_session_factory)
+    with without_anthropic():
+        await _ma_calls(plain, scope, None)
+        await _ma_calls(routed, scope, db_session_factory)
+        for backend in (
+            managed_agents(build_fake_anthropic(_refuse), scope=scope),
+            managed_agents(build_fake_anthropic(_refuse), scope=scope, records=db_session_factory),
+        ):
+            with pytest.raises(AnthropicDisabled):
+                _ = backend.sessions
+    assert plain.requests == outside.requests, "the plain backend reaches records unchanged"
+    assert routed.requests == outside.requests, "the routed backend reaches records unchanged"
+
+
+async def test_a_keyless_self_hosted_operation_reaches_no_ma_record() -> None:
+    """With no key a self-hosted operation never builds an Anthropic backend."""
+    keyless = build_fake_anthropic(_refuse)
+    keyless.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    with without_anthropic(), pytest.raises(AnthropicDisabled):
+        managed_agents(keyless, scope=_scope(str(uuid4()), str(uuid4())))
+
+
+# Records reach Anthropic in a self-hosted operation (with a key); what holds a conversation
+# does not. The routed ones also serve Daimon's own records with no key.
+ROUTED_PORTS = frozenset(
+    {"agents", "environments", "AgentVersions", "EnvironmentReads", "ResourceWalk"}
+)
+RECORD_PORTS = ROUTED_PORTS | {
+    "skills",
+    "SkillVersions",
+    "NativeSkillVersions",
+    "Vaults",
+    "MemoryStores",
+    "PlatformExport",
+    "WorkspaceCopy",
+}
+SESSION_PORTS = frozenset(
+    {
+        "sessions",
+        "events",
+        "artifacts",
+        "usage",
+        "session_admin",
+        "Artifacts",
+        "SessionReads",
+        "SessionWalk",
+        "SessionCreate",
+        "SessionTools",
+        "SessionResources",
+        "EventHistoryWalk",
+        "WorkspaceTransfer",
+        "Outputs",
+        "UsageWalk",
+        "CoreAdmin",  # purges an account's sessions with its agents
+    }
+)
+# `models` is no Managed Agents port: it refuses as unsupported, never reaching Anthropic.
+_PROPERTIES = ("agents", "environments", "sessions", "events", "artifacts", "skills")
+_PROPERTIES += ("usage", "session_admin")
+
+
+def _ports(backend: Any) -> list[tuple[str, Callable[[], object]]]:
+    """Every port of `backend`, found from its extension registry, and how to open it."""
+    ports: list[tuple[str, Callable[[], object]]] = [
+        (name, lambda name=name: getattr(backend, name)) for name in _PROPERTIES
+    ]
+    for port, namespace, version in backend._extensions:
+        ports.append(
+            (
+                port.__name__,
+                lambda port=port, namespace=namespace, version=version: backend.extension(
+                    port, namespace=namespace, version=version
+                ),
+            )
+        )
+    return ports
+
+
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+def test_a_self_hosted_operation_opens_every_record_port_and_no_session_port(keyed: bool) -> None:
+    """With a key every record port opens in a self-hosted operation as in any other; with
+    none each refuses, as before. Session ports refuse there either way."""
+    client = build_fake_anthropic(_refuse) if keyed else None
+    scope = _scope(str(uuid4()), str(uuid4()))
+    routed = managed_agents(client, scope=scope, records=_unused_records())
+    ports = _ports(routed)
+    assert {name for name, _ in ports} == RECORD_PORTS | SESSION_PORTS, "every port is placed"
+    for guarded in (False, True):
+        with without_anthropic() if guarded else nullcontext():
+            backends = [routed]
+            if keyed and guarded:
+                backends.append(managed_agents(client, scope=scope))
+            for name, open_port in (port for backend in backends for port in _ports(backend)):
+                if name in ROUTED_PORTS or (keyed and name in RECORD_PORTS):
+                    open_port()
+                elif name in RECORD_PORTS:
+                    with pytest.raises(AnthropicUnconfigured):
+                        open_port()
+                elif keyed and not guarded:
+                    open_port()
+                else:
+                    with pytest.raises(AnthropicDisabled):
+                        open_port()
+            walk = routed.extension(ResourceWalk, namespace="anthropic.resource_walk", version=1)
+            if not keyed:  # the skill library walk is Anthropic's alone
+                with pytest.raises(AnthropicUnconfigured):
+                    walk.skill_pages(scope, limit=1)
+            else:
+                assert walk.skill_pages(scope, limit=1) is not None

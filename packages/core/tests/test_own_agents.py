@@ -14,7 +14,7 @@ from daimon.core.answering_map import (
     SetupThreadRef,
     hide_across_homes,
 )
-from daimon.core.authz import Action, AgentRef, Place, SessionFacts, Subject, authorize
+from daimon.core.authz import Action, AgentRef, Place, SessionFacts, Subject, Surface, authorize
 from daimon.core.channel_rules import ChannelRuleStatus, channel_rule_status
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.permissions import agent_permissions, channel_permissions
@@ -132,6 +132,20 @@ def test_an_agent_that_cant_be_found_reads_nothing_while_a_rule_judges_agents(
     assert reason(POLICY, AgentRef.unresolved()) == "agent_unresolved"
     own_room_only = TenantAccessPolicy(channel_rules={"c1": OWN})
     assert reason(own_room_only, AgentRef.unresolved()) == "agent_unresolved"
+    agent_rule_only = TenantAccessPolicy(agent_rules={"local": AgentRule(runs_in=("c1",))})
+    assert reason(agent_rule_only, AgentRef.unresolved()) == "agent_unresolved"
+    if action is Action.READ_SESSION:
+        assert (
+            authorize(
+                agent_rule_only,
+                subject=Subject(is_admin=True, platform_user_id="owner"),
+                surface=Surface.HUB,
+                action=action,
+                agent=AgentRef.unresolved(),
+                session=SessionFacts(owned=True, channel="c2"),
+            ).reason
+            == "agent_unresolved"
+        )
     assert reason(POLICY, AgentRef.none()) is None, "the operator has no agent to hold"
     assert reason(TenantAccessPolicy(), AgentRef.unresolved()) is None, "no rule judges agents"
 

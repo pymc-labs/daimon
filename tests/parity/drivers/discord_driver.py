@@ -30,7 +30,7 @@ from decimal import Decimal
 from itertools import count
 from types import SimpleNamespace
 from typing import Any, ClassVar, Literal, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import discord
 import discord.http
@@ -44,6 +44,7 @@ from daimon.adapters.discord.credential_modals import (
     EnvFileModal,
     McpCredentialModal,
 )
+from daimon.adapters.discord.embed import is_working_content, without_summary_line
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -64,6 +65,7 @@ from daimon.core.config import (
     ThreadNamingSettings,
 )
 from daimon.core.credential_requests import CUSTOM_ID_PATTERN, CUSTOM_ID_PREFIX
+from daimon.core.discord_card import component_text
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -403,7 +405,23 @@ class DiscordDriver:
         message_ref = MagicMock()
         message_ref.id = 42
         message_ref.edit = AsyncMock()
-        thread.send = AsyncMock(return_value=message_ref)
+        message_ref.delete = AsyncMock()  # the card goes once the answer is up under it
+        posts: list[object] = []
+
+        def sent(*_args: object, **_kwargs: object) -> object:
+            # The first post is the card (`return_value`); the answer posts under it.
+            if not posts:
+                posts.append(message_ref)
+                return DEFAULT
+            ref = MagicMock()
+            ref.id = 42 + len(posts)
+            ref.edit = AsyncMock()
+            ref.delete = AsyncMock()
+            ref.add_reaction = AsyncMock()
+            posts.append(ref)
+            return ref
+
+        thread.send = AsyncMock(return_value=message_ref, side_effect=sent)
 
         message.channel = thread
         message.add_reaction = AsyncMock()
@@ -447,18 +465,22 @@ class DiscordDriver:
             await bot.on_message(message)
 
         message_ref = cast(MagicMock, thread.send.return_value)
+        # A deleted card's edits are gone: the person reads the answer under it.
+        edits = [] if message_ref.delete.await_count else message_ref.edit.call_args_list
         posted: list[str] = []
-        for call in thread.send.call_args_list:
-            if call.args and isinstance(call.args[0], str):
-                posted.append(call.args[0])
-            if embed := call.kwargs.get("embed"):
-                posted.append(embed.description)
-        for call in message_ref.edit.call_args_list:
-            content = call.kwargs.get("content")
-            if isinstance(content, str):
-                posted.append(content)
-            if embed := call.kwargs.get("embed"):
-                posted.append(embed.description)
+        for call in [*thread.send.call_args_list, *edits]:
+            content = call.args[0] if call.args else call.kwargs.get("content")
+            # The person reads the answer: not the working card, nor the summary line.
+            text = without_summary_line(content) if isinstance(content, str) else ""
+            if text and not is_working_content(text):
+                posted.append(text)
+            if isinstance(view := call.kwargs.get("view"), discord.ui.LayoutView):
+                # The working card is a card too; the person reads the cards after it.
+                posted.extend(
+                    block
+                    for block in component_text(view.to_components())
+                    if not is_working_content(block)
+                )
         return posted
 
     def expected_blocked_text(self, kind: Literal["balance", "cap", "allowance"]) -> str:
@@ -566,6 +588,8 @@ class DiscordDriver:
         account_id: uuid.UUID,
     ) -> AccountPurgeResult:
         return await core_purge_account(
+            doors=(),
+            confirmation=None,
             sm=sessionmaker,
             account_id=account_id,
             anthropic=build_fake_anthropic(router.dispatch),
@@ -805,7 +829,8 @@ class DiscordDriver:
             interaction, MagicMock(spec=discord.ui.Item), match
         )
         if not await button.interaction_check(interaction):
-            return str(interaction.response.send_message.call_args.kwargs["embed"].description)
+            view = interaction.response.send_message.call_args.kwargs["view"]
+            return "\n".join(component_text(view.to_components()))
         await button.callback(interaction)
         return None
 

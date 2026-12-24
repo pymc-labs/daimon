@@ -46,7 +46,7 @@ numbers"), or use a panel:
 The CLI creates routines for an owner (`daimon routines create`), sets
 [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools), checks
 [owners' roles](admins.md#limit-an-agent-to-roles) and
-[moves routines in from another system](routine-migration.md).
+[moves routines in from another system](imports.md#routines).
 
 `--destination dm|channel|thread` (with `--destination-id`) runs the checks
 below; `--dry-run` saves nothing. The operator may name any agent, counted as the
@@ -93,11 +93,10 @@ Slots that pass while the routine runs are skipped under either
 policy. `get_routine` and `list_routines` show the latest skipped range and
 reason (`stale` or `in_flight`).
 
-On OpenAI or Gemini a routine runs as an unattended reply, a DM routine as
+On OpenAI, Gemini or a self-hosted harness a routine runs as an unattended reply, a DM routine as
 the owner's private turn. On OpenAI it stops with `backend_unsupported` unless
 sandbox tools are on. A routine into a thread runs on the provider that thread
-kept. Self-hosted stops with
-`last_error=selfhosted_routines_unsupported`. A thread destination with an unknown parent
+kept. A thread destination with an unknown parent
 channel stops with `routine_destination_parent_unknown`. Set the destination
 again to record the parent.
 
@@ -118,20 +117,23 @@ Each tick, the scheduler:
 
 The scheduler also runs [long jobs](long-jobs.md), cleans up
 [compute sessions](compute.md) and sweeps
-[usage](billing.md#recover-unbilled-usage), each on its own loop.
+[usage](billing.md#balance-usage-and-recovery), each on its own loop.
 
-A dispatcher bounds concurrency, so a slow routine cannot hold up later ticks or
-overlap itself. A crash after a claim can lose that run.
+The dispatcher limits concurrency and prevents overlap. A crash after a claim
+can lose that run. `--once` drains one batch.
 
-A shutdown cancels the scheduler's runs, then releases the lock. A run that had not
-reached its agent runs after the restart: under `skip` within the freshness window, under
-`run-once` at any age. A change to the routine meanwhile, or mid-run, wins.
-`--once` drains its one batch before exiting.
+Shutdown cancels runs before releasing the lock. A returned slot can run
+after restart within the `skip` window or at any age under `run-once`.
 
-A run that had reached its agent records `last_error=scheduler_shutdown`, and its room is
-not told. Its owner DM and Issues entry are each sent once, best effort. The DM is dropped
-if the owner cannot get DMs then, or the routine was edited, paused or changed owner
-meanwhile. A second cut in a row, or one in a failing streak, sends no DM.
+Once a session is bound, shutdown never resends that run’s input or alerts
+the room. If the first save is unconfirmed, settlement tries once to fill
+a missing finish for the same unchanged claim. An outage can leave it
+missing. An interruption preserves an earlier error or sets
+`last_error=scheduler_shutdown`.
+
+Issues and owner DMs are best effort. Recovery adds no issue. Only a
+confirmed repair can start the missed DM. Repeated interruptions and
+interruptions during a failure streak send none.
 
 ## What a run does
 
@@ -156,7 +158,7 @@ running. A routine in a
 channel shared with another organisation runs held to that channel, with only
 that channel's memory and no DM fallback.
 
-[Repository memory](repo-memory.md) gives a routine the shared entries for its working
+[Repository memory](context.md#what-it-holds) gives a routine the shared entries for its working
 repository, and its tools refuse routine calls.
 
 Each routine session is stamped like a turn in the channel it fires into, and
@@ -176,7 +178,7 @@ one routine.
 
 Delivery is at most once and checks first:
 
-- **Newest only.** A new run replaces a queued result, so no backlog posts.
+- **Newest only.** An interruption preserves a queued result. A later queued result replaces it.
 - **Creator first.** If the access policy cannot be read, or the creator may not
   invoke the agent (admins pass unless the admin bypass is off),
   nothing is sent anywhere.
@@ -256,17 +258,15 @@ daimon routines reword ROUTINE_ID --tenant TENANT_UUID --message-file after.txt 
 
 ## When a run fails
 
-A failing routine is not retried; it tries again at its next slot. It pauses when its
-owner lost a [role its agent needs](admins.md#limit-an-agent-to-roles)
-(`owner_lacks_agent_role`). A failed run writes `last_error` and clears
-`last_result_tail`; a success does the reverse. The panels show a failure whenever
-`last_error` is set.
+A failed run waits for the next slot. Losing a [required role](admins.md#limit-an-agent-to-roles)
+pauses the routine (`owner_lacks_agent_role`). Saving a failure clears
+`last_result_tail`. Saving a success clears `last_error`.
 
-A channel or thread routine posts a notice of its first failure in a row, checked like a
-result, with the DM fallback; a run cut short by shutdown does not count. On Discord,
-Slack and Teams the owner also gets a DM written by the routine's own agent, or a plain
-notice when it cannot run; a routine that posts to the owner's DM gets only that DM.
-Notices say what failed in plain words, never the raw error.
+The first failure in a streak can alert the channel or thread, with
+delivery checks and DM fallback. Shutdown interruptions don’t count.
+Owner DMs use a plain card for interruptions, reported problems, denied
+admission and balance, cap or budget refusals. For eligible failures the
+agent may write the DM. DM routines send only the owner notice.
 
 A run that could not do its task calls `report_routine_problem`. Admins see it on Issues,
 and its owner gets one best-effort DM until a run reports none.
@@ -286,7 +286,7 @@ the `scheduler` service they never fire. The process will not boot without `DAIM
 [public URL](configuration.md#daimon_mcp__public_url)).
 
 Four gates apply to every run: the invoker allowlist against the creator, the
-credit balance, the owner's spend [allowance](allowances.md) and a channel routine's
+credit balance, the owner's spend [allowance](billing.md#allowances) and a channel routine's
 channel budget, checked last
 ([billing.md](billing.md#channel-budgets)). A refused run records the reason and fires at its next slot. On Discord each fire, and each delivery,
 checks the creator's live membership, roles and admin permissions. Elsewhere

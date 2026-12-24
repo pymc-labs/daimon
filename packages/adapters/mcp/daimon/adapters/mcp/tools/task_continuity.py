@@ -33,6 +33,7 @@ from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools._words import admin_noun
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
+from daimon.core.agent_fork import awaits_its_switch
 from daimon.core.authz import Action, build_agent_ref
 from daimon.core.continuity.continuation import (
     HANDOFF_PICKUP_SEED,
@@ -50,8 +51,6 @@ from daimon.core.continuity.tool_messages import (
 )
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import (
-    MA_METADATA_KEY_FORKED_FROM,
-    MA_METADATA_KEY_FORKED_IN,
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
     forked_in,
@@ -145,49 +144,19 @@ async def copy_awaiting_its_switch(
     ma_agent_id: str,
     metadata: Mapping[str, str] | None,
 ) -> bool:
-    """A copy fork_agent made of this conversation's responder, in this conversation,
-    still on the responder's provider and not answering here yet (J1).
-
-    Its switch hands it this conversation and switches it in one step; any other
-    copy (an older one, a channel rule's) is an ordinary agent. So is a copy on the
-    responder's helper list: it was made to work alongside the responder, and its
-    switch must never take this conversation from it.
-    """
-    from daimon.core.stores import agent_helpers, thread_agent_bindings
-
-    stamp = metadata or {}
-    if (
-        ma_agent_id == origin.responder_ma_agent_id
-        or stamp.get(MA_METADATA_KEY_FORKED_FROM) != origin.responder_ma_agent_id
-        or stamp.get(MA_METADATA_KEY_FORKED_IN) != forked_in_value(origin)
-    ):
-        return False
+    """A copy awaiting its switch to answer this conversation (J1,
+    `agent_fork.awaits_its_switch`, which admission asks too)."""
     async with runtime.session_factory() as session:
-        handed = await thread_agent_bindings.get_binding(
+        return await awaits_its_switch(
             session,
             tenant_id=auth.tenant_id,
+            copy_ma_agent_id=ma_agent_id,
+            metadata=metadata,
+            responder_ma_agent_id=origin.responder_ma_agent_id,
             platform=origin.platform,
             parent_channel_id=origin.parent_channel_id,
             thread_id=origin.thread_id,
         )
-        if handed is not None and handed.responder_ma_agent_id == ma_agent_id:
-            return False
-        if ma_agent_id in await agent_helpers.list_helper_ids(
-            session, tenant_id=auth.tenant_id, agent_id=origin.responder_ma_agent_id
-        ):
-            return False
-        copy, source = (
-            (revision.backend if revision is not None else None) or DEFAULT_BACKEND
-            for revision in [
-                await agent_backends.current(
-                    session,
-                    auth.tenant_id,
-                    derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent),
-                )
-                for agent in (ma_agent_id, origin.responder_ma_agent_id)
-            ]
-        )
-    return copy == source
 
 
 class _HandOffChecked(Exception):
@@ -574,14 +543,12 @@ async def _move_to_another_provider(
     session): moving would leave them on a provider this one no longer runs on.
     """
     from daimon.core.agent_model_names import model_name
-    from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores import agent_backends, mux_state
+    from daimon.core.stores import mux_state
     from daimon.core.stores.thread_sessions import get_thread_session_at
     from daimon.core.thread_release import caller_slot, request_thread_release
     from daimon.core.turn.notices import provider_name
-    from mux.contracts.config import DEFAULT_BACKEND
     from mux.contracts.ids import ModelRef
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     setting = await agent_backends.current(
         session,
@@ -635,9 +602,7 @@ async def _move_to_another_provider(
         generation=last.generation if last is not None else 0,
         now=datetime.now(UTC),
     )
-    model = (
-        setting.model if setting is not None and setting.model else backend_selection(target).model
-    )
+    model = setting.model if setting is not None and setting.model else fixed_default_model(target)
     return model_name(ModelRef(provider=target, id=model)) if model else provider_name(target)
 
 
@@ -674,6 +639,8 @@ def _refusal_text(refusal: HandoffRefused, *, channel: str, admin: str) -> str:
                 "Tell the caller exactly that. Nothing was changed. Do not retry.",
             ]
         )
+    if refusal.reason == "membership_unavailable":
+        return f"{render_handoff_refused(refusal, channel=channel)} Tell the caller."
     if refusal.reason in ("writers_none", "invoker_not_allowed", "own_agents_only", "not_a_reader"):
         return "\n".join(
             [

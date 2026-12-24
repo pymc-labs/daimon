@@ -37,11 +37,26 @@
   "DELETE /api/agents/{agent_id}/nodes/data_server/tokens/{token_id}": {
    "gap": "data-server node token revoke; move nodes.data_server to core first"
   },
+  "DELETE /api/artifacts/{artifact_id}": {
+   "tool": "artifact_delete"
+  },
+  "DELETE /api/artifacts/{artifact_id}/consent": {
+   "exempt": "a viewer's own consent to a page's asks, given and taken back in the page's shell"
+  },
+  "DELETE /api/artifacts/{artifact_id}/data/{collection}/{doc_id}": {
+   "tool": "artifact_db_write"
+  },
+  "DELETE /api/artifacts/{artifact_id}/watches/{watch_id}": {
+   "tool": "delete_watch"
+  },
   "DELETE /api/chat/sessions/{session_id}": {
    "exempt": "web chat"
   },
   "DELETE /api/credits/allowances/{allowance_id}": {
    "tool": "delete_allowance"
+  },
+  "DELETE /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
+   "exempt": "evals are web-only for now"
   },
   "DELETE /api/integrations/tokens/{jti}": {
    "panel": {
@@ -101,11 +116,17 @@
   "PATCH /api/agents/{agent_id}/nodes/data_server/agent": {
    "gap": "data-server node agent settings; move nodes.data_server to core first"
   },
+  "PATCH /api/artifacts/{artifact_id}": {
+   "tool": "artifact_publish"
+  },
   "PATCH /api/chat/sessions/{session_id}": {
    "exempt": "web chat"
   },
   "PATCH /api/credits/allowances/{allowance_id}": {
    "tool": "set_allowance_amount"
+  },
+  "PATCH /api/evals/suites/{suite_id}": {
+   "exempt": "evals are web-only for now"
   },
   "PATCH /api/routines/{routine_id}": {
    "tool": "update_routine"
@@ -120,6 +141,15 @@
   },
   "PATCH /{path:path}": {
    "exempt": "serves the web app's own pages"
+  },
+  "POST /a/{public_id}/_api/ask": {
+   "exempt": "artifact page runtime the web app serves"
+  },
+  "POST /a/{public_id}/_api/consent": {
+   "exempt": "a viewer's own consent to a page's asks, given and taken back in the page's shell"
+  },
+  "POST /a/{public_id}/_api/{method}": {
+   "exempt": "artifact page runtime the web app serves"
   },
   "POST /api/admin/dm/rules": {
    "tool": "change_workspace_settings"
@@ -204,6 +234,21 @@
   "POST /api/agents/{agent_id}/skills": {
    "tool": "save_agent_skill_files"
   },
+  "POST /api/artifacts/{artifact_id}/link": {
+   "tool": "artifact_publish"
+  },
+  "POST /api/artifacts/{artifact_id}/people": {
+   "exempt": "an emailed visitor's one-time sign-in link, which only the web app shows and an agent must never see"
+  },
+  "POST /api/artifacts/{artifact_id}/transfer": {
+   "tool": "artifact_transfer"
+  },
+  "POST /api/artifacts/{artifact_id}/versions/{version}/restore": {
+   "tool": "artifact_publish"
+  },
+  "POST /api/artifacts/{artifact_id}/watches/{watch_id}": {
+   "tool": "pause_watch"
+  },
   "POST /api/channels/{channel_id}/channel-copy/retire": {
    "tool": "archive_channel_copy"
   },
@@ -259,6 +304,42 @@
     "slack": "daimon.adapters.slack.billing_panel.actions",
     "teams": "daimon.adapters.teams.billing_panel"
    }
+  },
+  "POST /api/evals/arms": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/bundles/export": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/bundles/import": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/cases/validate": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/comments": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/queues": {
+   "exempt": "review queue setup is done by a person in the web app or the CLI"
+  },
+  "POST /api/evals/runs": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/runs/estimate": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/runs/{run_id}/cancel": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/runs/{run_id}/judge": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/scores": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/suites": {
+   "exempt": "evals are web-only for now"
   },
   "POST /api/github/connect/{step}": {
    "exempt": "the GitHub connect pages every platform's link opens; the invitation is the authority"
@@ -321,6 +402,7 @@
    "gap": "moving a routine to a workflow; no chat tool yet"
   },
   "POST /api/workflows/inbox/{item_id}/decide": {
+   "tool": "decide_publish_request",
    "panel": {
     "discord": "daimon.adapters.discord.workflow_asks",
     "slack": "daimon.adapters.slack.workflow_asks",
@@ -350,7 +432,7 @@
    "tool": "publish_workflow"
   },
   "POST /api/workflows/{workflow_id}/draft/request": {
-   "gap": "asking an editor to publish; no chat tool yet"
+   "tool": "publish_workflow"
   },
   "POST /api/workflows/{workflow_id}/runs": {
    "tool": "run_workflow",
@@ -411,9 +493,6 @@
   "PUT /api/agents/{agent_id}/github/working": {
    "tool": "set_working_repo"
   },
-  "PUT /api/agents/{agent_id}/helpers": {
-   "tool": "set_agent_helpers"
-  },
   "PUT /api/agents/{agent_id}/keys/{key}": {
    "tool": "request_agent_key"
   },
@@ -431,6 +510,12 @@
   },
   "PUT /api/agents/{agent_id}/tool-rules": {
    "tool": "set_agent_tool_rule"
+  },
+  "PUT /api/artifacts/{artifact_id}/data/{collection}/{doc_id}": {
+   "tool": "artifact_db_write"
+  },
+  "PUT /api/artifacts/{artifact_id}/versions/{version}/thumbnail": {
+   "exempt": "the page shell saves the preview image it captured of a version"
   },
   "PUT /api/channel-defaults/agent": {
    "tool": "set_agent_default"
@@ -455,6 +540,15 @@
   },
   "PUT /api/chat/sessions/{session_id}/model": {
    "tool": "set_thread_model"
+  },
+  "PUT /api/evals/suites/{suite_id}/cases/{case_id}": {
+   "exempt": "evals are web-only for now"
+  },
+  "PUT /api/evals/suites/{suite_id}/shares": {
+   "exempt": "evals are web-only for now"
+  },
+  "PUT /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
+   "exempt": "evals are web-only for now"
   },
   "PUT /api/features": {
    "tool": "change_setting",

@@ -1,0 +1,1 @@
+- **Limit tool access in rooms with outside people.** With Spaces On, signed-identity servers offer no tools in rooms outside people can see or whose audience is unknown. Staff can still use the data server where their Space allows it.

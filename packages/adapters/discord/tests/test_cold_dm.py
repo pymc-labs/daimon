@@ -10,6 +10,7 @@ import discord
 import pytest
 from daimon.adapters.discord.commands import direct_messages
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.core.discord_card import component_text
 from daimon.testing.shared_helpers import Session as _Session
 
 _OFF = (
@@ -53,9 +54,10 @@ async def test_dms_off_for_a_known_server_gets_the_two_line_answer(
     await _cog()._explain_no_private_chat(message, dms_on=False)  # pyright: ignore[reportPrivateUsage]
 
     message.channel.send.assert_awaited_once()
-    assert message.channel.send.await_args.kwargs["embed"].description == _OFF, (
-        "the answer is the error card"
-    )
+    assert (
+        "\n".join(component_text(message.channel.send.await_args.kwargs["view"].to_components()))
+        == _OFF
+    ), "the answer is the error card"
 
 
 async def test_a_cold_dm_names_no_server(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,7 +68,7 @@ async def test_a_cold_dm_names_no_server(monkeypatch: pytest.MonkeyPatch) -> Non
 
     await _cog()._open(message)  # pyright: ignore[reportPrivateUsage]
 
-    text = message.channel.send.await_args.kwargs["embed"].description
+    text = "\n".join(component_text(message.channel.send.await_args.kwargs["view"].to_components()))
     assert text.startswith("I can't start a private chat from here.")
     assert "are off here" not in text
 
@@ -97,6 +99,7 @@ async def test_a_failed_answer_is_retried_on_the_next_message(
     await cog._explain_no_private_chat(retry, dms_on=False)  # pyright: ignore[reportPrivateUsage]
 
     retry.channel.send.assert_awaited_once()
-    assert retry.channel.send.await_args.kwargs["embed"].description == _OFF, (
-        "the retry sends the same card"
-    )
+    assert (
+        "\n".join(component_text(retry.channel.send.await_args.kwargs["view"].to_components()))
+        == _OFF
+    ), "the retry sends the same card"

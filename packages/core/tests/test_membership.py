@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import httpx
 import pytest
+from daimon.core.channel_member_check import fetch_member_reads
+from daimon.core.config import DiscordSettings
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.testing.settings_mock import bare_settings
+from pydantic import SecretStr
 
 
 async def test_cache_expiry_live_and_tenant_isolation() -> None:
@@ -109,16 +114,78 @@ async def test_rest_reads_member_roles_and_live_permissions(permission: str) -> 
     assert facts.is_admin == (permission != "0")
 
 
-@pytest.mark.parametrize("status", [403, 404, 429, 500])
-async def test_rest_absence_errors_and_bounded_rate_limits(status: int) -> None:
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (404, b'{"code":10007}', False),
+        (404, b'{"code":10004}', None),
+        (404, b'{"code":10013}', None),
+        (404, b"<html>not found</html>", None),
+        (404, b'{"code":"10007"}', None),
+        (404, b'{"code":10007.0}', None),
+        (404, b"[]", None),
+        (404, b'{"code":10004,"code":10007}', None),
+        (404, b"\xff", None),
+        (403, b'{"code":10007}', None),
+        (429, b'{"retry_after":0}', None),
+        (500, b'{"code":10007}', None),
+    ],
+)
+async def test_rest_absence_errors_and_bounded_rate_limits(
+    status: int, body: bytes, expected: bool | None
+) -> None:
+    calls = 0
+
     def handle(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(status, json={"retry_after": 0})
+        nonlocal calls
+        calls += 1
+        assert request.url.path.endswith("/members/2")
+        return httpx.Response(status, content=body)
 
     resolver = DiscordRestMembershipResolver("test-only", transport=httpx.MockTransport(handle))
-    facts = await resolver.resolve(uuid4(), "1", "2")
-    assert facts.is_member is (False if status == 404 else None)
-    assert not facts.is_admin
-    assert not facts.role_ids
+    tenant = uuid4()
+    for _ in range(2):
+        facts = await resolver.resolve(tenant, "1", "2")
+        assert facts == Membership(is_member=expected)
+    attempts = 3 if status == 429 else 1
+    assert calls == (1 if expected is False else 2 * attempts)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (b'{"code":10007}', False),
+        (b'{"code":10004}', None),
+        (b'{"code":10013}', None),
+        (b"<html>not found</html>", None),
+    ],
+)
+async def test_workflow_private_thread_read_distinguishes_absence_from_unavailability(
+    body: bytes, expected: bool | None
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/channels/3"):
+            return httpx.Response(200, json={"guild_id": "1", "type": 12, "parent_id": "4"})
+        assert request.url.path.endswith("/channels/3/thread-members/2")
+        return httpx.Response(404, content=body)
+
+    settings = bare_settings().model_copy(
+        update={"discord": DiscordSettings(bot_token=SecretStr("test"))}
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        assert (
+            await fetch_member_reads(
+                http,
+                settings=settings,
+                sessionmaker=MagicMock(),
+                fernet=None,
+                platform="discord",
+                workspace_id="1",
+                user_id="2",
+                channel_id="3",
+            )
+            is expected
+        )
 
 
 async def test_rest_rate_limit_waits_and_expired_timeout_fails_closed(

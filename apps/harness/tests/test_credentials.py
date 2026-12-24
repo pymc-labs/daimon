@@ -358,7 +358,7 @@ def test_invalid_operator_binding_configuration_refused(monkeypatch, raw):
 async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monkeypatch, caplog):
     import logging
 
-    from daimon_harness import model_adapter
+    from daimon_harness import tools
     from daimon_harness.model_adapter import AzureModelAdapter
     from daimon_harness.runtime import discard_event
     from mux.drivers.selfhosted.wire import MCPServer
@@ -391,7 +391,7 @@ async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monke
     def client_factory(**kwargs):
         return httpx.AsyncClient(transport=httpx.MockTransport(invalid_response), **kwargs)
 
-    monkeypatch.setattr(model_adapter, "bound_mcp_http_client", client_factory)
+    monkeypatch.setattr(tools, "bound_mcp_http_client", client_factory)
     with caplog.at_level(logging.WARNING), pytest.raises(ValidationError):
         await AzureModelAdapter().run(runtime, [])
     assert caplog.records

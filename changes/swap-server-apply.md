@@ -1,0 +1,1 @@
+- **Move agents to a signed receiver.** Operators can apply a reviewed server swap during downtime, carry forward saved tool rules, and restore agent settings from the copy the command saves.

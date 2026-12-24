@@ -7,10 +7,10 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { duration } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import type { RunOverlay } from "../Canvas"
-import { axis, timeline } from "../runs"
+import { axis, progressWords, timeline } from "../runs"
 import { titleOf } from "../spec"
 import type { RunDetail, StepRun } from "../types"
-import { pendingNodes, stepTitle, until } from "./lib"
+import { answerWord, pendingNodes, stepTitle, stillAsked, until } from "./lib"
 import { StepIcon } from "./parts"
 
 const ms = (iso: string) => new Date(iso).getTime()
@@ -34,22 +34,27 @@ function took(s: StepRun, now: number) {
   return (s.ended_at ? ms(s.ended_at) : now) - ms(s.started_at)
 }
 
+/** The words of a settled ask, by its answer's kind or its wait's status. */
+const ASKED: Record<string, string> = { timed_out: "text-warning", declined: "text-destructive" }
+
 function Trail({ s, now }: { s: StepRun; now: number }) {
   const w = s.wait
   if (w?.status === "waiting") {
     return (
       <span className="flex min-w-0 items-center gap-3 text-xs text-muted-foreground">
-        <span className="truncate">{w.addressees.map((p) => p.name.split(" ")[0]).join(", ") || "Event"}</span>
-        {w.expires_at && <span className="shrink-0 text-warning tabular">{until(w.expires_at, now)} left</span>}
+        <span className="truncate">{stillAsked(w) || "Event"}</span>
+        {w.expires_at && !s.item && <span className="shrink-0 text-warning tabular">{until(w.expires_at, now)} left</span>}
       </span>
     )
   }
+  const said = s.answer?.label ?? (w && answerWord(w))
+  if (said) return <span className={cn("shrink-0 text-xs", ASKED[s.answer?.kind ?? w?.status ?? ""] ?? "text-muted-foreground")}>{said}</span>
   if (s.reused) return <span className="text-xs text-faint">{s.reused === "pinned" ? "Pinned" : "Reused"}</span>
   const t = took(s, now)
   return (
     <span className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground tabular">
       {t != null && <span>{duration(t)}</span>}
-      {s.cost_usd > 0 && <Money usd={s.cost_usd} className="w-11 text-right" />}
+      {s.cost_usd > 0 && <Money usd={s.cost_usd} estimated={s.cost_estimated} className="w-11 text-right" />}
     </span>
   )
 }
@@ -109,11 +114,11 @@ function ListRow({ r, run, now, selected, select }: { r: Row; run: RunDetail; no
         s && s.started_at && ms(s.started_at) > now - 1500 && "animate-in fade-in slide-in-from-top-1 duration-500",
       )}
     >
-      <StepIcon status={s?.status ?? "pending"} />
+      <StepIcon status={s?.status ?? "pending"} answer={s?.answer} />
       <span className={cn("min-w-0 flex-1 truncate", !s && "text-muted-foreground")}>
         {s ? stepTitle(run.spec, s) : titleOf(r.node, run.spec.nodes[r.node])}
         {s && s.visit > 1 && <span className="ml-1.5 text-xs font-normal text-muted-foreground tabular">Visit {s.visit}</span>}
-        {s?.progress && <span className="ml-1.5 text-xs font-normal text-muted-foreground tabular">{s.progress.done} of {s.progress.total}</span>}
+        {s?.progress && <span className="ml-1.5 text-xs font-normal text-muted-foreground tabular">{progressWords(s.progress)}</span>}
       </span>
       {s ? <Trail s={s} now={now} /> : <span className="text-xs text-faint">Pending</span>}
     </button>
@@ -141,7 +146,7 @@ function Timeline({ run, rows, now, selected, select }: { run: RunDetail; rows: 
         <button key={s.key} data-key={s.key} onClick={() => select(s.key)}
           className={cn("col-span-2 grid h-8 grid-cols-subgrid items-center text-left hover:bg-accent", selected === s.key && "bg-accent")}>
           <span className={cn("flex min-w-0 items-center gap-2 text-[13px]", s.item ? "pl-9" : "pl-4")}>
-            <StepIcon status={s.status} /><span className="truncate">{stepTitle(run.spec, s)}</span>
+            <StepIcon status={s.status} answer={s.answer} /><span className="truncate">{stepTitle(run.spec, s)}</span>
           </span>
           <span className="relative h-full">
             {ticks.map((t) => <span key={t} style={{ left: pct(t) }} className="absolute inset-y-0 w-px bg-border/60" />)}

@@ -32,20 +32,59 @@ from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 import jwt as pyjwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.core.erasure_wire import erasure_body
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_ascii_mcp_url
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
+from daimon.core.token_exchange import SUBJECT_TOKEN_TTL
 from daimon.core.turn_origin import origin_place
+from daimon_door import (
+    CardWrite,
+    Document,
+    FileGrantWrite,
+    GateOff,
+    LiveCaller,
+    PersonalCaller,
+    Placed,
+    Read,
+    digest,
+    document_text,
+    key_id,
+    may_run_under_sitting,
+    strict_json,
+)
 
 if TYPE_CHECKING:
+    from daimon.core.config import DoorServer, McpIdentitySettings, Settings
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.signed_room import SignedRoom
     from daimon.core.stores.domain import WatchRow
+    from daimon.core.stores.erasure_work import ErasureWorkRow
+
+type SessionKind = Literal["private", "room"]
+
+SESSION_KIND_CLAIM: Final = "session_kind"
+RECEIVER_SESSION_CLAIM: Final = "daimon_session_receiver"
+PRIVATE_DRAFT: Final = "google_mail_draft"
+
+
+def session_kind_for_thread(thread_id: str) -> SessionKind:
+    return "private" if thread_id.startswith("dm:") else "room"
+
+
+def parse_session_kind(value: object) -> SessionKind | None:
+    if value == "private":
+        return "private"
+    if value == "room":
+        return "room"
+    return None
+
 
 #: Relay path under the app root; the server's configured name follows it.
 RELAY_PATH: Final = "/mcp-identity"
 #: Signed chat-credential claim binding a relay credential to one session.
 RELAY_CLAIM: Final = "daimon_relay"
+DOOR_CLAIM: Final = "daimon_door"
 #: The longest `routine` claim a server accepts.
 ROUTINE_CLAIM_MAX: Final = 80
 #: Why a call runs without a fresh message, as the `wake` claim says: `turn`, a person's
@@ -132,6 +171,10 @@ def relay_url(public_url: str, name: str) -> str:
 _RELAY_NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 
 
+def parse_session_receiver(value: object) -> str | None:
+    return value if isinstance(value, str) and _RELAY_NAME.fullmatch(value) else None
+
+
 def relay_server_name(url: str, public_url: str) -> str | None:
     """The server name when `url` is exactly `relay_url(public_url, name)` (this host, one
     path segment, no dot segments or query), else None."""
@@ -191,11 +234,11 @@ class RelayBinding:
     #: The fire a routine's run belongs to (`routine_execution`). A channel or thread
     #: routine's run (`routine_id`, `owner`, `destination`, no `session_key`) carries it
     #: alone, and the relay signs routine claims only while that fire is live
-    #: (`identity_relay._routine_run`). A routine posting to its owner's DM, in the
+    #: (`caller.routine_run`). A routine posting to its owner's DM, in the
     #: owner's DM turn (`session_key`, `grant`, `routine_id`, `owner`, destination
     #: `dm::`), carries it with the routine's `updated_at` when the fire began, as ISO
     #: 8601, and the owner's DM channel: all three or none; the relay signs only while
-    #: that fire is live and the routine enabled and unedited (`_dm_routine_run`).
+    #: that fire is live and the routine enabled and unedited (`caller.dm_routine_run`).
     execution: uuid.UUID | None = None
     revision: str | None = None
     dm_channel: str | None = None
@@ -377,6 +420,23 @@ def parse_relay_claim(raw: object) -> RelayBinding:
     )
 
 
+def parse_door_binding(raw: object) -> RelayBinding:
+    if not isinstance(raw, Mapping):
+        raise ValueError("invalid personal relay binding")
+    claim = cast("Mapping[str, object]", raw)
+    if set(claim) != {"agent_name", "session", "grant"}:
+        raise ValueError("invalid personal relay binding")
+    try:
+        binding = parse_relay_claim(claim)
+        if binding.grant is None or str(uuid.UUID(binding.grant)) != binding.grant:
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid personal relay binding") from None
+    if binding.session_key is None or binding.claim() != claim:
+        raise ValueError("invalid personal relay binding")
+    return binding
+
+
 def _workflow_run_shape(claim: Mapping[str, object]) -> bool:
     """Whether a relay claim is whole as an agent step's: the run, its lane's grant
     (`lane_grant`), its run-as person and, only beside them, a Discord DM channel id."""
@@ -463,10 +523,12 @@ class IdentityClaims:
     room: str | None = None
     #: `mark` when `room` is `team` because an admin marked the room, not by its roles.
     room_by: str | None = None
-    #: The routine a run posts for, with its `channel` and `room` and never a `sub` or `msg`.
+    #: The routine a run posts for, with its `channel` and `room` and never a `msg`; with
+    #: `sub` only when it posts to its owner's DM (`room` `dm`), naming that owner.
     routine: str | None = None
     #: Why the call runs (`WakeReason`): `turn` with `sub` and `msg`, any other reason with
-    #: `channel` and `room` and no `sub` or `msg`. Never with `routine`.
+    #: `channel` and `room` and no `msg`, and with `sub` only for a watch report in its
+    #: owner's DM (`room` `dm`), naming that owner. Never with `routine`.
     wake: str | None = None
     #: With `routine` only: what a server's approval of the routine is bound to
     #: (`routine_revision`), and its name, for the server's own pages.
@@ -536,37 +598,53 @@ def caller_claims(
     routine_owner: str | None = None,
     agent_chat: bool = False,
 ) -> IdentityClaims:
-    """Claims for one relayed request.
+    """Claims for one relayed request: the one place a caller becomes its claims.
 
-    `place` is the turn the calling session itself is running, or None: a
-    routine or other headless session, a session no longer the thread's live
-    one, two turns at once in that session, or a sender from another
-    organisation. The token then names no person and no message rather than
-    guess; it still names the agent. `room` is the kind of place the turn's answer
-    goes to (`daimon.core.signed_room.turn_room`), sent only with the place's channel.
-    A room that is team by an admin's mark is signed as `team` with `room_by` `mark`.
+    Every token names the agent, and its name and workspace where known. The rest depends
+    on the caller alone, the same for every signed server. The relay
+    (`daimon.adapters.mcp.identity_relay`) signs a call by the first row whose checks pass:
 
-    `routine` names the routine a run posts for; `place` is then the room it posts to
-    (`daimon.core.signed_room.routine_room`) and `room` its kind. Such a token names no
-    person and no message, and is never signed without the room and its kind. A routine
-    posting to its owner's DM (room `dm`) names the owner as the person, with the DM
-    and no message.
+    | Caller | Also signed |
+    | --- | --- |
+    | a routine's live fire posting to a channel or thread | `routine`, `channel`, `room`, `owner` |
+    | a routine's live fire posting to its owner's DM | `routine`, `sub`, `channel`, `room: dm` |
+    | a workflow's agent step posting to a room | `workflow`, `channel`, `room`, `owner` |
+    | a private workflow step in its person's DM | `workflow`, `sub`, `channel`, `room: dm` |
+    | a person's live turn, with its grant | `sub`, `channel`, `msg`, `room`, `wake: turn` |
+    | a watch report in its owner's DM | `wake: watch_report`, `sub`, `channel`, `room: dm` |
+    | a watch firing in the watch's own thread | `wake: watch_fired`, `channel`, `room` |
+    | a watch report in the new thread its firing opened | `wake: watch_report`, `channel`, `room` |
+    | another queued turn in its own thread | `wake: <reason>`, `channel`, `room` |
+    | an agent chat a signed-in person drives, with no channel | `sub`, `chat: agent` |
+    | any other turn the session runs, with a message (fallback) | `sub`, `channel`, `msg`, `room` |
+    | the same, with no message, with a recorded channel (fallback) | `sub`, `channel`, `room` |
+    | the same, with no message and no recorded channel (fallback) | `sub` |
+    | anything else | nothing more |
 
-    `wake` says why a call with no fresh message runs: `turn` is the person's live turn
-    and keeps its `sub` and `msg`; any other reason is a continuation posting to `place`,
-    signed like a routine with that room's kind and no person or message. A watch report
-    posting to its owner's DM (room `dm`) names the owner, as a DM routine does.
+    The table is Discord's. Elsewhere no call signs `room`, and only a person's live turn
+    and the fallback rows apply. A person's live turn is one their own message started,
+    still running; with the session's grant it signs `wake: turn` from its first call, and
+    without the grant it is a fallback row. The fallback rows sign a turn the session is
+    found running from that turn's own record when no row above passes: a helper's turn,
+    or a run, report or queued turn whose fire, lease or check ended or failed while its
+    turn runs. A helper's turn records the asking turn's channel without its message, so a
+    helper answering in a DM signs `sub`, `channel` and `room: dm`. A routine or watch
+    report that Daimon runs in its owner's DM records no channel, so one that fails its
+    checks names only the owner as `sub`. Anything else is a routine's run whose fire
+    ended, a sender from another organisation, an agent chat with a channel or driven by a
+    key, or a session whose turn is not found.
 
-    `rev` and `routine_name` come only with `routine` (`routine_revision`). `workflow`,
-    `workflow_rev` and `workflow_name` name an agent step's workflow by the same rules.
-    `routine_owner`, a channel or thread routine's owner (a step's run-as person), is
-    signed as `owner`: who
-    receives a file the run makes for its owner. It never makes the owner the person
-    asking; a DM routine's owner is already `sub`.
-
-    `agent_chat` signs an agent-chat turn its signed-in person drives: that person as
-    `sub`, `chat: agent`, and no place, room, routine or wake. The server has no message
-    to check, so the caller passes it only for a driver Daimon itself established.
+    `routine` comes with its `routine_name` when it has one, and its `rev` while enabled
+    (`routine_revision`); `workflow` with `workflow_name`, and `workflow_rev` while the
+    workflow is active and the run is not a test run. `place` is
+    the turn the calling session runs, the room a run posts to or the DM it opened; None
+    when nobody can be named without a guess. `room` is that place's kind
+    (`daimon.core.signed_room`), signed only with its channel; a room that is team by an
+    admin's mark is `team` with `room_by` `mark`. `owner` receives what a run makes for its
+    owner and is never the person asking. The caller passes `agent_chat` only for a driver
+    Daimon established itself. Any other mix is refused or left out: `msg` is only the
+    calling turn's own message, and `sub` beside a `routine`, a `workflow` or a queued
+    turn's reason is only the owner in their DM.
     """
     if agent_chat and not (
         platform_user_id
@@ -705,34 +783,230 @@ def workflow_revision(
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def sign_identity(
-    claims: IdentityClaims,
-    *,
-    key: Ed25519PrivateKey,
-    now: datetime,
-    ttl: timedelta = TOKEN_TTL,
-    jti: str | None = None,
-) -> str:
-    """Compact JWS, header `{"alg":"EdDSA","typ":"JWT"}`, with a fresh `jti` unless one is given.
+@dataclass(frozen=True, slots=True)
+class SignedEdit:
+    """One edit whose attempt is recorded: what is signed, and which way its permission came."""
 
-    A server may accept each `jti` once, so every relayed request gets its own token: a
-    replayed one is refused there. That stops a replay, not a stale claim."""
-    payload: dict[str, str | int] = {
-        **claims.payload(now=now, ttl=ttl),
-        "jti": jti or uuid.uuid4().hex,
-    }
-    return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+    tool: str
+    arguments: str
+    origin: Literal["chat", "app"]
+
+
+class ReservedAudience(ValueError):
+    """The configured identity key cannot issue for this receiver name."""
 
 
 class IdentitySigner:
-    """Signs one token per relayed request (`sign_identity`); nothing is cached or reused."""
+    """Signs ordinary identity and exchange tokens for one validated identity."""
 
-    def __init__(self, key: Ed25519PrivateKey, *, ttl: timedelta = TOKEN_TTL) -> None:
-        self._key = key
+    def __init__(
+        self,
+        key: Ed25519PrivateKey,
+        *,
+        door_names: frozenset[str],
+        doors: tuple[DoorServer, ...] = (),
+        ttl: timedelta = TOKEN_TTL,
+    ) -> None:
+        def encode(payload: dict[str, str | int]) -> str:
+            if payload["aud"] in door_names:
+                raise ReservedAudience("reserved identity audience")
+            return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+
+        def encode_door(
+            server: DoorServer,
+            workspace: str,
+            now: datetime,
+            document: Document | None,
+            *,
+            draft_arguments: str | None = None,
+            edit: SignedEdit | None = None,
+        ) -> tuple[str, str | None, str]:
+            if edit is not None:
+                if draft_arguments is not None or not edits(server, now, document, edit):
+                    raise ReservedAudience("receiver registration differs")
+                return encode_document(server, workspace, now, document)
+            draft = (
+                draft_arguments is not None
+                and document is not None
+                and isinstance(document.operation, GateOff)
+                and document.operation.by == "rule"
+                and isinstance(document.caller, LiveCaller)
+                and document.caller.person.email_how == "imported"
+                and isinstance(document.place, Placed)
+                and document.place.kind == "private"
+                and dict(server.door.tools).get(PRIVATE_DRAFT) == "write"
+                and document.operation.op
+                == digest(f"{server.name}\n{PRIVATE_DRAFT}\n{draft_arguments}")
+            )
+            if (draft_arguments is not None and not draft) or (
+                document is not None and not (isinstance(document.operation, Read) or draft)
+            ):
+                raise ReservedAudience("receiver registration differs")
+            return encode_document(server, workspace, now, document)
+
+        def edits(
+            server: DoorServer, now: datetime, document: Document | None, edit: SignedEdit
+        ) -> bool:
+            """A permission opened by a chat's card serves that chat's live person alone, and one
+            opened in the person's own app serves that person's app alone."""
+            if edit.origin not in ("chat", "app"):
+                return False
+            try:
+                arguments = strict_json(edit.arguments)
+                op = digest(f"{server.name}\n{edit.tool}\n{edit.arguments}")
+            except ValueError:
+                return False
+            carried = LiveCaller if edit.origin == "chat" else PersonalCaller
+            return (
+                document is not None
+                and isinstance(document.operation, FileGrantWrite)
+                and isinstance(document.caller, carried)
+                and document.caller.person.email_how == "imported"
+                and isinstance(document.place, Placed)
+                and document.place.kind == "private"
+                and may_run_under_sitting(dict(server.door.tools).get(edit.tool))
+                and document.operation.op == op
+                and isinstance(arguments, dict)
+                and arguments.get("file") == document.operation.file
+                and now.timestamp() < document.operation.until <= now.timestamp() + 1800
+            )
+
+        def encode_approved_write(
+            server: DoorServer, workspace: str, now: datetime, document: Document
+        ) -> tuple[str, str | None, str]:
+            if not isinstance(document.operation, CardWrite):
+                raise ReservedAudience("approved write required")
+            return encode_document(server, workspace, now, document)
+
+        def encode_document(
+            server: DoorServer, workspace: str, now: datetime, document: Document | None
+        ) -> tuple[str, str | None, str]:
+            """Bind the audience bytes and return only a digest for call correlation."""
+            if (
+                server not in doors
+                or server.workspaces is None
+                or workspace not in server.workspaces
+                or (document is not None and document.server != server.name)
+            ):
+                raise ReservedAudience("receiver registration differs")
+            issued = int(now.timestamp())
+            jti = uuid.uuid4().hex
+            payload: dict[str, str | int] = {
+                "iss": server.issuer,
+                "aud": server.audience,
+                "ws": workspace,
+                "iat": issued,
+                "exp": issued + int(TOKEN_TTL.total_seconds()),
+                "jti": jti,
+            }
+            text = None if document is None else document_text(document)
+            if text is not None:
+                payload["aud_sha"] = digest(text)
+            return (
+                pyjwt.encode(
+                    payload,
+                    key,
+                    algorithm="EdDSA",
+                    headers={"kid": key_id(key.public_key()), "typ": "JWT"},
+                ),
+                text,
+                digest(jti),
+            )
+
+        def encode_erasure(
+            *, settings: Settings, work: ErasureWorkRow, now: datetime
+        ) -> tuple[str, str | None, str, bytes]:
+            from daimon.core.door_registration import erasure_destination
+
+            destination = erasure_destination(settings, work=work)
+            if not isinstance(destination, tuple):
+                raise ReservedAudience(destination) from None
+            door, target = destination
+            if (
+                door.name not in door_names
+                # The same name can be attached to a replacement declaration.
+                or door not in doors
+            ):
+                raise ReservedAudience("registration_conflict")
+            body = erasure_body(
+                work.op,
+                account_id=work.account_id,
+                workspace=work.workspace,
+                server=work.server,
+                issuer=work.issuer,
+                origin=work.origin,
+            )
+            issued = int(now.timestamp())
+            payload: dict[str, str | int] = {
+                "iss": door.issuer,
+                "aud": door.audience,
+                "iat": issued,
+                "exp": issued + int(TOKEN_TTL.total_seconds()),
+                "jti": uuid.uuid4().hex,
+                "purpose": "erasure",
+                "op": work.op,
+                "body_sha": digest(body.decode("utf-8")),
+            }
+            token = pyjwt.encode(
+                payload,
+                key,
+                algorithm="EdDSA",
+                headers={"kid": key_id(key.public_key()), "typ": "JWT"},
+            )
+            return target, door.ca_certificate, token, body
+
+        self.door_token = encode_door
+        self.approved_write_token = encode_approved_write
+        self.erasure_request = encode_erasure
+        self._encode = encode
+        self._door_names = door_names
         self._ttl = ttl
 
-    def token(self, claims: IdentityClaims, *, now: datetime) -> str:
-        return sign_identity(claims, key=self._key, now=now, ttl=self._ttl)
+    @property
+    def door_names(self) -> frozenset[str]:
+        return self._door_names
+
+    def token(self, claims: IdentityClaims, *, now: datetime, jti: str | None = None) -> str:
+        payload: dict[str, str | int] = {
+            **claims.payload(now=now, ttl=self._ttl),
+            "jti": jti or uuid.uuid4().hex,
+        }
+        return self._encode(payload)
+
+    def subject_token(
+        self,
+        *,
+        issuer: str,
+        audience: str,
+        subject: str,
+        workspace: str,
+        now: datetime,
+        jti: str,
+    ) -> str:
+        issued = int(now.timestamp())
+        payload = {
+            "iss": issuer,
+            "aud": audience,
+            "iat": issued,
+            "exp": issued + int(SUBJECT_TOKEN_TTL.total_seconds()),
+            "jti": jti,
+            "sub": subject,
+            "ws": workspace,
+        }
+        return self._encode(payload)
+
+
+def identity_signer(identity: McpIdentitySettings) -> IdentitySigner | None:
+    """The sole issuing signer for a validated identity configuration."""
+    _ = identity.ordinary_servers
+    key = identity.signing_key
+    if key is None:
+        return None
+    return IdentitySigner(
+        load_signing_key(key.get_secret_value()),
+        door_names=identity.door_names,
+        doors=identity.doors,
+    )
 
 
 def matching_turn(

@@ -171,6 +171,58 @@ async def test_real_chat_mint_verifier_middleware_preserves_config_but_refuses_h
     assert account is not None and account.role is (Role.ADMIN if kind == "platform" else Role.USER)
 
 
+async def test_an_action_steps_credential_holds_no_admin_standing(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.lead_intake_execution import WorkflowExecution
+
+    tenant = await make_tenant(db_session, workspace_id="123456789012345678")
+    principal = await make_platform_principal(
+        db_session, tenant=tenant, platform="discord", external_id="223456789012345678"
+    )
+    await set_role(db_session, principal.account_id, Role.ADMIN)
+    run_id = uuid.uuid4()
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=principal.account_id,
+        tenant_id=tenant.id,
+        agent_id=uuid.uuid4(),
+        label="step",
+        secret=SECRET,
+        now=datetime.now(UTC),
+        ttl_days=900 / 86400,  # pyright: ignore[reportArgumentType]
+        chat_execution=True,
+        surface="provider_turn",
+        workflow_execution=WorkflowExecution(run_id, uuid.uuid4()),
+        action_step=True,
+    )
+    await db_session.commit()
+    monkeypatch.setattr(
+        DiscordRestMembershipResolver,
+        "resolve",
+        AsyncMock(return_value=Membership(is_member=True, is_admin=True)),
+    )
+    settings = MagicMock(discord=DiscordSettings(bot_token=SecretStr("test")))
+    verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=db_session_factory)
+    mcp = FastMCP(name="action-step", auth=verifier)
+    mcp.add_middleware(production_identity_middleware(db_session_factory, settings=settings))
+    observed: list[AuthIdentity] = []
+
+    @mcp.tool
+    async def inspect_step(ctx: Context) -> bool:
+        auth = await ctx.get_state("auth")
+        assert isinstance(auth, AuthIdentity)
+        observed.append(auth)
+        return True
+
+    await call_mcp_tool(mcp.http_app(), token=token, name="inspect_step")
+    [auth] = observed
+    assert (auth.action_step, auth.workflow_run_id) == (True, run_id)
+    assert not (auth.is_admin or auth.is_platform_admin), "a platform admin's step is no admin"
+
+
 async def test_external_key_cannot_forge_chat_or_drop_its_binding(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

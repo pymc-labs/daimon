@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
@@ -39,13 +40,68 @@ def component_text(message: Message) -> list[str]:
     return parts
 
 
+# Discord's IS_COMPONENTS_V2 message flag: Daimon's notices and other cards are
+# V2 containers, their words in text displays (`component_text`).
+COMPONENTS_V2 = 1 << 15
+# status_lines.SUMMARY_GAP and embed._SUMMARY_LINE: a finished answer or turn card
+# ends with a small "-# Name  12s  $0.04 used  $9 left" line (time required).
+SUMMARY_GAP = "\u2003\u2003"
+_DURATION = r"\d+s|\d+m \d+s|\d+h \d+m"
+_SUMMARY_LINE = re.compile(
+    rf"(?:\A|\n)-# (?:[^\n]*{SUMMARY_GAP})?(?:{_DURATION})(?:{SUMMARY_GAP}[^\n]*)?\Z"
+)
+
+
+def is_v2_card(message: Message) -> bool:
+    flags = message.get("flags")
+    return isinstance(flags, int) and bool(flags & COMPONENTS_V2)
+
+
+def split_summary(content: str) -> tuple[str, str | None]:
+    """``content`` without its last ``-# `` summary line, and that line's words.
+
+    Plain turn cards and answers carry the time and cost there; old cards
+    carried them in an embed footer instead.
+    """
+    match = _SUMMARY_LINE.search(content)
+    if match is None:
+        return content, None
+    return content[: match.start()], match.group(0).lstrip("\n").removeprefix("-# ")
+
+
+def footer_texts(message: Message) -> list[str]:
+    """The turn summary: an old card's embed footers, or the content's last ``-# `` line.
+
+    Daimon's cards were rich embeds; a link preview's footer (a site name, or any
+    words the page chose) is never the summary.
+    """
+    texts = [
+        str(obj(embed.get("footer")).get("text") or "")
+        for embed in objects(message.get("embeds"))
+        if str(embed.get("type") or "rich") == "rich"
+    ]
+    summary = split_summary(str(message.get("content") or ""))[1]
+    return [text for text in (*texts, summary) if text]
+
+
 def text_components(message: Message, *, include_fields: bool = True) -> list[str]:
-    parts = [str(message.get("content") or "")]
+    """Each separately rendered piece of copy; the first is the content without its summary.
+
+    The summary line stands apart as an embed footer did, so an anchored answer
+    never has to match it. A V2 card's text displays (Daimon's notices) are read
+    as an old card's embed text was; components on a classic message are not.
+    """
+    answer, summary = split_summary(str(message.get("content") or ""))
+    parts = [answer]
     for embed in objects(message.get("embeds")):
         parts.extend(str(embed.get(k) or "") for k in ("title", "description"))
         parts.append(str(obj(embed.get("footer")).get("text") or ""))
         for field_ in objects(embed.get("fields")) if include_fields else []:
             parts.extend(str(field_.get(k) or "") for k in ("name", "value"))
+    if summary is not None:
+        parts.append(summary)
+    if is_v2_card(message):
+        parts.extend(component_text(message))
     return parts
 
 
@@ -53,9 +109,15 @@ def text_of(message: Message, *, include_fields: bool = True) -> str:
     return "\n".join(text_components(message, include_fields=include_fields))
 
 
+def card_components(message: Message) -> list[str]:
+    """Readable card copy, including any text displays, separate from answer matching."""
+    extra = [] if is_v2_card(message) else component_text(message)
+    return [*text_components(message), *extra]
+
+
 def card_text_of(message: Message) -> str:
-    """Readable card copy, including V2 displays, separate from answer matching."""
-    return "\n".join([*text_components(message), *component_text(message)])
+    """Readable card copy, including V2 displays, never button labels."""
+    return "\n".join(card_components(message))
 
 
 @dataclass

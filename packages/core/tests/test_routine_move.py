@@ -291,8 +291,10 @@ def test_edit_only_skipped_delivery_is_not_a_fire():
     "zone, cron, next_run, expected_previous",
     [
         ("UTC", "0 * * * *", "2026-10-27T13:00:00+00:00", "2026-10-27T12:00:00+00:00"),
+        ("UTC", "* * * * * *", "2026-10-27T12:00:01+00:00", "2026-10-27T12:00:00+00:00"),
         ("America/New_York", "0 9 * * *", "2026-03-08T13:00:00+00:00", "2026-03-07T14:00:00+00:00"),
         ("America/New_York", "0 9 * * *", "2026-11-01T14:00:00+00:00", "2026-10-31T13:00:00+00:00"),
+        ("Europe/Berlin", "30 2 * * *", "2026-10-25T01:30:00+00:00", "2026-10-25T00:30:00+00:00"),
     ],
 )
 def test_handback_preserves_enabled_and_next_run_across_dst(

@@ -500,7 +500,7 @@ async def test_account_erasure_serializes_resource_writes(
         return await agents.create(authorized, agent_spec(), key="concurrent")
 
     async def erase():
-        return await purge_account(sm=sessions, account_id=account.id)
+        return await purge_account(doors=(), confirmation=None, sm=sessions, account_id=account.id)
 
     first = asyncio.create_task(erase() if purge_first else write())
     second = None
@@ -543,6 +543,216 @@ async def test_account_erasure_serializes_resource_writes(
         )
 
 
+@pytest.mark.parametrize("operation", ["start", "platform", "cli", "account", "direct"])
+async def test_tenant_capture_takes_every_account_fence_before_tenant_update(
+    db_clean, db_committing_engine, monkeypatch, operation
+):
+    from uuid import UUID
+
+    from daimon.core._models import (
+        Account,
+        CliPrincipal,
+        ErasureWork,
+        PlatformPrincipal,
+        SelfHostedAgentRecord,
+        Tenant,
+    )
+    from daimon.core.stores import erasure_work, tenant_erasure, tenant_retirement, tenants
+    from daimon.testing.factories import (
+        make_cli_principal,
+        make_erasure_receiver,
+        make_platform_principal,
+    )
+    from sqlalchemy import select, text, update
+
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    prefix = {"start": 10, "platform": 20, "cli": 30, "account": 40, "direct": 50}[operation]
+    home_id, foreign_low, foreign_high = (UUID(int=prefix + index) for index in (1, 2, 3))
+    expected_ids = {
+        "start": [home_id, foreign_low, foreign_high],
+        "platform": [foreign_low, foreign_high],
+        "cli": [foreign_low, foreign_high],
+        "account": [foreign_low, foreign_high],
+        "direct": [home_id, foreign_low, foreign_high],
+    }[operation]
+    async with sm.begin() as writer:
+        target = await make_tenant(writer, id=UUID(int=(prefix + 1) << 96), workspace_id="1")
+        await make_tenant(writer, id=UUID(int=(prefix + 2) << 96), workspace_id="2")
+        surviving = await make_tenant(writer, id=UUID(int=(prefix + 3) << 96), workspace_id="3")
+        owners = []
+        for account_id in (foreign_high, foreign_low):
+            owners.append(
+                await make_account(
+                    writer, id=account_id, tenant=target if operation == "account" else surviving
+                )
+            )
+        if operation in ("start", "direct"):
+            await make_account(writer, id=home_id, tenant=target)
+        for owner in owners:
+            if operation in ("start", "platform", "direct") and (
+                operation == "platform" or owner.id == foreign_high
+            ):
+                await make_platform_principal(
+                    writer,
+                    tenant=target,
+                    account=owner,
+                    platform=target.platform,
+                    external_id=f"user-{owner.id.int}",
+                )
+            elif operation != "account":
+                await make_cli_principal(
+                    writer, tenant=target, account=owner, os_user=f"user-{owner.id.int}"
+                )
+
+    writer_ready, release_writer, final_fence = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    probe_writer, writer_probed, continue_capture = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    attempted = []
+    tenant_updates = []
+    writer_pid = None
+    real_fence = tenant_erasure.lock_account
+    real_tenant_lock = tenant_erasure.lock_lifecycle_tenant
+
+    class ResourceWriter(AsyncSession):
+        async def scalar(self, statement, *args, **kwargs):
+            nonlocal writer_pid
+            sql = str(statement)
+            if "FROM tenants" in sql and "tenants.archived_at IS NULL" in sql:
+                writer_pid = await super().scalar(text("SELECT pg_backend_pid()"))
+                writer_ready.set()
+                await probe_writer.wait()
+                locked = await self.execute(
+                    select(Tenant.id)
+                    .where(Tenant.id == target.id)
+                    .with_for_update(read=True, key_share=True, nowait=True)
+                )
+                assert locked.scalar_one() == target.id, "the resource writer can take tenant K"
+                writer_probed.set()
+                await release_writer.wait()
+            return await super().scalar(statement, *args, **kwargs)
+
+    async def privacy_fence(session, *, account_id):
+        attempted.append(account_id)
+        if account_id == foreign_high:
+            assert attempted == expected_ids, "the full ascending fence list precedes tenant U"
+            assert tenant_updates == [], "tenant U has not been submitted before the blocked fence"
+            assert await session.scalar(text("SELECT pg_backend_pid()")) != writer_pid
+            final_fence.set()
+        await real_fence(session, account_id=account_id)
+        if account_id == foreign_high:
+            await continue_capture.wait()
+
+    async def tenant_lock(session, **kwargs):
+        assert attempted == expected_ids, (
+            "the complete ascending privacy fence list precedes tenant U"
+        )
+        tenant_updates.append(kwargs["tenant_id"])
+        return await real_tenant_lock(session, **kwargs)
+
+    resources = SelfHostedAgents(
+        async_sessionmaker(db_committing_engine, class_=ResourceWriter, expire_on_commit=False)
+    )
+    authorized = scope(str(target.id), str(foreign_high))
+    doors = (make_erasure_receiver(),)
+    archive = datetime(2026, 1, 1, tzinfo=UTC)
+    identity_table = {
+        "platform": PlatformPrincipal.__table__,
+        "cli": CliPrincipal.__table__,
+        "account": Account.__table__,
+    }.get(operation)
+
+    async def write_resource():
+        try:
+            return await resources.create(authorized, agent_spec(), key="concurrent")
+        except ProviderError as error:
+            return error
+
+    async def capture():
+        async with sm.begin() as session:
+            if operation == "start":
+                return await tenant_retirement.begin_retirement(
+                    session, tenant_id=target.id, doors=doors
+                )
+            if operation == "direct":
+                return await tenants.delete_tenant(session, tenant_id=target.id, doors=doors)
+            assert identity_table is not None
+            return await tenant_retirement.purge_batch(
+                session, start=start, table=identity_table, limit=2, doors=doors
+            )
+
+    monkeypatch.setattr(tenant_erasure, "lock_account", privacy_fence)
+    monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", tenant_lock)
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
+        writing = tasks.create_task(write_resource())
+        await writer_ready.wait()
+        if identity_table is not None:
+            async with sm.begin() as preparatory:
+                assert await preparatory.scalar(text("SELECT pg_backend_pid()")) != writer_pid
+                await preparatory.execute(
+                    update(Tenant).where(Tenant.id == target.id).values(archived_at=archive)
+                )
+                prepared = await tenants.read_tenant_target(preparatory, tenant_id=target.id)
+            assert prepared is not None
+            start = tenant_retirement.RetirementStart(prepared, "discord:1", archive)
+        capturing = tasks.create_task(capture())
+        await final_fence.wait()
+        probe_writer.set()
+        await writer_probed.wait()
+        release_writer.set()
+        resource = await writing
+        if identity_table is None:
+            assert not isinstance(resource, ProviderError), "the live resource write commits"
+            async with sm() as observer:
+                assert await observer.scalar(select(SelfHostedAgentRecord.tenant_id)) == target.id
+        else:
+            assert isinstance(resource, ProviderError) and resource.category == "not_found", (
+                "the writer sees the preparatory archive after its successful K probe"
+            )
+        continue_capture.set()
+
+    assert tenant_updates and all(tenant_id == target.id for tenant_id in tenant_updates)
+    async with sm() as observer:
+        row = await tenants.get_tenant(observer, target.id)
+        if operation == "start":
+            assert isinstance(capturing.result(), tenant_retirement.RetirementStart)
+            assert row is not None and row.archived_at is not None and row.retired_at is None
+        elif operation == "direct":
+            assert capturing.result() is None
+            assert row is None
+            assert await observer.scalar(select(SelfHostedAgentRecord.tenant_id)) is None
+        else:
+            assert row is not None and row.archived_at == archive
+            assert capturing.result() == 2
+            assert (
+                await observer.scalar(
+                    select(identity_table.c.id).where(identity_table.c.tenant_id == target.id)
+                )
+                is None
+            )
+        work = tuple(
+            await observer.execute(
+                select(
+                    ErasureWork.account_id,
+                    ErasureWork.workspace,
+                    ErasureWork.server,
+                    ErasureWork.issuer,
+                    ErasureWork.origin,
+                    ErasureWork.op,
+                ).order_by(ErasureWork.account_id)
+            )
+        )
+        assert work == tuple(
+            (account_id, "discord:1", "records", "daimon", "https://records.example:443", "preview")
+            for account_id in expected_ids
+        ), "capture records the selected parents for the requested workspace"
+        assert len(await erasure_work.pending_ids(observer)) == {"account": 2, "direct": 1}.get(
+            operation, 0
+        )
+
+
 @pytest.mark.parametrize(
     "requirement",
     [
@@ -581,30 +791,6 @@ async def test_package_credentials_never_reach_resources_or_retry_receipts(
     async with db_session_factory() as db:
         assert await db.scalar(select(func.count()).select_from(SelfHostedEnvironmentRecord)) == 1
         assert await db.scalar(select(func.count()).select_from(SelfHostedResourceOperation)) == 1
-
-
-async def test_chat_identity_resolution_is_tenant_scoped_and_live(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    from daimon.core.ma_identity import derive_agent_uuid
-
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    other = await make_tenant(db_session)
-    await db_session.commit()
-    authorized = scope(str(tenant.id), str(account.id))
-    agents = SelfHostedAgents(db_session_factory)
-    agent = await agents.create(authorized, agent_spec(), key="chat-identity")
-    identity = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.ref.id)
-    assert await agents.find_by_derived_uuid(authorized, identity) == agent
-    assert await agents.find_by_derived_uuid(scope(str(other.id)), identity) is None
-    # Even a UUID derived with the querying tenant cannot resolve a foreign row.
-    forged = derive_agent_uuid(tenant_id=other.id, ma_agent_id=agent.ref.id)
-    assert await agents.find_by_derived_uuid(scope(str(other.id)), forged) is None
-    assert await agents.find_by_derived_uuid(authorized, uuid4()) is None
-    await agents.archive(authorized, agent.ref, key="archive-identity")
-    assert await agents.find_by_derived_uuid(authorized, identity) is None
 
 
 @pytest.mark.parametrize("owner_save", ["system", "metadata", "same_skills"])

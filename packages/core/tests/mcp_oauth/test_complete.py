@@ -41,7 +41,9 @@ _NOW = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
 _MCP_URL = "https://mcp.notion.com/mcp"
 _PUBLIC_URL = "https://daimon.example/mcp"
 
-_complete_mcp_oauth_flow = partial(complete_mcp_oauth_flow, public_url=_PUBLIC_URL, now=_NOW)
+_complete_mcp_oauth_flow = partial(
+    complete_mcp_oauth_flow, public_url=_PUBLIC_URL, now=_NOW, door_names=frozenset()
+)
 
 
 async def _flow(

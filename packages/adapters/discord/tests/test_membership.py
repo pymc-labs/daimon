@@ -5,11 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import discord
 import pytest
-from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.admission_events import AdmissionEvents, AdmissionInvalidations
+from daimon.adapters.discord.bot import DaimonBot, requester_membership
 from daimon.adapters.discord.membership import GatewayMembershipResolver, member_facts
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.membership import Membership
 
@@ -58,6 +61,29 @@ async def test_gateway_live_fetch_excludes_everyone_and_ignores_sdk_member_cache
     assert guild.fetch_member.await_count == 2
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"code": 10007}, False),
+        ({"code": 10004}, None),
+        ({"code": 10013}, None),
+        ("<html>not found</html>", None),
+    ],
+)
+async def test_sdk_membership_lookup_requires_unknown_member_code(
+    payload: dict[str, int] | str, expected: bool | None
+) -> None:
+    guild = _member().guild
+    error = discord.NotFound(MagicMock(status=404, reason="Not Found"), payload)
+    guild.fetch_member = AsyncMock(side_effect=error)
+    client = MagicMock(spec=discord.Client)
+    client.get_guild.return_value = None
+    client.fetch_guild = AsyncMock(return_value=guild)
+    resolver = GatewayMembershipResolver(client)
+    assert await resolver.resolve(uuid4(), "1", "2") == Membership(is_member=expected)
+    assert await requester_membership(guild, "2") == Membership(is_member=expected)
+
+
 async def test_member_update_remove_and_guild_unavailability_revoke_cached_grants() -> None:
     member = _member()
     client = MagicMock(spec=discord.Client)
@@ -70,6 +96,9 @@ async def test_member_update_remove_and_guild_unavailability_revoke_cached_grant
     host = SimpleNamespace(
         membership_resolver=resolver,
         _allows_guild=lambda _: True,
+        _admission_events=AdmissionEvents(),
+        _admission_invalidations=AdmissionInvalidations(),
+        _invalidate_admission=AsyncMock(),
         user=None,
         _member_sync=SimpleNamespace(joined=AsyncMock(), left=AsyncMock()),
         _audience_sync=SimpleNamespace(schedule=MagicMock(), mark_unknown=AsyncMock()),
@@ -86,6 +115,7 @@ async def test_member_update_remove_and_guild_unavailability_revoke_cached_grant
     resolver.observe(tenant, "1", "2", Membership(is_member=True, role_ids=("123",)))
     await DaimonBot.on_guild_unavailable(host, SimpleNamespace(id=1))  # type: ignore[arg-type]
     assert (await resolver.resolve(tenant, "1", "2")).is_member is None
+    host._invalidate_admission.assert_awaited_once_with(1)
 
 
 async def test_queued_member_snapshot_cannot_restore_a_removed_role(
@@ -131,7 +161,6 @@ async def test_queued_member_snapshot_cannot_restore_a_removed_role(
     await bot._orchestrate(message, "123456", tenant.id)  # pyright: ignore[reportPrivateUsage]
     config.assert_not_awaited()
     message.channel.send.assert_awaited_once()
-    assert (
-        "can't accept your request here"
-        in message.channel.send.await_args.kwargs["embed"].description
+    assert "can't accept your request here" in "\n".join(
+        component_text(message.channel.send.await_args.kwargs["view"].to_components())
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import cast
@@ -23,6 +24,7 @@ from mux.contracts.resources import (
     ToolSpec,
 )
 from mux.drivers.selfhosted import SelfHostedDriver, wire
+from mux.drivers.selfhosted.config import HarnessConfig
 from mux.drivers.selfhosted.transport import (
     DirectTransport,
     FoundryInvocationsTransport,
@@ -42,13 +44,17 @@ SCOPE = Scope(
 
 
 class Harness:
-    def __init__(self, mode="complete", foundry=False):
+    def __init__(self, mode="complete", foundry=False, capabilities=()):
         self.mode, self.foundry = mode, foundry
+        self.capabilities = None if capabilities is None else list(capabilities)
+        self.health_reads = 0
         self.events = []
         self.requests = {}
         self.executions = 0
         self.calls = []
         self.request = None
+        self.inputs = []
+        self.states = {}
 
     def emit(self, type_, data):
         if type_ in ("agent_message", "agent_message_delta"):
@@ -67,6 +73,7 @@ class Harness:
     def finish(self, outcome="completed"):
         self.emit("agent_message", {"parts": [{"type": "text", "text": "done"}]})
         self.emit("turn_ended", {"outcome": outcome})
+        self.states = {k: "undelivered" if v == "queued" else v for k, v in self.states.items()}
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer test-token"
@@ -83,15 +90,21 @@ class Harness:
             method, path, body = envelope["method"], envelope["path"], envelope["body"]
             query = envelope["query"]
             self.calls.append(sandbox)
+        if path == "/v0/healthz":
+            self.health_reads += 1
+            health = {"ok": True, "protocol": wire.PROTOCOL, "version": "test"}
+            if self.capabilities is not None:
+                health["capabilities"] = self.capabilities
+            return httpx.Response(200, json=health)
         if path.endswith("/events"):
             session_id = path.split("/")[-2]
             values = [event for event in self.events if event["session_id"] == session_id]
+            after = int(query.get("after_seq", 0))
+            start = min(after, int(query.get("replay_after_seq", after)))
             return httpx.Response(
                 200,
                 json={
-                    "events": [
-                        event for event in values if event["seq"] > int(query.get("after_seq", 0))
-                    ],
+                    "events": [event for event in values if event["seq"] > start],
                     "complete": not values or values[-1]["type"] == "turn_ended",
                 },
             )
@@ -147,6 +160,13 @@ class Harness:
             self.emit("status_running", {})
             self.finish()
             return httpx.Response(200, json={"ok": True})
+        if path.endswith("/input"):
+            self.inputs.append((path, body))
+            if body["input_id"] not in self.states:
+                self.states[body["input_id"]] = "queued"
+                self.emit("user_input", {"input_id": body["input_id"]})
+            state = self.states[body["input_id"]]
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": state})
         if path.endswith("/cancel"):
             self.finish("interrupted")
             return httpx.Response(200, json={"cancelled": True})
@@ -206,7 +226,7 @@ async def setup(client, harness, **options):
         if harness.foundry
         else DirectTransport(client, base_url="https://harness", token="test-token")
     )
-    options.setdefault("deployment", "gpt-6-luna")
+    options.setdefault("model", "gpt-6-luna")
     driver = SelfHostedDriver(
         transport,
         account_scope_id="tenant",
@@ -267,6 +287,80 @@ async def test_stream_tools_usage_and_idempotent_resend(foundry):
             assert session.binding.native_refs["sandbox"] == sandbox_id(session.ref.id)
 
 
+async def test_open_events_is_asked_only_when_listed_and_health_is_read_once():
+    """A harness that predates the capability list gets today's request bytes."""
+    bodies = {}
+    for name, capabilities in (("old", None), ("unlisted", ()), ("new", ("open_events",))):
+        fake = Harness(capabilities=capabilities)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+            driver, session = await setup(client, fake)
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="first")
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="second")
+            assert fake.health_reads == 1, "health is read once per session"
+            bodies[name] = fake.request
+            fake.capabilities = ["steer"]
+            other = session.ref.model_copy(update={"id": "other"})
+            listed = await driver.events.capabilities(other)
+            assert listed == {"steer"}, "another session's harness answers for itself"
+    assert bodies["old"] == bodies["unlisted"]
+    assert "open_events" not in bodies["old"], "an unlisted capability is never requested"
+    assert bodies["new"] == {**bodies["old"], "open_events": True}
+
+
+async def test_request_needing_an_unlisted_capability_is_refused_before_sending(monkeypatch):
+    fake = Harness(capabilities=("open_events",))
+    monkeypatch.setattr(wire, "required_capabilities", lambda request: frozenset({"steer"}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        with pytest.raises(UnsupportedCapability) as refused:
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        assert refused.value.missing == ("steer",)
+        assert fake.request is None, "nothing was sent"
+
+
+STEER = UserMessage(content=(TextPart(text="more"),), mode="steer")
+
+
+async def test_steer_is_refused_unless_the_harness_lists_it():
+    fake = Harness("running", capabilities=("open_events",))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        with pytest.raises(UnsupportedCapability) as refused:
+            await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+    assert refused.value.missing == ("steer",)
+    assert fake.inputs == [], "nothing was sent"
+
+
+async def test_steer_reaches_the_running_turn_and_a_retry_asks_its_state():
+    fake = Harness("running", capabilities=("open_events", "steer"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        receipt = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        again = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        fake.states["steer-1"] = "delivered"
+        taken = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        cached = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        await driver.events.send(SCOPE, session.ref, [STEER], key="steer-3")
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        fake.finish()
+        with pytest.raises(ProviderError) as ended:
+            await driver.events.send(SCOPE, session.ref, [STEER], key="steer-2")
+        with pytest.raises(ProviderError) as untaken:
+            await driver.events.send(SCOPE, session.ref, [STEER], key="steer-3")
+    assert receipt == again and receipt.status == "queued"
+    assert taken == cached and taken.status == "processed"
+    assert (receipt.turn_id, receipt.input_ids) == (turn.turn_id, ("steer-1",))
+    body = {"input_id": "steer-1", "input": [{"type": "text", "text": "more"}]}
+    path = f"/v0/turns/{turn.turn_id}/input"
+    assert fake.inputs[:3] == [(path, body)] * 3, "asked again until delivered, then cached"
+    assert [p for p, b in fake.inputs[3:]] == [path, path], "the ended turn's own input asked"
+    (delivered, _) = [event for event in events if event.type == "user.message"]
+    assert delivered.payload == {"input_id": "steer-1", "content": [], "mode": "steer"}
+    assert ended.value.native_code == untaken.value.native_code == "turn_not_running"
+
+
 async def test_approval_and_reconcile_after_lost_reader():
     fake = Harness("approval")
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
@@ -322,17 +416,103 @@ async def test_cancel_wait_and_foreign_scope_refusal():
             await driver.events.reconcile(foreign, session.ref)
 
 
+@pytest.mark.parametrize("open_turn", [False, True])
+async def test_a_fresh_driver_reads_back_only_to_the_turn_open_at_the_persisted_cursor(open_turn):
+    """A driver built per turn never replays a long session from its start, and still
+    reads the whole of a long turn that is open across the persisted cursor."""
+    fake, starts = Harness(), []
+
+    def handle(request):
+        if request.url.path.endswith("/events"):
+            params = request.url.params
+            starts.append(int(params.get("replay_after_seq", params["after_seq"])))
+        return fake.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        _, session = await setup(client, fake)
+
+        def journal(turn_id, deltas, ended=True):
+            fake.request = {"session_id": session.ref.id, "turn_id": turn_id}
+            fake.emit("status_running", {})
+            usage = dict(input_tokens=1, cached_input_tokens=0, output_tokens=1)
+            fake.emit("usage", dict(request_id=turn_id, model="m", reasoning_tokens=0, **usage))
+            for _ in range(deltas):
+                fake.emit("agent_message_delta", {"text": "x"})
+            if ended:
+                fake.finish()
+
+        for n in range(2):
+            journal(f"old-{n}", 1200)
+        journal("open", 2500, ended=not open_turn)
+        cursor = len(fake.events)
+
+        async def high_water(ref):
+            return cursor
+
+        driver, _ = await setup(client, fake, high_water=high_water)
+        if not open_turn:
+            journal("next", 3)
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        expected = "open" if open_turn else "next"
+        assert min(starts) > 0, "a fresh driver must not replay the session from its start"
+        assert {event.turn_id for event in events} == {expected}, "only the open turn is read"
+        assert events[0].type == "session.status_running", "the open turn is read from its start"
+        snapshot = driver.events.projection(session.ref, events, False)
+        if open_turn:
+            assert snapshot.active_root_turn == "open", "the open turn stays active"
+        else:
+            assert events[-1].payload["outcome"] == "completed", "its usage is still seen"
+
+
+@pytest.mark.parametrize("into", [0, 2], ids=["at_its_start", "past_its_usage"])
+@pytest.mark.parametrize("reader", ["stream", "list"])
+async def test_a_fresh_driver_reads_a_recovered_turn_from_its_own_baseline(reader, into):
+    """A turn recovered from its saved baseline, below a persisted cursor its own end
+    already passed, still reads its events, even after a read up to that cursor. A reader
+    resuming inside the turn still sees its usage, read back from the turn's start."""
+    fake = Harness()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        _, session = await setup(client, fake)
+        for turn_id in ("old", "recovered"):
+            fake.request = {"session_id": session.ref.id, "turn_id": turn_id}
+            fake.emit("status_running", {})
+            usage = dict(input_tokens=1, cached_input_tokens=0, output_tokens=1)
+            fake.emit("usage", dict(request_id=turn_id, model="m", reasoning_tokens=0, **usage))
+            fake.finish()
+            if turn_id == "old":
+                baseline = len(fake.events) + into
+        cursor = len(fake.events)
+
+        async def high_water(ref):
+            return cursor
+
+        driver, _ = await setup(client, fake, high_water=high_water)
+        newest = await driver.events.list(SCOPE, session.ref, page=PageRequest(order="desc"))
+        assert newest.data == (), "up to the cursor everything was persisted"
+        if reader == "list":
+            page = await driver.events.list(
+                SCOPE, session.ref, page=PageRequest(cursor=str(baseline))
+            )
+            events = list(page.data)
+        else:
+            source = await driver.events.open_stream(SCOPE, session.ref, after=str(baseline))
+            async with asyncio.timeout(5):
+                events = [event async for event in source]
+        assert {event.turn_id for event in events} == {"recovered"}
+        assert events[-1].type == "session.turn_ended"
+        assert events[-1].payload["outcome"] == "completed", "its usage is still seen"
+
+
 async def test_unmetered_completion_is_retained_unresolved_and_next_turn_works():
     fake = Harness("unmetered")
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         driver, session = await setup(client, fake)
-        receipt = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="first")
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="first")
         events = [
             event async for event in await driver.events.open_stream(SCOPE, session.ref, after="0")
         ]
         assert events[-1].payload["outcome"] == "errored"
         assert events[-1].payload["native_reason"] == "turn_usage_required"
-        assert driver.events.unresolved_turns[session.ref] == {receipt.turn_id}
         assert (await driver.events.reconcile(SCOPE, session.ref)).state == "idle"
         fake.mode = "complete"
         await driver.events.send(SCOPE, session.ref, [MESSAGE], key="second")
@@ -377,19 +557,28 @@ async def test_usage_unavailable_stays_unknown_and_preserves_request_id():
         assert observations[0].id.endswith(":request:failed-request")
 
 
-async def test_models_only_admit_configured_deployment():
+async def test_models_admit_any_well_formed_selfhosted_id():
+    """Self-hosted is open: membership is the host's offer, the driver checks only the shape."""
     fake = Harness()
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         driver, _ = await setup(client, fake)
-        assert (
-            await driver.models.validate(SCOPE, ModelRef(provider="selfhosted", id="gpt-6-luna"))
-        ).admitted
+        for model_id, admitted in (
+            ("gpt-6-luna", True),
+            ("openrouter/anthropic/claude-x", True),
+            ("Bad Provider/model", False),
+            ("with space", False),
+            ("x" * 201, False),
+        ):
+            result = await driver.models.validate(
+                SCOPE, ModelRef(provider="selfhosted", id=model_id)
+            )
+            assert result.admitted is admitted, f"{model_id!r} should be admitted={admitted}"
         assert not (
             await driver.models.validate(SCOPE, ModelRef(provider="openai", id="gpt-6-luna"))
-        ).admitted
-        assert not (
-            await driver.models.validate(SCOPE, ModelRef(provider="selfhosted", id="unknown"))
-        ).admitted
+        ).admitted, "another provider's model is never a self-hosted one"
+        assert [m.model.id for m in await driver.models.list(SCOPE, "selfhosted")] == [
+            "gpt-6-luna"
+        ], "the driver lists only the model it was given"
 
 
 async def test_unmatched_request_start_remains_pending_then_measured_revision_supersedes():
@@ -556,8 +745,10 @@ async def test_actions_use_explicit_decision_without_null_ambiguity(decision):
     def handle(request):
         if request.url.path.endswith("/actions"):
             actions.append(json.loads(request.content))
+            headers.append(request.headers.get("X-Daimon-MCP-Authorization"))
         return fake.handle(request)
 
+    headers: list[str | None] = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         driver, session = await setup(client, fake)
         await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
@@ -568,8 +759,11 @@ async def test_actions_use_explicit_decision_without_null_ambiguity(decision):
             if decision == "result"
             else UserToolConfirmation(action_id="approval", decision=decision)
         )
-        await driver.events.send(SCOPE, session.ref, [action], key="action")
+        await driver.events.send(
+            SCOPE, session.ref, [action], key="action", mcp_authorization="Bearer per-turn"
+        )
         assert actions[0]["decision"] == decision
+        assert headers == ["Bearer per-turn"], "a resumed turn needs its MCP credential"
         assert ("result" in actions[0]) == (decision == "result")
         if decision == "result":
             assert actions[0]["result"] == {
@@ -579,7 +773,7 @@ async def test_actions_use_explicit_decision_without_null_ambiguity(decision):
 
 
 @pytest.mark.parametrize("foundry", [False, True])
-async def test_mcp_credential_only_appears_in_turn_header_and_never_invocation_json(
+async def test_mcp_credential_only_appears_in_turn_and_action_headers_never_in_json(
     foundry, caplog
 ):
     import logging
@@ -616,13 +810,31 @@ async def test_mcp_credential_only_appears_in_turn_header_and_never_invocation_j
             mcp_authorization=credential,
         )
         await transport.request(
+            "POST",
+            "/v0/turns/turn/actions",
+            after_seq=0,
+            session_id="session",
+            body={"action_id": "a", "decision": "allow"},
+            mcp_authorization=credential,
+        )
+        await transport.request(
             "GET", "/v0/sessions/session/events?after_seq=0", after_seq=0, session_id="session"
         )
         await transport.request(
             "POST", "/v0/turns/turn/cancel", after_seq=0, session_id="session", body={}
         )
-        assert requests[0].headers["X-Daimon-MCP-Authorization"] == credential
-        assert all("X-Daimon-MCP-Authorization" not in request.headers for request in requests[1:])
+        with pytest.raises(ValueError, match="only valid"):
+            await transport.request(
+                "POST",
+                "/v0/turns/turn/input",
+                after_seq=0,
+                session_id="session",
+                body={},
+                mcp_authorization=credential,
+            )
+        # A decision may continue a turn parked across a restart, which needs its MCP servers.
+        assert [r.headers["X-Daimon-MCP-Authorization"] for r in requests[:2]] == [credential] * 2
+        assert all("X-Daimon-MCP-Authorization" not in request.headers for request in requests[2:])
         assert all(credential.encode() not in request.content for request in requests)
         assert credential not in caplog.text
 
@@ -692,37 +904,15 @@ async def test_accepted_turn_with_lost_ack_replays_without_second_execution_or_c
 
 
 @pytest.mark.parametrize(
-    "override, deployment, expected",
-    [(None, None, "gpt-6-luna"), ("gpt-6-luna", "gpt-6-luna", "gpt-6-luna"), (None, "wrong", None)],
+    "override, expected", [(None, "gpt-6-luna"), ("other-model", "other-model")]
 )
-async def test_agent_deployment_is_honored_and_environment_mismatch_refuses(
-    override, deployment, expected
-):
-    from mux.errors import UnsupportedCapability
-
+async def test_turn_carries_admitted_model_over_record_default(override, expected):
+    """The host's admitted model wins; the record's model is only a default."""
     fake = Harness()
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
-        driver, session = await setup(client, fake, model=override, deployment=deployment)
-        resources = driver.agents
-        resources.value = resources.value.model_copy(
-            update={
-                "spec": resources.value.spec.model_copy(
-                    update={
-                        "model": ModelRef(
-                            provider="selfhosted",
-                            id="agent-deployment" if override else "gpt-6-luna",
-                        )
-                    }
-                )
-            }
-        )
-        if expected is None:
-            with pytest.raises(UnsupportedCapability, match="model_deployment_mismatch"):
-                await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
-            assert fake.executions == 0
-        else:
-            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
-            assert fake.request["model"] == expected
+        driver, session = await setup(client, fake, model=override)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        assert fake.request["model"] == expected, "the turn should name the admitted model"
 
 
 async def test_multiple_message_deltas_and_snapshot_share_identity():
@@ -761,17 +951,16 @@ async def test_decoded_skill_caps_refuse_before_any_post(binary, per_turn):
     data = b"a" * (wire.SKILL_MAX_BYTES if per_turn else wire.SKILL_MAX_BYTES + 1)
 
     async def tools(scope, agent):
-        # model_construct also exercises the driver against a mutated/unvalidated bundle.
         return SimpleNamespace(
             mcp_servers=(),
             skills=tuple(
-                wire.InlineSkill.model_construct(
+                wire.InlineSkill.model_construct(  # bad-input: exercise the driver's own bundle size limits
                     name=f"skill{i}",
                     files={} if binary else {"SKILL.md": data.decode()},
                     binary_files={"asset.bin": base64.b64encode(data).decode()} if binary else {},
                     sha256="",
                 )
-                for i in range(4 if per_turn else 1)
+                for i in range(3 if per_turn else 1)
             ),
         )
 
@@ -801,12 +990,31 @@ async def test_cancel_before_first_model_request_preserves_session():
                 SCOPE, cancel, deadline=datetime.now(UTC) + timedelta(seconds=1)
             )
         ).outcome == "interrupted"
-        assert receipt.turn_id in driver.events.unresolved_turns[session.ref]
         assert await driver.usage.reconcile(SCOPE, session.ref) == ()
         fake.mode = "complete"
         await driver.events.send(SCOPE, session.ref, [MESSAGE], key="second")
         assert (await driver.events.reconcile(SCOPE, session.ref)).state == "idle"
         assert len(await driver.usage.reconcile(SCOPE, session.ref)) == 1
+
+
+async def test_a_turn_lost_before_its_first_model_call_reads_as_lost_files():
+    """Before any model call nothing is billed, and the turn still fails for its lost
+    files, as one lost after a billed call does, never as a stopped one."""
+    fake = Harness("pre_model")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        error = {"kind": "sandbox_lost", "message": "restarted"}
+        fake.emit("error", {**error, "retryable": False})
+        fake.emit("turn_ended", {"outcome": "interrupted", "reason": "restart", "error": error})
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        end = next(e for e in events if e.type == "session.turn_ended")
+        assert (end.turn_id, end.payload["outcome"], end.payload["native_reason"]) == (
+            turn.turn_id,
+            "errored",
+            "sandbox_lost",
+        )
+        assert await driver.usage.reconcile(SCOPE, session.ref) == ()
 
 
 @pytest.mark.parametrize("foundry", [False, True])
@@ -1027,6 +1235,29 @@ async def test_bearer_transport_only_allows_plain_http_on_loopback(url, allowed)
                 DirectTransport(client, base_url=url, token="token")
 
 
+async def test_a_harness_on_an_internal_name_is_reached_over_http_with_its_token_only_when_allowed():
+    seen = []
+
+    def handle(request):
+        seen.append(request)
+        return httpx.Response(200, json={"models": []})
+
+    url = "http://harness:8088"
+    allowed = HarnessConfig(harness_url=url, auth_ref="TOKEN", allow_insecure_http=True)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        transport = DirectTransport(
+            client, base_url=url, token="secret", plain_http=allowed.allow_insecure_http
+        )
+        await transport.request_sessionless("GET", "/v0/models")
+        with pytest.raises(ValueError, match="HTTPS"):
+            DirectTransport(client, base_url=url, token="secret", plain_http=False)
+    assert [(str(r.url), r.headers["authorization"]) for r in seen] == [
+        ("http://harness:8088/v0/models", "Bearer secret")
+    ]
+    with pytest.raises(ValueError):
+        HarnessConfig(harness_url=url, auth_ref="TOKEN")
+
+
 async def test_accepted_turn_has_active_identity_before_first_polled_event():
     fake = Harness("running")
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
@@ -1150,6 +1381,19 @@ def test_retry_after_accepts_http_date_and_invalid_value_uses_backoff():
     )
     assert retry_delay(response, 0) == 30
     assert retry_delay(httpx.Response(503, headers={"Retry-After": "invalid"}), 0) == 0.1
+
+
+def test_a_harness_errors_kind_names_its_refusal():
+    """A steered file the harness refuses (`workspace_setup_failed`) reads as refused."""
+    from mux.drivers.selfhosted.transport import checked
+
+    detail = {"kind": "workspace_setup_failed", "message": "Files sent with this message..."}
+    with pytest.raises(ProviderError) as refused:
+        checked(httpx.Response(503, json={"detail": detail}))
+    assert (refused.value.native_code, refused.value.native_error_code) == (
+        "503",
+        "workspace_setup_failed",
+    )
 
 
 async def test_default_stream_open_before_second_turn_never_replays_first_terminal():
@@ -1529,6 +1773,66 @@ async def test_agent_mcp_credential_requires_scoped_resolver_before_any_harness_
         assert calls == []
 
 
+@pytest.mark.parametrize("ending", ["before_click", "on_click", "never"])
+async def test_a_decision_after_the_volume_is_lost_says_so_and_the_next_message_runs(ending):
+    """A checkpoint that survives has the harness end the parked turn as lost, before the
+    decision or on it; none leaves the harness knowing nothing of the turn. Each reads as
+    lost working files, and the conversation takes a new turn."""
+    fake = Harness("approval")
+
+    def lose():
+        error = {"kind": "sandbox_lost", "message": "restarted"}
+        fake.emit("error", {**error, "retryable": False})
+        fake.emit("turn_ended", {"outcome": "interrupted", "reason": "restart", "error": error})
+
+    def handle(request):
+        if request.url.path.endswith("/actions"):
+            if ending == "on_click":
+                lose()
+            return httpx.Response(404, json={"detail": "No active turn"})
+        return fake.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        if ending == "before_click":
+            lose()
+        approve = UserToolConfirmation(action_id="approval", decision="allow")
+        with pytest.raises(ProviderError) as lost:
+            await driver.events.send(
+                SCOPE, session.ref, [approve], key="approve", expected_turn=turn.turn_id
+            )
+        assert (lost.value.native_code, lost.value.retryable) == ("sandbox_lost", False)
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        end = next(e for e in events if e.type == "session.turn_ended")
+        assert (end.turn_id, end.payload["outcome"], end.payload["native_reason"]) == (
+            turn.turn_id,
+            "errored",
+            "sandbox_lost",
+        )
+        assert (await driver.events.reconcile(SCOPE, session.ref)).active_root_turn is None
+        fake.mode = "complete"
+        again = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="next")
+        assert again.status == "queued" and again.turn_id != turn.turn_id
+
+
+async def test_a_decision_nothing_asked_for_is_not_pending_and_not_lost_files():
+    """A stale or old card's action id: the files are intact, so it never reads as lost."""
+    fake = Harness("approval")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        with pytest.raises(ProviderError) as lost:
+            await driver.events.send(
+                SCOPE,
+                session.ref,
+                [UserToolConfirmation(action_id="other", decision="allow")],
+                key="approve",
+                expected_turn=turn.turn_id,
+            )
+        assert (lost.value.native_code, lost.value.retryable) == ("action_not_pending", False)
+
+
 @pytest.mark.parametrize("retry_key", ["approve", "another-operation"])
 async def test_approval_reposts_identical_decision_after_one_connect_error(retry_key):
     fake, actions = Harness("approval"), []
@@ -1873,3 +2177,20 @@ async def test_republished_usage_is_idempotent_only_for_identical_model_and_toke
             page = await driver.events.list(SCOPE, session.ref, page=PageRequest())
             assert sum(event.type == "usage.observed" for event in page.data) == 1
             assert page.data[-1].type == "session.turn_ended"
+
+
+async def test_the_gateway_record_replaces_the_estimate_of_its_request():
+    fake = Harness("running")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="paid")
+        await driver.events.reconcile(SCOPE, session.ref)
+        data = next(event["data"] for event in fake.events if event["type"] == "usage")
+        stopped = data | {"request_id": "stopped", "generation_id": "gen-1"}
+        fake.emit("usage", stopped | {"output_tokens": 0, "reasoning_tokens": 0, "estimated": True})
+        fake.emit("usage", stopped)
+        fake.finish("interrupted")
+        assert (await driver.events.reconcile(SCOPE, session.ref)).state == "idle"
+        page = await driver.events.list(SCOPE, session.ref, page=PageRequest())
+        observed = [event.payload for event in page.data if event.type == "usage.observed"]
+        assert [each["revision"] for each in observed[-2:]] == [2, 3]

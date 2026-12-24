@@ -18,6 +18,7 @@ Any other request is relayed at once, so a late call never takes a later turn's 
 from __future__ import annotations
 
 import asyncio
+import json
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -29,79 +30,86 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.verifier import FOREIGN_HOME_CLAIM, TOKEN_KIND_CLAIM
+from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.tools.watches import callback_watch_terms
-from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
-from daimon.core.agent_chat_requester import driver_signed_in
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.audience_gate import read_audience_mode
+from daimon.core.caller import (
+    Attributed,
+    AuthenticatedSource,
+    EvidenceReader,
+    MissingStart,
+    Pending,
+    ReadFailed,
+    Refused,
+    Revoked,
+    SessionTurn,
+    WatchPoll,
+    WorkflowStep,
+    plain_claims,
+    requester,
+    session_turn,
+    turn_of,
+    verify,
+)
 from daimon.core.channel_audience import settled_audience
-from daimon.core.config import SignedIdentityServer, load_watches_settings
+from daimon.core.config import (
+    DoorServer,
+    McpIdentitySettings,
+    SignedIdentityServer,
+    load_watches_settings,
+)
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES, MA_METADATA_KEY_MANAGED
-from daimon.core.errors import WatchFeatureUnreadable
+from daimon.core.evals.eval_tenant import is_eval_tenant
+from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.mcp_identity import (
     DM_ROUTINE_DESTINATION,
     RELAY_CLAIM,
     RELAY_PATH,
-    REQUESTER_PLATFORMS,
-    UNOPENED_DM_PLACE,
     IdentitySigner,
     RelayBinding,
     RequesterBodyError,
-    RequesterKind,
-    TurnPlace,
-    WakeReason,
+    ReservedAudience,
     called_tool,
-    caller_claims,
-    matching_turn,
-    origin_turn_place,
     parse_relay_claim,
     read_request_body,
     relay_url,
-    requester_conversation,
     routine_conversation,
-    routine_destination_key,
-    routine_revision,
     stamp_parsed,
-    watch_conversation,
-    workflow_revision,
 )
-from daimon.core.mcp_server_url import same_ascii_mcp_url
+from daimon.core.mcp_tool_call import PROTOCOL_VERSION
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.signed_room import SignedRoom, routine_room, turn_room
+from daimon.core.outside_place import identity_servers_closed
+from daimon.core.place_decision import Operation
 from daimon.core.stores import watches
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import (
     ChatPlatform,
-    ContinuationReason,
-    RoutineRow,
-    TaskContinuationRow,
     TurnOriginRow,
-    WatchRow,
 )
-from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.session_settle_state import find_agent_chat_session
-from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
-from daimon.core.stores.turn_origins import get_session_origin, list_active_origins
-from daimon.core.stores.watches import get_firing, watch_seed
+from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.turn_origin import origin_place
-from daimon.core.workflows.place import BoundStep, bound_step
+from daimon.core.workflows.place import bound_step
 from fastmcp.server.auth.auth import TokenVerifier
-from pydantic import SecretStr
+from pydantic import JsonValue, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.background import BackgroundTask
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 log = structlog.get_logger(__name__)
 
 RELAY_ROUTE = RELAY_PATH + "/{name}"
 RELAY_METHODS = ["GET", "POST", "DELETE"]
+REFUSED_TEXT = "This connector tool can't run here."
 #: A JSON-RPC request body; anything larger is refused before it is read in full.
 MAX_BODY_BYTES = 4 * 1024 * 1024
 #: Gap allowed between bytes of a POST answer, a tool call's SSE stream included.
@@ -211,83 +219,34 @@ def build_relay_clients(servers: Iterable[SignedIdentityServer]) -> dict[str, ht
     return clients
 
 
-async def read_capped_body(request: Request) -> bytes | None:
-    """The request body, or None once it passes `MAX_BODY_BYTES`."""
+async def read_capped_body(request: Request, *, limit: int = MAX_BODY_BYTES) -> bytes | None:
+    """The request body, or None once it passes the byte limit."""
     declared = request.headers.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+    if declared is not None and declared.isdigit() and int(declared) > limit:
         return None
     body = bytearray()
     async for chunk in request.stream():
-        body += chunk
-        if len(body) > MAX_BODY_BYTES:
+        if len(body) + len(chunk) > limit:
             return None
+        body.extend(chunk)
     return bytes(body)
 
 
-@dataclass(frozen=True)
-class _SessionTurn:
-    #: The person's turn the calling session runs now, or None.
-    origin: TurnOriginRow | None = None
-    #: Whether it was found through the credential's own grant.
-    granted: bool = False
-    #: Whether the session's row, or with a grant the turn holding it, is not written yet.
-    pending: bool = False
-
-
-async def _session_turn(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    binding: RelayBinding,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    platform: str,
-    now: datetime,
-) -> _SessionTurn:
-    """The person's turn the calling session is running now, if any.
-
-    The binding names the session's `thread_sessions` row. With the session's
-    execution grant, the turn is the one holding it now (`bind_origin_session`),
-    so each call names the turn that made it, beside a queued turn or after the
-    row was replaced. Without one (a session with no grant) a turn counts only
-    while that row is the caller's live session and runs one turn in its thread.
-
-    It is pending while that row is missing, or with a grant while no turn holds it:
-    the session was made for a turn that is not written yet, or has let it go.
-    """
-    if binding.session_key is None:
-        return _SessionTurn()
-    async with sessionmaker() as session:
-        row = await get_thread_session_by_id(session, id=binding.session_key)
-        if row is None:
-            return _SessionTurn(pending=True)
-        if (row.tenant_id, row.account_id, row.platform) != (tenant_id, account_id, platform):
-            return _SessionTurn()
-        if binding.grant is not None:
-            held = await get_session_origin(
-                session,
-                tenant_id=tenant_id,
-                account_id=account_id,
-                platform=platform,
-                chat_session_id=binding.grant,
-                now=now,
-            )
-            if held is None:
-                return _SessionTurn(pending=True)
-            origins = [held]
-        elif row.status != "live":
-            return _SessionTurn()
-        else:
-            origins = await list_active_origins(
-                session, tenant_id=tenant_id, account_id=account_id, platform=platform, now=now
-            )
-    turn = matching_turn(origins, tenant_id=tenant_id, agent_id=agent_id, thread_id=row.thread_id)
-    return _SessionTurn(turn, granted=turn is not None and binding.grant is not None)
-
-
 async def _await_turn(
-    lookup: Callable[[], Awaitable[_SessionTurn]], wait: TurnWait
-) -> tuple[_SessionTurn, float | None]:
+    lookup: Callable[[], Awaitable[SessionTurn]], wait: TurnWait
+) -> tuple[SessionTurn, float | None]:
+    return await _await_lookup(
+        lookup, wait, pending=lambda turn: turn.pending, unavailable=SessionTurn(pending=True)
+    )
+
+
+async def _await_lookup[T](
+    lookup: Callable[[], Awaitable[T]],
+    wait: TurnWait,
+    *,
+    pending: Callable[[T], bool],
+    unavailable: T,
+) -> tuple[T, float | None]:
     """The turn `lookup` finds, looking again with a growing pause while it is pending, and
     the seconds it waited (None when found at once). One deadline bounds every look and pause;
     past it the answer is pending. Holds no connection while it sleeps."""
@@ -297,14 +256,14 @@ async def _await_turn(
     try:
         async with asyncio.timeout(wait.timeout_s):
             found = await lookup()
-            if not found.pending:
+            if not pending(found):
                 return found, None
-            while found.pending:
+            while pending(found):
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, wait.poll_max_s)
                 found = await lookup()
     except TimeoutError:
-        found = _SessionTurn(pending=True)
+        found = unavailable
     return found, loop.time() - start
 
 
@@ -322,6 +281,14 @@ def _lists_tools(parsed: object) -> bool:
     them, each `_is_listing`. An unreadable body (None) is not."""
     messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
     return all(_is_listing(message) for message in messages)
+
+
+def _requests_tool_list(parsed: object) -> bool:
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    return any(
+        isinstance(item, dict) and cast("dict[str, object]", item).get("method") == "tools/list"
+        for item in messages
+    )
 
 
 #: A logged method name is clipped to this, and a batch names at most `_LOGGED_METHODS`.
@@ -344,322 +311,6 @@ def _methods(parsed: object) -> str | None:
     if len(names) > len(shown):
         shown.append(f"+{len(names) - len(shown)}")
     return ",".join(shown) or None
-
-
-def _live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
-    """Whether `origin` is a person's own turn still running: started by their message,
-    not a helper's, and not expired. It proves the turn runs, not how old its message is."""
-    return (
-        origin.human_invocation is True
-        and bool(origin.platform_message_id)
-        and origin.helper_of is None
-        and origin.expires_at > now
-    )
-
-
-async def _thread_wake(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    origin: TurnOriginRow,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    person: str,
-    platform: str,
-    now: datetime,
-) -> tuple[ContinuationReason, str, SignedRoom] | None:
-    """The reason, thread and room kind of the queued continuation `origin` runs, or None.
-
-    A wake's turn takes its claim's owner as its origin id (`turn_origin.wake_turn`), so
-    the row is found from the turn alone: claimed by that owner, started and inside its
-    lease, for this workspace, platform, requester and agent. Its origin and signed channel
-    must be one thread under the row's parent: the row's own thread, or for a watch report
-    the new thread its firing made (`stores.watches.watch_seed` rechecks the watch). A turn
-    in the channel itself, a DM or channel scope and a helper find none. The room is judged
-    as a routine posting there judges it (`routine_room`), never as the turn's own. Reads only.
-    """
-    thread = origin.thread_id
-    if (
-        origin.helper_of is not None
-        or origin_place(origin) == "dm"
-        or thread.startswith((DM_SCOPE_PREFIX, CHANNEL_SCOPE_PREFIX))
-        or origin.platform_channel_id != thread
-        or thread == origin.parent_channel_id
-    ):
-        return None
-    async with sessionmaker() as session:
-        row = await _running_wake(
-            session, origin, tenant_id=tenant_id, account_id=account_id, person=person,
-            platform=platform, now=now,
-        )  # fmt: skip
-        if row is None or row.parent_channel_id != origin.parent_channel_id:
-            return None
-        if row.thread_id != thread and not (
-            row.reason == "watch_report"
-            and (firing := await get_firing(session, row.idempotency_key)) is not None
-            and firing.delivery_thread_id == thread
-            and await _watch_runs(session, row.model_copy(update={"thread_id": thread}), now)
-        ):
-            return None
-    destination = {
-        "place_type": "thread",
-        "channel_id": thread,
-        "parent_channel_id": row.parent_channel_id,
-    }
-    found = await routine_room(
-        sessionmaker, tenant_id=tenant_id, platform=platform, destination=destination,
-        person=person, now=now,
-    )  # fmt: skip
-    return None if found is None else (row.reason, found[0], found[1])
-
-
-async def _running_wake(
-    session: AsyncSession,
-    origin: TurnOriginRow,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    person: str,
-    platform: str,
-    now: datetime,
-) -> TaskContinuationRow | None:
-    """The wake row `origin`'s turn runs, in any thread, for this requester and agent."""
-    row = await get_running_wake_row(
-        session, tenant_id=tenant_id, platform=platform, thread_id=None,
-        owner=origin.id.hex, now=now,
-    )  # fmt: skip
-    if (
-        row is None
-        or not row.requester_account_id == origin.account_id == account_id
-        or row.requester_external_user_id != person
-        or row.target_ma_agent_id != origin.responder_ma_agent_id
-    ):
-        return None
-    return row
-
-
-async def _watch_runs(session: AsyncSession, row: TaskContinuationRow, now: datetime) -> bool:
-    """Whether the watch behind a report still runs it in the place `row` names."""
-    try:
-        return await watch_seed(session, row, now=now) is not None
-    except WatchFeatureUnreadable:
-        return False
-
-
-async def _dm_wake(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    binding: RelayBinding,
-    origin: TurnOriginRow,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    person: str,
-    platform: str,
-    now: datetime,
-) -> bool:
-    """Whether `origin` is a watch report's live turn in its owner's fresh DM scope.
-
-    The credential binds only its session, grant and the owner's DM, opened by the report
-    before its turn. The turn holds that grant, is no person's and no helper's, and took
-    its claim's owner as its id; that claim is a `watch_report` still running under its
-    lease for this owner and agent, its watch still reports to the owner's DM
-    (`watch_seed`), and the firing recorded this session as the one it runs on.
-    """
-    if (
-        binding.dm_channel is None
-        or binding.routine_id is not None
-        or binding.session_key is None
-        or origin.helper_of is not None
-        or origin.human_invocation is not False
-        or origin.attended
-        or origin.platform != "discord"
-        or not origin.thread_id.startswith(DM_SCOPE_PREFIX)
-        or origin.parent_channel_id != origin.thread_id
-        or origin.platform_channel_id is not None
-        or origin.platform_message_id is not None
-        or origin.expires_at <= now
-    ):
-        return False
-    async with sessionmaker() as session:
-        row = await _running_wake(
-            session, origin, tenant_id=tenant_id, account_id=account_id, person=person,
-            platform=platform, now=now,
-        )  # fmt: skip
-        if row is None or row.reason != "watch_report":
-            return False
-        firing = await get_firing(session, row.idempotency_key)
-        watch = None if firing is None else await watches.get_watch(session, firing.watch_id)
-        mapping = await get_thread_session_by_id(session, id=binding.session_key)
-        return (
-            firing is not None
-            and watch is not None
-            and watch.delivery == "dm"
-            and watch.owner_external_id == person
-            and mapping is not None
-            and firing.delivery_session_id == mapping.ma_session_id
-            and await _watch_runs(session, row, now)
-        )
-
-
-async def _routine_run(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    binding: RelayBinding,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    live: bool = False,
-) -> RoutineRow | None:
-    """The routine a scheduled run's credential names, or None.
-
-    Only a routine of this tenant that runs this agent (by id) and is still owned by
-    the user the run started for counts; a routine since deleted, handed to someone
-    else or aimed at another agent names nobody. With `live`, also only while the fire
-    the credential was minted in still runs (`routine_execution`): a finished, timed-out
-    or cancelled run, or a credential that names no fire, names nobody.
-    """
-    if binding.routine_id is None or (live and binding.execution is None):
-        return None
-    async with sessionmaker() as session:
-        row = await get_routine(session, binding.routine_id, tenant_id=tenant_id)
-        if (
-            row is None
-            or not row.created_by_user_id
-            or row.created_by_user_id != binding.owner
-            or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id) != agent_id
-        ):
-            return None
-        if live:
-            assert binding.execution is not None
-            if not await execution_is_active(
-                session, tenant_id, binding.routine_id, binding.execution
-            ):
-                return None
-    return row
-
-
-async def _workflow_step_run(
-    sessionmaker: async_sessionmaker[AsyncSession], binding: RelayBinding, *, tenant_id: uuid.UUID
-) -> BoundStep | None:
-    """The agent step a lane's credential serves now (`bound_step`), by `_routine_run`'s rule:
-    only while its run-as person is still the one the session was minted for."""
-    if binding.workflow_run_id is None or binding.owner is None:
-        return None
-    async with sessionmaker() as session:
-        step = await bound_step(
-            session,
-            tenant_id=tenant_id,
-            run_id=binding.workflow_run_id,
-            execution_id=binding.execution,
-            agent_name=binding.agent_name,
-        )
-    return step if step is not None and step.subject.created_by_user_id == binding.owner else None
-
-
-def _workflow_claims(
-    step: BoundStep, platform: str, workspace: str | None
-) -> dict[str, str | None]:
-    """An agent step's workflow claims: its id, name and, while it is active and the run is
-    live, the revision a server's approval is bound to (`workflow_revision`)."""
-    signed = f"{platform}:{workspace}" if workspace else None
-    flow = step.workflow
-    return {
-        "workflow": str(flow.id),
-        "workflow_rev": workflow_revision(flow.tenant_id, flow.id, step.version, workspace=signed)
-        if flow.status == "active" and step.version is not None
-        else None,
-        "workflow_name": step.workflow.name,
-    }
-
-
-async def _dm_routine_run(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    binding: RelayBinding,
-    origin: TurnOriginRow,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    person: str,
-    now: datetime,
-) -> RoutineRow | None:
-    """The routine whose live fire posting to its owner's DM a call comes from, or None.
-
-    `origin` is the turn holding the credential's own grant. It must be that routine's
-    unattended turn in a fresh `dm:` scope: no person's message, not a helper's, not a
-    watch's or timer's (they never reach the owner). The owner is the signed-in person,
-    the credential's and the routine's, which still posts to that person's DM, runs this
-    agent, is enabled and unedited since the fire began; and the fire is still running
-    (`routine_execution`). Checked on every call, so a pause or an edit stops the next.
-    """
-    if (
-        binding.execution is None
-        or binding.revision is None
-        or binding.dm_channel is None
-        or binding.routine_id is None
-        or binding.destination != DM_ROUTINE_DESTINATION
-        or binding.owner != person
-        or origin.helper_of is not None
-        or origin.human_invocation is not False
-        or origin.attended
-        or not origin.own_dm_reach
-        or origin.platform != "discord"
-        or not origin.thread_id.startswith(DM_SCOPE_PREFIX)
-        or origin.parent_channel_id != origin.thread_id
-        or origin.platform_channel_id is not None
-        or origin.platform_message_id is not None
-        or origin.expires_at <= now
-    ):
-        return None
-    async with sessionmaker() as session:
-        row = await get_routine(session, binding.routine_id, tenant_id=tenant_id)
-        if (
-            row is None
-            or not row.enabled
-            or row.destination_kind != "dm"
-            or not row.created_by_user_id == row.destination_id == person
-            or routine_destination_key(row) != DM_ROUTINE_DESTINATION
-            or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id) != agent_id
-            or row.updated_at != datetime.fromisoformat(binding.revision)
-            or not await execution_is_active(
-                session, tenant_id, binding.routine_id, binding.execution
-            )
-        ):
-            return None
-        return row
-
-
-async def _watch_poll(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    binding: RelayBinding,
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    server: SignedIdentityServer,
-    public_url: str | None,
-) -> WatchRow | None:
-    """The active watch a poll's credential names, or None.
-
-    Only a watch of this tenant and agent, still owned by the account and user the
-    credential was minted for and still polling this relay server, counts; a paused,
-    deleted or handed-over watch names nobody.
-    """
-    if binding.watch_id is None or public_url is None:
-        return None
-    async with sessionmaker() as session:
-        row = await watches.get_watch(session, binding.watch_id)
-    if (
-        row is None
-        or row.status != "active"
-        or row.source != "mcp_poll"
-        or (row.tenant_id, row.owner_account_id) != (tenant_id, account_id)
-        or row.owner_external_id != binding.owner
-        or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id) != agent_id
-        or row.source_state.get("credential") != "relay"
-        or not same_ascii_mcp_url(
-            str(row.source_state.get("server_url")), relay_url(public_url, server.name)
-        )
-    ):
-        return None
-    return row
 
 
 def _is_poll_message(message: object, tool: str) -> bool:
@@ -752,6 +403,149 @@ async def _held_in_audience_mode_on(
     return audience.contained or (hold.client and audience.team_by_mark)
 
 
+async def _credential_room(
+    session: AsyncSession, source: AuthenticatedSource, who: Attributed, *, now: datetime
+) -> str | None | Pending:
+    """Return the parent room, None if unplaced, or an empty ID if it cannot be resolved."""
+    binding = source.binding
+    if isinstance(who.origin, WatchPoll):
+        watch = who.origin.watch
+        return None if watch.delivery == "dm" else watch.parent_channel_id or ""
+    if binding.routine_id is not None:
+        destination = binding.destination
+        if destination == DM_ROUTINE_DESTINATION:
+            return None
+        kind, _, address = (destination or "").partition(":")
+        channel, _, parent = address.partition(":")
+        if kind == "channel":
+            return channel
+        if kind == "thread":
+            return parent
+        routine = await get_routine(session, binding.routine_id, tenant_id=source.tenant_id)
+        return None if routine is not None and routine.destination_kind in (None, "dm") else ""
+    if binding.workflow_run_id is not None:
+        step = (
+            who.origin.step
+            if isinstance(who.origin, WorkflowStep)
+            else await bound_step(
+                session,
+                tenant_id=source.tenant_id,
+                run_id=binding.workflow_run_id,
+                execution_id=binding.execution,
+                agent_name=binding.agent_name,
+            )
+        )
+        if step is None or step.subject.created_by_user_id != binding.owner:
+            return ""
+        if step.subject.destination_kind in (None, "dm"):
+            return None
+        conversation = routine_conversation(step.subject)
+        return (
+            (conversation.get("parent_channel_id") or conversation.get("channel_id") or "")
+            if conversation is not None
+            else ""
+        )
+    if binding.session_key is None:
+        return source.held_channel()
+    origin = turn_of(who)
+    if origin is not None:
+        return origin.parent_channel_id if origin_place(origin) == "channel" else None
+    row = await get_thread_session_by_id(session, id=binding.session_key)
+    if row is not None:
+        if (row.tenant_id, row.account_id, row.platform) != (
+            source.tenant_id,
+            source.account_id,
+            source.platform,
+        ):
+            return ""
+        if row.thread_id.startswith(DM_SCOPE_PREFIX):
+            return None
+        return row.origin_channel_id or row.channel_id or row.thread_id
+    if binding.grant is not None:
+        origin = await get_session_origin(
+            session,
+            tenant_id=source.tenant_id,
+            account_id=source.account_id,
+            platform=source.platform,
+            chat_session_id=binding.grant,
+            now=now,
+        )
+    if origin is None:
+        return Pending("turn")
+    if (
+        derive_agent_uuid(tenant_id=source.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
+        != source.agent_id
+    ):
+        return ""
+    return origin.parent_channel_id if origin_place(origin) == "channel" else None
+
+
+def _might_have_room(source: AuthenticatedSource, who: Attributed) -> bool:
+    binding = source.binding
+    if (
+        binding.agent_chat is not None
+        or binding.chat_grant is not None
+        or binding.dm_channel is not None
+        or binding.destination == DM_ROUTINE_DESTINATION
+    ):
+        return False
+    if isinstance(who.origin, WatchPoll):
+        return who.origin.watch.delivery != "dm"
+    if isinstance(who.origin, WorkflowStep):
+        return who.origin.step.subject.destination_kind not in (None, "dm")
+    if binding.routine_id is not None or binding.workflow_run_id is not None:
+        return True
+    if (origin := turn_of(who)) is not None:
+        return origin_place(origin) == "channel"
+    return binding.session_key is not None or source.held_channel() is not None
+
+
+_HANDSHAKE_METHODS = ("initialize", "notifications/initialized", "ping")
+
+
+def _is_handshake(message: object) -> bool:
+    return isinstance(message, dict) and cast("dict[str, object]", message).get("method") in (
+        _HANDSHAKE_METHODS
+    )
+
+
+def _closed_reply(method: str, parsed: object, server: str) -> Response | None:
+    """Keep handshake traffic working without forwarding requests for tools."""
+    if method != "POST":
+        return Response(status_code=405)
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    fields = [cast("dict[str, JsonValue]", item) for item in messages if isinstance(item, dict)]
+    if messages and all(_is_handshake(item) for item in messages):
+        return None
+    replies: list[dict[str, JsonValue]] = []
+    for item in fields:
+        if "id" not in item:
+            continue
+        reply: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": item["id"]}
+        match item.get("method"):
+            case "initialize":
+                reply["result"] = {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": server, "version": "0"},
+                }
+            case "tools/list":
+                reply["result"] = {"tools": []}
+            case "tools/call":
+                reply["result"] = {
+                    "isError": True,
+                    "content": [{"type": "text", "text": REFUSED_TEXT}],
+                }
+            case "ping":
+                reply["result"] = {}
+            case _:
+                reply["error"] = {"code": -32601, "message": "Method not found"}
+        replies.append(reply)
+    if not replies:
+        return Response(status_code=202)
+    return JSONResponse(replies if isinstance(parsed, list) else replies[0])
+
+
 def _refused(
     status: int,
     reason: str,
@@ -798,6 +592,12 @@ def _claimed_tenant(claims: Mapping[str, object]) -> uuid.UUID | None:
         return None
 
 
+def _turn_not_bound(server: SignedIdentityServer, tenant_id: uuid.UUID) -> Response:
+    return _refused(
+        503, "turn_not_bound", server=server, tenant_id=tenant_id, headers={"retry-after": "5"}
+    )
+
+
 async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | None:
     """The tenant a valid bearer names, so a refusal before its server is known is reported."""
     header = request.headers.get("authorization", "")
@@ -807,10 +607,78 @@ async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | N
     return _claimed_tenant(access.claims) if access is not None else None
 
 
+def _operation(
+    origin: TurnOriginRow, server: SignedIdentityServer, public_url: str | None, parsed: object
+) -> Operation:
+    """What a relayed body asks of `server`, as its tool rules name it: the turn's agent,
+    which mounts the relay as the server's name at its relay URL (`relay_url`), and the whole
+    name of a called tool. Without a public URL no agent can mount the relay, so no rule
+    names the URL this gives."""
+    tool = called_tool(parsed)
+    method = cast("dict[str, object]", parsed).get("method") if isinstance(parsed, dict) else None
+    return Operation(
+        origin.responder_ma_agent_id,
+        server.name,
+        relay_url(public_url or "", server.name),
+        tool=tool,
+        listing=method == "tools/list",
+    )
+
+
 def _tool_name(parsed: object) -> str | None:
     """The tool a parsed `tools/call` names, clipped; never its arguments."""
     name = called_tool(parsed)
     return name[:64] if name is not None else None
+
+
+def _relay_reads(
+    source: AuthenticatedSource,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    clock: Callable[[], datetime],
+    turn_wait: TurnWait,
+    server: SignedIdentityServer,
+    public_url: str | None,
+    parsed: object,
+) -> EvidenceReader:
+    async def turn(now: datetime) -> SessionTurn:
+        return await session_turn(
+            sessionmaker,
+            source.binding,
+            tenant_id=source.tenant_id,
+            account_id=source.account_id,
+            agent_id=source.agent_id,
+            platform=source.platform,
+            now=now,
+        )
+
+    async def chat_session(grant: str) -> str | None:
+        async with sessionmaker() as db:
+            row = await find_agent_chat_session(db, grant=grant, account_id=source.account_id)
+        return row.managed_session_id if row is not None else None
+
+    def turn_awaited(waited: float) -> None:
+        log.info(
+            "mcp_identity.turn_awaited",
+            server=server.name,
+            tenant_id=str(source.tenant_id),
+            waited_ms=round(waited * 1000),
+        )
+
+    return EvidenceReader(
+        sessions=sessionmaker,
+        clock=clock,
+        turn=turn,
+        chat_session=chat_session,
+        wait=lambda lookup: _await_turn(lookup, turn_wait),
+        turn_awaited=turn_awaited,
+        operation=lambda origin: _operation(origin, server, public_url, parsed),
+        poll_message=lambda tool: _is_poll_message(parsed, tool),
+    )
+
+
+def known_servers(identity: McpIdentitySettings) -> dict[str, SignedIdentityServer]:
+    """Return which configured server each name selects."""
+    return {server.name: server for server in (*identity.ordinary_servers, *identity.doors)}
 
 
 def build_identity_relay_route(
@@ -823,13 +691,14 @@ def build_identity_relay_route(
     clock: Callable[[], datetime],
     bearers: Mapping[str, SecretStr] | None = None,
     anthropic: AsyncAnthropic | None = None,
+    world: FakeWorld | None = None,
     public_url: str | None = None,
     turn_wait: TurnWait = TURN_WAIT,
 ) -> Callable[[Request], Awaitable[Response]]:
     """The relay route. `tokens` signs for servers whose auth is signed; `bearers` holds
     the key of each server whose auth is bearer. A server with neither is refused (503).
     A turn session's handshake and tool listing to a signed server wait up to `turn_wait`
-    for its turn."""
+    for its turn. An eval caller is answered by its item's fake world and never relayed."""
     keys = bearers or {}
 
     async def handler(request: Request) -> Response:
@@ -837,6 +706,8 @@ def build_identity_relay_route(
         if server is None:
             tenant = await _bearer_tenant(auth, request)
             return _refused(404, "unknown_server", tenant_id=tenant, sessions=sessionmaker)
+        if isinstance(server, DoorServer):
+            return _refused(503, "receiver_not_ready", server=server)
         header = request.headers.get("authorization", "")
         if not header.lower().startswith("bearer "):
             return _refused(401, "no_bearer", server=server)
@@ -863,6 +734,15 @@ def build_identity_relay_route(
             return _refused(
                 403, "not_agent_token", server=server, tenant_id=tenant_id, sessions=sessionmaker
             )
+        if is_eval_tenant(tenant_id):
+            body = await read_capped_body(request) if request.method == "POST" else None
+            if body is None:
+                return Response(status_code=405 if request.method != "POST" else 413)
+            try:
+                relayed: JsonValue = json.loads(body)
+            except ValueError:
+                return Response(status_code=400)
+            return await answer_relayed(world, claims, server.name, relayed)
         platform = str(claims.get("platform") or "")
         if HOLD_CLAIM in claims and await _held_in_audience_mode_on(
             sessionmaker, claims[HOLD_CLAIM], tenant_id=tenant_id, platform=platform
@@ -920,113 +800,78 @@ def build_identity_relay_route(
                 unreadable = True
         listing = request.method == "POST" and _lists_tools(parsed)
         method = _methods(parsed)
-        #: Seconds this request was held for its turn or driver to be recorded.
-        held = 0.0
-
-        def lookup() -> Awaitable[_SessionTurn]:
-            return _session_turn(
-                sessionmaker,
-                binding,
-                tenant_id=tenant_id,
-                account_id=account_id,
-                agent_id=agent_id,
-                platform=platform,
-                now=clock(),
-            )
-
-        if server.auth == "signed" and binding.session_key is not None and listing:
-            # The provider lists a new session's tools before its turn is written, and keeps
-            # that list: a list signed as nobody would hold only what nobody may use. Only
-            # the handshake and the list wait; a call waiting could take a later turn's claims.
-            found, waited = await _await_turn(lookup, turn_wait)
-            if found.pending:
-                return _refused(
-                    503,
-                    "turn_not_bound",
-                    server=server,
-                    tenant_id=tenant_id,
-                    headers={"retry-after": "5"},
-                )
-            if waited is not None:
-                held += waited
-                log.info(
-                    "mcp_identity.turn_awaited",
-                    server=server.name,
-                    tenant_id=str(tenant_id),
-                    waited_ms=round(waited * 1000),
-                )
-        else:
-            found = await lookup()
-        chat = binding.agent_chat
-        if server.agent_chat_claims and chat is None and (made := binding.chat_grant) is not None:
-            # The credential an agent chat was created with: the provider lists with it
-            # before the session's driver is recorded, and keeps that list. The handshake
-            # and the list wait for the record, as a turn's above; a call looks once.
-            chats: list[str] = []
-
-            async def recorded() -> _SessionTurn:
-                async with sessionmaker() as db:
-                    row = await find_agent_chat_session(db, grant=made, account_id=account_id)
-                if row is not None:
-                    chats.append(row.managed_session_id)
-                return _SessionTurn(pending=row is None)
-
-            if listing:
-                bound, waited = await _await_turn(recorded, turn_wait)
-                held += waited or 0.0
-                if bound.pending:
-                    return _refused(
-                        503,
-                        "turn_not_bound",
-                        server=server,
-                        tenant_id=tenant_id,
-                        headers={"retry-after": "5"},
-                    )
-            else:
-                await recorded()
-            chat = chats[-1] if chats else None
-        origin, granted = found.origin, found.granted
-        now = clock()
-        # A sender from another organisation is not one of the workspace's own
-        # people: the server must not apply a member's permissions to them.
-        if origin is not None and (origin.sender_foreign or FOREIGN_HOME_CLAIM in claims):
-            origin = None
-        watch: WatchRow | None = None
-        if binding.watch_id is not None:
-            # A poll's credential is for its watch alone; a gone or handed-over watch
-            # names no tool to allow, so it reaches nothing.
-            watch = await _watch_poll(
-                sessionmaker,
-                binding,
-                tenant_id=tenant_id,
-                account_id=account_id,
-                agent_id=agent_id,
-                server=server,
-                public_url=public_url,
-            )
-            if watch is None or request.method != "POST":
-                return _refused(
-                    403,
-                    "watch_poll_refused",
-                    server=server,
-                    tenant_id=tenant_id,
-                    sessions=sessionmaker,
-                )
-        message: object = None
-        if watch is not None or (server.requester_meta and request.method == "POST"):
-            if unreadable:
-                return _refused(
-                    400, "bad_body", server=server, tenant_id=tenant_id, sessions=sessionmaker
-                )
-            message = parsed
-        if watch is not None and not _is_poll_message(message, str(watch.source_state.get("tool"))):
+        source = AuthenticatedSource(
+            tenant_id,
+            account_id,
+            agent_id,
+            binding,
+            platform,
+            workspace,
+            person if isinstance(person, str) else None,
+            FOREIGN_HOME_CLAIM in claims,
+            lambda: (
+                parse_hold_claim(claims[HOLD_CLAIM]).channel_id if HOLD_CLAIM in claims else None
+            ),
+        )
+        tool_list = request.method == "POST" and _requests_tool_list(parsed)
+        reads = _relay_reads(source, sessionmaker, clock, turn_wait, server, public_url, parsed)
+        who = await verify(
+            source,
+            reads,
+            server,
+            public_url=public_url,
+            post=request.method == "POST",
+            listing=listing,
+            unreadable=unreadable,
+        )
+        if isinstance(who, Pending):
+            return _turn_not_bound(server, tenant_id)
+        if isinstance(who, Refused):
             return _refused(
-                403,
-                "watch_poll_tool_refused",
+                400 if who.reason == "bad_body" else 403,
+                who.reason,
                 server=server,
                 tenant_id=tenant_id,
                 sessions=sessionmaker,
             )
+        if isinstance(who, (MissingStart, Revoked, ReadFailed)):
+            raise AssertionError("execution checks unavailable")
+        if platform == "discord" and not _is_handshake(parsed) and _might_have_room(source, who):
+            async with sessionmaker() as session:
+                room_pending = False
+
+                async def lookup_room() -> str | None | Pending:
+                    room = await _credential_room(session, source, who, now=clock())
+                    if isinstance(room, Pending):
+                        # The wait never sleeps while holding a database connection.
+                        await session.commit()
+                    return room
+
+                async def room_for_rule() -> str | None:
+                    nonlocal room_pending
+                    if server.auth == "bearer" and tool_list and binding.session_key is not None:
+                        room, _ = await _await_lookup(
+                            lookup_room,
+                            turn_wait,
+                            pending=lambda value: isinstance(value, Pending),
+                            unavailable=Pending("turn"),
+                        )
+                    else:
+                        room = await lookup_room()
+                    room_pending = tool_list and isinstance(room, Pending)
+                    return "" if isinstance(room, Pending) else room
+
+                closed = await identity_servers_closed(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    room=room_for_rule,
+                )
+            if room_pending:
+                return _turn_not_bound(server, tenant_id)
+            if closed and (reply := _closed_reply(request.method, parsed, server.name)) is not None:
+                return reply
+        origin, now, held = turn_of(who), who.now, who.held
         headers = {
             name: value
             for name in _REQUEST_HEADERS
@@ -1037,297 +882,42 @@ def build_identity_relay_route(
             headers["authorization"] = f"Bearer {bearer.get_secret_value()}"
         else:
             assert tokens is not None
-            place = origin_turn_place(origin) if origin is not None else None
-            signed_for = person if isinstance(person, str) else None
-            room = (
-                await turn_room(sessionmaker, origin, person=signed_for, now=now)
-                if origin is not None and origin.platform_channel_id
-                else None
-            )
-            routine_id: str | None = None
-            signed_routine: RoutineRow | None = None
-            signed_step: BoundStep | None = None
-            if (
-                server.routine_claims
-                and origin is None
-                and binding.routine_id is not None
-                and binding.session_key is None
-                and FOREIGN_HOME_CLAIM not in claims
-            ):
-                # Only a run the routine check passes, in a fire still running, still
-                # posting where it did when the run started, and only for that room: the
-                # channel comes from the routine's own row, never from the request. A
-                # credential minted before runs kept their destination or their fire
-                # names neither, so it signs no routine claim.
-                routine = await _routine_run(
-                    sessionmaker, binding, tenant_id=tenant_id, agent_id=agent_id, live=True
-                )
-                if routine is not None and routine_destination_key(routine) != binding.destination:
-                    routine = None
-                destination = (
-                    await routine_room(
-                        sessionmaker,
-                        tenant_id=tenant_id,
-                        platform=platform,
-                        destination=routine_conversation(routine),
-                        person=signed_for,
-                        now=now,
-                    )
-                    if routine is not None
-                    else None
-                )
-                if destination is not None:
-                    routine_id, signed_routine = str(binding.routine_id), routine
-                    place, room = (
-                        TurnPlace(channel_id=destination[0], message_id=None),
-                        destination[1],
-                    )
-            elif (
-                server.routine_claims
-                and server.dm_routine_claims
-                and origin is not None
-                and granted
-                and binding.session_key is not None
-                and binding.dm_channel is not None
-                and isinstance(person, str)
-                and person
-                and (
-                    dm_routine := await _dm_routine_run(
-                        sessionmaker,
-                        binding,
-                        origin,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        person=person,
-                        now=now,
-                    )
-                )
-                is not None
-            ):
-                # A routine posting to its owner's DM, in a live fire: the owner, their DM
-                # (opened by the fire, never the origin's) and room `dm`. Any check failing
-                # leaves the call as it is without the setting.
-                routine_id, signed_routine = str(binding.routine_id), dm_routine
-                place, room = TurnPlace(channel_id=binding.dm_channel, message_id=None), "dm"
-            elif (
-                server.routine_claims
-                and origin is None
-                and binding.workflow_run_id is not None
-                and FOREIGN_HOME_CLAIM not in claims
-                and (step := await _workflow_step_run(sessionmaker, binding, tenant_id=tenant_id))
-                is not None
-            ):
-                # An agent step signs its workflow for the room its `at` names now, read from
-                # the run, or for a private step its run-as person's DM the lane opened.
-                destination = await routine_room(
-                    sessionmaker,
-                    tenant_id=tenant_id,
-                    platform=platform,
-                    destination=routine_conversation(step.subject),
-                    person=signed_for,
-                    now=now,
-                )
-                if destination is not None:
-                    signed_step = step
-                    place, room = (
-                        TurnPlace(channel_id=destination[0], message_id=None),
-                        destination[1],
-                    )
-                elif (
-                    step.at is None
-                    and server.dm_routine_claims
-                    and binding.dm_channel is not None
-                    and person == binding.owner
-                ):
-                    signed_step = step
-                    place, room = TurnPlace(channel_id=binding.dm_channel, message_id=None), "dm"
-            wake: WakeReason | None = None
-            if (
-                server.wake_claims
-                and routine_id is None
-                and signed_step is None
-                and origin is not None
-                and granted
-                and isinstance(person, str)
-                and person
-            ):
-                # Only the turn holding this credential's own grant. A person's live turn
-                # keeps everything it signs; a continuation signs its thread as a routine
-                # posting there would; a watch report to its owner's DM signs that DM as a
-                # DM routine does. Anything else signs what it signs without the setting.
-                if _live_person_turn(origin, now=now):
-                    wake = "turn"
-                elif (
-                    server.dm_routine_claims
-                    and binding.dm_channel is not None
-                    and await _dm_wake(
-                        sessionmaker, binding, origin, tenant_id=tenant_id,
-                        account_id=account_id, person=person, platform=platform, now=now,
-                    )
-                ):  # fmt: skip
-                    wake, room = "watch_report", "dm"
-                    place = TurnPlace(channel_id=binding.dm_channel, message_id=None)
-                elif (
-                    running := await _thread_wake(
-                        sessionmaker,
-                        origin,
-                        tenant_id=tenant_id,
-                        account_id=account_id,
-                        person=person,
-                        platform=platform,
-                        now=now,
-                    )
-                ) is not None:
-                    wake, channel, room = running
-                    place = TurnPlace(channel_id=channel, message_id=None)
-            # An agent-chat turn its signed-in person drives, on a session with no channel
-            # stamp: that person and `chat: agent`, no place. The same driver record the
-            # stamp below reads; a key-driven turn or an unrecorded one signs nobody.
-            chatting = (
-                server.agent_chat_claims
-                and chat is not None
-                and origin is None
-                and room is None
-                and routine_id is None
-                and signed_step is None
-                and wake is None
-                and platform in REQUESTER_PLATFORMS
-                and FOREIGN_HOME_CLAIM not in claims
-                and isinstance(person, str)
-                and bool(person)
-                and workspace is not None
-                and await driver_signed_in(sessionmaker, managed_session_id=chat, unplaced=True)
-            )
-            identity = caller_claims(
-                issuer=server.issuer,
-                audience=server.audience,
-                agent_id=str(agent_id),
-                platform=platform,
-                workspace_id=workspace,
-                platform_user_id=person if isinstance(person, str) else None,
-                agent_name=origin.responder_name if origin is not None else binding.agent_name,
-                place=place,
-                room=room,
-                routine=routine_id,
-                wake=wake,
-                agent_chat=chatting,
-                # What a server's approval of this routine is bound to, from the row just
-                # checked; none for a routine that is paused, so no approval counts there.
-                rev=(
-                    routine_revision(
-                        signed_routine, workspace=f"{platform}:{workspace}" if workspace else None
-                    )
-                    if signed_routine is not None and signed_routine.enabled
-                    else None
-                ),
-                routine_name=signed_routine.name if signed_routine is not None else None,
-                **(_workflow_claims(signed_step, platform, workspace) if signed_step else {}),
-                # A channel or thread routine's owner (a step's run-as person), for what
-                # the run makes for them.
-                routine_owner=owned.created_by_user_id
-                if (owned := signed_routine or (signed_step.subject if signed_step else None))
-                and room != "dm"
-                else None,
-            )
-            headers["authorization"] = f"Bearer {tokens.token(identity, now=now)}"
+            try:
+                signed = tokens.token(plain_claims(who, server), now=now)
+            except ReservedAudience:
+                return _refused(503, "receiver_not_ready", server=server)
+            headers["authorization"] = f"Bearer {signed}"
         if request.method in ("GET", "DELETE"):
-            # Neither carries a message; a body on one is dropped, not forwarded.
             body = b""
         if server.requester_meta and request.method == "POST":
-            # A turn a person started names that person. An unattended run names who
-            # it acts for, as kind "routine": a routine's owner and delivery place, a
-            # watch poll's owner and report place, or the person and place of a wake
-            # (watch, timer, continuation). An agent-chat session names the person
-            # signed in to the hub who drives it, as kind "agent_chat" with no place, on a
-            # server that opted in. A foreign sender, or a session whose calling turn is
-            # unknown (`_session_turn`), matches none and carries no requester fields.
-            named: str | None = None
-            conversation: dict[str, str | None] | None = None
-            kind: RequesterKind | None = None
-            if (
-                origin is not None
-                and platform in REQUESTER_PLATFORMS
-                and isinstance(person, str)
-                and person
-            ):
-                kind = "person" if origin.human_invocation is True else "routine"
-                named = person
-                conversation = requester_conversation(origin, unattended=kind == "routine")
-            elif (
-                binding.routine_id is not None
-                and binding.session_key is None
-                and platform in REQUESTER_PLATFORMS
-                and FOREIGN_HOME_CLAIM not in claims
-            ):
-                routine = await _routine_run(
-                    sessionmaker, binding, tenant_id=tenant_id, agent_id=agent_id
-                )
-                if routine is not None:
-                    named, conversation, kind = (
-                        routine.created_by_user_id,
-                        routine_conversation(routine),
-                        "routine",
-                    )
-            elif (
-                binding.workflow_run_id is not None
-                and platform in REQUESTER_PLATFORMS
-                and FOREIGN_HOME_CLAIM not in claims
-                and (step := await _workflow_step_run(sessionmaker, binding, tenant_id=tenant_id))
-                is not None
-            ):
-                named, conversation, kind = (
-                    step.subject.created_by_user_id,
-                    routine_conversation(step.subject)
-                    or (dict(UNOPENED_DM_PLACE) if binding.dm_channel else None),
-                    "routine",
-                )
-            elif (
-                watch is not None
-                and platform in REQUESTER_PLATFORMS
-                and FOREIGN_HOME_CLAIM not in claims
-            ):
-                named, conversation, kind = (
-                    watch.owner_external_id,
-                    watch_conversation(watch),
-                    "routine",
-                )
-            elif (
-                binding.agent_chat is not None
-                and server.agent_chat_requester
-                and platform in REQUESTER_PLATFORMS
-                and FOREIGN_HOME_CLAIM not in claims
-                and isinstance(person, str)
-                and person
-                and await driver_signed_in(sessionmaker, managed_session_id=binding.agent_chat)
-            ):
-                # The credential's own account's platform user, read live by the
-                # verifier; the request body cannot set it (`stamp_parsed`).
-                named, kind = person, "agent_chat"
+            stamp = await requester(who, server, sessions=sessionmaker, tool=called_tool(parsed))
             wake_url: str | None = None
-            # Only a person's call that names them and their place gets a link.
-            if (
-                kind == "person"
-                and origin is not None
-                and named is not None
-                and conversation
-                and called_tool(message) in server.wake_tools
-            ):
+            if stamp.wake_origin is not None:
+                assert stamp.person is not None
                 wake_url = await _wake_link(
                     sessionmaker,
-                    origin,
+                    stamp.wake_origin,
                     tenant_id=tenant_id,
                     account_id=account_id,
-                    person=named,
+                    person=stamp.person,
                     server=server.name,
                     now=now,
                 )
             try:
                 body = stamp_parsed(
-                    message, person=named, conversation=conversation, kind=kind, wake_url=wake_url
+                    parsed,
+                    person=stamp.person,
+                    conversation=stamp.conversation,
+                    kind=stamp.kind,
+                    wake_url=wake_url,
                 )
             except RequesterBodyError:
                 return _refused(
-                    400, "bad_body", server=server, tenant_id=tenant_id, sessions=sessionmaker
+                    400,
+                    "bad_body",
+                    server=server,
+                    tenant_id=tenant_id,
+                    sessions=sessionmaker,
                 )
         http = clients[server.name]
         upstream = http.build_request(

@@ -11,14 +11,14 @@ import functools
 import uuid
 from typing import Any, cast
 
-from daimon.adapters.slack.mrkdwn import escape_mrkdwn
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import ChannelReaders, ChannelWriters
 from daimon.core.authz import build_subject, origin_ids
 from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
-from daimon.core.channel_rules import ChannelRuleRefused, set_channel_rule
+from daimon.core.channel_rules import ChannelRuleRefused, rule_failure_message, set_channel_rule
 from daimon.core.errors import DaimonError
 from daimon.core.panel_audit import record_panel_write
+from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.identity import get_or_create_platform_principal
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -94,9 +94,9 @@ async def change_rule(
         )
     except ChannelRuleRefused as exc:
         await audit(outcome="denied", reason=f"rule:{exc.reason}")
-        return f"{exc} Nothing changed.", True
+        return rule_failure_message(exc, unchanged="Nothing changed."), True
     except DaimonError as exc:  # a copy that can't be made
         await audit(outcome="error", reason="failed")
-        return f"{exc} Nothing changed.", True
+        return rule_failure_message(exc, unchanged="Nothing changed."), True
     await audit(outcome="allowed", reason="completed")
     return f"<#{channel}>: " + "\n\n".join(escape_mrkdwn(note) for note in change.notes), False

@@ -619,12 +619,16 @@ async def _create_from_a_panel(name: str, _sessions: async_sessionmaker[AsyncSes
         public_url=None,
         creator_account_id=None,
         taken_message="taken",
+        door_names=frozenset(),
     )
 
 
 async def _create_from_the_web(name: str, sessions: async_sessionmaker[AsyncSession]) -> None:
     deps = AgentEditDeps(
-        client=build_fake_anthropic(_listing().dispatch), session_factory=sessions, public_url=None
+        door_names=frozenset(),
+        client=build_fake_anthropic(_listing().dispatch),
+        session_factory=sessions,
+        public_url=None,
     )
     actor = AgentActor(
         tenant_id=TENANT_ID,
@@ -777,11 +781,14 @@ _DEFAULTS = (
     "(test_ensure_reader_variant_never_adopts_an_agent_that_is_not_its_own)."
 )
 _SAME_NAME = "It writes the agent under the name it already has."
+_EVAL_ITEM = "An eval item's agent in the eval tenant, named `eval-<item id>`, never a reader's."
 # The callers that name an agent without the check, each with its reason.
 _UNCHECKED: dict[str, str] = {
     "daimon.core.reader_agent.ensure_reader_variant": "It makes the reader, under its name.",
     "daimon.core.agent_convert.convert_agent_to_daimon": _SAME_NAME,
     "daimon.core.agent_convert.convert_agent_to_anthropic": _SAME_NAME,
+    "daimon.core.skill_sync.selfhosted.SelfHostedSkillSync.pin": _SAME_NAME,
+    "daimon.core.agent_fork._copy_managed_agent": "`copy_agent`, its one caller, checks first.",
     "daimon.core.agent_rename._move_back": "An undo gives the agent back its old name.",
     "daimon.core.defaults._reconcile._reconcile_core": _DEFAULTS,
     "daimon.core.defaults._reconcile._reconcile_owned": _DEFAULTS,
@@ -804,6 +811,8 @@ _UNCHECKED: dict[str, str] = {
     "daimon.adapters.cli.commands.openai.openai_init_command": _OPERATOR,
     "daimon.adapters.cli.commands.openai.openai_smoke_command": _OPERATOR,
     "daimon.adapters.cli.commands.selfhosted.initialize": _OPERATOR,
+    "daimon.core.evals.runner.turns.EvalTurns._opened": _EVAL_ITEM,
+    "daimon.core.evals.runner.turns.EvalTurns._own": _EVAL_ITEM,
 }
 # Text a module needs to matter here; the rest are not parsed. A check reached
 # only through a module without any of these is missed, which fails closed.

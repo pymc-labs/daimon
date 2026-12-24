@@ -38,12 +38,10 @@ from daimon.core.agent_view import (
     AgentViewDeps,
     AgentViewer,
     Backend,
-    HelperDoc,
     McpServer,
     ModelChoice,
     PlaceDoc,
     config_of,
-    fetch_tenant_agent,
     load_agent_facts,
     redact_config,
     sees_details,
@@ -60,11 +58,12 @@ from daimon.core.channel_backend import (
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
+from daimon.core.features.model_input import builtin_enabled, with_builtin
 from daimon.core.model_presets import ModelConfig
 from daimon.core.models_catalog import is_priced_claude_model, list_model_choices
 from daimon.core.permissions import SEALED_REFUSAL, WEB_PLACE_ID
 from daimon.core.stores import agent_drafts as drafts_store
-from daimon.core.stores import agent_helpers, agent_tool_rules
+from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.stores.domain import (
     AgentBackendRevision,
@@ -75,6 +74,7 @@ from daimon.core.turn.notices import provider_name
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Effort
+from mux.profiles import open_models
 from pydantic import BaseModel, ConfigDict, Field
 
 log = structlog.get_logger(__name__)
@@ -95,7 +95,6 @@ EFFECT_FIELDS: dict[str, tuple[Axis, tuple[str, ...]]] = {
     "purpose": ("route", ()),
     "avatar": ("route", ()),
     "place": ("route", ()),
-    "helper": ("route", ()),
 }
 
 
@@ -289,14 +288,6 @@ def diff_config(a: AgentConfigDoc, b: AgentConfigDoc) -> list[Change]:
     for place_id, place in places_a.items():
         if place_id not in places_b:
             add(f"place:{place_id}", "places", _place_label(place), "remove")
-    helpers_a = {helper.id: helper for helper in a.helpers or []}
-    helpers_b = {helper.id: helper for helper in b.helpers or []}
-    for helper_id, helper in helpers_b.items():
-        if helper_id not in helpers_a:
-            add(f"helper:{helper_id}", "helpers", f"{helper.name} helper", "add")
-    for helper_id, helper in helpers_a.items():
-        if helper_id not in helpers_b:
-            add(f"helper:{helper_id}", "helpers", f"{helper.name} helper", "remove")
     return out
 
 
@@ -304,8 +295,16 @@ def diff_config(a: AgentConfigDoc, b: AgentConfigDoc) -> list[Change]:
 _CLAUDE_TOP_EFFORTS = ("xhigh", "max")
 
 
-def unsupported(changes: list[Change], *, a: AgentConfigDoc, b: AgentConfigDoc) -> str | None:
-    """Why these changes cannot be applied from the web yet, or None. Pure."""
+def unsupported(
+    changes: list[Change],
+    *,
+    a: AgentConfigDoc,
+    b: AgentConfigDoc,
+    offered: tuple[Effort, ...] | None = None,
+) -> str | None:
+    """Why these changes cannot be applied from the web yet, or None. Pure.
+
+    `offered` is the efforts the target model takes; None reads its provider's."""
     for change in changes:
         head = change.key.split(":", 1)[0]
         if head in ("name", "avatar") or change.key.endswith("/auth"):
@@ -314,7 +313,7 @@ def unsupported(changes: list[Change], *, a: AgentConfigDoc, b: AgentConfigDoc) 
         if b.model.speed != "standard":
             return "Fast isn't available for this model. Nothing was saved."
         effort = b.model.effort
-        offered = provider_efforts(b.model.backend)
+        offered = provider_efforts(b.model.backend) if offered is None else offered
         # An effort carried over unchanged is dropped where the model has none.
         chosen = effort is not None and effort != a.model.effort
         if chosen and effort not in (*offered, *_CLAUDE_TOP_EFFORTS):
@@ -322,13 +321,15 @@ def unsupported(changes: list[Change], *, a: AgentConfigDoc, b: AgentConfigDoc) 
     return None
 
 
-def _stated_effort(a: AgentConfigDoc, b: AgentConfigDoc) -> Effort | None:
+def _stated_effort(
+    a: AgentConfigDoc, b: AgentConfigDoc, offered: tuple[Effort, ...] | None = None
+) -> Effort | None:
     """The effort ``b`` states on its provider, or None when it leaves the agent's own. Pure.
 
     Claude's top levels, carried over on a switch, map to the provider's highest.
     """
     effort = b.model.effort
-    offered = provider_efforts(b.model.backend)
+    offered = provider_efforts(b.model.backend) if offered is None else offered
     if effort is None or not offered:
         return None
     if effort in _CLAUDE_TOP_EFFORTS:
@@ -363,8 +364,8 @@ def _tools_for(agent: BetaManagedAgentsAgent, target: AgentConfigDoc) -> list[To
     for key in sorted(servers - named):
         tools.append({"type": "mcp_toolset", "mcp_server_name": key})
     for builtin in target.tools:
-        if agent_editing.builtin_enabled(tools, builtin.name) != builtin.enabled:
-            tools = agent_editing.with_builtin(tools, builtin.name, builtin.enabled)
+        if builtin_enabled(tools, builtin.name) != builtin.enabled:
+            tools = with_builtin(tools, builtin.name, builtin.enabled)
     return tools
 
 
@@ -438,13 +439,6 @@ def revert_target(current: AgentConfigDoc, old: AgentConfigDoc) -> AgentConfigDo
     )
 
 
-def keep_helpers(base: AgentConfigDoc, target: AgentConfigDoc) -> AgentConfigDoc:
-    """``target`` with ``base``'s helpers where it lists none (None: unread, not emptied). Pure."""
-    if target.helpers is None:
-        return target.model_copy(update={"helpers": base.helpers})
-    return target
-
-
 def with_hidden_places(
     base: AgentConfigDoc, target: AgentConfigDoc, *, is_admin: bool
 ) -> AgentConfigDoc:
@@ -467,7 +461,7 @@ def keep_unseen(
 ) -> AgentConfigDoc:
     """``config`` with what its author could not see taken from ``base``. Pure.
 
-    Without details the prompt, the MCP servers, the places and the helpers come back redacted, so a
+    Without details the prompt, the MCP servers and the places come back redacted, so a
     round trip carries nothing of them; reading that as an edit would erase the prompt
     and the servers' URLs. Confidential places are kept for a non-admin as in
     `with_hidden_places`.
@@ -478,10 +472,9 @@ def keep_unseen(
                 "system": base.system,
                 "mcp_servers": base.mcp_servers,
                 "places": base.places,
-                "helpers": base.helpers,
             }
         )
-    return keep_helpers(base, with_hidden_places(base, config, is_admin=is_admin))
+    return with_hidden_places(base, config, is_admin=is_admin)
 
 
 def confidential_place_ids(configs: Iterable[AgentConfigDoc]) -> set[str]:
@@ -522,7 +515,6 @@ def _state_hash(
     places: Iterable[PlaceDoc],
     rules: Iterable[tuple[str, str, str]],
     model: ModelChoice,
-    helpers: Iterable[HelperDoc],
 ) -> str:
     return hashlib.sha256(
         json.dumps(
@@ -530,7 +522,6 @@ def _state_hash(
                 sorted((place.id, bool(place.default)) for place in places),
                 sorted(rules),
                 _provider_state(model),
-                sorted(helper.id for helper in helpers),
             ]
         ).encode()
     ).hexdigest()
@@ -538,7 +529,7 @@ def _state_hash(
 
 def db_state(config: AgentConfigDoc) -> str:
     """A fingerprint of what the config keeps outside the provider's agent: its places, its
-    tool rules, its model provider and its helpers. They change without a new provider
+    tool rules and its model provider. They change without a new provider
     version. Pure."""
     rules = (
         (server.key, tool.name, tool.rule)
@@ -546,13 +537,13 @@ def db_state(config: AgentConfigDoc) -> str:
         for tool in server.tools
         if tool.rule != "allow"
     )
-    return _state_hash(config.places or [], rules, config.model, config.helpers or [])
+    return _state_hash(config.places or [], rules, config.model)
 
 
 def stored_db_state(base: AgentConfigDoc, facts: AgentFacts) -> str:
-    """`db_state` of ``base``'s tools, places and helpers as they are stored now.
+    """`db_state` of ``base``'s tools and places as they are stored now.
 
-    Read from the stored places, rules and helpers, never a server's live tool listing, so an
+    Read from the stored places and rules, never a server's live tool listing, so an
     unreachable server cannot make a draft stale. Pure.
     """
     stored = {
@@ -566,7 +557,7 @@ def stored_db_state(base: AgentConfigDoc, facts: AgentFacts) -> str:
         for tool in server.tools
         if (stored_rule := stored.get((server.key, tool.name), "allow")) != "allow"
     )
-    return _state_hash(facts.places, rules, config_of(facts).model, facts.helpers)
+    return _state_hash(facts.places, rules, config_of(facts).model)
 
 
 def place_edits(places: list[PlaceDoc] | None) -> list[PlaceEdit]:
@@ -760,10 +751,10 @@ async def _require_in_catalog(
         return
     if backends is None or not backends.enabled:
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
-    tenant = await backends.tenant_policy(agent.tenant_id)
-    if not backend_is_enabled(model.provider, tenant.enabled_backends):
+    offer = await backends.model_offer(agent.tenant_id)
+    if not backend_is_enabled(model.provider, offer.policy.enabled_backends):
         raise AgentBackendRefused("backend_not_allowed", provider=model.provider)
-    choices = list_model_choices(tenant=tenant, default=None, agent_id=agent.agent_id)
+    choices = list_model_choices(offer=offer, default=None)
     if not any(choice.model == model for choice in choices):
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
 
@@ -875,8 +866,7 @@ def _stale(agent: BetaManagedAgentsAgent) -> AgentEditError:
 
 def _moved() -> AgentEditError:
     return AgentEditError(
-        "This agent's model, helpers, where it answers or its tool rules changed since your "
-        "draft began",
+        "This agent's model, where it answers or its tool rules changed since your draft began",
         kind="stale",
     )
 
@@ -1032,28 +1022,15 @@ async def _check_added_skills(
         raise AgentEditError("That skill isn't available here.", kind="invalid")
 
 
-async def _check_added_helpers(
-    deps: AgentChangeDeps,
-    *,
-    actor: AgentActor,
-    agent: BetaManagedAgentsAgent,
-    base: AgentConfigDoc,
-    target: AgentConfigDoc,
-) -> None:
-    """Refuse a helper that is the agent itself or not a live agent of the actor's workspace.
-
-    Only added helpers are checked: one already listed that has since been archived can
-    still be taken off. Every agent of the workspace is one the actor may add, as in the
-    web roster; there is no narrower per-viewer list.
-    """
-    known = {helper.id for helper in base.helpers or []}
-    for helper in target.helpers or []:
-        if helper.id in known:
-            continue
-        found = await fetch_tenant_agent(
-            deps.view, tenant_id=actor.tenant_id, ma_agent_id=helper.id
-        )
-        agent_editing.check_helper(agent.id, helper.id, live=found is not None)
+async def _model_efforts(
+    deps: AgentChangeDeps, actor: AgentActor, target: AgentConfigDoc
+) -> tuple[Effort, ...] | None:
+    """The efforts the target's model takes where its catalog entry decides (a self-hosted
+    model's); None where the provider's own list does."""
+    backend = target.model.backend
+    if deps.backends is None or not deps.backends.enabled or not open_models(backend):
+        return None
+    return await deps.backends.efforts(actor.tenant_id, backend, target.model.id)
 
 
 async def _write(
@@ -1066,18 +1043,18 @@ async def _write(
     note: str | None,
     provider_revision: int,
 ) -> BetaManagedAgentsAgent:
-    target = keep_helpers(base, with_hidden_places(base, target, is_admin=actor.subject.is_admin))
+    target = with_hidden_places(base, target, is_admin=actor.subject.is_admin)
     changes = diff_config(base, target)
     if not changes:
         raise AgentEditError("Nothing to apply", kind="conflict")
-    refusal = unsupported(changes, a=base, b=target)
+    offered = await _model_efforts(deps, actor, target)
+    refusal = unsupported(changes, a=base, b=target, offered=offered)
     if refusal is not None:
         raise AgentEditError(refusal, kind="invalid")
     rules = rule_changes(changes)
     if rules and not actor.subject.is_admin:
         raise AgentEditError("Only an admin can change tool rules.", kind="forbidden")
     await _check_added_skills(deps, actor=actor, base=base, target=target)
-    await _check_added_helpers(deps, actor=actor, agent=agent, base=base, target=target)
     patch = patch_for(agent, changes, target)
     before, after = place_edits(base.places), place_edits(target.places)
     # Checked before the first write; a rule or a missing right stops the whole change.
@@ -1095,7 +1072,7 @@ async def _write(
             model_id=target.model.id,
             expected_revision=provider_revision,
             # Only an effort the draft changed is the person's; the rest stays the agent's.
-            effort=_stated_effort(base, target),
+            effort=_stated_effort(base, target, offered),
         )
         if provider_moved(base, target)
         else None
@@ -1127,13 +1104,6 @@ async def _write(
                 rule=rule,
                 set_by=str(actor.account_id),
                 actor=actor.subject,
-            )
-        if any(change.key.startswith("helper:") for change in changes):
-            await agent_helpers.set_helpers(
-                session,
-                tenant_id=actor.tenant_id,
-                agent_id=agent.id,
-                helper_ids=[helper.id for helper in target.helpers or []],
             )
         await drafts_store.record_version(
             session,

@@ -220,6 +220,13 @@ async def test_an_own_agent_that_cant_be_found_reads_and_lists_nothing(
             message_id="1700000000001",
             read_policy=gone,
         )
+    rules_only = TenantAccessPolicy(agent_rules={"local": AgentRule(runs_in=(ROOM,))})
+    async with committing_sessionmaker.begin() as session:
+        await set_access_policy(session, tenant_id=world.tenant_id, policy=rules_only)
+    gone_with_rules_only = await load_read_policy(runtime, key, origin_context_id=None)
+    assert not gone_with_rules_only.allows(OTHER)
+    assert not gone_with_rules_only.lists(ROOM)
+    assert gone_with_rules_only.withholds_hits
     shared = await load_read_policy(
         runtime, world.auth(executing="agent_shared"), origin_context_id=None
     )

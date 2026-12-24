@@ -156,19 +156,36 @@ class GatewayLease:
 
     async def confirm_after_reconnect(self, candidate: AsyncConnection) -> bool:
         """Retake the lock on a replacement owner connection; False if it moved on."""
+        acquired = (
+            await candidate.execute(
+                text("""UPDATE discord_gateway_lease
+                     SET acquired_at = GREATEST(
+                         clock_timestamp(), acquired_at + interval '1 microsecond'
+                     )
+                     WHERE id = 1 AND holder_owner_key = :owner AND released_at IS NULL
+                     RETURNING acquired_at"""),
+                {"owner": self.owner_key},
+            )
+        ).scalar_one_or_none()
+        # A visible pair of locks must never validate against the predecessor's acquisition.
+        await candidate.commit()
+        if acquired is None:
+            return False
         if not await candidate.scalar(
             text("SELECT pg_try_advisory_lock(:key)"), {"key": self._lock_key}
         ):
             await candidate.commit()
             return False
-        row = (
-            await candidate.execute(
-                text("""SELECT holder_owner_key, released_at IS NULL
-                     FROM discord_gateway_lease WHERE id = 1""")
-            )
-        ).first()
+        confirmed = await candidate.scalar(
+            text("""SELECT EXISTS (
+                     SELECT 1 FROM discord_gateway_lease
+                     WHERE id = 1 AND holder_owner_key = :owner
+                       AND released_at IS NULL AND acquired_at = :acquired
+                 )"""),
+            {"owner": self.owner_key, "acquired": acquired},
+        )
         await candidate.commit()
-        return row is not None and row[0] == self.owner_key and bool(row[1])
+        return bool(confirmed)
 
     async def release(self) -> None:
         """Hand the lease over after a clean close: record it, then unlock."""

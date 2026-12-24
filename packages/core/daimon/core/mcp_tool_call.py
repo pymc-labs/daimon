@@ -24,7 +24,7 @@ import asyncio
 import ipaddress
 import json
 import socket
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Final, Literal, cast
@@ -77,12 +77,16 @@ Resolver = Callable[[str, int], Awaitable[str]]
 
 class McpCallError(Exception):
     """A poll's MCP request failed. `kind` is the only detail ever kept, plus the HTTP status of
-    a `refused` answer, so a caller can tell a sign-in refusal from an outage."""
+    a `refused` answer, so a caller can tell a sign-in refusal from an outage, and a tool
+    error's own text, which only a call to Daimon's own server shows."""
 
-    def __init__(self, kind: CallFailure, *, status: int | None = None) -> None:
+    def __init__(
+        self, kind: CallFailure, *, status: int | None = None, text: str | None = None
+    ) -> None:
         super().__init__(kind)
         self.kind: CallFailure = kind
         self.status = status
+        self.text = text
 
 
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
@@ -203,24 +207,37 @@ def strict_json(text: str) -> JsonValue:
         raise McpCallError("protocol") from None
 
 
-def _sse_messages(text: str) -> list[JsonValue]:
-    """Each event's `data:` lines, joined as the SSE format says, parsed as JSON.
-
-    At most `MAX_SSE_MESSAGES` events: a stream of tiny events is refused, not parsed.
-    """
-    messages: list[JsonValue] = []
+def sse_data(lines: Iterable[str]) -> Iterator[str]:
+    """Join each event's data lines without treating a partial frame as complete."""
     data: list[str] = []
-    for line in [*text.splitlines(), ""]:
-        if line == "":
-            if data:
-                if len(messages) == MAX_SSE_MESSAGES:
-                    raise McpCallError("too_large")
-                messages.append(strict_json("\n".join(data)))
-                data = []
+    for line in lines:
+        if not line and data:
+            yield "\n".join(data)
+            data = []
         elif line.startswith("data:"):
-            value = line[5:]
-            data.append(value[1:] if value.startswith(" ") else value)
+            data.append(line[5:].removeprefix(" "))
+
+
+def _sse_messages(text: str) -> list[JsonValue]:
+    """Parse bounded events; ordinary MCP clients also accept a final unterminated event."""
+    messages: list[JsonValue] = []
+    for data in sse_data([*text.splitlines(), ""]):
+        if len(messages) == MAX_SSE_MESSAGES:
+            raise McpCallError("too_large")
+        messages.append(strict_json(data))
     return messages
+
+
+async def read_bounded_response(response: httpx.Response, *, limit: int) -> bytes:
+    """Refuse encoded replies before httpx can inflate them beyond the size limit."""
+    if response.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
+        raise McpCallError("protocol")
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(body) + len(chunk) > limit:
+            raise McpCallError("too_large")
+        body.extend(chunk)
+    return bytes(body)
 
 
 class McpToolSession:
@@ -266,18 +283,8 @@ class McpToolSession:
         try:
             if 300 <= response.status_code < 400:
                 raise McpCallError("redirect")
-            # httpx decodes gzip, deflate, br and zstd whatever Accept-Encoding asked for,
-            # in memory and before the cap sees a byte: refuse any encoding unread.
-            if response.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
-                raise McpCallError("protocol")
-            chunks: list[bytes] = []
-            size = 0
             try:
-                async for chunk in response.aiter_bytes():
-                    size += len(chunk)
-                    if size > self._max_bytes:
-                        raise McpCallError("too_large")
-                    chunks.append(chunk)
+                content = await read_bounded_response(response, limit=self._max_bytes)
             except httpx.TimeoutException:
                 raise McpCallError("timeout") from None
             except httpx.HTTPError:
@@ -290,7 +297,7 @@ class McpToolSession:
             return (
                 response.status_code,
                 response.headers.get("content-type", ""),
-                b"".join(chunks),
+                content,
             )
         finally:
             await response.aclose()
@@ -375,11 +382,14 @@ class McpToolSession:
     async def call_tool(self, name: str, arguments: Mapping[str, JsonValue]) -> JsonValue:
         """The tool's result: `structuredContent`, else its one text item (JSON when it parses).
 
-        `isError` raises `McpCallError("tool_error")`; the error text is dropped.
+        `isError` raises `McpCallError("tool_error")` with its first 500 characters of text.
         """
         result = await self.call_tool_result(name, arguments)
         if result.get("isError") is True:
-            raise McpCallError("tool_error")
+            content = result.get("content")
+            item = content[0] if isinstance(content, list) and content else None
+            text = item.get("text") if isinstance(item, dict) else None
+            raise McpCallError("tool_error", text=text[:500] if isinstance(text, str) else None)
         structured = result.get("structuredContent")
         if structured is not None:
             return structured

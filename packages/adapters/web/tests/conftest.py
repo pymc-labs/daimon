@@ -21,6 +21,7 @@ from daimon.adapters.web.turns import WebTurns
 from daimon.core.billing import BillingConfig
 from daimon.core.config import Settings, WebSettings
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.mcp_identity import IdentitySigner
 from daimon.testing.db import (  # noqa: F401
     db_clean,
     db_committing_engine,
@@ -95,6 +96,27 @@ def fake_discord(
                 return httpx.Response(200, json=[{"id": g, "name": n} for g, n in guilds])
         if fallback is not None:
             return fallback.handler(request)
+        return httpx.Response(404)
+
+    return FakeUpstream(handler)
+
+
+def fake_google(
+    *, sub: str, email: str | None, verified: bool = True, name: str = "Gus", hd: str | None = None
+) -> FakeUpstream:
+    """Google's token and userinfo endpoints, answering as the account `sub` (of the Google
+    Workspace `hd`)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            return httpx.Response(200, json={"access_token": "gtok"})
+        if request.url.path == "/v1/userinfo":
+            body: dict[str, object] = {"sub": sub, "name": name, "email_verified": verified}
+            if email is not None:
+                body["email"] = email
+            if hd is not None:
+                body["hd"] = hd
+            return httpx.Response(200, json=body)
         return httpx.Response(404)
 
     return FakeUpstream(handler)
@@ -181,7 +203,11 @@ def web_client() -> WebClientFactory:
                 turns=turns,
                 billing_config=billing_config,
                 stripe=stripe,
-                identity_key=identity_key,
+                identity_signer=IdentitySigner(
+                    identity_key, door_names=settings.mcp_identity.door_names
+                )
+                if identity_key is not None
+                else None,
                 **({"now": now} if now else {}),
             )
             async with httpx.AsyncClient(

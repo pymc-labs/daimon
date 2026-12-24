@@ -17,6 +17,7 @@ import structlog
 from anthropic import APIError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, SkillListResponse
 from daimon.core.anthropic_guard import anthropic_configured
+from daimon.core.db import allow_provider_lock_wait, allow_provider_transaction_idle
 from daimon.core.defaults.backfill_guidance import backfill_credential_guidance
 from daimon.core.defaults.loader import (
     load_agent_specs,
@@ -48,6 +49,7 @@ from daimon.core.defaults.sweep import (
     sweep_removed_skills,
 )
 from daimon.core.errors import DaimonError, DefaultsError
+from daimon.core.features.deployment import absent_skills
 from daimon.core.model_presets import model_choice_id
 from daimon.core.specs import AgentSpec, EnvironmentSpec
 from daimon.core.stores.agent_rename import list_tenants_with_selfhosted_agent
@@ -120,6 +122,13 @@ async def _channel_skill_ids(
     except SQLAlchemyError as err:
         _log.warning("defaults.channel_skills_read_failed", error=str(err))
         return None
+
+
+def _workspace_skills(skill_dirs: list[Path], tenant_id: uuid.UUID) -> list[Path]:
+    """The tree less the skills whose capability does not exist in the workspace
+    (`WORKSPACE_SKILLS`); no agent names one, a session gets it where it is On."""
+    absent = absent_skills(tenant_id)
+    return [d for d in skill_dirs if d.name not in absent]
 
 
 def _check_skill_references(agent_specs: list[AgentSpec], skill_names_present: set[str]) -> None:
@@ -248,6 +257,7 @@ async def _reconcile_core(
     dry_run: bool,
     run_preflight: bool,
     public_url: str | None,
+    door_names: frozenset[str],
 ) -> ApplyReport:
     """Shared reconcile spine: load-tree → validate-refs → preflight → passes → sweep.
 
@@ -268,6 +278,7 @@ async def _reconcile_core(
     agent_specs = load_agent_specs(agents_root) if agents_root.exists() else []
     env_specs = load_environment_specs(envs_root) if envs_root.exists() else []
     skill_dirs = load_skill_paths(skills_root)
+    skill_dirs = _workspace_skills(skill_dirs, tenant_id)
     skill_names_present = {load_skill_spec(d)[0].name for d in skill_dirs}
 
     # Validate agent->skill references before any MA write.
@@ -302,6 +313,7 @@ async def _reconcile_core(
             account_id=account_id,
             dry_run=dry_run,
             public_url=public_url,
+            door_names=door_names,
         )
 
     # Pre-flight: verify MA accepts every unique agent model before any writes.
@@ -408,6 +420,7 @@ async def _reconcile_core(
                     dry_run=dry_run,
                     account_id=account_id,
                     public_url=public_url,
+                    door_names=door_names,
                     skills_view=skills_view if dry_run else None,
                     sessions=session_factory,
                     agents=agents,
@@ -486,6 +499,8 @@ async def _reconcile_core(
     # Share this session with the skill pass to avoid nested pool checkout while
     # holding a lock connection (some test and operator pools have one connection).
     async def _lock(session: AsyncSession) -> None:
+        await allow_provider_transaction_idle(session)
+        await allow_provider_lock_wait(session)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key}
         )
@@ -546,6 +561,7 @@ async def _reconcile_owned(
     account_id: uuid.UUID | None,
     dry_run: bool,
     public_url: str | None,
+    door_names: frozenset[str],
 ) -> ApplyReport:
     """No Anthropic key: seed the environments and agents as Daimon records.
 
@@ -571,6 +587,7 @@ async def _reconcile_owned(
                 dry_run=dry_run,
                 account_id=account_id,
                 public_url=public_url,
+                door_names=door_names,
                 sessions=session_factory,
             ),
             kind="agent",

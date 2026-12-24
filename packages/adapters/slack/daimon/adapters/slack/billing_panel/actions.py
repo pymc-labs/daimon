@@ -56,6 +56,7 @@ from daimon.core.billing_panel import (
     create_checkout,
     load_billing_snapshot,
     lookup_line,
+    member_spend,
     month_start,
     stored_name_labels,
 )
@@ -65,7 +66,6 @@ from daimon.core.observability import capture_exception_with_scope
 from daimon.core.promo_credit import get_active_timed_credit
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.usage_events import (
-    cost_for_user_in_tenant_since,
     turn_count_for_user_in_tenant_since,
 )
 from slack_sdk.errors import SlackApiError
@@ -348,7 +348,7 @@ async def handle_panel_action(runtime: SlackRuntime, payload: dict[str, Any]) ->
                 platform="slack",
                 channel_id=channel_id or None,
             )
-            spend = await cost_for_user_in_tenant_since(
+            spend, estimated = await member_spend(
                 session, tenant_id=tenant_id, platform_user_id=picked, since=since
             )
             turns = await turn_count_for_user_in_tenant_since(
@@ -375,7 +375,9 @@ async def handle_panel_action(runtime: SlackRuntime, payload: dict[str, Any]) ->
             now=now,
             since=since,
             channel_id=channel_id,
-            lookup=Lookup(user_id=picked, name=name, line=lookup_line(spend, turns)),
+            lookup=Lookup(
+                user_id=picked, name=name, line=lookup_line(spend, turns, estimated=estimated)
+            ),
             web_url=await spend_url(runtime, tenant_id, channel_id),
         )
         # The hash makes a slower, earlier lookup lose to a newer one instead of

@@ -116,7 +116,7 @@ _PANEL_LABELS: dict[str, str] = {
 @dataclass
 class _TeamsApiFake:
     """SDK middleware answering every Bot Framework call: POST mints `m-<n>`, PUT echoes,
-    and a roster lookup answers as for one of `tenant_id`'s own members."""
+    a reaction is taken, and a roster lookup answers as for one of `tenant_id`'s own members."""
 
     tenant_id: str = ""
     #: (method, body, activity id) of every post and edit, in order.
@@ -138,7 +138,7 @@ class _TeamsApiFake:
                 "userRole": "user",
             }
             return httpx.Response(200, json=member, request=request)
-        if "/activities" not in path:
+        if "/activities" not in path or "/reactions/" in path:
             return httpx.Response(200, json={}, request=request)
         update = re.search(r"/activities/([^/]+)$", path)
         activity_id = update.group(1) if update else f"m-{len(self.activities) + 1}"
@@ -476,7 +476,11 @@ class TeamsDriver:
         account_id: uuid.UUID,
     ) -> AccountPurgeResult:
         return await core_purge_account(
-            sm=sessionmaker, account_id=account_id, anthropic=build_fake_anthropic(router.dispatch)
+            doors=(),
+            confirmation=None,
+            sm=sessionmaker,
+            account_id=account_id,
+            anthropic=build_fake_anthropic(router.dispatch),
         )
 
     async def uninstall(

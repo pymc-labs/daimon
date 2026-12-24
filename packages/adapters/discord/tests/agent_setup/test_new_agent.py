@@ -7,9 +7,8 @@ lands the reader on the created agent's Details carrying the honest next step.
 
 from __future__ import annotations
 
-import contextlib
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,6 +23,7 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import agent_lifecycle
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.defaults.report import Action, ResourceOutcome
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.models_catalog import claude_model_choices
@@ -264,7 +264,9 @@ async def test_submit_rejects_a_retired_model_id_without_creating(
     await modal.on_submit(interaction)
 
     interaction.response.send_message.assert_called_once()
-    message = interaction.response.send_message.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert "claude-retired-99" in message, "the error must name the model that was refused"
     interaction.response.defer.assert_not_called()
     assert not create_called, "a retired model id must never reach create_blank_agent"
@@ -310,7 +312,9 @@ async def test_member_creation_confirms_success_without_showing_hidden_details(
 
     interaction.edit_original_response.assert_not_called()
     interaction.followup.send.assert_called_once()
-    text = interaction.followup.send.call_args.kwargs["embed"].description
+    text = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "Not answering in any channel yet" in text
     assert "An admin can make it answer" in text
     assert _state_after.selected_agent is None
@@ -395,6 +399,7 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         _client: Any,
         spec: AgentSpec,
         *,
+        door_names: frozenset[str],
         tenant_id: uuid.UUID,
         dry_run: bool,
         account_id: uuid.UUID | None = None,
@@ -403,6 +408,7 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         references: object = None,
         sessions: object = None,
         create_only: bool = False,
+        on_provider_create: Callable[[str], None] | None = None,
     ) -> ResourceOutcome:
         captured["spec"] = spec
         captured["account_id"] = account_id
@@ -410,6 +416,8 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         assert dry_run is False, "creation is not a dry run"
         assert public_url is None, "this deployment has no public MCP url configured"
         assert tenant_id is not None
+        if on_provider_create is not None:
+            on_provider_create(_CREATED_ID)
         return ResourceOutcome(
             kind="agent", name=spec.name, action=Action.CREATED, anthropic_id=_CREATED_ID
         )
@@ -483,17 +491,12 @@ async def test_unexpected_failure_captures_sentry_with_tenant_context(
 
 
 async def test_real_discord_name_collision_is_rendered_without_a_sentry_capture(
-    monkeypatch: pytest.MonkeyPatch, account_id: uuid.UUID
+    monkeypatch: pytest.MonkeyPatch,
+    account_id: uuid.UUID,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """A name collision is an expected outcome, not a defect to page someone about."""
     captured: list[BaseException] = []
-
-    @contextlib.asynccontextmanager
-    async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
-        yield
-
-    # No database here: the name lock is the core's, tested there.
-    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", _no_lock)
 
     monkeypatch.setattr(
         new_agent_mod, "capture_exception_with_scope", lambda err: captured.append(err)
@@ -507,7 +510,10 @@ async def test_real_discord_name_collision_is_rendered_without_a_sentry_capture(
         new_agent_mod, "resolve_tenant_for_panel", AsyncMock(return_value=_TENANT_ID)
     )
 
-    modal = _modal(_state(account_id), runtime=_runtime(build_stub_anthropic()))
+    modal = _modal(
+        _state(account_id),
+        runtime=_runtime(build_stub_anthropic(), sessionmaker=db_session_factory),
+    )
     _fill(modal)
     interaction = _interaction()
 
@@ -515,7 +521,9 @@ async def test_real_discord_name_collision_is_rendered_without_a_sentry_capture(
 
     assert captured == [], "an expected refusal must not be captured as an exception"
     interaction.followup.send.assert_called_once()
-    message = interaction.followup.send.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert message.startswith(
         "This server already has an agent with that name. Pick a different name.\n\n-# Ref "
     ), "the caller sees the reason and a short ref, without an exception body"
@@ -535,7 +543,7 @@ async def test_unregistered_server_keeps_setup_guidance_from_real_tenant_resolut
     await modal.on_submit(interaction)
 
     interaction.followup.send.assert_called_once()
-    assert interaction.followup.send.call_args.kwargs["embed"].description.startswith(
-        "This server is not registered. Ask a server admin to finish setup.\n\n-# Ref "
-    )
+    assert "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    ).startswith("This server is not registered. Ask a server admin to finish setup.\n\n-# Ref ")
     assert interaction.followup.send.call_args.kwargs["ephemeral"] is True

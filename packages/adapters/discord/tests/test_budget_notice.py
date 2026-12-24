@@ -16,9 +16,9 @@ from daimon.adapters.discord.budget_notice import (
     with_budget_notifier,
 )
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.theme import COLOR_RED
 from daimon.core.channel_budget_notice import BudgetNotice
 from daimon.core.config import DirectMessagePolicy
+from daimon.core.discord_card import component_text
 from daimon.core.turn.deps import TurnDeps
 from daimon.testing.factories import budget_alert
 from daimon.testing.turn_fakes import deps_for
@@ -74,8 +74,7 @@ async def test_each_allowed_recipient_gets_a_dm_and_one_failure_skips_only_them(
     assert delivered == 1, "only a DM that landed counts"
 
     dms["1"].send.assert_awaited_once()
-    text = dms["1"].send.await_args.kwargs["embed"].description
-    assert dms["1"].send.await_args.kwargs["embed"].color.value == COLOR_RED
+    text = "\n".join(component_text(dms["1"].send.await_args.kwargs["view"].to_components()))
     assert text.startswith("<#222> has used its $5.00 monthly budget.\n\n"), text
     dms["3"].send.assert_not_awaited()  # the DM policy leaves 3 out
 
@@ -171,7 +170,6 @@ async def test_an_alert_posts_a_neutral_card_and_a_closed_channel_is_refused() -
     alerter = discord_budget_alerter(client)
     alert = budget_alert(workspace_id="1", destination_id="9", platform="discord")
     assert await alerter(alert) == "sent"
-    assert channel.send.await_args.kwargs["embed"].color != COLOR_RED, "information, not an error"
     channel.send.side_effect = discord.Forbidden(MagicMock(status=403), "no")
     assert await alerter(alert) == "refused", "the next post would be refused too"
     channel.send.side_effect = discord.HTTPException(MagicMock(status=500), "down")

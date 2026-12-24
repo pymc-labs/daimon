@@ -57,7 +57,6 @@ from daimon.adapters.discord.audience_fold import (
     rows_of,
     tighten,
 )
-from daimon.adapters.discord.audience_rest import GuildSnapshot, snapshot_from_payloads
 from daimon.adapters.discord.audience_shadow import (
     ShadowEvent,
     ShadowFold,
@@ -71,6 +70,7 @@ from daimon.core.channel_visibility import (
     discord_base_permissions,
     discord_can_view,
 )
+from daimon.core.discord_rest import GuildSnapshot, snapshot_from_payloads
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from structlog.testing import capture_logs
@@ -1180,3 +1180,16 @@ async def test_too_many_events_give_up_that_interval() -> None:
     line = next(e for e in logs if e["event"] == "discord.audience.shadow_fold")
     assert (line["status"], line["lost"], line["skipped"]) == ("lost", "too_many_events", 0)
     assert line["events"] == {"GUILD_MEMBER_UPDATE": 3}, "every event is counted, kept or not"
+
+
+@pytest.mark.timeout(5)
+async def test_settle_returns_after_a_measurement_cancelled_before_it_ran() -> None:
+    """Such a task never removes itself; waiting on it must not spin."""
+    shadow, snapshot = ShadowFold(), _base().read()
+    before = asyncio.all_tasks()
+    shadow.published(uuid.uuid4(), 900, snapshot, {}, POLICY, own_id=BOT)
+    (task,) = asyncio.all_tasks() - before
+    task.cancel()
+    while not task.done():
+        await asyncio.sleep(0)
+    await shadow.settle()

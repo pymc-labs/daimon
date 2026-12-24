@@ -80,7 +80,14 @@ def _server(identity: AuthIdentity) -> FastMCP:
 
         mcp.tool(tool, name=name, description=f"{name.replace('_', ' ')} tool")
 
-    for name in [*_OLD, *_NEW, _NEITHER, "report_routine_problem"]:
+    for name in [
+        *_OLD,
+        *_NEW,
+        _NEITHER,
+        "report_routine_problem",
+        "read_window",
+        "artifact_db_query",
+    ]:
         register(name)
     # `delete_post` waits for a card, so the search collapse pins it like an approval tool.
     mcp.add_transform(
@@ -131,7 +138,7 @@ async def test_the_new_set_neither_lists_nor_finds_a_replaced_tool() -> None:
 async def test_the_old_set_neither_lists_nor_finds_a_new_tool_and_pins_none() -> None:
     listed, found = await _seen(_agent(None))
     assert listed == {"search_tools", "call_tool"}, "a waiting new tool is not pinned either"
-    assert found == {*_OLD, _NEITHER, "report_routine_problem"}
+    assert found == {*_OLD, _NEITHER, "report_routine_problem", "artifact_db_query"}
 
 
 async def test_a_list_naming_both_sets_gets_the_new_one() -> None:
@@ -174,6 +181,20 @@ async def test_the_new_set_is_shown_report_routine_problem_only_inside_a_routine
     with pytest.raises(ToolError, match="Only a running routine"):
         async with Client(_server(_agent(_NEW_SET))) as client:
             await client.call_tool("report_routine_problem", {})
+
+
+async def test_only_an_action_steps_credential_sees_or_calls_read_window() -> None:
+    for daimon_tools in (_NEW_SET, None):
+        listed, found = await _seen(_agent(daimon_tools))
+        assert "read_window" not in listed | found, "no chat agent sees it"
+    listed, found = await _seen(_agent(None))
+    assert "artifact_db_query" in listed | found, "an Action's page tools stay a chat's"
+    with pytest.raises(ToolError, match="Only a workflow's Action step"):
+        async with Client(_server(_agent(_NEW_SET))) as client:
+            await client.call_tool("read_window", {})
+    step = _agent(_NEW_SET, workflow_run_id=uuid.uuid4(), action_step=True)
+    async with Client(_server(step)) as client:
+        assert (await client.call_tool("read_window", {})).data == "read_window"
 
 
 def test_every_replaced_name_is_a_registered_tool() -> None:

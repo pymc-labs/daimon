@@ -14,8 +14,11 @@ resources and hosted artifacts the deleted rows named are queued in
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast
 
 from daimon.core._models import (
     Account,
@@ -25,8 +28,10 @@ from daimon.core._models import (
     AgentMemoryStore,
     AgentPersonalMemoryStore,
     Base,
+    CliPrincipal,
     GitHubAppSessionVault,
     NeutralSkillVersion,
+    PlatformPrincipal,
     SeededSkill,
     ServerSkill,
     SessionSettleState,
@@ -36,15 +41,20 @@ from daimon.core._models import (
     UsageEvent,
     UserSkill,
 )
-from daimon.core.errors import SettlePending
+from daimon.core.errors import SettlePending, StoreError
 from daimon.core.stores import github_links as github_links_store
 from daimon.core.stores import mux_erasure
+from daimon.core.stores.external_ids import remove_github_ties
 from daimon.core.stores.security_audit import erase_tenant
 from daimon.core.stores.session_settle_state import erase_agent_chat_provenance_for_tenant
 from daimon.core.stores.slack_connect_prompts import delete_connect_prompts_for_team
 from daimon.core.stores.slack_user_tokens import delete_workspace_tokens
 from daimon.core.stores.support_escalation import anonymize_tenant_requests
-from daimon.core.stores.tenants import delete_settle_state, tenant_session_ids
+from daimon.core.stores.tenants import (
+    delete_settle_state,
+    get_tenant_dependent_counts,
+    tenant_session_ids,
+)
 from sqlalchemy import (
     Column,
     Select,
@@ -67,6 +77,26 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import QueryableAttribute, aliased
 from sqlalchemy.sql.elements import ColumnClause
+
+if TYPE_CHECKING:
+    from daimon.core.config import DoorServer
+    from daimon.core.stores.tenant_erasure import OperatorReview, Retirement, TenantTarget
+
+
+@dataclass(frozen=True)
+class RetirementStart:
+    target: TenantTarget
+    workspace: str | None
+    archived_at: datetime
+
+
+@dataclass(frozen=True)
+class ProviderBatch:
+    tenant_id: uuid.UUID
+    created_at: datetime
+    target: TenantTarget | None
+    pending: Mapping[str, tuple[str, ...]]
+
 
 # What a retired tenant keeps, and why. Everything else tenant-scoped is deleted.
 KEEP_FOR_ACCOUNTING: dict[str, str] = {
@@ -209,7 +239,9 @@ async def collect_upstream(session: AsyncSession, *, tenant_id: uuid.UUID) -> di
 
 async def _queue(session: AsyncSession, tenant_id: uuid.UUID, work: dict[str, list[str]]) -> None:
     current = await session.scalar(
-        select(TenantRetirement.pending).where(TenantRetirement.tenant_id == tenant_id)
+        select(TenantRetirement.pending)
+        .where(TenantRetirement.tenant_id == tenant_id)
+        .with_for_update()
     )
     merged = {
         k: sorted(set(work.get(k, [])) | set((current or {}).get(k, []))) for k in PENDING_KINDS
@@ -256,40 +288,100 @@ async def begin_retirement(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
     archived_before: datetime | None = None,
     force: bool = False,
-) -> datetime | None:
-    """Start retiring a tenant: archive it, queue its upstream cleanup, and drop the
-    small, shared-key and settlement rows that cannot be purged by tenant in batches.
+    expected: TenantTarget | OperatorReview | None = None,
+) -> RetirementStart | Retirement | None:
+    from daimon.core.stores import tenant_erasure, tenant_ledger
+    from daimon.core.stores.erasure_capture import capture_workspace
 
-    Returns the tenant's archive time, which later steps must find unchanged (a reinstall
-    restarts or clears it). None when the tenant does not exist, or, with `archived_before`
-    (the sweep), when it is not archived since before that time or is already retired.
-    Raises `SettlePending` while usage still waits to settle, unless `force`, which
-    leaves that usage unbilled. Safe to run again after an interruption.
-    """
     if archived_before is not None and archived_before.utcoffset() is None:
         raise ValueError("archived_before must include a timezone")
-    tenant = await session.scalar(select(Tenant).where(Tenant.id == tenant_id).with_for_update())
+    async with tenant_erasure.tenant_recording_boundary():
+        capture = await tenant_erasure.discover_tenant_capture(session, tenant_id=tenant_id)
+        await tenant_erasure.lock_capture_parents(session, capture=capture)
+    tenant = await tenant_erasure.lock_lifecycle_tenant(session, tenant_id=tenant_id)
+    review = expected if isinstance(expected, tenant_erasure.OperatorReview) else None
     if tenant is None:
+        if review is not None:
+            raise tenant_erasure.TenantMissingError(f"tenant {tenant_id} not found")
         return None
+
+    reviewed_target = review.target if review is not None else expected
+    if isinstance(reviewed_target, tenant_erasure.TenantTarget):
+        same_archive = tenant.archived_at == reviewed_target.archived_at
+        same_pair = same_archive and tenant.retired_at == reviewed_target.retired_at
+        completed_same_archive = (
+            same_archive
+            and reviewed_target.retired_at is None
+            and tenant_erasure.is_completed(tenant)
+        )
+        same_identity = tenant_erasure.same_tenant_identity(tenant, reviewed_target)
+        if review is None:
+            if not (same_identity and same_pair):
+                return None
+        elif (
+            not same_identity
+            or not (same_pair or completed_same_archive)
+            or reviewed_target.archived_at is None
+            and tenant.row_version != reviewed_target.row_version
+        ):
+            raise StoreError(
+                "This tenant changed after you reviewed it. Check it before trying again."
+            )
+
+    completed = tenant_erasure.is_completed(tenant)
     if archived_before is not None and (
-        tenant.retired_at is not None
-        or tenant.archived_at is None
-        or tenant.archived_at >= archived_before
+        completed or tenant.archived_at is None or tenant.archived_at >= archived_before
     ):
         return None
     if not force and await has_pending_settle(session, tenant_id=tenant_id):
         raise SettlePending(f"tenant {tenant_id} has usage waiting to settle")
-    # Archived first: a reinstall in the middle restarts or clears it, which stops the purge.
-    archived_at = tenant.archived_at = tenant.archived_at or datetime.now(UTC)
-    await _queue(session, tenant_id, await collect_upstream(session, tenant_id=tenant_id))
-    links = await session.scalars(
-        select(AccountGitHubLink.github_user_id)
-        .join(Account, Account.id == AccountGitHubLink.account_id)
-        .where(Account.tenant_id == tenant_id)
+    if review is not None:
+        balance = await tenant_ledger.get_balance(session, tenant_id=tenant_id)
+        counts = None
+        if review.counts is not None:
+            counts = await get_tenant_dependent_counts(session, tenant_id=tenant_id)
+            if counts.total and not review.cascade:
+                raise tenant_erasure.TenantDependentsError(counts)
+        if balance != review.balance or counts != review.counts:
+            raise StoreError(
+                "This tenant changed after you reviewed it. Check it before trying again."
+            )
+
+    async with tenant_erasure.tenant_recording_boundary():
+        workspace = capture_workspace(tenant.platform, tenant.external_id)
+        if completed and tenant.archived_at is not None and tenant.retired_at is not None:
+            return tenant_erasure.Retirement(
+                tenant, workspace, tenant.archived_at, tenant.retired_at
+            )
+        homes = await tenant_erasure.verify_tenant_capture(session, capture=capture)
+        await tenant_erasure.preserve_tenant_receivers(
+            session,
+            capture=capture,
+            target=tenant,
+            homes=homes,
+            doors=doors,
+        )
+
+    await session.execute(
+        update(Tenant)
+        .where(Tenant.id == tenant_id)
+        .values(
+            archived_at=tenant.archived_at or datetime.now(UTC),
+            retired_at=None,
+        )
     )
-    github_user_ids = set(links)
+    archived = await tenant_erasure.lock_lifecycle_tenant(session, tenant_id=tenant_id)
+    if archived is None or archived.archived_at is None:
+        raise StoreError("Could not finish cleanup. The current step was rolled back.")
+    await _queue(session, tenant_id, await collect_upstream(session, tenant_id=tenant_id))
+    github_user_ids = await github_links_store.lock_departing_github_links(
+        session,
+        account_ids=capture.home_accounts,
+        tenant_id=tenant_id,
+    )
     if tenant.platform == "slack":
         # Keyed by Slack team, not tenant, so no tenant delete reaches them.
         await delete_workspace_tokens(session, tenant_id=tenant_id, team_id=tenant.external_id)
@@ -306,16 +398,14 @@ async def begin_retirement(
     await erase_tenant(session, tenant_id=tenant_id)
     # Its accounts' ids in agent-chat session records have no FK to cascade with.
     await erase_agent_chat_provenance_for_tenant(session, tenant_id=tenant_id)
+    tenant_accounts = select(Account.id).where(Account.tenant_id == tenant_id)
     await session.execute(
-        delete(AccountGitHubLink).where(
-            AccountGitHubLink.account_id.in_(
-                select(Account.id).where(Account.tenant_id == tenant_id)
-            )
-        )
+        delete(AccountGitHubLink).where(AccountGitHubLink.account_id.in_(tenant_accounts))
     )
+    await remove_github_ties(session, account_ids=tenant_accounts)
     for github_user_id in github_user_ids:
         await github_links_store.delete_unlinked_user(session, github_user_id=github_user_id)
-    return archived_at
+    return RetirementStart(archived, workspace, archived.archived_at)
 
 
 def purge_tables() -> list[Table]:
@@ -327,31 +417,37 @@ def purge_tables() -> list[Table]:
     ]
 
 
-async def _still_retiring(
-    session: AsyncSession, tenant_id: uuid.UUID, archived_at: datetime
-) -> bool:
-    """Lock the tenant row; false once a reinstall moved or cleared the archive time."""
-    row = (
-        await session.execute(
-            select(Tenant.archived_at, Tenant.retired_at)
-            .where(Tenant.id == tenant_id)
-            .with_for_update()
-        )
-    ).first()
-    return row is not None and row.archived_at == archived_at and row.retired_at is None
+def is_identity_table(table: Table) -> bool:
+    return (
+        table is Account.__table__
+        or table is PlatformPrincipal.__table__
+        or table is CliPrincipal.__table__
+    )
 
 
 async def purge_batch(
     session: AsyncSession,
     *,
-    tenant_id: uuid.UUID,
-    archived_at: datetime,
+    start: RetirementStart,
     table: Table,
     limit: int,
+    doors: tuple[DoorServer, ...],
 ) -> int | None:
-    """Delete up to `limit` of a retiring tenant's rows from `table`; None if the
-    retirement was stopped by a reinstall, so the caller leaves the new rows alone."""
-    if not await _still_retiring(session, tenant_id, archived_at):
+    from daimon.core.stores import tenant_erasure
+
+    if is_identity_table(table):
+        return await tenant_erasure.delete_identity_batch(
+            session,
+            start=start,
+            table=table,
+            limit=limit,
+            doors=doors,
+        )
+    tenant_id = start.target.tenant_id
+    target = await tenant_erasure.lock_lifecycle_tenant(session, tenant_id=tenant_id)
+    if target is None:
+        raise tenant_erasure.TenantMissingError(f"tenant {tenant_id} not found")
+    if not tenant_erasure.still_retiring(target, start=start):
         return None
     ctid: ColumnClause[Any] = literal_column("ctid")
     batch = select(ctid).select_from(table).where(table.c.tenant_id == tenant_id).limit(limit)
@@ -359,17 +455,43 @@ async def purge_batch(
     return cast(CursorResult[Any], result).rowcount
 
 
-async def finish_retirement(
-    session: AsyncSession, *, tenant_id: uuid.UUID, archived_at: datetime
-) -> bool:
-    """Scrub the person identifiers kept rows still hold and mark the tenant retired."""
-    if not await _still_retiring(session, tenant_id, archived_at):
+async def finish_retirement(session: AsyncSession, *, start: RetirementStart) -> bool:
+    from daimon.core.stores import tenant_erasure
+
+    tenant_id = start.target.tenant_id
+    target = await tenant_erasure.lock_lifecycle_tenant(session, tenant_id=tenant_id)
+    if target is None:
+        raise tenant_erasure.TenantMissingError(f"tenant {tenant_id} not found")
+    if not tenant_erasure.still_retiring(target, start=start):
         return False
+    if await tenant_erasure.has_local_identities(session, tenant_id=tenant_id):
+        raise tenant_erasure.RetirementNeedsPass
     await _scrub(session, tenant_id)
-    await session.execute(
-        update(Tenant).where(Tenant.id == tenant_id).values(retired_at=func.now())
+    result = await session.execute(
+        update(Tenant)
+        .where(Tenant.id == tenant_id)
+        .values(retired_at=func.greatest(func.clock_timestamp(), Tenant.archived_at))
     )
+    if cast(CursorResult[Any], result).rowcount != 1:
+        raise StoreError("Could not finish cleanup. The current step was rolled back.")
     return True
+
+
+async def completed_retirement(
+    session: AsyncSession, *, start: RetirementStart
+) -> Retirement | None:
+    from daimon.core.stores import tenant_erasure
+
+    target = await tenant_erasure.lock_lifecycle_tenant(session, tenant_id=start.target.tenant_id)
+    if (
+        target is None
+        or not tenant_erasure.same_tenant_identity(target, start.target)
+        or target.archived_at != start.archived_at
+        or target.retired_at is None
+        or not tenant_erasure.is_completed(target)
+    ):
+        return None
+    return tenant_erasure.Retirement(target, start.workspace, start.archived_at, target.retired_at)
 
 
 async def has_pending_settle(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
@@ -398,13 +520,22 @@ async def list_work(
 
 
 async def defer(
-    session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime, progressed: bool = False
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    now: datetime,
+    progressed: bool = False,
+    batch: ProviderBatch | None = None,
 ) -> None:
-    """Back a queue off after a failed delete, so a revoked key is not retried every tick.
-    `progressed`: the failing kind still deleted something, so the backoff starts over."""
-    row = await session.scalar(
-        select(TenantRetirement).where(TenantRetirement.tenant_id == tenant_id).with_for_update()
-    )
+    """Back off after failed deletion, restarting the backoff after progress."""
+    if batch is None:
+        row = await session.scalar(
+            select(TenantRetirement)
+            .where(TenantRetirement.tenant_id == tenant_id)
+            .with_for_update()
+        )
+    else:
+        _, row = await _provider_rows(session, tenant_id=tenant_id, batch=batch)
     if row is not None:
         if progressed:
             row.failures = 0
@@ -430,32 +561,119 @@ async def get_work(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, 
     )
 
 
-async def lock_item(session: AsyncSession, *, tenant_id: uuid.UUID, kind: str, item: str) -> bool:
-    """Whether `item` may be deleted upstream now. Holds the tenant row (shared) and the
-    queue row until the transaction ends, so a reinstall waits for the delete and then
-    drops the rest. False once the tenant is back (not retired) or the item is gone."""
-    tenant = (
-        await session.execute(
-            select(Tenant.retired_at).where(Tenant.id == tenant_id).with_for_update(read=True)
+async def _provider_rows(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    expected: Retirement | None = None,
+    batch: ProviderBatch | None = None,
+) -> tuple[TenantTarget | None, TenantRetirement | None]:
+    from daimon.core.stores import tenant_erasure
+
+    target_row = (
+        (
+            await session.execute(
+                tenant_erasure.select_tenant_targets()
+                .where(Tenant.id == tenant_id)
+                .with_for_update(read=True)
+            )
         )
-    ).first()
-    if tenant is not None and tenant.retired_at is None:
-        return False
-    pending = await session.scalar(
-        select(TenantRetirement.pending)
+        .tuples()
+        .one_or_none()
+    )
+    target = tenant_erasure.TenantTarget(*target_row) if target_row is not None else None
+    if target is not None and not tenant_erasure.is_completed(target):
+        return target, None
+    if expected is not None and (
+        target is None or not tenant_erasure.matches_retirement(target, expected)
+    ):
+        return target, None
+    if batch is not None:
+        if batch.tenant_id != tenant_id:
+            return target, None
+        previous = batch.target
+        if (previous is None) != (target is None) or (
+            previous is not None
+            and target is not None
+            and (
+                not tenant_erasure.same_tenant_identity(target, previous)
+                or target.archived_at != previous.archived_at
+                or target.retired_at != previous.retired_at
+            )
+        ):
+            return target, None
+    queue = await session.scalar(
+        select(TenantRetirement)
         .where(TenantRetirement.tenant_id == tenant_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
-    return pending is not None and item in pending.get(kind, [])
+    if batch is not None and queue is not None and queue.created_at != batch.created_at:
+        return target, None
+    return target, queue
+
+
+async def read_provider_batch(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    expected: Retirement | None = None,
+) -> ProviderBatch | None:
+    target, queue = await _provider_rows(session, tenant_id=tenant_id, expected=expected)
+    if queue is None:
+        return None
+    pending = MappingProxyType({kind: tuple(items) for kind, items in queue.pending.items()})
+    return ProviderBatch(tenant_id, queue.created_at, target, pending)
+
+
+async def provider_count(
+    session: AsyncSession,
+    *,
+    expected: Retirement,
+    batch: ProviderBatch | None,
+) -> int | None:
+    from daimon.core.stores import tenant_erasure
+
+    target, queue = await _provider_rows(
+        session, tenant_id=expected.target.tenant_id, expected=expected
+    )
+    if target is None or not tenant_erasure.matches_retirement(target, expected):
+        return None
+    if queue is None:
+        return 0
+    if (
+        batch is None
+        or batch.tenant_id != expected.target.tenant_id
+        or batch.target is None
+        or not tenant_erasure.matches_retirement(batch.target, expected)
+        or queue.created_at != batch.created_at
+    ):
+        return None
+    return sum(len(items) for items in queue.pending.values())
+
+
+async def lock_item(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    kind: str,
+    item: str,
+    batch: ProviderBatch,
+) -> bool:
+    _, queue = await _provider_rows(session, tenant_id=tenant_id, batch=batch)
+    return queue is not None and item in queue.pending.get(kind, [])
 
 
 async def remove_done(
-    session: AsyncSession, *, tenant_id: uuid.UUID, kind: str, done: set[str]
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    kind: str,
+    done: set[str],
+    batch: ProviderBatch,
 ) -> bool:
-    """Drop finished items; delete the work row once nothing is left. True when finished."""
-    row = await session.scalar(
-        select(TenantRetirement).where(TenantRetirement.tenant_id == tenant_id).with_for_update()
-    )
+    """Drop finished items only from the same queue and lifecycle."""
+    _, row = await _provider_rows(session, tenant_id=tenant_id, batch=batch)
     if row is None:
         return True
     pending = dict(row.pending)

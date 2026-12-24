@@ -33,7 +33,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 from daimon.core._models import (
     AccountingBindingContext,
@@ -49,9 +49,15 @@ from daimon.core._models import (
     UsageEvent,
     UsageObservation,
 )
-from daimon.core.stores import agent_backends, mux_erasure, read_persisted_columns, thread_models
-from daimon.core.stores.domain import AgentBackendRevision
-from mux.contracts.config import ConfigRevision
+from daimon.core.stores import (
+    agent_backends,
+    check_persisted_read,
+    mux_erasure,
+    read_persisted_columns,
+    thread_models,
+)
+from daimon.core.stores.domain import AgentBackendRevision, TurnOriginRow
+from mux.contracts.config import ConfigRevision, ResolvedBackend
 from mux.contracts.events import Event
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope
 from mux.contracts.receipts import OperationStatus
@@ -73,9 +79,21 @@ from mux.state.store import (
     is_released,
 )
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter
-from sqlalchemy import ColumnElement, and_, func, literal, or_, select, text, tuple_, update
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    and_,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -336,6 +354,34 @@ async def get_binding(
     return None if is_released(binding) and not include_released else binding
 
 
+async def read_execution_binding(
+    session: AsyncSession, slot: Slot, *, lock: bool
+) -> BindingContract | Literal["missing", "invalid"]:
+    statement = select(ProviderBindingSlot.binding_id, ProviderBindingSlot.generation).where(
+        *_where_slot(ProviderBindingSlot, slot)
+    )
+    if lock:
+        statement = statement.with_for_update(read=True)
+    try:
+        row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
+        if row is None:
+            return "missing"
+        binding_id, generation = row
+        if not binding_id.strip() or generation <= 0:
+            return "invalid"
+        check_persisted_read(session, select(ProviderBinding.binding), reject_new=True)
+        try:
+            binding = await _binding(session, binding_id, generation, read_persisted=True)
+        except AssertionError:
+            # _binding requires the generation referenced by the slot to exist.
+            return "invalid"
+    except (MultipleResultsFound, ValidationError):
+        return "invalid"
+    if (binding.id, binding.generation, binding_slot(binding)) != (binding_id, generation, slot):
+        return "invalid"
+    return "missing" if is_released(binding) else binding
+
+
 async def put_binding(
     session: AsyncSession, binding: BindingContract, *, expected_generation: int
 ) -> BindingContract:
@@ -404,16 +450,69 @@ async def put_binding(
 # Leases
 
 
-async def _lease_state(session: AsyncSession, slot: Slot, *, lock: str) -> LeaseState | None:
+async def _lease_state(
+    session: AsyncSession, slot: Slot, *, lock: Literal["none", "share", "update"]
+) -> LeaseState | None:
+    if lock not in ("none", "share", "update"):
+        raise ValueError("invalid lease lock mode")
     query = select(ThreadLease.last_fence, ThreadLease.active).where(
         *_where_slot(ThreadLease, slot)
     )
-    query = query.with_for_update(read=lock == "share")
+    if lock != "none":
+        query = query.with_for_update(read=lock == "share")
     row = (await session.execute(query)).one_or_none()
     if row is None:
         return None
     active = Lease.model_validate(row.active) if row.active is not None else None
     return LeaseState(slot=slot, last_fence=row.last_fence, active=active)
+
+
+async def held_lease_channel(session: AsyncSession, *, origin: TurnOriginRow) -> str | None:
+    """The channel of the Discord slot whose lease this turn's stamp names."""
+    return (
+        await session.scalars(
+            select(ThreadLease.channel_id).where(
+                ThreadLease.tenant_id == origin.tenant_id,
+                ThreadLease.platform == "discord",
+                ThreadLease.thread_id == origin.thread_id,
+                ThreadLease.account_id == str(origin.account_id),
+                ThreadLease.active["holder"].as_string() == origin.lease_holder,
+                ThreadLease.last_fence == origin.lease_fence,
+            )
+        )
+    ).one_or_none()
+
+
+async def current_lease(
+    session: AsyncSession,
+    slot: Slot,
+    *,
+    lock: bool,
+    expected: leases.Acquisition | None = None,
+    clock: Clock | None = None,
+) -> tuple[Lease, datetime] | Literal["missing", "expired", "invalid", "changed"]:
+    check_persisted_read(session, select(ThreadLease.id), reject_new=True)
+    try:
+        with session.no_autoflush:
+            state = await _lease_state(session, slot, lock="share" if lock else "none")
+    except (MultipleResultsFound, ValidationError):
+        return "invalid"
+    if state is None or state.active is None:
+        return "missing"
+    active = state.active
+    if not (state.slot == active.slot == slot and state.last_fence == active.fence):
+        return "invalid"
+    try:
+        active_key = leases.acquisition_key(active)
+        expires_at = leases.lease_instant(active.expires_at)
+        expected_key = leases.acquisition_key(expected) if expected is not None else None
+    except ValueError:
+        return "invalid"
+    if expected_key is not None and active_key != expected_key:
+        return "changed"
+    with session.no_autoflush:
+        now = await (clock or database_clock)(session)
+    return "expired" if expires_at <= now else (active, now)
 
 
 async def _locked_lease_state(session: AsyncSession, slot: Slot) -> LeaseState | None:
@@ -570,6 +669,23 @@ async def get_operation(session: AsyncSession, scope: Scope, key: str) -> Operat
     if record is not None:
         operations.check_owner(record, scope)
     return record
+
+
+async def read_execution_cancel(
+    session: AsyncSession, scope: Scope, key: str
+) -> OperationRecord | Literal["missing", "invalid"]:
+    statement = select(MuxOperation.principal_id).where(*_op_where(scope, key))
+    try:
+        row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
+        if row is None:
+            return "missing"
+        if row.principal_id != scope.principal_id:
+            return "invalid"
+        with session.no_autoflush:
+            record = await get_operation(session, scope, key)
+    except (MultipleResultsFound, ScopeViolation, ValidationError):
+        return "invalid"
+    return "invalid" if record is None else record
 
 
 async def _owned(session: AsyncSession, scope: Scope, key: str) -> OperationRecord:
@@ -747,6 +863,32 @@ async def read_events(
         else await session.scalars(statement)
     )
     return [Event.model_validate(body) for body in bodies]
+
+
+async def running_turn_start(session: AsyncSession, session_id: str) -> int:
+    """The sequence just before the session's running root turn's first event, so
+    `read_events(after=...)` reads that turn and what follows it. Late events of earlier
+    turns (a reconciled end, a late usage record) sit inside that range and are skipped
+    by their type. A running turn with no event yet reads nothing; -1 reads all, as when
+    no turn is running."""
+    active = await session.scalar(
+        select(JournalSession.projection["active_root_turn"].astext).where(
+            JournalSession.session_id == session_id
+        )
+    )
+    if active is None:
+        return -1
+    first = await session.scalar(
+        select(func.min(Journal.sequence)).where(
+            Journal.session_id == session_id, Journal.event["turn_id"].astext == active
+        )
+    )
+    if first is not None:
+        return first - 1
+    last = await session.scalar(
+        select(func.max(Journal.sequence)).where(Journal.session_id == session_id)
+    )
+    return -1 if last is None else last
 
 
 async def projection(
@@ -1028,6 +1170,99 @@ async def slot_of_binding(session: AsyncSession, binding_id: str) -> Slot | None
     if generation is None:
         return None
     return binding_slot(await _binding(session, binding_id, generation))
+
+
+async def slots_of_thread(
+    session: AsyncSession, *, tenant_id: uuid.UUID, thread_id: str
+) -> list[tuple[Slot, int]]:
+    """Every bound slot of one thread in the tenant, with its generation."""
+    rows = await session.execute(
+        select(ProviderBindingSlot.binding_id, ProviderBindingSlot.generation).where(
+            ProviderBindingSlot.tenant_id == tenant_id,
+            ProviderBindingSlot.thread_id == thread_id,
+        )
+    )
+    return [
+        (binding_slot(await _binding(session, row.binding_id, row.generation)), row.generation)
+        for row in rows.all()
+    ]
+
+
+@dataclass(frozen=True)
+class AgentThread:
+    """One journaled session of a thread bound to an agent's provider revision."""
+
+    session_id: str
+    platform: str
+    channel_id: str
+    thread_id: str
+    account_id: str | None
+    created_at: datetime
+    last_appended_at: datetime
+    # The journal's projected state (`ProjectionSnapshot.state`): idle, running, ...
+    state: str = "idle"
+
+
+async def agent_threads(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    session_id: str | None = None,
+) -> list[AgentThread]:
+    """The journaled sessions whose slot's current binding runs one of `agent_id`'s
+    backend revisions, newest first (only `session_id`, given one)."""
+    statement = (
+        select(
+            JournalSession.session_id,
+            JournalSession.last_appended_at,
+            JournalSession.projection["state"].astext.label("state"),
+            ProviderBindingSlot.platform,
+            ProviderBindingSlot.channel_id,
+            ProviderBindingSlot.thread_id,
+            ProviderBindingSlot.account_id,
+            ProviderBinding.created_at,
+        )
+        .join(ProviderBindingSlot, ProviderBindingSlot.binding_id == JournalSession.binding_id)
+        .join(
+            ProviderBinding,
+            and_(
+                ProviderBinding.binding_id == ProviderBindingSlot.binding_id,
+                ProviderBinding.generation == ProviderBindingSlot.generation,
+            ),
+        )
+        .join(
+            ChannelConfigRevision,
+            and_(
+                ChannelConfigRevision.tenant_id == ProviderBindingSlot.tenant_id,
+                ChannelConfigRevision.platform == ProviderBindingSlot.platform,
+                ChannelConfigRevision.channel_id == ProviderBindingSlot.channel_id,
+                ChannelConfigRevision.local
+                == ProviderBinding.binding["config_revision"].astext.cast(Integer),
+            ),
+        )
+        .where(
+            JournalSession.tenant_id == tenant_id,
+            ChannelConfigRevision.origin.in_(("agent", "thread")),
+            ChannelConfigRevision.agent_backend_ref[0].astext == str(agent_id),
+        )
+        .order_by(JournalSession.last_appended_at.desc())
+    )
+    if session_id is not None:
+        statement = statement.where(JournalSession.session_id == session_id)
+    return [
+        AgentThread(
+            session_id=row.session_id,
+            platform=row.platform,
+            channel_id=row.channel_id,
+            thread_id=row.thread_id,
+            account_id=row.account_id,
+            created_at=row.created_at,
+            last_appended_at=row.last_appended_at,
+            state=row.state or "idle",
+        )
+        for row in (await session.execute(statement)).all()
+    ]
 
 
 async def agent_of_usage_session(
@@ -1338,6 +1573,69 @@ async def effective_revision(
         .limit(1)
     )
     return ConfigRevision.model_validate(body) if body is not None else None
+
+
+async def put_step_revision(
+    session: AsyncSession, lane: ConfigRevision, selection: ResolvedBackend
+) -> ConfigRevision:
+    """A workflow step's own model on its lane's revision `lane`: a revision of its own,
+    found again by content. It keeps an agent's or a conversation's association, so
+    preparation recovers the same agent revision; a channel pin's is stored as `step`,
+    which never reads as the channel's pin. Allocate under the policy write fence."""
+    channel = lane.channel
+    row = (
+        await session.execute(
+            select(ChannelConfigRevision.origin, ChannelConfigRevision.agent_backend_ref).where(
+                *_channel_where(channel), ChannelConfigRevision.local == lane.local
+            )
+        )
+    ).one_or_none()
+    origin, reference = (
+        tuple(row)
+        if row is not None and row[0] in ("agent", "thread")
+        else (
+            "step",
+            None,
+        )
+    )
+    digest = selection.content_digest()
+    for _ in range(3):
+        body = await session.scalar(
+            select(ChannelConfigRevision.revision)
+            .where(
+                *_channel_where(channel),
+                ChannelConfigRevision.origin == origin,
+                ChannelConfigRevision.digest == digest,
+                ChannelConfigRevision.agent_backend_ref == reference
+                if reference is not None
+                else ChannelConfigRevision.agent_backend_ref.is_(None),
+            )
+            .order_by(ChannelConfigRevision.local.desc())
+            .limit(1)
+        )
+        if body is not None:
+            return ConfigRevision.model_validate(body)
+        revision = ConfigRevision.create(
+            channel, await next_config_local(session, channel), selection
+        )
+        inserted = await session.scalar(
+            insert(ChannelConfigRevision)
+            .values(
+                tenant_id=_tenant(channel.tenant_id),
+                platform=channel.platform,
+                channel_id=channel.channel_id,
+                local=revision.local,
+                digest=revision.digest,
+                revision=_json(revision),
+                origin=origin,
+                agent_backend_ref=reference,
+            )
+            .on_conflict_do_nothing()
+            .returning(ChannelConfigRevision.local)
+        )
+        if inserted is not None:
+            return revision
+    raise ConfigRevisionConflict(channel.channel_id, lane.local)
 
 
 async def config_origin(session: AsyncSession, channel: ChannelRef, local: int) -> str | None:

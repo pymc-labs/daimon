@@ -1,4 +1,4 @@
-"""CascadePreviewView + build_cascade_preview_container — red accent, confirm/cancel.
+"""CascadePreviewView + build_cascade_preview_container — confirm/cancel.
 
 Confirm → opens DeleteConfirmModal. Cancel → re-renders the main panel.
 """
@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import uuid
 
-from daimon.adapters.discord import layout, theme
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord import layout
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
 from daimon.adapters.discord.privacy_panel.state import PurgePreview
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -18,9 +18,13 @@ import discord
 
 
 def build_cascade_preview_container(
-    preview: PurgePreview, *, bot_display_name: str = "daimon", providers: tuple[str, ...] = ()
+    preview: PurgePreview,
+    *,
+    bot_display_name: str = "daimon",
+    providers: tuple[str, ...] = (),
+    scope: tuple[str, ...] | None = None,
 ) -> discord.ui.Container[discord.ui.LayoutView]:
-    """Red-accent V2 container for the cascade delete preview.
+    """V2 container for the cascade delete preview; its header says it is irreversible.
 
     Opens on what Delete removes and leaves (`delete_scope_lines`).
 
@@ -56,15 +60,16 @@ def build_cascade_preview_container(
         "",
         "-# you'll type your username to confirm on the next step",
     ]
+    if scope is None:
+        scope = delete_scope_lines(bot_display_name, providers)
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
         layout.header(
             "🗑 Confirm delete",
             subtext="**irreversible** — re-onboarding starts from scratch",
         ),
-        discord.ui.TextDisplay("\n\n".join(delete_scope_lines(bot_display_name, providers))),
+        discord.ui.TextDisplay("\n\n".join(scope)),
         layout.hairline(),
         discord.ui.TextDisplay("\n".join(body_rows)),
-        accent_colour=theme.COLOR_RED,
     )
     return container
 
@@ -74,16 +79,19 @@ class CascadePreviewView(discord.ui.LayoutView):
         self,
         *,
         runtime: DiscordRuntime,
+        tenant_id: uuid.UUID,
         account_id: uuid.UUID,
         allowed_user_id: int,
         user_name: str,
         preview: PurgePreview,
+        scope: tuple[str, ...],
         monitored: bool = False,
         providers: tuple[str, ...] = (),
     ) -> None:
         super().__init__(timeout=600)
         self.providers = providers
         self.runtime = runtime
+        self.tenant_id = tenant_id
         self.account_id = account_id
         self.allowed_user_id = allowed_user_id
         self.user_name = user_name
@@ -112,7 +120,7 @@ class CascadePreviewView(discord.ui.LayoutView):
             else "daimon"
         )
         container = build_cascade_preview_container(
-            preview, bot_display_name=bot_display_name, providers=providers
+            preview, bot_display_name=bot_display_name, providers=providers, scope=scope
         )
         container.add_item(layout.hairline())
         container.add_item(action_row)
@@ -120,14 +128,14 @@ class CascadePreviewView(discord.ui.LayoutView):
 
     async def _on_confirm(self, interaction: discord.Interaction) -> None:
         if not self.runtime.settings.privacy.delete_enabled:
-            await interaction.response.send_message(
-                embed=build_notice_embed(DELETE_PAUSED), ephemeral=True
-            )
+            await interaction.response.send_message(view=notice_card(DELETE_PAUSED), ephemeral=True)
             return
         await interaction.response.send_modal(
             DeleteConfirmModal(
                 runtime=self.runtime,
+                tenant_id=self.tenant_id,
                 account_id=self.account_id,
+                allowed_user_id=self.allowed_user_id,
                 user_name=self.user_name,
             )
         )
@@ -138,6 +146,7 @@ class CascadePreviewView(discord.ui.LayoutView):
 
         new_view = PrivacyPanelView(
             runtime=self.runtime,
+            tenant_id=self.tenant_id,
             account_id=self.account_id,
             allowed_user_id=self.allowed_user_id,
             user_name=self.user_name,
@@ -152,7 +161,7 @@ class CascadePreviewView(discord.ui.LayoutView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]  # base uses broader Interaction[Client] type
         if interaction.user.id != self.allowed_user_id:
             await interaction.response.send_message(
-                embed=build_notice_embed("Only the command invoker can use these buttons."),
+                view=notice_card("Only the command invoker can use these buttons."),
                 ephemeral=True,
             )
             return False

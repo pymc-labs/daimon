@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 import anthropic
@@ -20,10 +21,15 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.agent_ownership import (
+    agent_name_lock,
+    agent_records_in_transaction,
+    own_agent_names,
+)
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.authz import Action, AgentRef, Subject, authorize
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
+from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL_COPY, MA_METADATA_KEY_MANAGED
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
@@ -35,20 +41,24 @@ from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigR
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
-    policy_write_transaction,
+    lock_policy_writes_exclusive_retrying,
     set_access_policy,
 )
+from daimon.core.stores.agent_avatars import normalize_agent_name
+from daimon.core.stores.mcp_tokens import revoke_agent_tokens
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
 
+
 ArchiveRefusal = Literal[
     "admin_required",
     "sealed_channel",
     "not_found",
     "ambiguous",
+    "changed",
     "not_channel_copy",
     "other_channel",
     "default_agent",
@@ -61,6 +71,7 @@ _REFUSALS: dict[ArchiveRefusal, str] = {
     "sealed_channel": SEALED_REFUSAL,
     "not_found": "There is no agent by that name.",
     "ambiguous": "More than one agent has that name, or it changed: list the agents again.",
+    "changed": "The agent changed. Find it by its current name and try again.",
     "not_channel_copy": (
         "That agent wasn't made as a channel's own copy, so this tool doesn't archive it."
     ),
@@ -164,15 +175,30 @@ async def archive_channel_copy(
         name=name,
         expected_ma_agent_id=expected_ma_agent_id,
     )
-    names = {n for n in agent_pin_names(agent.name, agent.metadata) if n}
-    async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+    names = own_agent_names(name, agent)
+    async with agent_name_lock(
+        sessionmaker, tenant_id=tenant_id, name=name, aliases=names
+    ) as session:
+        records = await agent_records_in_transaction(session)
+        active = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
+        live = next((other for other in active if other.id == agent.id), None)
+        if live is None or not set(own_agent_names("", live)).issubset(names):
+            raise ChannelCopyArchiveRefused("changed")
+        used = {
+            alias
+            for other in active
+            if other.id != agent.id
+            for alias in own_agent_names("", other)
+        }
+        remaining = tuple(alias for alias in names if alias not in used)
+        await lock_policy_writes_exclusive_retrying(session, tenant_id=tenant_id)
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
         decision = authorize(
             policy,
             subject=subject,
             action=Action.ARCHIVE_CHANNEL_COPY,
-            agent=AgentRef.of(name, *names),
+            agent=AgentRef.of(name, *agent_pin_names(live.name, live.metadata)),
         )
         if not decision:
             raise ChannelCopyArchiveRefused(
@@ -181,7 +207,7 @@ async def archive_channel_copy(
         tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
         refusal = archive_refusal(
             name=name,
-            metadata=agent.metadata,
+            metadata=live.metadata,
             policy=policy,
             tenant=tenant,
             channels=channels,
@@ -191,13 +217,25 @@ async def archive_channel_copy(
         if refusal is not None:
             raise ChannelCopyArchiveRefused(refusal)
         await archive_agent(
-            client, agent.id, scope=resource_scope(tenant_id=str(tenant_id)), records=sessionmaker
+            client, live.id, scope=resource_scope(tenant_id=str(tenant_id)), records=records
         )
-        updated = without_agent_rules(policy, names)
+        await revoke_agent_tokens(
+            session,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live.id),
+            now=datetime.now(UTC),
+        )
+        updated = without_agent_rules(policy, remaining)
         if updated != policy:
             await set_access_policy(session, tenant_id=tenant_id, policy=updated)
-        for each in names:
-            await clear_agent_references(session, tenant_id=tenant_id, agent_name=each)
+        used_avatars = {normalize_agent_name(alias) for alias in used}
+        for each in remaining:
+            await clear_agent_references(
+                session,
+                tenant_id=tenant_id,
+                agent_name=each,
+                keep_avatar=normalize_agent_name(each) in used_avatars,
+            )
     try:
         await archive_memory_store_for_agent(
             client,

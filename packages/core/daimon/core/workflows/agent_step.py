@@ -33,6 +33,7 @@ from daimon.core.config import Settings
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.headless_runner import LaneFiles, StepTurn
+from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.lead_intake_execution import (
     DECIDE_ONLY,
     DECIDE_STEP_SKILLS,
@@ -83,11 +84,13 @@ from daimon.core.workflows.action_step import (
     ToolClient,
     created_so_far,
     exposed,
+    record_waived,
     review_proposals,
     reviewed,
     send_approved,
     send_proposals,
     step_scopes,
+    waived,
 )
 from daimon.core.workflows.brief import (
     DECIDE_NUDGE,
@@ -469,6 +472,7 @@ def step_decider(
     scopes: Sequence[WriteScope] = (),
     paths: Mapping[str, Collection[str]] | None = None,
     created: Mapping[str, Collection[str]] | None = None,
+    waived: Callable[[str], Awaitable[None]] | None = None,
 ) -> Callable[[PolicyApproval], PolicyApproval]:
     """Wrap the unattended decider with the step's grant, its `tools` list and its `writes`;
     every other call, Daimon's own included, goes through `decide_unattended_call` (`exposed`:
@@ -476,10 +480,13 @@ def step_decider(
     A write to propose or ask about must pass the unattended decider first. A call the agent's
     tool rules ask about is asked of the step's reviewers, where someone reviews it.
     `scopes` are the step's granted `writes_to`; their `created_by` ids are `created` (earlier
-    steps) plus what this turn's calls returned at `paths`."""
+    steps) plus what this turn's calls returned at `paths`. `waived` records each write an
+    untrusted-input waiver lets through unreviewed; set only when one applies in this run."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
     decide_only = is_decide_step(node)
     research_only = is_research_step(node)
+    # Daimon's memory tools stand for the built-ins a Claude step reads its memory with.
+    memory = not MEMORY_BUILTINS.isdisjoint(tools_of(node).builtins)
     scoped = {s.tool for s in scopes}
     made: dict[str, set[str]] = {k: set(v) for k, v in (created or {}).items()}
 
@@ -544,6 +551,7 @@ def step_decider(
                     listed is not None
                     and inner.tool_name not in OWN_TOOLS
                     and inner.key not in listed
+                    and not (memory and inner.tool_name in HOST_MEMORY_TOOLS)
                 ):
                     return _deny(f"Refused {inner.key}: this step may only use its listed tools.")
             if inner.server_name is not None and not (own and inner.tool_name in OWN_TOOLS):
@@ -555,6 +563,7 @@ def step_decider(
                         write_rule(writes, inner.key),
                         test=test,
                         exposed=exposed,
+                        waived=waived is not None,
                         args=cast("dict[str, JsonValue]", dict(inner.input)),
                         scopes=scopes,
                         created=made,
@@ -584,7 +593,10 @@ def step_decider(
                     if checked.allow or rule_asks(checked, own):
                         return await propose(inner, _WHY.get(decision.reason or ""))
                     return checked
-                return await or_ask(await base.decide(call), inner, own)
+                result = await or_ask(await base.decide(call), inner, own)
+                if waived is not None and decision.reason == "waived" and result.allow:
+                    await waived(inner.key)
+                return result
             return await base.decide(call)
 
         return PolicyApproval(decide=decide, observe=observe if paths else None)
@@ -652,6 +664,12 @@ async def work_decider(
     test = work.run.mode == "test"
     scopes = await step_scopes(sm, settings, work, node)
     policy = step_policy(settings.tool_safety, node.writes, scopes, test=test)
+    waiver = waived(work)
+
+    async def record(tool: str) -> None:
+        assert waiver is not None
+        await record_waived(sm, work, [tool], waiver, datetime.now(UTC))
+
     decide = step_decider(
         node,
         attempt_id=attempt_id,
@@ -663,6 +681,7 @@ async def work_decider(
         scopes=scopes,
         paths=created_paths(work.spec) if work.run.mode == "live" else {},
         created=await created_so_far(sm, work.run.id) if scopes else None,
+        waived=record if waiver is not None else None,
     )
     return policy, decide
 

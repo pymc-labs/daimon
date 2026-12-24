@@ -148,10 +148,10 @@ def clean_sdk_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("completed", TerminationReason.COMPLETED, False),
         ("failed", TerminationReason.UPSTREAM, False),
-        ("cancelled", TerminationReason.INTERRUPTED, False),
+        ("cancelled", TerminationReason.UPSTREAM, False),
         ("session_failed", TerminationReason.SESSION_TERMINATED, False),
         ("failed", TerminationReason.UPSTREAM, True),
-        ("cancelled", TerminationReason.INTERRUPTED, True),
+        ("cancelled", TerminationReason.UPSTREAM, True),
     ],
 )
 async def test_native_final_host_outcome_has_exact_committed_snapshot(

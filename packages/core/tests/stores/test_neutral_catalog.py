@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -17,7 +19,12 @@ from daimon.core._models import (
 )
 from daimon.core.purge import purge_account
 from daimon.core.skills.ingest import SkillBundle, bundle_from_files, bundle_from_markdown
-from daimon.core.stores.neutral_catalog import CatalogConflict, PostgresNeutralCatalog
+from daimon.core.stores.neutral_catalog import (
+    LIBRARY_AGENT_NAME,
+    CatalogConflict,
+    PostgresNeutralCatalog,
+    version_created_at,
+)
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import (
     ChannelRef,
@@ -31,13 +38,29 @@ from mux.contracts.ids import (
 from mux.contracts.resources import Agent, AgentSpec
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 10, 10, tzinfo=UTC)
 MARKDOWN = "---\nname: planning\ndescription: Plan tasks\n---\nMake a plan.\n"
 type Provider = Literal["openai", "gemini"]
 type Setup = tuple[async_sessionmaker[AsyncSession], Scope, Scope, Scope]
+
+
+@pytest.mark.parametrize(
+    "module", ["daimon.core.stores.neutral_catalog", "daimon.core.skills.ingest"]
+)
+def test_the_catalog_imports_on_its_own(module: str) -> None:
+    """The defaults package loads the skill services, which load the catalog: neither may need
+    the other half-loaded."""
+    run = subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
 
 
 @pytest_asyncio.fixture
@@ -310,6 +333,79 @@ async def test_concurrent_skill_claims_cannot_transfer_ownership(setup: Setup) -
     assert len(await store(sessions).list_skills(scope)) == 1
 
 
+async def test_two_editors_version_one_library_skill_that_outlives_its_writers(
+    setup: Setup,
+) -> None:
+    """Library versions are the team's: numbered in turn, kept when a writer is erased."""
+    sessions, scope, other, foreign = setup
+    library = PostgresNeutralCatalog(
+        sessions, provider="selfhosted", account_scope_id=scope.tenant_id
+    )
+    first, second = bundle_from_markdown(MARKDOWN), bundle_from_markdown(MARKDOWN + "More.\n")
+
+    v1 = await library.put_library_skill(scope, skill_id="skill_lib", bundle=first)
+    v2 = await library.put_library_skill(other, skill_id="skill_lib", bundle=second)
+    again = await library.put_library_skill(scope, skill_id="skill_lib", bundle=first, version="1")
+    with pytest.raises(CatalogConflict):
+        await library.put_library_skill(scope, skill_id="skill_lib", bundle=second, version="1")
+    await purge_account(
+        doors=(), confirmation=None, sm=sessions, account_id=uuid.UUID(scope.account_id)
+    )
+
+    assert (v1.version, v2.version, again) == ("1", "2", v1), (
+        "versions follow on, writes are idempotent"
+    )
+    assert [row.bundle for row in await library.library_versions(other, "skill_lib")] == [
+        first,
+        second,
+    ], "both versions stay after the first writer is erased"
+    assert await library.list_skills(other) == (), "a library version is no person's own skill"
+    with pytest.raises(ScopeViolation):
+        await library.get_library_skill(foreign, "skill_lib", "1")
+    with pytest.raises(ValueError, match="agent name"):
+        await library.put_skill(
+            other,
+            skill_id="own",
+            version="1",
+            agent_name=LIBRARY_AGENT_NAME,
+            display_title="t",
+            bundle=first,
+        )
+
+
+async def test_a_version_time_is_the_teams_and_unknown_before_it_was_recorded(
+    setup: Setup,
+) -> None:
+    """Anyone in the team reads when a version was stored, whoever stored it; a version
+    stored before versions recorded a time has none."""
+    sessions, scope, _other, _ = setup
+    catalog = PostgresNeutralCatalog(
+        sessions, provider="selfhosted", account_scope_id=scope.tenant_id
+    )
+    for version in ("1", "2"):
+        await catalog.put_skill(
+            scope,
+            skill_id="skill_own",
+            version=version,
+            agent_name="dev",
+            display_title="t",
+            bundle=bundle_from_markdown(MARKDOWN + version),
+        )
+    tenant = uuid.UUID(scope.tenant_id)
+    async with sessions() as session, session.begin():
+        await session.execute(
+            update(NeutralSkillVersion)
+            .where(NeutralSkillVersion.version == "1")
+            .values(created_at=None)
+        )
+        times = [
+            await version_created_at(session, tenant_id=tenant, skill_id="skill_own", version=v)
+            for v in ("1", "2")
+        ]
+
+    assert times[0] is None and times[1] is not None, times
+
+
 @pytest.mark.parametrize("provider", ("openai", "gemini"))
 async def test_account_purge_cascades_catalog_data_and_preserves_other_account(
     setup: Setup,
@@ -328,7 +424,9 @@ async def test_account_purge_cascades_catalog_data_and_preserves_other_account(
             display_title="dev planning",
             bundle=bundle,
         )
-    result = await purge_account(sm=sessions, account_id=uuid.UUID(scope.account_id))
+    result = await purge_account(
+        doors=(), confirmation=None, sm=sessions, account_id=uuid.UUID(scope.account_id)
+    )
     assert result.db.accounts == 1
     async with sessions() as session:
         for table in (NeutralAgentRevision, NeutralSkillVersion):
@@ -444,7 +542,7 @@ async def test_archiving_an_agent_clears_its_shared_copies_through_the_delete_pa
     setup: Setup,
 ) -> None:
     """The archive flow's reference sweep reaches the shared owner's catalog rows."""
-    from daimon.core.agent_lifecycle import forget_archived_agent
+    from daimon.core.agent_lifecycle import _forget_archived_agent
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.testing.ma_models import ma_agent
 
@@ -458,12 +556,14 @@ async def test_archiving_an_agent_clears_its_shared_copies_through_the_delete_pa
         scope, f"root:{gone}:1:openai", agent(scope, "openai"), expected_revision=0
     )
 
-    await forget_archived_agent(
-        sessions,
-        tenant_id=tenant,
-        name="doomed",
-        agent=ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant),
-    )
+    async with sessions.begin() as session:
+        await _forget_archived_agent(
+            session,
+            tenant_id=tenant,
+            names=("doomed",),
+            keep_avatars=frozenset(),
+            agent=ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant),
+        )
 
     assert await _rows(sessions, held) == (0, 0), "the archive flow removes the thread's copies"
     assert await _rows(sessions, other) == (1, 1), "another agent's shared copy stays"

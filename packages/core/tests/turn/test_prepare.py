@@ -559,8 +559,11 @@ def test_prepared_turn_public_fields_exclude_recorder() -> None:
         "session_ref",
         "runtime",
         "native_chat_session_id",
+        "hosted_receiver_names",
         "snapshot",
         "env_sha256",
+        "model_input",
+        "observe_unbilled",
     }, "PreparedTurn must expose exactly the documented public fields"
     assert next(f for f in dataclasses.fields(PreparedTurn) if f.name == "runtime").default is None
 

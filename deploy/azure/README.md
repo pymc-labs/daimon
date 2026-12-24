@@ -274,13 +274,12 @@ your local parameter file's
 "modelCapacity": { "value": 1 }
 ```
 
-Select that deployment with `daimon selfhosted init --model gpt-6-luna` for
-the smoke-test agent. Configure the matching deployment-to-model mapping and
-verified tariffs in `DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS` and
-`DAIMON_BILLING__SELFHOSTED__MODELS` before running turns. Selfhosted pricing
-is operator-configured, with no built-in model price table; unpriced
-deployments are refused before harness calls. Use rates verified for your
-Azure region, SKU and contract; changing the model default does not supply a tariff.
+List that deployment with its prices in the harness's providers file
+(`HARNESS_PROVIDERS_FILE`) and select it with
+`daimon selfhosted init --default-model azure/gpt-6-luna`. Turns are priced from
+the model list the harness serves; a model it lists without a price is refused
+before any harness call. Use rates verified for your Azure region, SKU and
+contract.
 
 ## Teams bot
 
@@ -437,7 +436,11 @@ Daimon setup procedure. Provisioning an AI account alone does not switch Daimon'
 backend or prove a turn works. There is no persistent `/app/runtime` mount in
 this baseline; the existing OpenAI hosted-backend runtime-file setup needs
 additional storage/mount configuration if used. The selfhosted driver uses its
-separate environment/agent records and harness deployment.
+separate environment/agent records and harness deployment. Daimon reaches that
+harness with a bearer token over HTTP(S): set `HARNESS_TOKEN` on the harness
+and the same value in `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. It does not
+sign in with Entra or use a session pool, and `daimon selfhosted init` must be
+run again for an environment set up earlier.
 
 For upgrades, stop traffic and serving processes before a migration that
 requires exclusive access. Run init once with the new image, verify it succeeds,
@@ -519,30 +522,8 @@ Plan retention and cleanup before storing artifacts. Offline tests validate
 wiring and role scopes; live identity, RBAC propagation and signed-download
 verification remain deployment checks.
 
-## Monthly budget
+## Capacity and data location
 
-Planning estimate in USD for 730 hours, pay-as-you-go, a small US-region
-installation, before tax/discounts. These are estimates, not a subscription
-quote; confirm prices in the selected region before deploying.
-
-| Item | Estimated monthly cost |
-| --- | ---: |
-| Four ACA replicas, aggregate 2 vCPU / 4 GiB, billed active throughout | $150–170 |
-| B1ms PostgreSQL plus 32 GiB storage, light backup use | $20–35 |
-| Basic ACR | $5–6 |
-| Log Analytics, light ingestion below 5 GiB/month | $0–15 |
-| Blob and Key Vault, light storage/operations | $1–5 |
-| Baseline subtotal | **$176–231/month** |
-
-ACA can charge less for eligible idle replicas; gateway/scheduler processes
-cannot simply scale to zero. Init-job compute, network egress, hosted-agent
-session compute and model tokens are additional usage charges. Capacity on a
-Standard model deployment is quota, not a prepaid token allowance. GlobalStandard
-can route inference outside the resource region; it is not a tenant/region
-residency guarantee. Select a supported SKU consistent with the intended policy.
-
-Sources: [ACA pricing](https://azure.microsoft.com/en-us/pricing/details/container-apps/),
-[PostgreSQL pricing](https://azure.microsoft.com/en-us/pricing/details/postgresql/flexible-server/),
-[ACR pricing](https://azure.microsoft.com/en-us/pricing/details/container-registry/),
-[Log Analytics pricing](https://azure.microsoft.com/en-us/pricing/details/monitor/),
-[Azure OpenAI pricing](https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/).
+Allow for continuously running workers, storage, network traffic and model usage.
+Check resource quotas before deployment. GlobalStandard can route inference
+outside the resource region. Choose a deployment type that fits your data policy.

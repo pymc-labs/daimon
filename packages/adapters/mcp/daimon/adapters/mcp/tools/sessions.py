@@ -13,7 +13,7 @@ unknown vs. forbidden so existence isn't leaked.
 from __future__ import annotations
 
 import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -34,11 +34,14 @@ from daimon.adapters.mcp.tools._session_access import (
     session_belongs_to_caller,
     sessions_outside_seals,
 )
+from daimon.core.agent_chat_turns import handle_of
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag, list_agents_by_tenant
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
 from daimon.core.turn_origin import redact_turn_origin_ids
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from mux.contracts.events import Event
 from mux.errors import ScopeViolation
 from pydantic import BaseModel, ConfigDict
 
@@ -68,6 +71,23 @@ class SessionInfo(BaseModel):
             created_at=s.created_at,
             updated_at=s.updated_at,
             archived_at=s.archived_at,
+        )
+
+    @classmethod
+    def from_conversation(cls, row: AgentChatConversationRow) -> SessionInfo:
+        """An agent chat conversation on another provider, under its `chat_` handle: idle
+        once its turn ended, a failed turn's error as the hint."""
+        running = row.status == "running"
+        return cls(
+            id=handle_of(row.id),
+            agent_id=row.agent_id,
+            agent_name=row.agent_name,
+            title=row.title,
+            status="running" if running else "idle",
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            archived_at=row.archived_at,
+            hint=None if running else row.error,
         )
 
 
@@ -107,6 +127,28 @@ class SessionEventOut(BaseModel):
         """
         raw = redact_turn_origin_ids(event.model_dump(mode="json"))
         return cls.model_validate(raw)
+
+    @classmethod
+    def from_journal(cls, event: Event) -> SessionEventOut | None:
+        """A provider journal event as the Managed Agents event it stands for (a turn's end
+        reads as `session.status_idle`); None for a streamed preview, which is no history."""
+        if event.authority == "preview":
+            return None
+        at = (event.occurred_at or event.observed_at).isoformat()
+        payload: dict[str, Any] = event.model_dump(mode="json")["payload"]
+        content: object = payload.pop("content", None)
+        kind = event.type
+        if kind == "session.turn_ended":
+            kind, payload["stop_reason"] = "session.status_idle", {"type": "end_turn"}
+        raw: dict[str, Any] = {
+            **payload,
+            "id": event.id,
+            "type": kind,
+            "content": cast("list[Any]", content) if isinstance(content, list) else None,
+            "created_at": at,
+            "processed_at": at,
+        }
+        return cls.model_validate(redact_turn_origin_ids(raw))
 
 
 def _session_belongs_to_caller(session: BetaManagedAgentsSession, auth: AuthIdentity) -> bool:

@@ -3,17 +3,21 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
-from daimon.core.anthropic_guard import without_anthropic
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, without_anthropic
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
+from daimon.core.features.service import set_workspace_feature
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import helper_asks
-from daimon.core.stores.agent_helpers import set_helpers
+from daimon.core.stores import agent_owners, helper_asks
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, TurnOriginRow, UploadedFile
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -36,13 +40,21 @@ class _World:
     def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
         self.sessionmaker = sessionmaker
         self.agents: list[dict[str, object]] = []
+        self.listings = 0
 
-    def runtime(self, public_url: str | None = None) -> McpRuntime:
+    def _list(self) -> httpx.Response:
+        self.listings += 1
+        return list_response(self.agents)
+
+    def runtime(self, public_url: str | None = None, *, keyed: bool = True) -> McpRuntime:
         router = MARouter()
-        router.add("GET", r"/v1/agents", lambda _r, _m: list_response(self.agents))
+        router.add("GET", r"/v1/agents", lambda _r, _m: self._list())
+        client = build_fake_anthropic(router.dispatch)
         return McpRuntime(
             session_factory=self.sessionmaker,
-            client=build_fake_anthropic(router.dispatch),
+            client=client
+            if keyed
+            else client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER),
             settings=Settings(
                 database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://test/test")),
                 anthropic=AnthropicSettings(api_key=SecretStr("test")),
@@ -58,9 +70,14 @@ async def _setup(
     *,
     serving: bool = True,
     helper_of: uuid.UUID | None = None,
+    sender_foreign: bool = False,
+    role: Role = Role.USER,
 ) -> tuple[_World, AuthIdentity, TurnOriginRow]:
+    """A Slack turn in C1 whose person may ask argon (theirs) and other (pinned to C1),
+    but not theirs (another member's), elsewhere (pinned to C9) or gated (by role)."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
+    someone = await make_account(db_session, tenant=tenant)
     now = datetime.now(UTC)
     origin = await create_origin(
         db_session,
@@ -74,7 +91,7 @@ async def _setup(
         configuration_target_ma_agent_id=None,
         configuration_target_name=None,
         role=Role.USER,
-        sender_foreign=False,
+        sender_foreign=sender_foreign,
         shared_channel=False,
         expires_at=now + timedelta(minutes=10),
         now=now,
@@ -83,27 +100,61 @@ async def _setup(
     )
     if serving:
         await mark_serving_helpers(db_session, origin_id=origin.id)
-    await set_helpers(
-        db_session, tenant_id=tenant.id, agent_id="ag_lead", helper_ids=["ag_argon", "ag_gone"]
+    for agent_id, owner in (
+        ("ag_argon", account),
+        ("ag_elsewhere", account),
+        ("ag_theirs", someone),
+    ):
+        await agent_owners.set_owner(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
+            owner_account_id=owner.id,
+            source="created",
+        )
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(
+            agent_rules={
+                "other": AgentRule(runs_in=("C1",)),
+                "gated": AgentRule(runs_in=("C1",), invoker_role_ids=("123",)),
+                "elsewhere": AgentRule(runs_in=("C9",)),
+            },
+        ),
     )
     await db_session.commit()
     world = _World(sessionmaker)
-    for agent_id, name in (("ag_lead", "lead"), ("ag_argon", "argon"), ("ag_other", "other")):
+    for agent_id, name in (
+        ("ag_lead", "lead"),
+        ("ag_argon", "argon"),
+        ("ag_gone", "gone"),
+        ("ag_other", "other"),
+        ("ag_theirs", "theirs"),
+        ("ag_elsewhere", "elsewhere"),
+        ("ag_gated", "gated"),
+    ):
         world.agents.append(
             ma_agent_payload(
                 id=agent_id,
                 name=name,
                 description="Reads papers" if name == "argon" else None,
                 metadata={MA_METADATA_KEY_TENANT: str(tenant.id), MA_METADATA_KEY_NAME: name},
+                archived_at=now if name == "gone" else None,
             )
         )
     auth = auth_identity(
-        account.id, tenant.id, role=Role.USER, platform="slack", chat_session_id="test-session"
+        account.id,
+        tenant.id,
+        role=role,
+        platform="slack",
+        platform_user_id="U1",
+        chat_session_id="test-session",
     )
     return world, auth, origin
 
 
-async def test_the_roster_lists_live_helpers_only(
+async def test_the_roster_lists_the_agents_the_person_may_use_here(
     db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     world, auth, origin = await _setup(db_session, committing_sessionmaker)
@@ -113,12 +164,91 @@ async def test_the_roster_lists_live_helpers_only(
     )
 
     assert [(h.agent_id, h.name, h.purpose) for h in listed.helpers] == [
-        ("ag_argon", "argon", "Reads papers")
-    ], "an archived or deleted helper and an agent not on the list never show"
+        ("ag_argon", "argon", "Reads papers"),
+        ("ag_other", "other", None),
+    ], (
+        "their own agent and one pinned here, with no setup; never the answering agent, an "
+        "archived one, another member's unrouted agent, one pinned elsewhere or a role-gated one"
+    )
 
 
-async def test_a_self_hosted_agent_lists_its_self_hosted_helpers(
+@pytest.mark.parametrize(
+    ("role", "sender_foreign", "names"),
+    [
+        (Role.ADMIN, False, ["argon", "other", "theirs"]),
+        (Role.USER, True, []),
+    ],
+)
+async def test_an_admin_also_asks_unrouted_agents_and_a_foreign_sender_none(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    role: Role,
+    sender_foreign: bool,
+    names: list[str],
+) -> None:
+    world, auth, origin = await _setup(
+        db_session, committing_sessionmaker, role=role, sender_foreign=sender_foreign
+    )
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        world.runtime(), auth, origin_context_id=str(origin.id)
+    )
+
+    assert [h.name for h in listed.helpers] == names
+
+
+async def test_with_ask_agents_off_only_copies_of_self_may_be_asked(
     db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, serving=False)
+    async with committing_sessionmaker.begin() as session:
+        await mark_serving_helpers(session, origin_id=origin.id, self_helpers=True)
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=auth.tenant_id,
+            platform="slack",
+            key="ask_agents",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
+    runtime = world.runtime()
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id)
+    )
+    assert [h.name for h in listed.helpers] == ["self"]
+    with pytest.raises(ToolError, match="An admin can turn on Ask other agents"):
+        await tool._ask_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            runtime,
+            auth,
+            origin_context_id=str(origin.id),
+            helper="argon",
+            message="hi",
+            wait=False,
+        )
+    copy = await tool._ask_helper_impl(  # pyright: ignore[reportPrivateUsage]
+        runtime, auth, origin_context_id=str(origin.id), helper="self", message="hi", wait=False
+    )
+    assert copy.helper == tool.COPY_NAME, "a copy of itself is still asked"
+
+
+@pytest.mark.parametrize(
+    ("asker", "keyed", "names"),
+    [
+        ("lead-sh", True, ["argon", "other", "argon-sh"]),
+        ("lead", True, ["argon", "other", "argon-sh"]),
+        ("lead-sh", False, ["argon-sh"]),
+    ],
+    ids=["self-hosted-asker", "claude-asker", "no-anthropic-key"],
+)
+async def test_a_self_hosted_turn_asks_claude_agents_where_claude_is_available(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    asker: str,
+    keyed: bool,
+    names: list[str],
 ) -> None:
     world, auth, origin = await _setup(db_session, committing_sessionmaker)
     scope = Scope(
@@ -128,8 +258,8 @@ async def test_a_self_hosted_agent_lists_its_self_hosted_helpers(
         authorization_id="test",
     )
     agents = SelfHostedAgents(committing_sessionmaker)
-    ids = [
-        (
+    ids = {
+        name: (
             await agents.create(
                 scope,
                 AgentSpec(name=name, model=ModelRef(provider=LOOP.provider, id="gpt-6-luna")),
@@ -137,17 +267,25 @@ async def test_a_self_hosted_agent_lists_its_self_hosted_helpers(
             )
         ).ref.id
         for name in ("lead-sh", "argon-sh")
-    ]
+    }
     async with committing_sessionmaker.begin() as session:
-        await set_helpers(session, tenant_id=auth.tenant_id, agent_id=ids[0], helper_ids=ids[1:])
-    origin = origin.model_copy(update={"responder_ma_agent_id": ids[0]})
+        await agent_owners.set_owner(
+            session,
+            tenant_id=auth.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ids["argon-sh"]),
+            owner_account_id=auth.account_id,
+            source="created",
+        )
+    responder = ids.get(asker, "ag_lead")
+    origin = origin.model_copy(update={"responder_ma_agent_id": responder, "serves_helpers": True})
 
     with without_anthropic():
-        roster = await tool._roster(world.runtime(), auth, origin)  # pyright: ignore[reportPrivateUsage]
+        roster = await tool.askable_agents(world.runtime(keyed=keyed), auth, origin)
 
-    assert [(h.agent_id, h.name) for h in roster] == [(ids[1], "argon-sh")], (
-        "a self-hosted conversation reads the tenant's own agents, never Anthropic"
+    assert [h.name for h in roster] == names, (
+        "a self-hosted turn lists Claude agents too where this install holds an Anthropic key"
     )
+    assert world.listings == (1 if keyed else 0), "with no key, Anthropic is never called"
 
 
 async def test_an_ask_waits_for_the_helpers_reply(
@@ -189,8 +327,8 @@ async def test_an_ask_waits_for_the_helpers_reply(
     ("serving", "helper", "words"),
     [
         (False, "argon", "can't be asked from this conversation"),
-        (True, "other", "Your helpers: argon"),
-        (True, "ag_gone", "Your helpers: argon"),
+        (True, "lead", "You can ask: argon, other"),
+        (True, "ag_gone", "You can ask: argon, other"),
     ],
 )
 async def test_an_ask_is_refused_outside_a_serving_turn_or_the_roster(
@@ -211,6 +349,36 @@ async def test_an_ask_is_refused_outside_a_serving_turn_or_the_roster(
             message="hi",
             wait=False,
         )
+
+
+async def test_a_turn_that_serves_no_helpers_is_never_told_to_turn_the_setting_on(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """A routine, watch or relay turn can't ask however the setting stands, so the
+    refusal must not send its person to switch `ask_agents` on."""
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, serving=False)
+    async with committing_sessionmaker.begin() as session:
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=auth.tenant_id,
+            platform="slack",
+            key="ask_agents",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
+
+    with pytest.raises(ToolError) as refused:
+        await tool._ask_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            world.runtime(),
+            auth,
+            origin_context_id=str(origin.id),
+            helper="argon",
+            message="hi",
+            wait=False,
+        )
+    assert str(refused.value) == "Helpers can't be asked from this conversation."
 
 
 async def test_a_turn_asks_helpers_a_bounded_number_of_times(
@@ -414,7 +582,7 @@ async def test_an_agent_without_native_multiagent_asks_fresh_copies_of_itself(
         for part in ("first half", "second half")
     ]
 
-    assert [h.name for h in listed.helpers] == ["self", "argon"]
+    assert [h.name for h in listed.helpers] == ["self", "argon", "other"]
     async with committing_sessionmaker() as session:
         rows = await helper_asks.list_asks(
             session,

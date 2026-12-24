@@ -18,10 +18,21 @@ MAX_BYTES = 512 * 1024 * 1024
 MAX_ENTRIES = 50_000
 MAX_DEPTH = 32
 MAX_REPORT_BYTES = 32 * 1024
+# Rewritten from the request every turn (`workspace_exec.py`), so never stored.
+SECRET_FILES = frozenset({".daimon/.env", ".git-credentials"})
 
 
-def isolate_exporter(tool_uid: int, export_uid: int) -> None:
-    """Distinct signal/ptrace identity; filesystem access stays that of the tool."""
+class OverLimit(ValueError):
+    """An archive holds more than its limit allows."""
+
+
+def isolate_exporter(
+    tool_uid: int, export_uid: int, helper: str, groups: tuple[int, ...] = ()
+) -> None:
+    """Distinct signal/ptrace identity; filesystem access stays that of the tool.
+
+    Errors name `helper`, the program being isolated. `groups` are its supplementary groups.
+    """
     library = ctypes.CDLL(None, use_errno=True)
 
     class Header(ctypes.Structure):
@@ -36,12 +47,12 @@ def isolate_exporter(tool_uid: int, export_uid: int) -> None:
 
     def checked(result: int) -> None:
         if result != 0:
-            raise OSError(ctypes.get_errno(), "cannot isolate checkpoint exporter")
+            raise OSError(ctypes.get_errno(), f"cannot isolate {helper}")
 
     # The service's CAP_SETUID launches this tiny, trusted bootstrap as root.
     # Drop all privilege before opening any workspace path or parsing file data.
     checked(library.prctl(8, 1, 0, 0, 0))  # PR_SET_KEEPCAPS
-    os.setgroups([])
+    os.setgroups(list(groups))
     os.setresgid(tool_uid, tool_uid, tool_uid)
     os.setresuid(export_uid, export_uid, export_uid)
     header, data = Header(0x20080522, 0), (Data * 2)()
@@ -49,7 +60,7 @@ def isolate_exporter(tool_uid: int, export_uid: int) -> None:
     checked(library.capset(ctypes.byref(header), data))
     library.setfsuid(tool_uid)
     if library.setfsuid(-1) != tool_uid:
-        raise RuntimeError("checkpoint exporter filesystem identity unavailable")
+        raise RuntimeError(f"{helper} filesystem identity unavailable")
     data[0].effective = data[0].permitted = 0
     checked(library.capset(ctypes.byref(header), data))
     checked(library.prctl(8, 0, 0, 0, 0))
@@ -103,6 +114,8 @@ def _export_work(root: Path, output: BinaryIO, staged: BinaryIO) -> dict[str, ob
                     skip(prefix, "entry_cap")
                     return
                 name, path = entry.name, prefix + entry.name
+                if path in SECRET_FILES:
+                    continue
                 if not valid_name(path):
                     skip(path, "unsupported_name")
                     continue
@@ -190,7 +203,7 @@ def export_work(root: Path, output: BinaryIO, staged: BinaryIO | None = None) ->
         return _export_work(root, output, scratch)
 
 
-def restore_work(source: BinaryIO, target: Path) -> None:
+def restore_work(source: BinaryIO, target: Path, limit: int = MAX_BYTES) -> None:
     """Extract only bounded regular files and directories into a private empty dir."""
     size = 0
     seen: set[str] = set()
@@ -209,8 +222,8 @@ def restore_work(source: BinaryIO, target: Path) -> None:
                 raise ValueError("unsafe workspace checkpoint entry")
             seen.add(member.name)
             size += member.size
-            if size > MAX_BYTES or len(seen) > MAX_ENTRIES:
-                raise ValueError("workspace checkpoint exceeds limits")
+            if size > limit or len(seen) > MAX_ENTRIES:
+                raise OverLimit("workspace checkpoint exceeds limits")
             path = target.joinpath(*parts)
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if member.isdir():
@@ -227,7 +240,7 @@ def restore_work(source: BinaryIO, target: Path) -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) > 4:
-        isolate_exporter(int(sys.argv[3]), int(sys.argv[4]))
+        isolate_exporter(int(sys.argv[3]), int(sys.argv[4]), "checkpoint exporter")
     if len(sys.argv) > 2:
         with os.fdopen(int(sys.argv[2]), "w+b") as staged:
             report = export_work(Path(sys.argv[1]), sys.stdout.buffer, staged)

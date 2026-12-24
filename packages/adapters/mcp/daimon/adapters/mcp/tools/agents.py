@@ -11,14 +11,13 @@ import contextlib
 import datetime
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from functools import partial
 from typing import Annotated, Any, Final, Literal, cast
 
 import anthropic
-import anyio
 import httpx
 import structlog
-from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
 from anthropic.types.beta.agent_create_params import Tool
 from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
@@ -56,18 +55,25 @@ from daimon.adapters.mcp.tools.setup_target import (
     require_unsealed_agent,
     resolve_setup_agent,
 )
-from daimon.core import agent_editing, channel_backend
+from daimon.core import agent_editing, agent_fork, channel_backend
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.agent_catalog import provider_efforts
 from daimon.core.agent_changes import change_model
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_lifecycle import archive_sealed_refusal, forget_archived_agent
+from daimon.core.agent_lifecycle import (
+    AgentArchiveChanged,
+    AgentDiscardFailedError,
+    agent_creation,
+    archive_agent_and_cleanup,
+    archive_sealed_refusal,
+)
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
-from daimon.core.agent_ownership import agent_name_lock, member_copies_lock
+from daimon.core.agent_ownership import (
+    lock_agent_names,
+    lock_member_copies,
+)
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Surface
-from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.confirmation import agent_loss_word
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
@@ -78,6 +84,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_SETUP_HIDDEN,
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles, resolve_skill_names
+from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
 from daimon.core.errors import DaimonError, DefaultsError
 from daimon.core.features import model_input
 from daimon.core.ma_identity import derive_agent_uuid
@@ -87,11 +94,11 @@ from daimon.core.mcp_attach import (
     decide_mcp_replacement,
     replaced_server_url,
 )
-from daimon.core.memory_resource import archive_memory_store_for_agent
+from daimon.core.mcp_connection_names import DoorConnectionRefused, adds_or_repoints_door
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent, retrieve_agent
+from daimon.core.mux_compat import retrieve_agent
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.routing_facts import build_unrouted_note
 from daimon.core.skill_sync import SyncRepoFailure, sync_agent_skills, sync_report_failures
@@ -104,7 +111,7 @@ from fastmcp.exceptions import ToolError
 from mux.contracts.config import DEFAULT_BACKEND, ThreadMode
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Capability, Effort
-from mux.profiles import selectable_models
+from mux.profiles import open_models, selectable_models
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
 log = structlog.get_logger()
@@ -234,7 +241,7 @@ async def _with_providers(
     """Each agent's own provider setting, as the next conversation with it uses it."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores import agent_backends
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     if not infos:
         return infos
@@ -250,13 +257,13 @@ async def _with_providers(
         if setting is None or backend is None or backend == DEFAULT_BACKEND:
             placed.append(info.model_copy(update={"provider": DEFAULT_BACKEND}))
             continue
-        active = setting.model or backend_selection(backend).model
+        active = setting.model or fixed_default_model(backend)
         placed.append(info.model_copy(update={"provider": backend, "active_model": active}))
     return placed
 
 
 async def _build_agent_info(
-    client: AsyncAnthropic,
+    runtime: McpRuntime,
     agent: BetaManagedAgentsAgent,
     *,
     tenant_id: uuid.UUID,
@@ -264,7 +271,7 @@ async def _build_agent_info(
 ) -> AgentInfo:
     """Map an MA agent to ``AgentInfo`` with custom skill names resolved."""
     skill_titles, _truncated = await resolve_custom_skill_titles(
-        client, agents=[agent], tenant_id=tenant_id
+        runtime.client, agents=[agent], tenant_id=tenant_id, sessions=runtime.session_factory
     )
     return AgentInfo.from_ma(agent, sync_warnings=sync_warnings, skill_titles=skill_titles)
 
@@ -397,6 +404,7 @@ def _edit_deps(runtime: McpRuntime) -> agent_editing.AgentEditDeps:
         client=runtime.client,
         session_factory=runtime.session_factory,
         public_url=public_url,
+        door_names=runtime.settings.mcp_identity.door_names,
         denied_tools=runtime.settings.tool_safety.denied,
     )
 
@@ -450,7 +458,7 @@ async def _list_agents_impl(
         if (owned_in(owned, auth, row.id) or (not mine and caller.sees_agent(row)))
     ]
     skill_titles, _truncated = await resolve_custom_skill_titles(
-        runtime.client, agents=rows, tenant_id=auth.tenant_id
+        runtime.client, agents=rows, tenant_id=auth.tenant_id, sessions=runtime.session_factory
     )
     owners = await owner_labels(runtime, auth, [a.id for a in rows])
     infos = [
@@ -486,7 +494,7 @@ async def _get_agent_impl(
         location_channel_id=origin_channel_id(origin),
         location_thread_id=origin.thread_id if origin is not None else None,
     )
-    info = await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
+    info = await _build_agent_info(runtime, agent, tenant_id=auth.tenant_id)
     # The prompt is readable only by callers who could replace it: admins and the
     # agent's owner, on an agent chat tools may edit at all. A defaults-managed or system
     # agent's prompt stays withheld even from admins — the edit path is a fork,
@@ -561,16 +569,11 @@ async def _set_agent_builtin_tool_impl(
     current = [_ma_tool_to_param(t) for t in agent.tools]
     was = _builtin_enabled(current, tool)
     if enabled:
-        if auth.anthropic_disabled:
-            raise ToolError(
-                "This server runs its own model, so built-in tools can't be turned on here. "
-                "Nothing changed."
-            )
         refuse_forbidden_builtins(runtime, current, _with_builtin(current, tool, True))
     if (was or False) == enabled:
         state = "on" if enabled else "off"
         reason = "" if was is not None else f" ({name} has no built-in tools)"
-        info = await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
+        info = await _build_agent_info(runtime, agent, tenant_id=auth.tenant_id)
         return info.model_copy(
             update={"applies": f"{tool} is already {state} for {name}{reason}. Nothing changed."}
         )
@@ -585,7 +588,7 @@ async def _set_agent_builtin_tool_impl(
         )
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
-    info = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    info = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
     if _setup_hidden(updated, auth):
         info = info.for_member()
     (info,) = await _with_providers(runtime, auth, [info])
@@ -740,8 +743,8 @@ def _build_create_spec(
 async def _start_on_backend(
     runtime: McpRuntime,
     auth: AuthIdentity,
-    origin: TurnOriginRow | None,
     name: str,
+    ma_agent_id: str,
     backend: Provider,
     model: str,
 ) -> str:
@@ -756,11 +759,14 @@ async def _start_on_backend(
     from daimon.core.turn.notices import provider_name
     from mux.contracts.ids import ModelRef
 
-    del origin  # A new agent answers nowhere yet: its own source is the one read.
+    actual = await agent_editing.load_tenant_agent(
+        _edit_deps(runtime), actor=_edit_actor(auth), ma_agent_id=ma_agent_id
+    )
     service = channel_backend.make_backend_service(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = channel_backend.BackendActor(
         tenant_id=auth.tenant_id,
@@ -769,7 +775,11 @@ async def _start_on_backend(
     )
     try:
         agent = await channel_backend.load_backend_agent(
-            runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, agent_name=name
+            runtime.client,
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            agent_name=name,
+            actual_agent=actual,
         )
         # Its owner (the creator, recorded above) or an admin, as the write re-checks
         # (from the latent audit's dsh patch: a plain refusal, not a write-time one).
@@ -806,8 +816,6 @@ async def _create_agent_impl(
     backend: tuple[Provider, str] | None = None,
 ) -> AgentInfo:
     """Create `spec`; `backend` (from `_create_model`) starts it on another provider."""
-    from daimon.core.turn.notices import provider_name
-
     if spec.mcp_servers and not may_own(auth):
         _require_admin(auth)
     if spec.skills:
@@ -823,7 +831,7 @@ async def _create_agent_impl(
                 "Choosing a model provider is turned off here, so only Claude models "
                 "are available. Nothing was created."
             )
-        _require_selectable_model(*backend)
+        await _require_selectable_model(runtime, auth, *backend)
     origin = await get_chat_origin(runtime, auth, origin_context_id)
     await require_agent_creatable(
         runtime, auth, origin=turn_origin_place(origin) if origin is not None else None
@@ -853,10 +861,10 @@ async def _create_agent_impl(
     elif backend is not None:
         target, target_model = backend
 
-        async def start_there(_ma_agent_id: str) -> None:
+        async def start_there(ma_agent_id: str) -> None:
             nonlocal started
             started = await _start_on_backend(
-                runtime, auth, origin, spec.name, target, target_model
+                runtime, auth, spec.name, ma_agent_id, target, target_model
             )
 
         start = start_there
@@ -875,12 +883,7 @@ async def _create_agent_impl(
     except agent_editing.AgentNameTakenError as exc:
         raise ToolError(_name_taken(auth, spec.name)) from exc
     except agent_editing.AgentDiscardFailedError as exc:
-        there = provider_name(backend[0]) if backend is not None else "its provider"
-        raise ToolError(
-            f"{spec.name} couldn't start on {there}, and removing "
-            "it failed too, so it may still exist on Claude. Ask an admin to archive "
-            f"{spec.name}."
-        ) from exc.__cause__
+        raise ToolError(str(exc)) from exc
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
     queue_agent_face(
@@ -906,6 +909,7 @@ async def _create_agent_impl(
                 tenant_id=auth.tenant_id,
                 agent_name=spec.name,
                 repos=spec.skill_repos,
+                account_id=auth.account_id,
                 sessionmaker=runtime.session_factory,
                 fernet=runtime.fernet,
                 http_client=http_client,
@@ -918,7 +922,7 @@ async def _create_agent_impl(
             )
         warnings = sync_report_failures(report) or None
     info = await _build_agent_info(
-        runtime.client, ma_agent, tenant_id=auth.tenant_id, sync_warnings=warnings
+        runtime, ma_agent, tenant_id=auth.tenant_id, sync_warnings=warnings
     )
     if backend is not None:
         info = info.model_copy(update={"applies": started})
@@ -941,7 +945,7 @@ async def source_backend_for_copy(
     choice being off) leaves nothing behind."""
     from daimon.core.stores import agent_backends
     from daimon.core.turn.notices import provider_name
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     async with runtime.session_factory() as session:
         revision = await agent_backends.current(
@@ -959,7 +963,7 @@ async def source_backend_for_copy(
             "another provider's is turned off here, so a copy of it can't start there. "
             "Nothing was created."
         )
-    return backend, revision.model or backend_selection(backend).model or ""
+    return backend, revision.model or fixed_default_model(backend) or ""
 
 
 async def start_copy_on_source_backend(
@@ -969,41 +973,12 @@ async def start_copy_on_source_backend(
     carry: tuple[Provider, str] | None,
     copy_name: str,
     copy_ma_agent_id: str,
-    archive_on_failure: bool = True,
 ) -> str | None:
-    """Start a just-made copy on `carry` (`source_backend_for_copy`), sweep item 3.
-
-    A copy's definition is a Managed Agents record, so without this a copy of a GPT or
-    Gemini agent silently answered (and billed) on Claude. Through the switch's own
-    preview and write (`_start_on_backend`). If it can't start there, the copy is
-    archived (shielded, like create's) and the person is told plainly. Returns what
-    to say about where it runs, or None for a copy of a Claude agent.
-    """
-    from daimon.core.turn.notices import provider_name
-
+    """Start a copy on its source's provider inside the caller's creation guard."""
     if carry is None:
         return None
     backend, model = carry
-    try:
-        return await _start_on_backend(runtime, auth, None, copy_name, backend, model)
-    except BaseException as exc:
-        if not archive_on_failure:
-            raise  # the caller archives it (a channel's copy: `_archive_unused_copy`)
-        removed = False
-        with anyio.CancelScope(shield=True):
-            removed = await _discard_created(runtime, auth, copy_ma_agent_id)
-        if not removed and isinstance(exc, Exception):
-            raise ToolError(
-                f"{copy_name} couldn't start on {provider_name(backend)}, and removing it "
-                "failed too, so it may still exist on Claude. Ask an admin to archive "
-                f"{copy_name}."
-            ) from exc
-        raise
-
-
-async def _discard_created(runtime: McpRuntime, auth: AuthIdentity, ma_agent_id: str) -> bool:
-    """Archive an agent this call made and couldn't finish; False when that failed too."""
-    return await agent_editing.discard_created(_edit_deps(runtime), _edit_actor(auth), ma_agent_id)
+    return await _start_on_backend(runtime, auth, copy_name, copy_ma_agent_id, backend, model)
 
 
 def _reject_reserved_servers(
@@ -1060,6 +1035,7 @@ async def _change_agent_model(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = agent_editing.AgentActor(
         tenant_id=auth.tenant_id,
@@ -1171,6 +1147,27 @@ async def _update_agent_impl(
         except DefaultsError as exc:
             raise ToolError(str(exc)) from exc
 
+    if mcp_servers is not None and (door_names := runtime.settings.mcp_identity.door_names):
+        existing_pairs = {(server.name, server.url) for server in agent.mcp_servers or []}
+        proposed = merge_mcp_servers_with_ma(mcp_servers, agent)
+        if adds_or_repoints_door(
+            existing_pairs,
+            ((str(server["name"]), str(server["url"])) for server in proposed or ()),
+            door_names,
+        ):
+            raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
+        mcp_servers = [
+            server
+            for server in mcp_servers
+            if str(server["name"]) not in door_names
+            or (str(server["name"]), str(server["url"])) not in existing_pairs
+        ]
+        if not mcp_servers:
+            mcp_servers = None
+            nothing_else = (
+                all(v is None for v in scalars.values()) and tools is None and skills is None
+            )
+
     if other is not None:
         await _change_agent_model(runtime, auth, name, agent, other)
     try:
@@ -1196,7 +1193,7 @@ async def _update_agent_impl(
         )
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
-    result = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    result = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
     if _setup_hidden(updated, auth):
         # The owner's edit answers with capabilities only: never the inherited setup.
         result = result.for_member()
@@ -1309,13 +1306,10 @@ async def _attach_mcp_server_impl(
     # between this check and the update is exactly what the version-retry covers).
     for s in existing:
         if s.name == server_name and s.url == url:
-            return await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
-
+            return await _build_agent_info(runtime, agent, tenant_id=auth.tenant_id)
     # The spec recompute lives in core.mcp_attach so the Discord
     # credential modal performs the identical write — it must attach the server
     # it just stored a vault credential for, and cannot import this module.
-    # The reserved-server guard above is not repeated there: it depends only on
-    # caller inputs, so each entry point applies its own policy.
     try:
         # Serialized with the token forms' attach-then-publish for this agent.
         async with agent_mcp_write_lock(
@@ -1326,20 +1320,25 @@ async def _attach_mcp_server_impl(
             replace_allowed = await _require_mcp_replace_allowed(
                 runtime, auth, agent, [(server_name, url)]
             )
+            if server_name in runtime.settings.mcp_identity.door_names:
+                raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
             updated = await attach_mcp_server_to_agent(
                 runtime.client,
                 agent.id,
                 server_name=server_name,
+                door_names=runtime.settings.mcp_identity.door_names,
                 url=url,
                 replace_allowed=replace_allowed,
                 records=runtime.session_factory,
             )
     except McpServerReplaceRefusedError as exc:
         raise ToolError(str(exc)) from exc
+    except DoorConnectionRefused as exc:
+        raise ToolError(str(exc)) from exc
     except anthropic.ConflictError as exc:
         # Residual conflict after the one retry — surface as a clean ToolError.
         raise ToolError("the agent was modified concurrently — please retry the operation") from exc
-    info = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    info = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
     return info.for_member() if _setup_hidden(updated, auth) else info
 
 
@@ -1371,7 +1370,7 @@ async def _runs_on_model(
     """The model `agent` runs on: its backend revision's, else its own Managed Agents
     model (an agent made on another provider is saved on a Claude record)."""
     from daimon.core.stores import agent_backends
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     async with runtime.session_factory() as session:
         revision = await agent_backends.current(
@@ -1380,7 +1379,7 @@ async def _runs_on_model(
             derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id),
         )
     if revision is not None and revision.backend not in (None, DEFAULT_BACKEND):
-        return revision.model or backend_selection(revision.backend).model or ""
+        return revision.model or fixed_default_model(revision.backend) or ""
     return model_choice_id(agent.model)
 
 
@@ -1393,6 +1392,7 @@ async def _fork_agent_impl(
     new_copy_if_taken: bool = False,
     origin_context_id: str | None = None,
     model: str | None = None,
+    as_helper: bool = False,
 ) -> AgentInfo:
     from daimon.adapters.mcp.tools.task_continuity import forked_in_value
     from daimon.core.defaults.metadata import MA_METADATA_KEY_FORKED_FROM, MA_METADATA_KEY_FORKED_IN
@@ -1430,79 +1430,108 @@ async def _fork_agent_impl(
         _require_admin(auth, action=DelegatedAction.AGENT_LIFECYCLE)
     origin = await get_chat_origin(runtime, auth, origin_context_id)
     public_url = runtime.settings.mcp.public_url
-    async with contextlib.AsyncExitStack() as stack:
-        # Pick, check and create under the name's lock, so two copies at once
-        # never both take the same name.
-        await stack.enter_async_context(
-            agent_name_lock(runtime.session_factory, tenant_id=auth.tenant_id, name=new_name)
-        )
-        if new_copy_if_taken:
-            # "Make a copy of yourself" wants a new copy, never an earlier one.
-            picked = await _free_agent_name(runtime, auth, new_name)
-            if picked != new_name:
-                # A creator naming `picked` outright locks that name, not ours.
-                await stack.enter_async_context(
-                    agent_name_lock(runtime.session_factory, tenant_id=auth.tenant_id, name=picked)
-                )
-                new_name = picked
-        await _reject_guild_name_collision(runtime, auth, new_name)
-        source = await resolve_setup_agent(
-            runtime, auth, name=source_name, expected_ma_agent_id=expected_ma_agent_id
-        )
-        # From the turn's credential, never a model-supplied id.
-        answering = (
-            auth.chat_agent_id is not None
-            and auth.agent_id is None
-            and auth.hold is None
-            and derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=source.id)
-            == auth.chat_agent_id
-        )
-        if not auth.is_admin and not answering:
-            _require_admin(auth)  # pyright: ignore[reportPrivateUsage]
-        if not auth.is_admin:
-            # Held through the create: two copies at once never both fit the cap.
-            await stack.enter_async_context(
-                member_copies_lock(
-                    runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
-                )
-            )
-            await _require_member_copy_room(runtime, auth)
-        # Before the copy exists: where it must start (a failed read leaves nothing).
-        carry = await source_backend_for_copy(
-            runtime, auth, source_name=source_name, source_ma_agent_id=source.id
-        )
-        try:
-            copy = await copy_agent(
-                runtime.client,
-                runtime.session_factory,
-                tenant_id=auth.tenant_id,
-                source=source,
-                new_name=new_name,
-                public_url=str(public_url) if public_url is not None else None,
-                subject=mcp_subject(auth, is_admin=auth.admin_for(DelegatedAction.AGENT_LIFECYCLE)),
-                default_agent_name=runtime.deployment_default.agent_name,
-                # Whoever made the copy owns it.
-                owner=auth.account_id if may_own(auth) else None,
-                # Made from a conversation: switching it from there hands it that
-                # conversation in the same step (J1, `copy_awaiting_its_switch`).
-                extra_metadata={
-                    MA_METADATA_KEY_FORKED_FROM: source.id,
-                    MA_METADATA_KEY_FORKED_IN: forked_in_value(origin),
-                }
-                if origin is not None
-                else None,
-                answering=answering,
-                hold=auth.hold,
-                # A member's copy keeps the source's setup an admin's to read.
-                hide_setup=not auth.is_admin,
-            )
-        except DaimonError as exc:
-            raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
-        # A copy of an agent on GPT or Gemini starts there too, never on Claude.
+    carry: tuple[Provider, str] | None = None
+    started: str | None = None
+
+    async def start(copy_id: str) -> None:
+        nonlocal started
         started = await start_copy_on_source_backend(
-            runtime, auth, carry=carry, copy_name=new_name, copy_ma_agent_id=copy.agent.id
+            runtime, auth, carry=carry, copy_name=new_name, copy_ma_agent_id=copy_id
         )
-    info = await _build_agent_info(runtime.client, copy.agent, tenant_id=auth.tenant_id)
+
+    try:
+        async with agent_creation(
+            runtime.client,
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            name=new_name,
+            scope=_edit_actor(auth).scope(),
+            discard_error=lambda: AgentDiscardFailedError(new_name),
+            start=start,
+            refusals=(DaimonError, ToolError),
+        ) as (creation, records):
+            assert records is not None
+            locked = replace(runtime, session_factory=records)
+            if new_copy_if_taken:
+                # "Make a copy of yourself" wants a new copy, never an earlier one.
+                picked = await _free_agent_name(locked, auth, new_name)
+                if picked != new_name:
+                    # A creator naming `picked` outright locks that name, not ours.
+                    async with records.begin() as session:
+                        await lock_agent_names(session, tenant_id=auth.tenant_id, names=(picked,))
+                    new_name = picked
+                    creation.name = picked
+            await _reject_guild_name_collision(locked, auth, new_name)
+            source = await resolve_setup_agent(
+                locked, auth, name=source_name, expected_ma_agent_id=expected_ma_agent_id
+            )
+            # From the turn's credential, never a model-supplied id.
+            answering = (
+                auth.chat_agent_id is not None
+                and auth.agent_id is None
+                and auth.hold is None
+                and derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=source.id)
+                == auth.chat_agent_id
+            )
+            if not auth.is_admin and not answering:
+                _require_admin(auth)  # pyright: ignore[reportPrivateUsage]
+            if not auth.is_admin:
+                # Held through the create: two copies at once never both fit the cap.
+                async with records.begin() as session:
+                    await lock_member_copies(
+                        session, tenant_id=auth.tenant_id, account_id=auth.account_id
+                    )
+                await _require_member_copy_room(locked, auth)
+            # Before the copy exists: where it must start (a failed read leaves nothing).
+            carry = await source_backend_for_copy(
+                locked, auth, source_name=source_name, source_ma_agent_id=source.id
+            )
+            try:
+                copy = await copy_agent(
+                    runtime.client,
+                    records,
+                    tenant_id=auth.tenant_id,
+                    source=source,
+                    new_name=new_name,
+                    public_url=str(public_url) if public_url is not None else None,
+                    subject=mcp_subject(
+                        auth, is_admin=auth.admin_for(DelegatedAction.AGENT_LIFECYCLE)
+                    ),
+                    default_agent_name=runtime.deployment_default.agent_name,
+                    # Whoever made the copy owns it.
+                    owner=auth.account_id if may_own(auth) else None,
+                    # Made from a conversation: switching it from there hands it that
+                    # conversation in the same step (J1, `awaits_its_switch`). A helper
+                    # copy works alongside its source, so it records no conversation.
+                    extra_metadata=(
+                        {MA_METADATA_KEY_FORKED_FROM: source.id}
+                        | (
+                            {}
+                            if as_helper
+                            else {MA_METADATA_KEY_FORKED_IN: forked_in_value(origin)}
+                        )
+                    )
+                    if origin is not None
+                    else None,
+                    answering=answering,
+                    hold=auth.hold,
+                    # A member's copy keeps the source's setup an admin's to read.
+                    hide_setup=not auth.is_admin,
+                    queue_face=False,
+                    on_provider_create=creation.remember,
+                )
+            except DaimonError as exc:
+                raise ToolError(f"fork_agent: {exc} Nothing was created. Do not retry.") from exc
+    except AgentDiscardFailedError as exc:
+        raise ToolError(str(exc)) from exc
+    agent_fork.queue_agent_face(
+        runtime.session_factory,
+        tenant_id=auth.tenant_id,
+        agent_name=new_name,
+        metadata=copy.agent.metadata,
+        default_agent_name=runtime.deployment_default.agent_name,
+    )
+    info = await _build_agent_info(runtime, copy.agent, tenant_id=auth.tenant_id)
     if started is not None:
         info = info.model_copy(update={"applies": started})
     if _setup_hidden(copy.agent, auth):
@@ -1539,38 +1568,17 @@ async def _archive_agent_impl(
         )
     if refusal is not None:
         raise ToolError(f"{refusal} Do not retry.")
-    await archive_agent(
-        runtime.client,
-        agent.id,
-        scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
-        records=runtime.session_factory,
-    )
     try:
-        await archive_memory_store_for_agent(
+        await archive_agent_and_cleanup(
             runtime.client,
             runtime.session_factory,
             tenant_id=auth.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id)),
+            name=name,
+            agent=agent,
+            scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
         )
-    except anthropic.APIError as error:
-        # Best-effort degrade: the agent is already archived and the retry path
-        # is dead (archived agents are filtered from lookup), so a transient
-        # memory-store archive failure must not strand the agent in a failed
-        # state — mirrors the mount-side policy in memory_resource.py.
-        log.warning(
-            "archive_agent.memory_store_archive_failed",
-            tenant_id=str(auth.tenant_id),
-            agent_name=name,
-            ma_agent_id=agent.id,
-            causes=backend_refusal_causes(error),
-        )
-    # Outside the best-effort degrade on purpose: a transient memory-store
-    # failure must not skip the scope clear, or every turn in the affected
-    # channel — or the whole install, for the workspace row — keeps resolving
-    # to an archived agent. A failure here surfaces to the tool caller.
-    await forget_archived_agent(
-        runtime.session_factory, tenant_id=auth.tenant_id, name=name, agent=agent
-    )
+    except AgentArchiveChanged as exc:
+        raise ToolError(str(exc)) from exc
 
 
 async def _capture_backend_source(
@@ -1755,9 +1763,6 @@ def _backend_switch_refusal(
             "model_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "profile_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "effort_not_offered": f"Models on {provider} have no effort setting here.",
-            "selfhosted_requires_channel_configuration": (
-                f"This agent can't use that self-hosted model yet. Ask {admin} to allow it."
-            ),
             "stale_revision": switched_meanwhile_text(agent_name, current, target),
             "revision_busy": "Another change to this agent is in progress. Retry in a moment.",
             "invalid_request": "Daimon couldn't read that request. Check the names and retry.",
@@ -1786,11 +1791,31 @@ def _resolve_agent_model(backend: Provider | None, model: str | None) -> str | N
         raise ToolError(str(exc)) from exc
 
 
-def _require_selectable_model(backend: Provider | None, model: str | None) -> None:
+async def _offered_models(
+    runtime: McpRuntime, auth: AuthIdentity, backend: Provider
+) -> tuple[str, ...]:
+    """The models an agent here may pick on `backend`: an open backend's are the offer."""
+    if not open_models(backend):
+        return selectable_models(backend)
+    from daimon.core.selfhosted_models import load_model_offer, pickable_models
+
+    async with runtime.session_factory() as session:
+        offer = await load_model_offer(
+            session,
+            auth.tenant_id,
+            settings=runtime.settings,
+            now=datetime.datetime.now(datetime.UTC),
+        )
+    return pickable_models(offer, backend)
+
+
+async def _require_selectable_model(
+    runtime: McpRuntime, auth: AuthIdentity, backend: Provider | None, model: str | None
+) -> None:
     """Name the models on offer instead of a generic refusal for an unknown one."""
     if model is None:
         return
-    models = selectable_models(backend) if backend is not None else ()
+    models = await _offered_models(runtime, auth, backend) if backend is not None else ()
     if model not in models:
         offer = f" Pick one of: {', '.join(models)}." if models else ""
         raise ToolError(f"{model} isn't available on {backend or 'the default'} here.{offer}")
@@ -1825,6 +1850,7 @@ async def _write_backend_model(
     settings: channel_backend.AgentSettings | None = None,
 ) -> AgentBackendRevision:
     """Point `agent` at another provider's model through core `change_model`."""
+    model = await service.selection_model(agent.tenant_id, target, model)
     selection = channel_backend.agent_selection(target, model, settings)
     if target == DEFAULT_BACKEND or selection.model is None:
         # A Claude pin stays the service's own write: change_model edits Claude's record.
@@ -1866,7 +1892,7 @@ async def _set_agent_backend_impl(
     model: str | None = None,
 ) -> dict[str, JsonValue]:
     model = _resolve_agent_model(backend, model)
-    _require_selectable_model(backend, model)
+    await _require_selectable_model(runtime, auth, backend, model)
     if auth.agent_id is not None:
         raise ToolError("An agent key cannot change the model provider.")
     try:
@@ -1879,6 +1905,7 @@ async def _set_agent_backend_impl(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = channel_backend.BackendActor(
         tenant_id=auth.tenant_id,
@@ -2019,7 +2046,7 @@ async def _request_agent_backend_switch_impl(
     information.
     """
     model = _resolve_agent_model(target_backend, model)
-    _require_selectable_model(target_backend, model)
+    await _require_selectable_model(runtime, auth, target_backend, model)
     if auth.agent_id is not None or auth.platform_user_id is None:
         raise ToolError("Request this change from your active chat conversation.")
     origin = await get_chat_origin(runtime, auth, origin_context_id)
@@ -2051,6 +2078,7 @@ async def _request_agent_backend_switch_impl(
             runtime.session_factory,
             runtime.settings.turn,
             capture_source=partial(_capture_backend_source, runtime, auth, origin),
+            deployment=runtime.settings,
         )
         if not service.enabled:
             raise ToolError("Choosing a model provider is turned off. Nothing changed.")
@@ -2119,7 +2147,7 @@ async def _request_agent_backend_switch_impl(
             # as the agent has it: an effort set earlier survives a thread-mode change.
             kept = channel_backend.AgentSettings.of(await service.current(agent))
             if target_backend != DEFAULT_BACKEND:
-                offered = provider_efforts(target_backend)
+                offered = await service.efforts(auth.tenant_id, target_backend, model)
                 effort = effort or (kept.effort if kept.effort in offered else None)
                 profile = kept.profile
                 if effort is not None and effort not in offered:
@@ -2148,7 +2176,7 @@ async def _request_agent_backend_switch_impl(
                     agent_name=agent.name,
                     target_backend=preview.target_backend,
                     model=preview.target_model,
-                    models=selectable_models(preview.target_backend),
+                    models=await _offered_models(runtime, auth, preview.target_backend),
                     expected_revision=current.local,
                     unsupported_skills=preview.unsupported_skills,
                     unsupported_mcps=preview.unsupported_mcps,
@@ -2175,7 +2203,7 @@ async def _request_agent_backend_switch_impl(
                 agent_name=agent.name,
                 target_backend=preview.target_backend,
                 model=preview.target_model,
-                models=selectable_models(preview.target_backend),
+                models=await _offered_models(runtime, auth, preview.target_backend),
                 expected_revision=preview.setting_revision,
                 unsupported_skills=preview.unsupported_skills,
                 unsupported_mcps=preview.unsupported_mcps,
@@ -2265,7 +2293,7 @@ async def _request_agent_backend_switch_impl(
             agent_name=agent.name,
             target_backend=preview.target_backend,
             model=preview.target_model,
-            models=selectable_models(preview.target_backend),
+            models=await _offered_models(runtime, auth, preview.target_backend),
             expected_revision=revision.local,
             unsupported_skills=preview.unsupported_skills,
             unsupported_mcps=preview.unsupported_mcps,
@@ -2552,6 +2580,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         new_copy_if_taken: bool = False,
         origin_context_id: str | None = None,
         model: str | None = None,
+        as_helper: bool = False,
     ) -> AgentInfo:
         """Make a copy of Daimon or another agent that you can edit under a new name.
         Anyone may copy you (the agent answering them), and owns that copy; copying
@@ -2580,7 +2609,11 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         gpt-3.5-turbo"), pass it as ``model``. A saved copy keeps its source's
         model: an unavailable model is refused as unavailable, and a different
         available one is refused; make the copy and then request a backend switch
-        for it. Pass this active turn's ``origin_context_id``."""
+        for it. Pass this active turn's ``origin_context_id``.
+
+        ``as_helper``: true when the copy is made to help you on another model (for
+        example "ask copies of yourself on GPT and Gemini"). Switching its provider
+        then leaves this conversation with you; ask it with ``ask_helper``."""
         auth = await _auth(ctx)
         info = await _fork_agent_impl(
             runtime,
@@ -2591,6 +2624,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             new_copy_if_taken=new_copy_if_taken,
             origin_context_id=origin_context_id,
             model=model,
+            as_helper=as_helper,
         )
         return await _with_web_url(runtime, auth, info)
 

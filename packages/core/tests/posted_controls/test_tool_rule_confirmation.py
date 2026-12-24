@@ -34,6 +34,11 @@ from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_connection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
+async def _admin(clicker: str, db: AsyncSession | None) -> Subject:
+    assert db is not None
+    return Subject(is_admin=True, platform_user_id=clicker)
+
+
 def _prompt(tenant_id: uuid.UUID, *, channel: str | None = "home") -> ConfirmationPrompt:
     return ConfirmationPrompt(
         title="Append note?",
@@ -110,6 +115,20 @@ def test_flag_off_card_stays_legacy_and_flag_on_card_names_the_actor() -> None:
     )
 
 
+async def _blocked(task, event):
+    barrier = asyncio.create_task(event.wait())
+    try:
+        async with asyncio.timeout(3):
+            await asyncio.wait((task, barrier), return_when=asyncio.FIRST_COMPLETED)
+        if task.done():
+            result = task.result()
+            raise AssertionError(f"operation ended before its obstruction: {result!r}")
+        assert event.is_set()
+    finally:
+        barrier.cancel()
+        await asyncio.gather(barrier, return_exceptions=True)
+
+
 @pytest.mark.parametrize("loser", ["deny", "expiry"])
 async def test_save_if_lost_admin_check_returns_after_settlement(loser: str) -> None:
     """ToolRulesSaveIfLost: the role lookup awaits while the card settles."""
@@ -131,18 +150,26 @@ async def test_save_if_lost_admin_check_returns_after_settlement(loser: str) -> 
         return refusal
 
     task = asyncio.create_task(click())
-    await started.wait()
-    if loser == "deny":
-        assert controls.claim(token, "requester", "denied") is None
-        assert future.result() == "denied"
-    else:
-        controls.cards[token] = type(
-            "Card", (), {"prompt": prompt.model_copy(update={"expires_at": datetime.now(UTC)})}
-        )()
-    release.set()
-    assert await task == (
-        "This request was already answered." if loser == "deny" else "This request expired."
-    )
+    try:
+        await _blocked(task, started)
+        if loser == "deny":
+            assert controls.claim(token, "requester", "denied") is None
+            assert future.result() == "denied"
+        else:
+            controls.cards[token] = type(
+                "Card", (), {"prompt": prompt.model_copy(update={"expires_at": datetime.now(UTC)})}
+            )()
+        release.set()
+        assert await task == (
+            "This request was already answered." if loser == "deny" else "This request expired."
+        )
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if not future.done():
+            future.cancel()
     assert not saved
 
 
@@ -171,7 +198,9 @@ async def test_approved_click_without_save_has_no_rule_to_replay(
         )
 
 
+@pytest.mark.parametrize("lost", [False, True], ids=["delayed", "lost"])
 async def test_committed_save_waits_for_ack_before_reporting_saved(
+    lost: bool,
     monkeypatch: pytest.MonkeyPatch,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -190,8 +219,11 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
         await real_commit(connection)
         committed.set()
         await release.wait()
+        if lost:
+            raise OSError("commit acknowledgement lost")
 
     monkeypatch.setattr(AsyncAdapt_asyncpg_connection, "_commit_and_discard", delayed_ack)
+    independent_engine = build_test_engine(os.environ["DAIMON_DATABASE__TEST_URL"], db_schema)
     save = asyncio.create_task(
         save_always_allow(
             db_session_factory,
@@ -199,11 +231,11 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
             scope="agent",
             subject=Subject(is_admin=True, platform_user_id="admin"),
             clicker="admin",
+            reload_subject=_admin,
         )
     )
-    independent_engine = build_test_engine(os.environ["DAIMON_DATABASE__TEST_URL"], db_schema)
     try:
-        await asyncio.wait_for(committed.wait(), 1)
+        await _blocked(save, committed)
         assert not save.done(), "the commit landed but its acknowledgement is delayed"
         async with async_sessionmaker(independent_engine)() as session:
             row = await store.get_rule(
@@ -215,12 +247,15 @@ async def test_committed_save_waits_for_ack_before_reporting_saved(
                 .where(AgentToolRuleHistoryRecord.tenant_id == tenant.id)
             )
             assert row is not None and row.rule == "allow" and count == 1
+        release.set()
+        async with asyncio.timeout(3):
+            assert await asyncio.shield(save) == ("failed" if lost else "saved")
     finally:
+        release.set()
         try:
-            await independent_engine.dispose()
+            await asyncio.gather(save, return_exceptions=True)
         finally:
-            release.set()
-    assert await asyncio.wait_for(save, 1) == "saved"
+            await independent_engine.dispose()
 
 
 def test_any_clicker_cannot_claim_a_rule_scope() -> None:
@@ -271,7 +306,12 @@ async def test_blind_upsert_and_scoped_saves(
         await session.commit()
     assert (
         await save_always_allow(
-            db_session_factory, reference=reference, scope="agent", subject=admin, clicker="admin"
+            db_session_factory,
+            reference=reference,
+            scope="agent",
+            subject=admin,
+            clicker="admin",
+            reload_subject=_admin,
         )
         == "stale"
     )
@@ -287,6 +327,7 @@ async def test_blind_upsert_and_scoped_saves(
             scope="channel",
             subject=admin,
             clicker="admin",
+            reload_subject=_admin,
         )
         == "saved"
     )
@@ -309,6 +350,7 @@ async def test_blind_upsert_and_scoped_saves(
             scope="agent",
             subject=admin,
             clicker="admin",
+            reload_subject=_admin,
         )
         == "saved"
     )
@@ -318,3 +360,111 @@ async def test_blind_upsert_and_scoped_saves(
         )
         assert global_rule is not None and global_rule.rule == "allow"
         assert global_rule.set_by == "admin" and global_rule.revision == 2
+
+
+async def test_rule_save_drain_observes_owned_tasks(monkeypatch) -> None:
+    from daimon.core.posted_controls import tool_rule_confirmation as rules
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def write() -> rules.SaveResult:
+        entered.set()
+        await release.wait()
+        return "saved"
+
+    other_entered, other_release = asyncio.Event(), asyncio.Event()
+
+    async def second_write() -> rules.SaveResult:
+        other_entered.set()
+        await other_release.wait()
+        return "stale"
+
+    task = rules.start_rule_save(write())
+    other = rules.start_rule_save(second_write())
+    try:
+        await _blocked(task, entered)
+        await _blocked(other, other_entered)
+        assert await rules.drain_rule_saves(0) == 2
+        assert not task.cancelled() and not other.cancelled()
+        assert {task, other} <= rules._RULE_SAVES
+        from types import SimpleNamespace
+
+        loop = asyncio.get_running_loop()
+        clock = [100.0]
+        budgets = []
+        warnings = []
+        original_wait = asyncio.wait
+
+        async def controlled_wait(pending, *, timeout):
+            budgets.append(timeout)
+            if len(budgets) == 1:
+                assert pending == {task, other}
+                other_release.set()
+                await original_wait({other})
+                assert other.result() == "stale"
+                assert not task.done()
+                clock[0] += 2.0
+                return {other}, {task}
+            assert pending == {task}
+            if len(budgets) == 2:
+                clock[0] += 3.0
+                return set(), pending
+            assert len(budgets) == 3
+            release.set()
+            return await original_wait(pending)
+
+        def warning(event, **fields):
+            warnings.append((event, fields))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "time", lambda: clock[0])
+            patch.setattr(
+                rules,
+                "asyncio",
+                SimpleNamespace(get_running_loop=lambda: loop, wait=controlled_wait),
+            )
+            patch.setattr(rules, "_log", SimpleNamespace(warning=warning))
+            await rules.shutdown_rule_saves(5.0)
+            assert budgets == [5.0, 3.0]
+            assert warnings == [
+                (
+                    "tool_confirmation.shutdown_rule_saves_pending",
+                    {"remaining": 1, "budget_s": 5.0},
+                )
+            ]
+            assert not task.done()
+            await rules.shutdown_rule_saves(5.0)
+            assert budgets == [5.0, 3.0, 5.0]
+            assert task.done() and task.result() == "saved"
+            assert len(warnings) == 1
+        callbacks_finished = asyncio.Event()
+        task.add_done_callback(lambda _: callbacks_finished.set())
+        release.set()
+        assert await asyncio.shield(task) == "saved"
+        await callbacks_finished.wait()
+        assert await rules.drain_rule_saves(0) == 0
+        assert task not in rules._RULE_SAVES
+    finally:
+        release.set()
+        other_release.set()
+        await asyncio.gather(task, other, return_exceptions=True)
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+async def test_database_fixture_drains_rule_saves_before_reuse(monkeypatch, remaining):
+    from daimon.core.posted_controls import tool_rule_confirmation as rules
+    from daimon.testing import db
+
+    calls = []
+
+    async def drain(budget):
+        calls.append(budget)
+        return remaining
+
+    monkeypatch.setattr(rules, "drain_rule_saves", drain, raising=False)
+    if remaining:
+        with pytest.raises(RuntimeError, match="1 rule saves still own the test database"):
+            await db._drain_background_tasks()
+    else:
+        await db._drain_background_tasks()
+    assert calls == [0.1]

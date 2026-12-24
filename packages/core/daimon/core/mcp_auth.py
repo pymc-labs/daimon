@@ -9,7 +9,7 @@ The injected `now` keeps lifetimes deterministic in tests. Short-lived remote
 credentials are read back before provider exposure.
 
 Server-side verification lives in `daimon.adapters.mcp.auth.verifier`
-(FastMCP's `JWTVerifier`, which is authlib-backed). It owns tool authorization.
+(FastMCP's `JWTVerifier`, which is joserfc-backed). It owns tool authorization.
 
 Historical internal credentials have no production minter and are rejected by
 the verifier. Chat workers and CLI commands use registered mint functions.
@@ -17,6 +17,7 @@ the verifier. Chat workers and CLI commands use registered mint functions.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
@@ -25,8 +26,10 @@ import uuid
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import TYPE_CHECKING, Final
 
 import jwt as pyjwt
 from daimon.core.access_policy import TenantAccessPolicy
@@ -44,14 +47,31 @@ from daimon.core.authz import (
 )
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim, parse_hold_claim
-from daimon.core.mcp_identity import RELAY_CLAIM, RelayBinding
+from daimon.core.mcp_identity import (
+    RECEIVER_SESSION_CLAIM,
+    RELAY_CLAIM,
+    SESSION_KIND_CLAIM,
+    RelayBinding,
+    SessionKind,
+    parse_door_binding,
+    parse_session_receiver,
+)
 from daimon.core.operator_tokens import OperatorScope
 from daimon.core.permissions import agent_permissions, effective_channel_rule
-from daimon.core.session_seal import SEAL_CLAIM, seal_claim
-from daimon.core.stores.domain import McpTokenPurpose, McpTokenRow, McpTokenSurface
+from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim, seal_claim
+from daimon.core.stores.domain import (
+    McpTokenPurpose,
+    McpTokenRow,
+    McpTokenSurface,
+)
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.config import Settings
+    from daimon.core.door_hosted import HostedCredential
+    from daimon.core.door_registration import DoorRegistration
 
 
 def read_private_credential_bytes(path: Path) -> bytes:
@@ -176,30 +196,24 @@ async def bind_execution_session(
     `requester_account_id` marks a shared thread's turn (signed only with the grant).
     """
     from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.stores.accounts import get_account_with_tenant
-    from daimon.core.stores.turn_origins import bind_origin_session, get_active_origin
+    from daimon.core.stores.turn_origins import bind_origin_session, get_executing_origin
     from daimon.core.turn_origin import current_execution_origin_id
 
     origin_id = current_execution_origin_id.get()
     if origin_id is not None:
+        claims = pyjwt.decode(token, secret, algorithms=["HS256"], options={"verify_exp": False})
         # Send-time native runtimes resolve inside the executing turn.
         # run_prepared_turn exposes execution_origin only inside the acquired
         # lease; its execution cleanup also revokes this origin-unique grant.
         # Derive a grant from that trusted context, keeping the SAME registry
         # owner, expiry and revocation as the validated source credential.
         async with sessionmaker.begin() as db:
-            identity = await get_account_with_tenant(db, account_id=uuid.UUID(scope.account_id))
-            origin = (
-                None
-                if identity is None
-                else await get_active_origin(
-                    db,
-                    origin_id=origin_id,
-                    tenant_id=uuid.UUID(scope.tenant_id),
-                    account_id=uuid.UUID(scope.account_id),
-                    platform=identity.platform,
-                    now=now,
-                )
+            origin = await get_executing_origin(
+                db,
+                origin_id=origin_id,
+                tenant_id=uuid.UUID(scope.tenant_id),
+                account_id=uuid.UUID(scope.account_id),
+                now=now,
             )
             if (
                 origin is None
@@ -215,7 +229,6 @@ async def bind_execution_session(
                 chat_session_id=str(origin_id),
                 memory_read_only=memory_read_only,
             )
-        claims = pyjwt.decode(token, secret, algorithms=["HS256"], options={"verify_exp": False})
         claims["chat_session_id"] = str(origin_id)
         if requester_account_id is not None:
             claims["requester_account_id"] = str(requester_account_id)
@@ -237,11 +250,14 @@ def mint_jwt(
     routine_id: uuid.UUID | None = None,
     execution_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
+    receiver_name: str | None = None,
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     workflow_run_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
 ) -> str:
     """Sign `{sub: <account_uuid>, iat: <unix ts>}` HS256 with `secret`.
 
@@ -261,11 +277,13 @@ def mint_jwt(
     - ``chat_agent_id`` identifies the agent executing an ordinary chat session
       without selecting the restricted external agent-chat tool surface.
     - ``chat_session_id`` binds origin use to one isolated provider session.
+    - ``receiver_name`` limits that credential to one signed receiver's connector address.
     - ``slack_turn_context_id`` is an execution grant used only by isolated Slack
       DM session credentials. Readers require the matching live tenant/account row.
     - ``hold`` signs the channel a held turn is kept to (`daimon.core.mcp_hold`).
       The MCP server honours it only when the registry row names the same channel.
     - ``seal_ids`` signs a self-hosted turn's seals (`SEAL_CLAIM`).
+    - ``host_builtins`` signs `HOST_BUILTINS_CLAIM`, as on a provider turn's credential.
     - ``relay`` binds a signed-identity relay credential to its session
       (`daimon.core.mcp_identity.RelayBinding`); only the relay reads it.
     - When ``is_admin`` is ``True``, an ``"is_admin": True`` claim is added
@@ -300,6 +318,18 @@ def mint_jwt(
         claims["execution_id"] = str(execution_id)
     if chat_session_id is not None:
         claims["chat_session_id"] = chat_session_id
+        if session_kind is not None:
+            claims[SESSION_KIND_CLAIM] = session_kind
+    if receiver_name is not None:
+        if (
+            parse_session_receiver(receiver_name) is None
+            or not chat_session_id
+            or chat_agent_id is None
+            or agent_id is not None
+            or jti is None
+        ):
+            raise ValueError("invalid receiver session credential")
+        claims[RECEIVER_SESSION_CLAIM] = receiver_name
 
     if hold is not None:
         claims[HOLD_CLAIM] = hold_claim(hold)
@@ -309,6 +339,8 @@ def mint_jwt(
         claims[SEAL_CLAIM] = seal_claim(seal_ids)
     if anthropic_disabled:
         claims["anthropic_disabled"] = True
+    if host_builtins:
+        claims[HOST_BUILTINS_CLAIM] = True
     if is_admin:
         claims["is_admin"] = True
     return pyjwt.encode(claims, secret, algorithm="HS256")
@@ -318,6 +350,7 @@ def mint_jwt(
 CHAT_TOKEN_TTL = dt.timedelta(hours=1)
 CHAT_TOKEN_REFRESH_MARGIN = dt.timedelta(minutes=50)
 CHAT_TOKEN_LABEL_PREFIX = "vault-chat:"
+DOOR_TOKEN_LABEL_PREFIX: Final = "vault-door:"
 EPHEMERAL_TOKEN_RETENTION = dt.timedelta(days=1)
 
 
@@ -326,12 +359,15 @@ EPHEMERAL_TOKEN_RETENTION = dt.timedelta(days=1)
 #: remote credential, whose exact four-claim shape a vault token never has, so
 #: it refuses a held token instead of admitting it as an unheld chat credential.
 HELD_CHAT_TOKEN_LABEL_PREFIX = "vault-chat-held:"
+RECEIVER_SESSION_TOKEN_LABEL_PREFIX: Final = "vault-chat-receiver:"
+HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX: Final = "vault-chat-receiver-held:"
 
 
-#: Registry label of a per-turn credential minted for a Gemini agent-template
-#: turn. A name for people reading the registry only: what the server refuses
-#: follows the row's `surface` (`provider_turn`), never its label.
+#: Registry label of a per-turn credential minted for a Gemini agent-template turn.
 NO_CONFIRMATION_LABEL = "gemini-agent-turn"
+
+#: The registry label identifies ordinary OpenAI template credentials.
+OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
 
 
 #: Registry label prefix of a short-lived internal credential the server itself
@@ -343,10 +379,209 @@ def internal_token_label(jti: uuid.UUID) -> str:
     return f"{INTERNAL_TOKEN_LABEL_PREFIX}{jti}"
 
 
+#: The eval item each internal credential minted in this context answers for. Set by the
+#: eval runner around an item; the row keeps it and the verifier signs nothing from tokens.
+current_eval_item: ContextVar[uuid.UUID | None] = ContextVar("eval_item", default=None)
+
+
 def chat_token_label(jti: uuid.UUID, *, held: bool = False) -> str:
     """Bind the registry discriminator to a generated id, leaving user labels free."""
     prefix = HELD_CHAT_TOKEN_LABEL_PREFIX if held else CHAT_TOKEN_LABEL_PREFIX
     return f"{prefix}{jti}"
+
+
+def receiver_session_token_label(jti: uuid.UUID, *, held: bool = False) -> str:
+    # Older verifiers must refuse this row even though they ignore the new claim.
+    prefix = (
+        HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX if held else RECEIVER_SESSION_TOKEN_LABEL_PREFIX
+    )
+    return f"{prefix}{jti}"
+
+
+@dataclass(frozen=True, slots=True)
+class DoorAuthority:
+    registration: DoorRegistration
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    agent_id: uuid.UUID
+    relay: RelayBinding
+    hold: TurnHold | None
+    seal_ids: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class DoorTokenFacts:
+    authority: DoorAuthority
+    jti: uuid.UUID
+    expires_at: dt.datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCredential:
+    """A Managed Agents session's ordinary credential, once the token verifier has admitted it.
+
+    It names a person, an agent and a session's grant. The rest of a `DoorAuthority` (the
+    session row, the agent's name and the seals) comes from the running turn, so this
+    cannot be one.
+    """
+
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    agent_id: uuid.UUID
+    grant: str
+    hold: TurnHold | None
+    jti: uuid.UUID
+    expires_at: dt.datetime
+    asker_user_id: str | None
+    session_kind: SessionKind | None = None
+    routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None
+
+
+class _InvalidDoorCredential(ValueError):
+    """A failed authority or registry predicate."""
+
+
+def door_token_label(jti: uuid.UUID) -> str:
+    return f"{DOOR_TOKEN_LABEL_PREFIX}{jti}"
+
+
+async def check_door_authority(
+    session: AsyncSession, *, settings: Settings, authority: DoorAuthority
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.evals.eval_tenant import is_eval_tenant
+    from daimon.core.stores.accounts import get_account_with_tenant
+
+    if authority.registration not in eligible_door_registrations(settings):
+        raise _InvalidDoorCredential("receiver registration is ineligible")
+    declaration = next(
+        door for door in settings.mcp_identity.doors if door.name == authority.registration.name
+    )
+    try:
+        if (
+            parse_door_binding(authority.relay.claim()) != authority.relay
+            or authority.relay.agent_name not in declaration.agents
+            or (
+                authority.hold is not None
+                and parse_hold_claim(hold_claim(authority.hold)) != authority.hold
+            )
+            or (
+                authority.seal_ids
+                and parse_seal_claim(seal_claim(authority.seal_ids)) != authority.seal_ids
+            )
+        ):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise _InvalidDoorCredential("invalid receiver restrictions") from None
+    identity = await get_account_with_tenant(session, account_id=authority.account_id)
+    if (
+        identity is None
+        or identity.tenant_id != authority.tenant_id
+        or is_eval_tenant(identity.tenant_id)
+        or declaration.workspaces != frozenset({f"{identity.platform}:{identity.external_id}"})
+        or (authority.hold is not None and authority.hold.platform != identity.platform)
+    ):
+        raise _InvalidDoorCredential("receiver account does not match registration")
+
+
+def _live_agent_row(
+    row: McpTokenRow,
+    *,
+    authority: DoorAuthority | SessionCredential | HostedCredential,
+    jti: uuid.UUID,
+) -> bool:
+    """What the registry must say about either credential."""
+    hold = authority.hold
+    return (
+        row.revoked_at is None
+        and row.jti == jti
+        and row.account_id == authority.account_id
+        and row.tenant_id == authority.tenant_id
+        and row.agent_id == str(authority.agent_id)
+        and row.kind == "agent"
+        and row.purpose == "internal"
+        and not row.scopes
+        and row.eval_item_id is None
+        and (row.platform, row.channel_id)
+        == ((None, None) if hold is None else (hold.platform, hold.channel_id))
+    )
+
+
+def live_session_token_row(
+    row: McpTokenRow,
+    *,
+    authority: DoorAuthority | SessionCredential | HostedCredential,
+    jti: uuid.UUID,
+    expires_at: dt.datetime,
+) -> bool:
+    return (
+        _live_agent_row(row, authority=authority, jti=jti)
+        and row.renewal_root is None
+        and row.expires_at is not None
+        and expires_at <= row.expires_at
+    )
+
+
+async def session_door_facts(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    registration: DoorRegistration,
+    credential: SessionCredential,
+    agent_name: str,
+    session_key: uuid.UUID,
+    seal_ids: frozenset[str],
+) -> DoorTokenFacts | None:
+    """Resolve the receiver authority for an admitted session credential."""
+    authority = DoorAuthority(
+        registration=registration,
+        tenant_id=credential.tenant_id,
+        account_id=credential.account_id,
+        agent_id=credential.agent_id,
+        relay=RelayBinding(agent_name=agent_name, session_key=session_key, grant=credential.grant),
+        hold=credential.hold,
+        seal_ids=seal_ids,
+    )
+    try:
+        await check_door_authority(session, settings=settings, authority=authority)
+    except _InvalidDoorCredential:
+        return None
+    return DoorTokenFacts(authority, credential.jti, credential.expires_at)
+
+
+def _monotonic() -> float:
+    return asyncio.get_running_loop().time()
+
+
+async def confirm_door_token_in(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    facts: DoorTokenFacts,
+) -> float | None:
+    from daimon.core.stores import mux_state
+    from daimon.core.stores.mcp_tokens import read_locked_door_token
+
+    try:
+        with session.no_autoflush:
+            row = await read_locked_door_token(session, jti=facts.jti)
+            if row is None:
+                return None
+
+            await check_door_authority(session, settings=settings, authority=facts.authority)
+
+            sampled_at = _monotonic()
+            checked_at = await mux_state.database_clock(session)
+            live = live_session_token_row(
+                row, authority=facts.authority, jti=facts.jti, expires_at=facts.expires_at
+            )
+            if not live or row.renewal_root is not None or checked_at >= facts.expires_at:
+                return None
+
+            deadline = sampled_at + (facts.expires_at - checked_at).total_seconds()
+            return deadline if _monotonic() < deadline else None
+    except _InvalidDoorCredential:
+        return None
 
 
 async def mint_chat_mcp_token(
@@ -358,12 +593,17 @@ async def mint_chat_mcp_token(
     now: dt.datetime,
     slack_turn_context_id: uuid.UUID | None = None,
     chat_session_id: str | None = None,
+    session_kind: SessionKind | None = None,
+    receiver_name: str | None = None,
     routine_execution: tuple[uuid.UUID, uuid.UUID] | None = None,
     hold: TurnHold | None = None,
     relay: RelayBinding | None = None,
     ttl: dt.timedelta = CHAT_TOKEN_TTL,
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
+    eval_item_id: uuid.UUID | None = None,
+    host_builtins: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -373,6 +613,8 @@ async def mint_chat_mcp_token(
     a shared vault does not revoke credentials of an already-running turn.
     Self-hosted callers sign the Anthropic prohibition into the credential so it
     remains enforceable even if the underlying agent record is later removed.
+    They also sign ``host_builtins`` and an agent step's ``workflow_execution``, as
+    `mint_agent_mcp_token` does for a provider turn.
 
     A ``hold`` binds the credential to one channel twice: the row records its
     ``platform`` and ``channel_id`` (the verifier reads them live), and the JWT
@@ -396,14 +638,21 @@ async def mint_chat_mcp_token(
         account_id=account_id,
         tenant_id=identity.tenant_id,
         agent_id=str(agent_id),
-        label=chat_token_label(jti, held=hold is not None),
+        label=(
+            chat_token_label(jti, held=hold is not None)
+            if receiver_name is None
+            else receiver_session_token_label(jti, held=hold is not None)
+        ),
         purpose="internal",
         created_at=now,
         expires_at=expires_at,
         platform=None if hold is None else hold.platform,
         channel_id=None if hold is None else hold.channel_id,
+        eval_item_id=eval_item_id or current_eval_item.get(),
     )
-    execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    execution = workflow_execution or (
+        (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    )
     run = isinstance(execution, WorkflowExecution)
     token = mint_jwt(
         routine_id=execution[0] if execution and not run else None,
@@ -412,10 +661,13 @@ async def mint_chat_mcp_token(
         account_id=account_id,
         chat_agent_id=agent_id,
         anthropic_disabled=anthropic_disabled,
+        host_builtins=host_builtins,
         secret=secret,
         now=now,
         slack_turn_context_id=slack_turn_context_id,
         chat_session_id=chat_session_id,
+        session_kind=session_kind,
+        receiver_name=receiver_name,
         hold=hold,
         relay=relay,
         jti=jti,
@@ -446,7 +698,9 @@ async def mint_agent_mcp_token(
     slack_turn_context_id: uuid.UUID | None = None,
     seal_ids: Collection[str] = (),
     host_builtins: bool = False,
+    eval_item_id: uuid.UUID | None = None,
     workflow_execution: WorkflowExecution | None = None,
+    action_step: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -486,6 +740,9 @@ async def mint_agent_mcp_token(
 
     ``client`` names the coding tool a coding key is for (row only, for listings).
 
+    ``eval_item_id`` binds the row to an eval item (row only); an internal credential
+    takes `current_eval_item` when none is given.
+
     A provider-turn credential carries its turn's flags as MA's chat credential
     does (`mint_chat_mcp_token`): a ``hold`` binds the row to the held channel
     under the held label and signs `HOLD_CLAIM`, and ``slack_turn_context_id`` is
@@ -493,8 +750,9 @@ async def mint_agent_mcp_token(
     sealed sessions inside those ids only. ``host_builtins`` signs
     `HOST_BUILTINS_CLAIM`: an unattended turn may use host built-ins only with it.
     ``workflow_execution`` signs an agent step's run and lane grant as MA's chat
-    credential does, so the server and relay apply that step's decider and claims.
-    Nothing else may carry any of them.
+    credential does, so the server and relay apply that step's decider and claims;
+    ``action_step`` marks its execution as an Action step's own-tool call
+    (`ACTION_STEP_CLAIM`). Nothing else may carry any of them.
     """
     # Registered chat execution retains the ordinary chat surface. External
     # agent keys keep their existing restricted agent-chat surface. The signed
@@ -543,6 +801,7 @@ async def mint_agent_mcp_token(
         surface=surface,
         purpose=purpose,
         client=client,
+        eval_item_id=eval_item_id or (current_eval_item.get() if internal else None),
     )
     claims: dict[str, str | int | bool | dict[str, str | bool] | list[str]] = {
         "sub": str(account_id),
@@ -561,6 +820,8 @@ async def mint_agent_mcp_token(
     if workflow_execution is not None:
         claims["workflow_run_id"] = str(workflow_execution.run_id)
         claims["execution_id"] = str(workflow_execution.execution_id)
+        if action_step:
+            claims[ACTION_STEP_CLAIM] = True
     return pyjwt.encode(claims, secret, algorithm="HS256")
 
 
@@ -595,6 +856,9 @@ def provider_hold_refusal(row: McpTokenRow, claim: object) -> str | None:
 #: A provider turn's signed leave to run host built-ins (web_fetch, memory) unattended:
 #: only where `ENTRY_POINT_POLICY` allows built-ins (`turn.run`).
 HOST_BUILTINS_CLAIM = "host_builtins"
+#: An Action step's own-tool call (`workflows.tool_client`): its `execution_id` is the step,
+#: it may call only that step's tool, and it has no admin standing.
+ACTION_STEP_CLAIM = "workflow_action_step"
 
 #: Mirrors `host_calls.CONFIRMED_CALL_TTL_S`; the verifier's own bound.
 CONFIRMED_CALL_MAX_TTL_S = 120
@@ -631,6 +895,8 @@ def registered_agent_claims_match(
         # An agent step's run and lane grant: both or neither.
         if isinstance(claims.get("workflow_run_id"), str):
             expected |= {"workflow_run_id", "execution_id"}
+            if claims.get(ACTION_STEP_CLAIM) is True:
+                expected.add(ACTION_STEP_CLAIM)
     if allow_session_grant and chat_execution and isinstance(claims.get("chat_session_id"), str):
         expected.add("chat_session_id")
         if isinstance(claims.get("requester_account_id"), str):

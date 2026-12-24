@@ -22,9 +22,11 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from daimon.core._models import WorkspaceMoveMap
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import (
     UUID_TOKEN,
@@ -42,9 +44,19 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Tables whose rows keep the old IDs: the move's own map, Alembic's version
-#: row, and the two ledgers a trigger keeps append-only.
+#: row, and original approval and audit evidence.
 KEPT_AS_HISTORY: frozenset[str] = frozenset(
-    {"workspace_move_map", "alembic_version", "workflow_run_events", "security_audit_events"}
+    {
+        "workspace_move_map",
+        "alembic_version",
+        "workflow_run_events",
+        "security_audit_events",
+        "write_proofs",
+        "company_data_changes",
+        "file_grants",
+        "file_grant_attempts",
+        "company_data_calls",
+    }
 )
 
 #: Approved workflow nodes are pinned by a hash of the node. A node that names a
@@ -134,6 +146,36 @@ class RewriteReport:
 async def list_map(session: AsyncSession) -> list[WorkspaceMoveMapRow]:
     rows = await session.scalars(select(WorkspaceMoveMap).order_by(WorkspaceMoveMap.kind))
     return [WorkspaceMoveMapRow.model_validate(row) for row in rows]
+
+
+async def matches_workspace_move(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    signed_id: str,
+    current_id: str,
+    issued_at: datetime,
+) -> bool:
+    """Check one direct, unambiguous agent copy in the key's tenant.
+
+    The registry rewrite changes derived UUIDs. The copy ledger keeps the
+    original provider IDs, so derive both UUIDs exactly as the rewrite does.
+    """
+    copies = await session.execute(
+        select(WorkspaceMoveMap.old_id, WorkspaceMoveMap.new_id, WorkspaceMoveMap.copied_at).where(
+            WorkspaceMoveMap.kind == "agent"
+        )
+    )
+    matched = False
+    for old, new, copied_at in copies:
+        if str(derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=new)) != current_id:
+            continue
+        if matched or issued_at >= copied_at:
+            return False
+        if str(derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=old)) != signed_id:
+            return False
+        matched = True
+    return matched
 
 
 async def upsert_map_entry(session: AsyncSession, row: WorkspaceMoveMapRow) -> None:

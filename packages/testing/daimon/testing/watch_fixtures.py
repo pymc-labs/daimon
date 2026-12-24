@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import runpy
+import uuid
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
+from daimon.core._models import WatchFiring
+from daimon.core.stores.domain import WatchRow
 from daimon.testing.migrations import load_migration
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -197,6 +200,25 @@ async def install_poll_ports(session: AsyncSession) -> None:
     )
     await session.execute(text(f"GRANT EXECUTE ON FUNCTION {quoted}.{signature} TO daimon_sidecar"))
     await session.execute(text(f"REVOKE CREATE ON SCHEMA {quoted} FROM daimon_watch_ingress_owner"))
+    # page_watch_platforms replaces the page and poll ports: principal platform,
+    # non-thread page delivery.
+    platforms = load_migration("page_watch_platforms")
+    for sql in (platforms.PAGE_SQL, platforms.POLL_SQL):
+        await session.execute(text(cast(str, sql).format(schema=quoted)))
+    await session.execute(
+        text(
+            f"REVOKE ALL ON FUNCTION {quoted}.accept_watch_poll_result(uuid,text,jsonb,text) "
+            "FROM PUBLIC,daimon_sidecar,daimon_watch_ingress_owner"
+        )
+    )
+    page = "accept_watch_page_event(uuid,uuid,text,bigint,uuid,text,text,text)"
+    await session.execute(text(f"GRANT CREATE ON SCHEMA {quoted} TO daimon_watch_ingress_owner"))
+    await session.execute(text(f"REVOKE ALL ON FUNCTION {quoted}.{page} FROM PUBLIC"))
+    await session.execute(
+        text(f"ALTER FUNCTION {quoted}.{page} OWNER TO daimon_watch_ingress_owner")
+    )
+    await session.execute(text(f"GRANT EXECUTE ON FUNCTION {quoted}.{page} TO daimon_sidecar"))
+    await session.execute(text(f"REVOKE CREATE ON SCHEMA {quoted} FROM daimon_watch_ingress_owner"))
     await install_firing_trigger(session)
 
 
@@ -221,5 +243,20 @@ async def install_firing_trigger(session: AsyncSession) -> None:
         text(
             f"CREATE OR REPLACE TRIGGER note_watch_firing AFTER INSERT ON {quoted}.watch_firings "
             f"FOR EACH ROW EXECUTE FUNCTION {quoted}.note_watch_firing()"
+        )
+    )
+
+
+def add_firing(
+    session: AsyncSession, wake_key: uuid.UUID, watch: WatchRow, events: list[dict[str, Any]]
+) -> None:
+    """The firing the ingress port records for wake `wake_key`, without the port."""
+    session.add(
+        WatchFiring(
+            wake_key=wake_key,
+            watch_id=watch.id,
+            revision=watch.revision,
+            generation=1,
+            events=events,
         )
     )

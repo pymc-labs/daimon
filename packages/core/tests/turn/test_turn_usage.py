@@ -193,3 +193,43 @@ async def test_the_workflow_origin_is_the_turns_of_run_lane_sessions(
     assert [r.origin for r in every] == ["routine", "routine"]
     assert [r.origin for r in shown] == ["workflow"], "only the lane session's turn"
     assert [g.turns for g in groups] == [1] and groups[0].origin == "workflow"
+
+
+@pytest.mark.parametrize("estimated", [False, True])
+async def test_reads_count_a_turns_requests_billed_at_an_estimate(
+    db_session: AsyncSession, estimated: bool
+) -> None:
+    from daimon.core._models import UsageEvent
+
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    db_session.add(
+        UsageEvent(tenant_id=tenant.id, managed_session_id="s", event_id="r1", estimated=estimated)
+    )
+    await turn_outcomes.record(
+        db_session,
+        turn_outcomes.OutcomeRecord(
+            id=uuid.uuid4(),
+            tenant_id=tenant.id,
+            account_id=None,
+            platform="teams",
+            channel_id="c",
+            thread_id=None,
+            agent_id=None,
+            session_id="s",
+            origin="chat",
+            reason=TerminationReason.COMPLETED,
+            started_at=now,
+            ended_at=now,
+            duration_ms=1,
+            recovered=False,
+            error_class=None,
+            release="test",
+            usage_refs=[{"session_id": "s", "event_id": "r1"}],
+            cost_usd=Decimal("1"),
+        ),
+    )
+    since = now - timedelta(days=1)
+    [turn] = await list_turn_usage(db_session, tenant_id=tenant.id, since=since)
+    [channel] = await usage_by_channel(db_session, tenant_id=tenant.id, since=since)
+    assert turn.estimated_calls == channel.estimated_calls == int(estimated)

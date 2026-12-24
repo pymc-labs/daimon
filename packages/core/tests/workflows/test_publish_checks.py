@@ -29,10 +29,12 @@ from daimon.core.stores import (
     agent_tool_rules,
     identity,
     platform_names,
+    shared_channels,
     tenants,
     workflow_runs,
     workflow_triggers,
 )
+from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -55,6 +57,7 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.contracts.config import BackendConfig
 from mux.profiles import selectable_models
+from pydantic import SecretStr
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
@@ -113,20 +116,9 @@ CASES: dict[str, dict[str, Any]] = {
         "settings": _off("workflow_scoped_writes"),
     },
     "code_unavailable": {"nodes": CODE, "no_anthropic": True},
-    "routines_unsupported": {"backend": SELFHOSTED},
     "model_unavailable": {"nodes": {**FLOW, "a": {**STEP, "model": "claude-nope-9"}}},
-    "memory_unavailable": {
-        "nodes": {**FLOW, "a": {**STEP, "memory": "personal"}},
-        "backend": GEMINI,
-        "keys": True,
-    },
     "backend_unsupported": {"backend": OPENAI, "keys": True},
     "provider_not_configured": {"backend": GEMINI},
-    "step_model": {
-        "nodes": {**FLOW, "a": {**STEP, "model": selectable_models("gemini")[1]}},
-        "backend": GEMINI,
-        "keys": True,
-    },
     "destination_unavailable": {
         "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}},
         "gone": True,
@@ -247,6 +239,19 @@ async def test_publish_shows_each_rule_a_run_applies(
 ) -> None:
     errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
     assert reason in errors + warnings, f"{reason}: {errors} {warnings}"
+
+
+async def test_a_step_on_a_selfhosted_place_publishes_as_on_other_providers(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A self-hosted harness runs agent steps; its shell needs no grant (the host denies
+    built-ins a step was not granted), and its open models leave the lane's to decide."""
+    nodes = {**FLOW, "a": {**STEP, "model": "gpt-6-luna"}}
+    errors, warnings = await _codes(
+        db_session, monkeypatch, {"nodes": nodes, "backend": SELFHOSTED}
+    )
+    assert errors == [], errors
+    assert "provider_not_configured" in warnings, "no harness setup: the run would refuse"
 
 
 def test_every_preflight_refusal_has_a_publish_case() -> None:
@@ -395,16 +400,26 @@ async def test_tool_rules_are_read_at_each_mention_channel(db_session: AsyncSess
     assert [w.code for w in warnings if w.node == "a"] == ["agent_rule"], f"{warnings}"
 
 
-async def test_a_cli_publisher_reads_as_the_cli_operator(db_session: AsyncSession) -> None:
-    """M20: an account the CLI made has no web person; it is the CLI's operator."""
+async def test_a_person_with_no_web_sign_in_reads_by_cli_or_chat(db_session: AsyncSession) -> None:
+    """M20: a CLI account is its operator; a chat-only member is named as their chat names them."""
     world = await make_world(db_session, FLOW, "a")
     principal = await identity.get_or_create_cli_principal(
         db_session, tenant_id=world.tenant_id, os_user="ops"
     )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    chat = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="d1", tenant=tenant, account=chat
+    )
+    known = {"d1": platform_names.KnownName(display_name="Maya")}
+    await platform_names.upsert_user_names(
+        db_session, tenant_id=world.tenant_id, platform="discord", names=known
+    )
     gone = uuid.uuid4()
-    people = await views.people_of(db_session, world.tenant_id, [principal.account_id, gone])
-    named = views.person(people, principal.account_id).name
-    assert (named, views.person(people, gone).name) == (views.CLI_OPERATOR, views.GONE_PERSON)
+    ids = [principal.account_id, chat.id, gone]
+    people = await views.people_of(db_session, world.tenant_id, ids)
+    named = [views.person(people, a).name for a in ids]
+    assert named == [views.CLI_OPERATOR, "Maya", views.GONE_PERSON], "chat-only reads its chat name"
 
 
 async def test_a_call_chain_is_checked_down_to_the_called_specs(db_session: AsyncSession) -> None:
@@ -439,6 +454,31 @@ async def test_a_step_is_admitted_at_its_place_as_the_publisher(db_session: Asyn
     assert all("routine" not in p.message for p in errors), "X19: workflow words"
 
 
+async def test_a_step_that_asks_in_a_held_channel_is_told_to_turn_off_its_questions(
+    db_session: AsyncSession,
+) -> None:
+    """Its publisher can fix this alone, so the words don't send them to an admin."""
+    nodes = {**FLOW, "a": {**STEP, "can_ask": True, "at": "home"}}
+    world = await make_world(db_session, nodes, "a", home="C111", platform="slack")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+    )
+    await shared_channels.mark_channel_shared(
+        db_session, tenant_id=tenant.id, platform="slack", channel_id="C111", source="platform"
+    )
+    await db_session.commit()
+    env = _env(world)
+    draft = await service.get_draft(env, world.workflow_id)
+    errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
+    assert [p.message for p in errors if p.code == "ask_held"] == [
+        "Step a: it can ask people questions, but its channel is limited to itself. "
+        "Turn off its questions, or move it to another channel."
+    ], errors
+
+
 async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -452,16 +492,22 @@ async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
     assert "private_channel" in errors, errors
 
 
-@pytest.mark.parametrize(
-    "reason", ["provider_not_configured", "code_unavailable", "memory_unavailable"]
-)
-async def test_the_scheduler_keys_and_what_a_step_goes_without_are_warnings(
+@pytest.mark.parametrize("reason", ["provider_not_configured", "code_unavailable"])
+async def test_the_scheduler_keys_are_warnings(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns.
-    CI3: personal memory off Anthropic, a step goes without, as a routine fire there does."""
+    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns."""
     errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
     assert reason in warnings and reason not in errors, (errors, warnings)
+
+
+async def test_a_step_on_another_provider_reads_personal_memory_as_on_anthropic(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its memory tools read it as a Claude step's mount does (`open_host_memory`)."""
+    case = {"nodes": {**FLOW, "a": {**STEP, "memory": "personal"}}, "backend": GEMINI}
+    errors, warnings = await _codes(db_session, monkeypatch, case | {"keys": True})
+    assert not [c for c in errors + warnings if "memory" in c], (errors, warnings)
 
 
 async def test_a_dated_model_snapshot_is_a_model_anthropic_runs(
@@ -490,6 +536,31 @@ async def test_an_approver_who_answers_in_the_web_inbox_is_reachable(
     spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "ok", "nodes": nodes}
     checked = await service.validate(_env(world), world.workflow_id, spec)
     assert "approver_unavailable" not in [p.code for p in checked.errors], checked.errors
+
+
+async def test_an_approver_named_by_chat_user_id_is_reachable_only_when_linked(
+    db_session: AsyncSession,
+) -> None:
+    """`person:discord:<id>` names the account linked to that id; one linked to no one is not."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    await make_platform_principal(db_session, platform="discord", external_id="42", tenant=tenant)
+    await db_session.commit()
+
+    async def codes(approver: str, *, item: bool = False) -> list[str]:
+        ask = {"kind": "approval", "approvers": [approver]}
+        each = {"kind": "for_each", "items": "${{ [1] }}", "do": ask}
+        nodes = {"ok": (each if item else ask) | {"next": "f"}, "f": {"kind": "finish"}}
+        spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "ok", "nodes": nodes}
+        return [
+            p.code for p in (await service.validate(_env(world), world.workflow_id, spec)).errors
+        ]
+
+    assert "approver_unavailable" not in await codes("person:discord:42"), "linked: reachable"
+    assert "approver_unavailable" in await codes("person:discord:43"), "linked to no one"
+    assert "approver_unavailable" in await codes("person:discord:43", item=True), "an item's too"
+    templated = await codes("person:discord:${{item}}", item=True)
+    assert "approver_unavailable" not in templated, "known only when the item runs"
 
 
 async def test_the_draft_view_asks_no_platform_and_one_check_lists_agents_once(
@@ -772,6 +843,33 @@ async def test_an_action_is_checked_against_its_server_listing(
     assert ("s", "no_sign_in") in {(p.node, p.code) for p in checked.warnings}, checked
 
 
+async def test_a_sealed_or_own_tool_spec_publishes_only_where_it_can_run(
+    db_session: AsyncSession,
+) -> None:
+    window = {"channels": ["111"], "since": "2026-01-01T00:00:00Z", "until": "2026-01-02T00:00:00Z"}
+    read = {"kind": "action", "tool": "daimon-mcp/read_window", "args": window, "next": "done"}
+    nodes = {"a": read, "done": {"kind": "finish"}}
+    sealed = {"sealed": True, "visibility": "private"}
+    world = await make_world(db_session, nodes, "a", home="111", spec_fields=sealed)
+
+    async def codes(env: Env) -> list[str]:
+        draft = await service.get_draft(env, world.workflow_id)
+        return [p.code for p in (await service.validate(env, world.workflow_id, draft.spec)).errors]
+
+    owner = _env(world)
+    assert "own_tools_unserved" in await codes(owner), "no own server, no own-tool step"
+    mcp = world.settings.mcp.model_copy(
+        update={"public_url": "https://daimon.example.com/mcp", "jwt_secret": SecretStr("k" * 32)}
+    )
+    served = replace(owner, settings=world.settings.model_copy(update={"mcp": mcp}))
+    assert not {"own_tools_unserved", "sealed"} & set(await codes(served))
+    private = mcp.model_copy(update={"public_url": "https://10.0.0.5/mcp"})
+    unserved = replace(owner, settings=world.settings.model_copy(update={"mcp": private}))
+    assert "own_tools_unserved" in await codes(unserved), "a private address is not served"
+    admin = replace(served, who=Who(world.tenant_id, uuid.uuid4(), admin=True))
+    assert "sealed" in await codes(admin), "a sealed workflow runs as its owner, so they publish"
+
+
 def _env(world: World, agents: AgentLister | None = None, settings: Settings | None = None) -> Env:
     who = Who(world.tenant_id, world.owner, admin=True)
     lister = agents or agents_with({"helper": []})
@@ -885,16 +983,54 @@ async def test_a_for_each_waiver_published_before_grants_keeps_running(
     assert await missing() == "each", "a revoked grant is not grandfathered"
 
 
-async def test_a_step_model_is_compared_with_its_agents_own_lane(
+async def test_a_request_filed_under_another_waiver_pin_is_refused_as_stale(
+    db_session: AsyncSession,
+) -> None:
+    """An approval publishes exactly what the request named: a request whose workflow waiver
+    covered other writers than the spec does today is refused, not granted a pin that never
+    holds."""
+    send = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Reply",
+        "inputs": {"to": "${{ inputs.to }}"},
+        "writes": {"gmail/send_message": "allow"},
+    }
+    nodes = {"send": {**send, "next": "f"}, "f": {"kind": "finish"}}
+    inputs = {"type": "object", "properties": {"to": {"type": "string"}}, "required": ["to"]}
+    fields = {"untrusted_waiver": "Replies only to who wrote in.", "inputs": inputs}
+    world = await make_world(db_session, nodes, "send", spec_fields=fields)
+    env = _env(world, agents_with({"helper": ["gmail/send_message"]}))
+    draft = await service.get_draft(env, world.workflow_id)
+    grants = [g.model_dump() for g in draft.validation.grants]
+    assert any(g["kind"] == "untrusted_waiver" and g["pin"] for g in grants), grants
+    stale = [g | {"pin": "other"} if g["pin"] else g for g in grants]
+    async with world.sm.begin() as session:
+        request = await publish_requests.open_request(
+            session,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            revision=1,
+            spec=draft.spec,
+            note="",
+            grants=stale,
+            requested_by=world.owner,
+        )
+    with pytest.raises(service.Refused, match="changed since it was asked"):
+        await service.decide_publish_request(env, request.id, approve=True, comment=None)
+
+
+async def test_a_step_picks_any_model_its_agents_own_lane_offers(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C3: with no channel revision the lane runs the agent's own preference, so publish
-    compares a step's model with that, as the lane does."""
+    """With no channel revision the lane runs the agent's own preference; a step on it may
+    pick another model that provider offers, as the run takes it, and none it doesn't."""
     for key in KEYS:
         monkeypatch.setenv(key, "set")
     gemini = selectable_models("gemini")
-    nodes = {**FLOW, "a": {**STEP, "model": gemini[1]}}
-    world = await make_world(db_session, nodes, "a", home="111")
+    world = await make_world(
+        db_session, {**FLOW, "a": {**STEP, "model": gemini[1]}}, "a", home="111"
+    )
     await agent_backends.put_revision(
         db_session, tenant_id=world.tenant_id, agent_id=uuid.uuid4(), local=1, backend="gemini",
         digest="d", previous_local=None, agent_name="helper", preview_digest="p", model=gemini[0],
@@ -902,4 +1038,8 @@ async def test_a_step_model_is_compared_with_its_agents_own_lane(
     await db_session.commit()
     draft = await service.get_draft(_env(world), world.workflow_id)
     errors = (await service.validate(_env(world), world.workflow_id, draft.spec)).errors
-    assert ("a", "step_model") in {(p.node, p.code) for p in errors}, errors
+    assert errors == [], errors
+    nodes = {**draft.spec["nodes"], "a": {**draft.spec["nodes"]["a"], "model": "gemini-0-none"}}
+    unoffered = {**draft.spec, "nodes": nodes}
+    errors = (await service.validate(_env(world), world.workflow_id, unoffered)).errors
+    assert {(p.node, p.code) for p in errors} == {("a", "model_unavailable")}, errors

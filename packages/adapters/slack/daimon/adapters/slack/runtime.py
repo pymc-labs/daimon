@@ -12,7 +12,7 @@ import aiohttp
 import httpx
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.slack.mrkdwn import escape_mrkdwn
+from daimon.adapters.slack.output_delivery import NoticeKeys
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
@@ -26,10 +26,14 @@ from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembersCache
 from daimon.core.ops_events import drain_ops_events
+from daimon.core.output_delivery import NoticedFiles
+from daimon.core.posted_controls.tool_rule_confirmation import shutdown_rule_saves
 from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
+from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.errors import AdmissionDenialReason, BackendRefusalCause
+from daimon.core.turn.lifecycle import CLEANUP_BUDGET_S, finish_cleanup
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_origin import ResponderAccount
@@ -38,7 +42,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 def new_dm_bursts() -> DmBursts[tuple[str, str, str], dict[str, Any]]:
     """No open bursts, keyed by (team, channel, user) and read by each event's text."""
-    return DmBursts(lambda event: str(event.get("text") or ""))
+    return DmBursts(
+        lambda event: str(event.get("text") or ""),
+        lambda event: f"{event.get('channel')}:{event.get('ts')}",
+    )
 
 
 @dataclass(frozen=True)
@@ -64,6 +71,10 @@ class SlackRuntime:
     group_members: GroupMembersCache = field(default_factory=GroupMembersCache)
     # The messages each person sent in each direct message that no turn has answered yet.
     dm_bursts: DmBursts[tuple[str, str, str], dict[str, Any]] = field(default_factory=new_dm_bursts)
+    # Output-delivery notice dedup per thread, and each oversize output announced once; both
+    # last as long as the process, in a thread and in a private chat alike.
+    notice_keys: NoticeKeys = field(default_factory=NoticeKeys)
+    noticed_files: NoticedFiles = field(default_factory=NoticedFiles)
 
     @cached_property
     def fernet(self) -> MultiFernet:
@@ -182,6 +193,8 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
         pool_size=settings.database.pool_size,
         max_overflow=settings.database.max_overflow,
         pool_timeout=settings.database.pool_timeout,
+        role="app",
+        apply_role_timeouts=settings.database.apply_role_timeouts,
     )
     sm = build_session_factory(
         engine,
@@ -231,9 +244,12 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
                 slack_http=slack_http,
             )
         finally:
-            await turn_deps.context_providers.aclose()
-            await turn_deps.provider_clients.aclose()
-            await drain_outcomes()
-            await drain_ops_events()
-            await drain_budget_notices()
-            await engine.dispose()
+            await finish_cleanup(
+                turn_deps.context_providers.aclose,
+                turn_deps.provider_clients.aclose,
+                drain_outcomes,
+                drain_ops_events,
+                drain_budget_notices,
+                lambda: shutdown_rule_saves(CLEANUP_BUDGET_S),
+                engine.dispose,
+            )

@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -48,6 +48,7 @@ from daimon.core.channel_environments import (
     save_scope_environment,
 )
 from daimon.core.channel_skills import REFUSALS, add_skill_to_channel, may_set_channel_skills
+from daimon.core.config import Settings
 from daimon.core.errors import StaleChannelValue
 from daimon.core.models_catalog import catalog_model
 from daimon.core.permissions import channel_rule, with_channel_rule
@@ -64,7 +65,7 @@ from daimon.core.stores.access_policy import (
 )
 from daimon.core.stores.channel_changes import WORKSPACE_ID, record_change, write_workspace_default
 from daimon.core.stores.channel_skills import list_channel_skills, remove_channel_skill
-from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget, TenantBackendPolicy
+from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget
 from daimon.core.stores.feature_values import clear_feature_value, list_feature_values
 from daimon.core.stores.platform_names import list_channel_names
 from daimon.core.stores.scoped_config_read import get_scope
@@ -72,6 +73,9 @@ from mux.contracts.config import DEFAULT_BACKEND, BackendConfig, ConfigRevision
 from mux.contracts.ids import ChannelRef, ModelRef
 from mux.errors import InvalidConfig
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import ModelOffer
 
 _MISSING_ENVIRONMENT = "No environment by that name. Nothing changed."
 _NO_SKILL = "This channel doesn't add that skill. Nothing changed."
@@ -177,6 +181,7 @@ async def add_skill(
     skill: str,
     default: DeploymentDefault,
     platform_skills: Mapping[str, Sequence[SkillRef]],
+    settings: Settings | None,
     expected: Expected[Sequence[str]] | None = None,
 ) -> ChannelSkillRow:
     """Add `skill` for the agent answering here. Raises SkillsListTruncatedError when unread."""
@@ -194,6 +199,7 @@ async def add_skill(
             actor_account_id=actor.account_id,
             platform_skills=platform_skills,
             surface=actor.surface,
+            settings=settings,
             records=sessionmaker,
         )
         if isinstance(added, str):
@@ -357,10 +363,10 @@ def pin_json(pin: ConfigRevision | None) -> dict[str, object] | None:
     return {"backend": pin.backend, "model": pin.model, "local": pin.local}
 
 
-def pin_target(value: str, policy: TenantBackendPolicy) -> ModelRef:
-    """The catalog model a pin names: one on another provider this workspace allows."""
+def pin_target(value: str, offer: ModelOffer) -> ModelRef:
+    """The catalog model a pin names: one on another provider this workspace offers."""
     try:
-        model = catalog_model(value, tenant=policy)
+        model = catalog_model(value, offer=offer)
         agent_selection(model.provider, model.id)
     except (AgentBackendRefused, AmbiguousModel) as exc:
         line = (
@@ -395,13 +401,13 @@ async def preview_provider_pin(
     platform: str,
     channel_id: str,
     value: str,
-    policy: TenantBackendPolicy,
+    offer: ModelOffer,
 ) -> PinPreview:
     """The one preview a chat pin and its card both read; refused as `set_provider_pin` is."""
     from daimon.core.agent_configuration import channel_pin_set_digest
     from daimon.core.turn.notices import provider_name
 
-    model = pin_target(value, policy)
+    model = pin_target(value, offer)
     before = await provider_pin(
         session, tenant_id=tenant_id, platform=platform, channel_id=channel_id
     )
@@ -452,7 +458,7 @@ async def set_provider_pin(
     platform: str,
     channel_id: str,
     value: str,
-    policy: TenantBackendPolicy,
+    offer: ModelOffer,
     expected_local: int | None,
 ) -> ConfigRevision:
     """Pin the channel to the catalog model `value` (`provider:id`); `expected_local` is the
@@ -461,7 +467,7 @@ async def set_provider_pin(
     await require_channel_admin(sessionmaker, actor, channel_id)
     if actor.account_id is None:
         raise ChannelChangeRefused(NEEDS_ADMIN, kind="forbidden")
-    model = pin_target(value, policy)
+    model = pin_target(value, offer)
     selection = agent_selection(model.provider, model.id)
     ref = ChannelRef(tenant_id=str(actor.tenant_id), platform=platform, channel_id=channel_id)
     async with sessionmaker.begin() as session:

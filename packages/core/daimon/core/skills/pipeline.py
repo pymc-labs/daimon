@@ -1,4 +1,4 @@
-"""End-to-end skill sync pipeline: fetch repo -> discover -> sync to MA."""
+"""End-to-end skill sync pipeline: fetch repo -> discover -> sync to MA or the catalog."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.skills.discover import discover_skills
 from daimon.core.skills.fetch import fetch_repo
 from daimon.core.skills.sync import sync_skills
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
 
@@ -30,6 +31,7 @@ async def run_skill_sync(
     token: str | None = None,
     max_tarball_bytes: int = 50 * 1024 * 1024,
     max_tarball_decompressed_bytes: int = 200 * 1024 * 1024,
+    sessions: async_sessionmaker[AsyncSession],
 ) -> list[ResourceOutcome]:
     """Fetch a GitHub repo, discover SKILL.md files, and sync them to MA.
 
@@ -57,6 +59,9 @@ async def run_skill_sync(
     . Defaults to the safe 50 MiB constant.
             max_tarball_decompressed_bytes: Decompressed size cap passed through to
                 ``fetch_repo``. Defaults to the safe 200 MiB constant.
+            sessions: Database sessions; with no Anthropic key the skills go to the
+                team's catalog library through them (see ``sync_skills``). Always
+                passed, since an install can lose its key.
 
         Raises:
             DaimonError: If ``path`` escapes the repo root or does not exist.
@@ -85,6 +90,7 @@ async def run_skill_sync(
             tenant_id=tenant_id,
             seeded_skill_names=seeded_skill_names,
             is_admin=is_admin,
+            sessions=sessions,
         )
     finally:
         shutil.rmtree(result.cleanup_dir, ignore_errors=True)

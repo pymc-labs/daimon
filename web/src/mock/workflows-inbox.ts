@@ -86,7 +86,7 @@ function fromRequest(r: ReturnType<typeof requests.all>[number]): Rec {
   const grants = r.grants.length
   return {
     id: `ib_${r.id}`, kind: "publish", title: `Publish v${r.version} of ${r.workflow.name}`, workflow: r.workflow, run: null, step: null, asked_by: r.by.name, since: r.at, expires_at: null,
-    to: ["admin"], request: r.id, routes: [{ name: "reject", label: "Reject", primary: false, comment: true }, { name: "approve", label: grants ? "Approve and publish" : "Approve", primary: true, comment: false }],
+    to: ["admin"], request: r.id, routes: [{ name: "reject", label: "Decline", primary: false, comment: true, comment_optional: true }, { name: "approve", label: grants ? "Approve and publish" : "Approve", primary: true, comment: false }],
     decision: r.status === "pending" ? null : { route: r.status === "approved" ? "approve" : "reject", label: r.status === "approved" ? "Approved" : "Rejected", by: r.decided_by!, at: r.decided_at!, comment: r.comment, selected: null },
   }
 }

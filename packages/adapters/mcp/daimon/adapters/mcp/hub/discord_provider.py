@@ -18,9 +18,15 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
-from daimon.adapters.mcp.hub.claims import encode_hub_claims
+from daimon.adapters.mcp.hub.claims import (
+    REFRESH_EXPIRY_S,
+    compact_hub_claims,
+    encode_hub_claims,
+    expand_hub_claims,
+)
 from daimon.core.hub_identity import resolve_hub_tenants
 from daimon.core.platform_sign_in import fetch_discord_workspaces
+from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.providers.discord import DiscordProvider
 from key_value.aio.protocols import AsyncKeyValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -49,9 +55,11 @@ class DaimonDiscordProvider(DiscordProvider):
             client_storage=client_storage,
             jwt_signing_key=jwt_signing_key,
             allowed_client_redirect_uris=allowed_client_redirect_uris,
+            fallback_refresh_token_expiry_seconds=REFRESH_EXPIRY_S,
             http_client=http_client,
         )
         self._session_factory = session_factory
+        self._claims_store = client_storage
         self._http = http_client or httpx.AsyncClient(timeout=10.0)
 
     async def _extract_upstream_claims(self, idp_tokens: dict[str, Any]) -> dict[str, Any] | None:
@@ -61,7 +69,15 @@ class DaimonDiscordProvider(DiscordProvider):
         tenants = await resolve_hub_tenants(
             self._session_factory, platform="discord", platform_user_id=user_id, workspaces=guilds
         )
-        return encode_hub_claims(platform="discord", platform_user_id=user_id, tenants=tenants)
+        claims = encode_hub_claims(platform="discord", platform_user_id=user_id, tenants=tenants)
+        return await compact_hub_claims(claims, store=self._claims_store, ttl=REFRESH_EXPIRY_S)
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        access = await super().load_access_token(token)
+        if not isinstance(access, AccessToken):
+            return None
+        claims = await expand_hub_claims(access.claims, store=self._claims_store)
+        return None if claims is None else access.model_copy(update={"claims": claims})
 
     def _cookie_name(self, base_name: str) -> str:
         return super()._cookie_name(f"{base_name}_DISCORD")

@@ -28,15 +28,16 @@ from uuid import UUID
 import discord
 import httpx
 import pytest
-from daimon.adapters.discord import theme
 from daimon.adapters.discord import wizard_submit as wizard_submit_module
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.turn_card_recovery import OLD_WORKING_COLOUR
 from daimon.adapters.discord.views import CancelView
 from daimon.adapters.discord.wizard_submit import WizardSubmitButton
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings, TurnQueueSettings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -54,6 +55,7 @@ from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_inte
 from daimon.core.stores.wizard_session import get_wizard_session
 from daimon.core.turn import run as run_module
 from daimon.core.turn.deps import build_turn_deps
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_queue import TurnTicket
@@ -641,12 +643,10 @@ def _hold_streams(
 
 def _working_card(channel: MagicMock, intent_id: UUID) -> MagicMock:
     """The still-working card with its Stop button, as a successor finds it by
-    id or in the thread's history; edits update its embed."""
+    id or in the thread's history; an edit into a card replaces its embed."""
     card = channel.send.return_value
     card.webhook_id = None
-    card.embeds = [
-        discord.Embed(title="Working on it…", color=discord.Color(theme.COLOR_IN_PROGRESS))
-    ]
+    card.embeds = [discord.Embed(title="Working on it…", color=discord.Color(OLD_WORKING_COLOUR))]
     card.attachments = []
     card.components = [
         ActionRow(
@@ -670,13 +670,19 @@ def _working_card(channel: MagicMock, intent_id: UUID) -> MagicMock:
     channel.history = history
 
     async def edit(**kwargs: Any) -> MagicMock:
-        if "embed" in kwargs:
-            card.embeds = [kwargs["embed"]] if kwargs["embed"] is not None else []
+        if isinstance(view := kwargs.get("view"), discord.ui.LayoutView):
+            card.embeds = []
+            card.components = view.to_components()
         return card
 
     card.edit = AsyncMock(side_effect=edit)
     channel.fetch_message = AsyncMock(return_value=card)
     return card
+
+
+def _restarted(texts: list[str]) -> bool:
+    """Whether a card's text is the restart card: its title heads the first block."""
+    return bool(texts) and texts[0].startswith("### Daimon restarted before this request finished.")
 
 
 def _successor(runtime: DiscordRuntime, channel: MagicMock) -> DaimonBot:
@@ -809,7 +815,7 @@ async def test_card_recovery_leaves_an_owner_protected_wizard_card_to_marker_rec
             ("sess_owner_grace", ["user.message"]),
             ("sess_owner_grace", ["user.interrupt"]),
         ], "marker recovery interrupts the session once the owner is gone"
-        assert card.embeds[0].title == "Daimon restarted before this request finished."
+        assert _restarted(component_text(card.components))
         async with factory() as session:
             assert await list_orphaned_turns(session, platform="discord") == []
             assert await list_recoverable_turn_card_intents(session, platform="discord") == []
@@ -866,7 +872,7 @@ async def test_a_drain_during_dead_session_recovery_leaves_the_replacement_recov
             ("sess_replacement", ["user.interrupt"]),
         ], "boot interrupts the running replacement, not its dead predecessor"
         assert ("sess_gone", ["user.interrupt"]) not in attempts
-        assert card.embeds[0].title == "Daimon restarted before this request finished."
+        assert _restarted(component_text(card.components))
         async with factory() as session:
             mappings = (
                 await session.execute(
@@ -938,9 +944,7 @@ async def test_a_wizard_turn_cut_by_the_drain_keeps_its_marker_and_the_next_boot
         (intent,) = await list_recoverable_turn_card_intents(session, platform="discord")
     card = channel.send.return_value
     card.webhook_id = None
-    card.embeds = [
-        discord.Embed(title="Working on it…", color=discord.Color(theme.COLOR_IN_PROGRESS))
-    ]
+    card.embeds = [discord.Embed(title="Working on it…", color=discord.Color(OLD_WORKING_COLOUR))]
     card.attachments = []
     card.edit.return_value = card
     channel.fetch_message = AsyncMock(return_value=card)
@@ -959,7 +963,7 @@ async def test_a_wizard_turn_cut_by_the_drain_keeps_its_marker_and_the_next_boot
     assert await list_orphaned_turns(db_session, platform="discord") == []
     edited = card.edit.await_args
     assert edited is not None
-    assert edited.kwargs["embed"].title == "Daimon restarted before this request finished."
+    assert _restarted(component_text(edited.kwargs["view"].to_components()))
     assert intent.message_id == "42"
 
 
@@ -1203,9 +1207,9 @@ async def test_a_submit_over_the_per_tenant_cap_with_a_full_queue_runs_no_turn_a
     )
 
     posted_texts = [
-        call.kwargs["embed"].description
+        "\n".join(component_text(call.kwargs["view"].to_components()))
         for call in channel.send.call_args_list
-        if "embed" in call.kwargs
+        if "view" in call.kwargs
     ]
     assert any("recorded" in text and "chats at once" in text for text in posted_texts), (
         f"the refusal must say the answers were recorded and the server is busy, "
@@ -1360,15 +1364,15 @@ async def test_a_queued_submit_that_never_runs_collapses_its_card_and_leaves_not
             assert stream_hits == []
             card = channel.send.return_value
             expected = (
-                ("Stopped.", "Send a message to start again.")
+                ["### Stopped.\nSend a message to start again."]
                 if ending == "stopped"
-                else (None, "Something went wrong. Mention me to try again.")
+                else ["Something went wrong. Mention me to try again."]
             )
             assert [
-                (c.kwargs["embed"].title, c.kwargs["embed"].description)
-                for c in card.edit.await_args_list
+                component_text(c.kwargs["view"].to_components()) for c in card.edit.await_args_list
             ] == [expected]
             assert card.edit.await_args.kwargs["content"] is None
+            assert card.edit.await_args.kwargs["embeds"] == []
             assert await list_orphaned_turns(db_session, platform="discord") == []
             async with db_session_factory() as session:
                 intents = await list_recoverable_turn_card_intents(session, platform="discord")
@@ -1456,9 +1460,9 @@ async def test_a_submitter_over_balance_is_told_and_no_turn_runs(
     assert stream_hits == [], "an over-balance refusal must never reach the SSE turn stream"
 
     posted_texts = [
-        call.kwargs["embed"].description
+        "\n".join(component_text(call.kwargs["view"].to_components()))
         for call in channel.send.call_args_list
-        if "embed" in call.kwargs
+        if "view" in call.kwargs
     ]
     assert any("recorded" in text for text in posted_texts), (
         f"the refusal must say the answers were recorded, got: {posted_texts}"
@@ -1513,9 +1517,9 @@ async def test_a_demoted_admin_outside_the_allowlist_is_refused_on_submit(
 
     assert stream_hits == [], "a refused submitter must never reach the turn stream"
     posted_texts = [
-        call.kwargs["embed"].description
+        "\n".join(component_text(call.kwargs["view"].to_components()))
         for call in channel.send.call_args_list
-        if "embed" in call.kwargs
+        if "view" in call.kwargs
     ]
     assert any(
         "Your answers were recorded.\n\nDaimon can't accept your request here." in t
@@ -1715,11 +1719,57 @@ async def test_a_bind_phase_ceiling_does_not_escape_the_background_task(
 
     assert stream_hits == [], "a bind-phase ceiling must never reach the SSE turn stream"
     posted_texts = [
-        call.kwargs["embed"].description
+        "\n".join(component_text(call.kwargs["view"].to_components()))
         for call in channel.send.call_args_list
-        if "embed" in call.kwargs
+        if "view" in call.kwargs
     ]
     assert posted_texts, "the bind-phase ceiling must render through the existing turn-failure path"
+
+
+@pytest.mark.parametrize("phase", ["bind_session", "run_prepared_turn"])
+async def test_a_wizard_membership_refusal_ends_the_original_card_once(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], phase: str
+) -> None:
+    tenant = await _seed_funded_tenant(db_session, workspace_id="800009002")
+    row = await _seed_review_row(db_session_factory, tenant=tenant)
+    channel = _make_channel(thread_id=5009, parent_id=4009)
+    stream_hits: list[str] = []
+    router = _build_router(str(tenant.id), sent_events=[], stream_hits=stream_hits)
+    bot = _make_bot(_make_runtime(db_session_factory, router))
+    interaction = _interaction(user_id=_REQUESTER_ID, client=bot, channel=channel, guild_id=123)
+
+    with (
+        patch("daimon.core.turn.prepare.create_session", new_callable=AsyncMock) as create_session,
+        patch(
+            f"daimon.adapters.discord.wizard_submit.{phase}",
+            new_callable=AsyncMock,
+            side_effect=AdmissionDenied(reason="membership_unavailable"),
+        ) as refuse,
+        patch("daimon.adapters.discord.wizard_submit.sentry_sdk.capture_exception") as capture,
+    ):
+        create_session.return_value = ma_session(
+            id="sess_membership_wizard", agent_id=_AGENT_ID, model=_MODEL_ID, environment_id=_ENV_ID
+        )
+        item = await WizardSubmitButton.from_custom_id(
+            interaction, MagicMock(), _submit_match(row.id)
+        )
+        assert await item.interaction_check(interaction) is True
+        await item.callback(interaction)
+        await asyncio.gather(*bot._bg_tasks)  # pyright: ignore[reportPrivateUsage]
+
+    refuse.assert_awaited_once()
+    capture.assert_not_called()
+    assert not stream_hits
+    channel.send.assert_awaited_once()
+    edits = channel.send.return_value.edit.await_args_list
+    notices = [
+        "\n".join(component_text(call.kwargs["view"].to_components()))
+        for call in edits
+        if "view" in call.kwargs
+    ]
+    assert sum("Try again in a minute." in text for text in notices) == 1, notices
+    async with db_session_factory() as session:
+        assert not await list_recoverable_turn_card_intents(session, platform="discord")
 
 
 @pytest.mark.parametrize(

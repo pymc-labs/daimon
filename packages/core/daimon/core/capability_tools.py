@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Final
 
+from daimon.core.staged_tools.github_user_access import GITHUB_USER_ACCESS_TOOLS
+from daimon.core.staged_tools.spaces import SPACES_TOOLS
+
 WORKFLOW_AUTHORING_TOOLS: Final = frozenset(
     {
         "list_workflows",
@@ -12,6 +15,8 @@ WORKFLOW_AUTHORING_TOOLS: Final = frozenset(
         "edit_workflow_draft",
         "validate_workflow",
         "publish_workflow",
+        "list_publish_requests",
+        "decide_publish_request",
         "run_workflow",
         "list_workflow_runs",
         "get_workflow_run",
@@ -83,6 +88,18 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "list_notebooks",
         }
     ),
+    "artifacts": frozenset(
+        {
+            "artifact_upload_url",
+            "artifact_publish",
+            "artifact_list",
+            "artifact_source",
+            "artifact_db_query",
+            "artifact_db_write",
+            "artifact_delete",
+            "artifact_transfer",
+        }
+    ),
     "report_publish": frozenset({"publish_report", "delete_report"}),
     "secret_sharing": frozenset({"share_secret_with"}),
     "media": frozenset({"fetch_youtube_transcript"}),
@@ -104,6 +121,8 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "set_working_repo",
         }
     ),
+    "github_user_access": GITHUB_USER_ACCESS_TOOLS,
+    "spaces": SPACES_TOOLS,
     "lead_intake": frozenset(
         {
             "lead_intake_submit",
@@ -120,6 +139,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     ),
 }
 """Feature key to the tools it switches. Every one binds to the session, so a tier's Off takes
-the tools from the next message on; a test keeps these names equal to what the server registers."""
+the tools from the next message on; a test keeps these names equal to what the server registers.
+A staged switch's tools are named in its own module under `daimon.core.staged_tools`."""
 
 CAPABILITY_KEYS: Final[tuple[str, ...]] = tuple(CAPABILITY_TOOLS)

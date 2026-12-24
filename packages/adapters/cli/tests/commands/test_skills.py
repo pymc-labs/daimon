@@ -24,13 +24,17 @@ from daimon.adapters.cli.commands.skills import (
     sync_skills,
 )
 from daimon.adapters.cli.runtime import CliRuntime
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.errors import StoreError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import DeploymentDefault
 from daimon.core.skills.attachments import SkillStillAttached
+from daimon.core.skills.ingest import bundle_from_files
+from daimon.core.skills.selfhosted import catalog_of
 from daimon.core.stores.channel_skills import add_channel_skill, list_skill_channel_rules
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.seeded_skills import record_seeded_skill
@@ -279,6 +283,37 @@ async def test_skills_get_shows_detail(
 
     out = buf.getvalue()
     assert "Versions: 3" in out, "get detail must show version count 'Versions: 3'"
+
+
+@pytest.mark.asyncio
+async def test_skills_list_and_get_show_the_catalog_skills_with_no_anthropic_key(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A keyless install lists and reads the skills Daimon keeps, as a keyed one lists Anthropic's."""
+    async with db_session_factory() as s, s.begin():
+        tenant = await get_tenant(s, derive_tenant_uuid(platform="cli", workspace_id="local"))
+        assert tenant is not None, "conftest autoseeds the cli:local tenant"
+        await get_or_create_cli_principal(s, tenant_id=tenant.id, os_user="testuser")
+    scope = resource_scope(tenant_id=str(tenant.id), account_id=str(uuid.uuid4()))
+    catalog = catalog_of(db_session_factory, tenant.id)
+    bundle = bundle_from_files({"SKILL.md": b"---\nname: notes\ndescription: Notes.\n---\nWrite."})
+    await catalog.put_library_skill(scope, skill_id="sh_skill_lib", bundle=bundle)
+    await catalog.put_library_skill(
+        scope,
+        skill_id="sh_skill_lib",
+        bundle=bundle_from_files(
+            {"SKILL.md": b"---\nname: notes\ndescription: Notes.\n---\nWrite more."}
+        ),
+    )
+    rt = _make_rt(db_session_factory, AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER))
+    buf = StringIO()
+    console = Console(file=buf, force_terminal=False, highlight=False, width=120)
+
+    await list_skills(rt, console, as_json=False)
+    await get_skill(rt, console, name="notes", as_json=False)
+
+    out = buf.getvalue()
+    assert "sh_skill_lib" in out and "Versions: 2" in out
 
 
 @pytest.mark.asyncio

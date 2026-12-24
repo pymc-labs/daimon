@@ -44,6 +44,7 @@ from daimon.adapters.mcp.tools.discord._client import (
 )
 from daimon.adapters.mcp.tools.discord._visibility import (
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
+    _is_thread_member,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.setup_target import origin_channel_id
 from daimon.adapters.mcp.tools.slack._client import (
@@ -183,11 +184,7 @@ async def _discord_caller_may_post(
         perms = (await _ensure_thread_parent_cached(channel)).permissions_for(member)
         is_private_thread = channel.type is discord.ChannelType.private_thread
         if is_private_thread and not (administrator or perms.manage_threads):
-            try:
-                await channel.fetch_member(int(caller))
-                is_thread_member = True
-            except discord.NotFound:
-                is_thread_member = False
+            is_thread_member = await _is_thread_member(channel, int(caller))
     else:
         perms = channel.permissions_for(member)
     return discord_creator_may_post(
@@ -690,8 +687,9 @@ async def _sandbox_admin(runtime: McpRuntime, auth: AuthIdentity) -> Subject:
     vault token from before the sweep), must not be an operator token, an
     agent key or an agent in a conversation, and its holder must be a
     verified member and admin of the Discord server on a fresh membership
-    read. Any other platform fails closed, as `watches.fresh_admin` does; the
-    operator uses the CLI there.
+    read. Any other platform fails closed; the operator uses the CLI there. (Off
+    Discord, `watches.fresh_admin` trusts the token's admin claim, but only in an
+    attended turn.)
     """
     if (
         auth.token_jti is None

@@ -1,13 +1,20 @@
 """Request-scoped refusal of auxiliary Anthropic operations during self-hosted turns."""
 
+from __future__ import annotations
+
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from anthropic import AsyncAnthropic
 from daimon.core.errors import DaimonError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.channel_backend import AnsweringAgent
+    from daimon.core.scope import DeploymentDefault
 
 ANTHROPIC_UNCONFIGURED_PLACEHOLDER = "sk-ant-unconfigured-openai-only-deployment"
 """Never a valid credential. `AnthropicSettings.resolved_api_key()` returns
@@ -42,15 +49,21 @@ def anthropic_key_configured(api_key: str | None) -> bool:
     return api_key not in (None, "", ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
 
 
-def require_anthropic(client: AsyncAnthropic | None) -> None:
-    """Refuse Managed Agents I/O in a self-hosted turn or on a keyless install."""
-    require_anthropic_allowed()
+def require_anthropic_key(client: AsyncAnthropic | None) -> None:
+    """Refuse agent and environment records at Anthropic on a keyless install. A self-hosted
+    operation reaches them like any other: they are records, not model calls."""
     if not anthropic_configured(client):
         raise AnthropicUnconfigured("No Anthropic key is configured on this Daimon install.")
 
 
+def require_anthropic(client: AsyncAnthropic | None) -> None:
+    """Refuse other Managed Agents I/O in a self-hosted operation or on a keyless install."""
+    require_anthropic_allowed()
+    require_anthropic_key(client)
+
+
 def anthropic_disabled() -> bool:
-    """Whether the current operation forbids Anthropic I/O."""
+    """Whether the current operation forbids model calls at Anthropic (a self-hosted one)."""
     return _disabled.get()
 
 
@@ -61,7 +74,9 @@ def require_anthropic_allowed() -> None:
 
 @contextmanager
 def without_anthropic() -> Iterator[None]:
-    """Inherited by child tasks; restored independently for each concurrent request."""
+    """Forbid model calls and sessions at Anthropic; agent records stay reachable.
+
+    Inherited by child tasks; restored independently for each concurrent request."""
     token = _disabled.set(True)
     try:
         yield
@@ -74,7 +89,8 @@ async def independent_wake_provider_context() -> AsyncIterator[None]:
     """Start a host-owned queued wake outside the draining turn's provider context.
 
     The dispatcher must immediately resolve the wake's own backend guard.
-    Ordinary nested work and MCP calls must keep inheriting their prohibition.
+    Ordinary nested work and MCP calls keep inheriting their prohibition;
+    the helper roster lookup is the one exception.
     This changes only provider context, never the caller's thread lock.
     """
     token = _disabled.set(False)
@@ -94,12 +110,27 @@ async def guard_selfhosted_channel(
     thread_id: str | None,
     caller_id: str | None,
     force: bool = False,
+    agent: AnsweringAgent | None = None,
+    default: DeploymentDefault | None = None,
 ) -> AsyncIterator[bool]:
-    """Forbid provider helpers for the whole adapter operation, including child tasks."""
-    from daimon.core.channel_backend import effective_thread_backend
+    """Forbid provider helpers for the whole adapter operation, including child tasks.
+
+    The backend is the one `agent` gets here; without it, the agent `default` makes
+    answer here (`answering_agent`).
+    """
+    from daimon.core.channel_backend import answering_agent, effective_thread_backend
 
     disabled = force or _disabled.get()
     if not disabled:
+        if agent is None and default is not None:
+            agent = await answering_agent(
+                sessionmaker,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                default=default,
+            )
         async with sessionmaker() as session:
             backend = await effective_thread_backend(
                 session,
@@ -108,6 +139,8 @@ async def guard_selfhosted_channel(
                 channel_id=channel_id,
                 thread_id=thread_id,
                 caller_id=caller_id,
+                agent_id=agent.agent_id if agent is not None else None,
+                daimon_record=agent is not None and agent.daimon_record,
             )
             disabled = backend == "selfhosted"
     with without_anthropic() if disabled else nullcontext():

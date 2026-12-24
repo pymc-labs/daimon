@@ -16,13 +16,13 @@ import anthropic
 import structlog
 from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
 from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import refuse_if_not_admin
 from daimon.adapters.discord.layout import hairline, header
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.channel_skills import REFUSALS, add_skill_to_channel, remove_label
-from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.constants import LOADABLE_SKILL_CAP
 from daimon.core.errors import SkillsListTruncatedError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.panel_audit import record_panel_write
@@ -37,8 +37,8 @@ CHANNEL_SKILLS_LABEL: Final = "Channel skills"
 HEADER_LABEL: Final = "Extra skills"
 ADD_LABEL: Final = "Add skill"
 BACK_LABEL: Final = "◀ Back"
-#: Every skill a channel can hold.
-MAX_LISTED: Final = AGENT_SKILL_CAP
+#: Most skills a channel can hold: attached ones under 50, ones left to the loader under 200.
+MAX_LISTED: Final = LOADABLE_SKILL_CAP
 #: Room for the list in one text display, which Discord caps at 4,000 characters.
 MAX_LIST_CHARS: Final = 3500
 #: Discord's select shows at most 25 options.
@@ -229,17 +229,16 @@ class AddChannelSkillModal(discord.ui.Modal):
                     actor_account_id=state.account_id,
                     platform_skills=view.runtime.turn_deps.platform_skills,
                     surface="panel",
+                    settings=view.runtime.settings,
                     records=view.runtime.sessionmaker,
                 )
         except (SkillsListTruncatedError, anthropic.APIError):
-            await interaction.response.send_message(
-                embed=build_notice_embed(UNREADABLE), ephemeral=True
-            )
+            await interaction.response.send_message(view=notice_card(UNREADABLE), ephemeral=True)
             await audit(outcome="error", reason="skills_unreadable")
             return
         if isinstance(added, str):
             await interaction.response.send_message(
-                embed=build_notice_embed(REFUSALS[added]), ephemeral=True
+                view=notice_card(REFUSALS[added]), ephemeral=True
             )
             await audit(outcome="denied", reason=added)
             return

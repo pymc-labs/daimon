@@ -245,6 +245,16 @@ async def test_cancel_makes_the_running_settle_stale(db_session: AsyncSession) -
     await world.verified(run.id)
 
 
+async def test_a_result_past_the_runs_output_cap_fails_its_step(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    capped = world.settings.workflows.model_copy(update={"run_output_max_bytes": 10})
+    world.settings = world.settings.model_copy(update={"workflows": capped})
+    run = await world.run()
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded({"text": "x" * 20}))
+    step = (await world.steps(run.id))["a"]
+    assert (step.status, step.error_class, step.output) == ("failed", "fatal", None)
+
+
 async def test_redrive_reruns_the_failed_step_on_the_same_run(db_session: AsyncSession) -> None:
     world = await make_world(db_session, AGENT, "a")
     run = await world.run()
@@ -910,6 +920,109 @@ async def test_the_sweep_deletes_every_expired_run_in_batches(
     await runs.sweep(world.sm, world.settings, now=NOW + timedelta(days=2), retention_days=days)
     left = await db_session.scalar(select(func.count()).select_from(WorkflowRun))
     assert left == 0, f"every run past retention goes: {left} left"
+
+
+async def test_a_sealed_run_shows_others_how_it_went_and_only_its_owner_what_it_made(
+    db_session: AsyncSession,
+) -> None:
+    sealed = {"sealed": True, "visibility": "private"}
+    world = await make_world(db_session, INLINE, "b", spec_fields=sealed)
+    with pytest.raises(AssertionError, match="grant_needs_review"):
+        await world.run(inputs={"n": 3})
+    assert await world.grant_all() == ["sealed"], "an unapproved seal never runs"
+    run = await world.run(inputs={"n": 3})
+    owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    other = Account(tenant_id=world.tenant_id)
+    db_session.add(other)
+    await db_session.commit()
+    admin = Env(world.sm, world.settings, Who(world.tenant_id, other.id, admin=True), NOW)
+    mine = await service.get_run(owner, run.id)
+    assert mine.inputs == {"n": 3}, "the owner sees everything"
+    assert (await service.step(owner, run.id, "f", None)).output == {"double": 6}
+    seen = await service.get_run(admin, run.id)
+    assert (seen.status, seen.inputs) == ("succeeded", {}), seen
+    assert [s.status for s in seen.steps] == [s.status for s in mine.steps], "steps still show"
+    assert (await service.step(admin, run.id, "f", None)).output is None
+    events, _ = await service.run_events(admin, run.id)
+    assert "6" not in str([e.data for e in events]), "no ledger row carries what it made"
+    for start, words in [
+        (world.start(inputs={"n": 3}, run_as_account_id=other.id), "runs only as its owner"),
+        (world.start(run_as_account_id=other.id, rerun_of=run.id, mode="test"), "ran as"),
+    ]:
+        refused = await runs.start_run(
+            world.sm, world.settings, tenant_id=world.tenant_id, start=start, now=NOW
+        )
+        assert isinstance(refused, Refusal) and words in refused.message, refused
+    with pytest.raises(service.Refused, match="stays private"):
+        await service.patch(owner, world.workflow_id, service.Patch(visibility="shared"))
+    async with world.sm.begin() as s:
+        rejected = NewEvent("step.contract_rejected", "f", {"errors": ["output.leak is extra"]})
+        await append_events(s, run_id=run.id, events=[rejected], actor="engine", at=NOW)
+    assert (await service.step(owner, run.id, "f", None)).rejections
+    assert (await service.step(admin, run.id, "f", None)).rejections == []
+    await db_session.execute(update(WorkflowRun).values(status="running"))
+    await db_session.execute(
+        update(WorkflowStep).values(status="unknown", error_message="read the leak")
+    )
+    await db_session.commit()
+    mine_said = [a.detail for a in await service.attention(owner)]
+    admin_said = [a.detail for a in await service.attention(admin)]
+    assert mine_said == ["read the leak"] and len(admin_said) == 1, (mine_said, admin_said)
+    assert "leak" not in admin_said[0], "a hidden step's error stays with its person"
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == world.workflow_id).values(owner_account_id=other.id)
+    )
+    await db_session.commit()
+    heir = Env(world.sm, world.settings, Who(world.tenant_id, other.id), NOW)
+    assert (await service.get_run(heir, run.id)).inputs == {}, "a later owner sees none of it"
+
+
+async def test_an_own_tool_credential_finds_only_its_running_action_steps_tool(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "a": {"kind": "action", "tool": "daimon-mcp/read_window", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with world.sm() as s:
+        found = await runs.running_action_tool(
+            s, tenant_id=world.tenant_id, run_id=run.id, step_id=claimed.step.id
+        )
+        other = await runs.running_action_tool(
+            s, tenant_id=world.tenant_id, run_id=uuid.uuid4(), step_id=claimed.step.id
+        )
+    assert (found, other) == ("daimon-mcp/read_window", None)
+
+
+async def test_a_sealed_version_keeps_finished_runs_for_its_own_days(
+    db_session: AsyncSession,
+) -> None:
+    fields = {"sealed": True, "visibility": "private", "retention_days": 1}
+    world = await make_world(db_session, INLINE, "b", spec_fields=fields)
+    await world.grant_all()
+    await world.run(inputs={"n": 3})
+    workflow = await db_session.get(Workflow, world.workflow_id)
+    assert workflow is not None
+    draft = {**workflow.draft_spec, "retention_days": 5}
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == world.workflow_id).values(draft_spec=draft)
+    )
+    await db_session.commit()
+    await world.run(inputs={"n": 3}, mode="test")
+
+    async def days(_: uuid.UUID) -> int:
+        return 30
+
+    await runs.sweep(world.sm, world.settings, now=NOW + timedelta(hours=12), retention_days=days)
+    assert await db_session.scalar(select(func.count()).select_from(WorkflowRun)) == 2
+    await runs.sweep(world.sm, world.settings, now=NOW + timedelta(days=2), retention_days=days)
+    kept = await db_session.scalar(select(WorkflowRun.mode))
+    assert kept == "test", "a test run keeps its own draft's days"
+    await runs.sweep(world.sm, world.settings, now=NOW + timedelta(days=6), retention_days=days)
+    assert await db_session.scalar(select(func.count()).select_from(WorkflowRun)) == 0
 
 
 async def test_a_private_runs_failure_reads_as_a_workflow_not_a_routine() -> None:

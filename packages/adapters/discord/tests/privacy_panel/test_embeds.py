@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import discord
 import pytest
-from daimon.adapters.discord import theme
 from daimon.adapters.discord.privacy_panel.embeds import (
     build_deleted_state_container,
     build_post_delete_container,
 )
 from daimon.core.ma import SessionDeletionReport
-from daimon.core.purge import AccountPurgeResult, PurgeReport
+from daimon.core.purge import AccountPurgeResult, AccountPurgeWithPendingMemory, PurgeReport
 
 
 def _text_displays(container: discord.ui.Container[discord.ui.LayoutView]) -> list[str]:
@@ -27,8 +26,74 @@ def _make_result(**purge_kwargs: int) -> AccountPurgeResult:
     return AccountPurgeResult(db=PurgeReport(**purge_kwargs))
 
 
-def test_post_delete_container_is_green() -> None:
-    """Post-delete container must have green accent (D-COLOR-01)."""
+_MEMORY_WARNING = (
+    "We could not confirm deletion of all your personal memories "
+    "from Anthropic. Ask the person who runs research-bot to check."
+)
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("memory_pending", [False, True])
+@pytest.mark.parametrize(
+    ("failed", "upstream_error", "transcript_warning"),
+    [
+        (0, False, None),
+        (1, False, "We could not delete 1 chat transcript from Anthropic."),
+        (0, True, "We could not confirm deletion of all chat transcripts from Anthropic."),
+    ],
+)
+def test_post_delete_container_reports_saved_receiver_requests(
+    queued: bool,
+    memory_pending: bool,
+    failed: int,
+    upstream_error: bool,
+    transcript_warning: str | None,
+) -> None:
+    result_type = AccountPurgeWithPendingMemory if memory_pending else AccountPurgeResult
+    result = result_type(
+        db=PurgeReport(accounts=1),
+        receiver_cleanup_queued=queued,
+        sessions=SessionDeletionReport(deleted=2, failed=failed, upstream_error=upstream_error),
+    )
+    rendered = _joined_text(build_post_delete_container(result, bot_display_name="research-bot"))
+    title = (
+        "## ⚠ Deletion incomplete"
+        if transcript_warning or memory_pending
+        else "## ✅ Account deleted"
+    )
+    assert rendered.splitlines()[0] == title
+    assert rendered.count("✓ 2 conversation transcript(s) deleted from Anthropic") == 1
+    assert rendered.count(_MEMORY_WARNING) == int(memory_pending)
+    if transcript_warning:
+        assert (
+            rendered.count(
+                "Your research-bot account was deleted, but chat transcript deletion is incomplete."
+            )
+            == 1
+        )
+        assert rendered.count(transcript_warning) == 1
+        if memory_pending:
+            assert rendered.index(transcript_warning) < rendered.index(_MEMORY_WARNING)
+    else:
+        assert rendered.count("Your research-bot account has been deleted.") == 1
+        assert rendered.count("You can start again by using research-bot.") == 1
+        assert "chat transcript deletion is incomplete" not in rendered
+        assert "We could not confirm deletion of all chat transcripts" not in rendered
+    receipt = (
+        "-# Requests to delete your account records on connected servers were saved. "
+        "This receipt confirms local deletion only. You don't need to submit the request again."
+    )
+    assert rendered.count(receipt) == int(queued)
+    if queued:
+        assert rendered.index(receipt) < rendered.index("Usage records are retained")
+    if memory_pending:
+        assert rendered.index(_MEMORY_WARNING) < rendered.index("Usage records are retained")
+        if queued:
+            assert rendered.index(_MEMORY_WARNING) < rendered.index(receipt)
+
+
+def test_post_delete_container_has_no_stripe() -> None:
+    """No accent colour: "Account deleted" says the outcome."""
     result = AccountPurgeResult(
         db=PurgeReport(
             routines=2,
@@ -40,10 +105,7 @@ def test_post_delete_container_is_green() -> None:
         )
     )
     container = build_post_delete_container(result)
-    assert container.accent_colour == theme.COLOR_GREEN, (
-        f"Post-delete container accent must be brand green 0x{theme.COLOR_GREEN:06X};"
-        f" got {container.accent_colour}"
-    )
+    assert container.accent_colour is None, "a Daimon card draws no stripe; the title says it"
 
 
 def test_post_delete_container_header_starts_with_deleted() -> None:
@@ -212,13 +274,9 @@ def test_post_delete_container_carveout_github_grant_always_present() -> None:
     )
 
 
-def test_deleted_state_container_is_grey() -> None:
-    """Deleted-state container must have greyple accent (D-COLOR-01)."""
+def test_deleted_state_container_has_no_stripe() -> None:
     container = build_deleted_state_container("carlos")
-    assert container.accent_colour == theme.COLOR_GREYPLE, (
-        f"Deleted-state accent must be greyple 0x{theme.COLOR_GREYPLE:06X};"
-        f" got {container.accent_colour}"
-    )
+    assert container.accent_colour is None, "a Daimon card draws no stripe"
 
 
 def test_deleted_state_container_has_no_account_copy() -> None:

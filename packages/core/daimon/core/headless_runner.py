@@ -65,6 +65,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core.call_place import CallPlace
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import skill_room
 from daimon.core.config import (
@@ -74,6 +75,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.context_prompt import TurnContext, context_prompt
+from daimon.core.door_creation import DoorFallback, SessionMount
 from daimon.core.features.model_input import DEFAULT_TOOLSET, turn_limit_minutes
 from daimon.core.features.session_identity import DEFAULT_IDENTITY
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
@@ -89,11 +91,11 @@ from daimon.core.routine_sandbox import RoutineSandbox, run_matches_pin
 from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_allowed
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.session_ports_compat import retrieve_session_record
-from daimon.core.session_snapshot import MaSkill
+from daimon.core.session_snapshot import DeclaredReceiver, MaSkill
 from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
-from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.turn.approvals import daimon_rule_tools_for
+from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.core.turn.approvals import daimon_rule_tools_for, door_posture
 from daimon.core.turn.ceiling import (
     TURN_CEILING_S,
     ceiling_error,
@@ -112,6 +114,7 @@ from daimon.core.turn.posture import (
     BillingPosture,
     ExemptReason,
     PolicyApproval,
+    ToolConfirmationResult,
 )
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.termination import TerminationReason
@@ -311,6 +314,7 @@ async def run_turn(
     session_id: str | None = None,
     step: StepTurn | None = None,
     routine_destination: str | None = None,
+    room_routine: CallPlace | None = None,
     step_dm_channel: str | None = None,
 ) -> str:
     observation = current_outcome.get()
@@ -355,6 +359,7 @@ async def run_turn(
             session_id=session_id,
             step=step,
             routine_destination=routine_destination,
+            room_routine=room_routine,
             step_dm_channel=step_dm_channel,
         )
     observation.agent_id = agent_id
@@ -399,6 +404,7 @@ async def run_turn(
                 session_id=session_id,
                 step=step,
                 routine_destination=routine_destination,
+                room_routine=room_routine,
                 step_dm_channel=step_dm_channel,
             )
     except BaseException as exc:
@@ -471,6 +477,7 @@ async def run_turn_impl(
     session_id: str | None = None,
     step: StepTurn | None = None,
     routine_destination: str | None = None,
+    room_routine: CallPlace | None = None,
     step_dm_channel: str | None = None,
 ) -> str:
     """Run a single non-interactive turn end-to-end and return its complete final reply.
@@ -626,25 +633,13 @@ async def run_turn_impl(
     fragments = True  # `origin_fragments` where the session is placed
     memory_on = False  # `repo_memory` where the session is placed
 
-    # Older MCP images reject the claim keys, so only a deployment that opted in sends them:
-    # the routine and owner for a requester or routine-claims server, its destination only
-    # for a routine-claims one.
+    # The relay needs the fire's placement even when the upstream server uses bearer auth.
     relay_routine = (
         origin == "routine"
         and feature_settings is not None
-        and (
-            feature_settings.mcp_identity.names_requester
-            or feature_settings.mcp_identity.names_routine
-        )
+        and bool(feature_settings.mcp_identity.ordinary_servers)
     )
-    relay_destination = (
-        routine_destination
-        if relay_routine
-        and routine_id is not None
-        and feature_settings is not None
-        and feature_settings.mcp_identity.names_routine
-        else None
-    )
+    relay_destination = routine_destination if relay_routine and routine_id is not None else None
     # The fire this run belongs to, bound beside its destination: the relay signs the
     # routine's claims only while that fire runs (`routine_execution`).
     # A step's lane grant names which running step the lane's relay credential serves.
@@ -662,6 +657,12 @@ async def run_turn_impl(
         )
         else None
     )
+
+    room_mount: SessionMount | None = None
+
+    def remember_room_mount(mount: SessionMount) -> None:
+        nonlocal room_mount
+        room_mount = mount
 
     async def _assemble_session() -> BetaManagedAgentsSession:
         nonlocal fragments, memory_on
@@ -733,7 +734,8 @@ async def run_turn_impl(
                     session_factory, feature_settings, place, keys=("origin_fragments",)
                 )
             ).on("origin_fragments")
-        return await create_session(
+        create = functools.partial(
+            create_session,
             anthropic,
             agent=agent,
             environment=environment,
@@ -787,6 +789,43 @@ async def run_turn_impl(
             workflow_step_id=step.workflow_step_id if step is not None else None,
             channel_skills=_step_skills(agent, step.skills) if step is not None else (),
         )
+
+        if (
+            origin == "routine"
+            and routine_id is not None
+            and fire is not None
+            and not isinstance(fire, WorkflowExecution)
+            and fire[0] == routine_id
+            and step is None
+            and hold is None
+            and platform == "discord"
+            and room_routine is not None
+            and feature_settings is not None
+        ):
+            from daimon.core.door_selection import room_routine_request
+
+            request = room_routine_request(
+                feature_settings, room_routine, agent=agent, account_id=account_id
+            )
+            if request is not None:
+
+                async def before_create() -> None:
+                    # Dispatch reads the fire and room facts. There is no turn to admit.
+                    return None
+
+                try:
+                    return await create(
+                        door_request=request,
+                        session_kind="room",
+                        relay_session_key=uuid.uuid4(),
+                        before_create=before_create,
+                        before_door_create=before_create,
+                        on_mount=remember_room_mount,
+                        relay_execution=fire[1],
+                    )
+                except DoorFallback as failure:
+                    log.warning("session.door_fallback", stage=failure.stage)
+        return await create()
 
     entry_point: UnattendedEntryPoint = "routine" if step is None else "workflow_step"
     try:
@@ -939,6 +978,7 @@ async def run_turn_impl(
             session_relay_token,
             tenant_relay_catalogues,
         )
+        from daimon.core.routine_approval import approval_for
 
         posture = unattended_posture(
             tool_safety,
@@ -952,6 +992,21 @@ async def run_turn_impl(
             entry_point=entry_point,
             routine_sandbox_tools=sandbox_tools,
             step_tools=step_tools,
+            # A routine's approved writes run, for the revision this fire started under;
+            # any other refuses as before.
+            routine_approval=approval_for(
+                session_factory,
+                tenant_id=tenant_id,
+                routine_id=routine_id,
+                execution_id=fire[1],
+            )
+            if entry_point == "routine"
+            and routine_id is not None
+            and session_factory is not None
+            and fire is not None
+            and not isinstance(fire, WorkflowExecution)
+            and fire[0] == routine_id
+            else None,
             # A signed relay server is read as this run, with a twin of the relay
             # credential its session mounts.
             relays=None
@@ -986,6 +1041,38 @@ async def run_turn_impl(
             if mcp_settings is not None and session_factory is not None and agent_uuid is not None
             else None,
         )
+        if room_mount is not None and feature_settings is not None:
+            from daimon.core.door_registration import eligible_door_registrations
+            from daimon.core.door_selection import door_declaration
+            from daimon.core.turn.approvals import installed_read_pause
+
+            assert public_url is not None
+            registrations = {
+                entry.name: entry.for_session(public_url)
+                for entry in eligible_door_registrations(feature_settings)
+            }
+
+            async def confirm_room_read(
+                call: ToolCall, slot: DeclaredReceiver
+            ) -> ToolConfirmationResult:
+                # This opens only the installed read. The relay decides whether it may dispatch.
+                registration = registrations.get(slot.name)
+                return installed_read_pause(
+                    call,
+                    slot,
+                    registration,
+                    door_declaration(feature_settings, registration)
+                    if registration is not None
+                    else None,
+                    agent_name=session.agent.name,
+                    servers=session.agent.mcp_servers,
+                    tools=session.agent.tools,
+                    policy=tool_safety,
+                )
+
+            posture = door_posture(
+                posture, receivers=room_mount.declared_receivers, decide=confirm_room_read
+            )
         with (
             structlog.contextvars.bound_contextvars(
                 backend=MANAGED_AGENTS.provider,

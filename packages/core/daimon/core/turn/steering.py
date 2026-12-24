@@ -1,0 +1,266 @@
+"""Steer a message that arrives while a reply runs into that reply.
+
+A chat path that holds such a message offers it here, right after queueing it and with no
+await between, so a reply that already ended refuses it. The reply takes it only when it
+runs for the same person in the same conversation and its backend accepts it (only a
+self-hosted reply opens for this). It is taken only once the backend delivered it. When
+the reply ends, `settle` asks again for each offer still waiting; if one still waits, it
+ends the backend's turn first, which nobody reads any more, then asks until the answer
+is final; one still undecided at settling's bound is asked about again before the next reply
+(`took`). One not taken starts the next reply, as before. A message is therefore answered
+once: by the running reply, or by the next. A message with files is offered with a loader
+(`Load`), read once per offer and built as a new reply's input is (`turn_media`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+import structlog
+from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
+from daimon.core.media.files import WorkspaceFile
+from daimon.core.media.video import MediaBlockParam, VideoAttachment, turn_media
+from daimon.core.stores.pending_skill_adds import is_affirmative
+from mux.errors import ProviderError, UnsupportedCapability
+
+log = structlog.get_logger(__name__)
+
+type Steer = Callable[[str, str, Sequence[MediaBlockParam]], Awaitable[str]]
+"""Post (text, key, media) into the running reply; the receipt's status, the same for a retry."""
+
+
+@dataclass(frozen=True)
+class Attached:
+    """A message with files as a new reply takes it: its text with a line per file, and the
+    images, clips and files that ride with it."""
+
+    text: str
+    images: Sequence[BetaManagedAgentsImageBlockParam] = ()
+    videos: Sequence[VideoAttachment] = ()
+    files: Sequence[WorkspaceFile] = ()
+
+
+type Load = Callable[[], Awaitable[Attached]]
+"""Read a message's files; run once per offer."""
+
+type End = Callable[[], Awaitable[None]]
+"""End the reply's turn at the backend, unless it ended or its own stop asked already."""
+
+SETTLE_S = 10.0
+_ASKS = 20
+_ASK_GAP_S = 0.25
+# Codes of a steer surely not queued; a refused file is refused with the same words by the
+# next reply, which takes the message.
+_REFUSED = frozenset(
+    {"turn_not_running", "expected_turn_mismatch", "empty_input", "workspace_setup_failed"}
+)
+_TAKEN_BOUND = 10_000
+_taken: dict[str, None] = {}
+_unsettled: dict[str, Reply] = {}
+
+current: ContextVar[Reply | None] = ContextVar("steering_reply", default=None)
+
+
+class Reply:
+    """One reply's steering: whom it answers, how to reach it and what it was offered."""
+
+    def __init__(self) -> None:
+        self.person: str | None = None
+        self.session: str | None = None
+        self.profile: str | None = None
+        self.model_input: frozenset[str] | None = None
+        self._steer: Steer | None = None
+        self._end: End | None = None
+        self._closed = False
+        self._ended = False
+        self._offers: dict[str, asyncio.Task[str | None]] = {}
+        self._posts: dict[str, tuple[str, list[MediaBlockParam]]] = {}
+
+    def open(self, session: str, steer: Steer, end: End) -> None:
+        """The backend can take steered messages from now on; only the session of the turn
+        that bound this reply opens it, never a helper's turn running inside it."""
+        if self._steer is None and not self._closed and session == self.session:
+            # Offers and settling come from other tasks' contexts; both calls run in the turn's.
+            turn = contextvars.copy_context()
+
+            async def run_in_turn[T](work: Callable[[], Awaitable[T]]) -> T:
+                async def call() -> T:
+                    return await work()
+
+                return await asyncio.create_task(call(), context=turn.copy())
+
+            async def in_turn(text: str, key: str, media: Sequence[MediaBlockParam]) -> str:
+                return await run_in_turn(lambda: steer(text, key, media))
+
+            async def end_in_turn() -> None:
+                await run_in_turn(end)
+
+            self._steer, self._end = in_turn, end_in_turn
+
+    def offer(
+        self, person: str, text: str, key: str, load: Load | None = None
+    ) -> asyncio.Task[str | None] | None:
+        if (
+            self._closed
+            or self._steer is None
+            or person != self.person
+            or not (text.strip() or load)
+            or is_affirmative(text)  # answers an approval question; never folded in
+            or key in self._offers
+            or (load is not None and self.profile is None)
+        ):
+            return None
+        task = asyncio.get_running_loop().create_task(self._post(self._steer, text, key, load))
+        self._offers[key] = task
+        return task
+
+    async def _post(self, steer: Steer, text: str, key: str, load: Load | None) -> str | None:
+        """Read the message's files once; every resend posts the same input."""
+        media: list[MediaBlockParam] = []
+        if load is not None and self.profile is not None:
+            try:
+                attached = await load()
+                text, media = await turn_media(
+                    self.profile,
+                    attached.text,
+                    attached.images,
+                    attached.videos,
+                    attached.files,
+                    self.model_input,
+                )
+            except Exception:
+                log.warning("steering.load_failed", exc_info=True)
+                return None
+            if self._closed:  # the reply ended while its files were read
+                return None
+        self._posts[key] = text, media
+        return await _status(steer, key, text, media)
+
+    async def settle(self) -> None:
+        """Close, then record each offer the backend delivered; one still waiting ends the
+        turn, so its answer becomes final. One undecided at the bound waits for `took`."""
+        self._closed = True
+        offers = list(self._offers.items())
+        for key, _ in offers:
+            _hold(_unsettled, key, self)
+        firsts = await asyncio.gather(*(task for _, task in offers), return_exceptions=True)
+        for (key, _), first in zip(offers, firsts, strict=True):
+            await self.decide(key, first if isinstance(first, str | None) else "unknown")
+
+    async def decide(self, key: str, state: str | None) -> None:
+        """Ask until the offer's answer is final; a resend of the same key is safe."""
+        for _ in range(_ASKS):
+            if (
+                state not in ("queued", "unknown")
+                or self._steer is None
+                or (post := self._posts.get(key)) is None
+            ):
+                break
+            if not self._ended and self._end is not None:
+                self._ended = True
+                try:
+                    await self._end()
+                except Exception:
+                    log.warning("steering.end_failed", exc_info=True)
+            else:
+                await asyncio.sleep(_ASK_GAP_S)
+            state = await _status(self._steer, key, *post)
+        if state in ("queued", "unknown"):
+            return
+        _unsettled.pop(key, None)
+        if state == "processed":
+            _hold(_taken, key, None)
+
+
+def _hold[V](held: dict[str, V], key: str, value: V) -> None:
+    held[key] = value
+    while len(held) > _TAKEN_BOUND:
+        del held[next(iter(held))]
+
+
+async def _status(
+    steer: Steer, key: str, text: str, media: Sequence[MediaBlockParam]
+) -> str | None:
+    """The offer's state; None when it was surely refused, "unknown" when it may have landed."""
+    try:
+        return await steer(text, key, media)
+    except UnsupportedCapability:
+        return None
+    except ProviderError as error:
+        refused = {error.native_code, error.native_error_code} & _REFUSED
+        return None if refused else "unknown"
+    except Exception:
+        log.warning("steering.offer_failed", exc_info=True)
+        return "unknown"
+
+
+def begin() -> Reply:
+    """A reply starts in this context; the turn it runs binds it (`bind`)."""
+    reply = Reply()
+    current.set(reply)
+    return reply
+
+
+def bind(
+    person: str,
+    session: str,
+    *,
+    profile: str | None = None,
+    model_input: frozenset[str] | None = None,
+) -> Reply | None:
+    """The person a reply runs for, and its session; the reply, when this turn is the first
+    to bind it. Its `profile` and model's inputs build a steered message's files; with none,
+    a message with files waits for the next reply."""
+    reply = current.get()
+    if reply is None or reply.person is not None:
+        return None
+    reply.person, reply.session = person, session
+    reply.profile, reply.model_input = profile, model_input
+    return reply
+
+
+async def offer(
+    reply: Reply | None, person: str, text: str, key: str, load: Load | None = None
+) -> bool:
+    """Whether the running reply took or holds the message (keyed `key`) for now; `load`
+    reads the files it carries."""
+    task = reply.offer(person, text, key, load) if reply is not None else None
+    if task is None:
+        return False
+    try:
+        return await asyncio.shield(task) in ("queued", "processed")
+    except asyncio.CancelledError:
+        caller = asyncio.current_task()
+        if not task.cancelled() or (caller is not None and caller.cancelling()):
+            raise
+        # Settling cut the offer short (its files still loading): the next reply takes it.
+        return False
+
+
+async def settle(reply: Reply | None) -> None:
+    """Settle a turn's reply, bounded; `took` decides an offer it left undecided."""
+    if reply is None:
+        return
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(reply.settle(), SETTLE_S)
+
+
+async def took(key: str) -> bool:
+    """Whether a reply took the message keyed `key`; it is then answered. One its reply left
+    undecided is asked about again, its turn ended; still unknown, the backend could not be
+    reached, and the next reply, which needs it too, answers it or fails."""
+    if (reply := _unsettled.pop(key, None)) is not None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(reply.decide(key, "unknown"), SETTLE_S)
+        _unsettled.pop(key, None)
+    return take_processed(key)
+
+
+def take_processed(key: str) -> bool:
+    """Consume an already confirmed receipt without another backend call."""
+    return _taken.pop(key, False) is None

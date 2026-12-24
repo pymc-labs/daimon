@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import cast
@@ -15,7 +16,9 @@ from daimon.core.confirmation import (
     ConfirmationPrompt,
     ToolRuleCardReference,
 )
+from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_tool_rules import valid_tool_name
 from daimon.core.tool_safety import (
     CONFIRMED_DAIMON_TOOLS,
@@ -33,10 +36,12 @@ from daimon.core.turn.approvals import (
     channel_for_tool_rules,
     daimon_rule_tools_for,
     interactive_decider,
+    resolve_bound_rule,
     unattended_decider,
 )
-from sqlalchemy import Index, Table, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from daimon.testing.db import statements
+from sqlalchemy import Index, Table, inspect, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 def _call(name: str = "append_note", server: str = "remote") -> ToolCall:
@@ -659,6 +664,7 @@ async def _set(
     agent_id: str = "ma-1",
     url: str = _DAIMON_URL,
     key: str | None = None,
+    scope: store.Scope = "chat",
 ) -> None:
     await store.set_rule(
         db_session,
@@ -669,6 +675,7 @@ async def _set(
         channel_id=channel_id,
         server_url=url,
         rule=rule,
+        scope=scope,
         set_by="admin",
         actor=Subject(is_admin=True),
     )
@@ -1142,6 +1149,91 @@ async def test_a_rule_on_an_invalid_tool_name_is_refused_by_the_store(
     await _set(db_session, tenant_id, "*", "deny", agent_id="ma-9")
 
 
+async def test_read_only_edit_validation_leaves_unrelated_pending_update_untouched(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    tenant_id = await _tenant(db_session)
+    other = await db_session.get(Tenant, await _tenant(db_session))
+    assert other is not None
+    other.turn_cap = 2
+    pending = inspect(other).attrs.turn_cap.history
+    edit = dict(
+        tenant_id=tenant_id,
+        agent_name="example",
+        tool_key="source/read",
+        channel_id=None,
+        server_url="https://source.example/mcp",
+        rule="deny",
+        scope="chat",
+        actor=Subject(is_admin=True),
+    )
+    with statements(db_engine) as sent, pytest.raises(ValueError, match="pending changes"):
+        await store.validate_rule_edit(db_session, **edit)
+    assert sent == []
+    with statements(db_engine) as sent:
+        assert (
+            await store.get_space_rule(
+                db_session, tenant_id=tenant_id, space_id=uuid.uuid4(), tool_key="source/read"
+            )
+            is None
+        )
+    assert all(sql.lstrip().startswith("SELECT") for sql in sent), sent
+    assert not any(
+        re.search(r"\bFOR\s+(?:NO KEY UPDATE|KEY SHARE|UPDATE|SHARE)\b|pg_advisory", sql, re.I)
+        for sql in sent
+    )
+    assert other in db_session.dirty
+    assert inspect(other).attrs.turn_cap.history == pending
+
+
+@pytest.mark.parametrize(
+    ("admin", "channel", "key", "error", "message"),
+    [
+        (False, None, "source/read", PermissionError, "only an admin may edit its tool rules"),
+        (True, "sealed", "source/read", PermissionError, SEALED_REFUSAL),
+        (
+            True,
+            None,
+            "invalid",
+            ValueError,
+            "tool_key must be exactly server/tool with a server URL",
+        ),
+    ],
+    ids=["unauthorized", "sealed-channel", "invalid-edit"],
+)
+async def test_read_only_edit_validation_has_the_writers_refusals(
+    db_session: AsyncSession,
+    admin: bool,
+    channel: str | None,
+    key: str,
+    error: type[Exception],
+    message: str,
+) -> None:
+    tenant_id = await _tenant(db_session)
+    await set_access_policy(
+        db_session, tenant_id=tenant_id, policy=TenantAccessPolicy(sealed_channel_ids=("sealed",))
+    )
+    edit = dict(
+        tenant_id=tenant_id,
+        agent_name="example",
+        tool_key=key,
+        channel_id=channel,
+        server_url="https://source.example/mcp",
+        rule="deny",
+        scope="chat",
+        actor=Subject(is_admin=admin),
+    )
+    await store.validate_rule_edit(
+        db_session,
+        **(edit | {"actor": Subject(is_admin=True), "channel_id": None, "tool_key": "source/read"}),
+    )
+    with pytest.raises(error) as reader:
+        await store.validate_rule_edit(db_session, **edit)
+    with pytest.raises(error) as writer:
+        await store.set_rule(db_session, **edit, agent_id="agent-one", set_by="admin")
+    assert str(reader.value) == str(writer.value) == message
+
+
 async def test_a_stored_row_with_a_bad_name_is_skipped_and_logged_not_sent_to_ma(
     db_session: AsyncSession,
 ) -> None:
@@ -1348,3 +1440,83 @@ async def test_a_rule_on_an_older_tool_holds_for_the_new_tool_call_that_stands_f
     assert not (await decide(call("schedules", action="remove", id="the digest"))).allow
     assert (await decide(call("schedules", action="list"))).allow
     assert len(prompts) == 1
+
+
+async def test_inventory_and_live_lookup_agree_on_exact_urls_and_clears(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await _tenant(db_session)
+    await _set(db_session, tenant, _OLD_TOOL, "allow", channel_id="home")
+    await _set(db_session, tenant, _NEW_TOOL, "deny", channel_id="home")
+    await _set(db_session, tenant, _NEW_TOOL, None, channel_id="home")
+    await _set(db_session, tenant, _OLD_TOOL, "ask")
+    await _set(db_session, tenant, "*", "deny", url=_DAIMON_URL + "/")
+    saved = await store.list_stored_rules(db_session, tenant_id=tenant)
+    assert [(r.tool_key, r.channel_id, r.rule, r.revision, r.server_url) for r in saved] == [
+        (f"{_DAIMON}/{_OLD_TOOL}", "home", "allow", 1, _DAIMON_URL),
+        (f"{_DAIMON}/{_NEW_TOOL}", "home", None, 2, _DAIMON_URL),
+        (f"{_DAIMON}/{_OLD_TOOL}", None, "ask", 1, _DAIMON_URL),
+        (f"{_DAIMON}/*", None, "deny", 1, _DAIMON_URL + "/"),
+    ]
+    call = _call(_NEW_TOOL, _DAIMON)
+    urls = {_DAIMON: _DAIMON_URL}
+    also = {_DAIMON: _DAIMON_URL + "/"}
+
+    async def read(key: str, url: str, channel: str | None):
+        matched = store.call_matches(
+            saved,
+            tenant_id=tenant,
+            agent_id="ma-1",
+            tool_key=key,
+            server_url=url,
+            channel_id=channel,
+        )
+        return store.resolve_call(matched), matched
+
+    plain = agent_rule_lookup(
+        db_session_factory, tenant_id=tenant, agent_id="ma-1", server_urls=urls, channel_id="home"
+    )
+    healed = agent_rule_lookup(
+        db_session_factory,
+        tenant_id=tenant,
+        agent_id="ma-1",
+        server_urls=urls,
+        channel_id="home",
+        also_urls=also,
+    )
+    for extra, live, expected, keys in (
+        ({}, plain, "ask", (f"{_DAIMON}/{_OLD_TOOL}",)),
+        (also, healed, "deny", (f"{_DAIMON}/{_OLD_TOOL}", f"{_DAIMON}/*")),
+    ):
+        result, matches = await resolve_bound_rule(
+            call,
+            read,
+            server_urls=urls,
+            channel_id="home",
+            also_urls=extra,
+        )
+        assert result == await live(call) == ResolvedAgentToolRule(rule=expected)
+        assert tuple(row.tool_key for row in matches) == keys
+        assert all(row.channel_id is None and any(row is item for item in saved) for row in matches)
+
+    assert await resolve_bound_rule(call, read, server_urls={}) == (None, ())
+    assert await resolve_bound_rule(call, read, server_urls=also, channel_id="home") == (None, ())
+
+    await _set(db_session, tenant, _OLD_TOOL, "ask", scope="chat_and_routines")
+    await _set(db_session, tenant, _NEW_TOOL, "ask", channel_id="another-room")
+    await _set(db_session, tenant, "*", "ask", url=_DAIMON_URL + "/")
+    await _set(db_session, tenant, "create_routine", "deny")
+    saved = await store.list_stored_rules(db_session, tenant_id=tenant)
+
+    tied, matched = await resolve_bound_rule(
+        call, read, server_urls=urls, channel_id="another-room", also_urls=also
+    )
+    assert tied == ResolvedAgentToolRule(rule="ask", scope="chat")
+    assert {(r.tool_key, r.scope) for r in matched} == {
+        (f"{_DAIMON}/{_OLD_TOOL}", "chat_and_routines"),
+        (f"{_DAIMON}/{_NEW_TOOL}", "chat"),
+    }
+    schedule = _call("schedule", _DAIMON).model_copy(update={"input": {"every": "0 9 * * 1"}})
+    result, matched = await resolve_bound_rule(schedule, read, server_urls=urls, also_urls=also)
+    assert result == ResolvedAgentToolRule(rule="deny")
+    assert tuple(r.tool_key for r in matched) == (f"{_DAIMON}/create_routine",)

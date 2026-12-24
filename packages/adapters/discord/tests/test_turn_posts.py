@@ -23,16 +23,11 @@ async def test_each_turn_post_is_recorded_with_what_it_is(
     monkeypatch: pytest.MonkeyPatch, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     recorded: list[dict[str, Any]] = []
-    relabelled: list[dict[str, Any]] = []
 
     async def record(_sessionmaker: object, **kwargs: Any) -> None:
         recorded.append(kwargs)
 
-    async def relabel(_sessionmaker: object, **kwargs: Any) -> None:
-        relabelled.append(kwargs)
-
     monkeypatch.setattr(turn_posts, "record_turn_post", record)
-    monkeypatch.setattr(lifecycle_module, "relabel_turn_post", relabel)
     thread = MagicMock(spec=discord.Thread)
     thread.id, thread.parent_id = 444, 222
     ids = itertools.count(1_400_000_000_000_000_001)
@@ -65,30 +60,23 @@ async def test_each_turn_post_is_recorded_with_what_it_is(
         TurnState(content=[TextBlock(kind="text", text=long_answer)])
     )
 
-    roles = [(row["message_id"], row["role"]) for row in recorded]
-    card, *rest = roles
-    assert card[1] == "status", roles
-    assert rest and {role for _, role in rest} == {"answer"}, "the answer's later chunks"
-    assert [(row["message_id"], row["role"]) for row in relabelled] == [(card[0], "answer")], (
-        "the card the answer was written into is recorded as the answer"
+    roles = [row["role"] for row in recorded]
+    assert roles[0] == "status", roles
+    assert len(roles) > 2 and set(roles[1:]) == {"answer"}, (
+        "every chunk of the answer, the first too"
     )
 
 
 def _world(
     monkeypatch: pytest.MonkeyPatch, sessionmaker: async_sessionmaker[AsyncSession]
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Any]:
-    """What is recorded and relabelled, and a lifecycle factory sending through the recorder."""
+) -> tuple[list[dict[str, Any]], Any]:
+    """What is recorded, and a lifecycle factory sending through the recorder."""
     recorded: list[dict[str, Any]] = []
-    relabelled: list[dict[str, Any]] = []
 
     async def record(_sessionmaker: object, **kwargs: Any) -> None:
         recorded.append(kwargs)
 
-    async def relabel(_sessionmaker: object, **kwargs: Any) -> None:
-        relabelled.append(kwargs)
-
     monkeypatch.setattr(turn_posts, "record_turn_post", record)
-    monkeypatch.setattr(lifecycle_module, "relabel_turn_post", relabel)
     ids = itertools.count(1_400_000_000_000_000_001)
     inside: list[int] = []
 
@@ -122,13 +110,14 @@ def _world(
         )
 
     lifecycle.inside = inside  # pyright: ignore[reportFunctionMemberAccess]
-    return recorded, relabelled, lifecycle
+    return recorded, lifecycle
 
 
 async def test_a_dropped_edit_leaves_the_card_labelled_as_a_card(
     monkeypatch: pytest.MonkeyPatch, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    recorded, relabelled, make = _world(monkeypatch, db_session_factory)
+    """The card is a card to the end; the answer under it is its own post."""
+    recorded, make = _world(monkeypatch, db_session_factory)
     lifecycle = make()
     await lifecycle.on_render(TurnState())
 
@@ -138,14 +127,15 @@ async def test_a_dropped_edit_leaves_the_card_labelled_as_a_card(
     monkeypatch.setattr(lifecycle, "_edit_message", dropped)
     await lifecycle.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="Done.")]))
 
-    assert [row["role"] for row in recorded] == ["status"]
-    assert relabelled == [], "an unchanged card is never recorded as the answer"
+    assert [row["role"] for row in recorded] == ["status", "answer"], (
+        "an unchanged card is never recorded as the answer"
+    )
 
 
 async def test_sends_in_separate_tasks_each_record_their_own_role(
     monkeypatch: pytest.MonkeyPatch, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    recorded, _, make = _world(monkeypatch, db_session_factory)
+    recorded, make = _world(monkeypatch, db_session_factory)
     both_waiting = asyncio.Event()
     first, second = make(both_waiting), make(both_waiting)
 

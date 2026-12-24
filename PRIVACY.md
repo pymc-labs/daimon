@@ -21,10 +21,15 @@ organisation a Teams deployment serves), Daimon stores:
 - **Shared conversation journal.** Daimon's own copy of conversations on its
   provider-neutral path, including stored messages and tool results, and the
   stored history of conversations with Gemini agents.
+- **Changes to company data from your own app.** What an agent prepared for you
+  to confirm: the exact values, the words you were shown, when you confirmed and
+  how it ended.
 - **Private chat context.** When an admin enables DM conversations, the
   selected workspace, an excerpt of the channel conversation and the 12 most
   recent private messages, up to 16,000 characters each. Both go to the agent
   with each private message. `/dm-me` replaces that copy.
+- **Files you let Daimon edit.** The file's title and ID, when you allowed it and
+  how it ended, and the time and outcome of each edit.
 - **Names.** The display name and username each platform last sent for a
   person, and the last name of each channel.
 - **Teams installations.** The ID, group ID and name of each team the app is
@@ -35,6 +40,11 @@ organisation a Teams deployment serves), Daimon stores:
 - **Security audit.** Tool names, outcomes, reason codes, timestamps and
   tenant, account, platform-user and agent identifiers. Arguments, messages,
   credentials and response bodies are excluded.
+- **Calls to company data.** For each call to a signed company-data server: the
+  time, the tool, the account, agent and routine identifiers, whether it came
+  from a room, a private chat or your own app, how it ended and how long it
+  took. Arguments, answers, file names and room names are excluded. Deleting
+  your account removes your identifier from these rows.
 - **Failure records.** When an answer, direct message, routine, delivery, watch
   or follow-up fails: the kind of failure, a short reason code, the time, and
   the agent, routine, channel and account identifiers. Messages, tool
@@ -67,6 +77,10 @@ context and monitored conversations above.
 
 ## What the agent's tools receive
 
+A connected service can keep its own copies of requests and results.
+Check its access and retention rules before connecting it. A signed connection
+can share caller and conversation details with the receiving server.
+
 With per-turn context on, each chat message addressed to the agent is also
 sent to the agent's MCP servers. That covers servers connected with a shared
 token that offer a context tool. The message goes without mentions and with an
@@ -88,13 +102,18 @@ workspace retired.
 | Web audit and channel changes | 90 days | [`DAIMON_RETENTION__ADMIN_HISTORY_DAYS`](docs/configuration.md#daimon_retention__admin_history_days) |
 | Finished jobs, compute and routine output | 90 days | [`DAIMON_RETENTION__JOB_OUTPUT_DAYS`](docs/configuration.md#daimon_retention__job_output_days) |
 | Resolved credential and GitHub access requests | 90 days | [`DAIMON_RETENTION__ACCESS_REQUESTS_DAYS`](docs/configuration.md#daimon_retention__access_requests_days) |
-| Thread mappings, turn outcomes, the shared journal, private chat context and web threads | 365 days after last activity | [Conversation history kept](docs/features.md#conversation-history-kept) |
+| Thread mappings, turn outcomes, the shared journal, private chat context, web threads, and agent chat conversations with their charts | 365 days after last activity | [Conversation history kept](docs/features.md#conversation-history-kept) |
 | Gemini conversation history | 30 days after last activity | [`DAIMON_GEMINI__RECORDS_RETENTION_DAYS`](docs/configuration.md#daimon_gemini__records_retention_days) |
 | Monitored conversations | 90 days | [`DAIMON_MONITORING__RETENTION_DAYS`](docs/configuration.md#daimon_monitoring__retention_days) |
+| Calls to company data | 90 days | [`DAIMON_RETENTION__COMPANY_DATA_CALLS_DAYS`](docs/configuration.md#daimon_retention__company_data_calls_days) |
 | Failure records | 30 days | [`DAIMON_OPS_EVENTS__RETENTION_DAYS`](docs/configuration.md#daimon_ops_events__retention_days) |
 | Deleted web threads | 30 days | [`DAIMON_RETENTION__DELETED_THREADS_DAYS`](docs/configuration.md#daimon_retention__deleted_threads_days) |
 | Finished task requests | 30 days | [`DAIMON_RETENTION__TASK_CONTINUATIONS_DAYS`](docs/configuration.md#daimon_retention__task_continuations_days) |
+| Changes to company data confirmed in your own app: the values and the answer | 24 hours after the change ended | Fixed |
+| The same changes: who, when, which tool and how it ended | 30 days after the change ended | Fixed |
 | Uploads with no owner (routine files awaiting delivery: 7 days) | 24 hours | Fixed |
+| File and team lookups for a change you may ask for | 30 minutes, then deleted within about an hour | Fixed |
+| A permission to edit a file, and the record of its edits | 24 hours after it ended; it lasts at most 30 minutes | Fixed |
 | Feedback and support notes | 365 days | [`DAIMON_RETENTION__FEEDBACK_DAYS`](docs/configuration.md#daimon_retention__feedback_days) |
 | Channel names | 365 days after last seen | [`DAIMON_RETENTION__CHANNEL_NAMES_DAYS`](docs/configuration.md#daimon_retention__channel_names_days) |
 | Reports | 365 days after last update | [`DAIMON_REPORT__RETENTION_DAYS`](docs/configuration.md#daimon_report__retention_days) |
@@ -173,6 +192,16 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 - **Feedback and help requests** from a workspace not linked to your account.
   Ask the operator to remove them.
 - **Security logs.** The remaining detail expires under the retention above.
+- **Server membership.** Who the chat platform lists as a member of a server or
+  workspace: your platform user ID, whether you are an admin there and, on
+  Discord, your role IDs. Deleting your account leaves it, because the platform
+  would list you again at the next reload. It is removed when the platform
+  reports that you left, or when the whole workspace is retired.
+- **Access policy history.** Daimon keeps a numbered record of each change to
+  who can use what. It can hold who made the change, a note they typed and who
+  they say approved it. Deleting your account removes your link to changes you
+  made and the notes you typed. A note another admin typed may name you; it
+  stays until the whole workspace is retired.
 
 Operators include audit records in an export with
 `daimon audit list TENANT_UUID --account ACCOUNT_UUID --json`, paging with

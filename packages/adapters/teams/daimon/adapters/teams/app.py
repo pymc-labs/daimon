@@ -22,7 +22,7 @@ import dataclasses
 import functools
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -39,7 +39,11 @@ from daimon.adapters.teams.admissions import (
     TeamsAdmissions,
     too_old_to_replay,
 )
-from daimon.adapters.teams.attachments import BotToken, prepare_attachments
+from daimon.adapters.teams.attachments import (
+    BotToken,
+    PreparedAttachments,
+    prepare_attachments,
+)
 from daimon.adapters.teams.billing_panel import TeamChannels
 from daimon.adapters.teams.boot_sweep import retire_orphaned_turns
 from daimon.adapters.teams.budget_notice import teams_budget_alerter, with_budget_notifier
@@ -109,6 +113,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
 from daimon.core.continuity.continuation import (
+    WATCH_REASONS,
     check_wake_responder,
     continuation_attended,
     load_asking_agent_id,
@@ -120,6 +125,7 @@ from daimon.core.continuity.messages import (
     render_responder_changed_without_handoff,
 )
 from daimon.core.continuity.wakes import WakeThread, run_wake_poller
+from daimon.core.continuity.watch_turn import pause_for_lost_access
 from daimon.core.delivery import WorkflowPoster
 from daimon.core.direct_messages import DirectMessageAccessRevoked, require_dm_turn_grant
 from daimon.core.dm_debounce import DmBursts, debounce_seconds
@@ -189,6 +195,7 @@ from daimon.core.turn.slots import (
     wait_for_slot,
 )
 from daimon.core.turn.state import ToolUseBlock
+from daimon.core.turn.steering import Attached, Load
 from daimon.core.turn.thread_queue import (
     QUEUE_NOTICE,
     HeldThreads,
@@ -220,7 +227,7 @@ from microsoft_teams.api import (
 )
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import ExecuteAction
-from mux.errors import ScopeViolation
+from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
@@ -297,6 +304,7 @@ _DENIALS: dict[AdmissionDenialReason, str] = {
     "cap_exceeded": "turn.skipped.over_cap",
     "allowance_exhausted": "turn.skipped.allowance_exhausted",
     "invoker_not_allowed": "turn.skipped.invoker_not_allowed",
+    "membership_unavailable": "turn.skipped.membership_unavailable",
     "runs_elsewhere": "turn.skipped.runs_elsewhere",
     "channel_budget_exceeded": "turn.skipped.channel_budget_exceeded",
     "writers_none": "turn.skipped.writers_none",
@@ -352,6 +360,11 @@ def _history_depth(inbound: TeamsInbound, admission: Admission) -> HistoryDepth:
     if inbound.kind != "dm":
         return depth
     return HistoryDepth(min(depth.replay, admission.dm_history.turns))
+
+
+def _steerable(inbound: TeamsInbound) -> bool:
+    """A message a running reply may take (`daimon.core.turn.steering`), files and all."""
+    return not (inbound.from_form or inbound.handover_agent_id)
 
 
 def _by_author(queued: list[TeamsInbound]) -> list[list[TeamsInbound]]:
@@ -464,6 +477,8 @@ class TeamsApp:
         self._channel_files = channel_files
         # Records each team for the MCP server's channel reads; None records nothing.
         self._installs = installs
+        # Roster reads; a watch reports only while its owner is still in the conversation.
+        self._direct = direct
         # Commands and sender-only notices; `direct` opens a channel command's 1:1 chat.
         self._private = PrivateReplies(
             runtime=self.runtime,
@@ -499,12 +514,14 @@ class TeamsApp:
             dispatch=self.dispatch_after_input,
         )
         # Tool-write confirmation cards awaiting a click.
-        self.confirmations = TeamsConfirmationCards(self._sender, feed=feed)
+        self.confirmations = TeamsConfirmationCards(self._sender, feed=feed, direct=direct)
         self.provider_actions = TeamsProviderActions(self._sender, feed=feed)
         self._processing: HeldThreads[str] = HeldThreads()
         self._pending: dict[str, list[TeamsInbound]] = {}
         # Each personal chat's open burst: the messages its next turns answer.
-        self._dm_bursts: DmBursts[str, TeamsInbound] = DmBursts(lambda item: item.text)
+        self._dm_bursts: DmBursts[str, TeamsInbound] = DmBursts(
+            lambda item: item.text, lambda item: item.activity_id
+        )
         # Controls held for a turn's output sweep, by conversation: the next turn
         # there posts them before its own card.
         self._held_controls: dict[str, TeamsTurnLifecycle] = {}
@@ -895,6 +912,7 @@ class TeamsApp:
             defaults_root=settings.defaults_root,
             deployment_default=self.runtime.deployment_default,
             public_url=public_url,
+            door_names=settings.mcp_identity.door_names,
             entra_tenant_id=self._teams.tenant_id,
             signup_credit=settings.billing.signup_credit,
             admin_ids=await boot_owner_ids(self.runtime, self._teams),
@@ -1401,6 +1419,41 @@ class TeamsApp:
         default = self._teams.max_concurrent_turns_per_tenant
         return await get_turn_cap(self.runtime.sessionmaker, tenant_id=tenant_id, default=default)
 
+    async def _attachments(
+        self, inbound: TeamsInbound, history_images: Sequence[str] = ()
+    ) -> PreparedAttachments:
+        """A message's files as a turn takes them."""
+        reader = self._reader
+        # A channel activity carries only the text: its media are on Graph's copy.
+        media = await reader.read_media(inbound) if reader else None
+        return await prepare_attachments(
+            self.runtime.http_client,
+            inbound.files,
+            bot_token=self._bot_token,
+            service_url=inbound.service_url,
+            channel=inbound.kind != "dm",
+            channel_media=media,
+            graph_token=reader.token if reader else None,
+            history_images=history_images,
+        )
+
+    def _load(self, inbound: TeamsInbound) -> Load | None:
+        """Read a steered message's files as a new reply's are; a channel's are on Graph.
+        A message with none has nothing to read, so a steered text never waits on Graph."""
+        if not inbound.files:
+            return None
+
+        async def load() -> Attached:
+            attachments = await self._attachments(inbound)
+            return Attached(
+                attachments.prefix + inbound.text,
+                attachments.image_blocks,
+                attachments.videos,
+                attachments.files,
+            )
+
+        return load
+
     async def _orchestrate(self, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
         key = inbound.conversation_id
         # Read first: no await may split the queue check from the claim below.
@@ -1409,8 +1462,13 @@ class TeamsApp:
             replayed.set()  # wakes only at the next await, after the claim, join or enqueue
         personal = inbound.kind == "dm" and not inbound.setup_thread_id
         if personal and (burst := self._dm_bursts.join(key, inbound)) is not None:
-            # The turn waiting or running here answers this message too.
+            # The turn waiting or running here answers this message too; a running one
+            # may take it at once.
             self._last_message_at[key] = datetime.now(UTC)
+            if _steerable(inbound):
+                await self._processing.offer(
+                    key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
+                )
             await burst.mark(inbound, self._burst_mark(tenant_id))
             return
         if key in self._processing:
@@ -1421,6 +1479,13 @@ class TeamsApp:
             generation = self._processing.generation(key)
             notify = self._processing.should_notify(key)
             self._supersede_batch(inbound)
+            if _steerable(inbound) and await self._processing.offer(
+                key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
+            ):
+                # 👀 for ⌛ says the running reply took it.
+                self._reactions.clear_queued([inbound])
+                self._reactions.mark_waiting(inbound, on=True, allowed=allowed)
+                return
             if notify and await allowed() and self._processing.is_current(key, generation):
                 try:
                     await self._say(inbound, QUEUE_NOTICE)
@@ -1478,6 +1543,10 @@ class TeamsApp:
             taken.update(map(id, group))
             await self._run_turns(key, tenant_id, group, burst=True)
 
+        async def steered(items: list[TeamsInbound]) -> None:
+            taken.update(map(id, items))
+            await self._finish(items)
+
         try:
             routed = await route_personal_chat(
                 self.runtime,
@@ -1494,7 +1563,7 @@ class TeamsApp:
             seconds = await debounce_seconds(
                 self.runtime.sessionmaker, self.runtime.settings, tenant_id, "teams"
             )
-            await burst.answer(seconds, mark, answer)
+            await burst.answer(seconds, mark, answer, steered)
         finally:
             left = await self._dm_bursts.end(key, burst)
             if left := [item for item in left if id(item) not in taken]:
@@ -1574,6 +1643,8 @@ class TeamsApp:
 
         async def run(batch: list[TeamsInbound]) -> None:
             self._reactions.clear_queued(batch)
+            for item in batch if not burst else ():
+                self._reactions.mark_waiting(item, on=False)  # a steered message's 👀
             if self.draining:
                 # A turn started now would be cut off: `_holding` holds these instead.
                 self._pending.setdefault(key, []).extend(batch)
@@ -1594,7 +1665,18 @@ class TeamsApp:
                 return []
             return _by_author(queued)
 
-        await self._thread_queue.drain(key, initial=_by_author(queued), compose=compose, run=run)
+        async def steered(items: list[TeamsInbound]) -> None:
+            for item in items:
+                self._reactions.mark_waiting(item, on=False)
+            await self._finish(items)
+
+        await self._thread_queue.drain(
+            key,
+            initial=_by_author(queued),
+            compose=compose,
+            run=run,
+            steered=(lambda item: item.activity_id, steered),
+        )
 
     async def _run_turn_guarded(self, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
         """Error boundary for failures before the status card exists."""
@@ -1659,6 +1741,7 @@ class TeamsApp:
             channel_id=inbound.channel_id,
             thread_id=inbound.thread_id if inbound.kind != "dm" else None,
             caller_id=inbound.user_id,
+            default=self.runtime.deployment_default,
             force=False,
         ):
             return await self._run_turn_observed_guarded(
@@ -1904,7 +1987,6 @@ class TeamsApp:
         *,
         direct_chat: bool,
         tenant_id: uuid.UUID,
-        selfhosted: bool = False,
     ) -> tuple[str, tuple[ExecuteAction, ...]]:
         """The notice for a refused bind, and the Hand over button when the agent changed."""
         name = agent.name
@@ -1913,25 +1995,24 @@ class TeamsApp:
         if isinstance(error, SessionBusyError):
             return render_current_work_must_finish(name, handoff=True), ()
         owner = "the previous agent"
-        if not selfhosted:
-            with contextlib.suppress(anthropic.APIStatusError, ScopeViolation):
-                owner = (
-                    await retrieve_agent(
-                        self.runtime.anthropic,
-                        error.source_agent_id,
-                        scope=resource_scope(tenant_id=str(tenant_id)),
-                        records=self.runtime.sessionmaker,
-                    )
-                ).name
+        with contextlib.suppress(
+            anthropic.APIStatusError, ScopeViolation, ProviderError, DaimonError
+        ):
+            owner = (
+                await retrieve_agent(
+                    self.runtime.anthropic,
+                    error.source_agent_id,
+                    scope=resource_scope(tenant_id=str(tenant_id)),
+                    records=self.runtime.sessionmaker,
+                )
+            ).name
         text = render_responder_changed_without_handoff(
             new_responder=name,
             owner=owner,
             channel="this chat",
-            offer_button=not selfhosted,
+            offer_button=True,
             new_thread_hint=not direct_chat,
         )
-        if selfhosted:
-            return text, ()
         return text, (hand_over_button(agent_id=agent.id, agent_name=name, offer=text),)
 
     async def _bind_and_run(
@@ -1976,10 +2057,6 @@ class TeamsApp:
                 admission.agent,
                 direct_chat=inbound.kind == "dm",
                 tenant_id=tenant_id,
-                selfhosted=(
-                    admission.backend_revision is not None
-                    and admission.backend_revision.backend == "selfhosted"
-                ),
             )
             await lifecycle.close_with_notice(
                 text, actions=actions, error=isinstance(error, SessionPreparationFailed)
@@ -2018,19 +2095,7 @@ class TeamsApp:
             adopted.inherit_stop(previous)
             return adopted
 
-        reader = self._reader
-        # A channel activity carries only the text: its media are on Graph's copy.
-        media = await reader.read_media(inbound) if reader else None
-        attachments = await prepare_attachments(
-            self.runtime.http_client,
-            inbound.files,
-            bot_token=self._bot_token,
-            service_url=inbound.service_url,
-            channel=inbound.kind != "dm",
-            channel_media=media,
-            graph_token=reader.token if reader else None,
-            history_images=history.image_urls if history else (),
-        )
+        attachments = await self._attachments(inbound, history.image_urls if history else ())
         config = admission.config
         # A queued turn's id names its row, not a message the person sent.
         message_ref = None if inbound.from_form or continuation is not None else inbound.activity_id
@@ -2111,6 +2176,8 @@ class TeamsApp:
                 reseed_user_message=reseed,
                 recovery_lifecycle=recovery_lifecycle,
                 image_blocks=attachments.image_blocks or None,
+                video_attachments=attachments.videos,
+                workspace_files=attachments.files,
                 deadline=deadline,
                 **turn_hooks(
                     self.confirmations,
@@ -2415,6 +2482,8 @@ class TeamsApp:
             )
 
         conversation = conversation_of(row.thread_id)
+        if row.reason in WATCH_REASONS:
+            await self._require_watch_owner(row, conversation)
         inbound = TeamsInbound(
             kind=kind_of(conversation, row.parent_channel_id),
             entra_tenant_id=self._teams.tenant_id,
@@ -2427,6 +2496,14 @@ class TeamsApp:
             service_url=service_url,
         )
         await self._run_turn(inbound, tenant_id, handoff=handoff, reraise=True, continuation=row)
+
+    async def _require_watch_owner(self, row: TaskContinuationRow, conversation: str) -> None:
+        """Every report rechecks the owner is still in the conversation's roster; proved
+        absence pauses the watch, and with no roster reader nothing can be proved."""
+        if self._direct is None:
+            raise AdmissionDenied(reason="invoker_not_allowed")
+        if await self._direct.member(conversation, row.requester_external_user_id) is None:
+            raise await pause_for_lost_access(self.runtime.sessionmaker, row)
 
     async def _settle(
         self,

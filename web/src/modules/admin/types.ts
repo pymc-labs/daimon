@@ -64,6 +64,9 @@ export type Providers = {
   allowed: string[]
   /** Whether the list follows the deployment default (`default_enabled_backends`). */
   followed: boolean
+  /** The harness's current models and the ones offered (null: every model); null when it lists none. */
+  /** `allowed` is the admin's list as saved: model ids and `*` patterns; null offers every model. */
+  selfhosted: { models: { id: string; label: string; group: string }[]; allowed: string[] | null } | null
 }
 
 export type WorkspaceSettings = {
@@ -77,6 +80,7 @@ export type SettingsPatch = {
   default_agent?: string
   invokers?: { everyone: boolean; people: string[] }
   providers?: string[] | "default"
+  selfhosted_models?: string[] | "all"
 }
 
 export type FeedbackReason = { code: string; label: string; count: number | null }
@@ -201,7 +205,7 @@ export type OpsOverview = {
   series: { at: string; answered: number; failed: number }[]
   by_area: { area: OpsArea; label: string; events: number }[]
   attention: Issue[]
-  answers_facts: { p50_ms: number | null; p95_ms: number | null; busy: number; recovered: number; cost_per_answer_usd: number | null }
+  answers_facts: { p50_ms: number | null; p95_ms: number | null; busy: number; recovered: number; cost_per_answer_usd: number | null; cost_estimated?: boolean }
   workspace: {
     agents: number; people: number; channels: number; routines_on: number; routines_total: number
     watches_on: number; watches_total: number; watches_failing: number; funding_mode: "prepaid" | "operator_funded"

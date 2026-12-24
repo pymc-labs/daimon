@@ -24,14 +24,18 @@ scope and erases those rows.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import fields
 from typing import TYPE_CHECKING, Final, NamedTuple
 
-from daimon.core.erasure import ERASABLE, Subject
+from daimon.core.db import read_only_snapshot
+from daimon.core.db_transient import is_database_io_failure
+from daimon.core.erasure import ERASABLE, subject_of
+from daimon.core.errors import StoreError, UserFacingError
 from daimon.core.stores import accounts as accounts_store
+from daimon.core.stores import erasure_capture, erasure_work
 from daimon.core.stores import github_links as github_links_store
-from daimon.core.stores import identity as identity_store
 from daimon.core.stores import mux_erasure as mux_erasure_store
 from daimon.core.stores import watches as watches_store
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
@@ -41,7 +45,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from daimon.core.config import Settings
+    from daimon.core.config import DoorServer, Settings
 
 
 class PurgePreviewRow(BaseModel):
@@ -85,6 +89,9 @@ class PurgePreview(BaseModel):
     dm_carry_overs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     held_timers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     tag_opt_outs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    door_offers: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    company_data_changes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    file_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_picks: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_rules: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     dm_grant_users: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -108,12 +115,21 @@ class PurgePreview(BaseModel):
     away_statuses: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     teams_messages: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     microsoft_user_tokens: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    account_external_ids: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    pending_identity_links: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    access_policy_notes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    github_user_access: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    routine_tool_approvals: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    prompt_rewrite_backups: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    artifacts: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    artifact_mentions: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_admin_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     monitored_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    selfhosted_memories: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # Provider-neutral conversation state erased with the account (stores.mux_erasure),
     # one row per PurgeReport mux field.
     mux_slots: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -124,6 +140,7 @@ class PurgePreview(BaseModel):
     mux_release_requests: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     mux_operations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     host_call_cards: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    write_proofs: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # What stays, so the confirmation can say so: conversations other people share with
     # the person (and the person's requests in them), and settlement records.
     retained_shared_conversations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -158,6 +175,9 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.dm_carry_overs, "imported earlier conversation"),
         (preview.held_timers, "imported timer"),
         (preview.tag_opt_outs, "never-tag setting"),
+        (preview.door_offers, "file or team lookup"),
+        (preview.company_data_changes, "company data change from your app"),
+        (preview.file_grants, "permission to edit a file"),
         (preview.dm_picks, "private conversation agent choice"),
         (preview.dm_rules, "private conversation routing rule"),
         (preview.dm_grant_users, "private conversation access entry"),
@@ -167,14 +187,18 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.away_statuses, "away status"),
         (preview.teams_messages, "message record"),
         (preview.microsoft_user_tokens, "saved Microsoft account"),
+        (preview.artifacts, "artifact page"),
+        (preview.artifact_mentions, "mention on someone's artifact page"),
         (preview.web_people, "web app profile"),
         (preview.web_admin_grants, "web app admin role"),
         (preview.mux_slots, "saved conversation"),
         (preview.mux_journal_events, "saved conversation message"),
         (preview.host_call_cards, "approval request"),
+        (preview.write_proofs, "signed approval record"),
         (preview.monitored_events, "record admins can read"),
         (preview.workflows, "workflow record"),
         (preview.ops_events, "failure record"),
+        (preview.selfhosted_memories, "personal memory file"),
     )
     parts = [
         "saved settings"
@@ -261,6 +285,12 @@ def _plural(label: str) -> str:
         return "links from agents to your GitHub keys"
     if label == "post an agent made for you":
         return "posts agents made for you"
+    if label == "mention on someone's artifact page":
+        return "mentions on other people's artifact pages"
+    if label == "company data change from your app":
+        return "company data changes from your app"
+    if label == "permission to edit a file":
+        return "permissions to edit a file"
     if label == "record admins can read":
         return "records admins can read"
     return f"{label}s"
@@ -366,6 +396,71 @@ def delete_scope_lines(display_name: str, providers: Iterable[str] = ()) -> tupl
     )
 
 
+RECEIVER_DELETE_SCOPE: Final[str] = (
+    "Connected servers may also have records about your account, such as sign-ins, links and "
+    "search receipts. Deletion requests to those servers may finish later. "
+    "Copied messages and files follow their original sources."
+)
+RECEIVER_DELETE_RECEIPT: Final[str] = (
+    "Requests to delete your account records on connected servers were saved. "
+    "This receipt confirms local deletion only. You don't need to submit the request again."
+)
+
+
+PRIVACY_READ_FAILED: Final[str] = (
+    "Something went wrong on our side.\n\nTry again. If it keeps happening, tell an admin."
+)
+
+RECEIVER_PREVIEW_FAILED: Final[str] = (
+    "I couldn't check which connected servers would receive deletion requests. Please try again."
+)
+
+DELETION_RESULT_UNAVAILABLE: Final[str] = (
+    "I couldn't get the result of this deletion. "
+    "Please check with the person who runs this service before trying again."
+)
+
+
+class PrivacyReadFailed(UserFacingError):
+    """An account-deletion read failed before a deletion decision."""
+
+
+@contextmanager
+def privacy_read(message: str = PRIVACY_READ_FAILED) -> Iterator[None]:
+    try:
+        yield
+    except Exception as error:
+        if not isinstance(error, StoreError) and not is_database_io_failure(error):
+            raise
+        raise PrivacyReadFailed(message) from error
+
+
+async def deletion_scope(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    account_id: uuid.UUID,
+    doors: tuple[DoorServer, ...],
+    display_name: str,
+    providers: Iterable[str] = (),
+) -> tuple[str, ...]:
+    scope = delete_scope_lines(display_name, providers)
+    try:
+        async with read_only_snapshot(sm) as session:
+            account = await accounts_store.get_account(session, account_id)
+            if account is None:
+                return scope
+            subject = await subject_of(session, account_id)
+            routes = await erasure_capture.routes_for_tenants(
+                session, tenant_ids=subject.tenant_ids | {account.tenant_id}, doors=doors
+            )
+            preserved = await erasure_work.for_account(session, account_id=account_id)
+    except Exception as error:
+        if not isinstance(error, (StoreError, ValueError)) and not is_database_io_failure(error):
+            raise
+        raise StoreError(RECEIVER_PREVIEW_FAILED) from error
+    return (*scope, RECEIVER_DELETE_SCOPE) if preserved or any(routes.values()) else scope
+
+
 def _format_platform_principal(p: PlatformPrincipalRow) -> str:
     # The id alone: the panel must not name a chat app other than the one it is shown on.
     return p.external_id
@@ -398,13 +493,8 @@ async def collect_purge_preview(
     plus the hand-written watches, mux state, account row and GitHub user.
     """
     async with sm() as session:
-        cli_list = await identity_store.list_cli_principals_for_account(
-            session, account_id=account_id
-        )
-        pp_list = await identity_store.list_platform_principals_for_account(
-            session, account_id=account_id
-        )
-        subject = Subject(account_id, tuple(cli_list), tuple(pp_list))
+        subject = await subject_of(session, account_id)
+        cli_list, pp_list = list(subject.cli), list(subject.platform)
         rows: dict[str, PurgePreviewRow] = {}
         for entry in ERASABLE:
             if entry.count is None:

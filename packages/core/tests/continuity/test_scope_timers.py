@@ -13,7 +13,7 @@ from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.bot_access import BotAccessUnavailable
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.scope_timers import dispatch_scope_timer
-from daimon.core.continuity.wakes import enqueue_wake
+from daimon.core.continuity.wakes import WAKE_MAX_ATTEMPTS, enqueue_wake
 from daimon.core.errors import DaimonError
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.stores.domain import ContinuationReason, TaskContinuationRow
@@ -168,20 +168,64 @@ async def test_a_refused_dm_timer_settles_skipped_and_never_retries(
     )
 
 
-@pytest.mark.parametrize("cause", ["provider_busy", "provider_cooling"])
-async def test_a_timer_refused_by_a_busy_or_cooling_provider_is_offered_again(
-    db_session_factory: async_sessionmaker[AsyncSession], cause: str
+@pytest.mark.parametrize(
+    "error",
+    [
+        AdmissionDenied(reason="backend_unsupported", cause="provider_busy"),
+        AdmissionDenied(reason="backend_unsupported", cause="provider_cooling"),
+    ],
+)
+async def test_a_timer_with_a_temporary_refusal_is_offered_again(
+    db_session_factory: async_sessionmaker[AsyncSession], error: AdmissionDenied
 ) -> None:
     row = await _seed(db_session_factory)
 
     async def run(_row: TaskContinuationRow, _seed: str) -> None:
-        raise AdmissionDenied(reason="backend_unsupported", cause=cause)  # pyright: ignore[reportArgumentType]
+        raise error
 
     await dispatch_scope_timer(db_session_factory, row, run_timer=run)
 
     again = await _read(db_session_factory, row.idempotency_key)
     assert again.status == "pending", "a refusal that clears by itself must not drop the timer"
     assert again.available_at is not None and again.available_at > datetime.now(UTC)
+
+
+@pytest.mark.parametrize("reason", ["timer", "watch_report"])
+async def test_a_timer_or_report_settles_after_repeated_membership_failures(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    reason: ContinuationReason,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from daimon.core.continuity import watch_reports
+
+    row = await _seed(db_session_factory, reason=reason)
+    if reason == "watch_report":
+        monkeypatch.setattr(watch_reports, "watch_seed", AsyncMock(return_value="report"))
+    tried = 0
+
+    async def run(_row: TaskContinuationRow, _seed: str) -> None:
+        nonlocal tried
+        tried += 1
+        raise AdmissionDenied(reason="membership_unavailable")
+
+    for attempt in range(1, WAKE_MAX_ATTEMPTS + 1):
+        instant = row.available_at
+        assert instant is not None
+        clock = lambda instant=instant: instant  # noqa: E731
+        if reason == "timer":
+            await dispatch_scope_timer(db_session_factory, row, run_timer=run, now=clock)
+        else:
+            await watch_reports.dispatch_watch_report(
+                db_session_factory, row, run_report=run, now=clock
+            )
+        row = await _read(db_session_factory, row.idempotency_key)
+        assert (row.attempts, tried) == (attempt, attempt)
+        if attempt < WAKE_MAX_ATTEMPTS:
+            assert row.status == "pending"
+            assert row.available_at is not None and row.available_at > instant
+    assert (row.status, row.skip_reason) == ("skipped", "admission_denied:membership_unavailable")
 
 
 async def test_a_timer_that_hit_a_full_queue_is_offered_again(
@@ -216,7 +260,7 @@ async def test_a_busy_session_refunds_the_attempt_and_defers(
     assert again.attempts == row.attempts
 
 
-async def test_a_disabled_provider_releases_the_timer(
+async def test_a_disabled_provider_settles_the_timer(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     row = await _seed(db_session_factory)
@@ -227,7 +271,7 @@ async def test_a_disabled_provider_releases_the_timer(
     await dispatch_scope_timer(db_session_factory, row, run_timer=run)
 
     again = await _read(db_session_factory, row.idempotency_key)
-    assert again.status == "pending"
+    assert again.status == "skipped", "a timer Anthropic refuses is never offered again"
     assert await _wake_issues(db_session_factory, row) == [
         ("wake.failed", "provider_guard_denied", "warning")
     ]

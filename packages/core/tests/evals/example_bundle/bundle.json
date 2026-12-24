@@ -1,0 +1,73 @@
+{
+  "schema": "daimon.eval.bundle/1",
+  "format": "daimon-eval-bundle",
+  "format_version": "1.0",
+  "id": "example-bundle",
+  "title": "Example bundle",
+  "created_at": "2026-01-06T00:00:00Z",
+  "source": {
+    "kind": "converter",
+    "label": "example"
+  },
+  "contents": {
+    "suites": [
+      {
+        "id": "support-basics",
+        "version": 1,
+        "path": "suites/support-basics/suite.json",
+        "cases_path": "suites/support-basics/cases.jsonl",
+        "case_count": 1
+      }
+    ],
+    "runs": [
+      {
+        "id": "baseline-a-2026-01",
+        "path": "runs/baseline-a-2026-01/run.json",
+        "items_path": "runs/baseline-a-2026-01/items.jsonl",
+        "scores_path": "runs/baseline-a-2026-01/scores.jsonl",
+        "reviews_path": "runs/baseline-a-2026-01/reviews.jsonl",
+        "item_count": 1
+      }
+    ]
+  },
+  "files": [
+    {
+      "path": "runs/baseline-a-2026-01/items.jsonl",
+      "sha256": "87245be392623b78d3782b6dc30b4c1f67240910f00814cba448c2f49e06d30c",
+      "size": 1146
+    },
+    {
+      "path": "runs/baseline-a-2026-01/reviews.jsonl",
+      "sha256": "c9313f1bc08f69a4622e9654f1d3fcfa5127124a7e482e674eef0dc609ee4ce0",
+      "size": 372
+    },
+    {
+      "path": "runs/baseline-a-2026-01/run.json",
+      "sha256": "017a8b0335252ce5541b9d07b0c671f9b3db9abdd247be3bf1c8fef53c8574a3",
+      "size": 397
+    },
+    {
+      "path": "runs/baseline-a-2026-01/scores.jsonl",
+      "sha256": "12765c553187279f850296bdcd990d7836d97a48ece4cf6b9f560249cb5db1f9",
+      "size": 223
+    },
+    {
+      "path": "suites/support-basics/cases.jsonl",
+      "sha256": "1bc40a8194db6e783473d2d0cea14ce50d4f385f326ca86d7fee7d31e3db9956",
+      "size": 2251
+    },
+    {
+      "path": "suites/support-basics/suite.json",
+      "sha256": "b0cb5fbfe758b4db30a471449938b47c002f2980dcdd0dcff6b9a9f86d466b2d",
+      "size": 490
+    }
+  ],
+  "blobs": [
+    {
+      "sha256": "1a791280e5a06ad54e29bfb0120ec16653040993fff03b586116c42c581363a9",
+      "size": 66,
+      "media_type": "text/plain"
+    }
+  ],
+  "includes_identities": false
+}

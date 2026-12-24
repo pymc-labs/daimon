@@ -5,17 +5,19 @@ headline, tool lines, draft and elapsed time are the same words and only the mar
 Teams draws the tool lines as a monospace block and the draft as subtle text,
 since an Adaptive Card TextBlock renders no code fence or quote. Under the
 headline every card reads the latest draft lines, then the plan, then the tool
-lines (`CARD_SECTIONS`). One deliberate asymmetry: a Discord embed has a bar
-color and the others have none.
+lines (`CARD_SECTIONS`). No card has a bar color.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import re
 from typing import Any
 
 from daimon.adapters.discord import embed as discord_embed
 from daimon.adapters.slack import blockkit
 from daimon.adapters.teams import card as teams_card
+from daimon.adapters.web.stream_events import view_of
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
@@ -66,10 +68,16 @@ def _discord_lines(turn: TurnState = _TURN) -> list[str]:
         *(
             line
             for name, value in discord_embed.embed_fields(data)
-            for line in (name, *value.replace("`", "").splitlines())
+            for line in (name, *_as_read(value))
         ),
         data.footer or "",
     ]
+
+
+def _as_read(text: str) -> list[str]:
+    """Discord's small grey rows as a person reads them: no row mark, no backslashes."""
+    rows = [row.removeprefix("-# ") for row in text.splitlines()]
+    return [re.sub(r"\\(?=[^\w\s])", "", row) for row in rows]
 
 
 def _slack_lines(turn: TurnState = _TURN) -> list[str]:
@@ -86,7 +94,7 @@ def _slack_lines(turn: TurnState = _TURN) -> list[str]:
         elif block["type"] == "context":
             text = block["elements"][0]["text"]
             if text.startswith(("*Plan*", "*Details*")):
-                lines.extend(text.replace("*", "").replace("`", "").splitlines())
+                lines.extend(text.replace("*", "").splitlines())
             else:
                 lines.append(text)
     return lines
@@ -133,10 +141,64 @@ def test_every_card_reads_the_updates_then_the_plan_then_the_tool_lines() -> Non
     assert cards == dict.fromkeys(cards, expected), "headline, updates, plan, then tool lines"
 
 
-def test_only_discord_has_a_bar_color() -> None:
+def test_every_card_names_a_tool_by_its_title_and_no_title_is_markup() -> None:
+    """One attached server's tool, one of Daimon's own, and one whose server nobody titled."""
+    hostile = "**Find** [x](https://e.example) <@1> `y`\n# now"
+    calls = [
+        ToolUseBlock(
+            kind="tool_use",
+            id=f"tu_{name}",
+            type="agent.mcp_tool_use",
+            name=name,
+            input={},
+            mcp_server_name=server,
+            status="complete",
+        )
+        for name, server in (
+            ("records_find", "library"),
+            ("records_rank", "library"),
+            ("read_thread", "daimon-mcp"),
+            ("search_issues", "tracker"),
+        )
+    ]
+    observation = TurnObservation(
+        async_sessionmaker(),
+        None,
+        "discord",
+        tool_titles={"library": {"records_find": "Find a book", "records_rank": hostile}},
+    )
+    turn = TurnState(content=[*calls], finished_tool_ids=tuple(call.id for call in calls))
+    with observation.activate():
+        cards = {
+            "discord": _discord_lines(turn)[-5:-1],
+            "slack": _slack_lines(turn)[-5:-1],
+            "teams": _teams_lines(turn)[-5:-1],
+        }
+        web_steps = view_of(turn.content, durations_ms={}).steps
+    for app, lines in cards.items():
+        assert [lines[0], *lines[2:]] == [
+            "☑️ Find a book",
+            "☑️ Read a thread",
+            "☑️ Search issues (tracker)",
+        ], app
+    assert cards["discord"][1] == "☑️ **Find** [x](https://e.example) <@1> 'y' # now", (
+        "backslashes aside, Discord shows the title as it was written"
+    )
+    plain = "☑️ ∗∗Find∗∗ [x] (https://e.example) <@1> 'y' # now"
+    assert cards["teams"][1] == plain.replace("<", "‹").replace(">", "›")
+    assert cards["slack"][1] == plain.replace("<", "&lt;").replace(">", "&gt;")
+    assert [(step.label, step.detail) for step in (web_steps[0], *web_steps[2:])] == [
+        ("Find a book", None),
+        ("Read a thread", None),
+        ("Search issues", "tracker"),
+    ]
+
+
+def test_no_platform_has_a_bar_color() -> None:
     data = discord_embed.to_embed_data(
         discord_embed.update_activity(discord_embed.EmbedState(), _TURN)
     )
-    assert data.color, "a running Discord card has a bar color"
+    names = {field.name for field in dataclasses.fields(data)}
+    assert not names & {"color", "colour"}, "the Discord card is message text, with no bar"
     blocks = blockkit.to_blocks(blockkit.update_activity(blockkit.State(), _TURN), now=None)
     assert all("color" not in block for block in blocks), "Block Kit has no bar color"

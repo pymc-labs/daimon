@@ -67,6 +67,10 @@ def _automatic_readers(policy: TenantAccessPolicy, channel_id: str) -> ChannelRe
     automatic = policy.automatic_channel_rules.get(channel_id)
     if automatic is not None:
         return automatic.readers
+    parent = policy.automatic_public_threads.get(channel_id)
+    if parent is not None:
+        # A public thread has its parent's audience, so its parent's readers.
+        return _automatic_readers(policy, parent)
     if policy.automatic_unknown_narrow and is_discord_snowflake(channel_id):
         return "inside"
     return "any"
@@ -230,53 +234,6 @@ class ChannelPermissions:
         return self.readers == "own" or self.home_unknown
 
 
-class LimitedRooms:
-    """The ids whose readers are limited. Not a set: with unknown room facts a Discord id
-    with no fact is a member too, and a set operation or a loop would drop it.
-
-    Test membership with `in` and emptiness with `bool`. `listed` holds the known ids only.
-    """
-
-    def __init__(
-        self,
-        listed: Iterable[str],
-        *,
-        unknown_narrow: bool = False,
-        known: frozenset[str] = frozenset(),
-    ) -> None:
-        self.listed: frozenset[str] = frozenset(listed)
-        self._unknown_narrow = unknown_narrow
-        self._known = known
-
-    def __contains__(self, item: object) -> bool:
-        if item in self.listed:
-            return True
-        return (
-            self._unknown_narrow
-            and isinstance(item, str)
-            and item not in self._known
-            and is_discord_snowflake(item)
-        )
-
-    def __bool__(self) -> bool:
-        return self._unknown_narrow or bool(self.listed)
-
-
-def _limited(policy: TenantAccessPolicy) -> LimitedRooms:
-    """Every id enforced as inside or own: the stored rules and the automatic ones."""
-    stored = {i for i, rule in policy.channel_rules.items() if rule.readers != "any"}
-    automatic = {
-        i
-        for i, rule in policy.automatic_channel_rules.items()
-        if rule.readers != "any" and channel_rule(policy, i).readers == "any"
-    }
-    # A stored rule that leaves readers open (writers set) takes the automatic `inside`.
-    known = frozenset(policy.automatic_channel_rules)
-    return LimitedRooms(
-        stored | automatic, unknown_narrow=policy.automatic_unknown_narrow, known=known
-    )
-
-
 def any_own_readers(policy: TenantAccessPolicy) -> bool:
     """Whether some channel is kept to its own agents; that work is skipped when none is."""
     return any(rule.readers == "own" for rule in policy.channel_rules.values())
@@ -284,7 +241,7 @@ def any_own_readers(policy: TenantAccessPolicy) -> bool:
 
 def any_readers_limited(policy: TenantAccessPolicy) -> bool:
     """Whether some channel's readers are inside or own."""
-    return bool(_limited(policy))
+    return bool(policy.limited_rooms)
 
 
 def any_agent_rules(policy: TenantAccessPolicy) -> bool:
@@ -330,7 +287,7 @@ def ruled_agents(policy: TenantAccessPolicy) -> frozenset[str]:
 def limited_among(policy: TenantAccessPolicy, ids: Iterable[str]) -> frozenset[str]:
     """The ids of `ids` whose readers are limited, counting a Discord room with no fact
     as narrow when the policy says so. Use it where `limited_ids` would miss unknown rooms."""
-    limited = _limited(policy)
+    limited = policy.limited_rooms
     return frozenset(i for i in ids if i in limited)
 
 
@@ -344,7 +301,7 @@ def limited_ids(policy: TenantAccessPolicy) -> frozenset[str]:
     """Every id whose readers are inside or own: channels, Discord threads and
     Slack ``channel:ts`` keys. Lists known rooms only: a Discord room with no fact
     (unknown counts as narrow) is not in it, so test a room with `readers_limited_at`."""
-    return _limited(policy).listed
+    return policy.limited_rooms.listed
 
 
 def readers_limited_at(
@@ -360,14 +317,15 @@ def limiting_ids_at(
 ) -> frozenset[str]:
     """Every id limiting who reads a turn there: its channel, its thread, and a
     Slack thread's ``channel:ts``. Recorded, so opening one later leaves the
-    others holding."""
-    limited = _limited(policy)
+    others holding. A public thread records its parent's room, not itself
+    (`LimitedRooms.room`), so a turn anywhere in that room reads it."""
+    limited = policy.limited_rooms
     candidates = (
         channel_id,
         thread_id,
         f"{channel_id}:{thread_id}" if thread_id is not None else None,
     )
-    return frozenset(c for c in candidates if c is not None and c in limited)
+    return frozenset(limited.room(c) for c in candidates if c is not None and c in limited)
 
 
 def dm_source_limited(
@@ -384,7 +342,7 @@ def dm_source_limited(
     counts. For a Discord thread the parent can't be recovered from the old
     source URL.
     """
-    limited = _limited(policy)
+    limited = policy.limited_rooms
     if not limited:
         return False
     if source_channel_id is None:
@@ -433,7 +391,7 @@ def channel_permissions(
     ids = {channel_id, parent_channel_id}
     if channel_id is not None and parent_channel_id is not None:
         ids.add(f"{parent_channel_id}:{channel_id}")
-    limited = _limited(policy)
+    limited = policy.limited_rooms
     inside = any(i is not None and i in limited for i in ids)
     no_writers = channel_id is not None and _writers_none(
         policy,
@@ -530,6 +488,24 @@ def agent_permissions(
         (channel,) = channels
         home = channel if channel_rule(policy, channel).readers == "own" else None
     return AgentPermissions(runs_in=rules, home=home)
+
+
+def hub_sees(
+    policy: TenantAccessPolicy,
+    *,
+    is_admin: bool,
+    names: tuple[str | None, ...],
+    responder: str | None,
+) -> bool:
+    permissions = agent_permissions(policy, names)
+    # a channel's own agent answers only in its home, so no hub lists it.
+    if permissions.home is not None:
+        return False
+    if is_admin:
+        return True
+    # A member's hub is outside every channel: only its effective workspace
+    # responder answers here, and channel-only agents cannot answer here.
+    return not permissions.runs_in and responder is not None and responder in names
 
 
 def is_barred_from_web_chat(policy: TenantAccessPolicy, agent_names: Iterable[str | None]) -> bool:
@@ -700,13 +676,23 @@ def readable_from(
     parent_channel_id: str | None = None,
 ) -> bool:
     """Whether a channel (or a thread under it) is readable from a turn whose ids
-    are `origin_ids`: one whose readers are limited only from inside it."""
-    limited = _limited(policy)
-    if channel_id in limited:
+    are `origin_ids`: one whose readers are limited only from inside it.
+
+    A public thread is inside its parent's room (`LimitedRooms.room`), so a turn in
+    that channel or any of its threads reads it, whether or not the caller names
+    the parent."""
+    limited = policy.limited_rooms
+    room = limited.room(channel_id)
+    if room == channel_id and channel_id in limited:
         return channel_id in origin_ids
-    if parent_channel_id is not None and parent_channel_id in limited:
-        return parent_channel_id in origin_ids
-    return True
+    if room != channel_id and room in limited and room not in origin_ids:
+        return False
+    return (
+        parent_channel_id is None
+        or parent_channel_id in (channel_id, room)
+        or parent_channel_id not in limited
+        or parent_channel_id in origin_ids
+    )
 
 
 def readers_set_by_hand(
@@ -766,7 +752,7 @@ def session_homes(
 def limited_under(policy: TenantAccessPolicy, channel: str, thread_ids: Iterable[str]) -> bool:
     """Whether `channel` or a thread under it has limited readers: a Slack
     ``channel:ts`` by its key, a Discord thread when `thread_ids` names it."""
-    limited = _limited(policy)
+    limited = policy.limited_rooms
     if channel in limited or any(key.startswith(f"{channel}:") for key in limited.listed):
         return True
     return any(thread and thread in limited for thread in thread_ids)

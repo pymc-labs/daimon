@@ -686,7 +686,12 @@ def test_a_coordinators_value_decides_what_its_callees_write() -> None:
         "callee": AgentApprovals(approvals="on", approvals_set_by="admin-1"),
     }
     grant = SimpleNamespace(
-        is_dm=False, platform="discord", channel_id="c1", thread_id=None, tenant_id=uuid.uuid4()
+        is_dm=False,
+        platform="discord",
+        channel_id="c1",
+        thread_id=None,
+        tenant_id=uuid.uuid4(),
+        asked_by=None,
     )
     deps = SimpleNamespace(tool_safety=ON)
     gate = _approval_gate_for(
@@ -697,3 +702,31 @@ def test_a_coordinators_value_decides_what_its_callees_write() -> None:
     )
     assert gate is not None
     assert (gate.value, gate.scope) == ("off", "agent:coordinator"), gate
+
+
+@pytest.mark.parametrize(("asker", "helper"), [("off", "on"), ("on", "off"), ("off", "off")])
+def test_a_helpers_write_asks_unless_both_agents_allow_writes(
+    asker: Approvals, helper: Approvals
+) -> None:
+    """A helper asked by another agent decides its writes with the stricter of both values."""
+    own = {
+        "asker": AgentApprovals(approvals=asker, approvals_set_by="admin-1"),
+        "helper": AgentApprovals(approvals=helper, approvals_set_by="admin-1"),
+    }
+    grant = SimpleNamespace(
+        is_dm=False,
+        platform="discord",
+        channel_id="c1",
+        thread_id=None,
+        tenant_id=uuid.uuid4(),
+        asked_by="asker",
+    )
+    gate = _approval_gate_for(
+        cast(TurnDeps, SimpleNamespace(tool_safety=ON)),
+        TenantAccessPolicy(agent_approvals=own),
+        cast(AdmissionGrant, grant),
+        "helper",
+    )
+    assert gate is not None
+    expected = "off" if asker == helper == "off" else "on"
+    assert gate.value == expected, gate

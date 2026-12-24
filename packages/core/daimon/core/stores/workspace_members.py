@@ -219,6 +219,22 @@ async def member_is_internal(
     return None if roles is None else bool(set(roles) & set(internal_role_ids))
 
 
+async def list_member_role_ids(
+    session: AsyncSession, *, tenant_id: uuid.UUID, user_ids: Collection[str]
+) -> dict[str, list[str]]:
+    """The mirror's current role ids of each listed member that has them, in one read."""
+    if not user_ids:
+        return {}
+    rows = await session.execute(
+        select(WorkspaceMember.platform_user_id, WorkspaceMember.role_ids).where(
+            WorkspaceMember.tenant_id == tenant_id,
+            WorkspaceMember.platform_user_id.in_(list(user_ids)),
+            WorkspaceMember.role_ids.is_not(None),
+        )
+    )
+    return {user_id: list(roles or ()) for user_id, roles in rows.tuples()}
+
+
 async def clear_members(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
     """Forget the workspace's list, for an install that ended."""
     await session.execute(delete(WorkspaceMember).where(WorkspaceMember.tenant_id == tenant_id))
@@ -287,6 +303,7 @@ async def list_chat_standings(
             WorkspaceMemberSync.tenant_id.is_not(None),
             WorkspaceMember.platform_user_id.is_not(None),
             WorkspaceMember.is_admin,
+            PlatformPrincipal.foreign_home_id,
         )
         .join(
             Tenant,
@@ -309,7 +326,7 @@ async def list_chat_standings(
     )
     standings: dict[tuple[uuid.UUID, uuid.UUID], ChatStandingRow] = {}
     # Newest first, so the oldest is written last and wins.
-    for tenant_id, account_id, platform, user_id, synced, member, is_admin in rows.tuples():
+    for tenant_id, account_id, platform, user_id, synced, member, is_admin, home in rows.tuples():
         standings[(tenant_id, account_id)] = ChatStandingRow(
             tenant_id=tenant_id,
             account_id=account_id,
@@ -318,5 +335,6 @@ async def list_chat_standings(
             synced=synced,
             member=member,
             is_admin=bool(is_admin),
+            foreign_home_id=home,
         )
     return standings

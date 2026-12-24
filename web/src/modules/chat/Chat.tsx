@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { MoreHorizontal, Plus } from "lucide-react"
+import { AppWindow, MoreHorizontal, Plus } from "lucide-react"
 import { useState } from "react"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router"
 
@@ -17,6 +17,8 @@ import { cn } from "@/lib/utils"
 import { useCan, useChatAgents, useMe, useSessions } from "@/lib/hooks"
 import type { AgentRef, ChatSession, CreditMeter } from "@/lib/types"
 import { Pill } from "../agents/bits"
+import { ArtifactSplit } from "../artifacts/ChatCard"
+import { RevokeAsks } from "../artifacts/Viewing"
 import { AgentPicker } from "./AgentPicker"
 import { ThreadModel } from "./ThreadModel"
 import { Composer } from "./Composer"
@@ -130,6 +132,8 @@ export function ChatView() {
             <AgentAvatar src={session.agent.avatar} name={session.agent.name} className="size-4 rounded" />
             <span>{session.agent.name}</span>
           </span>
+          {session.artifact && <Link to={`/artifacts/${session.artifact.id}`} className="hidden items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground sm:flex"><AppWindow className="size-3.5" />{session.artifact.title}</Link>}
+          {session.artifact && <RevokeAsks id={session.artifact.id} />}
           <ThreadModel sid={session.id} model={session.agent.model ?? ""} />
           {me?.role === "visitor" && <Pill className="hidden sm:inline-flex">Held to this chat</Pill>}
           {meter && <HeaderMeter meter={meter} />}
@@ -143,8 +147,9 @@ export function ChatView() {
         </>
       )}
     >
-      <div className="flex h-full">
-        {id && agent && <Thread id={id} agent={agent} placeholder={out ? "Out of credit" : `Message ${agent.name}`} picker={<AgentPicker agents={[agent]} value={agent} />} />}
+      <div className="relative flex h-full">
+        {id && agent && <Thread id={id} agent={agent} readOnly={!!session?.artifact} placeholder={out ? "Out of credit" : `Message ${agent.name}`} picker={<AgentPicker agents={[agent]} value={agent} />} />}
+        <ArtifactSplit />
       </div>
       <RenameDialog session={renaming} onClose={() => setRenaming(null)} />
     </Page>

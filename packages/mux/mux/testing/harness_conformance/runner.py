@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import traceback
 from collections.abc import Sequence
+from contextlib import suppress
 
 from .cases import CASES, Case
 from .client import HarnessClient
@@ -28,9 +29,24 @@ async def run_conformance(
 
 
 async def _run_case(case: Case, target: HarnessTarget, client: HarnessClient) -> CaseResult:
+    known = len(client.submitted)
+    try:
+        return await _verdict(case, target, client)
+    finally:
+        # A case that fails mid-turn must not leave the session busy for the next case.
+        for turn_id in client.submitted[known:]:
+            with suppress(Exception):
+                await client.cancel(turn_id)
+
+
+async def _verdict(case: Case, target: HarnessTarget, client: HarnessClient) -> CaseResult:
     client.base_url = target.base_url
     context = CaseContext(target, client, case.name)
     try:
+        if case.needs:
+            listed = set((await client.health()).capabilities)
+            if missing := [name for name in case.needs if name not in listed]:
+                raise SkipCase(f"the harness does not list {', '.join(missing)}")
         await case.run(context)
     except SkipCase as skipped:
         return CaseResult(case.name, "skip", str(skipped))

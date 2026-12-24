@@ -14,6 +14,7 @@ import asyncpg.exceptions  # type: ignore[reportMissingTypeStubs]
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.adapters.cli.mux_compat import retrieve_environment
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
 from daimon.core.ma_resolver import (
@@ -40,6 +41,7 @@ BootstrapErrorKind = Literal[
     "no_default_agent",
     "no_default_environment",
     "agent_not_found",
+    "agent_backend",
     "environment_not_found",
     "tenant_not_found",
     "tenant_override_conflict",
@@ -82,6 +84,27 @@ async def check_preconditions(
         )
 
 
+async def configured_names(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    agent_flag: str | None,
+    default: DeploymentDefault,
+) -> tuple[str, str | None]:
+    """The agent name (the flag, else the configured one) and the configured environment name."""
+    context = ScopeContext(account_id=account_id, tenant_id=tenant_id)
+    async with session_factory() as session:
+        resolved = await resolve(session, context=context, default=default)
+    agent_name = agent_flag or resolved.agent_name
+    if agent_name is None:
+        raise SessionBootstrapError(
+            "no_default_agent",
+            "no default agent configured. run: daimon defaults apply, or pass --agent NAME",
+        )
+    return agent_name, resolved.environment_name
+
+
 async def resolve_agent_and_environment(
     session_factory: async_sessionmaker[AsyncSession],
     anthropic: AsyncAnthropic,
@@ -93,23 +116,20 @@ async def resolve_agent_and_environment(
     defaults_root: Path,
     default: DeploymentDefault,
     cache: ResolverCache,
+    door_names: frozenset[str],
 ) -> tuple[BetaManagedAgentsAgent, BetaEnvironment]:
     """Resolve names via scoped config, then ids via ma_resolver, then re-retrieve
     full SDK objects (downstream callers consume BetaManagedAgentsAgent /
     BetaEnvironment fields beyond .id). MAResolverMissError is mapped to the
     existing SessionBootstrapError taxonomy so caller UX is unchanged."""
-    context = ScopeContext(account_id=account_id, tenant_id=tenant_id)
-    async with session_factory() as session:
-        resolved = await resolve(session, context=context, default=default)
-
-    agent_name = agent_flag or resolved.agent_name
-    env_name = environment_flag or resolved.environment_name
-
-    if agent_name is None:
-        raise SessionBootstrapError(
-            "no_default_agent",
-            "no default agent configured. run: daimon defaults apply, or pass --agent NAME",
-        )
+    agent_name, configured_env = await configured_names(
+        session_factory,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        agent_flag=agent_flag,
+        default=default,
+    )
+    env_name = environment_flag or configured_env
     if env_name is None:
         raise SessionBootstrapError(
             "no_default_environment",
@@ -124,15 +144,23 @@ async def resolve_agent_and_environment(
             daimon_tag=agent_name,
             cached_id=None,
             apply_callable=lambda: reconcile_tenant_defaults(
-                anthropic, session_factory, defaults_root, tenant_id=tenant_id, public_url=None
+                anthropic,
+                session_factory,
+                defaults_root,
+                tenant_id=tenant_id,
+                public_url=None,
+                door_names=door_names,
             ),
             cache=cache,
+            records=session_factory,
         )
     except MAResolverMissError as err:
         raise SessionBootstrapError(
             "agent_not_found",
             f"no agent named {agent_name!r} found on MA for this tenant.",
         ) from err
+    if text := claude_cannot_run(agent_id, agent_name, "Pass --agent NAME for a Claude agent."):
+        raise SessionBootstrapError("agent_backend", text)
     try:
         env_id = await resolve_environment(
             anthropic,
@@ -140,9 +168,16 @@ async def resolve_agent_and_environment(
             daimon_tag=env_name,
             cached_id=None,
             apply_callable=lambda: reconcile_tenant_defaults(
-                anthropic, session_factory, defaults_root, tenant_id=tenant_id, public_url=None
+                anthropic,
+                session_factory,
+                defaults_root,
+                tenant_id=tenant_id,
+                public_url=None,
+                door_names=door_names,
             ),
             cache=cache,
+            records=session_factory,
+            agent_id=agent_id,
         )
     except MAResolverMissError as err:
         raise SessionBootstrapError(

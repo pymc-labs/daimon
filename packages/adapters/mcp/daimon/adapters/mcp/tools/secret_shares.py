@@ -15,7 +15,9 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._owner import caller_owns_agent, may_own
+from daimon.adapters.mcp.tools.discord._card import card_rows, card_view
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_guild_id,  # pyright: ignore[reportPrivateUsage]
@@ -24,6 +26,7 @@ from daimon.adapters.mcp.tools.discord._client import (
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import secret_shares as store
 from daimon.core.stores.agent_files import get_agent_file
@@ -50,13 +53,12 @@ _WHO_MAY: Final = (
 )
 
 
-def share_card(text: str, custom_id: str, label: str) -> tuple[discord.Embed, discord.ui.View]:
-    """A DM card: the core's words and one button the bot process dispatches."""
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(label=label, style=discord.ButtonStyle.primary, custom_id=custom_id)
+def share_card(text: str, custom_id: str, label: str) -> discord.ui.LayoutView:
+    """A DM card: the core's words and, inside it, one button the bot process dispatches."""
+    button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+        label=label, style=discord.ButtonStyle.primary, custom_id=custom_id
     )
-    return discord.Embed(color=words.CARD_COLOR, description=text), view
+    return card_view(text, controls=card_rows([button]))
 
 
 async def share_secret_with_impl(
@@ -116,12 +118,17 @@ async def share_secret_with_impl(
         raise ToolError(words.BAD_VALUE)
     held = recipient != asker
     async with rest_client(_require_bot_token(runtime)) as client:
-        guild = await client.fetch_guild(int(_require_guild_id(auth)))
+        try:
+            guild = await client.fetch_guild(int(_require_guild_id(auth)))
+        except discord.NotFound as exc:
+            raise ToolFailedForNow("Daimon couldn't check membership. Try again.") from exc
         try:
             member = await guild.fetch_member(int(recipient))
             card_to = await guild.fetch_member(int(asker)) if held else member
-        except discord.NotFound:
-            raise ToolError(words.NOT_A_PERSON) from None
+        except discord.NotFound as exc:
+            if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+                raise ToolError(words.NOT_A_PERSON) from None
+            raise ToolFailedForNow("Daimon couldn't check membership. Try again.") from exc
         if member.bot:
             raise ToolError(words.NOT_A_PERSON)
 
@@ -143,7 +150,7 @@ async def share_secret_with_impl(
                 )
                 card = share_card(text, words.build_custom_id(tenant, share_id), "Reveal")
             dm = await card_to.create_dm()
-            sent = await dm.send(embed=card[0], view=card[1])
+            sent = await dm.send(view=card)
             return str(dm.id), str(sent.id)
 
         try:

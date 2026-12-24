@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 from daimon.core._models import Base, TenantAccessPolicyRecord
+from daimon.core.stores.access_policy import policy_revision
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.agent_rename import (
     _KEYED_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
@@ -142,11 +143,11 @@ async def test_rename_references_when_skill_exists_under_new_name_in_other_case_
 
     rows = (
         await db_session.execute(
-            text("SELECT agent_name FROM user_skills WHERE tenant_id = :t ORDER BY 1"),
+            text("SELECT agent_name FROM user_skills WHERE tenant_id = :t"),
             {"t": tenant.id},
         )
     ).scalars()
-    assert list(rows) == ["Default", "daimon"], "a case variant of the new name counts as taken"
+    assert sorted(rows) == ["Default", "daimon"], "a case variant of the new name counts as taken"
 
 
 async def test_rename_references_when_user_config_names_agent_then_moves_it(
@@ -213,6 +214,10 @@ async def test_rename_references_when_policy_names_agent_then_moves_rule_unless_
     assert policy is not None, "the policy row stays"
     assert policy[key] == expected, f"{key} after the rename: {policy}"
     assert policy["channel_rules"] == {"c1": {}}, "other policy keys are untouched"
+    moved = expected != rules
+    assert await policy_revision(db_session, tenant_id=tenant.id) == int(moved), (
+        "a rewrite is numbered like every write, so an editor that showed the old names is refused"
+    )
 
 
 @pytest.mark.parametrize(
@@ -254,12 +259,12 @@ async def test_rename_selfhosted_when_agents_exist_then_reports_outcome(
         await db_session.execute(
             text(
                 "SELECT name, spec->>'name', spec->'metadata'->>'daimon_name' FROM selfhosted_agents"
-                " WHERE tenant_id = :t AND archived_at IS NULL ORDER BY 1"
+                " WHERE tenant_id = :t AND archived_at IS NULL"
             ),
             {"t": tenant.id},
         )
     ).tuples()
-    assert [(n, n, n) for n in after] == list(rows), "record, spec and metadata agree on the name"
+    assert [(n, n, n) for n in after] == sorted(rows), "record, spec and metadata agree on the name"
     revisions = (
         await db_session.execute(
             text("SELECT DISTINCT revision FROM selfhosted_agents WHERE tenant_id = :t"),
@@ -279,9 +284,20 @@ _KEPT_NAME_COLUMNS = {
     ("credential_requests", "target"): "a credential's target, not an agent",
     ("session_preparations", "target_fingerprint"): "a hash, not a name",
     ("selfhosted_agent_versions", "name"): "a revision keeps the name it was saved under",
+    (
+        "agent_chat_conversation",
+        "agent_name",
+    ): "its agent is found by its id, the name is the conversation's own label",
+    ("agent_chat_conversation", "agent_revision"): "a digest of the version it runs on, not a name",
     ("turn_origins", "helper_key"): "a helper turn's session key, not a name",
     ("usage_reconcile_progress", "agent_chat_grant"): "an agent-chat session's grant, not a name",
     ("usage_reconcile_progress", "agent_chat_channel"): "a channel id, not a name",
+    # What preparing a workspace for Spaces saw. A rename moves the room pins, whose
+    # trigger then marks a prepared workspace for preparing again.
+    ("spaces", "pinned_agent_name"): "the name a room set was made from",
+    ("space_agents", "agent_name"): "the provider's listing when the workspace was prepared",
+    ("space_move_agents", "agent_name"): "the provider's listing when the workspace was prepared",
+    ("space_status", "default_agent_name"): "the default agent when the workspace was prepared",
 }
 # Moved outside the column lists: by `rename_selfhosted_agent` and by hand.
 _OTHER_RENAMED = {("selfhosted_agents", "name"), ("user_config", "agent_name")}

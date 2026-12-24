@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import ops_events
@@ -33,7 +34,9 @@ from daimon.core.turn.outcomes import TurnObservation, drain_outcomes
 from daimon.core.turn.state import ContentBlock, ToolUseBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 NOW = datetime(2026, 11, 22, 12, 0, tzinfo=UTC)
 
@@ -274,6 +277,150 @@ async def test_an_event_that_cannot_be_written_is_swallowed(
     monkeypatch.setattr(ops_events, "record_ops_events", broken)
     report_ops_event(async_sessionmaker(db_engine), _event(tenant.id, reason="upstream"))
     await asyncio.wait_for(drain_ops_events(), timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_calls", "expected_rows", "expected_log"),
+    [
+        ("flush-once", ["flush", "rollback", "flush", "commit"], 1, None),
+        ("flush-twice", ["flush", "rollback", "flush", "rollback"], 0, "ops.event_unrecorded"),
+        ("rollback", ["flush", "rollback"], 0, "ops.event_unrecorded"),
+        ("commit", ["flush", "commit"], 1, "ops.event_commit_uncertain"),
+        ("commit-runtime", ["flush", "commit"], 1, "ops.event_commit_uncertain"),
+    ],
+)
+async def test_ops_event_retries_only_after_a_proven_rollback(
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    failure: str,
+    expected_calls: list[str],
+    expected_rows: int,
+    expected_log: str | None,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    calls: list[str] = []
+
+    def lost_reply() -> DBAPIError:
+        return DBAPIError(None, None, OSError("PRIVATE ERROR DETAIL"))
+
+    class FaultySession(AsyncSession):
+        async def flush(self, objects=None) -> None:
+            calls.append("flush")
+            await super().flush(objects)
+            if failure == "flush-twice" or (
+                failure in {"flush-once", "rollback"} and calls.count("flush") == 1
+            ):
+                raise lost_reply()
+
+        async def rollback(self) -> None:
+            calls.append("rollback")
+            await super().rollback()
+            if failure == "rollback":
+                raise lost_reply()
+
+        async def commit(self) -> None:
+            calls.append("commit")
+            await super().commit()
+            if failure == "commit":
+                raise lost_reply()
+            if failure == "commit-runtime":
+                raise RuntimeError("PRIVATE ERROR DETAIL")
+
+    sessions = async_sessionmaker(db_engine, class_=FaultySession, autobegin=False)
+    with capture_logs() as logs:
+        report_ops_event(sessions, _event(tenant.id), logged=False)
+        await drain_ops_events()
+
+    assert calls == expected_calls
+    assert [entry["event"] for entry in logs if entry["event"].startswith("ops.")] == (
+        [expected_log] if expected_log else []
+    )
+    assert "PRIVATE ERROR DETAIL" not in repr(logs)
+    fingerprint = record_of(_event(tenant.id), at=NOW).fingerprint
+    rows = await store.list_issue_events(
+        db_session, tenant_id=tenant.id, fingerprint=fingerprint, before=None, limit=10
+    )
+    assert len(rows) == expected_rows
+
+
+@pytest.mark.parametrize(
+    ("external_cancel", "error_class"),
+    [(True, "CancelledError"), (False, "TimeoutError")],
+    ids=["cancel", "write-timeout"],
+)
+async def test_commit_interruption_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, external_cancel: bool, error_class: str
+) -> None:
+    writer: asyncio.Task[object] | None = None
+    commits = 0
+
+    class InterruptedSession(AsyncSession):
+        async def commit(self) -> None:
+            nonlocal commits, writer
+            commits += 1
+            writer = asyncio.current_task()
+            assert writer is not None
+            loop = asyncio.get_running_loop()
+            checkpoint = asyncio.Event()
+            if external_cancel:
+                loop.call_soon(writer.cancel)
+            loop.call_soon(checkpoint.set)
+            await checkpoint.wait()
+
+    append = AsyncMock()
+    monkeypatch.setattr(ops_events, "record_ops_events", append)
+    if not external_cancel:
+        # With no database I/O the first loop yield is inside commit.
+        monkeypatch.setattr(ops_events, "_WRITE_TIMEOUT_S", 0.0)
+    sessions = async_sessionmaker(class_=InterruptedSession, autobegin=False)
+    with capture_logs() as logs:
+        report_ops_event(sessions, _event(uuid.uuid4()), logged=False)
+        await drain_ops_events()
+
+    append.assert_awaited_once()
+    assert commits == 1
+    assert writer is not None and writer.cancelled() is external_cancel
+    assert [
+        (entry["event"], entry["error_class"])
+        for entry in logs
+        if entry["event"].startswith("ops.")
+    ] == [("ops.event_commit_uncertain", error_class)]
+
+
+async def test_full_queue_coalesces_repeats_and_shutdown_drains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ops_events, "_MAX_PENDING", 1)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    written: list[tuple[str | None, int]] = []
+
+    async def write(_sessions, _tenant_id, window) -> None:
+        entered.set()
+        await finish.wait()
+        written.append((window.event.reason, window.count))
+
+    monkeypatch.setattr(ops_events, "_write", write)
+    sessions = async_sessionmaker()
+    tenant_id = uuid.uuid4()
+    with capture_logs() as logs:
+        report_ops_event(sessions, _event(tenant_id), logged=False)
+        report_ops_event(sessions, _event(tenant_id), logged=False)
+        report_ops_event(sessions, _event(tenant_id, reason="upstream"), logged=False)
+        assert [entry["event"] for entry in logs] == ["ops.event_queue_full"]
+
+    drain = asyncio.create_task(drain_ops_events())
+    try:
+        await entered.wait()
+        assert not drain.done()
+        assert written == []
+    finally:
+        finish.set()
+        await drain
+
+    assert written == [("timeout", 2)]
+    assert not ops_events._OPEN
+    assert not ops_events._PENDING
 
 
 async def test_retention_removes_old_events_and_only_orphaned_states(

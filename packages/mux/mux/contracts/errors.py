@@ -178,10 +178,11 @@ class ProviderError(MuxError):
 
 
 _TOKENS = re.compile(
-    r"\0+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+"
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]+"
     r"|AIza[A-Za-z0-9_-]{20,}|Bearer\s+[^\s\"']+",
     re.IGNORECASE,
 )
+_URL = re.compile(r"https?://[^\s\"']+")
 # A quoted span in a provider's message usually echoes a request value. An escaped
 # quote stays inside its span; an unclosed quote masks to the end. A single quote
 # opens a span only after a non-word character, so an apostrophe never does.
@@ -233,9 +234,16 @@ def redact_native_text(
             while start >= 0:
                 masked[start : start + size] = [True] * size
                 start = value.find(part, start + 1)
+    # Look for tokens and URLs in the text as it came: a known secret that starts like
+    # another token would otherwise hide only the start they share.
+    for match in _TOKENS.finditer(value):
+        masked[match.start() : match.end()] = [True] * len(match[0])
+    for match in _URL.finditer(value):
+        if any(masked[match.start() : match.end()]):
+            masked[match.start() : match.end()] = [True] * len(match[0])
     value = "".join("\0" if hidden else char for char, hidden in zip(value, masked, strict=True))
-    value = _TOKENS.sub("[redacted]", value)
-    value = re.sub(r"https?://[^\s\"']+", "[redacted URL]", value)
+    value = re.sub(r"\0+", "[redacted]", value)
+    value = _URL.sub("[redacted URL]", value)
     if values:
         value = _mask_quoted(value)
     if identifier and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,128}", value) is None:

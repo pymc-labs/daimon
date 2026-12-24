@@ -40,9 +40,11 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.lead_intake import (
     IntakeBusy,
     IntakeConfig,
@@ -99,6 +101,7 @@ from daimon.core.workflows import step_tools
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field, WithJsonSchema
+from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger()
 
@@ -142,7 +145,12 @@ class McpNativeLeadPermissions:
                         try:
                             await thread.fetch_member(self.member.id)
                             joined = True
-                        except discord.NotFound:
+                        except discord.HTTPException as exc:
+                            if exc.status == 403 or (exc.status == 404 and exc.code == 10003):
+                                raise
+                            outcome = classify_discord_member_404(exc.status, {"code": exc.code})
+                            if outcome != "not_member":
+                                raise ToolFailedForNow("membership_unavailable") from exc
                             joined = False
                     return joined
 
@@ -153,6 +161,8 @@ class McpNativeLeadPermissions:
                         self.client, channel, self.member, str(self.member.id), in_thread=in_thread
                     )
                     thread_view = None
+                except FailedForNow:
+                    raise
                 except ToolError as exc:
                     thread_view = str(exc)
                 return NativeChannel(
@@ -174,6 +184,8 @@ class McpNativeLeadPermissions:
                     send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
                     create_thread_refusal=None,
                 )
+        except FailedForNow:
+            raise
         except (discord.Forbidden, discord.NotFound, ToolError, ValueError):
             return None
         if not isinstance(channel, discord.abc.GuildChannel):
@@ -278,6 +290,8 @@ class IntakeSession:
             for record in records:
                 try:
                     await check(read_target(record))
+                except FailedForNow:
+                    raise
                 except (LeadReadDenied, ToolError):
                     continue
                 shown.append(record)
@@ -381,7 +395,7 @@ async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
 async def _end_step(
     runtime: McpRuntime,
     auth: AuthIdentity,
-    step: UUID,
+    step: UUID | WorkflowStep,
     *,
     decided: str | None = None,
     failed: str | None = None,
@@ -389,6 +403,10 @@ async def _end_step(
     """End a decide step in fixed words: complete with the decision, or fail."""
     try:
         async with runtime.session_factory.begin() as s:
+            if isinstance(step, WorkflowStep):
+                # A refusal from an old call must not fail the reattached attempt.
+                await step.claim.check(s, lock=True)
+                step = step.attempt_id
             g = await step_tools.grant(
                 s, attempt_id=step, account_id=auth.account_id, tenant_id=auth.tenant_id,
                 lock=True,
@@ -456,7 +474,32 @@ async def service(
         or auth.agent_id is not None
     ):
         raise ToolError("lead_intake_requires_authenticated_discord_chat")
-    store = IntakeStore(runtime.session_factory, runtime.fernet, auth.tenant_id)
+
+    async def holds(transaction: AsyncSession | None = None) -> None:
+        """Keep the first admission for the entire call, including its decision."""
+        if auth.workflow_run_id is None:
+            return
+        if step is None or auth.execution_id is None:
+            raise PermissionError(WORKFLOW_REFUSED)
+        # Recheck the live lane, workflow, owner and feature before the claim.
+        await admit_workflow_step(
+            runtime.session_factory,
+            runtime.settings,
+            config,
+            tenant_id=auth.tenant_id,
+            account_id=auth.account_id,
+            run_id=auth.workflow_run_id,
+            execution_id=auth.execution_id,
+            attempt_id=step.attempt_id,
+        )
+        await step.claim.require(runtime.session_factory, transaction)
+
+    store = IntakeStore(
+        runtime.session_factory,
+        runtime.fernet,
+        auth.tenant_id,
+        before_decision=holds if auth.workflow_run_id is not None else None,
+    )
     try:
         config, credentials = await store.configuration()
     except ValueError as exc:
@@ -477,6 +520,8 @@ async def service(
         if resolver is None:
             raise ToolFailedForNow("membership_unavailable")
         facts = await resolver.resolve(auth.tenant_id, config.guild_id, user_id, require_fresh=True)
+        if facts.is_member is None:
+            raise ToolFailedForNow("membership_unavailable")
         active = False
         row = None
         step: WorkflowStep | None = None
@@ -653,7 +698,11 @@ async def service(
                     live.policy,
                     subject=Subject(),
                     action=Action.READ_CHANNEL,
-                    place=Place(channel_id=str(source.id), parent_channel_id=parent_id),
+                    place=Place(
+                        channel_id=str(source.id),
+                        parent_channel_id=parent_id,
+                        public_thread=is_public_thread(source),
+                    ),
                     origin_channel_ids=frozenset(
                         value
                         for origin in live.origins
@@ -710,6 +759,7 @@ async def service(
     )
     # The step the admission above admitted, when a workflow's step calls.
     step = admitted[0] if admitted else None
+
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         refresh = None
         if credentials.get("gmail_refresh_token"):
@@ -724,6 +774,7 @@ async def service(
             hubspot_token=credentials["hubspot_access_token"],
             discord_token=token,
             gmail_refresh_credentials=refresh,
+            gmail_holds=holds,
         )
         provenance = _provenance(auth)
         yield IntakeSession(
@@ -948,15 +999,17 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 own = await _step_mail(intake, mail)
                 if own is None:
                     raise ToolError(DECIDED_ALREADY)
-                assert step is not None and mail, "admission named the step and its mail"
+                assert step is not None and mail and intake.step is not None
                 try:
                     found = await intake.service.read_source(own)
+                except FailedForNow:
+                    raise
                 except ToolError as refused:
-                    # Refused, or a check that failed for now: either way no mail was read,
-                    # so the step ends; only a rule's refusal asks for an admin.
+                    # No mail was read, so the step ends; only a rule's refusal asks for an
+                    # admin. A check that failed for now leaves the step open, above.
                     passing = passing_failure(refused) or str(refused) in _READ_PASSING
                     why = COULD_NOT_READ if passing else REFUSED_NOW
-                    await _end_step(runtime, auth, step, failed=why)
+                    await _end_step(runtime, auth, intake.step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
                 except Exception as exc:
                     # The step ends here: with no mail read, no decision may be made.
@@ -975,8 +1028,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                         if access
                         else NOT_DECIDED
                     )
-                    await _end_step(runtime, auth, step, failed=why)
+                    await _end_step(runtime, auth, intake.step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
+                # A raw response can arrive after this call lost its claim.
+                await intake.step.claim.require(runtime.session_factory)
                 return found.model_copy(update={"read": _read_receipt(runtime, step, mail)})
             if not message_id:
                 raise ToolError(
@@ -1019,7 +1074,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 # ends the step as failed, in fixed words.
                 record = await intake.service.store.decided(mail)
                 if record is None or not await intake.visible([record]):
-                    await _end_step(runtime, auth, step, failed=CANNOT_DECIDE)
+                    await _end_step(runtime, auth, intake.step, failed=CANNOT_DECIDE)
                     raise ToolError(f"{CANNOT_DECIDE} The step has ended.")
             else:
                 if not _read_it(runtime, read, step, mail):
@@ -1045,11 +1100,11 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                         if exc.access
                         else NOT_DECIDED
                     )
-                    await _end_step(runtime, auth, step, failed=why)
+                    await _end_step(runtime, auth, intake.step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
             result = submit_result(record, decided, capture=config.mode == "capture")
             # The step's end is the decision, in fixed words: never the agent's own text.
-            await _end_step(runtime, auth, step, decided=decision_words(record))
+            await _end_step(runtime, auth, intake.step, decided=decision_words(record))
             return result
 
     @mcp.tool(tags={"discord"})

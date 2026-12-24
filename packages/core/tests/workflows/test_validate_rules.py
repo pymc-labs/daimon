@@ -49,6 +49,20 @@ def _codes(spec: dict[str, Any]) -> set[str]:
     return {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]}
 
 
+_LATE_NO: dict[str, JsonValue] = {"after": "5d", "route": "no"}
+
+
+def _ask_each(**ask: JsonValue) -> dict[str, JsonValue]:
+    """A For each asking each item's person, 50 at once."""
+    do: dict[str, JsonValue] = {
+        "kind": "approval",
+        "approvers": ["${{ item.person }}"],
+        "show": "Sign off on ${{ item.name }}?",
+        **ask,
+    }
+    return {"kind": "for_each", "items": "${{ [] }}", "do": do, "concurrency": 50, "next": "done"}
+
+
 def _set(expression: str) -> dict[str, JsonValue]:
     return {"nodes.a.set.x": expression}
 
@@ -88,6 +102,11 @@ def _ask(**changes: JsonValue) -> dict[str, JsonValue]:
 
 def _finish(deliver: dict[str, Any]) -> dict[str, JsonValue]:
     return {"nodes.done": {"kind": "finish", "deliver": {"to": "run_as", **deliver}}}
+
+
+def _asked(post: dict[str, Any], **ask: JsonValue) -> dict[str, JsonValue]:
+    """A For each asks each item's person by DM, then a Finish posts with `post`."""
+    return {"nodes.a": _ask_each(**ask), **_finish(post)}
 
 
 def _after(node: dict[str, JsonValue], expression: str) -> dict[str, JsonValue]:
@@ -304,6 +323,86 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"error:for_each_output", "error:for_each_budget"},
     ),
     (
+        "M64 an approval per item, many at once",
+        {"nodes.a": _ask_each()},
+        set(),
+    ),
+    (
+        "M64 a choice per item lists its options and may time out to one",
+        {"nodes.a": _ask_each(answer="choice", options=["yes", "no"], timeout=_LATE_NO)},
+        set(),
+    ),
+    (
+        "M64 an item has no steps to route to, bind or reply to",
+        {"nodes.a": _ask_each(routes={"approve": "done"}, binds="done", otherwise="done")},
+        {"error:item_routes", "error:item_binds"},
+    ),
+    (
+        "M64 an item's choice needs two options and a timeout one of them",
+        {"nodes.a": _ask_each(answer="choice", options=["yes"], timeout=_LATE_NO)},
+        {"error:approval_routes", "error:unknown_route"},
+    ),
+    (
+        "M64 an item's options are not named like the answers the engine gives",
+        {"nodes.a": _ask_each(answer="choice", options=["reject", "later"])},
+        {"error:approval_options"},
+    ),
+    (
+        "a workflow waiver's reason is at most 300",
+        {"untrusted_waiver": "x" * 301},
+        {"error:waiver_too_long"},
+    ),
+    (
+        "a step waiver's reason is at most 300",
+        {"nodes.a": {**_AGENT, "untrusted_waiver": "x" * 301, "next": "done"}},
+        {"error:waiver_too_long"},
+    ),
+    (
+        "M64 options belong to an item's choice",
+        {"nodes.a": _ask_each(options=["yes", "no"])},
+        {"error:approval_options"},
+    ),
+    (
+        "M64 a step's choice routes instead of listing options",
+        {
+            "nodes.a": {
+                "kind": "approval",
+                "approvers": ["owner"],
+                "allow_self_approval": True,
+                "answer": "choice",
+                "routes": {"yes": "done", "no": "done"},
+                "options": ["yes", "no"],
+            }
+        },
+        {"error:approval_options"},
+    ),
+    (
+        "M64 an agent per item runs at most 10 at once",
+        {
+            "nodes.a": {
+                "kind": "for_each",
+                "items": "${{ [1] }}",
+                "do": {"kind": "agent", "agent": "w", "instructions": "x", "output": {}},
+                "concurrency": 11,
+                "next": "done",
+            }
+        },
+        {"error:schema"},
+    ),
+    (
+        "M64 a workflow per item runs at most 10 at once: each queues a run",
+        {
+            "nodes.a": {
+                "kind": "for_each",
+                "items": "${{ [1] }}",
+                "do": {"kind": "workflow", "workflow": "00000000-0000-0000-0000-000000000001"},
+                "concurrency": 11,
+                "next": "done",
+            }
+        },
+        {"error:schema"},
+    ),
+    (
         "M65 retry on a step that never retries",
         {"nodes.a.retry": {"attempts": 3}},
         {"warning:retry_ignored"},
@@ -325,6 +424,7 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         set(),
     ),
     ("M66 a person that is no id", _ask(approvers=["person:abc"]), {"error:bad_person"}),
+    ("M66 a person by chat user id", _ask(approvers=["person:slack:U0123ABC"]), set()),
     (
         "M66 the starter when only machines start runs",
         {**_ask(approvers=["triggered_by"]), "triggers": [{"id": "w", "kind": "webhook"}]},
@@ -532,9 +632,14 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"error:unknown_ref"},
     ),
     (
-        "M74 an Action on a Daimon built-in",
+        "M74 an Action on an unlisted Daimon tool",
         {"nodes.a": {"kind": "action", "tool": "daimon-mcp/memory_write", "next": "done"}},
-        {"error:builtin_tool"},
+        {"error:unknown_tool"},
+    ),
+    (
+        "an Action on a listed Daimon tool",
+        {"nodes.a": {"kind": "action", "tool": "daimon-mcp/read_window", "next": "done"}},
+        set(),
     ),
     (
         "M78 a question on a schedule-only workflow goes to the owner",
@@ -577,6 +682,29 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         "M73 a for_each agent with a waiver is exempt",
         {"nodes": _FEED_EACH, "start": "a"},
         set(),
+    ),
+    ("a sealed workflow is private", {"sealed": True, "visibility": "private"}, set()),
+    ("a sealed workflow is never shared", {"sealed": True}, {"error:sealed_shared"}),
+    (
+        "a sealed workflow has no label",
+        {"sealed": True, "visibility": "private", "label": "${{ inputs.q }}"},
+        {"error:sealed_label"},
+    ),
+    (
+        "a sealed workflow is never called",
+        {"sealed": True, "visibility": "private", "triggers": [{"id": "c", "kind": "call"}]},
+        {"error:sealed_call"},
+    ),
+    (
+        "a sealed workflow keeps runs its own time",
+        {"sealed": True, "visibility": "private", "retention_days": 7},
+        set(),
+    ),
+    ("only a sealed one does", {"retention_days": 7}, {"error:retention_unsealed"}),
+    (
+        "a sealed workflow saves no state",
+        {"sealed": True, "visibility": "private", "nodes.done.state": {"k": "1"}},
+        {"error:sealed_state"},
     ),
 ]
 
@@ -722,6 +850,9 @@ def _parent(
     return _with({"start": "call", "nodes": {"call": call, "t": after, "done": {"kind": "finish"}}})
 
 
+_SEALED: dict[str, JsonValue] = {"sealed": True, "visibility": "private"}
+
+
 @pytest.mark.parametrize(
     ("spec", "kids", "expected"),
     [
@@ -750,6 +881,8 @@ def _parent(
             {"warning:child_concurrency"},
         ),
         (_parent({"n": "a"}), {_KID: _child(_ME)}, {"error:call_cycle"}),
+        (_parent({"n": "a"}) | _SEALED, {_KID: _child()}, set[str]()),
+        (_parent({"n": "a"}), {_KID: _child() | _SEALED}, {"error:sealed_call"}),
         (
             _parent({"n": "a"}),
             {
@@ -771,6 +904,8 @@ def _parent(
         "open output",
         "concurrency",
         "cycle",
+        "sealed caller",
+        "sealed child",
         "too deep",
     ],
 )
@@ -841,6 +976,8 @@ def test_the_mirrored_defaults_match_the_runtime() -> None:
     assert validate._MAX_CHAIN_DEPTH == runs.MAX_CHAIN_DEPTH, "the call depth"  # pyright: ignore[reportPrivateUsage]
 
 
+_INBOX = {"warning:approver_inbox_only"}
+_NAMED = {"to": "person:${{ inputs.q }}", "also": ["${{ inputs.q }}"]}
 _FORM: JsonValue = {f"f{i}": {"type": "string"} for i in range(6)}
 
 
@@ -865,6 +1002,17 @@ _FORM: JsonValue = {f"f{i}": {"type": "string"} for i in range(6)}
         (_finish({"mention": ["${{ inputs.q }}"]}), None, {"error:unlisted_target"}),
         (_finish({"to": "${{ inputs.q }}"}), None, {"warning:unlisted_target"}),
         (_finish({"also": ["${{ inputs.q }}"]}), None, {"warning:unlisted_target"}),
+        (_finish({"to": "person:${{ inputs.q }}"}), None, {"warning:unlisted_target"}),
+        (_asked({"to": "person:${{ inputs.q }}", "also": ["${{ inputs.q }}"]}), None, set[str]()),
+        (_asked({"to": "${{ inputs.q }}"}), None, {"warning:unlisted_target"}),
+        # Only people the runtime DMs count as asked; the inbox and thread answers do not.
+        (_asked(_NAMED, approvers=["admins"]), None, _INBOX | {"warning:unlisted_target"}),
+        (_asked(_NAMED, approvers=["role:ops"]), None, _INBOX | {"warning:unlisted_target"}),
+        (_asked(_NAMED, deliver="inbox"), None, {"warning:unlisted_target"}),
+        (_asked(_NAMED, deliver="thread", channel="home"), None, {"warning:unlisted_target"}),
+        (_asked(_NAMED, approvers=["admins", "${{ item.person }}"]), None, _INBOX),
+        (_asked(_NAMED, approvers=["editors"]), None, set[str]()),
+        (_asked(_NAMED, approvers=None), None, {"warning:owner_only_approval"}),
         (_finish({"files": ["${{ inputs.q }}"] * 11}), None, {"warning:too_many_files"}),
     ],
 )
@@ -873,3 +1021,31 @@ def test_l8_platform_limits_and_templated_targets(
 ) -> None:
     result = validate_document(_with(changes), None, platform=platform)
     assert {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]} == expected
+
+
+def test_a_seal_needs_an_admins_grant() -> None:
+    spec = _with({"sealed": True, "visibility": "private"})
+    assert [g.kind for g in validate_document(spec, None).grants] == ["sealed"]
+
+
+def test_an_own_write_after_an_own_read_breaks_the_rule_of_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import MappingProxyType
+
+    from daimon.core import tool_safety
+    from daimon.core.workflows import validate
+
+    tools = MappingProxyType({"read_window": "read", "note_write": "write"})
+    for module in (validate, tool_safety):
+        monkeypatch.setattr(module, "ACTION_STEP_TOOLS", tools)
+    read: dict[str, JsonValue] = {"kind": "action", "tool": "daimon-mcp/read_window", "next": "w"}
+    write: dict[str, JsonValue] = {
+        "kind": "action",
+        "tool": "daimon-mcp/note_write",
+        "args": {"text": "${{ steps.a.output }}"},
+        "next": "done",
+    }
+    schedule: JsonValue = {"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}
+    nodes: JsonValue = {"a": read, "w": write, "done": {"kind": "finish"}}
+    assert _codes(_with({"triggers": [schedule], "nodes": nodes})) == {"error:rule_of_two"}

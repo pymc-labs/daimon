@@ -158,6 +158,26 @@ async def release_now(
     return True
 
 
+async def release_ended(
+    store: StateStore,
+    slot: Slot,
+    *,
+    generation: int,
+    tenant_id: uuid.UUID,
+    now: datetime,
+    openai_project: str | None = None,
+) -> bool:
+    """Release `slot` of a thread that never runs again (an archived agent chat), shared
+    or not, if still at `generation`. No Managed Agents session lives there to restart."""
+    current = await store.get_binding(slot, include_released=True)
+    if current is None or is_released(current) or current.generation != generation:
+        return False
+    if not await _write_release(store, slot, current, now):
+        return False
+    await _drop_keys(tenant_id, current, openai_project)
+    return True
+
+
 async def _drop_keys(
     tenant_id: uuid.UUID, released: ProviderBinding, openai_project: str | None
 ) -> None:

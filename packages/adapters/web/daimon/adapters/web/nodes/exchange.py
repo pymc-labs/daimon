@@ -59,7 +59,7 @@ def node_exchange_of(runtime: WebRuntime) -> NodeExchange:
     return NodeExchange(
         sessionmaker=runtime.sessionmaker,
         fernet=runtime.fernet,
-        identity_key=runtime.identity_key,
+        identity_signer=runtime.identity_signer,
         held=runtime.exchange_held,
         now=runtime.now,
     )
@@ -84,7 +84,7 @@ async def node_token(
     client: ExchangeClient,
 ) -> str:
     """The person's access token at `server`, exchanged when missing or nearly spent."""
-    if runtime.identity_key is None:
+    if runtime.identity_signer is None:
         raise NodeAccessError("unconfigured")
     async with runtime.sessionmaker() as db:
         asker = await asker_of_person(db, person)

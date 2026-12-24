@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import ExitStack
+from itertools import product
+from pathlib import Path
 from typing import Any, cast
 
+import click
 import httpx
 import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsVault
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
+from click.testing import Result
 from daimon.adapters.cli import main as main_mod
+from daimon.adapters.cli.commands import mcp_registration
 from daimon.adapters.cli.commands.mcp import (
     mcp_sweep_credentials,
     mcp_url,
@@ -26,10 +35,20 @@ from daimon.core.config import (
     AnthropicSettings,
     CLISettings,
     DatabaseSettings,
+    DoorServer,
+    McpIdentitySettings,
     McpSettings,
     Settings,
+    load_settings,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
+from daimon.core.door_registration import (
+    eligible_door_registrations,
+    erasure_destination,
+    erasure_receivers,
+    personal_registrations,
+    registration_digest,
+)
 from daimon.core.errors import ConfigError
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.shared_helpers import cred_wire as _cred_wire
@@ -634,7 +653,8 @@ def test_mcp_sweep_credentials_via_runner_dry_run(
     import contextlib
 
     @contextlib.asynccontextmanager
-    async def _fake_build_runtime(settings: Settings) -> AsyncIterator[CliRuntime]:  # type: ignore[override]
+    async def _fake_build_runtime(settings: Settings, *, role: str) -> AsyncIterator[CliRuntime]:  # type: ignore[override]
+        assert role == "migrate"
         rt = _make_sweep_rt(handler=handler)
         yield rt
 
@@ -666,3 +686,1452 @@ def test_identity_keygen_prints_a_key_its_public_half_matches(
     assert shown.exit_code == 0, shown.stdout
     assert shown.stdout.splitlines()[0] == jwk_line, "the stored key's public half matches"
     assert seed not in shown.stdout, "the public key command never prints the private key"
+
+
+_REVIEWED_TOOLS = (
+    ("find_record", "read"),
+    ("change_record", "write"),
+    ("remove_record", "needs_a_person"),
+)
+_REVIEWED_WARNINGS = ("remove_record",)
+_PUBLIC_MCP = "https://gateway.example/mcp"
+_RECEIVER_MCP = "https://records.example/mcp"
+_OFFLINE_LIMIT = (
+    "The server was not contacted. A live check is still required before installation.\n"
+    "This check does not verify service keys, saved connections, agent or Space access, "
+    "tool policies, approval or delivery.\n"
+    "Signed-read placement requires Discord. The receiver must serve the exact workspace. "
+    "No access was enabled.\n"
+)
+_OTHER_RECEIVERS = "Other receivers may already have unavailable permissions or destinations.\n"
+_FILE_ERROR = "Could not read the reviewed tool file. Check the path and its UTF-8 JSON."
+_FILE_SHAPE = (
+    "Give a reviewed JSON file with tools, cannot_undo and optional cards, from_apps and titles."
+)
+_TOOLS_ERROR = "Invalid tools. List each tool once with read, write, needs_a_person or file_edit."
+_WARNINGS_ERROR = "Invalid cannot_undo. List each irreversible write once."
+_STDIN_ERROR = "Give the deployment choices as one JSON object on standard input."
+_DEPLOYMENT_SHAPE = (
+    "Invalid deployment choices. Check the required fields and remove unsupported fields."
+)
+_DEPLOYMENT_MEMBERS = "Give one workspace and at least one distinct, nonblank agent name."
+_DEPLOYMENT_RECEIVER = (
+    "Give a valid receiver name, HTTPS address, issuer and public certificate if needed."
+)
+_PERMISSION_TYPE = "Use true or false for erasure, personal_claims and private_answers."
+_SETTINGS_ERROR = "Could not load deployment settings. Check the configuration. Values are hidden."
+_INCOMPLETE = (
+    "Could not complete the registration check. Check the configuration. Values are hidden."
+)
+_NO_REVIEWED_READ = "The reviewed file has no read tools. Check the declaration."
+_NAME_IN_USE = "That name is already in use. Choose a new receiver name."
+_ORDINARY_SERVER = "That name is an ordinary server. Choose a signed receiver."
+_NO_RECEIVER = "No signed receiver has that name. Check the deployment and server name."
+_TRUSTED = "Remove this receiver from trusted annotations before continuing."
+_PUBLIC_ADDRESS = "Set a public MCP address without credentials, a query or a fragment."
+_NO_SIGNED_READS = (
+    "This receiver is unavailable for signed reads. Check its agents, read tools and channel scope."
+)
+_ADDRESS = "The receiver address conflicts with another connection or cannot be proved distinct. Choose a new address."
+_PERMISSION = "An enabled receiver permission has no usable destination. Check the registration."
+_PRESERVATION = (
+    "This entry would disrupt an existing receiver or its permissions. Choose a different address."
+)
+_LEGACY_NOTICE = "Some old settings were ignored. Review the original server list.\n"
+_WARNING_NOTICE = "Some settings produced warnings. Review the deployment configuration.\n"
+
+
+def _reviewed_document(
+    tools: tuple[tuple[str, str], ...] = _REVIEWED_TOOLS,
+    warnings: tuple[str, ...] = _REVIEWED_WARNINGS,
+) -> dict[str, Any]:
+    return {"tools": [list(pair) for pair in tools], "cannot_undo": list(warnings)}
+
+
+def _configured_receiver(
+    choices: dict[str, Any],
+    *,
+    reviewed: dict[str, Any] | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    door = _reviewed_document() if reviewed is None else reviewed
+    return {
+        **choices,
+        "auth": "signed",
+        "audience": choices["name"],
+        "channel_scoped": False,
+        "door": {**door, **choices.get("door", {})},
+        **overrides,
+    }
+
+
+def _ordinary_receiver(**overrides: Any) -> dict[str, Any]:
+    return {
+        "name": "archive",
+        "url": "https://archive.example/mcp",
+        "issuer": "example-issuer",
+        "audience": "example-audience",
+        **overrides,
+    }
+
+
+@pytest.fixture
+def registration_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    monkeypatch.chdir(tmp_path)
+    for name in tuple(os.environ):
+        if name.upper().startswith("DAIMON_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h/d")
+    monkeypatch.setenv("DAIMON_MCP__PUBLIC_URL", _PUBLIC_MCP)
+    return {
+        "name": "records",
+        "url": _RECEIVER_MCP,
+        "issuer": "example-issuer",
+        "workspaces": ["discord:19"],
+        "agents": [uuid.uuid4().hex],
+    }
+
+
+@pytest.fixture
+def reviewed_file(tmp_path: Path) -> Path:
+    reviewed = tmp_path / "withheld-reviewed.json"
+    reviewed.write_text(
+        json.dumps(
+            _reviewed_document(), sort_keys=True, ensure_ascii=False, allow_nan=False, indent=2
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return reviewed
+
+
+def _configure_receivers(monkeypatch: pytest.MonkeyPatch, *servers: dict[str, Any]) -> None:
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps(servers))
+
+
+def _invoke_registration(
+    runner: CliRunner,
+    command: str,
+    reviewed_file: Path,
+    choices: dict[str, Any],
+    *,
+    name: str = "records",
+    stdin: str | bytes | None = None,
+) -> Result:
+    if command == "identity-entry":
+        return runner.invoke(
+            main_mod.app,
+            ["mcp", command, str(reviewed_file)],
+            input=json.dumps(choices) if stdin is None else stdin,
+        )
+    return runner.invoke(main_mod.app, ["mcp", command, name, str(reviewed_file)], input=stdin)
+
+
+def _assert_registration_refusal(result: Result, code: int, message: str) -> None:
+    assert result.exit_code == code, click.unstyle(result.stderr)
+    assert click.unstyle(result.stderr) == message + "\n"
+    assert result.stdout == "", "a refusal must not print an entry or report"
+
+
+def _expected_check(declaration: dict[str, Any], count: str = "3 tools") -> str:
+    digest = registration_digest(DoorServer.model_validate(declaration))
+    return (
+        f"Checked {count} against the reviewed file. "
+        "All names, kinds, order, warnings, cards, app uses and titles match.\n"
+        f"Registration digest: {digest}\n" + _OTHER_RECEIVERS + _OFFLINE_LIMIT
+    )
+
+
+def _expected_differences(
+    *,
+    missing: str = "[]",
+    extra: str = "[]",
+    kinds: str = "[]",
+    warnings: str = "[]",
+    cards: str = "[]",
+    app_uses: str = "[]",
+    titles: str = "[]",
+    order: str = "no",
+) -> str:
+    return (
+        "The configured tools differ from the reviewed file.\n"
+        f"Missing from settings: {missing}\n"
+        f"Only in settings: {extra}\n"
+        f"Changed kinds: {kinds}\n"
+        f"Changed warnings: {warnings}\n"
+        f"Changed cards: {cards}\n"
+        f"Changed app uses: {app_uses}\n"
+        f"Changed titles: {titles}\n"
+        f"Tool order changed: {order}\n"
+        "Review the differences and run this check again. Nothing was changed.\n" + _OFFLINE_LIMIT
+    )
+
+
+def test_the_app_uses_of_a_reviewed_file_are_printed_and_compared(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+) -> None:
+    uses = {"change_record": "everyday", "remove_record": "chat_only", "edit_file": "file"}
+    tools = (*_REVIEWED_TOOLS, ("edit_file", "file_edit"))
+    reviewed = _reviewed_document(tools) | {"from_apps": uses}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    _configure_receivers(monkeypatch, _ordinary_receiver())
+    given = json.dumps(registration_env).encode()
+    printed = _invoke_registration(
+        runner, "identity-entry", reviewed_file, registration_env, stdin=given
+    )
+    assert printed.exit_code == 0, printed.stderr
+    entry = json.loads(printed.stdout)
+    assert entry["door"]["from_apps"] == uses
+    assert "1 edits a file you allow for 30 minutes." in printed.stderr
+
+    entry["door"]["from_apps"] = uses | {"change_record": "sensitive"}
+    _configure_receivers(monkeypatch, entry)
+    compared = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert compared.exit_code == 1
+    assert compared.stdout == _expected_differences(app_uses='["change_record"]')
+
+    del reviewed["from_apps"]["change_record"]
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    refused = _invoke_registration(
+        runner, "identity-entry", reviewed_file, registration_env, stdin=given
+    )
+    assert refused.exit_code == 2
+    assert refused.stderr.startswith("Invalid from_apps.")
+
+
+def test_identity_entry_prints_one_loadable_receiver(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+) -> None:
+    ordinary = _ordinary_receiver()
+    _configure_receivers(monkeypatch, ordinary)
+    original_settings = os.environ["DAIMON_MCP_IDENTITY__SERVERS"]
+    original_file = reviewed_file.read_bytes()
+    deployment_input = reviewed_file.with_name("deployment-input.json")
+    deployment_input.write_text(json.dumps(registration_env), encoding="utf-8")
+    original_input = deployment_input.read_bytes()
+
+    result = _invoke_registration(
+        runner, "identity-entry", reviewed_file, registration_env, stdin=original_input
+    )
+
+    assert result.exit_code == 0, result.stderr
+    expected = {
+        "name": "records",
+        "url": "https://records.example/mcp",
+        "issuer": "example-issuer",
+        "workspaces": ["discord:19"],
+        "agents": registration_env["agents"],
+        "auth": "signed",
+        "audience": "records",
+        "channel_scoped": False,
+        "door": {
+            "tools": [
+                ["find_record", "read"],
+                ["change_record", "write"],
+                ["remove_record", "needs_a_person"],
+            ],
+            "cannot_undo": ["remove_record"],
+        },
+    }
+    element = json.loads(result.stdout)
+    assert element == expected, "stdout is one exact JSON object with the supplied tool order"
+    assert (
+        result.stdout == json.dumps(expected, sort_keys=True, ensure_ascii=False, indent=2) + "\n"
+    )
+    expected_door = DoorServer.model_validate(expected)
+    identity = McpIdentitySettings.model_validate({"servers": [ordinary, element]})
+    assert identity.doors == (expected_door,)
+    assert [server.name for server in identity.ordinary_servers] == ["archive"]
+    assert os.environ["DAIMON_MCP_IDENTITY__SERVERS"] == original_settings
+    assert deployment_input.read_bytes() == original_input
+    assert reviewed_file.read_bytes() == original_file
+    assert set(reviewed_file.parent.iterdir()) == {reviewed_file, deployment_input}
+    _configure_receivers(monkeypatch, ordinary, element)
+    settings = load_settings(_env_file=None)
+    assert settings.mcp_identity.doors == (expected_door,)
+    assert settings.mcp_identity.ordinary_servers == identity.ordinary_servers
+    (eligible,) = eligible_door_registrations(settings)
+    digest = registration_digest(expected_door)
+    assert eligible.name == "records" and eligible.digest == digest
+    assert result.stderr == (
+        "Checked 3 tools. 1 only reads. 1 makes changes. 1 always needs a person.\n"
+        "1 change cannot be undone.\n"
+        "Account deletion: off. Personal reads: off. Private answer comparison: off.\n"
+        f"Registration digest: {digest}\n"
+        "Nothing was stored. Review this entry before adding it to the server list.\n"
+        + _OTHER_RECEIVERS
+        + _OFFLINE_LIMIT
+    )
+
+
+def test_reviewed_cards_survive_entry_and_comparison(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+) -> None:
+    words = {
+        "question": "Change this record?",
+        "button": "Change",
+        "done": "Record changed.",
+        "private": False,
+        "fields": [["name", "Name"]],
+    }
+    reviewed = _reviewed_document() | {
+        "cards": {"change_record": words},
+        "titles": {"change_record": "Change a record"},
+    }
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    result = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    assert result.exit_code == 0, result.stderr
+    entry = json.loads(result.stdout)
+    assert entry["door"] == reviewed
+    _configure_receivers(monkeypatch, entry)
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert check.exit_code == 0
+    assert check.stdout == _expected_check(entry)
+    words["private"] = True
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert check.exit_code == 1
+    assert check.stdout == _expected_differences(cards='["change_record"]')
+    words["private"] = False
+    reviewed["titles"] = {"change_record": "Edit a record"}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+    assert check.exit_code == 1
+    assert check.stdout == _expected_differences(titles='["change_record"]')
+    reviewed["titles"] = {"change_record": "Change\na record"}
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    _assert_registration_refusal(
+        bad,
+        2,
+        "Invalid titles. Name a listed tool and give it at most "
+        "40 Latin letters, digits and plain punctuation.",
+    )
+    reviewed["titles"] = {"change_record": "Change a record"}
+    words["private"] = "withheld"
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    refusal = (
+        'The card for "change_record" is refused at "private": Input should be a valid boolean.'
+    )
+    bad = _invoke_registration(runner, "identity-entry", reviewed_file, registration_env)
+    _assert_registration_refusal(bad, 2, refusal)
+    words["private"] = False
+    reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+    entry["door"]["cards"]["change_record"]["private"] = "withheld"
+    _configure_receivers(monkeypatch, entry)
+    for command in ("identity-entry", "identity-check-tools"):
+        bad = _invoke_registration(runner, command, reviewed_file, registration_env)
+        _assert_registration_refusal(bad, 2, f"Could not load deployment settings. {refusal}")
+
+
+@pytest.mark.parametrize(
+    ("tools", "warnings", "differences"),
+    [
+        pytest.param(_REVIEWED_TOOLS, _REVIEWED_WARNINGS, None, id="match"),
+        pytest.param(
+            (_REVIEWED_TOOLS[0], _REVIEWED_TOOLS[2]),
+            _REVIEWED_WARNINGS,
+            {"missing": '["change_record"]'},
+            id="missing",
+        ),
+        pytest.param(
+            (*_REVIEWED_TOOLS, ("view_record", "read")),
+            _REVIEWED_WARNINGS,
+            {"extra": '["view_record"]'},
+            id="extra",
+        ),
+        pytest.param(
+            (("find_record", "write"), *_REVIEWED_TOOLS[1:], ("view_record", "read")),
+            _REVIEWED_WARNINGS,
+            {"kinds": '["find_record"]'},
+            id="read-to-write",
+        ),
+        pytest.param(
+            (_REVIEWED_TOOLS[0], ("change_record", "needs_a_person"), _REVIEWED_TOOLS[2]),
+            _REVIEWED_WARNINGS,
+            {"kinds": '["change_record"]'},
+            id="write-to-restricted",
+        ),
+        pytest.param(_REVIEWED_TOOLS, (), {"warnings": '["remove_record"]'}, id="warning-removed"),
+        pytest.param(
+            _REVIEWED_TOOLS,
+            ("remove_record", "change_record"),
+            {"warnings": '["change_record"]'},
+            id="warning-added",
+        ),
+        pytest.param(
+            (_REVIEWED_TOOLS[1], _REVIEWED_TOOLS[0], _REVIEWED_TOOLS[2]),
+            _REVIEWED_WARNINGS,
+            {"order": "yes"},
+            id="reordered",
+        ),
+        pytest.param(
+            _REVIEWED_TOOLS, ("remove_record", "change_record"), None, id="warning-reordered"
+        ),
+    ],
+)
+def test_identity_check_tools_compares_the_named_receiver(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    tools: tuple[tuple[str, str], ...],
+    warnings: tuple[str, ...],
+    differences: dict[str, str] | None,
+) -> None:
+    if differences is not None and differences.get("kinds") == '["find_record"]':
+        reviewed_file.write_text(
+            json.dumps(_reviewed_document((*_REVIEWED_TOOLS, ("view_record", "read")))),
+            encoding="utf-8",
+        )
+    if differences is None and len(warnings) == 2:
+        reviewed_file.write_text(
+            json.dumps(_reviewed_document(warnings=("change_record", "remove_record"))),
+            encoding="utf-8",
+        )
+    target = _configured_receiver(registration_env, reviewed=_reviewed_document(tools, warnings))
+    other = _configured_receiver(
+        {**registration_env, "name": "spare", "url": "https://spare.example/mcp"},
+        reviewed=_reviewed_document((("lookup", "read"),), ()),
+    )
+    _configure_receivers(monkeypatch, _ordinary_receiver(), other, target)
+    result = _invoke_registration(runner, "identity-check-tools", reviewed_file, registration_env)
+
+    if differences is None:
+        assert result.exit_code == 0, result.stderr
+        assert result.stdout == _expected_check(target)
+    else:
+        assert result.exit_code == 1, result.stderr
+        assert result.stdout == _expected_differences(**differences)
+    assert result.stderr == "", "a complete clean comparison gives no diagnostic"
+    assert "advertised" not in result.stdout, "the offline command did not fetch a catalogue"
+
+
+@pytest.mark.parametrize("command", ["identity-entry", "identity-check-tools"])
+@pytest.mark.parametrize("case", ["missing", "extra", "unknown", "help", "dash-file"])
+def test_identity_entry_and_check_usage(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    command: str,
+    case: str,
+) -> None:
+    is_entry = command == "identity-entry"
+    arguments = [] if is_entry else ["records"]
+    if not is_entry:
+        _configure_receivers(monkeypatch, _configured_receiver(registration_env))
+    if case == "help":
+        result = runner.invoke(main_mod.app, ["mcp", command, "--help"], terminal_width=100)
+        assert result.exit_code == 0, click.unstyle(result.stderr)
+        output = " ".join(click.unstyle(result.stdout).split())
+        help_text = (
+            "Read deployment choices from standard input and print one signed receiver entry."
+            if is_entry
+            else "Compare a configured receiver with its reviewed tool file without contacting it."
+        )
+        assert help_text in output
+        assert "The reviewed tool file." in output
+        assert ("The configured receiver name." in output) is (not is_entry)
+        assert result.stderr == ""
+        return
+    if case == "dash-file":
+        Path("-reviewed.json").write_bytes(reviewed_file.read_bytes())
+        result = runner.invoke(
+            main_mod.app,
+            ["mcp", command, *arguments, "--", "-reviewed.json"],
+            input=json.dumps(registration_env) if is_entry else None,
+        )
+        assert result.exit_code == 0, click.unstyle(result.stderr)
+        if is_entry:
+            assert json.loads(result.stdout) == _configured_receiver(registration_env)
+        else:
+            assert result.stdout == _expected_check(_configured_receiver(registration_env))
+        return
+    if case == "extra":
+        arguments += [str(reviewed_file), "withheld-argument"]
+    elif case == "unknown":
+        arguments += [str(reviewed_file), "--withheld-option=withheld-secret"]
+    usage = "FILE" if is_entry else "NAME FILE"
+    result = runner.invoke(main_mod.app, ["mcp", command, *arguments])
+
+    _assert_registration_refusal(result, 2, f"Use daimon mcp {command} {usage}")
+
+
+@pytest.mark.parametrize("command", ["identity-entry", "identity-check-tools"])
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        pytest.param(None, _FILE_ERROR, id="missing"),
+        pytest.param("directory", _FILE_ERROR, id="unreadable"),
+        pytest.param(b"\xff", _FILE_ERROR, id="utf8"),
+        pytest.param(b'{"tools":[],"tools":[],"cannot_undo":[]}', _FILE_ERROR, id="repeat-outer"),
+        pytest.param(b'{"door":{"tools":[],"tools":[]}}', _FILE_ERROR, id="repeat-nested"),
+        pytest.param(b'{"tools":', _FILE_ERROR, id="malformed"),
+        pytest.param(b'{"tools":NaN,"cannot_undo":[]}', _FILE_ERROR, id="nonfinite"),
+        pytest.param(b'{"tools":[],"cannot_undo":1e400}', _FILE_ERROR, id="overflow"),
+        pytest.param(
+            b'{"tools":[["\\ud800","read"]],"cannot_undo":[]}', _FILE_ERROR, id="surrogate"
+        ),
+        pytest.param(b'{"tools":[],"cannot_undo":[]} {}', _FILE_ERROR, id="trailing"),
+        pytest.param(
+            {"door": {"display_name": "withheld-display", "tools": {"reads": []}}},
+            _FILE_SHAPE,
+            id="old-report",
+        ),
+        pytest.param({"door": _reviewed_document()}, _FILE_SHAPE, id="wrapped"),
+        pytest.param(
+            {
+                "name": "withheld-name",
+                "url": "https://withheld.example/mcp",
+                "door": _reviewed_document(),
+            },
+            _FILE_SHAPE,
+            id="server",
+        ),
+        pytest.param({"tools": []}, _FILE_SHAPE, id="missing-member"),
+        pytest.param(
+            {**_reviewed_document(), "digest": "withheld-digest"}, _FILE_SHAPE, id="extra-member"
+        ),
+        pytest.param([], _FILE_SHAPE, id="non-object"),
+        pytest.param(
+            {"tools": [["find_record"]], "cannot_undo": []}, _TOOLS_ERROR, id="pair-length"
+        ),
+        pytest.param({"tools": ["find_record"], "cannot_undo": []}, _TOOLS_ERROR, id="pair-scalar"),
+        pytest.param(
+            {"tools": {"find_record": "read"}, "cannot_undo": []}, _TOOLS_ERROR, id="table-object"
+        ),
+        pytest.param({"tools": [[1, "read"]], "cannot_undo": []}, _TOOLS_ERROR, id="name-scalar"),
+        pytest.param(
+            _reviewed_document((_REVIEWED_TOOLS[0], _REVIEWED_TOOLS[0]), ()),
+            _TOOLS_ERROR,
+            id="duplicate-tool",
+        ),
+        pytest.param(
+            _reviewed_document((("invalid\nname", "read"),), ()), _TOOLS_ERROR, id="control"
+        ),
+        pytest.param(
+            _reviewed_document((("find_record", "withheld-kind"),), ()), _TOOLS_ERROR, id="kind"
+        ),
+        pytest.param(
+            {"tools": [], "cannot_undo": "withheld-warning"}, _WARNINGS_ERROR, id="warnings-scalar"
+        ),
+        pytest.param(
+            _reviewed_document(warnings=("remove_record", "remove_record")),
+            _WARNINGS_ERROR,
+            id="repeated-warning",
+        ),
+        pytest.param(
+            _reviewed_document(warnings=("find_record",)), _WARNINGS_ERROR, id="read-warning"
+        ),
+        pytest.param(
+            _reviewed_document(warnings=("withheld-warning",)),
+            _WARNINGS_ERROR,
+            id="unknown-warning",
+        ),
+        pytest.param(_reviewed_document((), ()), _NO_REVIEWED_READ, id="empty"),
+        pytest.param(
+            _reviewed_document(_REVIEWED_TOOLS[1:], _REVIEWED_WARNINGS),
+            _NO_REVIEWED_READ,
+            id="write-only",
+        ),
+        pytest.param(_reviewed_document(_REVIEWED_TOOLS[:1], ()), None, id="read-only"),
+    ],
+)
+def test_identity_entry_reviewed_input(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    command: str,
+    content: object,
+    message: str | None,
+) -> None:
+    if content is None:
+        reviewed_file.unlink()
+    elif content == "directory":
+        reviewed_file = reviewed_file.parent
+    else:
+        reviewed_file.write_bytes(
+            content if isinstance(content, bytes) else json.dumps(content).encode()
+        )
+    if command == "identity-check-tools" and message is None:
+        _configure_receivers(
+            monkeypatch,
+            _configured_receiver(
+                registration_env, reviewed=_reviewed_document(_REVIEWED_TOOLS[:1], ())
+            ),
+        )
+    if message is not None:
+        monkeypatch.delenv("DAIMON_DATABASE__URL")
+    stdin = "withheld-malformed-input" if message not in (None, _NO_REVIEWED_READ) else None
+    result = _invoke_registration(runner, command, reviewed_file, registration_env, stdin=stdin)
+
+    if message is not None:
+        _assert_registration_refusal(result, 1 if message == _NO_REVIEWED_READ else 2, message)
+    else:
+        assert result.exit_code == 0, result.stderr
+        if command == "identity-entry":
+            assert json.loads(result.stdout)["door"] == {
+                "tools": [["find_record", "read"]],
+                "cannot_undo": [],
+            }
+        else:
+            assert "Checked 1 tool against the reviewed file." in result.stdout
+
+
+@pytest.fixture(scope="module")
+def public_certificate() -> str:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "records.example")])
+    start = dt.datetime(2025, 1, 1, tzinfo=dt.UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(start)
+        .not_valid_after(start + dt.timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    return certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+
+@pytest.mark.parametrize(
+    ("input_change", "message"),
+    [
+        pytest.param(b'{"name":', _STDIN_ERROR, id="malformed"),
+        pytest.param(b"\xff", _STDIN_ERROR, id="utf8"),
+        pytest.param(b'{"name":"first","name":"second"}', _STDIN_ERROR, id="repeat-outer"),
+        pytest.param(
+            b'{"door":{"erasure":true,"erasure":false}}', _STDIN_ERROR, id="repeat-nested"
+        ),
+        pytest.param(b"[]", _STDIN_ERROR, id="non-object"),
+        pytest.param(b"null", _STDIN_ERROR, id="null-object"),
+        pytest.param("missing-issuer", _DEPLOYMENT_SHAPE, id="missing"),
+        pytest.param({"unsupported": "withheld"}, _DEPLOYMENT_SHAPE, id="extra"),
+        pytest.param({"auth": "signed"}, _DEPLOYMENT_SHAPE, id="auth"),
+        pytest.param({"audience": "records"}, _DEPLOYMENT_SHAPE, id="audience"),
+        pytest.param({"channel_scoped": False}, _DEPLOYMENT_SHAPE, id="channel-scoped"),
+        pytest.param({"requester_meta": True}, _DEPLOYMENT_SHAPE, id="requester"),
+        pytest.param({"wake_tools": []}, _DEPLOYMENT_SHAPE, id="wake-tools"),
+        pytest.param({"door": {"tools": []}}, _DEPLOYMENT_SHAPE, id="inner-tools"),
+        pytest.param({"door": {"cannot_undo": []}}, _DEPLOYMENT_SHAPE, id="inner-warnings"),
+        pytest.param({"door": None}, _DEPLOYMENT_SHAPE, id="null-door"),
+        pytest.param({"door": []}, _DEPLOYMENT_SHAPE, id="non-object-door"),
+        pytest.param({"ca_certificate": None}, _DEPLOYMENT_RECEIVER, id="null-ca"),
+        pytest.param({"ca_certificate": "withheld-pem"}, _DEPLOYMENT_RECEIVER, id="invalid-ca"),
+        pytest.param(
+            {"ca_certificate": "-----BEGIN PRIVATE KEY-----\nwithheld-pem"},
+            _DEPLOYMENT_RECEIVER,
+            id="private-key",
+        ),
+        pytest.param({"name": "withheld example"}, _DEPLOYMENT_RECEIVER, id="name"),
+        pytest.param({"url": "http://withheld.example/mcp"}, _DEPLOYMENT_RECEIVER, id="url"),
+        pytest.param(
+            {"url": "https://withheld.example/mcp?secret=value"},
+            _DEPLOYMENT_RECEIVER,
+            id="query-url",
+        ),
+        pytest.param({"issuer": " "}, _DEPLOYMENT_RECEIVER, id="blank-issuer"),
+        pytest.param({"issuer": " withheld"}, _DEPLOYMENT_RECEIVER, id="padded-issuer"),
+        pytest.param({"workspaces": ["withheld:19"]}, _DEPLOYMENT_MEMBERS, id="workspace"),
+        pytest.param({"workspaces": "discord:19"}, _DEPLOYMENT_MEMBERS, id="workspace-scalar"),
+        pytest.param({"workspaces": []}, _DEPLOYMENT_MEMBERS, id="no-workspace"),
+        pytest.param(
+            {"workspaces": ["discord:19", "discord:19"]}, _DEPLOYMENT_MEMBERS, id="two-workspaces"
+        ),
+        pytest.param({"agents": []}, _DEPLOYMENT_MEMBERS, id="no-agent"),
+        pytest.param({"agents": [" "]}, _DEPLOYMENT_MEMBERS, id="blank-agent"),
+        pytest.param({"agents": [" withheld-agent"]}, _DEPLOYMENT_MEMBERS, id="padded-agent"),
+        pytest.param(
+            {"agents": ["withheld-agent", "withheld-agent"]},
+            _DEPLOYMENT_MEMBERS,
+            id="repeated-agent",
+        ),
+        pytest.param({"agents": "withheld-agent"}, _DEPLOYMENT_MEMBERS, id="agent-scalar"),
+        pytest.param({"door": {"erasure": "false"}}, _PERMISSION_TYPE, id="string-permission"),
+        pytest.param({"door": {"personal_claims": 1}}, _PERMISSION_TYPE, id="integer-permission"),
+        pytest.param({"door": {"private_answers": None}}, _PERMISSION_TYPE, id="null-permission"),
+        pytest.param({"door": {"fourth": False}}, _DEPLOYMENT_SHAPE, id="permission-extra"),
+        pytest.param(
+            {"door": {"fourth": True}, "agents": []},
+            _DEPLOYMENT_SHAPE,
+            id="shape-before-agents",
+        ),
+        pytest.param({"agents": [], "name": "!"}, _DEPLOYMENT_MEMBERS, id="agents-before-name"),
+        pytest.param(
+            {"url": "http://withheld.example/mcp", "door": {"erasure": "false"}},
+            _DEPLOYMENT_RECEIVER,
+            id="receiver-before-permission",
+        ),
+        pytest.param(
+            {"name": "!", "door": {"private_answers": None}},
+            _DEPLOYMENT_RECEIVER,
+            id="name-before-permission",
+        ),
+        pytest.param("public-certificate", None, id="public-ca"),
+        pytest.param({}, None, id="omission"),
+        pytest.param({"door": {}}, None, id="empty-door"),
+        *[
+            pytest.param(
+                {
+                    "door": {
+                        "erasure": deletion,
+                        "personal_claims": personal,
+                        "private_answers": private,
+                    }
+                },
+                None,
+                id=f"permissions-{int(deletion)}{int(personal)}{int(private)}",
+            )
+            for deletion, personal, private in product((False, True), repeat=3)
+        ],
+    ],
+)
+def test_identity_entry_deployment_input(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    public_certificate: str,
+    input_change: dict[str, Any] | str | bytes,
+    message: str | None,
+) -> None:
+    choices = dict(registration_env)
+    if input_change == "missing-issuer":
+        del choices["issuer"]
+    elif input_change == "public-certificate":
+        choices["ca_certificate"] = public_certificate
+    elif isinstance(input_change, dict):
+        choices.update(input_change)
+    if message is not None:
+        monkeypatch.delenv("DAIMON_DATABASE__URL")
+    result = _invoke_registration(
+        runner,
+        "identity-entry",
+        reviewed_file,
+        choices,
+        stdin=input_change if isinstance(input_change, bytes) else None,
+    )
+
+    if message is not None:
+        _assert_registration_refusal(result, 2, message)
+    else:
+        assert result.exit_code == 0, result.stderr
+        expected = _configured_receiver(choices)
+        for key in ("erasure", "personal_claims", "private_answers"):
+            if expected["door"].get(key) is False:
+                del expected["door"][key]
+        assert json.loads(result.stdout) == expected
+        if input_change == "public-certificate":
+            assert public_certificate in json.loads(result.stdout)["ca_certificate"]
+            assert "BEGIN CERTIFICATE" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("case", "message", "commands"),
+    [
+        ("settings", _SETTINGS_ERROR, ("identity-entry", "identity-check-tools")),
+        (
+            "invalid-partition",
+            "The combined server list is invalid. Check its names, audiences and bearer assignments.",
+            ("identity-entry", "identity-check-tools"),
+        ),
+        ("ordinary-selection", _ORDINARY_SERVER, ("identity-check-tools",)),
+        ("missing-selection", _NO_RECEIVER, ("identity-check-tools",)),
+        ("exact-selection", _NO_RECEIVER, ("identity-check-tools",)),
+        ("ordinary-name", _NAME_IN_USE, ("identity-entry",)),
+        ("door-name", _NAME_IN_USE, ("identity-entry",)),
+        ("ordinary-audience", _NAME_IN_USE, ("identity-entry",)),
+        ("trusted", _TRUSTED, ("identity-entry", "identity-check-tools")),
+        ("missing-root", _PUBLIC_ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("root-user", _PUBLIC_ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("root-query", _PUBLIC_ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("root-fragment", _PUBLIC_ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("http", None, ("identity-entry", "identity-check-tools")),
+        ("http-personal", _PERMISSION, ("identity-entry", "identity-check-tools")),
+        ("channel-scope", _NO_SIGNED_READS, ("identity-check-tools",)),
+        ("no-agents", _NO_SIGNED_READS, ("identity-check-tools",)),
+        ("no-read", _NO_SIGNED_READS, ("identity-check-tools",)),
+        ("ordinary-upstream", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("ordinary-local", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("management", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("watch", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("oauth", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("own-local", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("other-local", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("other-upstream", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("other-ineligible", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("normalized", _ADDRESS, ("identity-entry", "identity-check-tools")),
+        ("indeterminate", _ADDRESS, ("identity-entry", "identity-check-tools")),
+    ],
+    ids=lambda value: value if isinstance(value, str) and " " not in value else "",
+)
+def test_identity_entry_and_check_eligibility(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    case: str,
+    message: str | None,
+    commands: tuple[str, ...],
+) -> None:
+    choices = dict(registration_env)
+    ordinary = _ordinary_receiver()
+    other: list[dict[str, Any]] = []
+    configured: dict[str, Any] = {}
+    selected = "records"
+    if case == "settings":
+        monkeypatch.setenv("DAIMON_DATABASE__URL", "withheld-settings-value")
+        ordinary["routine_claims"] = True
+    elif case == "invalid-partition":
+
+        def damaged_settings() -> Settings:
+            settings = load_settings(_env_file=None)
+            # Simulate mutation after the loader separated ordinary servers from doors.
+            door = DoorServer.model_validate(_configured_receiver(choices))
+            settings.mcp_identity.servers.append(door)
+            return settings
+
+        monkeypatch.setattr(mcp_registration, "load_settings", damaged_settings)
+    elif case == "ordinary-selection":
+        selected = "archive"
+    elif case == "exact-selection":
+        selected = " records "
+    elif case == "ordinary-name":
+        ordinary["name"] = "records"
+    elif case == "door-name":
+        other.append(_configured_receiver(choices))
+    elif case == "ordinary-audience":
+        ordinary["audience"] = "records"
+    elif case == "trusted":
+        monkeypatch.setenv("DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS", '["records"]')
+        monkeypatch.delenv("DAIMON_MCP__PUBLIC_URL")
+    elif case == "missing-root":
+        monkeypatch.delenv("DAIMON_MCP__PUBLIC_URL")
+        configured["channel_scoped"] = True
+    elif case in ("root-user", "root-query", "root-fragment", "http", "http-personal"):
+        roots = {
+            "root-user": "https://withheld:withheld@gateway.example/mcp",
+            "root-query": "https://gateway.example/mcp?withheld",
+            "root-fragment": "https://gateway.example/mcp#withheld",
+            "http": "http://gateway.example/mcp",
+            "http-personal": "http://gateway.example/mcp",
+        }
+        monkeypatch.setenv("DAIMON_MCP__PUBLIC_URL", roots[case])
+        if case == "http-personal":
+            choices["door"] = {"personal_claims": True}
+    elif case == "channel-scope":
+        configured["channel_scoped"] = True
+        ordinary["url"] = _RECEIVER_MCP
+    elif case == "no-agents":
+        configured["agents"] = []
+    elif case == "no-read":
+        configured["door"] = _reviewed_document(_REVIEWED_TOOLS[1:], _REVIEWED_WARNINGS)
+    elif case == "ordinary-upstream":
+        ordinary["url"] = _RECEIVER_MCP
+    elif case == "ordinary-local":
+        choices["url"] = "https://gateway.example/mcp-identity/archive"
+    elif case == "management":
+        choices["url"] = _PUBLIC_MCP
+    elif case == "watch":
+        monkeypatch.setenv(
+            "DAIMON_WATCHES__POLLABLE_TOOLS",
+            json.dumps(
+                [
+                    {
+                        "server": _RECEIVER_MCP,
+                        "tool": "find_record",
+                        "credential": "owner",
+                        "returns_chat": False,
+                    }
+                ]
+            ),
+        )
+    elif case == "oauth":
+        monkeypatch.setenv(
+            "DAIMON_MCP_OAUTH__CLIENTS",
+            json.dumps(
+                [
+                    {
+                        "authorization_server_host": "signin.example",
+                        "mcp_servers": [_RECEIVER_MCP],
+                        "client_id": "withheld-client",
+                        "client_secret": "withheld-secret",
+                    }
+                ]
+            ),
+        )
+    elif case == "own-local":
+        choices["url"] = "https://gateway.example/mcp-identity/records"
+    elif case in ("other-local", "other-upstream", "other-ineligible"):
+        other_url = "https://spare.example/mcp" if case == "other-local" else _RECEIVER_MCP
+        agents = [] if case == "other-ineligible" else choices["agents"]
+        other.append(
+            _configured_receiver({**choices, "name": "spare", "url": other_url, "agents": agents})
+        )
+        if case == "other-local":
+            choices["url"] = "https://gateway.example/mcp-identity/spare"
+    elif case == "normalized":
+        ordinary["url"] = "https://RECORDS.example.:443/a/../%6dcp/"
+    elif case == "indeterminate":
+        ordinary["url"] = "https://archive.example:withheld/mcp"
+
+    target = _configured_receiver(choices, **configured)
+    for command in commands:
+        servers = [ordinary, *other]
+        if command == "identity-check-tools" and case not in ("missing-selection",):
+            servers.append(target)
+        _configure_receivers(monkeypatch, *servers)
+        result = _invoke_registration(runner, command, reviewed_file, choices, name=selected)
+
+        if message is not None:
+            _assert_registration_refusal(result, 2 if message == _SETTINGS_ERROR else 1, message)
+        else:
+            assert result.exit_code == 0, result.stderr
+            if command == "identity-entry":
+                assert json.loads(result.stdout) == target
+            else:
+                assert result.stdout == _expected_check(target)
+
+
+@pytest.mark.parametrize(
+    ("case", "entry_expected", "check_expected"),
+    [
+        ("distinct", None, None),
+        ("existing-local", _ADDRESS, _ADDRESS),
+        ("existing-personal-key", _PRESERVATION, None),
+        ("existing-personal-hub", _PRESERVATION, None),
+        ("target-personal-address", _PERMISSION, _PERMISSION),
+        ("old-on-new-off", _PRESERVATION, None),
+        ("old-off-new-on", _PERMISSION, _PERMISSION),
+        ("both-on", _PERMISSION, _PERMISSION),
+        ("both-off", None, None),
+        ("distinct-opt-ins", None, None),
+        ("old-target", _PRESERVATION, None),
+        ("old-ineligible-for-reads", _PRESERVATION, None),
+        ("target-own-mcp", _PERMISSION, _PERMISSION),
+        ("target-ordinary", _PERMISSION, _PERMISSION),
+        ("target-uncertain", _PERMISSION, _PERMISSION),
+        ("unrelated-old-unavailable", None, None),
+        ("target-padded-issuer", None, _PERMISSION),
+        ("canonical-workspace", None, None),
+        ("zero-padded-workspace", _PERMISSION, _PERMISSION),
+        ("other-workspace-one", _PERMISSION, _PERMISSION),
+        ("other-workspace-two", _PERMISSION, _PERMISSION),
+        ("zero-padded-without-personal", None, None),
+        ("other-workspace-one-without-personal", None, None),
+        ("other-workspace-two-without-personal", None, None),
+        ("private-answers", None, None),
+    ],
+    ids=lambda value: value if isinstance(value, str) and " " not in value else "",
+)
+def test_identity_entry_preserves_destinations(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    case: str,
+    entry_expected: str | None,
+    check_expected: str | None,
+) -> None:
+    ordinary = _ordinary_receiver()
+    choices = dict(registration_env)
+    old = {**choices, "name": "spare", "url": "https://spare.example/mcp"}
+    old_fields: dict[str, Any] = {}
+    configured: dict[str, Any] = {}
+
+    if case in ("distinct", "existing-personal-hub"):
+        monkeypatch.setenv("DAIMON_HUB__PUBLIC_URL", "https://signin.example")
+        monkeypatch.setenv("DAIMON_HUB__DISCORD_CLIENT_ID", "withheld-client")
+        monkeypatch.setenv("DAIMON_HUB__DISCORD_CLIENT_SECRET", "withheld-client-secret")
+    if case == "distinct":
+        old["door"] = {"personal_claims": True, "erasure": True}
+        ordinary = _ordinary_receiver(
+            auth="bearer",
+            issuer="",
+            audience="",
+            agents=choices["agents"],
+            workspaces=choices["workspaces"],
+        )
+        monkeypatch.setenv("DAIMON_MCP_IDENTITY__BEARERS", '{"archive":"withheld-bearer"}')
+    elif case == "existing-local":
+        choices["url"] = "https://gateway.example/mcp-identity/spare/"
+    elif case in ("existing-personal-key", "existing-personal-hub"):
+        old["door"] = {"personal_claims": True}
+        choices["url"] = (
+            "https://gateway.example/personal/discord/mcp-identity/19/spare"
+            if case == "existing-personal-key"
+            else "https://signin.example/discord/mcp-identity/19/spare"
+        )
+    elif case == "target-personal-address":
+        choices["door"] = {"personal_claims": True}
+        ordinary["url"] = "https://gateway.example/personal/discord/mcp-identity/19/records"
+    elif case in (
+        "old-on-new-off",
+        "old-off-new-on",
+        "both-on",
+        "both-off",
+        "old-ineligible-for-reads",
+    ):
+        choices["url"] = "https://spare.example/other-mcp"
+        if case in ("old-on-new-off", "both-on", "old-ineligible-for-reads"):
+            old["door"] = {"erasure": True}
+        if case in ("old-off-new-on", "both-on"):
+            choices["door"] = {"erasure": True}
+        if case == "old-ineligible-for-reads":
+            old_fields["agents"] = []
+    elif case == "distinct-opt-ins":
+        old["door"] = choices["door"] = {"erasure": True}
+    elif case == "old-target":
+        old["door"] = {"erasure": True}
+        choices["url"] = "https://spare.example/daimon/v1/erasure"
+    elif case == "target-own-mcp":
+        choices["url"] = "https://records.example/daimon/v1/erasure"
+        choices["door"] = {"erasure": True}
+    elif case in ("target-ordinary", "target-uncertain"):
+        choices["door"] = {"erasure": True}
+        if case == "target-ordinary":
+            ordinary["url"] = "https://records.example/daimon/v1/erasure"
+        else:
+            # The address is valid for reads. The other door's origin cannot be used for deletion.
+            old["url"] = "https://%61rchive.example/mcp"
+    elif case == "unrelated-old-unavailable":
+        old["door"] = {"erasure": True}
+        old["issuer"] = " withheld-issuer "
+    elif case == "target-padded-issuer":
+        configured["issuer"] = " withheld-issuer "
+        choices["door"] = {"erasure": True}
+    elif case == "canonical-workspace":
+        choices["door"] = {"personal_claims": True}
+    elif case.startswith(("zero-padded", "other-workspace")):
+        choices["workspaces"] = [
+            "discord:019"
+            if case.startswith("zero-padded")
+            else "slack:T19"
+            if case.startswith("other-workspace-one")
+            else "teams:19"
+        ]
+        if not case.endswith("without-personal"):
+            choices["door"] = {"personal_claims": True}
+    elif case == "private-answers":
+        choices["door"] = {"private_answers": True}
+
+    old_receiver = _configured_receiver(old, **old_fields)
+    target = _configured_receiver(choices, **configured)
+    _configure_receivers(monkeypatch, ordinary, old_receiver)
+    before = os.environ["DAIMON_MCP_IDENTITY__SERVERS"]
+    proposals: list[Settings] = []
+    if case == "distinct":
+        preserve = mcp_registration.preserve_registrations
+
+        def observe_proposal(current: Settings, proposed: Settings) -> None:
+            preserve(current, proposed)
+            proposals.append(proposed)
+
+        monkeypatch.setattr(mcp_registration, "preserve_registrations", observe_proposal)
+    entry = _invoke_registration(runner, "identity-entry", reviewed_file, choices)
+
+    if entry_expected is None:
+        assert entry.exit_code == 0, entry.stderr
+        assert json.loads(entry.stdout) == _configured_receiver(choices)
+        assert _OTHER_RECEIVERS + _OFFLINE_LIMIT in entry.stderr
+        assert os.environ["DAIMON_MCP_IDENTITY__SERVERS"] == before
+    else:
+        _assert_registration_refusal(entry, 1, entry_expected)
+
+    if case == "distinct":
+        (proposed,) = proposals
+        current = load_settings(_env_file=None)
+        original = current.mcp_identity
+        combined = proposed.mcp_identity
+        assert combined.ordinary_servers == original.ordinary_servers
+        assert combined.doors == (*original.doors, DoorServer.model_validate(target))
+        assert combined.bearers.keys() == original.bearers.keys() == {"archive"}
+        assert combined.bearers == original.bearers
+
+        (registration,) = eligible_door_registrations(current)
+        assert registration.name == "spare"
+        assert registration in eligible_door_registrations(proposed)
+        (personal,) = personal_registrations(current)
+        assert personal.registration == registration
+        assert personal.key_url == "https://gateway.example/personal/discord/mcp-identity/19/spare"
+        assert personal.hub_url == "https://signin.example/discord/mcp-identity/19/spare"
+        assert personal in personal_registrations(proposed)
+
+        workspaces = frozenset({"discord:19"})
+        (route,) = erasure_receivers(original.doors, workspaces=workspaces)
+        assert route in erasure_receivers(combined.doors, workspaces=workspaces)
+        (old_door,) = original.doors
+        work = mcp_registration.deletion_work(old_door)
+        destination = erasure_destination(current, work=work)
+        assert destination == (old_door, "https://spare.example:443/daimon/v1/erasure")
+        assert erasure_destination(proposed, work=work) == destination
+
+    _configure_receivers(monkeypatch, ordinary, old_receiver, target)
+    check = _invoke_registration(runner, "identity-check-tools", reviewed_file, choices)
+    if check_expected is None:
+        assert check.exit_code == 0, check.stderr
+        assert check.stdout == _expected_check(target)
+        assert check.stderr == ""
+    else:
+        _assert_registration_refusal(check, 1, check_expected)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "one",
+        "plural",
+        "missing-read",
+        "renamed-and-reordered",
+        "unsafe",
+        "permissions",
+        "legacy",
+        "warning",
+        "both-notices",
+        "incomplete",
+        "offline",
+    ],
+)
+def test_identity_entry_and_check_output(
+    runner: CliRunner,
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    case: str,
+) -> None:
+    choices = dict(registration_env)
+    target = _configured_receiver(choices)
+    counts = (
+        "Checked 3 tools. 1 only reads. 1 makes changes. 1 always needs a person.\n"
+        "1 change cannot be undone.\n"
+    )
+    tool_count = "3 tools"
+    if case in ("one", "plural"):
+        reviewed = (
+            {"tools": [["find_record", "read"]], "cannot_undo": []}
+            if case == "one"
+            else {
+                "tools": [
+                    ["find_record", "read"],
+                    ["view_record", "read"],
+                    ["edit_record", "write"],
+                    ["change_record", "write"],
+                    ["review_record", "needs_a_person"],
+                    ["remove_record", "needs_a_person"],
+                ],
+                "cannot_undo": ["remove_record", "change_record"],
+            }
+        )
+        reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+        target = _configured_receiver(choices, reviewed=reviewed)
+        if case == "one":
+            counts = "Checked 1 tool. 1 only reads. 0 make changes. 0 always need a person.\n0 changes cannot be undone.\n"
+            tool_count = "1 tool"
+        else:
+            counts = "Checked 6 tools. 2 only read. 2 make changes. 2 always need a person.\n2 changes cannot be undone.\n"
+            tool_count = "6 tools"
+    cases_with_differences = {"missing-read", "renamed-and-reordered", "unsafe"}
+    if case in cases_with_differences:
+        if case == "missing-read":
+            reviewed_file.write_text(
+                json.dumps(_reviewed_document((*_REVIEWED_TOOLS, ("view_record", "read")))),
+                encoding="utf-8",
+            )
+            expected = _expected_differences(missing='["view_record"]')
+        elif case == "renamed-and-reordered":
+            target["door"] = {
+                "tools": [
+                    ["remove_record", "needs_a_person"],
+                    ["view_record", "read"],
+                    ["find_record", "write"],
+                ],
+                "cannot_undo": ["find_record"],
+            }
+            expected = _expected_differences(
+                missing='["change_record"]',
+                extra='["view_record"]',
+                kinds='["find_record"]',
+                warnings='["find_record", "remove_record"]',
+            )
+        else:
+            reviewed = {
+                "tools": [
+                    ["find_record", "read"],
+                    ["https://withheld.example/missing", "write"],
+                    ["withheld@example.invalid", "write"],
+                ],
+                "cannot_undo": ["withheld@example.invalid"],
+            }
+            reviewed_file.write_text(json.dumps(reviewed), encoding="utf-8")
+            target["door"] = {
+                "tools": [
+                    ["find_record", "read"],
+                    ["withheld@example.invalid", "needs_a_person"],
+                    ["withheld:unsafe-extra", "write"],
+                ],
+                "cannot_undo": [],
+            }
+            expected = _expected_differences(
+                missing='["reviewed tool 2"]',
+                extra='["configured tool 3"]',
+                kinds='["reviewed tool 3"]',
+                warnings='["reviewed tool 3"]',
+            )
+        _configure_receivers(monkeypatch, target)
+        result = _invoke_registration(runner, "identity-check-tools", reviewed_file, choices)
+        assert result.exit_code == 1, result.stderr
+        assert result.stdout == expected
+        assert result.stderr == ""
+        return
+
+    if case == "permissions":
+        _configure_receivers(monkeypatch, target)
+        plain = _invoke_registration(runner, "identity-check-tools", reviewed_file, choices)
+        assert plain.exit_code == 0, plain.stderr
+        _configure_receivers(monkeypatch, {**target, "door": {**target["door"], "erasure": True}})
+        deletion = _invoke_registration(runner, "identity-check-tools", reviewed_file, choices)
+        assert deletion.exit_code == 0, deletion.stderr
+        assert deletion.stdout == plain.stdout == _expected_check(target)
+        _configure_receivers(
+            monkeypatch, {**target, "door": {**target["door"], "private_answers": True}}
+        )
+        private_target = {**target, "door": {**target["door"], "private_answers": True}}
+        private = _invoke_registration(runner, "identity-check-tools", reviewed_file, choices)
+        assert private.exit_code == 0, private.stderr
+        assert private.stdout == _expected_check(private_target)
+        assert private.stdout != plain.stdout, "private answers affect the registration digest"
+        assert plain.stderr == deletion.stderr == private.stderr == ""
+        return
+
+    ordinary = _ordinary_receiver()
+    notices = ""
+    if case in ("legacy", "both-notices"):
+        ordinary.update(name="withheld-legacy-server", routine_claims=True, wake_claims=True)
+        notices += _LEGACY_NOTICE
+    if case in ("warning", "both-notices"):
+        # The real loader warns once about an obsolete profile in a supplied manifest.
+        from daimon.core.turn import runtime_manifest
+
+        runtime_manifest._warn_selfhosted_rows.cache_clear()
+        manifest = reviewed_file.with_name("withheld-manifest.json")
+        manifest.write_text('[{"profile":"selfhosted.loop"}]', encoding="utf-8")
+        monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(manifest))
+        notices += _WARNING_NOTICE
+    if case == "incomplete":
+
+        def fail_read(*args: object, **kwargs: object) -> bytes:
+            raise RuntimeError("withheld-exception-material")
+
+        monkeypatch.setattr(Path, "read_bytes", fail_read)
+    if case == "offline":
+        import socket
+
+        import asyncpg
+        from daimon.adapters.cli.commands import mcp as mcp_cmd
+        from daimon.core import mcp_identity
+
+        def forbid_boundary(*args: object, **kwargs: object) -> None:
+            pytest.fail(
+                "offline registration reached a runtime, database, network or signing boundary"
+            )
+
+        monkeypatch.setattr(mcp_cmd, "build_runtime", forbid_boundary)
+        monkeypatch.setattr(CliRuntime, "__init__", forbid_boundary)
+        monkeypatch.setattr("daimon.core.db.create_async_engine", forbid_boundary)
+        monkeypatch.setattr("sqlalchemy.ext.asyncio.create_async_engine", forbid_boundary)
+        monkeypatch.setattr("sqlalchemy.engine.Engine.__init__", forbid_boundary)
+        monkeypatch.setattr(asyncpg, "connect", forbid_boundary)
+        monkeypatch.setattr(AsyncSession, "connection", forbid_boundary)
+        monkeypatch.setattr(socket.socket, "connect", forbid_boundary)
+        monkeypatch.setattr(httpx.Client, "__init__", forbid_boundary)
+        monkeypatch.setattr(httpx.AsyncClient, "__init__", forbid_boundary)
+        monkeypatch.setattr(mcp_identity.IdentitySigner, "__init__", forbid_boundary)
+        monkeypatch.setattr(pyjwt, "encode", forbid_boundary)
+
+    _configure_receivers(monkeypatch, ordinary)
+    entry = _invoke_registration(runner, "identity-entry", reviewed_file, choices)
+    if case == "incomplete":
+        _assert_registration_refusal(entry, 2, _INCOMPLETE)
+    else:
+        assert entry.exit_code == 0, entry.stderr
+        expected = {
+            **target,
+            "door": {**target["door"], "cannot_undo": sorted(target["door"]["cannot_undo"])},
+        }
+        assert json.loads(entry.stdout) == expected
+        digest = registration_digest(DoorServer.model_validate(target))
+        assert entry.stderr == (
+            notices
+            + counts
+            + "Account deletion: off. Personal reads: off. Private answer comparison: off.\n"
+            + f"Registration digest: {digest}\n"
+            + "Nothing was stored. Review this entry before adding it to the server list.\n"
+            + _OTHER_RECEIVERS
+            + _OFFLINE_LIMIT
+        )
+    _configure_receivers(monkeypatch, ordinary, target)
+    if case in ("warning", "both-notices"):
+        runtime_manifest._warn_selfhosted_rows.cache_clear()
+    try:
+        check = _invoke_registration(runner, "identity-check-tools", reviewed_file, choices)
+    finally:
+        if case in ("warning", "both-notices"):
+            runtime_manifest._warn_selfhosted_rows.cache_clear()
+    if case == "incomplete":
+        _assert_registration_refusal(check, 2, _INCOMPLETE)
+    else:
+        assert check.exit_code == 0, check.stderr
+        assert check.stdout == _expected_check(target, tool_count)
+        assert check.stderr == notices
+
+
+@pytest.mark.parametrize(
+    ("case", "fault"),
+    [
+        ("entry", "ok"),
+        ("check", "ok"),
+        ("differences", "ok"),
+        ("malformed", "ok"),
+        ("settings", "ok"),
+        ("usage", "ok"),
+        *product(("entry", "check"), ("write", "flush", "pipe")),
+        ("differences", "flush"),
+        ("entry-help", "pipe"),
+        ("check-help", "pipe"),
+        ("entry", "stderr"),
+        ("notice", "stderr"),
+        ("check-notice", "stderr"),
+        ("refusal", "stderr"),
+        ("malformed", "stderr"),
+        ("settings", "stderr"),
+        ("usage", "stderr"),
+        ("check-usage", "stderr"),
+        ("entry", "both"),
+    ],
+)
+def test_identity_entry_and_check_process(
+    monkeypatch: pytest.MonkeyPatch,
+    registration_env: dict[str, Any],
+    reviewed_file: Path,
+    case: str,
+    fault: str,
+) -> None:
+    # Each case pays the installed CLI's cold import cost to verify process shutdown.
+    executable = Path(sys.executable).with_name("daimon")
+    choices = registration_env
+    target = _configured_receiver(choices)
+    ordinary = _ordinary_receiver(name="withheld-ordinary")
+    if case in ("notice", "check-notice"):
+        ordinary.update(routine_claims=True, wake_claims=True)
+    if case in ("check", "differences", "check-help", "check-notice", "check-usage"):
+        if case == "differences":
+            target["door"]["cannot_undo"] = []
+        _configure_receivers(monkeypatch, ordinary, target)
+        args = ["identity-check-tools", "records", str(reviewed_file)]
+        stdin = ""
+    else:
+        _configure_receivers(monkeypatch, ordinary)
+        args = ["identity-entry", str(reviewed_file)]
+        stdin = json.dumps(choices)
+        if case == "malformed":
+            stdin = '{"withheld":'
+        elif case == "settings":
+            monkeypatch.setenv("DAIMON_DATABASE__URL", "withheld-settings-value")
+        elif case == "refusal":
+            _configure_receivers(monkeypatch, ordinary, target)
+    if case in ("usage", "check-usage"):
+        args.append("--withheld=withheld-secret")
+    elif case in ("entry-help", "check-help"):
+        args = [args[0], "--help"]
+
+    with ExitStack() as stack:
+        stdout = subprocess.PIPE
+        stderr = subprocess.PIPE
+        if fault in ("write", "flush"):
+            # A read-only descriptor rejects writes. Unbuffered output fails on write.
+            # Both reports fit in the default buffer, so buffered output fails on flush.
+            if fault == "write":
+                monkeypatch.setenv("PYTHONUNBUFFERED", "1")
+            else:
+                monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+            stdout = stack.enter_context(reviewed_file.open("rb")).fileno()
+        elif fault in ("pipe", "stderr", "both"):
+            # Close the reader before starting the child. No scheduling race or sleep.
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            broken = stack.enter_context(os.fdopen(write_fd, "wb")).fileno()
+            if fault in ("pipe", "both"):
+                stdout = broken
+            if fault in ("stderr", "both"):
+                stderr = broken
+        result = subprocess.run(
+            [str(executable), "mcp", *args],
+            input=stdin,
+            encoding="utf-8",
+            stdout=stdout,
+            stderr=stderr,
+            check=False,
+            timeout=30,
+        )
+
+    if fault != "ok":
+        observed = (result.stdout or "") + (result.stderr or "")
+        assert result.returncode == 2, (result.returncode, observed)
+        assert "Traceback" not in observed
+        assert "Exception ignored" not in observed
+        assert "withheld" not in observed
+        assert "Nothing was stored." not in observed
+        assert "The server was not contacted." not in observed
+        if fault in ("write", "flush", "pipe"):
+            assert result.stderr == _INCOMPLETE + "\n"
+            assert result.stdout is None
+        elif fault == "stderr":
+            assert result.stderr is None
+            if case == "entry":
+                assert result.stdout == json.dumps(target, sort_keys=True, indent=2) + "\n"
+            else:
+                assert result.stdout == ""
+        else:
+            assert fault == "both"
+            assert result.stdout is None and result.stderr is None
+        return
+
+    if case == "entry":
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == target
+        assert result.stderr.endswith(_OTHER_RECEIVERS + _OFFLINE_LIMIT)
+    elif case == "check":
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == _expected_check(target)
+        assert result.stderr == ""
+    elif case == "differences":
+        assert result.returncode == 1, result.stderr
+        assert result.stdout == _expected_differences(warnings='["remove_record"]')
+        assert result.stderr == ""
+    else:
+        refusal = {
+            "malformed": _STDIN_ERROR,
+            "settings": _SETTINGS_ERROR,
+            "usage": "Use daimon mcp identity-entry FILE",
+        }[case]
+        assert result.returncode == 2, click.unstyle(result.stderr)
+        assert click.unstyle(result.stderr) == refusal + "\n"
+        assert result.stdout == ""

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from daimon.core.audience_gate import PostAudience
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
 from daimon.core.continuity.continuation import WATCH_REASONS
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.watches import get_firing, pause_watch
@@ -167,7 +168,13 @@ async def require_watch_thread_access(
                 await _require_bot_may_post(
                     sessions, row, guild, client, parent, "view_channel", "send_messages_in_threads"
                 )
-    except (discord.Forbidden, discord.NotFound, ValueError):
+    except (discord.Forbidden, discord.NotFound, ValueError) as error:
+        if (
+            isinstance(error, discord.NotFound)
+            and error.code != 10003  # Unknown Channel
+            and classify_discord_member_404(error.status, {"code": error.code}) != "not_member"
+        ):
+            raise
         reason = "Watch paused: reporting thread or owner membership is unavailable."
     if reason is not None:
         if row.reason in WATCH_REASONS:
@@ -253,7 +260,13 @@ async def require_watch_parent_access(
                     "create_public_threads",
                     "send_messages_in_threads",
                 )
-    except (discord.Forbidden, discord.NotFound, ValueError):
+    except (discord.Forbidden, discord.NotFound, ValueError) as error:
+        if (
+            isinstance(error, discord.NotFound)
+            and error.code != 10003  # Unknown Channel
+            and classify_discord_member_404(error.status, {"code": error.code}) != "not_member"
+        ):
+            raise
         reason = "Watch paused: reporting channel or owner membership is unavailable."
     if reason is not None:
         async with sessions.begin() as db:

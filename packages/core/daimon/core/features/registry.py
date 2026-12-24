@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.stores.domain import CHAT_PLATFORMS
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 
 Tier = Literal["deployment", "workspace", "agent", "channel", "thread", "routine"]
 TIER_ORDER: Final[tuple[Tier, ...]] = get_args(Tier)
@@ -29,10 +30,10 @@ Binding = Literal["turn", "session_mutable", "session_identity", "provision", "r
 in place on the next message. ``session_identity``: held by the live session until ``/new`` or a
 replacement (system prompt, skills, memory). ``provision``: on the agent's next save or sync.
 ``restart``: read once when the process starts."""
-Category = Literal["model_input", "chat", "capabilities", "limits", "guardrails"]
+Category = Literal["model_input", "chat", "capabilities", "web", "limits", "guardrails"]
 Requirement = Literal[
     "platform_adapter",
-    "anthropic_key",
+    "memory_store",
     "compute_setup",
     "notebook_host",
     "report_host",
@@ -42,18 +43,24 @@ Requirement = Literal[
     "teams_public_url",
     "support_channel",
     "support_credits",
+    "web_public_url",
+    "artifact_workspace",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
+``memory_store``: the place's backend has a memory store (`snapshot._memory_store_set_up`).
 ``support_channel``: the platform has a request channel, the deployment's or the workspace's own.
 ``support_credits``: people have credits to ask (Everyone above 0, or any limit).
+``artifact_workspace``: the workspace has artifacts (`DAIMON_ARTIFACT_PAGES__WORKSPACES`); outside
+it the feature does not exist (`in_workspace`).
 The rest name one integration's setup: its operator switch or host address, credentials and keys."""
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
 
-_ANTHROPIC, _GEMINI, _OPENAI = (
+_ANTHROPIC, _GEMINI, _OPENAI, _SELFHOSTED = (
     MANAGED_AGENTS.provider,
     INLINE_REUSE.provider,
     PERSISTENT_WORKSPACE.provider,
+    LOOP.provider,
 )
 
 _BY_EFFECT: Final[Mapping[Effect, Combine]] = {
@@ -68,12 +75,11 @@ _OFF_ON: Final[Mapping[str, str]] = {"off": "Off", "on": "On"}
 """A guardrail's on/off: On is the stricter value, so it comes last."""
 EVERY_PLATFORM: Final[frozenset[str]] = frozenset({"*"})
 """`platforms` for a feature that applies wherever a turn runs, chat or not (web, CLI, MCP)."""
-_MANAGED_AGENTS_ONLY: Final[Mapping[str, tuple[Tier, ...]]] = {_GEMINI: (), _OPENAI: ()}
-"""Runs only on Claude agent turns; Gemini and OpenAI agents never get it."""
 BACKEND_NAMES: Final[Mapping[str, str]] = {
     _ANTHROPIC: "Claude",
     _GEMINI: "Gemini",
     _OPENAI: "OpenAI",
+    _SELFHOSTED: "Self-hosted",
 }
 BUILTIN_TOOLS: Final[tuple[str, ...]] = (
     "bash", "read", "edit", "write", "grep", "glob", "web_fetch", "web_search",
@@ -271,9 +277,9 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         binds="provision",
         doc=(
-            "Instructions at the top of the agent's prompt on where its keys, repo, memory and "
-            "files are and what it may share. Off leaves the agent's own prompt and the safety "
-            "rules. Applies the next time the agent is saved."
+            "Instructions atop the agent's prompt: where its keys, repo, memory and files are"
+            " and what it may share. Off leaves its own prompt and the safety rules. Applies "
+            "when the agent is next saved."
         ),
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
@@ -290,9 +296,9 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent", "channel", "thread"),
         binds="turn",
         doc=(
-            "The agent knows about the web app: messages, routine runs and tool results carry "
-            "its address and the pages it may link to, its invite and access tools are offered, "
-            "and Daimon's cards show buttons into it. Off leaves it out."
+            "The agent knows the web app: messages, routine runs and tool results carry its "
+            "address and linkable pages, it gets the invite and access tools, and cards show "
+            "buttons into it. Off leaves it out."
         ),
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
@@ -323,10 +329,9 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "Before each chat message, the agent's connected servers that offer a context tool "
-            "see the message, and their answers go in front of it as quoted text. Claude agents "
-            "only."
+            "see the message, and their answers go in front of it as quoted text. Other "
+            "providers: needs connectors on."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         legacy_env=("DAIMON_MCP_CONTEXT__ENABLED",),
         page="features.md#connected-server-briefing",
@@ -369,7 +374,6 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
 
 
 _KEPT = "A conversation keeps what it started with until /new."
-_FIXED_ON: Final[Mapping[str, str]] = {_GEMINI: "on", _OPENAI: "on"}
 _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
     FeatureSpec(
         key="platform_prompt",
@@ -399,11 +403,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills Daimon adds for the chat app, such as its formatting. They need the read "
-            "tool, so they are off wherever it is. A conversation keeps what it started with "
-            "until /new. Claude agents only."
+            "Daimon's skills for the chat app, such as formatting; Dynamic loads them when "
+            f"needed. Claude and self-hosted agents need the read tool. {_KEPT}"
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
@@ -419,11 +421,10 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills listed on the agent. Off leaves them out of new conversations; "
-            "the agent keeps its list. Skills need the read tool. "
-            f"{_KEPT} Always on for Gemini and OpenAI agents."
+            "The agent's own skills. Off leaves them out, except on pinned Gemini or OpenAI "
+            "agents; Dynamic loads them when needed. Claude and self-hosted agents need the "
+            f"read tool. {_KEPT}"
         ),
-        backend_fixed=_FIXED_ON,
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
@@ -439,8 +440,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills added to a channel. They need the read tool, so they are off wherever it "
-            "is. A conversation keeps what it started with until /new."
+            "A channel's own skills; Dynamic loads them when needed. Claude and self-hosted "
+            f"agents need the read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
@@ -461,7 +462,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"On never adds it anywhere else. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -474,13 +475,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         default="on",
         tiers=TIERS,
         binds="session_identity",
-        doc=(
-            "The agent's memory shared by everyone who talks to it. "
-            f"{_KEPT} Always on for Gemini and OpenAI agents."
-        ),
-        backend_fixed=_FIXED_ON,
+        doc=f"The agent's memory shared by everyone who talks to it. {_KEPT}",
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -498,7 +495,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"leaves such a channel with no memory at all. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -525,7 +522,7 @@ _ADMIN: Final = Authority(DelegatedAction.CHANNEL_PERMISSIONS)
 # Monitoring keeps what people say: workspace admins switch it on, an agent's owner may not.
 _ADMIN_NOT_OWNER: Final = Authority(DelegatedAction.CHANNEL_PERMISSIONS, agent_owner=False)
 WEB_MODULES: Final[tuple[str, ...]] = (
-    "chat", "agents", "channels", "routines", "credits", "integrations", "workflows",
+    "chat", "agents", "channels", "routines", "credits", "integrations", "workflows", "evals",
 )  # fmt: skip
 _WORKFLOW_TIERS: Final[tuple[Tier, ...]] = ("deployment", "workspace", "agent", "channel")
 
@@ -557,6 +554,32 @@ def _shown(
         platforms=platforms,
         authority=authority,
         **more,  # pyright: ignore[reportArgumentType]
+    )
+
+
+_STAGED: Final[Mapping[str, str]] = {"on": "On", "shadow": "Report only", "off": "Off"}
+
+
+def _staged(
+    key: str, name: str, doc: str, *, page: str, category: Category = "capabilities"
+) -> FeatureSpec:
+    """A staged switch: Off, then Report only, then On, for the whole server or one workspace.
+    Off by default and a server admin's call. Its tools (`daimon.core.staged_tools`) are offered
+    only at On (`hides_tools`); Report only works out what On would do and changes nothing.
+    `doc` stays a few words: the generated `docs/features.md` has a word budget."""
+    return FeatureSpec(
+        key=key,
+        name=name,
+        category=category,
+        effect="capability",
+        values=_STAGED,
+        default="off",
+        tiers=("deployment", "workspace"),
+        binds="session_mutable",
+        doc=doc,
+        page=page,
+        platforms=EVERY_PLATFORM,
+        authority=_SERVER_ADMIN,
     )
 
 
@@ -722,7 +745,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     _shown(
         "tool_server_names",
         "Tool server names",
-        "Tool lines on the working card name the connected server each tool belongs to.",
+        "Tool lines on the working card include the connected server name for untitled tools.",
         tiers=("workspace", "agent"),
         default="on",
         page="features.md#tool-server-names",
@@ -765,9 +788,9 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="restart",
         doc=(
-            "Every message in private and shared channels is read through Microsoft Graph, not "
-            "only the ones that mention the agent. Needs the public address the bot is reached "
-            "at. Whoever runs Daimon sets it, and it applies after a restart."
+            "Every message in private and shared channels is read through Microsoft Graph, "
+            "not only mentions of the agent. Needs the bot's public address. Whoever runs "
+            "Daimon sets it; it applies after a restart."
         ),
         platforms=frozenset({"teams"}),
         requires=("teams_public_url",),
@@ -870,13 +893,22 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         authority=_SERVER_ADMIN,
         page="permissions.md#warn-about-outsiders",
     ),
+    _staged(
+        "spaces",
+        "Spaces",
+        "Report only and On keep the chat platform's raw member and channel facts, where it "
+        "publishes them. On, it also sets the `room` claim signed tool servers see for a "
+        "person's own messages there.",
+        page="features.md#spaces",
+        category="guardrails",
+    ),
 )
 
 _WORKSPACE: Final[tuple[FeatureSpec, ...]] = tuple(
     FeatureSpec(
         key=f"web.{module}",
         name=f"Web app: {module}",
-        category="capabilities",
+        category="web",
         effect="capability",
         values=_ON_OFF,
         default="on",
@@ -911,8 +943,22 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         page="approvals.md#when-daimon-asks",
     ),
     FeatureSpec(
+        key="eval_package_registries",
+        name="Eval sandbox registries",
+        category="guardrails",
+        effect="guardrail",
+        values={"passthrough": "Reach registries", "deny": "Block registries"},
+        default="deny",
+        tiers=("deployment",),
+        binds="turn",
+        doc="Block answers installs from the fake world.",
+        platforms=EVERY_PLATFORM,
+        authority=_ADMIN,
+        page="evals.md#sandboxes",
+    ),
+    FeatureSpec(
         key="host_call_gate",
-        name="Approve cards for OpenAI and Gemini",
+        name="Approve cards on other providers",
         category="guardrails",
         effect="guardrail",
         values=_OFF_ON,
@@ -920,16 +966,17 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "On an OpenAI or Gemini agent, a tool that needs approval posts an Approve card "
-            "and runs once the person presses it. Off refuses those tools there."
+            "On an OpenAI or Gemini agent, a tool needing approval posts an Approve card; "
+            "Off refuses it. Self-hosted agents always ask; Off refuses only relayed connector "
+            "asks."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        page="providers.md#what-daimon-adds-on-other-providers",
     ),
     FeatureSpec(
         key="mcp_connector_relay",
-        name="Connectors on OpenAI and Gemini",
+        name="Connectors on other providers",
         category="guardrails",
         effect="guardrail",
         values=_OFF_ON,
@@ -937,24 +984,39 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "An agent's own connectors work on OpenAI and Gemini agents with the person's "
-            "sign-in, and that provider receives what they return. Off leaves them out."
+            "Connectors work on OpenAI, Gemini and self-hosted agents with "
+            "the person's sign-in (agent-wide only in a shared thread); the provider gets "
+            "their answers. Off: none."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        page="providers.md#what-daimon-adds-on-other-providers",
     ),
     FeatureSpec(
         key="provider_keys_file",
-        name="Keys on OpenAI and Gemini",
+        name="Keys on other providers",
         category="guardrails",
         effect="guardrail",
         values=_ON_OFF,
         default="on",
         tiers=("deployment",),
         binds="turn",
-        doc="Sends the keys file to OpenAI and Gemini.",
-        page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        doc="Sends the keys file to other providers.",
+        page="providers.md#what-daimon-adds-on-other-providers",
+        platforms=EVERY_PLATFORM,
+        authority=_ADMIN,
+    ),
+    FeatureSpec(
+        key="selfhosted_harness",
+        name="Self-hosted models",
+        category="guardrails",
+        effect="guardrail",
+        values=_ON_OFF,
+        default="on",
+        tiers=("deployment",),
+        binds="turn",
+        doc="Runs turns on the models a team's harness offers.",
+        page="self-hosted-harness.md#turn-it-off",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
     ),
@@ -1026,10 +1088,9 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("workspace", "agent"),
         binds="turn",
         doc=(
-            "Ask shows a card with the destination and duration before a watch is made "
-            "or resumed. Skip makes it without the card, in the same thread for the "
-            "default duration. Editing a watch, long jobs and key rotation keep asking. "
-            "Only a server admin sets it."
+            "Ask shows the destination and duration on a card before a watch is made or "
+            "resumed; Skip makes it in the same thread for the default duration. Edits, long "
+            "jobs and key rotation still ask. Only a server admin sets it."
         ),
         platforms=EVERY_PLATFORM,
         authority=_SERVER_ADMIN,
@@ -1049,7 +1110,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "Ask shows a card to start or extend a cloud computer. Skip: no card, default time "
-            "only; OpenAI and Gemini still ask. Only a server admin sets it."
+            "only; OpenAI, Gemini and self-hosted agents still ask. Only a server admin sets it."
         ),
         page="compute.md#how-sessions-work",
         platforms=EVERY_PLATFORM,
@@ -1138,17 +1199,21 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
             (
                 "monitor_direct_messages",
                 "Monitor direct messages",
-                "Keeps what people ask this agent in direct messages and private chats, and "
-                "what it answers, for admins to read. Daimon does not tell people; tell them "
-                "yourself. Kept from when it is turned on, for the retention period.",
+                (
+                    "Keeps questions to this agent in direct messages and private chats, and its "
+                    "answers, for admins to read. Daimon does not tell people; tell them yourself. "
+                    "Kept from when it is on, for the retention period."
+                ),
             ),
             (
                 "monitor_mcp",
                 "Monitor coding tools",
-                "Keeps what people ask this agent from their coding tools and what it answers, "
-                "plus the name, time and outcome of their other tool calls, never what they "
-                "sent or returned. Daimon does not tell people; tell them yourself. Kept "
-                "from when it is turned on, for the retention period.",
+                (
+                    "Keeps questions to this agent from coding tools, its answers, and the "
+                    "name, time and outcome of other tool calls, never their content. Daimon "
+                    "does not tell people; tell them yourself. Kept from when it is on, for the "
+                    "retention period."
+                ),
             ),
         )
     ),
@@ -1171,8 +1236,34 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
 )
 
 
+WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
+session gets it where the capability is On or Dynamic at its place (`feature_skill_refs`), and
+a workspace where the capability does not exist (`in_workspace`) is seeded without it."""
+GUIDE_SKILLS: Final[Mapping[str, str]] = {
+    "marimo_notebooks": "notebooks",
+    "microsoft-365": "microsoft_365",
+    "workflow-authoring": "workflows",
+}
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides, delivered as
+`defaults/` lists it (the agent's own or a platform skill) whatever the capability's value.
+Dynamic leaves it to the loader where a session carries it; On and Off do not move it."""
+DYNAMIC: Final = "dynamic"
+"""On, but the session's skills are loaded on demand (`skill_loading`), not attached."""
+SKILL_FEATURES: Final[tuple[str, ...]] = ("platform_skills", "agent_skills", "channel_skills")
+
+
+def _dynamic(spec: FeatureSpec) -> FeatureSpec:
+    """A feature whose On attaches skill files also takes Dynamic, between On and Off
+    (`how-daimon-works.md#skills` explains it)."""
+    if spec.key not in (*SKILL_FEATURES, *WORKSPACE_SKILLS.values(), *GUIDE_SKILLS.values()):
+        return spec
+    values = {"on": spec.values["on"], DYNAMIC: "Dynamic", "off": spec.values["off"]}
+    return replace(spec, values=values)
+
+
 def _features(*specs: FeatureSpec) -> Mapping[str, FeatureSpec]:
-    return {spec.key: spec for spec in specs}
+    return {spec.key: _dynamic(spec) for spec in specs}
 
 
 def _capability(
@@ -1252,8 +1343,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "Watches",
         (
             "The agent can watch a page or feed and start a conversation when it changes. Off"
-            " removes the watch tools here and stops the watches made here. Watches only run "
-            "once whoever runs Daimon allows them, whatever this says."
+            " removes its tools and stops watches made here. Watches only run once whoever "
+            "runs Daimon allows them."
         ),
         legacy_env=("DAIMON_WATCHES__ENABLED",),
         page="watches.md#how-a-watch-works",
@@ -1325,7 +1416,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "notebooks",
         "Notebooks",
-        "The agent can publish and manage notebooks. Off removes the notebook tools here.",
+        "The agent publishes notebooks. Off removes their tools; Dynamic loads their skill "
+        "when needed.",
         requires=("notebook_host",),
         page="features.md#notebooks",
     ),
@@ -1338,6 +1430,15 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#report-publishing",
     ),
     _capability(
+        "artifacts",
+        "Artifacts",
+        "Web pages the agent publishes. Off by default and takes them offline; Dynamic loads "
+        "its skill when needed.",
+        requires=("web_public_url", "artifact_workspace"),
+        page="artifacts.md#before-you-start",
+        default="off",
+    ),
+    _capability(
         "media",
         "Video transcripts",
         "The agent can fetch the transcript of a video. Off removes that tool here.",
@@ -1347,8 +1448,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "microsoft_365",
         "Microsoft 365",
-        "People can connect a Microsoft account and the agent can search, read, write and "
-        "send with it. Off removes the Microsoft tools here.",
+        "The agent searches, reads, writes and sends with a person's Microsoft account. "
+        "Off removes its tools; Dynamic loads its skill when needed.",
         requires=("microsoft_accounts",),
         page="teams.md#microsoft-account-optional",
     ),
@@ -1362,12 +1463,26 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
         doc=(
-            "Anyone who can change a conversation's model may pick an OpenAI or Gemini model "
-            "for it. Off, only the agent's owner or an admin can."
+            "Anyone who can change a conversation's model may pick an OpenAI, Gemini or "
+            "self-hosted model for it. Off, only the owner or an admin can."
         ),
         platforms=EVERY_PLATFORM,
         authority=_SETTINGS,
         page="providers.md#switch-with-a-model-pick",
+    ),
+    FeatureSpec(
+        key="ask_agents",
+        name="Ask other agents",
+        category="capabilities",
+        effect="capability",
+        values=_ON_OFF,
+        default="on",
+        tiers=("deployment", "workspace", "agent", "channel"),
+        binds="turn",
+        doc="Agents may ask other agents.",
+        platforms=EVERY_PLATFORM,
+        authority=_ADMIN_NOT_OWNER,
+        page="helpers.md#ask-other-agents",
     ),
     FeatureSpec(
         key="support_escalation",
@@ -1397,9 +1512,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent", "channel"),
         binds="turn",
         doc=(
-            "A submitted thumbs-down form (reasons, text, person, agent and a "
-            "link to the answer) is also posted where Ask a person requests go, and the form "
-            "says so first. It spends no credits. Off keeps the form in the database only."
+            "A submitted thumbs-down form (reasons, text, person, agent and answer link) is "
+            "also posted where Ask a person requests go, and the form says so first. It spends no "
+            "credits. Off keeps it in the database only."
         ),
         requires=("support_channel",),
         authority=_SETTINGS,
@@ -1432,6 +1547,13 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "its working repository. Off removes those tools here.",
         page="github.md#connect-github",
     ),
+    _staged(
+        "github_user_access",
+        "Personal GitHub access",
+        "In private chats, Daimon uses each person's own GitHub access. Not in use yet.",
+        page="features.md#personal-github-access",
+        category="guardrails",
+    ),
     _capability(
         "lead_intake",
         "Lead intake",
@@ -1441,7 +1563,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "workflows",
         "Workflows",
-        "Run workflows.",
+        "Run workflows; Dynamic loads their skill when needed.",
         page="workflows.md#turn-workflows-on",
         tiers=_WORKFLOW_TIERS,
         authority=_ADMIN,
@@ -1539,10 +1661,12 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "conversation_retention",
         "Conversation history kept",
-        "How long Daimon keeps a conversation after its last message, in channel "
-        "threads, private chats and web threads. An older conversation starts over at "
-        "its next message. 1 year by default; 0 for the whole server keeps conversations "
-        "until deleted. The smallest setting wins.",
+        (
+            "How long Daimon keeps a conversation after its last message, in channel threads, "
+            "private chats and web threads; an older one starts over at its next message. "
+            "1 year by default; 0 for the whole server keeps them until deleted. The smallest "
+            "setting wins."
+        ),
         {"365": "1 year", "180": "180 days", "90": "90 days", "30": "30 days"},
         tiers=("deployment", "workspace"),
         authority=_SERVER_ADMIN,
@@ -1661,9 +1785,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "daily_model_cap",
         "Daily spend per model",
         (
-            "The most the team may spend on one OpenAI or Gemini model a day, at list price. "
-            "The smallest setting wins, and the provider cap whoever runs Daimon sets still "
-            "applies."
+            "The most the team may spend on one OpenAI, Gemini or self-hosted model a day, at "
+            "list price. The smallest setting wins, and the provider cap whoever runs Daimon "
+            "sets still applies."
         ),
         {"20": "$20", "10": "$10", "5": "$5", "2": "$2", "1": "$1"},
         tiers=("deployment", "workspace", "agent"),
@@ -1761,7 +1885,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platforms=EVERY_PLATFORM,
         requires=("repo_memory_setup",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
-        page="repo-memory.md#what-it-holds",
+        page="context.md#what-it-holds",
     ),
     FeatureSpec(
         key="context_provider",
@@ -1774,11 +1898,10 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         binds="turn",
         doc=(
             "A context provider set up for this channel or agent adds what it knows to each "
-            "message. Off skips it here. Claude agents only."
+            "message. Off skips it here."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
-        page="context-providers.md#bind-a-provider",
+        page="context.md#bind-a-provider",
     ),
     FeatureSpec(
         key="history_depth",
@@ -1880,6 +2003,24 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
     *_GUARDRAILS,
 )
 FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
+DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
+
+
+_LOADS_SKILLS: Final = frozenset({_ANTHROPIC, _GEMINI, _OPENAI})
+"""The backends whose conversations can load skills, for every skill feature."""
+
+
+def loads_skills_on(backend: str | None) -> bool:
+    """Whether Dynamic holds on `backend` (unknown: it may); elsewhere it runs as On."""
+    return backend is None or backend in _LOADS_SKILLS
+
+
+def depends_on_at(spec: FeatureSpec, backend: str | None) -> tuple[str, ...]:
+    """What `spec` needs on `backend` (unknown: Claude's). Gemini and OpenAI never open a
+    skill's files with the read tool, so there the skill features need no `tool.read`."""
+    if backend not in (_GEMINI, _OPENAI):
+        return spec.depends_on
+    return tuple(key for key in spec.depends_on if key != "tool.read")
 
 
 def feature(key: str) -> FeatureSpec | None:

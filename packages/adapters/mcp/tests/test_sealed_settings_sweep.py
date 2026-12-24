@@ -29,8 +29,10 @@ from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportU
 from daimon.adapters.mcp.tools import _channel_target as channel_target
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.after_company_data import AFTER_COMPANY_DATA_ALLOWLIST
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import SEALED_REFUSAL
+from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import set_access_policy
@@ -151,10 +153,6 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
         SEALED_REFUSAL,
     ),
     "set_agent_backend": ({"name": NAME, "backend": "openai"}, SEALED_REFUSAL),
-    "set_agent_helpers": (
-        {"agent_id": AGENT, "helpers": [], "origin_context_id": TURN},
-        "No agent called",
-    ),
     "set_agent_owners": (
         {"agent_id": AGENT, "owner": None, "origin_context_id": TURN},
         SEALED_REFUSAL,
@@ -212,13 +210,10 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
 #: refusal. Each is still a refusal that changes nothing; every other swept tool must say
 #: `SEALED_REFUSAL`.
 OTHER_REFUSAL: dict[str, str] = {
-    "set_agent_helpers": (
-        "the isolation view hides a private channel's own agent from anyone outside it, its owner "
-        "included (`sees_agent` has no owner bypass), so the tool finds no such agent"
-    ),
     "set_setup_target": (
-        "the same hiding: a setup target is chosen among the agents the caller sees, and the tool "
-        "only moves the setup thread of the caller's own open channel"
+        "the isolation view hides a private channel's own agent from anyone outside it, its owner "
+        "included (`sees_agent` has no owner bypass): a setup target is chosen among the agents "
+        "the caller sees, and the tool only moves the setup thread of the caller's own open channel"
     ),
     "set_agent_web_access": (
         "an agent kept to its channel takes no web access change from anyone, inside or out "
@@ -256,6 +251,7 @@ _STEP = "a running workflow step's own result or question, held by the step's gr
 _TENANT = "tenant-wide: people, admins, credits, allowances, promo codes, invites, support or providers; not scoped to a channel or an agent"
 _OWN = "the caller's own data or preference"
 _NEW = "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup"
+_PAGES = "a workspace page of the caller: tenant-scoped, a person-gated publish or a page-data read or write; no channel or agent setting"
 _MEMORY = "memory or files of the caller's own session; the isolation view hides a private channel's own agent from an outside caller"
 _CARD = "needs live provider (a request card posted into a channel); the agent and channel go through the isolation view and the caller's origin"
 
@@ -271,6 +267,8 @@ EXEMPT: dict[str, str] = {
     "create_workflow": _WORKFLOW,
     "edit_workflow_draft": _WORKFLOW,
     "publish_workflow": _WORKFLOW,
+    "list_publish_requests": _READS,
+    "decide_publish_request": _WORKFLOW,
     "run_workflow": _WORKFLOW,
     "cancel_workflow_run": _WORKFLOW,
     "retry_workflow_run": _WORKFLOW,
@@ -287,6 +285,14 @@ EXEMPT: dict[str, str] = {
     "approve_server_skill_update": _NEW,
     "archive_my_session": _LIVE,
     "archive_thread": _LIVE,
+    "artifact_db_query": _PAGES,
+    "artifact_db_write": _PAGES,
+    "artifact_delete": _PAGES,
+    "artifact_list": _PAGES,
+    "artifact_publish": _PAGES,
+    "artifact_source": _PAGES,
+    "artifact_transfer": _PAGES,
+    "artifact_upload_url": _PAGES,
     "ask": _TURN,
     "ask_helper": _TURN,
     "await_turn": _TURN,
@@ -353,6 +359,7 @@ EXEMPT: dict[str, str] = {
     "get_credits_spend": _READS,
     "get_environment": _READS,
     "get_feedback_summary": _READS,
+    "get_tool_usage": _READS,
     "get_issue": _READS,
     "get_long_job": _READS,
     "get_message": _READS,
@@ -398,6 +405,7 @@ EXEMPT: dict[str, str] = {
     "list_events": _READS,
     "list_helpers": _READS,
     "list_issues": _READS,
+    "list_loadable_skills": _READS,
     "list_long_jobs": _READS,
     "list_models": _READS,
     "list_monitored_activity": _READS,
@@ -416,6 +424,7 @@ EXEMPT: dict[str, str] = {
     "list_web_groups": _READS,
     "list_web_invites": _READS,
     "list_web_people": _READS,
+    "load_skill": _READS,
     "memory_create": _MEMORY,
     "memory_delete": _MEMORY,
     "memory_str_replace": _MEMORY,
@@ -435,6 +444,7 @@ EXEMPT: dict[str, str] = {
     "read_daimon_docs": _READS,
     "read_daimon_source": _READS,
     "read_thread": _READS,
+    "read_window": _READS,
     "redeem_promo_code": _TENANT,
     "remove_my_data": _OWN,
     "rename_thread": _LIVE,
@@ -496,12 +506,26 @@ EXEMPT: dict[str, str] = {
     "update_web_person": _TENANT,
     "wait_for_helpers": _TURN,
     "web_fetch": _READS,
+    "web_search": "eval runs only; the fake world answers it and changes no setting",
     "where_am_i": _READS,
 }
 
 #: The hub mount's tools. It forwards turns to a Daimon and lists sessions; it changes no setting.
 _HUB = "forwards a turn or reads a session of a Daimon; changes no channel or agent setting"
 HUB_EXEMPT: dict[str, str] = {
+    **{
+        name: _PAGES
+        for name in (
+            "artifact_db_query",
+            "artifact_db_write",
+            "artifact_delete",
+            "artifact_list",
+            "artifact_publish",
+            "artifact_source",
+            "artifact_transfer",
+            "artifact_upload_url",
+        )
+    },
     "ask": _HUB,
     "await_turn": _HUB,
     "continue_turn": _HUB,
@@ -782,3 +806,9 @@ def test_every_other_refusal_and_origin_free_tool_is_swept() -> None:
             f"{name}: a refusal in other words needs its reason in OTHER_REFUSAL"
         )
     assert set(NO_ORIGIN) <= set(SWEPT)
+
+
+def test_a_conversation_that_read_company_data_keeps_only_reads() -> None:
+    """Every tool it may still call is one this file knows as a read, or a pure conversion."""
+    kept = AFTER_COMPANY_DATA_ALLOWLIST.keys() - COMPANY_DATA_TOOLS - {"search_tools", "convert"}
+    assert {name for name in kept if EXEMPT.get(name) != _READS} == set()

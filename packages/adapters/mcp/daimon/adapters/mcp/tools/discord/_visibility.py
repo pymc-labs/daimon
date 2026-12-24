@@ -8,8 +8,10 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_channel_writable
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core.authz import Place
 from daimon.core.channel_visibility import create_thread_refusal, send_refusal
+from daimon.core.discord_rest import classify_discord_member_404
 from fastmcp.exceptions import ToolError
 
 
@@ -136,6 +138,15 @@ def _check_rename_thread_permission(  # pyright: ignore[reportUnusedFunction]
         raise ToolError("missing send_messages_in_threads permission")
 
 
+def is_public_thread(channel: object) -> bool:
+    """Discord's live word that this is a public thread (a forum post and an announcement
+    thread included): it lies in its parent's room. A private thread is False."""
+    return isinstance(channel, discord.Thread) and channel.type in (
+        discord.ChannelType.public_thread,
+        discord.ChannelType.news_thread,
+    )
+
+
 async def _ensure_thread_parent_cached(  # pyright: ignore[reportUnusedFunction]
     thread: discord.Thread,
 ) -> discord.TextChannel | discord.ForumChannel:
@@ -180,10 +191,23 @@ async def _check_thread_view(  # pyright: ignore[reportUnusedFunction]
             if not await in_thread():
                 raise ToolError("missing view_channel permission")
             return
-        try:
-            await thread.fetch_member(int(user_id))
-        except discord.NotFound as e:
-            raise ToolError("missing view_channel permission") from e
+        if not await _is_thread_member(thread, int(user_id)):
+            raise ToolError("missing view_channel permission")
+
+
+async def _is_thread_member(thread: discord.Thread, user_id: int) -> bool:
+    """Check thread membership, leaving an inconclusive 404 retryable."""
+    try:
+        await thread.fetch_member(user_id)
+    except discord.NotFound as exc:
+        if exc.status == 404 and exc.code == 10003:  # The thread was deleted.
+            return False
+        if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+            return False
+        raise ToolFailedForNow(
+            "Daimon couldn't check your Discord thread membership. Try again."
+        ) from exc
+    return True
 
 
 async def _require_discord_channel_writable(  # pyright: ignore[reportUnusedFunction]

@@ -45,6 +45,7 @@ class VideoPart(Tagged):
     type: Literal["video"] = "video"
     media_type: str
     data_base64: str = Field(min_length=1)
+    filename: str | None = None  # the person's safe file name, where the host knows it
 
 
 class ArtifactPart(Tagged):

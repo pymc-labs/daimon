@@ -716,12 +716,15 @@ async def test_routine_session_is_the_owners_live_dm_session(harness: Harness, r
     )
     stores_a = harness.memory_stores(routine_a.session_id)
     stores_b = harness.memory_stores(routine_b.session_id)
-    assert len(stores_a) == 2, "shared and personal memory are both mounted"
-    assert len(set(stores_a) & set(stores_b)) == 1, "only the shared store is common"
-    assert set(stores_a.values()) == {"read_only" if read_only else "read_write"}
+    (shared_id,) = stores_a.keys() & stores_b.keys()
+    for stores in (stores_a, stores_b):
+        assert len(stores) == 2, "shared and personal memory are both mounted"
+        (personal_id,) = stores.keys() - {shared_id}
+        assert stores[shared_id] == "read_only"
+        assert stores[personal_id] == ("read_only" if read_only else "read_write")
 
 
-RELAY = "https://mcp.example/mcp-identity/grove"
+RELAY = "https://mcp.example/mcp-identity/old-records"
 OWNER_DM = "777001"
 #: The relay credential's binding keys a DM turn's session has without this feature.
 RELAY_TODAY = {
@@ -745,34 +748,37 @@ def _sign_dm_routines(
     harness: Harness,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    on: bool = True,
+    signed: bool = True,
     reply: Callable[[httpx.Request], httpx.Response] | None = None,
 ) -> list[httpx.Request]:
-    """Attach a signed server to the agent, set `dm_routine_claims`, and route the
-    scheduler's real `open_discord_dm` to an offline Discord. Returns its requests."""
+    """Attach a relay server to the agent, signed or else bearer, and route the scheduler's
+    real `open_discord_dm` to an offline Discord. Returns its requests."""
     from daimon.core.config import DiscordSettings, McpIdentitySettings, SignedIdentityServer
     from daimon.core.discord_membership import open_discord_dm
     from pydantic import SecretStr
 
     agent: dict[str, Any] = harness.upstream.state.ma.agents["ag_daimon"]
-    agent["mcp_servers"].append({"type": "url", "name": "grove", "url": RELAY})
-    agent["tools"].append({**SLACK_TOOLSET, "mcp_server_name": "grove"})
-    server = SignedIdentityServer(
-        name="grove",
-        url="https://grove.example/mcp",
-        issuer="daimon",
-        audience="https://grove.example",
-        channel_scoped=False,
-        routine_claims=True,
-        dm_routine_claims=on,
-    )
+    agent["mcp_servers"].append({"type": "url", "name": "old-records", "url": RELAY})
+    agent["tools"].append({**SLACK_TOOLSET, "mcp_server_name": "old-records"})
+    url = "https://old-records.example/mcp"
+    server = (
+        SignedIdentityServer(
+            name="old-records", url=url, channel_scoped=False,
+            issuer="daimon", audience="https://old-records.example",
+        )
+        if signed
+        else SignedIdentityServer(
+            name="old-records", url=url, channel_scoped=False, auth="bearer",
+            workspaces=frozenset({f"discord:{GUILD}"}), agents=("daimon",),
+        )
+    )  # fmt: skip
     harness.settings = harness.settings.model_copy(
         update={
             "discord": DiscordSettings(bot_token=SecretStr("bot-token")),
             "mcp_identity": McpIdentitySettings(servers=[server]),
         }
     )
-    harness.deps = replace(harness.deps, relay_unscoped=frozenset({"grove"}))
+    harness.deps = replace(harness.deps, relay_unscoped=frozenset({"old-records"}))
     requests: list[httpx.Request] = []
     answer_open = reply or _opened()
 
@@ -820,15 +826,16 @@ async def _today(harness: Harness, sid: str) -> dict[str, str]:
     return {"agent_name": "daimon", "session": key, "grant": grant}
 
 
-@pytest.mark.parametrize("on", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize("signed", [True, False], ids=["signed", "bearer-only"])
 async def test_a_signed_dm_routine_binds_its_owners_opened_dm_into_the_relay_credential(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch, on: bool
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, signed: bool
 ):
     """The owner's first-ever DM is opened, sending nothing, and bound with the routine,
-    its owner, the live execution and its revision. Off: today's binding, nothing opened."""
+    its owner, the live execution and its revision. A deployment with no signed server:
+    today's binding, nothing opened."""
     from daimon.core.mcp_identity import parse_relay_claim
 
-    requests = _sign_dm_routines(harness, monkeypatch, on=on)
+    requests = _sign_dm_routines(harness, monkeypatch, signed=signed)
     assert await harness.conversation() is None, "the owner never wrote to the bot"
     reply = await harness.routine()
     async with harness.factory() as db:
@@ -839,7 +846,7 @@ async def test_a_signed_dm_routine_binds_its_owners_opened_dm_into_the_relay_cre
     execution = daimon["metadata"]["daimon_routine_execution"]
     assert daimon["metadata"]["daimon_routine_id"] == str(row.id), "the ordinary credential"
     assert not any("relay" in key for key in daimon["metadata"]), "and no relay binding"
-    if not on:
+    if not signed:
         assert claim == today
         assert {k for k in relay["metadata"] if "relay" in k} == RELAY_TODAY
         assert requests == []
@@ -1841,13 +1848,24 @@ async def test_routine_origin_cannot_promote_handoffs_to_attended(harness: Harne
                 now=datetime.now(UTC),
             )
         assert origin is not None
-        observed.append(origin.attended)
+        observed.append((origin.attended, origin.direct_mention_message_id, origin.lease_holder))
+        async with harness.factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": origin.id},
+                )
+                is True
+            )
         async for chunk in answer("unattended parent")(upstream, sid):
             yield chunk
 
     harness.upstream.scripts = [inspect]
     result = await harness.routine()
-    assert result.text == "unattended parent" and observed == [False]
+    assert result.text == "unattended parent" and observed == [(False, None, None)]
 
 
 async def test_routine_origin_holds_own_dm_reach_and_has_read_nothing_through_it(

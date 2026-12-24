@@ -12,7 +12,10 @@ results, so a feature that is Off here is not found (`_SEARCHING`).
 
 A tool whose setup this server lacks (`SERVER_SETUP`) leaves every list, that credential's too,
 and its call is refused as not set up: a worker can't judge that setup, and the server's
-settings, so that catalogue, stay fixed while it runs.
+settings, so that catalogue, stay fixed while it runs. So does a tool whose feature does not
+exist in the caller's workspace (`in_workspace`). Where pages are absent or not set up, or off
+for any other caller, the watch tools are listed without their page source and words
+(`without_pages`), and off Discord not at all.
 """
 
 from __future__ import annotations
@@ -27,9 +30,14 @@ import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
-from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
+from daimon.adapters.mcp.tools.skill_loading import session_skills
+from daimon.core.after_company_data import after_company_data_refusal
+from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
-from daimon.core.features.registry import FEATURES
+from daimon.core.door_registration import personal_registrations
+from daimon.core.features.deployment import in_workspace
+from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
 from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
@@ -40,22 +48,28 @@ from daimon.core.features.tool_gate import (
     server_gate_key,
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
-from daimon.core.mux_backend import resource_scope
-from daimon.core.own_tools import candidate_old_names
+from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
+from daimon.core.personal_tools import COMPANY_DATA_TOOLS
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
+from daimon.core.skill_loading import SKILL_LOADER_TOOLS
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.routines import get_routine
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon.core.stores.session_settle_state import AgentChatSession, find_agent_chat_session
+from daimon.core.stores.session_settle_state import (
+    AgentChatSession,
+    find_agent_chat_session,
+    has_read_company_data,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolCall
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
-from fastmcp.exceptions import ToolError
+from daimon.core.workflows.runs import running_action_tool
+from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
+from sqlalchemy.exc import SQLAlchemyError
 
 import mcp.types as mt
 
@@ -79,6 +93,22 @@ def _unset_refusal(tool: str, key: str) -> str:
         f"{FEATURES[key].name} isn't set up here yet, so {tool} can't run. Nothing was done. "
         "Ask whoever runs Daimon to set it up."
     )
+
+
+def _pageless(settings: Settings, tenant_id: uuid.UUID) -> bool:
+    """Whether pages are absent from the workspace or not set up on this server."""
+    pages = FEATURES["artifacts"]
+    return not in_workspace(pages, settings, tenant_id) or not server_setup_met(pages, settings)
+
+
+def _watchless(settings: Settings, auth: AuthIdentity) -> bool:
+    """Without pages, watches are Discord's alone, as before pages."""
+    return auth.platform != "discord" and _pageless(settings, auth.tenant_id)
+
+
+def absent_refusal(tool: str) -> str:
+    """A tool whose feature does not exist in the caller's workspace (`in_workspace`)."""
+    return f"{tool} isn't available here. Nothing was done."
 
 
 _UNREADABLE: Final = (
@@ -204,12 +234,7 @@ async def find_executing_agent(
     runtime: McpRuntime, auth: AuthIdentity, derived: uuid.UUID
 ) -> ExecutingAgent | None:
     """The agent behind `derived`, read as fresh as the provider listing; None when there is
-    none (deleted, archived or another tenant's)."""
-    if auth.anthropic_disabled or anthropic_disabled():
-        record = await SelfHostedAgents(runtime.session_factory).find_by_derived_uuid(
-            resource_scope(tenant_id=str(auth.tenant_id)), derived
-        )
-        return None if record is None else ExecutingAgent(record.ref.id, record.spec.name)
+    none (deleted, archived or another tenant's). A self-hosted reply reads it the same way."""
     agent = await find_agent_by_derived_uuid_cached(
         runtime.client,
         runtime.resolver_cache,
@@ -246,6 +271,56 @@ def _lists_everything(auth: AuthIdentity) -> bool:
     return auth.chat_agent_id is not None and auth.agent_id is None
 
 
+async def _loads_skills(runtime: McpRuntime, auth: AuthIdentity) -> bool:
+    """Whether the calling session has skills left to load; no read without a session grant,
+    and False when the read fails."""
+    if auth.chat_session_id is None:
+        return False
+    try:
+        return bool((await session_skills(runtime, auth)).skills)
+    except Exception:  # named boundary: the loader stays hidden; its calls still refuse
+        log.warning("capability_gate.loadable_read_failed", exc_info=True)
+        return False
+
+
+async def _in_agent_chat(runtime: McpRuntime, auth: AuthIdentity) -> bool:
+    """Whether the credential is from an unplaced Discord agent chat with a personal
+    registration in its workspace. A failed lookup keeps the tools hidden."""
+    if (
+        auth.platform != "discord"
+        or auth.hold is not None
+        or auth.requester_account_id is not None
+        or not any(
+            target.workspace_id == auth.external_id
+            for target in personal_registrations(runtime.settings)
+        )
+    ):
+        return False
+    try:
+        found = await _agent_chat_session(runtime, auth)
+    except SQLAlchemyError:
+        log.warning("capability_gate.agent_chat_read_failed", exc_info=True)
+        return False
+    return found is not None and found[0].channel_id is None
+
+
+async def _after_company_data(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, arguments: Mapping[str, Any]
+) -> str | None:
+    """The rule a paused call is answered by (`_agent_chat_safety`), held again on arrival.
+
+    It also stops a call that was allowed just before the read was recorded."""
+    call = ToolCall(
+        tool_use_id="", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=dict(arguments)
+    )
+    refusal = after_company_data_refusal(call)
+    if refusal is None or (found := await _agent_chat_session(runtime, auth)) is None:
+        return None
+    async with runtime.session_factory() as db:
+        read = await has_read_company_data(db, managed_session_id=found[0].managed_session_id)
+    return refusal if read else None
+
+
 _NO_STEP: Final = "This workflow step isn't running, so Daimon's tools can't run for it."
 
 
@@ -256,7 +331,22 @@ async def step_refusal(
     (`agent_step.work_decider`) as its Managed Agents session refuses it: another step's id,
     editing automations, a tool its list leaves out, a write it may not make. None: allowed.
     Managed Agents decides in the session, so only a provider turn's credential (its registry
-    row's surface) or a self-hosted harness's is decided here."""
+    row's surface) or a self-hosted harness's is decided here. An Action step's own-tool
+    credential (`auth.action_step`) calls only its running step's listed tool."""
+    if auth.action_step:
+        if auth.workflow_run_id is None or auth.execution_id is None:
+            return _NO_STEP
+        async with runtime.session_factory() as session:
+            allowed = await running_action_tool(
+                session,
+                tenant_id=auth.tenant_id,
+                run_id=auth.workflow_run_id,
+                step_id=auth.execution_id,
+            )
+        if allowed is None:
+            return _NO_STEP
+        own = tool in ACTION_STEP_TOOLS and allowed == f"{DAIMON_SERVER_NAME}/{tool}"
+        return None if own else "This workflow step calls only its own tool."
     if auth.workflow_run_id is None or not auth.server_decides_step:
         return None
     step = await running_step_decider(
@@ -292,26 +382,31 @@ async def _refusal_for(
     runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: object
 ) -> tuple[str, str] | None:
     """Why `tool`'s capability refuses it at the caller's place, with the audit reason."""
+    # Off Discord the watch tools exist only where pages are on, as before pages.
+    watch = tool in WATCH_TOOLS and auth.platform != "discord"
+    if watch and _pageless(runtime.settings, auth.tenant_id):
+        return absent_refusal(tool), UNSET_REASON
     key = server_gate_key(tool)
     if key is None:
         return None
+    if not in_workspace(FEATURES[key], runtime.settings, auth.tenant_id):
+        return absent_refusal(tool), UNSET_REASON
     if not server_setup_met(FEATURES[key], runtime.settings):
         return _unset_refusal(tool, key), UNSET_REASON
+    keys = (key, "artifacts") if watch else (key,)
     try:
         places = await caller_places(runtime, auth, origin_context_id)
         found = [
-            (
-                await resolve_features(
-                    runtime.session_factory, runtime.settings, place, keys=(key,)
-                )
-            ).get(key)
+            await resolve_features(runtime.session_factory, runtime.settings, place, keys=keys)
             for place in places
         ]
     except Exception:  # named boundary: an unreadable feature refuses the call
         log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
         return _UNREADABLE, DENIAL_REASON
-    if any(hides_tools(feature) for feature in found):
+    if any(hides_tools(place.get(key)) for place in found):
         return _refusal(tool, key), DENIAL_REASON
+    if watch and any(hides_tools(place.get("artifacts")) for place in found):
+        return absent_refusal(tool), DENIAL_REASON
     return None
 
 
@@ -361,7 +456,15 @@ class CapabilityGateMiddleware(Middleware):
                 _SEARCHING.reset(token)
         if not isinstance(auth, AuthIdentity):
             return await call_next(context)
+        if (
+            tool in COMPANY_DATA_TOOLS
+            and auth.daimon_tools is not None
+            and tool not in auth.daimon_tools
+        ):
+            raise NotFoundError(f"Unknown tool: {tool!r}")
         arguments = context.message.arguments or {}
+        if refused := await _after_company_data(self._runtime, auth, tool, arguments):
+            raise ToolError(refused)
         origin_context_id = arguments.get("origin_context_id")
         parts = candidate_old_names(tool, arguments)
         # A new own tool is refused here only when every older tool its call can stand
@@ -388,20 +491,57 @@ class CapabilityGateMiddleware(Middleware):
         if not isinstance(auth, AuthIdentity):
             return tools
         settings = self._runtime.settings
-        unset = gated_tools(k for k in GATED_KEYS if not server_setup_met(FEATURES[k], settings))
+        unset = gated_tools(
+            k
+            for k in GATED_KEYS
+            if not server_setup_met(FEATURES[k], settings)
+            or not in_workspace(FEATURES[k], settings, auth.tenant_id)
+        )
         tools = [t for t in tools if t.name not in unset or not _gated(t.name)]
+        # Listed only where the agent's own tool list names them, so no list ever changes;
+        # any other agent finds them by search, in an agent chat alone.
+        if auth.daimon_tools is not None or not (
+            _SEARCHING.get() and await _in_agent_chat(self._runtime, auth)
+        ):
+            hidden = COMPANY_DATA_TOOLS - (auth.daimon_tools or frozenset())
+            tools = [t for t in tools if t.name not in hidden]
+        pageless = _pageless(settings, auth.tenant_id)
+        if _watchless(settings, auth):
+            tools = [t for t in tools if t.name not in WATCH_TOOLS]
         if _lists_everything(auth) and not _SEARCHING.get():
-            return tools
+            # The skill loader is found by search only, so the catalogue stays as it was.
+            tools = [t for t in tools if t.name not in SKILL_LOADER_TOOLS]
+            return [without_pages(t) for t in tools] if pageless else tools
         try:
             places = await caller_places(self._runtime, auth, None)
             found = [
                 await resolve_features(
-                    self._runtime.session_factory, self._runtime.settings, place, keys=GATED_KEYS
+                    self._runtime.session_factory,
+                    self._runtime.settings,
+                    place,
+                    keys=(*GATED_KEYS, *DYNAMIC_KEYS),
                 )
                 for place in places
             ]
         except Exception:  # named boundary: the list stays whole; every call is still checked
             log.warning("capability_gate.list_read_failed", exc_info=True)
+            found = []
+        dynamic = any(place.get(key).value == DYNAMIC for place in found for key in DYNAMIC_KEYS)
+        # Only a session with skills left to load sees the loader (`tools/skill_loading.py`),
+        # and its session is read only where a skill feature is Dynamic now. So a conversation
+        # started under Dynamic whose place later leaves it no longer finds the loader by
+        # search, but a direct call still serves its recorded skills.
+        if not dynamic or not await _loads_skills(self._runtime, auth):
+            tools = [t for t in tools if t.name not in SKILL_LOADER_TOOLS]
+        # Where pages are absent or off, the watch tools never name pages, and off Discord
+        # they are gone, as without pages.
+        if pageless or any(hides_tools(place.get("artifacts")) for place in found):
+            tools = [
+                without_pages(t)
+                for t in tools
+                if auth.platform == "discord" or t.name not in WATCH_TOOLS
+            ]
+        if not found:
             return tools
         off = gated_tools(
             key for key in GATED_KEYS if any(hides_tools(place.get(key)) for place in found)

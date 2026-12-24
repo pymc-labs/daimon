@@ -6,7 +6,7 @@ import json
 from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Protocol, cast
 
 from pydantic import JsonValue
 
@@ -167,6 +167,19 @@ class OpenAIUsage:
         value = await self._observe(session, *await self._settled(session, turn))
         return () if value.thread_id is not None else (value,)
 
+    @owned
+    async def retained_turn(
+        self, scope: Scope, session: ResourceRef, turn_id: str
+    ) -> tuple[UsageObservation, ...]:
+        """Keep the last root meter or mark it unknown for the host's late re-read."""
+        self._c.check(scope, session, "session")
+        meter = await self._revisions.latest(session, "openai:turn:" + turn_id)
+        if meter is None:
+            meter = {"usage": self._terminal.get((session, turn_id)), "subagent_id": None}
+        if meter.get("subagent_id") is not None:
+            return ()
+        return (await self._revise(session, turn_id, meter),)
+
     async def _settled(self, session: ResourceRef, turn: Object) -> tuple[Object, bool]:
         """The turn with usage filled in, and whether that fill is a fallback.
 
@@ -209,8 +222,19 @@ class OpenAIUsage:
         # a new revision, never the fallback's revision with another value.
         if final:
             meter["final"] = True
-        rev = await self._revisions.revise(session, "openai:turn:" + text(turn["id"]), meter)
-        return observation(turn, session, revision=rev, web_searches=searches, final=final)
+        return await self._revise(session, text(turn["id"]), meter)
+
+    async def _revise(
+        self, session: ResourceRef, turn_id: str, meter: Mapping[str, JsonValue]
+    ) -> UsageObservation:
+        rev = await self._revisions.revise(session, "openai:turn:" + turn_id, meter)
+        return observation(
+            {"id": turn_id, **meter},
+            session,
+            revision=rev,
+            web_searches=cast(int, meter.get("web_searches", 0)),
+            final=meter.get("final") is True,
+        )
 
     async def _searches(self, session: ResourceRef, turn: Object) -> int:
         """Billable searches of an ended turn, read from its items.

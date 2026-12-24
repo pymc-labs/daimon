@@ -21,8 +21,9 @@ from qa.live.types import (
     Message,
     Pending,
     Turn,
+    card_components,
     card_text_of,
-    component_text,
+    footer_texts,
     obj,
     objects,
     text_components,
@@ -365,10 +366,7 @@ def evaluate(assertion: Assertion, turns: list[Turn], backend: Backend, judge: J
                         continue
                     if elapsed <= maximum and any(
                         re.search(assertion.pattern or "", part, re.MULTILINE)
-                        for part in (
-                            text_components(obj(snapshot.get("message")))
-                            + component_text(obj(snapshot.get("message")))
-                        )
+                        for part in card_components(obj(snapshot.get("message")))
                     ):
                         matched = True
                 if not matched and (
@@ -467,11 +465,8 @@ def evaluate(assertion: Assertion, turns: list[Turn], backend: Backend, judge: J
                         str(m["id"])
                         for m in messages
                         if any(
-                            re.search(
-                                r"<?\$[0-9]+(?:\.[0-9]+)?\s+used\b",
-                                str(obj(e.get("footer")).get("text", "")),
-                            )
-                            for e in objects(m.get("embeds"))
+                            re.search(r"<?\$[0-9]+(?:\.[0-9]+)?\s+used\b", text)
+                            for text in footer_texts(m)
                         )
                     ]
                     last = messages[-1] if messages else {}

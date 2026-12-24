@@ -29,6 +29,7 @@ the DB binding is the isolation boundary).
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 
@@ -42,6 +43,8 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store, delete_memory_store
+from daimon.core.session_exit import finish_door_recovery, is_protected
+from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import (
     clear_channel_memory_store,
     clear_memory_store,
@@ -98,6 +101,13 @@ READ_ONLY_MEMORY_INSTRUCTIONS = (
     "This is shared persistent memory, mounted read-only for this conversation. "
     "Consult it when useful, but do not create, update, rename, or delete memory files. "
     "Do not attempt to save facts from this turn into persistent memory."
+)
+
+PRIVATE_SHARED_MEMORY_READ_ONLY = "The agent's shared memory is read-only in private chats."
+PRIVATE_SHARED_MEMORY_INSTRUCTIONS = (
+    f"{PRIVATE_SHARED_MEMORY_READ_ONLY} Consult it when useful. Do not write to it. "
+    "Save durable preferences and facts about this person in their personal memory "
+    "when it is writable. Save shared team knowledge from a room where shared memory is writable."
 )
 
 PERSONAL_MEMORY_INSTRUCTIONS = (
@@ -184,33 +194,37 @@ async def _ensure_store(
         {"name": name, "description": description, "metadata": metadata},
         scope=scope,
     )
+
+    async def delete_orphan() -> None:
+        try:
+            await delete_memory_store(anthropic, created.id, scope=scope)
+        except anthropic_errors.APIError as error:
+            _log.warning(
+                "memory_store.orphan_delete_failed",
+                orphan=created.id,
+                causes=backend_refusal_causes(error),
+            )
+
     try:
         async with session_factory() as session, session.begin():
             store_id = await insert_binding(session, created.id)
-    except Exception:
-        # The binding never landed, so nothing references the store we
-        # just created — delete it, or a DB outage mints one unreferenced
-        # active store per session attempt.
-        try:
-            await delete_memory_store(anthropic, created.id, scope=scope)
-        except anthropic_errors.APIError as error:
-            _log.warning(
-                "memory_store.orphan_delete_failed",
-                orphan=created.id,
-                causes=backend_refusal_causes(error),
-            )
+    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+        if is_protected(session_factory) and store_id != created.id:
+            await finish_door_recovery(session_factory, delete_orphan)
         raise
+    except Exception:
+        if is_protected(session_factory):
+            await finish_door_recovery(session_factory, delete_orphan)
+        else:
+            await delete_orphan()
+        raise
+
     if store_id != created.id:
-        # Lost the provisioning race — discard the orphan store.
         _log.info("memory_store.race_lost", orphan=created.id, winner=store_id)
-        try:
-            await delete_memory_store(anthropic, created.id, scope=scope)
-        except anthropic_errors.APIError as error:
-            _log.warning(
-                "memory_store.orphan_delete_failed",
-                orphan=created.id,
-                causes=backend_refusal_causes(error),
-            )
+        if is_protected(session_factory):
+            await finish_door_recovery(session_factory, delete_orphan)
+        else:
+            await delete_orphan()
     else:
         _log.info("memory_store.provisioned", memory_store_id=store_id, name=name)
     return store_id
@@ -227,22 +241,34 @@ def memory_scope(hold: TurnHold | None) -> str | None:
     return f"channel:{hold.platform}:{hold.channel_id}"
 
 
-def memory_instructions(*, read_only: bool, personal_mounted: bool = False) -> str:
-    """The shared mount's instructions; writable ones depend on a personal mount beside it."""
-    if read_only:
+def memory_instructions(
+    *, read_only: bool, personal_mounted: bool = False, shared_memory_read_only: bool = False
+) -> str:
+    """Describe the shared mount and any writable personal memory alongside it."""
+    if read_only or (shared_memory_read_only and not personal_mounted):
         return READ_ONLY_MEMORY_INSTRUCTIONS
+    if shared_memory_read_only:
+        return PRIVATE_SHARED_MEMORY_INSTRUCTIONS
     return MEMORY_INSTRUCTIONS if personal_mounted else SHARED_ONLY_MEMORY_INSTRUCTIONS
 
 
 def memory_mount(
-    store_id: str, *, read_only: bool, personal_mounted: bool = False
+    store_id: str,
+    *,
+    read_only: bool,
+    personal_mounted: bool = False,
+    shared_memory_read_only: bool = False,
 ) -> BetaManagedAgentsMemoryStoreResourceParam:
     """The same mount intent applies before and after lazy provisioning."""
     return {
         "type": "memory_store",
         "memory_store_id": store_id,
-        "access": "read_only" if read_only else "read_write",
-        "instructions": memory_instructions(read_only=read_only, personal_mounted=personal_mounted),
+        "access": "read_only" if read_only or shared_memory_read_only else "read_write",
+        "instructions": memory_instructions(
+            read_only=read_only,
+            personal_mounted=personal_mounted,
+            shared_memory_read_only=shared_memory_read_only,
+        ),
     }
 
 
@@ -255,13 +281,14 @@ async def ensure_memory_store_and_mount(
     agent_name: str,
     read_only: bool = False,
     personal_mounted: bool = False,
+    shared_memory_read_only: bool = False,
     expected_memory_store_id: str | None = None,
 ) -> BetaManagedAgentsMemoryStoreResourceParam:
     """Return the shared memory-store session resource, provisioning on first use.
 
-    `personal_mounted` says whether the same session also mounts the caller's
-    personal store: the writable instructions then point personal facts there,
-    and otherwise forbid recording them at all. Instructions are per attachment
+    `read_only` applies to the whole conversation. `shared_memory_read_only` applies
+    to the shared store alone. When the personal store is mounted and writable,
+    the instructions point personal facts there. Instructions are per attachment
     and frozen at session creation, so a wording change reaches only new
     sessions and never makes a live one read as drifted.
     An expected ID requires that exact warm binding, without provisioning.
@@ -293,7 +320,12 @@ async def ensure_memory_store_and_mount(
             MA_METADATA_KEY_AGENT: str(agent_id),
         },
     )
-    return memory_mount(store_id, read_only=read_only, personal_mounted=personal_mounted)
+    return memory_mount(
+        store_id,
+        read_only=read_only,
+        personal_mounted=personal_mounted,
+        shared_memory_read_only=shared_memory_read_only,
+    )
 
 
 async def ensure_personal_memory_store_and_mount(
@@ -309,10 +341,9 @@ async def ensure_personal_memory_store_and_mount(
     """Return the caller's personal memory-store session resource, provisioning on first use.
 
     The store is named `personal <account id>`, so it mounts at
-    `/mnt/memory/personal-<account id>/` beside the shared store. Its access
-    follows the shared mount's: a sealed channel or a read-only DM keeps both
-    read-only, or a sealed conversation could be written into memory that the
-    same person's other conversations read.
+    `/mnt/memory/personal-<account id>/` beside the shared store. A sealed channel
+    or a read-only DM keeps both stores read-only to protect conversation data.
+    A private chat's shared-only restriction leaves this store writable.
     """
 
     async def read(session: AsyncSession) -> str | None:
@@ -434,8 +465,13 @@ async def archive_memory_store_for_agent(
     Each store is archived on its own, so one failure does not leave the rest
     live; the first API error is re-raised once every store has been tried.
     Idempotent: unbound agent → no-op; already-archived/missing store on the
-    MA side → binding still retired.
+    MA side → binding still retired. The agent's self-hosted stores are stamped archived
+    first, in Daimon's own database, whatever happens with Anthropic.
     """
+    async with session_factory() as session, session.begin():
+        await selfhosted_memory.archive_stores_for_agent(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     async with session_factory() as session:
         store_id = await get_memory_store_id(session, tenant_id=tenant_id, agent_id=agent_id)

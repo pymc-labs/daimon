@@ -20,6 +20,7 @@ from anthropic.types.beta.sessions import (
 from daimon.core.turn import driver
 from daimon.core.turn.io import TurnEvent, TurnIO, TurnStream, turn_io
 from daimon.core.turn.persistence import TurnPersistence
+from daimon.core.turn.posture import BillingExempt
 from daimon.core.usage_billing import ObservationBilled
 from daimon.testing.turn_fakes import BlockForever, FakeAnthropic, RecordingLifecycle, YieldEvent
 from daimon.testing.turn_leg import LEG_SCOPE
@@ -27,6 +28,7 @@ from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, Scope, ThreadRe
 from mux.contracts.receipts import StopObservation
 from mux.contracts.resources import ProviderBinding
 from mux.contracts.usage import UsageObservation
+from mux.errors import ProviderError
 from mux.state.lease import LeaseBusy
 from mux.state.memory import MemoryStateStore
 from mux.state.store import binding_slot
@@ -159,6 +161,49 @@ async def test_revisions_survive_duplicate_display_ids_and_postrun_replay(
     assert codec.fetches == 1
     assert len(final.content) == 1 and final.content[0].kind == "text"
     assert all(value.input_cache_write_tokens is None for value in recorded)
+
+
+@pytest.mark.parametrize("refusal", ["read", "recorder"])
+async def test_metered_failure_after_a_clean_close(
+    monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    denied = ProviderError("permission", retryable=False)
+
+    class Denied(Codec):
+        async def status(self) -> str:
+            raise denied
+
+        async def replay_usage(self) -> Sequence[UsageObservation]:
+            if refusal == "read":
+                raise ProviderError("auth", retryable=False)
+            return [usage("openai")]
+
+    fake = FakeAnthropic()
+    fake.beta.sessions.events.stream_scripts = [
+        [YieldEvent(make_agent_message(event_id="answer", text="partial"))]
+    ]
+    install(monkeypatch, Denied(fake, []))
+    lifecycle = RecordingLifecycle()
+    recorder_error = ProviderError("auth", retryable=False)
+
+    async def record(*, observation: UsageObservation) -> bool:
+        raise recorder_error
+
+    run = _run_turn(
+        anthropic=cast(AsyncAnthropic, fake),
+        lifecycle=lifecycle,
+        cancel=asyncio.Event(),
+        billing=ObservationBilled(record),
+    )
+    if refusal == "recorder":
+        with pytest.raises(ProviderError) as caught:
+            await run
+        assert caught.value is recorder_error
+    else:
+        final = await run
+        assert final.error is not None and final.error.cause is denied
+        assert [block.text for block in final.content if block.kind == "text"] == ["partial"]
+    assert len(lifecycle.terminal_failures) == 1
 
 
 async def test_pending_same_revision_is_retried_after_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -368,3 +413,18 @@ async def test_neutral_billing_refuses_an_anthropic_span_meter() -> None:
     )
     with pytest.raises(ValueError, match="synthetic Anthropic meter"):
         await driver._bill_once(ObservationBilled(record), event, set())
+
+
+async def test_a_turn_no_person_pays_for_shows_each_observation_once_and_bills_none() -> None:
+    """An exempt reply still ends what it holds (a Gemini cap hold) with its usage."""
+    seen: list[UsageObservation] = []
+
+    async def observe(*, observation: UsageObservation) -> bool:
+        seen.append(observation)
+        return True
+
+    billing = BillingExempt(reason="mcp-internal-caller", observe=observe)
+    billed: set[str] = set()
+    for _ in range(2):  # live, then in a replay
+        await driver._bill_once(billing, usage("gemini"), billed)
+    assert seen == [usage("gemini")]

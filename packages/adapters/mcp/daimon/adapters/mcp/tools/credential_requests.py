@@ -75,8 +75,10 @@ from daimon.core.env_file import (
     env_name_problem,
     env_shadow_phrase,
 )
+from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_attach import decide_mcp_connect
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_host
 from daimon.core.mcp_server_url import ascii_mcp_url, same_ascii_mcp_url
 from daimon.core.mux_backend import resource_scope
@@ -433,6 +435,7 @@ async def _mint_and_post(
     *,
     kind: CredentialRequestKind,
     target: str,
+    watch_server: str | None,
     mcp_server_url: str | None,
     agent_id: uuid.UUID,
     ma_agent: BetaManagedAgentsAgent,
@@ -446,6 +449,22 @@ async def _mint_and_post(
     branch: str | None = None,
     changes_agent: bool = True,
 ) -> RequestCredentialResult:
+    if kind in ("mcp", "mcp_oauth"):
+        if mcp_server_url is None:
+            raise ValueError("a connection form needs its server URL")
+        await _require_mcp_replacement_allowed(
+            runtime,
+            auth,
+            ma_agent=ma_agent,
+            agent_id=agent_id,
+            server_name=target,
+            url=mcp_server_url,
+            shares_token=kind == "mcp",
+        )
+    if is_eval_tenant(auth.tenant_id):
+        # An eval caller is answered by the fake world before it gets here; a real card or
+        # credential row must never come of one.
+        raise ToolError("This isn't available in an eval.")
     on_web = origin.platform == "web"
     if on_web and kind != "env":
         # The web chat's card holds one named key; files and connections need a chat app.
@@ -462,6 +481,16 @@ async def _mint_and_post(
             origin=origin,
             action=None,
         )
+    if kind == "watch_credential":
+        if watch_server is None:
+            raise ValueError("a watch form needs its requested server")
+        name = watch_server
+    elif kind in ("mcp", "mcp_oauth"):
+        name = target
+    else:
+        name = None
+    if name is not None and name in runtime.settings.mcp_identity.door_names:
+        raise ToolError(DOOR_CONNECTION_REFUSAL)
     # A tool-supplied channel cannot redirect a private-input request.
     channel_id = (
         origin.parent_channel_id if auth.platform == "slack" and not on_web else origin.thread_id
@@ -687,6 +716,7 @@ async def _request_agent_key_impl(
         auth,
         kind=kind,
         target=target,
+        watch_server=None,
         mcp_server_url=None,
         agent_id=agent_id,
         ma_agent=ma_agent,
@@ -748,20 +778,12 @@ async def _request_mcp_token_impl(
     agent_id, ma_agent = await _resolve_agent_uuid(
         runtime, auth, agent_name, expected_ma_agent_id, origin
     )
-    await _require_mcp_replacement_allowed(
-        runtime,
-        auth,
-        ma_agent=ma_agent,
-        agent_id=agent_id,
-        server_name=server_name,
-        url=url,
-        shares_token=True,
-    )
     return await _mint_and_post(
         runtime,
         auth,
         kind="mcp",
         target=server_name,
+        watch_server=None,
         mcp_server_url=url,
         agent_id=agent_id,
         ma_agent=ma_agent,
@@ -802,20 +824,12 @@ async def _request_mcp_oauth_impl(
     agent_id, ma_agent = await _resolve_agent_uuid(
         runtime, auth, agent_name, expected_ma_agent_id, origin
     )
-    await _require_mcp_replacement_allowed(
-        runtime,
-        auth,
-        ma_agent=ma_agent,
-        agent_id=agent_id,
-        server_name=server_name,
-        url=url,
-        shares_token=False,
-    )
     return await _mint_and_post(
         runtime,
         auth,
         kind="mcp_oauth",
         target=server_name,
+        watch_server=None,
         mcp_server_url=url,
         agent_id=agent_id,
         ma_agent=ma_agent,
@@ -891,6 +905,7 @@ async def _request_watch_credential_impl(
         auth,
         kind="watch_credential",
         target=host,
+        watch_server=server,
         mcp_server_url=server_url,
         agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(ma_agent.id)),
         ma_agent=ma_agent,

@@ -1,21 +1,35 @@
-"""Shared database preflight, discovered through the pytest11 entry point."""
+"""Shared database preflight and Hypothesis profiles, discovered through the pytest11
+entry point."""
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import pytest_asyncio
 import structlog
+from hypothesis import settings
 
 if TYPE_CHECKING:
+    from aiohttp.abc import AbstractStreamWriter
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import FileMetadata
     from daimon.testing.db import DatabasePreflight
+
+
+# Every property test runs `ci` unless it says otherwise; `--hypothesis-profile=full` runs
+# twenty times the examples. No deadline: a shared runner's pauses are not the code's.
+settings.register_profile("ci", max_examples=100, deadline=None)
+settings.register_profile("full", max_examples=2_000, deadline=None)
+settings.load_profile("ci")
 
 
 def use_plain_console_tracebacks() -> None:
@@ -34,8 +48,49 @@ def use_plain_console_tracebacks() -> None:
             processor.exception_formatter = structlog.dev.plain_traceback
 
 
-def pytest_configure() -> None:
+def ignore_env_file(path: Path) -> None:
+    """Make every settings class read the developer's own `.env` as empty.
+
+    Settings default to `.env` in the working directory, so a run from a checkout set up to
+    start the stack would test that developer's values. Only this one file is skipped: a test
+    that writes its own `.env` and reads it from there still can.
+    """
+    from pydantic_settings import DotEnvSettingsSource
+
+    skipped = path.resolve()
+    read = DotEnvSettingsSource._read_env_file  # pyright: ignore[reportPrivateUsage]
+
+    def read_unless_skipped(
+        self: DotEnvSettingsSource, file_path: Path
+    ) -> Mapping[str, str | None]:
+        return {} if file_path.resolve() == skipped else read(self, file_path)
+
+    DotEnvSettingsSource._read_env_file = read_unless_skipped  # pyright: ignore[reportPrivateUsage]
+
+
+def let_aioresponses_answer_new_aiohttp() -> None:
+    """Give aioresponses' faked responses the argument aiohttp 3.14 made required.
+
+    aioresponses 0.7.9 builds a `ClientResponse` without `stream_writer`. For a request that
+    was already sent, aiohttp reads only its `output_size`. Remove this once a release of
+    aioresponses passes it.
+    """
+    try:
+        import aioresponses.core as fake
+        from aiohttp import ClientResponse
+    except ImportError:  # a package tested on its own may not install them
+        return
+    already_sent = cast("AbstractStreamWriter", SimpleNamespace(output_size=0))
+    fake.__dict__["ClientResponse"] = partial(ClientResponse, stream_writer=already_sent)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    ignore_env_file(config.rootpath / ".env")
+    let_aioresponses_answer_new_aiohttp()
     use_plain_console_tracebacks()
+    # Tests run with artifacts in every workspace, off for an agent as deployed; a test of
+    # the list sets its own, and one of pages turns them on (`features={"artifacts": "on"}`).
+    os.environ.setdefault("DAIMON_ARTIFACT_PAGES__WORKSPACES", "*")
 
 
 @contextmanager
@@ -76,6 +131,13 @@ def _restore_structlog_config() -> Iterator[None]:  # pyright: ignore[reportUnus
         yield
 
 
+@pytest.fixture
+def room_admission_db_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the per-query budget out of tests of the relay and routine paths."""
+    monkeypatch.setattr("daimon.core.stores.discord_admission_kv._DB_STEP_S", 3.0)
+    monkeypatch.setattr("daimon.core.discord_admission._SEND_MARGIN_S", 3.0)
+
+
 @pytest.fixture(autouse=True)
 def _cancel_background_work() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
     """Card edits and agent face renders finish in the background; one test's stalled
@@ -87,6 +149,22 @@ def _cancel_background_work() -> Iterator[None]:  # pyright: ignore[reportUnused
     cards = sys.modules.get("daimon.core.posted_controls.lifecycle")
     if cards is not None:
         cards.cancel_pending_card_edits()
+
+
+@pytest.fixture(autouse=True)
+def _forget_late_turn_costs() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
+    """`LATE_TURN_COSTS` is one process-wide store keyed by (session id, observation id), and
+    tests reuse the ids "session" and "usage": a debit settled by one test would be shown
+    in the next test's footer, and an edit still waiting to retry would hold its `wait()`."""
+    yield
+    module = sys.modules.get("daimon.core.provider_turn_cost")
+    if module is not None:
+        costs = module.LATE_TURN_COSTS
+        for task in list(costs._shows):
+            task.cancel()
+        costs._shows.clear()
+        costs._settled.clear()
+        costs._waiting.clear()
 
 
 @pytest_asyncio.fixture(autouse=True)

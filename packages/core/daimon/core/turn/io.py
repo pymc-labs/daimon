@@ -28,7 +28,13 @@ from daimon.core.mux_backend import TurnBackendRequest, TurnRuntime, turn_backen
 from daimon.core.turn.persistence import TurnPersistence, UncertainSend
 from daimon.core.turn.provider_actions import BoundProviderActions, ProviderActionApproval
 from daimon.core.turn.runtimes import hosted_backend
-from mux.contracts.actions import InputEvent, NativeInput, UserMessage, UserToolConfirmation
+from mux.contracts.actions import (
+    InputEvent,
+    NativeInput,
+    UserMessage,
+    UserToolConfirmation,
+    UserToolResult,
+)
 from mux.contracts.config import ConfigRevision
 from mux.contracts.events import ContentPart, Event, ImagePart, TextPart, VideoPart
 from mux.contracts.extensions import ExtensionConfig
@@ -181,11 +187,11 @@ def _content(raw: JsonValue) -> tuple[ContentPart, ...]:
             source = block.get("source")
             if not isinstance(source, dict) or source.get("type") != "base64":
                 raise UnsupportedCapability(("artifact_input",), "daimon.turn")
-            media = ImagePart if block.get("type") == "image" else VideoPart
+            fields = {"media_type": source.get("media_type"), "data_base64": source.get("data")}
             parts.append(
-                media.model_validate(
-                    {"media_type": source.get("media_type"), "data_base64": source.get("data")}
-                )
+                ImagePart.model_validate(fields)
+                if block.get("type") == "image"
+                else VideoPart.model_validate({**fields, "filename": block.get("filename")})
             )
         else:
             raise UnsupportedCapability(("native_content_input",), "daimon.turn")
@@ -209,6 +215,14 @@ def neutral_inputs(events: Sequence[BetaManagedAgentsEventParams]) -> tuple[Inpu
                         }
                     )
                 )
+            case "user.custom_tool_result":
+                inputs.append(
+                    UserToolResult(
+                        action_id=str(event["custom_tool_use_id"]),
+                        content=_content(event["content"]),
+                        is_error=event.get("is_error") is True,
+                    )
+                )
             case "system.message":
                 inputs.append(
                     NativeInput(
@@ -230,7 +244,9 @@ def _send_kind(inputs: Sequence[InputEvent]) -> str:
     action_ids: JsonValue = [
         action_id
         for action_id in sorted(
-            event.action_id for event in inputs if isinstance(event, UserToolConfirmation)
+            event.action_id
+            for event in inputs
+            if isinstance(event, UserToolConfirmation | UserToolResult)
         )
     ]
     return "actions:" + request_digest(action_ids)

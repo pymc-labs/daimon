@@ -30,6 +30,8 @@ Capability = Literal[
     "workflows.view",
     "workflows.run",
     "workflows.manage",
+    "artifacts.view",
+    "artifacts.manage",
     "credits.view_own",
     "credits.manage",
     "integrations.view",
@@ -37,6 +39,7 @@ Capability = Literal[
     "people.manage",
     "audit.view",
     "workspace.manage",
+    "evals.use",
 ]
 
 _ALL: tuple[Capability, ...] = (
@@ -52,6 +55,8 @@ _ALL: tuple[Capability, ...] = (
     "workflows.view",
     "workflows.run",
     "workflows.manage",
+    "artifacts.view",
+    "artifacts.manage",
     "credits.view_own",
     "credits.manage",
     "integrations.view",
@@ -59,6 +64,7 @@ _ALL: tuple[Capability, ...] = (
     "people.manage",
     "audit.view",
     "workspace.manage",
+    "evals.use",
 )
 _BY_ROLE: dict[Role, frozenset[Capability]] = {
     "owner": frozenset(_ALL),
@@ -75,7 +81,9 @@ _BY_ROLE: dict[Role, frozenset[Capability]] = {
             "routines.manage",
             "workflows.view",
             "workflows.run",
+            "artifacts.view",
             "credits.view_own",
+            "evals.use",
         }
     ),
     "visitor": frozenset({"chat.use", "credits.view_own"}),
@@ -94,6 +102,8 @@ _MODULE_OF: dict[Capability, WebModuleKey] = {
     "workflows.view": "workflows",
     "workflows.run": "workflows",
     "workflows.manage": "workflows",
+    "artifacts.view": "artifacts",
+    "artifacts.manage": "artifacts",
     "credits.view_own": "credits",
     "credits.manage": "credits",
     "integrations.view": "integrations",
@@ -101,15 +111,40 @@ _MODULE_OF: dict[Capability, WebModuleKey] = {
     "people.manage": "admin",
     "audit.view": "admin",
     "workspace.manage": "admin",
+    "evals.use": "evals",
 }
 _MODULES_BY_ROLE: dict[Role, frozenset[WebModuleKey]] = {
     "owner": frozenset(
-        {"chat", "agents", "channels", "routines", "workflows", "credits", "integrations", "admin"}
+        {
+            "chat",
+            "agents",
+            "channels",
+            "routines",
+            "workflows",
+            "artifacts",
+            "evals",
+            "credits",
+            "integrations",
+            "admin",
+        }
     ),
     "admin": frozenset(
-        {"chat", "agents", "channels", "routines", "workflows", "credits", "integrations", "admin"}
+        {
+            "chat",
+            "agents",
+            "channels",
+            "routines",
+            "workflows",
+            "artifacts",
+            "evals",
+            "credits",
+            "integrations",
+            "admin",
+        }
     ),
-    "member": frozenset({"chat", "agents", "channels", "routines", "workflows", "credits"}),
+    "member": frozenset(
+        {"chat", "agents", "channels", "routines", "workflows", "artifacts", "evals", "credits"}
+    ),
     "visitor": frozenset({"chat"}),
 }
 _MODULE_ORDER: tuple[WebModuleKey, ...] = (
@@ -118,6 +153,8 @@ _MODULE_ORDER: tuple[WebModuleKey, ...] = (
     "channels",
     "routines",
     "workflows",
+    "artifacts",
+    "evals",
     "credits",
     "integrations",
     "admin",
@@ -214,6 +251,8 @@ async def roles_of(
     session: AsyncSession,
     people: Sequence[WebPersonRow],
     standings: Mapping[uuid.UUID, ChatStandingRow] | None = None,
+    *,
+    for_management: bool = False,
 ) -> dict[uuid.UUID, Role]:
     """The role each person holds in their workspace, from grants held now rather than at
     sign-in. A few reads however many people, so a listing never costs a query per person."""
@@ -227,11 +266,18 @@ async def roles_of(
     for tenant_id, members in by_tenant.items():
         grants = await roles_store.list_workspace_roles(session, tenant_id=tenant_id)
         for person in members:
+            standing = standings.get(person.id)
+            foreign = standing is not None and standing.foreign_home_id is not None
+            # People must see and be able to remove a grant even when its
+            # holder cannot exercise it. A foreign principal supplies no
+            # platform authority, including on the management screen.
+            grant = grants.get(person.account_id)
             roles[person.id] = role_for(
                 kind=person.kind,
-                workspace_grant=grants.get(person.account_id),
-                platform_admin=accounts.get(person.account_id) == AccountRole.ADMIN,
-                chat_admin=(standing := standings.get(person.id)) is not None
+                workspace_grant=grant if for_management or not foreign else None,
+                platform_admin=not foreign and accounts.get(person.account_id) == AccountRole.ADMIN,
+                chat_admin=not foreign
+                and standing is not None
                 and standing.admitted
                 and standing.is_admin,
             )
@@ -239,19 +285,24 @@ async def roles_of(
 
 
 async def server_admin(session: AsyncSession, person: WebPersonRow) -> bool:
-    """Whether the person is a platform admin or an admin of the chat workspace itself, as
-    chat's own admin check is; a workspace grant alone is not enough."""
+    """Whether the person is a platform admin or an admin of the chat workspace itself."""
+    if person.kind == "visitor" or person.status == "suspended":
+        return False
+    standing = (await chat_standings(session, [person])).get(person.id)
+    if standing is not None and standing.foreign_home_id is not None:
+        return False
     if (await accounts_store.list_roles(session, {person.account_id})).get(
         person.account_id
     ) == AccountRole.ADMIN:
         return True
-    standing = (await chat_standings(session, [person])).get(person.id)
     return standing is not None and standing.admitted and standing.is_admin
 
 
-async def role_of(session: AsyncSession, person: WebPersonRow) -> Role:
-    """The person's role in their workspace."""
-    return (await roles_of(session, [person]))[person.id]
+async def role_of(
+    session: AsyncSession, person: WebPersonRow, *, for_management: bool = False
+) -> Role:
+    """The person's role, including an unusable grant when managing its holder."""
+    return (await roles_of(session, [person], for_management=for_management))[person.id]
 
 
 async def role_of_account(
@@ -265,6 +316,10 @@ async def role_of_account(
     )
     if person is not None:
         return None if person.status == "suspended" else await role_of(session, person)
+    from daimon.core.stores.agent_owners import has_foreign_principal
+
+    if await has_foreign_principal(session, tenant_id, account_id):
+        return "member"
     return role_for(
         kind="member",
         workspace_grant=await roles_store.get_workspace_role(

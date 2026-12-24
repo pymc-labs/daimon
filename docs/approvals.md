@@ -1,22 +1,25 @@
 # Approvals
 
-An approval is a card that asks the requester to say yes before an agent does
-something that changes the outside world. This page covers when Daimon asks, who can
+A confirmation card lets the requester review a tool call before it runs. This page covers when Daimon asks, who can
 answer and where an admin sets it. [Permissions](permissions.md) covers the rules
 for who may read and write where.
 
 ## When Daimon asks
 
-In an attended chat turn, an agent that calls a write tool on a connected service
-posts an **Approve** card first. The card names the action and who may answer, with
-the details behind a button. Only the requester can press Approve or Deny, and the
-card expires after ten minutes. Stopping the turn cancels it, so a late Approve runs
-nothing.
+When a connected tool requires approval in chat, the agent shows a card with the
+action. In shared chats, the card also names who may answer. Only the requester
+can press Approve or Deny. The card expires after ten minutes, and stopping the
+turn cancels it.
 
-Some actions always ask, whatever the setting: Daimon's own confirmed actions,
-publishing, and permission changes. Writes are asked about only while
-[`DAIMON_TOOL_SAFETY__ENABLED`](configuration.md#daimon_tool_safety__enabled) is on. A
-read never asks.
+Daimon always asks for its own confirmed actions and permission changes.
+[Publishing](permissions.md#publishing) requires confirmation in restricted sessions. For ordinary third-party writes, enable [Tool safety](https://pymc-labs.github.io/daimon/features/) at the deployment level. Reads usually run without a card. An [explicit ask rule](permissions.md#agent-tool-rules) can require a card even for a read.
+
+When you mention a Claude agent in an eligible public Discord thread, it can
+ask you to approve a change to connected data. The card shows the proposed
+change and updates with the result. In a thread, these changes always need a
+card. A private Discord chat with a Claude agent works the same way, without a
+mention. There, the agent can save a Gmail draft without a card. Slack and Teams
+have no cards for these changes.
 
 ## Ask or allow writes
 
@@ -32,9 +35,9 @@ Routines and watches follow the [unattended rule](unattended.md#how-tool-calls-a
 ## Approvals per agent
 
 An agent's own Approvals sits between the workspace and the channel. One agent can
-Allow writes while the rest Ask, and a channel or thread setting still wins. An
-agent that calls other agents decides their writes with its own value. See
-[Helpers and handoffs](helpers.md).
+Allow writes while the rest Ask, and a channel or thread setting still wins. When an
+agent asks another agent, a write skips its card only if both agents' Approvals values
+allow writes. See [Helpers and handoffs](helpers.md).
 
 ```bash
 daimon features set approvals off --tier agent --agent NAME --reason "trusted agent"

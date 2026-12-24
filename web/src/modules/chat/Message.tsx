@@ -5,12 +5,12 @@ import ReactMarkdown from "react-markdown"
 import { Link } from "react-router"
 import remarkGfm from "remark-gfm"
 
-import { AgentAvatar, CopyButton } from "@/components/common"
+import { AgentAvatar, CopyButton, Money } from "@/components/common"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { api } from "@/lib/api"
 import type { AgentRef, Me } from "@/lib/types"
-import { usd } from "@/lib/format"
 import { cn } from "@/lib/utils"
+import { ArtifactCard } from "../artifacts/ChatCard"
 import { CardView } from "./Cards"
 import { bytes, inAppPath, secs } from "./format"
 import type { Card, CardAnswer, FileOut, Msg, Step } from "./types"
@@ -150,6 +150,7 @@ export function AssistantMessage({ m, agent, first, last, busy, onAnswer, onSwit
       )}
       {m.streaming && m.content && <span className="mt-2 inline-block size-1.5 animate-pulse rounded-full bg-foreground/60" />}
       {!m.streaming && m.files?.map((f) => <FileCard key={f.id} f={f} />)}
+      {!m.streaming && m.artifacts?.map((a) => <ArtifactCard key={a.id} a={a} />)}
       {m.card && (
         <div className={m.content ? "mt-3" : ""}>
           <CardView card={m.card} busy={busy} onAnswer={(a) => onAnswer(m.card!, a)} onSwitchBack={onSwitchBack} />
@@ -164,7 +165,7 @@ export function AssistantMessage({ m, agent, first, last, busy, onAnswer, onSwit
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className={cn("ml-auto flex gap-2 text-xs text-faint tabular", !last && "opacity-0 transition-opacity group-hover/msg:opacity-100")}>
-                  <span>{usd(m.cost_usd)}</span>{!!m.ms && <span>{secs(m.ms)}</span>}
+                  <Money usd={m.cost_usd} estimated={m.cost_estimated} />{!!m.ms && <span>{secs(m.ms)}</span>}
                 </span>
               </TooltipTrigger>
               <TooltipContent>Cost of this reply</TooltipContent>

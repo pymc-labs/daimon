@@ -31,16 +31,15 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import GrantRow, RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
-from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ResolvedAgentToolRule, ToolCall
 from daimon.core.turn.approvals import RuleLookup, agent_rule_lookup
-from daimon.core.workflows import board, exchange, gate, run_views, runs, views
+from daimon.core.workflows import board, exchange, gate, people, run_views, runs, views
 from daimon.core.workflows import catalog as tool_catalogs
 from daimon.core.workflows import context as turn_context
 from daimon.core.workflows.access import Rights, Who, holders, may_run, rights_of, who_of
 from daimon.core.workflows.delivery import EACH_RUN, DestinationCheck, destination_problems
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import (
-    GOES_WITHOUT,
     Cleared,
     Place,
     Refusal,
@@ -56,6 +55,7 @@ from daimon.core.workflows.preflight import (
 )
 from daimon.core.workflows.runs import MAX_CHAIN_DEPTH, Sessions
 from daimon.core.workflows.spec import (
+    ActionNode,
     AgentNode,
     ApprovalNode,
     CallTrigger,
@@ -68,14 +68,21 @@ from daimon.core.workflows.spec import (
     WebhookTrigger,
     WorkflowNode,
     dump_spec,
-    node_hash,
     parse_spec,
     slug,
     spec_hash,
 )
 from daimon.core.workflows.taint import Catalog
 from daimon.core.workflows.templates import load_template
-from daimon.core.workflows.validate import Caps, Grant, Problem, Validation, validate_document
+from daimon.core.workflows.tool_client import own_server_url
+from daimon.core.workflows.validate import (
+    Caps,
+    Grant,
+    Problem,
+    Validation,
+    grant_pins,
+    validate_document,
+)
 from daimon.core.workflows.views import obj
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.profiles import PROVIDER_LABELS
@@ -209,6 +216,7 @@ async def _view(
         now=env.now,
         default_budget_usd=budget,
         policy=env.settings.tool_safety,
+        dm_policies=env.settings.direct_message_policies,
         access=access,
     )
 
@@ -285,12 +293,14 @@ _RUN_AS_REASONS: Final = frozenset(
     }
 )
 #: What publish only warns about: what it can't know (the scheduler's keys, a platform read
-#: that didn't answer), which the run refuses, and what a run goes without (`GOES_WITHOUT`).
-_UNKNOWABLE: Final = GOES_WITHOUT | {
-    "provider_not_configured",
-    "code_unavailable",
-    "member_read_unverified",
-}
+#: that didn't answer), which the run refuses.
+_UNKNOWABLE: Final = frozenset(
+    {
+        "provider_not_configured",
+        "code_unavailable",
+        "member_read_unverified",
+    }
+)
 
 
 def _caps(settings: Settings) -> Caps:
@@ -385,7 +395,9 @@ async def publish_checks(
         workflows=ids,
         children=children,
         workflow_id=str(workflow.id),
-        caps=_caps(env.settings),
+        caps=_caps(env.settings).model_copy(
+            update={"retention_days": features.retention_days if features else None}
+        ),
     )
     if spec is None or tenant is None or features is None:
         return validation
@@ -393,6 +405,16 @@ async def publish_checks(
     place = Place(workflow.tenant_id, homed, spec, workflow.live_version or 0, "live", by)
     as_publisher = runs_as_publisher(spec)
     errors = [*feature_refusals(features, spec)]
+    if spec.sealed and workflow.status != "needs_owner" and by != workflow.owner_account_id:
+        # Its runs run as the publisher on a schedule or webhook, and only as its owner.
+        errors.append(Refusal("sealed", "Only its owner can publish a sealed workflow."))
+    steps = [n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values()]
+    if own_server_url(env.settings) is None and any(
+        isinstance(n, ActionNode) and n.tool.startswith(f"{DAIMON_SERVER_NAME}/") for n in steps
+    ):
+        errors.append(
+            Refusal("own_tools_unserved", "This server can't call Daimon's own tools from a step.")
+        )
     warnings: list[Refusal] = []
     async with env.sm() as session:
         errors += await provider_refusals(session, env.settings, place, tenant.platform)
@@ -498,8 +520,6 @@ _ADMIT_WORDS: Final = {
     "routine_dms_closed": "it posts to a DM that is closed to Daimon.",
     "owner_not_allowed": "it posts to a DM its agent may not use. Ask an admin.",
     "routine_destination_parent_unknown": "Daimon can't tell which channel its thread is in.",
-    "routines_unsupported": "its place runs on a self-hosted harness, which can't run "
-    "workflow steps. Move it to a channel on Anthropic.",
     "access_policy_unreadable": "the team's access rules can't be read just now. Try again.",
     "invoker_not_allowed": "its agent can't run there as you. Ask an admin.",
     "restricted_source": "its place takes runs from its own people only. Ask an admin.",
@@ -632,10 +652,12 @@ async def _approver_refusals(session: AsyncSession, tenant: TenantRow, spec: Spe
     stand for can answer (`waits` drops them)."""
     found: list[Refusal] = []
     for node_id, node in spec.nodes.items():
-        if not isinstance(node, ApprovalNode):
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if not isinstance(inner, ApprovalNode):
             continue
-        for approver in node.approvers or []:
-            if not approver.startswith("person:"):
+        for approver in inner.approvers or []:
+            # One templated from item data is known only when the item runs.
+            if not approver.startswith("person:") or "${{" in approver:
                 continue
             if not await _reachable(session, tenant.id, tenant.platform, approver[7:]):
                 found.append(
@@ -651,9 +673,8 @@ async def _approver_refusals(session: AsyncSession, tenant: TenantRow, spec: Spe
 async def _reachable(
     session: AsyncSession, tenant_id: uuid.UUID, platform: str, account: str
 ) -> bool:
-    try:
-        account_id = uuid.UUID(account)
-    except ValueError:
+    account_id = (await people.resolve(session, tenant_id, [account])).get(account)
+    if account_id is None:
         return False
     row = await accounts.get_account(session, account_id)
     if row is None or row.tenant_id != tenant_id:
@@ -885,6 +906,8 @@ async def patch(env: Env, workflow_id: uuid.UUID, body: Patch) -> views.Workflow
                 raise Invalid("Give the workflow a name.")
             changes["name"], draft["name"] = name[:120], name[:120]
         if body.visibility is not None:
+            if body.visibility == "shared" and await _sealed_anywhere(session, workflow):
+                raise Refused("A sealed workflow stays private.")
             changes["visibility"] = body.visibility
             if "visibility" in draft:
                 draft["visibility"] = body.visibility
@@ -1263,12 +1286,7 @@ def grant_rows(
         {
             "kind": g["kind"],
             "node_id": g.get("node"),
-            "pins": {"published_by": str(by)}
-            | (
-                {"node_hash": node_hash(spec.nodes[g["node"]])}
-                if g.get("node") in spec.nodes
-                else {}
-            ),
+            "pins": {"published_by": str(by)} | grant_pins(spec, g.get("node"), g.get("pin")),
         }
         for g in grants
     ]
@@ -1299,14 +1317,16 @@ async def _held_grants(
     carried: list[GrantRow] = []
     new: list[Grant] = []
     for grant in needed:
-        pinned = node_hash(spec.nodes[grant.node]) if grant.node in spec.nodes else None
+        # A row without the pin a workflow-wide waiver now has covers something else.
+        key = "waiver_hash" if grant.pin else "node_hash"
+        pinned = grant_pins(spec, grant.node, grant.pin).get(key)
         match = next(
             (
                 g
                 for g in held
                 if g.kind == grant.kind
                 and g.node_id == grant.node
-                and (g.pins or {}).get("node_hash") == pinned
+                and (g.pins or {}).get(key) == pinned
             ),
             None,
         )
@@ -1345,24 +1365,29 @@ async def request_publish(env: Env, workflow_id: uuid.UUID, note: str) -> views.
 
 
 def _check_requested(validation: Validation, requested: Sequence[Mapping[str, Any]]) -> None:
-    """The spec still validates with today's tools and needs no grant beyond those requested."""
+    """The spec still validates with today's tools and needs exactly the grants requested,
+    a workflow waiver over the same writers (its pin) included."""
     if validation.errors:
         raise Invalid(f"This version no longer validates: {validation.errors[0].message}")
-    asked = {(g.get("kind"), g.get("node")) for g in requested}
-    if any((g.kind, g.node) not in asked for g in validation.grants):
-        raise Refused("This version now needs more than was requested. Ask for a new request.")
+    asked = {(g.get("kind"), g.get("node"), g.get("pin")) for g in requested}
+    if any((g.kind, g.node, g.pin) not in asked for g in validation.grants):
+        raise Refused(
+            "What this version needs changed since it was asked. "
+            "Ask the requester to send it again."
+        )
+
+
+ADMINS_DECIDE = "Only an admin can approve this. Ask an admin."
 
 
 async def decide_publish_request(
     env: Env, request_id: uuid.UUID, *, approve: bool, comment: str | None
 ) -> publish_requests.PublishRequestRow:
     """A current human admin approves (publishing the requested spec with its grants, as
-    its requester) or rejects with a comment."""
+    its requester) or rejects, with or without a comment."""
     if not env.who.admin or env.who.external:
-        raise Forbidden("Only an admin can approve this. Ask an admin.")
+        raise Forbidden(ADMINS_DECIDE)
     note = (comment or "").strip()[:500] or None
-    if not approve and note is None:
-        raise Invalid("Add a comment.")
     catalog = None
     env = listed_once(env)
     if approve:
@@ -1391,6 +1416,8 @@ async def decide_publish_request(
         )
         if request is None:
             raise NotFound("This request is gone.")
+        if request.status == "replaced":
+            raise Refused("A newer request replaced this one.")
         if request.status != "pending":
             raise Refused("This request was already decided.")
         version = None
@@ -1471,6 +1498,18 @@ async def export(
         return exchange.dump(spec, fmt), exchange.filename(
             str(spec.get("name") or workflow.name), fmt
         )
+
+
+async def _sealed_anywhere(session: AsyncSession, workflow: WorkflowRow) -> bool:
+    """Whether the draft or the live version is sealed."""
+    if workflow.draft_spec.get("sealed"):
+        return True
+    if workflow.live_version is None:
+        return False
+    row = await store.get_version(
+        session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, number=workflow.live_version
+    )
+    return row is not None and bool(row.spec.get("sealed"))
 
 
 # ---------- saved state ----------
@@ -1686,8 +1725,9 @@ async def run_file(env: Env, run_id: uuid.UUID, file_id: str) -> RoutineFile:
         )
         refs: list[Any] = []
         for step_row in await runs_store.list_steps(session, run.id):
-            if step_row.node_id not in hidden:
-                refs += step_row.files or []
+            if step_row.node_id in hidden:
+                continue
+            refs += step_row.files or []
             for wait in await workflow_waits.waits_of_step(session, step_row.id):
                 refs += wait.answer_files or []
     for ref in refs:
@@ -1969,6 +2009,8 @@ async def attention(env: Env) -> list[Attention]:
             if rights.controls_run(own=run_views.started_by_me(run, env.who.account_id)):
                 steps = await runs_store.list_steps(session, run.id)
                 unknown = next((s for s in steps if s.status == "unknown"), None)
+                hidden = await run_views.hides_output(session, run, env.who.account_id)
+                said = unknown.error_message if unknown and not hidden else None
                 out.append(
                     Attention(
                         kind="unknown",
@@ -1977,8 +2019,7 @@ async def attention(env: Env) -> list[Attention]:
                         step=unknown.node_id if unknown else run.failure_step,
                         since=views.iso(run.started_at or run.created_at) or "",
                         expires_at=None,
-                        detail=(unknown and unknown.error_message)
-                        or "A step may or may not have happened. Say what to do.",
+                        detail=said or "A step may or may not have happened. Say what to do.",
                     )
                 )
     return sorted(out, key=lambda a: a.since, reverse=True)

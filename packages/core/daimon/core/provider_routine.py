@@ -1,4 +1,5 @@
-"""A routine fire on OpenAI or Gemini, run as an unattended turn of the chat path.
+"""A routine fire on OpenAI, Gemini or a self-hosted harness, run as an unattended turn
+of the chat path.
 
 Managed Agents routines open a headless session (`headless_runner`); another provider
 has no such session, so its fire is admitted and driven like a chat turn nobody
@@ -29,12 +30,12 @@ from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
-from daimon.core.turn.unattended import is_provider_turn
+from daimon.core.turn.unattended import is_provider_turn, shell_always_on
 from daimon.core.turn_hold import RequesterOrg, TurnHold
-from mux.profiles import get_profile
 
 if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
@@ -65,6 +66,8 @@ _PERSON_FACING: frozenset[str] = frozenset(
 
 def refusal_text(error: AdmissionDenied) -> str | None:
     """What a refused routine shows its owner: a person-facing detail, else None (its reason)."""
+    if error.reason == "membership_unavailable":
+        return admission_refusal_text(error.reason, RefusalNouns.for_caller(None))
     return error.detail if error.detail in _PERSON_FACING else None
 
 
@@ -148,6 +151,9 @@ async def admit_provider_routine(
     origin_place: RoutineOrigin | None = None,
     refusal: str = SHELL_NEEDS_SANDBOX,
     step: Callable[[Admission], Admission] | None = None,
+    scope_id: str | None = None,
+    reuse_existing: bool = False,
+    model: str | None = None,
 ) -> Admission:
     """Admit the fire as its owner, for the routine's agent, on the place's provider:
     a thread destination's kept one, else its channel's or agent's.
@@ -156,8 +162,10 @@ async def admit_provider_routine(
     takes its routine through Managed Agents on the next fire, never through here.
     `sandbox` is read by `with_routine_sandbox`; `hold` and `origin_place` place it
     as `headless_runner` places a Claude fire (`at_fire_place`). `step` applies a workflow
-    step's skills. Each of these changes the prepared target, so the native
-    counterpart admission pinned is read again for the fire as it runs (`counterpart_pin`).
+    step's skills and `model` its own model (`step_revision`). Each of these changes the
+    prepared target, so the native counterpart admission pinned is read again for the fire
+    as it runs (`counterpart_pin`), in the fire's own scope (`scope_id`, `reuse_existing`, as
+    `run_provider_routine` binds).
     """
     admission = await admit(
         deps,
@@ -173,9 +181,10 @@ async def admit_provider_routine(
         origin="routine",
         attended=False,
         surface=Surface.ROUTINE,
-        routine_agent_name=row.agent_name,
+        own_agent_name=row.agent_name,
         # A thread destination keeps its own provider, as `place_provider` routes it.
         routine_thread_id=routine_thread_id(row, platform=platform),
+        step_model=model,
     )
     if not is_provider_turn(admission):
         raise AdmissionDenied(reason="backend_unsupported")
@@ -193,8 +202,9 @@ async def admit_provider_routine(
         tenant_id=row.tenant_id,
         platform=platform,
         external_user_id=owner,
-        thread_id=routine_scope_channel(row),
+        thread_id=scope_id or routine_scope_thread(row.id),
         now=datetime.now(UTC),
+        reuse_existing=reuse_existing,
     )
     return replace(admission, backend_counterpart=pinned)
 
@@ -246,7 +256,7 @@ async def with_routine_sandbox(
         opted_in = opted_in and await builtins_allowed(
             deps.sessionmaker, deps.settings, tenant_id, platform, admission.agent.id
         )
-    if not opted_in and get_profile(revision.profile).implicit_execution:
+    if not opted_in and shell_always_on(revision.profile):
         raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
 

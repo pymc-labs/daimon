@@ -1,0 +1,176 @@
+"""Account-link import through the cutover CLI and the real store."""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from pathlib import Path
+
+import pytest
+from daimon.adapters.cli.commands.cutover import cutover_app, links
+from daimon.core.stores import external_ids
+from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+)
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from typer.testing import CliRunner
+
+WORKSPACE = "900000000000000002"
+CLI = CliRunner(env={"COLUMNS": "300"})
+KEY = "sk-live-4eC39HqLyjWDarjtT1zdp7dc"
+"""Shaped like a secret, and a plain identifier by the old rule: it must never be printed."""
+
+
+class Lines(list[str]):
+    def __call__(self, line: str) -> None:
+        self.append(line)
+
+
+def _counts(out: Lines) -> str:
+    """The summary's numbers, the same words for a dry run and a real run."""
+    return " ".join(re.findall(r"\d+", out[-1]))
+
+
+def _identity(person: str, provider: str, subject: str, workspace: str = "") -> dict[str, str]:
+    return {"person": person, "provider": provider, "workspace": workspace, "subject": subject}
+
+
+def test_a_malformed_link_identifier_is_named_by_position_through_the_cli(tmp_path: Path) -> None:
+    secret = "token sk-synthetic-secret"
+    tenant = "00000000-0000-0000-0000-000000000001"
+    path = tmp_path / "export.json"
+
+    path.write_text(json.dumps({"people": [_person(secret)], "identities": []}))
+    bad = CLI.invoke(cutover_app, ["links", "import", "--tenant", tenant, "--export", str(path)])
+    assert bad.exit_code == 2 and "people[0]: id: not an identifier" in bad.output
+    assert "sk-synthetic" not in bad.output
+
+
+def _person(person: str, *, email: str | None = None, **over: object) -> dict[str, object]:
+    return {"id": person, "kind": "user", "status": "active", "email": email, **over}
+
+
+def _user(n: int) -> str:
+    return f"7300000000000002{n:02d}"
+
+
+async def test_account_links_import_once_and_never_replace_a_link(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=WORKSPACE)
+        accounts: dict[int, uuid.UUID] = {}
+        for n in (0, 1, 3, 4, 5, 6, 8, 10, 11):
+            account = await make_account(db, tenant=tenant)
+            accounts[n] = account.id
+            for user in (n, 12) if n == 11 else (n,):
+                # Two chat ids of one account.
+                await make_platform_principal(
+                    db, platform="discord", external_id=_user(user), tenant=tenant, account=account
+                )
+        # One person's own email; another account's email.
+        for n, value in ((1, "own@example.com"), (3, "taken@example.com")):
+            await external_ids.link(
+                db, tenant_id=tenant.id, account_id=accounts[n],
+                tie=ExternalId(EMAIL, value, "google_sign_in"),
+            )  # fmt: skip
+    export = links.parse_export(
+        {
+            "people": [
+                _person("p0", email=" A0@Example.com"),
+                _person("p1", email="b1@example.com"),
+                _person("p2", email="c2@example.com"),
+                _person("p3"),
+                _person("p4"),
+                _person("p5", email="e5@example.com", status="suspended"),
+                _person("p6", email="f6@example.com", kind="service"),
+                _person(KEY),
+                _person("p8", email="h8@example.com"),
+                _person("p9"),
+                _person("p10", email="Taken@Example.com"),
+                _person("p11", email="k11@example.com"),
+                _person("p12", email="l12@example.com"),
+            ],
+            "identities": [
+                *(_identity(f"p{n}", "discord", _user(n)) for n in (0, 1, 2, 3, 4, 5, 6, 8, 10, 11, 12)),
+                _identity(KEY, "discord", _user(7), workspace="1"),
+                _identity("p9", "discord", _user(8)),
+                _identity("p0", GITHUB, "101"),
+                _identity(KEY, GITHUB, "101"),
+                _identity("p0", EMAIL, "a0@EXAMPLE.com"),
+                _identity("p1", GITHUB, "202"),
+                _identity("p2", GITHUB, "303"),
+                _identity("p3", GITHUB, "505"),
+                _identity("p4", GITHUB, "0505"),
+                _identity("p1", GITHUB, "202"),
+            ],
+        }
+    )  # fmt: skip
+
+    async def run(dry_run: bool) -> Lines:
+        out = Lines()
+        code = await links.run_import(
+            sessions, out, tenant_id=tenant.id, export=export, dry_run=dry_run
+        )
+        assert code == 1
+        assert not any("@" in line or KEY in line for line in out), "no email or key is printed"
+        return out
+
+    dry = await run(dry_run=True)
+    async with sessions() as db:
+        assert await external_ids.get(db, account_id=accounts[0], kind=EMAIL) is None
+    out = await run(dry_run=False)
+    assert _counts(out) == _counts(dry) == "2 2 0 10 1", "a dry run says what the run does"
+    who = {n: f"discord user {_user(n)}" for n in range(13)}
+    for line in (
+        f"{who[0]}: email: linked",
+        f"{who[1]}: github: linked",
+        f"{who[2]}: email: held until they first write",
+        f"{who[2]}: github: held until they first write",
+        f"{who[0]}: github: for a person: the export gives this github to more than one person",
+        f"{who[1]}: email: for a person: they have another email; kept",
+        f"{who[3]}: github: for a person: the export gives this github to more than one person",
+        f"{who[5]}: email: for a person: the source does not mark them active or invited",
+        f"{who[4]}: github: for a person: the GitHub account's number is not written plainly",
+        f"{who[6]}: email: for a person: not a person in the source (a service account)",
+        f"{who[8]}: email: for a person: the export gives their chat id to another person too",
+        f"{who[10]}: email: for a person: another account here has it; kept",
+        f"{who[11]}: email: for a person: two people in the export are one account here",
+    ):
+        assert line in out, line
+    async with sessions() as db:
+        email = await external_ids.get(db, account_id=accounts[0], kind=EMAIL)
+        assert email is not None and (email.value, email.how) == ("a0@example.com", "imported")
+        own = await external_ids.get(db, account_id=accounts[1], kind=EMAIL)
+        assert own is not None and own.value == "own@example.com", "a person's own link stays"
+        held = await external_ids.held(
+            db, tenant_id=tenant.id, platform="discord", platform_user_id=_user(2)
+        )
+        assert [(t.kind, t.value) for t in held] == [(EMAIL, "c2@example.com"), (GITHUB, "303")]
+
+    again = await run(dry_run=False)
+    assert _counts(again) == "0 0 4 10 1", "nothing twice"
+
+
+def test_a_links_export_refuses_what_it_cannot_read_safely() -> None:
+    def fails(doc: object, says: str) -> None:
+        with pytest.raises(links.ExportError) as err:
+            links.parse_export(doc)
+        assert says in str(err.value)
+
+    fails({"people": []}, "identities: give a JSON list")
+    fails({"people": [_person("p", email="not an email")], "identities": []}, "people[0]: email")
+    fails({"people": [_person("p"), _person("p")], "identities": []}, "people[1]: id: the same")
+    fails(
+        {"people": [_person("p")], "identities": [_identity("q", GITHUB, "1")]},
+        "identities[0]: person: not in people",
+    )
+    fails(
+        {"people": [_person("p")], "identities": [_identity("p", "Git-Hub", "1")]},
+        "identities[0]: provider: not a provider name",
+    )

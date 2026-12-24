@@ -3,18 +3,20 @@
 Default: the migrations present in the working tree but absent from `--base` are this
 branch's. Number them after the base's newest one, in the order their own
 `down_revision` links give, rewrite their ids (and every file the branch changed that
-names them), and write `packages/core/alembic/head.txt`. Idempotent; never touches a
-file that exists on the base.
+names them), and write `packages/core/alembic/head.txt` and `hashes.txt`. The hash
+manifest keeps the base's entries and adds a hash for each unpinned migration.
 
 `--check` needs no git and no database: one head, `head.txt` equal to it, file stem
-equal to revision id, ids within `alembic_version`'s 32 characters, and every revision
-after the preview merge with one parent that has a lower number. stdlib only.
+equal to revision id, ids within `alembic_version`'s 32 characters, every revision
+after the preview merge with one parent that has a lower number, and matching
+migration hashes when `hashes.txt` exists. stdlib only.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import re
 import subprocess
 import sys
@@ -22,10 +24,12 @@ from pathlib import Path
 
 VERSIONS = Path("packages/core/alembic/versions")
 HEAD_FILE = Path("packages/core/alembic/head.txt")
+HASH_FILE = Path("packages/core/alembic/hashes.txt")
 MERGE = "0168_merge_main_preview"
-_STALE = 'merge main, run scripts/rechain_migrations.py (CLAUDE.md "Migrations" item 3)'
+_STALE = 'merge main, run scripts/rechain_migrations.py (AGENTS.md "Migrations" item 3)'
 MAX_ID = 32  # alembic_version.version_num is varchar(32)
 _NUMBERED = re.compile(r"^(\d+)([a-z]?)_")
+_HASH_LINE = re.compile(r"([0-9a-f]{64})  ([^/\\\s]+\.py)")
 
 Links = dict[str, tuple[str, ...]]  # revision -> parents
 
@@ -59,6 +63,43 @@ def _number(stem: str) -> tuple[int, str]:
     return (int(m.group(1)), m.group(2)) if m else (-1, "")
 
 
+def _parse_hashes(manifest: str, source: str) -> dict[str, str]:
+    if not manifest:
+        raise ValueError(f"{source}: empty migration hash manifest")
+    pinned: dict[str, str] = {}
+    for number, line in enumerate(manifest.splitlines(), start=1):
+        match = _HASH_LINE.fullmatch(line)
+        if match is None:
+            raise ValueError(
+                f"{source}:{number}: expected a SHA-256 digest and a migration filename"
+            )
+        digest, name = match.groups()
+        if name in pinned:
+            raise ValueError(f"{source}:{number}: duplicate migration {name}")
+        pinned[name] = digest
+    return pinned
+
+
+def migration_hash_errors(manifest: Path) -> list[str]:
+    try:
+        pinned = _parse_hashes(manifest.read_text(encoding="utf-8"), str(manifest))
+    except ValueError as error:
+        return [str(error)]
+    found = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (manifest.parent / VERSIONS.name).glob("*.py")
+    }
+    changed = sorted(name for name, digest in pinned.items() if found.get(name) != digest)
+    unpinned = sorted(set(found) - set(pinned))
+    if changed or unpinned:
+        return [
+            f"{manifest}: Never edit an applied migration; "
+            "for a new one run scripts/rechain_migrations.py. "
+            f"Changed or missing: {changed}; files without hashes: {unpinned}"
+        ]
+    return []
+
+
 def check(root: Path) -> list[str]:
     errors: list[str] = []
     links: Links = {}
@@ -68,6 +109,9 @@ def check(root: Path) -> list[str]:
         links[revision], stems[revision] = parents, path.stem
         if len(revision) > MAX_ID:
             errors.append(f"{path.name}: id is over {MAX_ID} characters")
+    manifest = root / HASH_FILE
+    if manifest.exists():
+        errors.extend(migration_hash_errors(manifest))
     parents_of_any = {p for parents in links.values() for p in parents}
     heads = sorted(set(links) - parents_of_any)
     if len(heads) != 1:
@@ -105,39 +149,47 @@ def _git(root: Path, *args: str) -> str:
 
 def _branch_chain(root: Path, base: str) -> tuple[str, list[Path]]:
     """The base's newest migration id, and this branch's new files in link order."""
-    base_stems = [
-        Path(p).stem
-        for p in _git(root, "ls-tree", "--name-only", base, f"{VERSIONS}/").split()
-        if p.endswith(".py")
-    ]
-    if not base_stems:
+    base_revisions = {
+        Path(name).stem: _links(_git(root, "show", f"{base}:{name}"), name)[0]
+        for name in _git(root, "ls-tree", "--name-only", base, f"{VERSIONS}/").splitlines()
+        if name.endswith(".py")
+    }
+    if not base_revisions:
         raise SystemExit(f"{base} has no migrations under {VERSIONS}")
+    base_ids = set(base_revisions.values())
     # head.txt names the head exactly; a base from before it existed falls back to numbers.
     done = subprocess.run(
         ["git", "show", f"{base}:{HEAD_FILE}"], cwd=root, capture_output=True, text=True
     )
     base_head = done.stdout.strip() if done.returncode == 0 else ""
-    if base_head not in base_stems:
-        base_head = max(base_stems, key=lambda s: (_number(s), s))
-    new = [p for p in sorted((root / VERSIONS).glob("*.py")) if p.stem not in base_stems]
+    if base_head not in base_ids:
+        stem = max(base_revisions, key=lambda s: (_number(s), s))
+        base_head = base_revisions[stem]
+    new = [p for p in sorted((root / VERSIONS).glob("*.py")) if p.stem not in base_revisions]
     by_revision: dict[str, Path] = {}
-    parent_of: dict[str, str] = {}
+    child_of: dict[str, str] = {}
     for path in new:
         revision, parents = _links(path.read_text(encoding="utf-8"), path.name)
         if len(parents) != 1:
             raise SystemExit(f"{path.name}: merge and root revisions are not supported")
-        by_revision[revision], parent_of[revision] = path, parents[0]
-    roots = [r for r, parent in parent_of.items() if parent not in by_revision]
+        if revision in by_revision or revision in base_ids:
+            raise SystemExit(f"{path.name}: duplicate revision {revision!r}; use a unique id")
+        parent = parents[0]
+        if parent in child_of:
+            raise SystemExit(f"new migrations branch after {parent}; link them in one chain")
+        by_revision[revision], child_of[parent] = path, revision
+    roots = [parent for parent in child_of if parent not in by_revision]
     if len(roots) > 1:
-        raise SystemExit(f"new migrations branch: {', '.join(sorted(roots))}")
+        raise SystemExit("new migrations have multiple roots; link them in one chain")
+    if roots and roots[0] not in base_ids:
+        raise SystemExit(f"new migrations have missing parent {roots[0]!r}; fix down_revision")
     ordered: list[Path] = []
-    revision = roots[0] if roots else None
-    while revision is not None:
-        ordered.append(by_revision[revision])
-        children = [r for r, parent in parent_of.items() if parent == revision]
-        if len(children) > 1:
-            raise SystemExit(f"new migrations branch after {revision}")
-        revision = children[0] if children else None
+    child = child_of[roots[0]] if roots else None
+    while child is not None:
+        ordered.append(by_revision[child])
+        child = child_of.get(child)
+    if len(ordered) != len(new):
+        raise SystemExit("new migrations contain a cycle; fix the down_revision links")
     return base_head, ordered
 
 
@@ -157,7 +209,27 @@ def _replace(text: str, mapping: dict[str, str]) -> str:
     )
 
 
+def _base_hashes(root: Path, base: str) -> dict[str, str]:
+    if not _git(root, "ls-tree", "--name-only", base, str(HASH_FILE)):
+        return {}  # The base predates the manifest.
+    source = f"{base}:{HASH_FILE}"
+    try:
+        return _parse_hashes(_git(root, "show", source), source)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+
+
+def _write_hashes(root: Path, pinned: dict[str, str]) -> None:
+    """Keep the base's pins so edited applied migrations still fail the check."""
+    lines = [f"{digest}  {name}\n" for name, digest in pinned.items()]
+    for path in sorted((root / VERSIONS).glob("*.py")):
+        if path.name not in pinned:
+            lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n")
+    (root / HASH_FILE).write_text("".join(lines), encoding="utf-8")
+
+
 def rechain(root: Path, base: str) -> dict[str, str]:
+    pinned = _base_hashes(root, base)
     base_head, files = _branch_chain(root, base)
     number = _number(base_head)[0]
     mapping: dict[str, str] = {}
@@ -182,7 +254,7 @@ def rechain(root: Path, base: str) -> dict[str, str]:
         text = path.read_text(encoding="utf-8")
         path.write_text(_replace(text, local), encoding="utf-8")
     for path in _changed_files(root, base):
-        if path.parent == root / VERSIONS and path.suffix == ".py":
+        if path == root / HASH_FILE or (path.parent == root / VERSIONS and path.suffix == ".py"):
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -200,6 +272,7 @@ def rechain(root: Path, base: str) -> dict[str, str]:
         else:
             path.rename(target)
     (root / HEAD_FILE).write_text(f"{parent}\n", encoding="utf-8")
+    _write_hashes(root, pinned)
     return {old: new for old, new in mapping.items() if old != new}
 
 

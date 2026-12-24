@@ -8,10 +8,18 @@ admission; the conformance suite is what moves a capability out of
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from mux.contracts.config import BackendConfig, ResolvedBackend, ThreadMode, resolve_default
+from mux.contracts.config import (
+    DEFAULT_BACKEND,
+    DEFAULT_PROFILES,
+    BackendConfig,
+    ResolvedBackend,
+    ThreadMode,
+    resolve_default,
+)
 from mux.contracts.errors import InvalidConfig
 from mux.contracts.ids import Provider
 from mux.contracts.profile import SUPPORTED, AccountingMode, Profile
@@ -20,6 +28,7 @@ from mux.profiles.anthropic import MANAGED_AGENTS
 from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS
 from mux.profiles.openai import (
     ASTRA_6_2_MODEL,
+    ASTRA_6_3_MODEL,
     ASTRA_MODEL,
     CONVERSATION_ONLY,
     LUNA_MODEL,
@@ -103,11 +112,17 @@ def represented_execution_tools(
 
     MCP remains a separate capability. Unknown tools and permission prompts
     cannot acquire an execution mapping by resembling a known tool name. Web tools
-    map alone when the source has none of the filesystem tools.
+    map alone when the source has none of the filesystem tools. The self-hosted loop
+    runs the filesystem tools by their own names and permissions; its search follows
+    the harness's tariff, so a web tool maps to nothing there.
     """
+    names = {"bash", "read", "edit", "grep", "glob", "write"}
+    if profile.profile_id == LOOP.profile_id:
+        if any(t.kind != "builtin" or t.name not in names | {"web_search"} for t in tools):
+            raise InvalidConfig("source execution tools are not representable")
+        return tuple(tool for tool in tools if tool.name in names)
     if profile.profile_id not in (INLINE_REUSE.profile_id, PERSISTENT_WORKSPACE.profile_id):
         raise InvalidConfig("profile has no source execution mapping")
-    names = {"bash", "read", "edit", "grep", "glob", "write"}
     web_tools = (
         {"web_fetch": "url_context", "web_search": "google_search"}
         if profile.profile_id == INLINE_REUSE.profile_id
@@ -151,9 +166,12 @@ def carried_environment(profile: Profile, spec: EnvironmentSpec) -> EnvironmentS
 
     Workspace files are provider-bound and never carry. OpenAI restricts egress to
     1 to MAX_ALLOWED_HOSTS hosts. Gemini installs packages over the network at the
-    first tool call, so they carry only while egress is open.
+    first tool call, so they carry only while egress is open. The self-hosted loop
+    runs in the team's harness as it is set up: nothing carries.
     """
     if profile.profile_id not in (INLINE_REUSE.profile_id, PERSISTENT_WORKSPACE.profile_id):
+        if profile.profile_id == LOOP.profile_id:
+            return EnvironmentSpec(name=spec.name)
         raise InvalidConfig("profile has no source execution mapping")
     if spec.execution != "hosted" or spec.native_config is not None:
         return EnvironmentSpec(name=spec.name)
@@ -217,6 +235,8 @@ def meters_cache_writes_for(provider: Provider) -> bool:
 
 
 __all__ = [
+    "CLI_PROVIDERS",
+    "CONTROL_PLANE_HOSTS",
     "DAIMON_RECORD_PROVIDERS",
     "CONVERSATION_ONLY",
     "PROVIDER_ALIASES",
@@ -227,14 +247,18 @@ __all__ = [
     "PACKAGE_MANAGERS",
     "PROFILES",
     "PROVIDER_LABELS",
+    "backend_profile",
     "carried_environment",
     "get_profile",
     "meters_cache_writes_for",
     "emits_legacy_events_for",
+    "fixed_default_model",
     "native_agent_tools",
     "network_effect",
     "neutral_catalog_profile_for",
     "accounting_mode_for",
+    "open_models",
+    "valid_model_id",
 ]
 
 
@@ -245,8 +269,19 @@ class BackendSelection:
     allowed_models: tuple[str, ...] | None = None
     # Allowed models admitted only while the host holds a current dated tariff.
     tariff_gated_models: tuple[str, ...] = ()
+    # No model of its own: any well-formed id runs; the host decides which are offered.
+    open_models: bool = False
 
 
+#: Control-plane hosts a provider's self-hosted environment worker dials; selfhosted brings its own.
+CONTROL_PLANE_HOSTS: Mapping[Provider, frozenset[str]] = {
+    "anthropic": frozenset({"api.anthropic.com"}),
+    "openai": frozenset({"api.openai.com", "codex-cloud-environments.chatgpt.com"}),
+    "gemini": frozenset({"generativelanguage.googleapis.com"}),
+    "selfhosted": frozenset(),
+}
+#: The provider each model CLI (a CLI eval arm's backend) calls.
+CLI_PROVIDERS: Mapping[str, Provider] = {"claude_code": "anthropic", "codex_cli": "openai"}
 #: Everyday names for a provider beyond its id, display name and model family.
 PROVIDER_ALIASES: Mapping[str, Provider] = {"chatgpt": "openai", "google": "gemini"}
 
@@ -255,11 +290,12 @@ _BACKEND_SELECTIONS: Mapping[Provider, BackendSelection] = {
     "openai": BackendSelection(
         BackendConfig(backend="openai", profile="openai.persistent_workspace", model=LUNA_MODEL),
         ("per_caller", "shared"),
-        allowed_models=(ASTRA_MODEL, ASTRA_6_2_MODEL, SOL_MODEL),
+        allowed_models=(ASTRA_MODEL, ASTRA_6_2_MODEL, ASTRA_6_3_MODEL, SOL_MODEL),
     ),
     "selfhosted": BackendSelection(
-        BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6.1-sol"),
+        BackendConfig(backend="selfhosted", profile="selfhosted.loop"),
         ("per_caller", "shared"),
+        open_models=True,
     ),
     "gemini": BackendSelection(
         BackendConfig(backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"),
@@ -268,25 +304,57 @@ _BACKEND_SELECTIONS: Mapping[Provider, BackendSelection] = {
         tariff_gated_models=OPT_IN_MODELS,
     ),
 }
-RUNNABLE_PROFILES: frozenset[str] = frozenset(
-    profile
-    for selection in _BACKEND_SELECTIONS.values()
-    for profile in (resolve_default(selection.config).profile,)
-)
+_MODEL_ID = re.compile(r"[a-z0-9-]+/[^\s\x00-\x1f\x7f]+|[^\s\x00-\x1f\x7f/]+")
 
 
-def backend_selection(backend: Provider) -> ResolvedBackend:
-    """The supported admin selection; provider choices stay in the profile seam."""
+def valid_model_id(value: str) -> bool:
+    """`<provider-id>/<upstream model id>` or a bare id, at most 200 characters."""
+    return len(value) <= 200 and _MODEL_ID.fullmatch(value) is not None
+
+
+def _declared(backend: Provider) -> BackendSelection:
     try:
-        selection = _BACKEND_SELECTIONS[backend]
+        return _BACKEND_SELECTIONS[backend]
     except KeyError:
         raise InvalidConfig("unknown backend selection") from None
-    return resolve_default(selection.config)
+
+
+def backend_profile(backend: Provider) -> str:
+    """The profile a selection on `backend` runs; unlike `backend_selection`, needs no model."""
+    config = _declared(backend).config
+    return config.profile or DEFAULT_PROFILES[config.backend or DEFAULT_BACKEND]
+
+
+def open_models(backend: Provider) -> bool:
+    """Whether `backend` runs any well-formed model id the host offers (no default model)."""
+    return _declared(backend).open_models
+
+
+RUNNABLE_PROFILES: frozenset[str] = frozenset(map(backend_profile, _BACKEND_SELECTIONS))
+
+
+def backend_selection(backend: Provider, model: str | None = None) -> ResolvedBackend:
+    """The supported admin selection, on `model` when one is given.
+
+    An open backend has no default model: without one, `InvalidConfig("model_required")`.
+    """
+    config = _declared(backend).config
+    return resolve_default(config if model is None else config.model_copy(update={"model": model}))
+
+
+def fixed_default_model(backend: Provider) -> str | None:
+    """The model `backend` runs when none is picked; None for an open backend (the host's)."""
+    declared = _declared(backend)
+    return None if declared.open_models else resolve_default(declared.config).model
 
 
 def selectable_models(backend: Provider) -> tuple[str, ...]:
-    """The models an admin may select for an agent on `backend`, its default first."""
+    """The models an admin may select for an agent on `backend`, its default first.
+
+    None for an open backend: its models are the host's offer."""
     declared = _BACKEND_SELECTIONS[backend]
+    if declared.open_models:
+        return ()
     default = resolve_default(declared.config).model
     return tuple(
         dict.fromkeys(
@@ -303,14 +371,15 @@ def shared_threads_available(backend: Provider) -> bool:
 def runnable_selection(selection: ResolvedBackend) -> bool:
     """One release constraint table for profile, model and thread mode."""
     declared = _BACKEND_SELECTIONS[selection.backend]
-    resolved = resolve_default(declared.config)
-    return (
-        selection.profile == resolved.profile
-        and (
-            selection.model == resolved.model
-            or selection.model in (declared.allowed_models or ())
-            or (selection.backend == "selfhosted" and selection.model is not None)
+    if declared.open_models:
+        model_ok = selection.model is not None and valid_model_id(selection.model)
+    else:
+        model_ok = selection.model == resolve_default(declared.config).model or (
+            selection.model in (declared.allowed_models or ())
         )
+    return (
+        selection.profile == backend_profile(selection.backend)
+        and model_ok
         and selection.thread_mode in declared.thread_modes
     )
 

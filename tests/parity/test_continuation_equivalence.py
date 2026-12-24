@@ -17,6 +17,7 @@ from daimon.adapters.slack import continuation_dispatch as slack_dispatch
 from daimon.core.continuity import dispatch as core_dispatch
 from daimon.core.continuity import wakes
 from daimon.core.continuity.continuation import ContinuationDecision, ResponderChanged
+from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
@@ -204,8 +205,8 @@ async def test_dispatch_effects_match_recording(
 
         async def post(*args, **kwargs):
             # A notice is a card now; the equivalence is in what it says.
-            if embed := kwargs.pop("embed", None):
-                args = (embed.description, *args)
+            if isinstance(kwargs.get("view"), discord.ui.LayoutView):
+                args = (*component_text(kwargs.pop("view").to_components()), *args)
             if attachments := kwargs.pop("attachments", None):
                 kwargs["text"] = attachments[0]["fallback"]
             events.append(("post", args, kwargs, await snapshot()))

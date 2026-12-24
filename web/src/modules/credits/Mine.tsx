@@ -45,7 +45,7 @@ function MineBody({ data, period, onPeriod }: { data: Mine; period: Period; onPe
                   <span className="block truncate font-medium">{r.name}</span>
                   <span className="mt-1 block h-1 rounded-full bg-chart-1" style={{ width: `${(r.usd / max) * 100}%` }} />
                 </span>
-                <span className="w-16 text-right font-medium tabular">{usd(r.usd)}</span>
+                <span className="w-16 text-right font-medium tabular">{usd(r.usd, r.estimated)}</span>
               </div>
             ))}
           </div>
@@ -63,7 +63,7 @@ function MineBody({ data, period, onPeriod }: { data: Mine; period: Period; onPe
                     </span>
                   </TableCell>
                   <TableCell className="w-8"><BrandIcon brand={t.platform} className="text-muted-foreground" /></TableCell>
-                  <TableCell className="w-16 text-right tabular">{usd(t.usd)}</TableCell>
+                  <TableCell className="w-16 text-right tabular">{usd(t.usd, t.estimated)}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

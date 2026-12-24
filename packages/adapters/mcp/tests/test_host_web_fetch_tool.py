@@ -47,10 +47,12 @@ async def test_web_fetch_when_not_a_provider_turn_then_refused(
         await check_web_fetch_allowed(_runtime(sessionmaker), _auth(uuid.uuid4()), "ctx")
 
 
+@pytest.mark.parametrize("mark", ["no_confirmation_surface", "anthropic_disabled"])
 async def test_web_fetch_when_conversation_has_no_origin_then_refused(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    sessionmaker: async_sessionmaker[AsyncSession], mark: str
 ) -> None:
-    auth = _auth(uuid.uuid4(), no_confirmation_surface=True)
+    # A provider turn and a self-hosted harness both pass the first gate.
+    auth = _auth(uuid.uuid4(), **{mark: True})
     with pytest.raises(ToolError, match="needs a conversation"):
         await check_web_fetch_allowed(_runtime(sessionmaker), auth, None)
 

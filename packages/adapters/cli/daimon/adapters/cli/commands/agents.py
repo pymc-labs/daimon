@@ -39,11 +39,15 @@ from daimon.core import channel_backend
 from daimon.core.agent_convert import (
     convert_agent_to_anthropic,
     convert_agent_to_daimon,
-    skill_receipt,
+    move_receipt,
 )
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import ensure_agent_face
-from daimon.core.agent_lifecycle import archive_memory_store_best_effort, forget_archived_agent
+from daimon.core.agent_lifecycle import (
+    AgentDiscardFailedError,
+    agent_creation,
+    archive_agent_and_cleanup,
+)
 from daimon.core.agent_rename import AgentRenamePlan, rename_user_agent
 from daimon.core.authz import Subject
 from daimon.core.config import load_settings, load_turn_settings
@@ -55,14 +59,17 @@ from daimon.core.defaults.ma_index import (
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
 )
+from daimon.core.defaults.owned import AgentNameTaken, owned_scope
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import reconcile_agent
+from daimon.core.defaults.report import Action
+from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma
 from daimon.core.errors import SpecError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
 from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import load_agent_spec
 from daimon.core.stores import agent_tool_rules as tool_rules_store
@@ -71,7 +78,8 @@ from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef
-from mux.profiles import DAIMON_RECORD_PROVIDERS, selectable_models
+from mux.profiles import DAIMON_RECORD_PROVIDERS, open_models, selectable_models
+from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -679,37 +687,64 @@ async def agents_create(
         await get_or_create_cli_principal(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
-    # Session closed. MA calls below.
-    # Tenant-scoped collision pre-check MUST precede reconcile_agent — reconcile
-    # silently UPDATEs an existing name instead of raising (name-as-identity).
-    # ANY match in this tenant blocks the create regardless of owner.
-    matches = await find_agents_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
+    taken_message = (
+        f"agent {spec.name!r} already exists in this server — pick a different name, "
+        "or use 'daimon agents update' to modify it."
     )
-    if matches:
-        raise StoreError(
-            f"agent {spec.name!r} already exists in this server — pick a different name, "
-            "or use 'daimon agents update' to modify it."
-        )
-    await refuse_reader_name_in_tenant(
-        rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
-    )
-    public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-    # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
-    # merged into the payload, credential guidance is applied, and spec_hash is
-    # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
-    # account_id: use the guild account so the panel can edit CLI-created agents.
-    await reconcile_agent(
+    account_id = derive_guild_account_uuid(tenant_id)
+    async with agent_creation(
         rt.anthropic,
-        spec,
+        rt.sessionmaker,
         tenant_id=tenant_id,
-        dry_run=False,
-        account_id=derive_guild_account_uuid(tenant_id),
-        public_url=public_url,
-        managed=False,
-        references=rt.sessionmaker,
-        sessions=rt.sessionmaker,
-    )
+        name=spec.name,
+        scope=owned_scope(tenant_id, account_id),
+        discard_error=lambda: AgentDiscardFailedError(spec.name),
+    ) as (creation, records):
+        matches = await find_agents_by_daimon_tag(
+            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=records
+        )
+        if matches:
+            raise StoreError(taken_message)
+        await refuse_reader_name_in_tenant(
+            rt.anthropic, tenant_id=tenant_id, name=spec.name, records=records
+        )
+        public_url = (
+            str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
+        )
+        door_names = rt.settings.mcp_identity.door_names
+        if adds_or_repoints_door(
+            (),
+            ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
+            door_names,
+        ):
+            raise SpecError(DOOR_CONNECTION_REFUSAL)
+        # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
+        # merged into the payload, credential guidance is applied, and spec_hash is
+        # stamped. managed=False keeps user-owned agents out of the defaults-apply sweep.
+        # account_id: use the guild account so the panel can edit CLI-created agents.
+        try:
+            outcome = await reconcile_agent(
+                rt.anthropic,
+                spec,
+                tenant_id=tenant_id,
+                dry_run=False,
+                account_id=account_id,
+                public_url=public_url,
+                door_names=door_names,
+                managed=False,
+                sessions=records,
+                create_only=True,
+                on_provider_create=creation.remember,
+            )
+        except AgentNameTaken as exc:
+            raise StoreError(taken_message) from exc
+        if (
+            outcome.action == Action.CREATED
+            and outcome.anthropic_id is not None
+            and creation.agent_id is None
+        ):
+            # Local writes roll back together. Remember the ID for a lost commit reply.
+            creation.remember(outcome.anthropic_id)
     await ensure_agent_face(
         rt.sessionmaker,
         tenant_id=tenant_id,
@@ -719,14 +754,21 @@ async def agents_create(
         timeout_s=FACE_WAIT_S,
     )
     console.print(f"[green]✓ created agent {spec.name!r}[/green]")
-    await _apply_model_flag(
-        rt=rt,
-        console=console,
-        name=spec.name,
-        model=model,
-        yes=yes,
-        selector=selector,
-    )
+    try:
+        await _apply_model_flag(
+            rt=rt,
+            console=console,
+            name=spec.name,
+            model=model,
+            yes=yes,
+            selector=selector,
+        )
+    except (typer.Abort, typer.Exit):
+        raise  # Declining the separate backend switch leaves the agent as created.
+    except Exception as exc:
+        raise StoreError(
+            f"Agent {spec.name!r} was created. Its model backend change failed. {exc}"
+        ) from exc
 
 
 @agents_app.command("update")
@@ -794,6 +836,15 @@ async def agents_update(
         # reconciling under the old name would create a second agent beside it.
         raise StoreError(f"agent {name!r} is now named {found_name!r}; update it under that name.")
     public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
+    door_names = rt.settings.mcp_identity.door_names
+    if door_names:
+        merged_servers = merge_mcp_servers_with_ma(spec.mcp_servers, agent)
+        if adds_or_repoints_door(
+            ((server.name, server.url) for server in agent.mcp_servers),
+            ((str(server["name"]), str(server["url"])) for server in merged_servers or ()),
+            door_names,
+        ):
+            raise SpecError(DOOR_CONNECTION_REFUSAL)
     # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
     # re-merged into the payload. MA's update is a per-field partial merge: a raw
     # `tools` array would drop the inherited mcp_toolset while preserving the
@@ -809,6 +860,7 @@ async def agents_update(
         dry_run=False,
         account_id=derive_guild_account_uuid(tenant_id),
         public_url=public_url,
+        door_names=door_names,
         managed=False,
         references=rt.sessionmaker,
         sessions=rt.sessionmaker,
@@ -1134,7 +1186,8 @@ async def agents_backend_change(
             raise typer.BadParameter(
                 "--model applies to set with a backend; clear and revert take none."
             )
-        if model not in selectable_models(target):
+        # An open backend's models are the tenant's offer, which the service checks.
+        if not open_models(target) and model not in selectable_models(target):
             raise typer.BadParameter(
                 f"--model must be one of: {', '.join(selectable_models(target)) or 'none here'}."
             )
@@ -1185,6 +1238,7 @@ async def agents_backend_change(
             external_user_id=principal.os_user,
             explicit_target_name=name,
         ),
+        deployment=rt.settings,
     )
     agent = await channel_backend.load_backend_agent(
         rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, agent_name=name
@@ -1323,14 +1377,9 @@ async def agents_archive(
     yes: bool,
     selector: TenantSelector | None = None,
 ) -> None:
-    """Archive an agent, its memory store, its rule and every scope row that names it.
+    """Archive an agent and clear its unclaimed names under the name locks.
 
-    Same three-step shape as the MCP archive tool and the Slack panel delete:
-    archive the MA agent, archive its memory store best-effort, then drop its
-    rule and clear the scope rows (`forget_archived_agent`).
-    Without the clear, a channel or tenant default naming this agent survives
-    the archive and turn resolution misses instead of falling through the
-    cascade.
+    Best-effort memory archival follows after the name locks are released.
     """
     async with rt.sessionmaker() as session, session.begin():
         override = await resolve_tenant_override(session, selector)
@@ -1349,36 +1398,28 @@ async def agents_archive(
     )
     if agent is None:
         raise StoreError(f"no agent named {name!r} in your account or system defaults.")
-    await archive_agent(
+    await archive_agent_and_cleanup(
         rt.anthropic,
-        agent.id,
-        scope=resource_scope(tenant_id=str(tenant_id)),
-        records=rt.sessionmaker,
-    )
-    await archive_memory_store_best_effort(
-        anthropic=rt.anthropic,
-        sessionmaker=rt.sessionmaker,
+        rt.sessionmaker,
         tenant_id=tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-        log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
+        name=name,
+        agent=agent,
+        scope=resource_scope(tenant_id=str(tenant_id)),
     )
-    # After the MA archive, never before: a failure here leaves an archived
-    # agent with a stale rule and scope rows rather than a live agent with cleared ones.
-    # Deliberately unguarded — a failure must reach run_cli's error boundary
-    # rather than degrade silently.
-    await forget_archived_agent(rt.sessionmaker, tenant_id=tenant_id, name=name, agent=agent)
 
     console.print(f"[green]✓ archived agent {name!r}[/green]")
 
 
 @agents_app.command(
     "convert",
-    help="Move an agent between Claude and OpenAI or Gemini.",
+    help="Move an agent between Claude and OpenAI, Gemini or a self-hosted model.",
 )
 def agents_convert_command(
     ctx: typer.Context,
     name: str,
-    to: Annotated[str | None, typer.Option("--to", help="anthropic, openai or gemini.")] = None,
+    to: Annotated[
+        str | None, typer.Option("--to", help="anthropic, openai, gemini or selfhosted.")
+    ] = None,
     yes: Annotated[bool, YES_OPTION] = False,
 ) -> None:
     settings = load_settings()
@@ -1404,8 +1445,8 @@ async def agents_convert(
     selector: TenantSelector | None = None,
 ) -> None:
     """Convert an agent between Managed Agents and a Daimon record (`agent_convert`)."""
-    if to not in (None, DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS):
-        raise StoreError("--to takes anthropic, openai or gemini.")
+    if to not in (None, DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS, LOOP.provider):
+        raise StoreError("--to takes anthropic, openai, gemini or selfhosted.")
     async with rt.sessionmaker() as session, session.begin():
         override = await resolve_tenant_override(session, selector)
         tenant_id = await discover_tenant(session, override=override)
@@ -1433,8 +1474,8 @@ async def agents_convert(
             provider=to,
         )
     console.print(f"[green]✓ converted agent {name!r} ({converted.agent.id})[/green]")
-    # Run as the operator: no person owns copied skills, so they are only listed.
-    for line in skill_receipt(converted):
+    # Run as the operator: copies go to the team library, and a move to Claude lists them.
+    for line in move_receipt(converted):
         console.print(f"[yellow]{line}[/yellow]")
 
 
@@ -1481,31 +1522,45 @@ async def agents_fork(
         await get_or_create_cli_principal(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
-    # Session closed. MA calls below.
-    # Tenant-scoped collision pre-check on the destination name.
-    # ANY match in this tenant blocks the fork regardless of owner.
-    dst_matches = await find_agents_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=dst, records=rt.sessionmaker
-    )
-    if dst_matches:
-        raise StoreError(f"agent {dst!r} already exists in this server — pick a different name.")
-    source = await find_agent_by_daimon_tag(
-        rt.anthropic, tenant_id=tenant_id, name=src, records=rt.sessionmaker
-    )
-    if source is None:
-        raise StoreError(f"no agent named {src!r} in your account or system defaults.")
-    public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
-    copy = await copy_agent(
+    async with agent_creation(
         rt.anthropic,
         rt.sessionmaker,
         tenant_id=tenant_id,
-        source=source,
-        new_name=dst,
-        public_url=public_url,
-        # The CLI is the deployment operator.
-        subject=Subject(is_admin=True, operator=True),
-        default_agent_name=rt.deployment_default.agent_name,
-    )
+        name=dst,
+        scope=resource_scope(tenant_id=str(tenant_id)),
+        discard_error=lambda: AgentDiscardFailedError(dst),
+    ) as (creation, records):
+        assert records is not None
+        # Tenant-scoped collision pre-check on the destination name.
+        # ANY match in this tenant blocks the fork regardless of owner.
+        dst_matches = await find_agents_by_daimon_tag(
+            rt.anthropic, tenant_id=tenant_id, name=dst, records=records
+        )
+        if dst_matches:
+            raise StoreError(
+                f"agent {dst!r} already exists in this server — pick a different name."
+            )
+        source = await find_agent_by_daimon_tag(
+            rt.anthropic, tenant_id=tenant_id, name=src, records=records
+        )
+        if source is None:
+            raise StoreError(f"no agent named {src!r} in your account or system defaults.")
+        public_url = (
+            str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
+        )
+        copy = await copy_agent(
+            rt.anthropic,
+            records,
+            tenant_id=tenant_id,
+            source=source,
+            new_name=dst,
+            public_url=public_url,
+            # The CLI is the deployment operator.
+            subject=Subject(is_admin=True, operator=True),
+            default_agent_name=rt.deployment_default.agent_name,
+            queue_face=False,
+            on_provider_create=creation.remember,
+        )
     await ensure_agent_face(
         rt.sessionmaker,
         tenant_id=tenant_id,

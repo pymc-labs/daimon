@@ -29,7 +29,7 @@ def crypto_verify_command() -> None:
         if not settings.crypto.keys:
             console.print("[red]✗ DAIMON_CRYPTO__KEYS is not set.[/red]")
             failed = True
-        async with build_runtime(settings) as rt, rt.sessionmaker() as session:
+        async with build_runtime(settings, role="migrate") as rt, rt.sessionmaker() as session:
             counts = await count_plaintext_agent_files(session)
             unreadable = await count_undecryptable_agent_files(session)
         total = sum(counts.values())
@@ -68,7 +68,11 @@ def crypto_encrypt_plaintext_command() -> None:
     console = Console(highlight=False)
 
     async def run() -> None:
-        async with build_runtime(settings) as rt, rt.sessionmaker() as session, session.begin():
+        async with (
+            build_runtime(settings, role="migrate") as rt,
+            rt.sessionmaker() as session,
+            session.begin(),
+        ):
             count = await encrypt_plaintext_agent_files(session)
         console.print(f"Encrypted {count} agent key(s).")
 

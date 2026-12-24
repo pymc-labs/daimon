@@ -37,10 +37,11 @@ from daimon.adapters.discord.agent_setup.conversations import open_setup_convers
 from daimon.adapters.discord.agent_setup.mcp_access import send_coding_tools_access
 from daimon.adapters.discord.agent_setup.navigation import PanelViewBase
 from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.adapters.discord.card import card_container, notice_card
 from daimon.adapters.discord.checks import is_guild_admin
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.layout import hairline
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.layout import hairline, static_view
+from daimon.adapters.discord.model_search import search_button
 from daimon.adapters.discord.origin import interaction_origin
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import backend_capture, channel_backend
@@ -61,6 +62,7 @@ from daimon.core.github_repo_auth import RepoAccess, normalize_owner_repo
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.model_switch import (
     CANCEL_LABEL,
+    SELECT_LIMIT,
     SWITCH_BACK_LABEL,
     TRY_AGAIN_LABEL,
     SwitchRefusal,
@@ -70,6 +72,7 @@ from daimon.core.model_switch import (
     pick_or_refusal,
     set_effort,
 )
+from daimon.core.models_catalog import option_value
 from daimon.core.panel_audit import PanelOutcome, record_panel_write
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import AnsweringPlace
@@ -97,28 +100,25 @@ AVATAR_RESET_CANCEL_ID = "agent-setup:avatar-reset-cancel"
 AVATAR_DETAILS_ID = "agent-setup:avatar-details"
 
 
-def picture_details_embed() -> discord.Embed:
-    embed = discord.Embed(title="Picture", colour=discord.Colour.blurple())
-    embed.add_field(
-        name="Visibility", value="Anyone who sees a message can open the picture.", inline=False
+def picture_details_card() -> discord.ui.Container[discord.ui.LayoutView]:
+    return card_container(
+        title="Picture",
+        fields=[
+            ("Visibility", "Anyone who sees a message can open the picture."),
+            ("After change", "The old picture may still appear for a while."),
+        ],
+        footer="Agent setup",
     )
-    embed.add_field(
-        name="After change", value="The old picture may still appear for a while.", inline=False
-    )
-    embed.set_footer(text="Agent setup")
-    return embed
 
 
-def picture_status_embed(message: str, *, success: bool) -> discord.Embed:
-    embed = discord.Embed(
-        title=message.split(".", 1)[0] + ".",
-        colour=discord.Colour.green() if success else discord.Colour.orange(),
-    )
+def picture_status_card(message: str) -> discord.ui.Container[discord.ui.LayoutView]:
+    """The picture's outcome; its first sentence says whether it worked."""
     remainder = message.partition(". ")[2]
-    if remainder:
-        embed.add_field(name="Next", value=remainder, inline=False)
-    embed.set_footer(text="Agent setup")
-    return embed
+    return card_container(
+        title=message.split(".", 1)[0] + ".",
+        fields=[("Next", remainder)] if remainder else (),
+        footer="Agent setup",
+    )
 
 
 def _answers_line(places: tuple[AnsweringPlace, ...]) -> str:
@@ -469,25 +469,35 @@ class DetailsView(PanelViewBase):
 
         if state.model_picker is not None and state.model_picker.choices:
             picker = state.model_picker
-            model_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
-            select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
-                placeholder="Model",
-                options=[
-                    discord.SelectOption(
-                        label=choice.label[:100],
-                        value=choice.value,
-                        description=(choice.description or None) and choice.description[:100],
-                        default=choice.model == picker.current,
-                    )
-                    for choice in picker.limited()
-                ],
-            )
-            select.callback = functools.partial(  # type: ignore[method-assign]
-                self._on_model_select, select=select
-            )
-            model_row.add_item(select)
+            matches = picker.limited(SELECT_LIMIT, state.model_query)
             container.add_item(discord.ui.TextDisplay("**Model**"))
-            container.add_item(model_row)
+            if matches:
+                model_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
+                select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
+                    placeholder="Model",
+                    options=[
+                        discord.SelectOption(
+                            label=choice.label[:100],
+                            value=option_value(choice.value),
+                            description=(choice.description or None) and choice.description[:100],
+                            default=choice.model == picker.current,
+                        )
+                        for choice in matches
+                    ],
+                )
+                select.callback = functools.partial(  # type: ignore[method-assign]
+                    self._on_model_select, select=select
+                )
+                model_row.add_item(select)
+                container.add_item(model_row)
+            else:
+                container.add_item(
+                    discord.ui.TextDisplay(f'No model matches "{state.model_query}".')
+                )
+            if len(picker.choices) > SELECT_LIMIT:
+                search_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
+                search_row.add_item(search_button(state.model_query, self._on_model_search))
+                container.add_item(search_row)
             if picker.efforts:
                 effort_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
                 effort_select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
@@ -549,7 +559,7 @@ class DetailsView(PanelViewBase):
             return False
         if self.is_finished() or interaction.guild_id != self.state.guild_id:
             await interaction.response.send_message(
-                embed=build_notice_embed("The model wasn't changed. Open the panel again."),
+                view=notice_card("The model wasn't changed. Open the panel again."),
                 ephemeral=True,
             )
             return False
@@ -569,7 +579,10 @@ class DetailsView(PanelViewBase):
             self.runtime.turn_deps, account_id=self.state.account_id, subject=subject
         )
         service = channel_backend.make_backend_service(
-            self.runtime.sessionmaker, self.runtime.settings.turn, capture_source=capture
+            self.runtime.sessionmaker,
+            self.runtime.settings.turn,
+            capture_source=capture,
+            deployment=self.runtime.settings,
         )
         edit = panel_edit_deps(
             self.runtime.settings,
@@ -625,9 +638,7 @@ class DetailsView(PanelViewBase):
         await self._backend_audit(interaction, outcome="allowed", reason="completed")
         await self._reload_after_switch(interaction)
         if done.lines:
-            await interaction.followup.send(
-                embed=build_notice_embed("\n".join(done.lines), neutral=True), ephemeral=True
-            )
+            await interaction.followup.send(view=notice_card("\n".join(done.lines)), ephemeral=True)
 
     async def _on_model_select(
         self,
@@ -639,6 +650,13 @@ class DetailsView(PanelViewBase):
             return
         await interaction.response.defer()
         await self._preview_pick(interaction, select.values[0])
+
+    async def _on_model_search(self, interaction: discord.Interaction, query: str) -> None:
+        """List the first models matching `query` in the select."""
+        if not await self._model_allowed(interaction):
+            return
+        self.state.model_query = query
+        await self.swap_to(interaction, self._details_view())
 
     async def _on_effort_select(
         self,
@@ -728,7 +746,7 @@ class DetailsView(PanelViewBase):
             from daimon.core.github_connect_cards import ask_manager_line
 
             await interaction.followup.send(
-                embed=build_notice_embed(ask_manager_line(self.agent.name)), ephemeral=True
+                view=notice_card(ask_manager_line(self.agent.name)), ephemeral=True
             )
             return
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
@@ -791,15 +809,13 @@ class DetailsView(PanelViewBase):
             agent=agent,
         )
         if view is None:
-            await interaction.followup.send(
-                embed=build_notice_embed(CODING_KEYS_REFUSAL), ephemeral=True
-            )
+            await interaction.followup.send(view=notice_card(CODING_KEYS_REFUSAL), ephemeral=True)
             return
         await self.swap_to(interaction, view)
 
     async def _on_avatar_details(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_message(
-            embed=picture_details_embed(),
+            view=static_view(picture_details_card()),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -833,13 +849,11 @@ class DetailsView(PanelViewBase):
                 causes=backend_refusal_causes(exc),
             )
             await interaction.response.send_message(
-                embed=build_notice_embed(render_error(exc, request_id=request_id)), ephemeral=True
+                view=notice_card(render_error(exc, request_id=request_id)), ephemeral=True
             )
             return
         if refusal is not None:
-            await interaction.response.send_message(
-                embed=build_notice_embed(refusal), ephemeral=True
-            )
+            await interaction.response.send_message(view=notice_card(refusal), ephemeral=True)
             return
         await interaction.response.send_modal(AddSkillModal(self, agent))
 
@@ -932,5 +946,5 @@ class AvatarResetConfirmView(PanelViewBase):
             self.state.avatar_urls[self.details.name] = avatar_public_url(self.runtime, avatar)
             await self.swap_to(interaction, self._details_view())
         await interaction.followup.send(
-            embed=picture_status_embed(message, success=avatar is not None), ephemeral=True
+            view=static_view(picture_status_card(message)), ephemeral=True
         )

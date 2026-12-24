@@ -1,0 +1,1 @@
+- **Discord approval cards stay current during shutdown and after a restart.** You can still answer cards while the bot finishes running requests. Cancelled requests stay ended when the database comes back. After a restart, repeat cards reflect the original request's outcome, including whether the change was already handled or needs checking.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import types
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,6 +27,26 @@ class InitOnlySettings(Settings):
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         return (init_settings,)
+
+
+def controlled_waits(monkeypatch, module):
+    """Park a module's scheduled pauses until the test releases each one."""
+    waits = asyncio.Queue()
+
+    async def sleep(delay):
+        release = asyncio.Event()
+        waits.put_nowait((delay, release))
+        await release.wait()
+
+    async def next_wait(delay):
+        actual, release = await asyncio.wait_for(waits.get(), 5)
+        assert actual == delay, "the expected phase reached its scheduled pause"
+        return release
+
+    monkeypatch.setattr(
+        module, "asyncio", types.SimpleNamespace(**(vars(asyncio) | {"sleep": sleep}))
+    )
+    return next_wait
 
 
 class AsyncIter:

@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from daimon.adapters.mcp.tools import secret_shares as tool
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.setup_target import HELPER_REFUSAL
 from daimon.core import secret_share_flow as flow
 from daimon.core.stores import secret_shares as store
@@ -65,6 +66,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(store, "set_share_card", AsyncMock())
     return {
         "create": create,
+        "guild": guild,
         "members": members,
         "origin": origin,
         "admin": admin,
@@ -109,7 +111,10 @@ async def _call(recipient_id: str | None) -> tool.ShareSecretResult:
 
 def _card(wired: dict[str, Any], uid: str) -> str:
     sent = wired["members"][uid].create_dm.return_value.send.await_args.kwargs
-    return str(sent["embed"].to_dict()) + str(sent["view"].children[0].custom_id)
+    assert set(sent) == {"view"}, "a card carries no content or embed"
+    (container,) = sent["view"].to_components()
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    return str(container)
 
 
 async def test_it_goes_to_the_asker_and_the_result_holds_no_value(wired: dict[str, Any]) -> None:
@@ -148,6 +153,14 @@ async def test_a_held_card_checks_the_askers_dm_policy_too(
     monkeypatch.setattr(flow, "sharing_refusal", refuse)
     with pytest.raises(ToolError, match="no dms"):
         await _call("2")
+    wired["create"].assert_not_awaited()
+
+
+@pytest.mark.parametrize("payload", [{"code": 10004}, {"code": 10013}, "<html>gone</html>"])
+async def test_a_key_is_not_shared_when_membership_cannot_be_checked(wired, payload):
+    wired["guild"].fetch_member.side_effect = discord.NotFound(MagicMock(status=404), payload)
+    with pytest.raises(ToolFailedForNow, match="Try again"):
+        await _call(None)
     wired["create"].assert_not_awaited()
 
 

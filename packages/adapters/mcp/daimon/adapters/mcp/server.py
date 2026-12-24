@@ -11,25 +11,34 @@ any collaborator the caller supplied.
 from __future__ import annotations
 
 # pyright: reportMissingImports=false, reportUnknownVariableType=false, reportUnknownParameterType=false, reportUnknownArgumentType=false
+import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from importlib import import_module
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
-from daimon.adapters.mcp.artifacts import build_artifact_store
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier, agent_converted_from
 from daimon.adapters.mcp.bundles import build_bundles_route
 from daimon.adapters.mcp.checkout import billing_cancel, billing_success, build_checkout_route
 from daimon.adapters.mcp.coding_key_claim import build_coding_key_claim_route
+from daimon.adapters.mcp.eval_mcp import (
+    EVAL_MCP_ROUTE,
+    EVAL_WORLD_TAG,
+    build_eval_mcp_route,
+)
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
+from daimon.adapters.mcp.middleware.door_refusal import DoorRefusalMiddleware
+from daimon.adapters.mcp.middleware.eval_world import EvalWorldMiddleware
+from daimon.adapters.mcp.middleware.harness_call import HarnessCallMiddleware
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.middleware.mcp_identity import (
     ClaimResolver,
@@ -49,7 +58,10 @@ from daimon.adapters.mcp.oauth_microsoft import build_oauth_microsoft_routes
 from daimon.adapters.mcp.oauth_slack import build_oauth_slack_routes
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.skill_files import build_skill_files_route
 from daimon.adapters.mcp.slack_http import SlackHttpSession
+from daimon.adapters.mcp.staged import mount_staged_routes, register_staged_tools
+from daimon.adapters.mcp.tool_titles import ToolTitles
 from daimon.adapters.mcp.tools import (
     agent_chat,
     agents,
@@ -63,6 +75,9 @@ from daimon.adapters.mcp.tools import (
     time,
     vault,
 )
+from daimon.adapters.mcp.tools import (
+    eval_world as eval_world_tools,
+)
 from daimon.adapters.mcp.tools.admins import register_admin_tools
 from daimon.adapters.mcp.tools.agent_coding_keys import register_agent_coding_key_tools
 from daimon.adapters.mcp.tools.agent_edits import register_agent_edit_tools
@@ -70,6 +85,7 @@ from daimon.adapters.mcp.tools.agent_memory import register_agent_memory_tools
 from daimon.adapters.mcp.tools.agent_removal import register_agent_removal_tools
 from daimon.adapters.mcp.tools.agent_tool_rules import register_agent_tool_rule_tools
 from daimon.adapters.mcp.tools.allowances import register_allowance_tools
+from daimon.adapters.mcp.tools.artifacts import register_artifact_tools
 from daimon.adapters.mcp.tools.audit_log import register_audit_log_tools
 from daimon.adapters.mcp.tools.away import register_away_tools
 from daimon.adapters.mcp.tools.channel_budgets import register_channel_budget_tools
@@ -115,6 +131,7 @@ from daimon.adapters.mcp.tools.self_knowledge import register_self_knowledge_too
 from daimon.adapters.mcp.tools.server_skills import register_server_skill_tools
 from daimon.adapters.mcp.tools.setup_target import register_setup_target_tools
 from daimon.adapters.mcp.tools.skill_library_edits import register_skill_library_edit_tools
+from daimon.adapters.mcp.tools.skill_loading import register_skill_loading_tools
 from daimon.adapters.mcp.tools.skill_uploads import register_skill_upload_tools
 from daimon.adapters.mcp.tools.support import register_support_tools
 from daimon.adapters.mcp.tools.task_continuity import register_task_continuity_tools
@@ -124,6 +141,7 @@ from daimon.adapters.mcp.tools.thread_model import register_thread_model_tools
 from daimon.adapters.mcp.tools.thread_overrides import register_thread_override_tools
 from daimon.adapters.mcp.tools.tidy import register_tidy_tools
 from daimon.adapters.mcp.tools.timers import register_timer_tools
+from daimon.adapters.mcp.tools.tool_usage import register_tool_usage
 from daimon.adapters.mcp.tools.web_invites import register_web_invite_tools
 from daimon.adapters.mcp.tools.web_people import register_web_people_tools
 from daimon.adapters.mcp.tools.web_workspace_settings import (
@@ -136,18 +154,23 @@ from daimon.adapters.mcp.uploads import build_helper_files_route, build_upload_r
 from daimon.adapters.mcp.web_shell import CSS_SHA256, STATIC_DIR, configure_environment_label
 from daimon.adapters.mcp.webhooks import build_github_webhook, build_stripe_webhook
 from daimon.core.agent_editing import AgentEditDeps
+from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.billing import BillingConfig, load_billing_config
+from daimon.core.company_data_calls import CallLog
 from daimon.core.config import Settings, load_settings
 from daimon.core.constants import MA_MAX_RETRIES
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, build_writer_engine
 from daimon.core.defaults.loader import parse_deployment_default
+from daimon.core.door_registration import door_declaration_digests
 from daimon.core.errors import BootstrapError
+from daimon.core.evals.world.dispatch import FakeWorld
+from daimon.core.evals.world.simulator import ModelSimulator
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.host_memory import HOST_MEMORY_TAG
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG, PINNED_HOST_TOOLS
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
+from daimon.core.mcp_identity import identity_signer
 from daimon.core.mcp_tool_call import pinned_http_client
-from daimon.core.node_exchange import node_identity_key
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.observability import init_sentry
 from daimon.core.operator_tokens import scope_tag
@@ -155,6 +178,7 @@ from daimon.core.ops_events import drain_ops_events
 from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 from daimon.core.workflows.agent_step import running_step_tools
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
@@ -170,6 +194,7 @@ from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse, Response
+from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import Scope
 
@@ -211,7 +236,7 @@ def _validate_settings(
         )
     missing = [
         server.name
-        for server in settings.mcp_identity.servers
+        for server in settings.mcp_identity.ordinary_servers
         if server.auth == "bearer" and server.name not in settings.mcp_identity.bearers
     ]
     if missing:
@@ -299,6 +324,7 @@ def create_mcp_app(
     *,
     settings: Settings | None = None,
     sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+    call_log: CallLog | None = None,
     auth: TokenVerifier | None = None,
     subject_resolver: ClaimResolver | None = None,
     tenant_resolver: ClaimResolver | None = None,
@@ -314,7 +340,8 @@ def create_mcp_app(
 
     Production: all kwargs None → load_settings(), construct DaimonJWTVerifier
     + sessionmaker, install production subject_resolver.
-    Tests: supply whichever collaborators they want to override.
+    Tests: supply whichever collaborators they want to override. When injecting
+    a request sessionmaker, supply a separate call log to exercise usage writes.
 
     When `auth` is supplied (tests using StaticTokenVerifier) the JWT_SECRET
     validation is skipped; PUBLIC_URL is still enforced because
@@ -340,6 +367,10 @@ def create_mcp_app(
         integrations=[StarletteIntegration()],
     )
     _validate_settings(effective_settings, skip_auth=auth is not None)
+    log.info(
+        "door.declaration", receivers=door_declaration_digests(effective_settings.mcp_identity)
+    )
+    signer = identity_signer(effective_settings.mcp_identity)
     configure_environment_label(
         name=effective_settings.environment.name, label=effective_settings.environment.label
     )
@@ -352,12 +383,26 @@ def create_mcp_app(
             pool_size=effective_settings.database.pool_size,
             max_overflow=effective_settings.database.max_overflow,
             pool_timeout=effective_settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=effective_settings.database.apply_role_timeouts,
         )
         effective_sessionmaker = build_session_factory(
             engine,
             crypto_keys=tuple(k.get_secret_value() for k in effective_settings.crypto.keys),
             allow_plaintext=effective_settings.crypto.allow_plaintext,
         )
+    # Calls to data servers are recorded over their own connection, after the answer.
+    calls_engine = None
+    if call_log is None and engine is not None and effective_settings.mcp_identity.doors:
+        calls_engine = build_writer_engine(
+            str(effective_settings.database.url),
+            apply_role_timeouts=effective_settings.database.apply_role_timeouts,
+        )
+    calls = call_log or CallLog(
+        async_sessionmaker(calls_engine, expire_on_commit=False)
+        if calls_engine is not None
+        else None
+    )
 
     fernet = (
         build_multifernet(tuple(k.get_secret_value() for k in effective_settings.crypto.keys))
@@ -449,10 +494,10 @@ def create_mcp_app(
 
     identity = effective_settings.mcp_identity
     relay_clients: dict[str, httpx.AsyncClient] = {}
-    if identity.servers:
+    if ordinary := identity.ordinary_servers:
         from daimon.adapters.mcp.identity_relay import build_relay_clients
 
-        relay_clients = build_relay_clients(identity.servers)
+        relay_clients = build_relay_clients(ordinary)
     # The GitHub MCP router serves sessions whose App grants need more than one
     # token. It decrypts those tokens, so it needs the App and the crypto keys.
     github_router_client: httpx.AsyncClient | None = None
@@ -486,6 +531,9 @@ def create_mcp_app(
             finally:
                 await identity_middleware.drain_audit()
                 await drain_ops_events()
+                await calls.close()
+                if calls_engine is not None:
+                    await calls_engine.dispose()
                 await slack_http.close()
                 for client in relay_clients.values():
                     await client.aclose()
@@ -509,9 +557,10 @@ def create_mcp_app(
     mcp.add_transform(Visibility(False, tags={"slack"}))
     mcp.add_transform(Visibility(False, tags={"teams"}))
     mcp.add_transform(Visibility(False, tags={"web"}))
-    # Memory for backends without their own stores: provider turns only.
+    # Memory and page fetch for backends without their own: provider turns and harnesses.
     mcp.add_transform(Visibility(False, tags={HOST_MEMORY_TAG}))
     mcp.add_transform(Visibility(False, tags={HOST_WEB_FETCH_TAG}))
+    mcp.add_transform(Visibility(False, tags={EVAL_WORLD_TAG}))  # eval callers only
     # Deployment-wide promo issuing: only an operator token holding the scope
     # re-enables these (middleware/mcp_identity.py); admins never see them.
     mcp.add_transform(Visibility(False, tags={scope_tag("promo:create")}))
@@ -529,6 +578,8 @@ def create_mcp_app(
             running_step=partial(running_step_tools, effective_sessionmaker),
         )
     )
+    # Last, so the search tools the transform above adds get theirs too.
+    mcp.add_transform(ToolTitles(DAIMON_TOOL_TITLES))
 
     # The file store is independent of Gemini: it backs upload_file (below)
     # and the three generation tools alike, so it is always constructed.
@@ -545,6 +596,9 @@ def create_mcp_app(
     bundle_rate_limiter = RateLimiter(
         max_requests=effective_settings.mcp.bundle_uploads_per_hour,
     )
+    skill_files_rate_limiter = RateLimiter(
+        max_requests=effective_settings.mcp.skill_downloads_per_hour,
+    )
     claim_rate_limiter = RateLimiter(
         max_requests=effective_settings.mcp.coding_claim_attempts,
         window=timedelta(minutes=effective_settings.mcp.coding_claim_window_minutes),
@@ -557,6 +611,13 @@ def create_mcp_app(
         else None
     )
 
+    eval_settings = effective_settings.evals
+    eval_world = FakeWorld(
+        effective_sessionmaker,
+        ModelSimulator(effective_anthropic, effective_sessionmaker, eval_settings.simulator_model,
+                       eval_settings.simulator_effort, effective_settings.billing.markup),
+        git_root=Path(tempfile.gettempdir()) / "daimon-eval-git", objects=artifact_store,
+    )  # fmt: skip
     runtime = McpRuntime(
         session_factory=effective_sessionmaker,
         client=effective_anthropic,
@@ -570,7 +631,8 @@ def create_mcp_app(
         teams_client=teams_client,
         slack_http=slack_http,
         microsoft=microsoft,
-        identity_key=node_identity_key(effective_settings),
+        identity_signer=signer,
+        eval_world=eval_world,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 
@@ -578,7 +640,10 @@ def create_mcp_app(
         HostCallGate(runtime, public_url=str(effective_settings.mcp.public_url or ""))
     )
     mcp.add_middleware(CallOriginMiddleware(runtime))  # where the call's turn started
-    mcp.add_middleware(CapabilityGateMiddleware(runtime))  # innermost: reads the identity
+    mcp.add_middleware(HarnessCallMiddleware())  # the harness call it runs
+    mcp.add_middleware(CapabilityGateMiddleware(runtime))  # reads the identity
+    mcp.add_middleware(EvalWorldMiddleware(eval_world))  # innermost: eval callers never run
+    eval_world_tools.register_eval_world_tools(mcp)
     agents.register_agent_tools(mcp, runtime)
     register_agent_removal_tools(mcp, runtime)
     environments.register_environment_tools(mcp, runtime)
@@ -602,6 +667,7 @@ def create_mcp_app(
     register_agent_memory_tools(mcp, runtime)
     register_host_web_fetch_tool(mcp, runtime)
     register_self_knowledge_tools(mcp, runtime)  # this release's docs and source, read-only
+    register_skill_loading_tools(mcp, runtime)  # a conversation's Dynamic skills
     register_github_remove_repo_tools(mcp, runtime)
     register_wizard_tools(mcp, runtime)
     skills.register_skill_tools(mcp, runtime)
@@ -630,6 +696,7 @@ def create_mcp_app(
     self_edit.register_self_edit_tools(mcp, runtime)  # agent self-edit tools
     register_notebook_tools(mcp, runtime)  # notebook publish (raises when unconfigured)
     register_publish_tools(mcp, runtime)  # report publish/delete (raises when unconfigured)
+    register_artifact_tools(mcp, runtime)  # artifact pages: publish, data, share
     register_propagation_tools(mcp, runtime)  # set/clear agent default
     register_here_tools(mcp, runtime)
     register_admin_tools(mcp, runtime)
@@ -655,6 +722,7 @@ def create_mcp_app(
     register_skill_library_edit_tools(mcp, runtime)  # library skill files and versions
     register_server_skill_tools(mcp, runtime)  # the data server node's skills
     register_credit_report_tools(mcp, runtime)  # own credits, overview, spend, feedback
+    register_tool_usage(mcp, runtime)
     register_never_tag_tools(mcp, runtime)  # a person opts out of being tagged
     register_channel_budget_tools(mcp, runtime)  # per-channel spend budgets
     register_support_tools(mcp, runtime)  # support limits for Ask a person
@@ -665,6 +733,7 @@ def create_mcp_app(
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
     register_away_tools(mcp, runtime)  # a feed's away statuses
     register_operator_token_renew_tools(mcp, runtime)  # an operator token renews itself
+    register_staged_tools(mcp, runtime)  # each staged switch's own pack (`staged.PACKS`)
 
     register_upload_tool(mcp, runtime=runtime)
 
@@ -708,6 +777,16 @@ def create_mcp_app(
         build_helper_files_route(effective_sessionmaker),
         methods=["GET", "PUT"],
     )
+    if effective_settings.mcp.jwt_secret is not None:
+        app.add_route(
+            "/skill-files/{token}",
+            build_skill_files_route(
+                client=effective_anthropic,
+                secret=effective_settings.mcp.jwt_secret.get_secret_value(),
+                rate_limiter=skill_files_rate_limiter,
+            ),
+            methods=["GET"],
+        )
     # No token path segment (unlike /uploads/{token}): the bearer IS the
     # credential here, so there is nothing else to put in the path.
     app.add_route(
@@ -733,6 +812,7 @@ def create_mcp_app(
                     if effective_settings.mcp.public_url is not None
                     else None
                 ),
+                door_names=effective_settings.mcp_identity.door_names,
                 denied_tools=effective_settings.tool_safety.denied,
                 resolver_cache=runtime.resolver_cache,
                 deployment_default=deployment_default,
@@ -744,37 +824,94 @@ def create_mcp_app(
         methods=["POST"],
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
-    if relay_clients:
+    signed_room = None
+    if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
             RELAY_METHODS,
             RELAY_ROUTE,
             build_identity_relay_route,
+            known_servers,
         )
-        from daimon.core.mcp_identity import IdentitySigner, load_signing_key
 
-        app.add_route(
-            RELAY_ROUTE,
-            build_identity_relay_route(
-                servers={server.name: server for server in identity.servers},
-                auth=effective_auth,
-                sessionmaker=effective_sessionmaker,
-                tokens=(
-                    IdentitySigner(load_signing_key(identity.signing_key.get_secret_value()))
-                    if identity.signing_key is not None
-                    else None
-                ),
-                bearers=identity.bearers,
-                anthropic=effective_anthropic,
-                clients=relay_clients,
-                clock=lambda: datetime.now(UTC),
-                public_url=(
-                    str(effective_settings.mcp.public_url)
-                    if effective_settings.mcp.public_url is not None
-                    else None
-                ),
+        relay_handler = build_identity_relay_route(
+            servers=known_servers(identity),
+            auth=effective_auth,
+            sessionmaker=effective_sessionmaker,
+            tokens=signer,
+            bearers=identity.bearers,
+            anthropic=effective_anthropic,
+            clients=relay_clients,
+            clock=lambda: datetime.now(UTC),
+            world=eval_world,
+            public_url=(
+                str(effective_settings.mcp.public_url)
+                if effective_settings.mcp.public_url is not None
+                else None
             ),
-            methods=RELAY_METHODS,
         )
+        relay_route = Route(RELAY_ROUTE, relay_handler, methods=RELAY_METHODS)
+        app.router.routes.append(relay_route)
+        if identity.doors:
+            if signer is not None:
+                from daimon.adapters.mcp.company_data_changes import ChangeDesk
+                from daimon.adapters.mcp.door_relay import build_door_handler
+                from daimon.adapters.mcp.file_access import FileDesk
+                from daimon.adapters.mcp.personal_decision import decide_personal
+                from daimon.core.discord_admission import DiscordAdmission
+
+                # The session relay and personal tools share one Discord reader.
+                discord = DiscordAdmission(effective_settings, effective_sessionmaker)
+                signed_room = build_door_handler(
+                    settings=effective_settings,
+                    discord=discord,
+                    signer=signer,
+                    client=effective_anthropic,
+                    sessions=effective_sessionmaker,
+                )
+                app.state.decide_personal = partial(
+                    decide_personal,
+                    effective_sessionmaker,
+                    settings=effective_settings,
+                    discord=discord,
+                    client=effective_anthropic,
+                    deployment=deployment_default,
+                )
+                from daimon.adapters.mcp.tools.agent_company_data import (
+                    register_agent_company_data_tools,
+                )
+
+                desk = ChangeDesk(
+                    effective_sessionmaker,
+                    settings=effective_settings,
+                    signer=signer,
+                    decide=app.state.decide_personal,
+                )
+                app.state.change_desk = desk
+                files = FileDesk(
+                    effective_sessionmaker,
+                    settings=effective_settings,
+                    signer=signer,
+                    decide=app.state.decide_personal,
+                    changes=desk,
+                )
+                app.state.file_desk = files
+                register_agent_company_data_tools(
+                    mcp,
+                    runtime,
+                    decide=app.state.decide_personal,
+                    signer=signer,
+                    desk=desk,
+                    files=files,
+                    calls=calls,
+                )
+            app.add_middleware(
+                DoorRefusalMiddleware,
+                routes=(
+                    relay_route,
+                    Route(RELAY_ROUTE + "/", relay_handler, methods=RELAY_METHODS),
+                ),
+                doors={door.name: door for door in identity.doors},
+            )
     if github_router_client is not None:
         assert fernet is not None
         from daimon.adapters.mcp.github_router import (
@@ -803,11 +940,15 @@ def create_mcp_app(
 
         # Registered always; the deployment feature is read per request, so off is a 404.
         public_url = str(effective_settings.mcp.public_url)
-        relay = build_connector_relay(runtime, effective_auth, public_url)
+        relay = build_connector_relay(
+            runtime, effective_auth, public_url, signed_door=signed_room, calls=calls
+        )
         # Served where relay_url points: under the public URL's path (/mcp/connectors/...).
         prefix = urlsplit(public_url).path.rstrip("/")
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])
+    app.add_route(EVAL_MCP_ROUTE, build_eval_mcp_route(eval_world), methods=["GET", "POST"])
     app.add_route("/readyz", _build_readyz(effective_sessionmaker), methods=["GET"])
+    mount_staged_routes(app, runtime)  # 404 until the switch is On for the request's workspace
     app.add_route(
         "/avatars/{token}/{sha12}.png",
         _build_avatar_route(effective_sessionmaker),
@@ -952,6 +1093,8 @@ def create_mcp_app(
         sessionmaker=effective_sessionmaker,
         billing_config=effective_billing_config,
         fernet=fernet,
+        desk=getattr(app.state, "change_desk", None),
+        files=getattr(app.state, "file_desk", None),
     )
 
     # GitHub App clone-auth: App-clone boots with only app_id +

@@ -6,7 +6,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -19,6 +19,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_CHANNEL,
     MA_METADATA_KEY_PRIVATE_DM,
+    is_private_person_stamp,
     is_private_routine_stamp,
 )
 from daimon.core.membership_subject import resolve_subject
@@ -26,6 +27,18 @@ from daimon.core.native_admins import read_stored_admin
 from daimon.core.session_seal import session_facts
 from daimon.core.stores.thread_sessions import thread_ids_for_sessions
 from fastmcp.exceptions import ToolError
+
+
+class Stamped(Protocol):
+    """A conversation as the seal gates read it: its handle and its origin stamp (a
+    Managed Agents session, or an agent chat or channel conversation on another provider)."""
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def metadata(self) -> Mapping[str, str] | None: ...
+
 
 _SEALED_SESSION_MSG = (
     "this conversation ran in a channel read only from inside: its transcript can only "
@@ -141,6 +154,12 @@ def hub_session_access(subject: Subject, mode: Literal["read", "continue"]) -> I
         _HUB_ACCESS.reset(token)
 
 
+def hub_admin() -> bool:
+    """Whether the hub call in progress is a hub admin's, pin-exempt there (`_admit`)."""
+    access = _HUB_ACCESS.get()
+    return access is not None and access.subject.is_admin
+
+
 def hub_access_mode() -> Literal["read", "continue"] | None:
     """The hub call in progress (`hub_session_access`), or None off the hub."""
     access = _HUB_ACCESS.get()
@@ -182,7 +201,7 @@ async def admin_readable_legacy_sessions(
     }
 
 
-def session_belongs_to_caller(session: BetaManagedAgentsSession, auth: AuthIdentity) -> bool:
+def session_belongs_to_caller(session: Stamped, auth: AuthIdentity) -> bool:
     """Private transcripts require the exact verified execution grant, not just an account.
 
     The stamp also protects session mutation: another caller must not drive the
@@ -191,6 +210,7 @@ def session_belongs_to_caller(session: BetaManagedAgentsSession, auth: AuthIdent
     `authorize` read admits another account's channel conversation too.
     Discord private scopes carry
     no execution credential, so all MCP session introspection is denied there.
+    A signed-in person's stamp opens to that person's hub login, never to a key.
     A routine's private stamp is its owner's own: no grant is needed, and no
     one else's hub read opens it.
     """
@@ -202,6 +222,9 @@ def session_belongs_to_caller(session: BetaManagedAgentsSession, auth: AuthIdent
     if private is None or is_private_routine_stamp(private):
         # A routine's owner reads its transcript like any of theirs; the seal still applies.
         return True
+    if is_private_person_stamp(private):
+        # A coding-tool conversation with company data: its person's own hub login only.
+        return auth.signed_in_person
     return (
         auth.slack_turn_context_id is not None
         and auth.agent_id is None
@@ -210,7 +233,7 @@ def session_belongs_to_caller(session: BetaManagedAgentsSession, auth: AuthIdent
 
 
 def _seal_allows(
-    session: BetaManagedAgentsSession,
+    session: Stamped,
     read: ChannelReadPolicy,
     legacy_thread_id: str | None,
     hub: tuple[Subject, Surface, Action],
@@ -255,7 +278,7 @@ async def _legacy_threads(
     runtime: McpRuntime,
     auth: AuthIdentity,
     read: ChannelReadPolicy,
-    sessions: Sequence[BetaManagedAgentsSession],
+    sessions: Sequence[Stamped],
     *,
     hub_read: bool = False,
 ) -> dict[str, str]:
@@ -273,13 +296,13 @@ async def _legacy_threads(
         return await thread_ids_for_sessions(db, tenant_id=auth.tenant_id, ma_session_ids=unstamped)
 
 
-async def sessions_outside_seals(
+async def sessions_outside_seals[S: Stamped](
     runtime: McpRuntime,
     auth: AuthIdentity,
-    sessions: Sequence[BetaManagedAgentsSession],
+    sessions: Sequence[S],
     *,
     origin_context_id: str | None = None,
-) -> list[BetaManagedAgentsSession]:
+) -> list[S]:
     """Drop the sessions whose conversation is sealed away from the calling turn.
 
     ``origin_context_id`` is the calling turn's origin, checked as the channel
@@ -321,7 +344,7 @@ async def sessions_outside_seals(
 async def require_session_outside_seals(
     runtime: McpRuntime,
     auth: AuthIdentity,
-    session: BetaManagedAgentsSession,
+    session: Stamped,
     *,
     origin_context_id: str | None = None,
 ) -> None:

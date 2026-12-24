@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 
 from .drive import READ_TIMEOUT_S, SCOPE, Result, drive, session
 from .script import EARLIER, Clock, Script, piece
-from .wire import Progress, ScriptedBody, unavailable
+from .wire import Progress, ScriptedBody
 
 PROFILE = "openai.persistent_workspace"
 BASE = "/v1/agents/sessions/session"
@@ -144,8 +144,8 @@ class SessionsWire:
             self.sends += 1
             return httpx.Response(202, json={})
         if path == BASE:
-            if self.progress.read_fails():
-                return unavailable(request)
+            if (failure := self.progress.read_failure()) is not None:
+                return failure
             running = self.sends and not self.progress.ended
             return httpx.Response(
                 200,
@@ -160,12 +160,14 @@ class SessionsWire:
                 },
             )
         if path == BASE + "/turns/root":
+            if (failure := self.progress.read_failure()) is not None:
+                return failure
             return httpx.Response(
                 200, json=self.turn("cancelled" if self.progress.interrupts else self.status())
             )
         if path == BASE + "/turns":
-            if self.progress.read_fails():
-                return unavailable(request)
+            if (failure := self.progress.read_failure()) is not None:
+                return failure
             earlier = [self.turn("completed", "earlier")] if self.script.after_restart else []
             return self.page([*earlier, *([self.turn(self.status())] if self.sends else [])])
         if path.startswith(BASE + "/turns/") and path.endswith("/items"):

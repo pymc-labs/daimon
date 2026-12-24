@@ -25,6 +25,7 @@ from daimon.adapters.mcp.auth.verifier import (
     DaimonJWTVerifier,
     would_coding_key_pass,
 )
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     mint_agent_mcp_token,
     mint_chat_mcp_token,
@@ -32,17 +33,25 @@ from daimon.core.mcp_auth import (
     mint_operator_mcp_token,
 )
 from daimon.core.operator_tokens import OperatorScope
-from daimon.core.stores.accounts import set_role
+from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.agent_owners import clear_owner, set_owner
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Role, WorkspaceMoveMapRow
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.workspace_move import id_map_from_rows, rewrite_stored_ids, upsert_map_entry
 from daimon.core.turn_hold import TurnHold
-from daimon.testing.factories import make_account, make_cli_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_cli_principal,
+    make_platform_principal,
+    make_tenant,
+)
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import seed_server_admin, seed_tenant_and_account
+from .test_owner_coding_key import coding_key_surface
 
 SECRET = b"a" * 32
 LEGACY_CUTOFF = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
@@ -265,6 +274,22 @@ async def test_verifier_admits_a_token_signed_for_the_agents_pre_conversion_id(
         assert result.claims["agent_id"] == str(new_id), "it then acts as the current agent"
     else:
         assert result is None, f"marker {marker!r} must not admit a token for another id"
+
+
+async def test_conversion_lookup_does_not_turn_database_failure_into_missing_marker(monkeypatch):
+    from daimon.adapters.mcp.auth.verifier import agent_converted_from
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    error = PoolTimeoutError()
+    checkouts = fail_agent_checkout(monkeypatch, "owns", error)
+    read = agent_converted_from(None, async_sessionmaker())
+
+    with pytest.raises(PoolTimeoutError) as raised:
+        await read(uuid.uuid4(), "dm_agent_converted")
+
+    assert checkouts == ["owns"]
+    assert raised.value is error
 
 
 async def test_verifier_accepts_no_jti_token_at_explicit_legacy_cutoff(
@@ -1109,6 +1134,95 @@ class _KeyWorld:
             return [e.reason for e in await list_events(s, tenant_id=self.tenant_id)]
 
 
+async def test_coding_key_follows_one_workspace_move(
+    pooled_sessionmaker: async_sessionmaker[AsyncSession],
+    subtests,
+) -> None:
+    sessionmaker = pooled_sessionmaker
+    world = _KeyWorld(sessionmaker)
+    await world.build()
+    move = WorkspaceMoveMapRow(
+        kind="agent", old_id="agent_01" + "A" * 22, new_id="agent_01" + "B" * 22, source_version="1"
+    )
+    old = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=move.old_id)
+    new = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=move.new_id)
+    world.agent_id = old
+
+    async with sessionmaker.begin() as s:
+        tenant = await get_tenant(s, world.tenant_id)
+        owner = await get_account(s, world.owner)
+        assert tenant is not None
+        assert owner is not None
+        await make_platform_principal(
+            s,
+            platform="discord",
+            external_id="u-owner",
+            tenant=tenant,
+            account=owner,
+        )
+        await set_owner(
+            s,
+            tenant_id=world.tenant_id,
+            agent_id=old,
+            owner_account_id=world.owner,
+            source="admin_assigned",
+        )
+
+    token = await world.mint(world.owner, bound=True)
+    report = await world.mint(world.admin, purpose="report")
+    assert await world.verifies(token)
+
+    async def exercise(bearer: str, agent_id: str) -> dict[str, object]:
+        return await coding_key_surface(
+            sessionmaker,
+            token=bearer,
+            tenant_id=world.tenant_id,
+            owner_id=world.owner,
+            other_id=world.member,
+            provider_agent_id=agent_id,
+        )
+
+    before = await exercise(token, move.old_id)
+
+    async with sessionmaker.begin() as s:
+        await upsert_map_entry(s, move)
+        await s.execute(text("UPDATE workspace_move_map SET copied_at = now() + interval '1 day'"))
+        await rewrite_stored_ids(s, id_map_from_rows([move], tenant_ids=[world.tenant_id]))
+
+    with subtests.test("pre_switch_coding_key_keeps_the_same_tools_after_the_move"):
+        after = await exercise(token, move.new_id)
+        assert after == before
+
+    with subtests.test("bound_owner_key_keeps_its_permitted_session_read"):
+        result = await world.verifier.verify_token(token)
+        assert result is not None
+        assert result.claims["agent_id"] == str(new)
+        assert result.claims["bound_channel_id"] == "c-1"
+
+    assert not await world.verifies(report)
+    world.agent_id = new
+
+    with subtests.test("new_coding_key_works_after_the_move"):
+        fresh = await world.mint(world.owner)
+        assert await world.verifies(fresh)
+        assert await exercise(fresh, move.new_id) == before
+
+    async with sessionmaker.begin() as s:
+        await clear_owner(s, tenant_id=world.tenant_id, agent_id=new)
+    assert not await world.verifies(token)
+
+    async with sessionmaker() as s:
+        refusals = await list_events(
+            s,
+            tenant_id=world.tenant_id,
+            tool_name=REFUSAL_AUDIT_TOOL,
+        )
+    assert [event.reason for event in refusals] == [
+        "agent_mismatch",
+        "not_admin_or_owner",
+    ]
+
+
 @pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])
 async def test_an_owners_coding_key_works_and_stops_when_ownership_is_removed(
     sessionmaker: async_sessionmaker[AsyncSession], bound: bool
@@ -1284,3 +1398,219 @@ async def test_a_coding_key_minted_from_the_cli_keeps_working(
     world = _KeyWorld(sessionmaker)
     await world.build()
     assert await world.verifies(await world.mint(world.cli_operator))
+
+
+@pytest.mark.parametrize("restriction", ["both", "label", "claim", "legacy", "coding"])
+async def test_receiver_discriminators_refuse_ordinary_mcp_even_independently(
+    sessionmaker: async_sessionmaker[AsyncSession], restriction: str
+) -> None:
+    from daimon.core.config import Settings
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.mcp_auth import DoorAuthority
+    from daimon.core.mcp_identity import DOOR_CLAIM, RelayBinding
+
+    from packages.core.tests.test_mcp_auth import historical_receiver_credential
+
+    now = dt.datetime.now(dt.UTC)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://example.invalid/example"},
+            "mcp": {"public_url": "https://app.example/mcp"},
+            "mcp_identity": {
+                "servers": [
+                    {
+                        "name": "receiver-a",
+                        "audience": "receiver-a",
+                        "issuer": "example",
+                        "url": "https://first.example/mcp",
+                        "agents": ["example-agent"],
+                        "workspaces": ["discord:example"],
+                        "door": {"tools": [["summary", "read"]]},
+                    }
+                ]
+            },
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    async with sessionmaker.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="example")
+        account = await make_account(session, tenant=tenant)
+        await set_role(session, account_id=account.id, role=Role.ADMIN)
+        agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_example")
+        authority = DoorAuthority(
+            registration,
+            tenant.id,
+            account.id,
+            agent_id,
+            RelayBinding("example-agent", session_key=uuid.uuid4(), grant=str(uuid.uuid4())),
+            None,
+            frozenset(),
+        )
+        token, jti, expiry = await historical_receiver_credential(
+            session,
+            authority=authority,
+            secret=SECRET,
+            now=now,
+        )
+        claims: dict[str, object] = {
+            "sub": str(account.id),
+            "agent_id": str(agent_id),
+            "jti": str(jti),
+            "exp": int(expiry.timestamp()),
+        }
+        if restriction in {"claim", "coding"}:
+            coding_jti = uuid.uuid4()
+            token = await mint_agent_mcp_token(
+                session,
+                account_id=account.id,
+                tenant_id=tenant.id,
+                agent_id=agent_id,
+                secret=SECRET,
+                label="vault-door:example",
+                now=now,
+                jti=coding_jti,
+                purpose="coding",
+            )
+            claims.update(jti=str(coding_jti), exp=int((now + dt.timedelta(days=90)).timestamp()))
+        if restriction in {"claim", "legacy"}:
+            claims[DOOR_CLAIM] = {"receiver-a": registration.digest}
+        if restriction == "legacy":
+            claims.pop("jti")
+            claims["iat"] = 0
+        if restriction in {"label", "claim", "legacy"}:
+            token = pyjwt.encode(claims, SECRET, algorithm="HS256")
+
+    verifier = DaimonJWTVerifier(
+        secret=SECRET,
+        sessionmaker=sessionmaker,
+        legacy_token_cutoff=LEGACY_CUTOFF,
+        allow_legacy_tokens=True,
+    )
+    accepted = await verifier.verify_token(token)
+    allowed = accepted is not None
+    assert allowed is (restriction == "coding")
+
+
+@pytest.mark.parametrize("registered", [True, False])
+async def test_personal_signed_kind_is_refused_before_account_lookup(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    registered: bool,
+) -> None:
+    from daimon.adapters.mcp.auth import verifier as verification
+
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        ordinary = await mint_cli_mcp_token(
+            s,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            secret=SECRET,
+            now=dt.datetime.now(dt.UTC),
+            ttl_days=30,
+        )
+    claims = pyjwt.decode(ordinary, SECRET, algorithms=["HS256"])
+    claims["kind"] = "personal_read"
+    if not registered:
+        del claims["jti"]
+    reasons = []
+    original_reject = verification._reject_token
+
+    def reject(reason, claims):
+        reasons.append(reason)
+        return original_reject(reason, claims)
+
+    async def unexpected_lookup(*args, **kwargs):
+        pytest.fail("the personal kind reached ordinary account lookup")
+
+    monkeypatch.setattr(verification, "_reject_token", reject)
+    monkeypatch.setattr(verification, "get_account_with_tenant", unexpected_lookup)
+    verifier = DaimonJWTVerifier(
+        secret=SECRET,
+        sessionmaker=sessionmaker,
+        legacy_token_cutoff=LEGACY_CUTOFF,
+        allow_legacy_tokens=not registered,
+    )
+    token = pyjwt.encode(claims, SECRET, algorithm="HS256")
+    assert await verifier.verify_token(token) is None
+    assert reasons == ["personal_read_credential"]
+
+
+async def test_ordinary_cli_claims_over_a_personal_row_are_refused_and_audited(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.adapters.mcp.auth.verifier import token_row_refusal
+    from daimon.core.stores.accounts import get_account_with_tenant
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    expiry = now + dt.timedelta(days=30)
+    jti = uuid.uuid4()
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        await create_mcp_token_row(
+            s,
+            jti=jti,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=now,
+            expires_at=expiry,
+        )
+        row = await get_mcp_token(s, jti=jti)
+        identity = await get_account_with_tenant(s, account_id=account_id)
+    assert row is not None and identity is not None
+    claims = {
+        "sub": str(account_id),
+        "iat": int(now.timestamp()),
+        "jti": str(jti),
+        "exp": int(expiry.timestamp()),
+        "kind": "cli",
+    }
+    verifier = DaimonJWTVerifier(secret=SECRET, sessionmaker=sessionmaker)
+    admitted = (
+        await verifier.verify_token(pyjwt.encode(claims, SECRET, algorithm="HS256")) is not None
+    )
+    assert not admitted, "ordinary claims must never authenticate the reserved row"
+    assert token_row_refusal(row, claims=claims, identity=identity, now=now) == (
+        "personal_read_credential"
+    )
+    async with sessionmaker() as s:
+        events = await list_events(s, tenant_id=tenant_id)
+    assert [
+        (e.tool_name, e.outcome, e.reason, e.token_kind, e.token_jti, e.account_id) for e in events
+    ] == [("auth/verify", "denied", "personal_read_credential", "cli", jti, account_id)]
+
+
+@pytest.mark.parametrize("family", ["cli", "billing", "agent", "operator"])
+async def test_row_refusal_rejects_personal_kind_even_over_ordinary_rows(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    family: str,
+) -> None:
+    from daimon.adapters.mcp.auth.verifier import token_row_refusal
+    from daimon.core.stores.accounts import get_account_with_tenant
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    now = dt.datetime.now(dt.UTC)
+    jti = uuid.uuid4()
+    async with sessionmaker.begin() as s:
+        tenant_id, account_id = await seed_tenant_and_account(s)
+        await create_mcp_token_row(
+            s,
+            jti=jti,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id="example" if family == "agent" else None,
+            kind="cli" if family == "billing" else family,
+            label="billing-panel" if family == "billing" else None,
+            created_at=now,
+        )
+        row = await get_mcp_token(s, jti=jti)
+        identity = await get_account_with_tenant(s, account_id=account_id)
+    assert row is not None and identity is not None
+    assert token_row_refusal(row, claims={"kind": "personal_read"}, identity=identity, now=now) == (
+        "personal_read_credential"
+    )

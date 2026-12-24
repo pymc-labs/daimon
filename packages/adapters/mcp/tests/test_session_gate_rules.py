@@ -17,7 +17,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.ma_models import ma_agent
 
-from .harness import auth_identity
+from .harness import auth_identity, discord_turn_origin
 
 NO_SKILLS = hash_skills(())
 
@@ -83,6 +83,139 @@ def _recorded_sha(rule_tools: frozenset[str], confirmed: frozenset[str] = frozen
             confirmed_tools=confirmed,
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("reported", "expected"),
+    [("effective-overrides", None), ("saved-agent", None), ("changed-gate", "session_not_gated")],
+)
+async def test_receiver_mount_preserves_ordinary_confirmation_evidence(
+    committing_sessionmaker, monkeypatch, reported, expected
+):
+    from daimon.core.door_registration import DoorRegistration
+    from daimon.core.door_selection import DoorChoice, door_pair
+    from daimon.core.session_seal import origin_stamp
+    from daimon.core.session_snapshot import DoorMount, DoorSlot, snapshot_from_created_session
+    from daimon.core.stores.thread_sessions import create_thread_session
+    from daimon.testing.factories import make_account, make_tenant
+    from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
+
+    rule_tools = frozenset({"publish_report"})
+    monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=rule_tools))
+    runtime = _runtime()
+    runtime.session_factory = committing_sessionmaker
+    async with committing_sessionmaker.begin() as db:
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    auth = auth_identity(account.id, tenant.id, role=Role.USER)
+    parent = "channel-1"
+    registration = DoorRegistration(
+        "reports",
+        "registration-digest",
+        "https://mcp.example/mcp-identity/reports",
+        "https://service.example/reports",
+    )
+    receiver_server, receiver_tool = door_pair(DoorChoice(registration, ("read_report",)))
+    mount = DoorMount(
+        relay_vault_id="vlt_receiver",
+        slots=(
+            DoorSlot(
+                name=registration.name,
+                digest=registration.digest,
+                local_url=registration.local_url,
+                channel_scoped=False,
+                credential_id="vcrd_receiver",
+                first_jti=str(uuid.UUID(int=3)),
+            ),
+        ),
+    )
+    ordinary_tools = session_tools(
+        AGENT,
+        frozenset(),
+        tool_safety=POLICY,
+        public_url=runtime.settings.mcp.public_url,
+        asks_before_publishing=True,
+        daimon_rule_tools=rule_tools,
+    )
+    assert _session_gate.has_confirmation_gate(
+        [tool.model_dump(mode="json") for tool in ordinary_tools], tool_name="publish_report"
+    )
+
+    for label, door_mount in (("ordinary", None), ("mounted", mount)):
+        thread = f"thread-{label}"
+        ordinary = ma_session(
+            id=f"sess_{label}",
+            agent=AGENT,
+            metadata=origin_stamp(channel_id=parent, thread_id=thread),
+            vault_ids=["vlt_ordinary"],
+        )
+        snapshot = snapshot_from_created_session(
+            ordinary,
+            env_sha256=None,
+            env_file_id=None,
+            repo_token_issued_at=None,
+            vault_id="vlt_ordinary",
+            sent_skills=(),
+        ).model_copy(
+            update={
+                "tools_sha256": _recorded_sha(rule_tools),
+                "door_mount": door_mount,
+                "chat_session_id": str(uuid.UUID(int=4)) if door_mount else None,
+            }
+        )
+        async with committing_sessionmaker.begin() as db:
+            await create_thread_session(
+                db,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id=thread,
+                account_id=account.id,
+                channel_id=parent,
+                ma_session_id=ordinary.id,
+                ma_agent_id=AGENT.id,
+                effective_config=snapshot,
+            )
+        reported_tools = list(ordinary_tools if reported == "effective-overrides" else AGENT.tools)
+        if reported == "changed-gate":
+            changed_tool = reported_tools[0].model_dump(mode="json")
+            changed_tool["configs"] = [
+                {
+                    "name": "publish_report",
+                    "enabled": False,
+                    "permission_policy": {"type": "always_allow"},
+                }
+            ]
+            reported_tools = [changed_tool]
+        reported_servers = list(AGENT.mcp_servers)
+        if door_mount is not None and reported != "saved-agent":
+            reported_tools.append(receiver_tool)
+            reported_servers.append(receiver_server)
+        provider_session = ordinary.model_copy(
+            update={
+                "agent": ma_session_agent(
+                    id=AGENT.id, tools=reported_tools, mcp_servers=reported_servers
+                ),
+                "vault_ids": ["vlt_receiver", "vlt_ordinary"] if door_mount else ["vlt_ordinary"],
+            }
+        )
+        retrieve = AsyncMock(return_value=provider_session)
+        monkeypatch.setattr(_session_gate, "retrieve_session", retrieve)
+        async with discord_turn_origin(
+            committing_sessionmaker,
+            tenant,
+            account,
+            parent_channel_id=parent,
+            thread_id=thread,
+            responder_ma_agent_id=AGENT.id,
+            responder_name=AGENT.name,
+        ) as origin:
+            assert (
+                await _session_gate.session_card_gap(
+                    runtime, auth, origin, tool_name="publish_report", require_public_context=True
+                )
+                == expected
+            )
+        assert retrieve.await_args.args[1] == ordinary.id
 
 
 async def _gated(
@@ -809,17 +942,22 @@ async def test_a_session_bound_without_the_identity_servers_still_proves_its_car
                         "permission_policy": {"type": "always_allow"},
                     },
                 }
-                for n in ("grove", "tools")
+                for n in ("old-records", "tools")
             ),
         ],
         mcp_servers=[
             *AGENT.mcp_servers,
-            {"name": "grove", "type": "url", "url": "https://mcp.example/mcp-identity/grove"},
+            {
+                "name": "old-records",
+                "type": "url",
+                "url": "https://mcp.example/mcp-identity/old-records",
+            },
             {"name": "tools", "type": "url", "url": "https://mcp.example/mcp-identity/tools"},
         ],
     )
     stripped, names = without_identity_relays(agent, public_url="https://mcp.example/mcp")
-    assert names == {"grove", "tools"} and [s.name for s in stripped.mcp_servers] == ["daimon-mcp"]
+    assert names == {"old-records", "tools"}, "both identity servers are stripped"
+    assert [s.name for s in stripped.mcp_servers] == ["daimon-mcp"], "only daimon-mcp is kept"
     monkeypatch.setattr(_session_gate, "retrieve_agent", AsyncMock(return_value=agent))
     monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
 

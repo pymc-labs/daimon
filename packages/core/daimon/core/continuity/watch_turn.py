@@ -14,9 +14,14 @@ from datetime import UTC, datetime
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import TaskContinuationRow
-from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.stores.turn_origins import get_active_origin
-from daimon.core.stores.watches import get_firing, get_watch, watch_seed
+from daimon.core.stores.watches import (
+    get_firing,
+    get_watch,
+    live_conversation,
+    pause_watch,
+    watch_seed,
+)
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy, classify_tool
 from daimon.core.turn import unattended_capabilities as capabilities
 from daimon.core.turn.admission import Admission
@@ -79,12 +84,18 @@ async def require_watch_send(
             platform=platform,
             now=datetime.now(UTC),
         )
-        live = await get_live_thread_session(
-            db,
-            tenant_id=tenant_id,
-            platform=platform,
-            thread_id=thread_id,
-            account_id=admission.account_id,
+        live = (
+            None
+            if origin is None
+            else await live_conversation(
+                db,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=origin.parent_channel_id,
+                thread_id=thread_id,
+                account_id=admission.account_id,
+                agent_id=admission.agent.id,
+            )
         )
 
     if (
@@ -92,11 +103,13 @@ async def require_watch_send(
         or firing is None
         or origin is None
         or origin.attended
-        or not origin.chat_session_id
         or live is None
-        or live.ma_session_id != session_id
-        or live.effective_config is None
-        or live.effective_config.chat_session_id != origin.chat_session_id
+        or live.session_id != session_id
+        # A self-hosted turn's grant is its own origin's (`bind_execution_session`).
+        or not (
+            live.selfhosted
+            or (origin.chat_session_id and live.chat_session_id == origin.chat_session_id)
+        )
         or origin.responder_ma_agent_id != admission.agent.id
         or watch is None
         or (row.tenant_id, row.platform, row.requester_account_id, row.target_ma_agent_id)
@@ -174,3 +187,19 @@ async def watch_capabilities(
     return capabilities.ConstrainedSession(
         send=send, original=constrained.original, changed=send != constrained.original
     )
+
+
+#: What the owner reads when a watch pauses because they lost the place it reports in.
+LOST_ACCESS = "Watch paused: you can no longer post where it reports."
+
+
+async def pause_for_lost_access(
+    sessions: async_sessionmaker[AsyncSession], row: TaskContinuationRow
+) -> AdmissionDenied:
+    """Pause the watch `row` fired for: its owner proved to lose the reporting place.
+    Returns the refusal that settles the wake; a chat adapter's per-report recheck raises it."""
+    async with sessions.begin() as db:
+        firing = await get_firing(db, row.idempotency_key)
+        if firing is not None:
+            await pause_watch(db, firing.watch_id, reason=LOST_ACCESS)
+    return AdmissionDenied(reason="invoker_not_allowed")

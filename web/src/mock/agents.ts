@@ -18,20 +18,21 @@ const clone = <T,>(x: T): T => structuredClone(x)
 // Ids, prices and order follow the core catalog.
 const LEVELS: Effort[] = ["low", "medium", "high"]
 const MODELS: CatalogModel[] = [
-  { id: "claude-fable-5-2", label: "Fable 5.2", backend: "anthropic", in_usd: 8, out_usd: 40 },
-  { id: "claude-opus-5-5", label: "Opus 5.5", backend: "anthropic", in_usd: 4, out_usd: 20, fast: true },
-  { id: "claude-opus-4-8", label: "Opus 4.8", backend: "anthropic", in_usd: 5, out_usd: 25 },
-  { id: "claude-sonnet-5-5", label: "Sonnet 5.5", backend: "anthropic", in_usd: 2, out_usd: 10 },
-  { id: "claude-haiku-5-5", label: "Haiku 5.5", backend: "anthropic", in_usd: 0.1, out_usd: 0.5 },
-  { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", backend: "openai", in_usd: 8, out_usd: 40, efforts: LEVELS },
-  { id: "gpt-6-astra", label: "GPT-6 Astra", backend: "openai", in_usd: 10, out_usd: 50, efforts: LEVELS },
-  { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", backend: "openai", in_usd: 2, out_usd: 10, efforts: LEVELS },
-  { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", in_usd: 0.1, out_usd: 0.5, efforts: LEVELS },
-  { id: "gemini-4-argon", label: "Gemini 4 Argon", backend: "gemini", in_usd: 2, out_usd: 10, efforts: LEVELS },
-  { id: "gemini-4-carbon", label: "Gemini 4 Carbon", backend: "gemini", in_usd: 2, out_usd: 10, efforts: LEVELS },
-  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", backend: "gemini", in_usd: 1.5, out_usd: 7.5, efforts: LEVELS },
-  { id: "gemini-4-neon", label: "Gemini 4 Neon", backend: "gemini", in_usd: 3, out_usd: 15, efforts: LEVELS },
-  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", backend: "gemini", in_usd: 0.75, out_usd: 3.75, efforts: LEVELS },
+  { id: "claude-fable-5-2", label: "Fable 5.2", backend: "anthropic", group: "Anthropic", in_usd: 8, out_usd: 40 },
+  { id: "claude-opus-5-5", label: "Opus 5.5", backend: "anthropic", group: "Anthropic", in_usd: 4, out_usd: 20, fast: true },
+  { id: "claude-opus-4-8", label: "Opus 4.8", backend: "anthropic", group: "Anthropic", in_usd: 5, out_usd: 25 },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5", backend: "anthropic", group: "Anthropic", in_usd: 2, out_usd: 10 },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5", backend: "anthropic", group: "Anthropic", in_usd: 0.1, out_usd: 0.5 },
+  { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", backend: "openai", group: "OpenAI", in_usd: 8, out_usd: 40, efforts: LEVELS },
+  { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", backend: "openai", group: "OpenAI", in_usd: 8, out_usd: 40, efforts: LEVELS },
+  { id: "gpt-6-astra", label: "GPT-6 Astra", backend: "openai", group: "OpenAI", in_usd: 10, out_usd: 50, efforts: LEVELS },
+  { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", backend: "openai", group: "OpenAI", in_usd: 2, out_usd: 10, efforts: LEVELS },
+  { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", group: "OpenAI", in_usd: 0.1, out_usd: 0.5, efforts: LEVELS },
+  { id: "gemini-4-argon", label: "Gemini 4 Argon", backend: "gemini", group: "Google", in_usd: 2, out_usd: 10, efforts: LEVELS },
+  { id: "gemini-4-carbon", label: "Gemini 4 Carbon", backend: "gemini", group: "Google", in_usd: 2, out_usd: 10, efforts: LEVELS },
+  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", backend: "gemini", group: "Google", in_usd: 1.5, out_usd: 7.5, efforts: LEVELS },
+  { id: "gemini-4-neon", label: "Gemini 4 Neon", backend: "gemini", group: "Google", in_usd: 3, out_usd: 15, efforts: LEVELS },
+  { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", backend: "gemini", group: "Google", in_usd: 0.75, out_usd: 3.75, efforts: LEVELS },
 ]
 const modelLabel = (m: ModelChoice) => {
   const c = MODELS.find((x) => x.id === m.id)
@@ -233,9 +234,6 @@ export function diffConfig(a: AgentConfig, b: AgentConfig): Change[] {
     else if (!!o.default !== !!p.default) add({ key: `place:${id}`, node: "places", label: `${pname(p)} default`, kind: "edit", before: o.default ? "On" : "Off", after: p.default ? "On" : "Off" }, "route")
   }
   for (const [id, p] of pa) if (!pb.has(id)) add({ key: `place:${id}`, node: "places", label: pname(p), kind: "remove" }, "route")
-  const ha = byId(a.helpers ?? [], (h) => h.id), hb = byId(b.helpers ?? [], (h) => h.id)
-  for (const [id, h] of hb) if (!ha.has(id)) add({ key: `helper:${id}`, node: "helpers", label: `${h.name} helper`, kind: "add" }, "route")
-  for (const [id, h] of ha) if (!hb.has(id)) add({ key: `helper:${id}`, node: "helpers", label: `${h.name} helper`, kind: "remove" }, "route")
   return out
 }
 
@@ -388,7 +386,7 @@ const current = (r: Rec) => r.versions.at(-1)!
 /** Strip what this viewer may not read: prompt, credentials, reach detail. */
 function redact(c: AgentConfig, full: boolean): AgentConfig {
   if (full) return c
-  return { ...c, system: null, places: null, helpers: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "", credential: null })) }
+  return { ...c, system: null, places: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "", credential: null })) }
 }
 
 /** Agents with the data-server node attached. */
@@ -400,7 +398,7 @@ function view(r: Rec, v: Viewer): Agent {
   return {
     id: r.id, version: cur.version, ...redact(cur.config, full), owner: ref(r.owner), recorded_owner: ref(r.owner), co_owners: r.co_owners.map(ref),
     updated_at: cur.at, updated_by: ref(cur.by), last_used_at: r.last_used_at, spend_usd: r.spend_usd,
-    can_edit: full && v.edit, can_edit_helpers: false, can_view_details: full, nodes: full ? [{ kind: "data_server", label: "Data server", server: attached.has(r.id) ? "data" : null }] : [],
+    can_edit: full && v.edit, can_view_details: full, nodes: full ? [{ kind: "data_server", label: "Data server", server: attached.has(r.id) ? "data" : null }] : [],
   }
 }
 

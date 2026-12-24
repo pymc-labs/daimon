@@ -18,6 +18,7 @@ already use to isolate `_run_thread_turn`'s branching from the internals of
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -65,6 +66,7 @@ from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import mock_settings
 from mux.contracts.ids import Scope
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -277,12 +279,15 @@ async def test_session_preparation_failed_renders_copy_and_does_not_run_turn(
     assert shown_text(body) == render_preparation_failed("uat-agent")
 
 
-@pytest.mark.parametrize("selfhosted", [False, True])
+@pytest.mark.parametrize(
+    ("selfhosted", "gone"), [(False, False), (True, False), (False, True)], ids=["ma", "sh", "gone"]
+)
 async def test_responder_changed_without_handoff_renders_offer_and_does_not_run_turn(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
     selfhosted: bool,
+    gone: bool,
 ) -> None:
     team_id = "T_RESPONDER_MISMATCH"
     channel = "C_TEST"
@@ -336,6 +341,13 @@ async def test_responder_changed_without_handoff_renders_offer_and_does_not_run_
         patch(
             "daimon.adapters.slack.app.bind_session", new_callable=AsyncMock
         ) as mock_bind_session,
+        # The previous agent's record was deleted: the notice still posts, unnamed.
+        patch(
+            "daimon.adapters.slack.app.retrieve_agent",
+            side_effect=ProviderError("not_found", retryable=False),
+        )
+        if gone
+        else nullcontext(),
     ):
         mock_resolve_agent.return_value = _AGENT_ID
         mock_resolve_env.return_value = _ENV_ID
@@ -361,11 +373,12 @@ async def test_responder_changed_without_handoff_renders_offer_and_does_not_run_
     # lookup resolves the SAME fake agent ("uat-agent") -- this pins the
     # renderer call shape, not a distinct owner name (there is only one
     # agent in this fake).
+    # A self-hosted turn names its previous agent too.
     assert shown_text(body) == render_responder_changed_without_handoff(
         new_responder="uat-agent",
-        owner="the previous agent" if selfhosted else "uat-agent",
+        owner="the previous agent" if gone else "uat-agent",
         channel=f"<#{channel}>",
-        offer_button=not selfhosted,
+        offer_button=True,
     )
     buttons = [
         element
@@ -373,9 +386,9 @@ async def test_responder_changed_without_handoff_renders_offer_and_does_not_run_
         if block["type"] == "actions"
         for element in block["elements"]
     ]
-    assert [(b["action_id"], b["value"]) for b in buttons] == (
-        [] if selfhosted else [("thread_hand_over", _AGENT_ID)]
-    ), "the notice carries the Hand over button for the agent the channel answers with"
+    assert [(b["action_id"], b["value"]) for b in buttons] == [("thread_hand_over", _AGENT_ID)], (
+        "the notice carries the Hand over button for the agent the channel answers with"
+    )
 
 
 async def test_is_setup_is_false_for_a_handoff_binding(

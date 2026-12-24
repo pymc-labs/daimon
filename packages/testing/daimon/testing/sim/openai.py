@@ -134,6 +134,8 @@ class EventsSend(TypedDict):
 # What the API fills into a tool it echoes back (#1148).
 _WEB_SEARCH = {"mode": "live", "context_size": "medium", "allowed_domains": None, "location": None}
 _MCP: dict[str, Json] = {
+    "allowed_tools": None,
+    "required": False,
     "credential_id": None,
     "request_metadata": {},
     "connection_origin": "service",
@@ -155,11 +157,18 @@ def _echo_tools(tools: list[Json]) -> list[Json]:
 
 
 @dataclass
+class _Artifact:
+    record: dict[str, Json]
+    content: bytes
+
+
+@dataclass
 class _Session:
     raw: dict[str, Json]
     log: list[dict[str, Json]] = field(default_factory=list[dict[str, Json]])
     turns: list[dict[str, Json]] = field(default_factory=list[dict[str, Json]])
     items: list[dict[str, Json]] = field(default_factory=list[dict[str, Json]])
+    artifacts: dict[str, _Artifact] = field(default_factory=dict[str, _Artifact])
     tick: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -196,6 +205,11 @@ class OpenAIAPI(StrictFake):
             base + "/items",
             lambda r, m: self._missing(m[1]) or self._page(self.sessions[m[1]].items, r),
         )
+        artifacts = base + "/artifacts"
+        self.route("GET", artifacts, self._list_artifacts)
+        self.route("GET", artifacts + "/([^/]+)", self._artifact)
+        self.route("GET", artifacts + "/([^/]+)(/content)", self._artifact)
+        self.route("DELETE", artifacts + "/([^/]+)", self._artifact)
         self.route("POST", "/v1/agents/sessions", self._create_session)
         self.route(
             "GET", base, lambda r, m: self._missing(m[1]) or self._json(self.sessions[m[1]].raw)
@@ -251,13 +265,46 @@ class OpenAIAPI(StrictFake):
     def _json(self, value: Json, status: int = 200) -> httpx.Response:
         return httpx.Response(status, json=value)
 
-    def _page(self, values: list[dict[str, Json]], request: httpx.Request) -> httpx.Response:
+    def _page(
+        self, values: list[dict[str, Json]], request: httpx.Request, *, limit: int | None = None
+    ) -> httpx.Response:
         rows = values[::-1] if request.url.params.get("order") == "desc" else list(values)
         if after := request.url.params.get("after"):
             ids = [row["id"] for row in rows]
             rows = rows[ids.index(after) + 1 :] if after in ids else []
+        more = limit is not None and len(rows) > limit
+        rows = rows[:limit]
         last = rows[-1]["id"] if rows else None
-        return self._json({"object": "list", "data": rows, "has_more": False, "last_id": last})
+        return self._json({"object": "list", "data": rows, "has_more": more, "last_id": last})
+
+    def _list_artifacts(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if missing := self._missing(match[1]):
+            return missing
+        try:
+            limit = int(request.url.params.get("limit", "100"))
+        except ValueError:
+            limit = 0
+        if not 1 <= limit <= 100:
+            return self.refuse(400, "The limit must be between 1 and 100.", "limit")
+        records = [artifact.record for artifact in self.sessions[match[1]].artifacts.values()]
+        return self._page(records, request, limit=limit)
+
+    def _artifact(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if missing := self._missing(match[1]):
+            return missing
+        artifacts = self.sessions[match[1]].artifacts
+        artifact_id = match[2]
+        artifact = artifacts.get(artifact_id)
+        if artifact is None:
+            return self.refuse(404, f"No such artifact: '{artifact_id}'")
+        if request.method == "DELETE":
+            del artifacts[artifact_id]
+            return self._json({"id": artifact_id, "deleted": True})
+        if match.lastindex == 3:
+            return httpx.Response(
+                200, content=artifact.content, headers={"content-type": "application/octet-stream"}
+            )
+        return self._json(artifact.record)
 
     def _store(self, path: str, raw: dict[str, Json]) -> httpx.Response:
         raw["_path"] = path
@@ -475,6 +522,19 @@ class OpenAIAPI(StrictFake):
         if session is None:
             return
         tid = turn["id"]
+        for path, content in script.output_files:
+            artifact_id = self._id("artifact")
+            session.artifacts[artifact_id] = _Artifact(
+                record={
+                    "id": artifact_id,
+                    "session_id": sid,
+                    "turn_id": tid,
+                    "path": path,
+                    "size_bytes": len(content),
+                    "created_at": self._now(),
+                },
+                content=content,
+            )
         events = [self._event(sid, "turn.in_progress", turn=dict(turn))]
         if script.tool is not None:
             call = self._item(

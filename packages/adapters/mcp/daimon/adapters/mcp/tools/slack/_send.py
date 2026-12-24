@@ -37,7 +37,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
     require_channel_writable,
 )
 from daimon.adapters.mcp.tools._file_handles import staged_uploads
-from daimon.adapters.mcp.tools._tidy import PostRecord, record_agent_posts
+from daimon.adapters.mcp.tools._tidy import PostRecord, executing_agent_id, record_agent_posts
 from daimon.adapters.mcp.tools.slack._client import (
     _require_slack_identity,  # pyright: ignore[reportPrivateUsage]
     _require_team_id,  # pyright: ignore[reportPrivateUsage]
@@ -56,7 +56,6 @@ from daimon.core.agent_identity import (
     is_builtin_agent,
     resolve_agent_identity,
 )
-from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.output_delivery import MAX_BYTES_PER_FILE
@@ -233,11 +232,9 @@ async def _post_with_identity(
 
 
 async def _agent_identity_kwargs(runtime: McpRuntime, auth: AuthIdentity) -> dict[str, str] | None:
-    if auth.anthropic_disabled or anthropic_disabled():
-        return None
     if not identity_enabled_for(runtime.settings, "slack", auth.external_id):
         return None
-    agent_id = auth.chat_agent_id or auth.agent_id
+    agent_id = executing_agent_id(auth)
     if agent_id is None:
         return None
     try:

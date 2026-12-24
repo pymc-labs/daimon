@@ -7,9 +7,11 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.core.config import DirectMessagePolicy, env_admits
-from daimon.core.lead_intake_notices import LeadNotice, Outcome, SendNotice
+from daimon.core.discord_rest import classify_discord_member_404
+from daimon.core.lead_intake_notices import LeadNotice, SendNotice
+from daimon.core.stores.lead_intake_notices import Outcome
 
 import discord
 
@@ -19,8 +21,8 @@ OpenDm = Callable[[int, int], Awaitable[discord.abc.Messageable]]
 #: Whether a member may read a channel's history: the lead read rule's native part.
 CanRead = Callable[[int, int, int], Awaitable[bool]]
 
-# Unknown Member, Unknown User, Cannot send messages to this user (DMs closed or blocked).
-_UNREACHABLE = frozenset({10007, 10013, 50007})
+# Unknown User, Cannot send messages to this user (DMs closed or blocked).
+_UNREACHABLE = frozenset({10013, 50007})
 
 
 def discord_lead_notifier(
@@ -43,19 +45,25 @@ def discord_lead_notifier(
             if notice.channel_id and not await can_read(guild, int(notice.channel_id), user):
                 log.info("lead_intake.notice_refused", why="cannot_read_sales_channel")
                 return "refused"
-            view = discord.ui.View()
+            controls = []
             if notice.link:
                 label, url = notice.link
-                view.add_item(discord.ui.Button(label=label, url=url))
+                controls = card_rows(
+                    [discord.ui.Button[discord.ui.LayoutView](label=label, url=url)]
+                )
             dm = await open_dm(guild, user)
             await dm.send(
-                embed=build_notice_embed(notice.text, neutral=not notice.failure),
-                view=view,
+                view=card_view(notice.text, controls=controls),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return "sent"
         except discord.HTTPException as exc:
-            if exc.code in _UNREACHABLE or exc.status in (403, 404):
+            if (
+                exc.code in _UNREACHABLE
+                or exc.status == 403
+                or (exc.status == 404 and exc.code in (10003, 10004))  # Gone channel or server
+                or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
+            ):
                 log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
                 return "refused"
             log.info("lead_intake.notice_undelivered", err_type=type(exc).__name__)

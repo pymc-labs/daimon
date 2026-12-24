@@ -50,18 +50,20 @@ export const initials = (name: string) =>
 
 export const plural = (n: number, word: string, many = `${word}s`) => `${exact(n)} ${n === 1 ? word : many}`
 
-/** "850 ms", "12.3 s", "4m 05s", "1h 02m". */
+/** "850 ms", "12.3 s", "4m 05s", "1h 02m", "5d 2h". */
 export const duration = (ms: number) => {
   if (ms < 1000) return `${Math.round(ms)} ms`
   const s = ms / 1000
   if (s < 60) return `${s.toFixed(1)} s`
   const m = Math.floor(s / 60)
+  if (m >= 24 * 60) return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`
   return m < 60 ? `${m}m ${String(Math.floor(s % 60)).padStart(2, "0")}s` : `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`
 }
 
 const money = new Intl.NumberFormat("en", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 })
-// Spend under half a cent would round to $0.00 and read as unused.
-export const usd = (n: number | null | undefined) => (n == null ? "–" : n > 0 && n < 0.005 ? "<$0.01" : money.format(n))
+// Spend under half a cent would round to $0.00 and read as unused. An estimate says so, as chat does.
+export const usd = (n: number | null | undefined, estimated = false) =>
+  (n == null ? "–" : n > 0 && n < 0.005 ? "<$0.01" : money.format(n)) + (n != null && estimated ? " (estimate)" : "")
 
 export type ChannelKind = "channel" | "category" | "thread" | "forum_post" | "team"
 

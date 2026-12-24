@@ -92,6 +92,8 @@ class AuthIdentity:
     token_kind: McpTokenKind | None = None
     token_label: str | None = None
     token_jti: uuid.UUID | None = None
+    # The eval item the token's row is bound to (`EVAL_ITEM_CLAIM`); None outside evals.
+    eval_item_id: uuid.UUID | None = None
     # What an operator token may call, read from its row on every request.
     scopes: frozenset[str] = frozenset()
     # The channel the agent key was minted in, from its mcp_tokens row; read
@@ -113,6 +115,9 @@ class AuthIdentity:
     # Whether the caller's agent has Daimon's reshaped own tools (`daimon.core.own_tools`):
     # the agent of a chat or agent credential, read from its toolset; no agent, the older set.
     new_own_tools: bool = False
+    # An Action step's own-tool call (`mcp_auth.ACTION_STEP_CLAIM`): the run-as person with
+    # no admin standing, calling only that step's tool (`capability_gate.step_refusal`).
+    action_step: bool = False
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (
@@ -128,7 +133,12 @@ class AuthIdentity:
     def holds_own_authority(self) -> bool:
         """Not an external agent key, a held credential or another organisation's client: the
         caller acts as themselves, so their own configuration authority applies."""
-        return not self.is_external_agent and self.hold is None and not self.client
+        return (
+            not self.is_external_agent
+            and self.hold is None
+            and not self.client
+            and not self.action_step
+        )
 
     @property
     def is_personal_user(self) -> bool:
@@ -162,6 +172,12 @@ class AuthIdentity:
         """A provider turn's or a self-hosted harness's credential: no Managed Agents session
         decides its workflow step's calls, so Daimon's server does
         (`capability_gate.step_refusal`)."""
+        return self.daimon_builtins
+
+    @property
+    def daimon_builtins(self) -> bool:
+        """A provider turn's or a self-hosted harness's credential, both signed by the server:
+        no Managed Agents session holds its memory or page fetch, so Daimon's tools do."""
         return self.no_confirmation_surface or self.anthropic_disabled
 
     @property

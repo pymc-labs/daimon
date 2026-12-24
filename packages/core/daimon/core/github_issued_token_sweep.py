@@ -6,7 +6,8 @@ every list and select filters to `stored` or `delivered`. Only `mark_revoked` an
 7-day retention gets a missing-row error for a token that expired days before. The store's
 `prune_closed_tokens` defines what is closed (revoked 7 days past expiry, or a
 never-stored `pending` row 1 hour past expiry) and never touches `stored` or
-`delivered` rows or the `security_audit_events` log. The cutoffs and the
+`delivered` rows, which the scheduler's `close_expired_tokens` marks `revoked` an hour
+past expiry, or the `security_audit_events` log. The cutoffs and the
 reasoning are documented there.
 
 This shell commits one batch at a time, so no transaction holds more than a

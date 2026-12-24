@@ -205,7 +205,8 @@ async def test_non_production_syncs_a_dm_and_guild_command_globally_only() -> No
 
 
 @pytest.mark.asyncio
-async def test_joining_a_guild_leaves_dm_capable_commands_out_of_its_copy() -> None:
+async def test_joining_a_guild_leaves_dm_capable_commands_out_of_its_copy(monkeypatch) -> None:
+    monkeypatch.setattr("daimon.adapters.discord.bot.mark_material_change", AsyncMock())
     bot, _, _, copy = await _ready_bot("lane-preview", [111], dm_and_guild=True)
     bot.tree.remove_command.reset_mock()  # type: ignore[attr-defined]
     copy.reset_mock()

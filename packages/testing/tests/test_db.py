@@ -10,10 +10,15 @@ import asyncio
 import os
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 from daimon.core import agent_identity
 from daimon.core._models import Base
+from daimon.testing import db as db_fixtures
 from daimon.testing.db import (
     _WORKER_ENGINES,  # pyright: ignore[reportPrivateUsage]
     _assert_committing_pool_clean,  # pyright: ignore[reportPrivateUsage]
@@ -27,7 +32,6 @@ from daimon.testing.db import (
     _require_test_dsn,  # pyright: ignore[reportPrivateUsage]
     _schema_fingerprint,  # pyright: ignore[reportPrivateUsage]
     build_test_engine,
-    sibling_nullpool_engine,
     sweep_orphan_schemas,
     truncate_all,
     wipe_schema,
@@ -146,6 +150,54 @@ async def test_committing_pool_guard_rejects_session_state_left_on_a_pooled_conn
     await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
 
 
+async def test_committing_pool_guard_drops_a_connection_a_cancelled_query_broke(
+    db_committing_pool: AsyncEngine, db_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver left mid-protocol by a cancelled query is no leak, and no later test may get it."""
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 closes every connection on checkin")
+    baseline = pool.checkedout()
+    _forget_touched_connections(pool)
+    async with db_committing_pool.connect() as conn:
+        raw = (await conn.get_raw_connection()).driver_connection
+        assert raw is not None
+        await conn.execute(text("SELECT 1"))
+    fetchrow = asyncpg.Connection.fetchrow
+
+    async def broken(connection: asyncpg.Connection, *args: Any, **kwargs: Any) -> Any:
+        if connection is raw:
+            raise asyncpg.InternalClientError("got result for unknown protocol state 3")
+        return await fetchrow(connection, *args, **kwargs)
+
+    monkeypatch.setattr(asyncpg.Connection, "fetchrow", broken)
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    assert raw.is_closed()
+    async with db_committing_pool.connect() as conn:
+        assert (await conn.get_raw_connection()).driver_connection is not raw
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+async def test_committing_pool_guard_reports_a_query_still_running_on_a_pooled_connection(
+    db_committing_pool: AsyncEngine, db_schema: str
+) -> None:
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 closes every connection on checkin")
+    baseline = pool.checkedout()
+    _forget_touched_connections(pool)
+    async with db_committing_pool.connect() as conn:
+        raw = (await conn.get_raw_connection()).driver_connection
+        assert raw is not None
+        await conn.execute(text("SELECT 1"))
+    left_behind = asyncio.create_task(raw.fetchval("SELECT 1 FROM pg_sleep(0.3)"))
+    await asyncio.sleep(0)
+    with pytest.raises(asyncpg.InterfaceError, match="another operation is in progress"):
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+    assert await left_behind == 1
+    await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
 async def test_committing_pool_guard_rejects_a_transaction_left_open_on_a_pooled_connection(
     db_committing_pool: AsyncEngine, db_schema: str
 ) -> None:
@@ -153,14 +205,91 @@ async def test_committing_pool_guard_rejects_a_transaction_left_open_on_a_pooled
     if not isinstance(pool, QueuePool):
         pytest.skip("DAIMON_TEST_NULLPOOL=1 keeps no checkout count")
     baseline = pool.checkedout()
-    conn = await db_committing_pool.connect()
+    session = AsyncSession(db_committing_pool)
     try:
-        await conn.execute(text("SELECT 1"))  # begins a transaction nobody ends
-        with pytest.raises(AssertionError, match="still checked out"):
+        await session.execute(text("SELECT 1"))  # begins a transaction nobody ends
+        await _drain_background_tasks()
+        with pytest.raises(AssertionError) as error:
             await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+        assert str(error.value) == (
+            "test left db_committing_engine dirty: 1 pooled connection(s) are still checked out; "
+            "close its sessions and release its fences, or use db_nullpool_engine"
+        )
     finally:
-        await conn.close()
+        await session.close()
     await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+@asynccontextmanager
+async def _expire_during_context_exit(
+    engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
+) -> AsyncIterator[tuple[asyncio.Task[Any], asyncio.Event]]:
+    """Hold the real driver's transaction end and expire the context owner's deadline."""
+    deadline = asyncio.timeout(None)
+    release = asyncio.Event()
+    closing: asyncio.Task[Any] | None = None
+    ready = False
+    command = "COMMIT;" if context == "sessionmaker.begin" else "ROLLBACK;"
+    execute = asyncpg.Connection.execute
+
+    async def hold(connection: asyncpg.Connection, query: str, *args: Any, **kwargs: Any) -> Any:
+        nonlocal closing
+        if ready and query == command and closing is None:
+            closing = asyncio.current_task()
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await release.wait()
+        return await execute(connection, query, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncpg.Connection, "execute", hold)
+        try:
+            sessions = async_sessionmaker(engine)
+            manager = {
+                "session": sessions(),
+                "sessionmaker.begin": sessions.begin(),
+                "connection": engine.connect(),
+            }[context]
+            with pytest.raises(TimeoutError):
+                async with deadline, manager as db:
+                    await db.execute(text("SELECT 1"))
+                    ready = True
+            assert closing is not None and not closing.done()
+            yield closing, release
+        finally:
+            release.set()
+            if closing is not None:
+                await closing
+
+
+@pytest.mark.parametrize("context", ["session", "sessionmaker.begin", "connection"])
+async def test_committing_pool_guard_waits_for_a_context_exit_after_timeout(
+    db_committing_pool: AsyncEngine, db_schema: str, monkeypatch: pytest.MonkeyPatch, context: str
+) -> None:
+    pool = db_committing_pool.pool
+    if not isinstance(pool, QueuePool):
+        pytest.skip("DAIMON_TEST_NULLPOOL=1 keeps no checkout count")
+    baseline = pool.checkedout()
+    async with _expire_during_context_exit(db_committing_pool, monkeypatch, context) as (
+        _,
+        release,
+    ):
+        assert pool.checkedout() == baseline + 1
+        # Give the fixture a chance to see the connection while its exit task is still running.
+        asyncio.get_running_loop().call_soon(release.set)
+        await _drain_background_tasks()
+        await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+async def test_db_teardown_reports_a_context_exit_that_does_not_finish(
+    db_committing_pool: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(db_fixtures, "_SQLALCHEMY_EXIT_TIMEOUT_S", 0.01)
+    async with _expire_during_context_exit(db_committing_pool, monkeypatch, "session") as (task, _):
+        with pytest.raises(AssertionError, match="AsyncSession.close") as error:
+            await _drain_background_tasks()
+        assert task.get_name() in str(error.value)
+        await _drain_background_tasks()  # reported once, so later tests don't fail for it
+        assert not task.done()
 
 
 async def test_committing_pool_guard_rejects_a_session_fence_permit_never_released(
@@ -204,6 +333,21 @@ async def test_ddl_schema_is_rebuilt_after_a_test_commits_ddl_or_rows(
                 "CREATE TRIGGER leaked_trg BEFORE INSERT ON tenants FOR EACH ROW EXECUTE FUNCTION leaked_fn()"
             )
         )
+        # A deferred trigger runs at commit, after any check inside the wipe's transaction:
+        # left in place, it would put a row back while the next test's reset commits.
+        await conn.execute(
+            text(
+                "CREATE FUNCTION leaked_reborn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN"
+                " INSERT INTO tenants (id, platform, external_id)"
+                " VALUES (gen_random_uuid(), 'd', 'reborn'); RETURN NULL; END $$"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE CONSTRAINT TRIGGER leaked_deferred AFTER DELETE ON tenants"
+                " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION leaked_reborn()"
+            )
+        )
         await conn.execute(
             text(
                 "INSERT INTO tenants (id, platform, external_id) VALUES (gen_random_uuid(), 'd', 'x')"
@@ -227,7 +371,7 @@ async def test_ddl_schema_is_rebuilt_after_a_test_commits_ddl_or_rows(
             await conn.execute(
                 text(
                     "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-                    "WHERE n.nspname = :s AND p.proname = 'leaked_fn'"
+                    "WHERE n.nspname = :s AND p.proname IN ('leaked_fn', 'leaked_reborn')"
                 ),
                 {"s": ddl.name},
             )
@@ -242,7 +386,9 @@ async def test_ddl_schema_restarts_sequences_an_earlier_test_advanced(
     db_schema: str,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Rolled-back inserts still consume ids; a fresh_schema test must start at 1 again."""
+    """A sequence a test moved starts the next test at its start value again: one advanced
+    by a rolled-back insert, and one set back with ``setval(..., false)``, which
+    ``pg_sequences`` shows as never used."""
     if os.environ.get("DAIMON_TEST_FRESH_SCHEMA") == "1":
         pytest.skip("DAIMON_TEST_FRESH_SCHEMA=1 gives every fresh_schema test a private schema")
     url = os.environ["DAIMON_DATABASE__TEST_URL"]
@@ -250,26 +396,31 @@ async def test_ddl_schema_restarts_sequences_an_earlier_test_advanced(
     assert worker.ddl is not None
     ddl = worker.ddl
     async with ddl.engine.connect() as conn:
-        sequence = (
+        advanced, positioned = (
             await conn.execute(
-                text("SELECT sequencename FROM pg_sequences WHERE schemaname = :s LIMIT 1"),
+                text(
+                    "SELECT format('%I.%I', schemaname, sequencename) FROM pg_sequences"
+                    " WHERE schemaname = :s ORDER BY sequencename LIMIT 2"
+                ),
                 {"s": ddl.name},
             )
-        ).scalar_one()
-        await conn.execute(text(f'SELECT nextval(\'"{ddl.name}"."{sequence}"\')'))
-        await conn.rollback()  # nextval is not transactional: the sequence stays advanced
+        ).scalars()
+        await conn.execute(text("SELECT nextval(:q)"), {"q": advanced})
+        await conn.execute(text("SELECT setval(:q, 42, false)"), {"q": positioned})
+        await conn.rollback()  # neither is transactional: both sequences stay moved
     await db_session.rollback()
     await _ready_ddl_schema(worker, url)
     async with ddl.engine.connect() as conn:
-        last = (
-            await conn.execute(
+        for sequence in (advanced, positioned):
+            start = await conn.scalar(
                 text(
-                    "SELECT last_value FROM pg_sequences WHERE schemaname = :s AND sequencename = :n"
+                    "SELECT start_value FROM pg_sequences"
+                    " WHERE format('%I.%I', schemaname, sequencename) = :q"
                 ),
-                {"s": ddl.name, "n": sequence},
+                {"q": sequence},
             )
-        ).scalar_one()
-    assert last is None, "the sequence must be back to its starting point"
+            assert await conn.scalar(text("SELECT nextval(:q)"), {"q": sequence}) == start
+        await conn.rollback()
 
 
 _COMMITTED_DDL = [
@@ -442,48 +593,109 @@ async def test_truncate_all_raises_when_another_connection_holds_a_row_lock(
 @pytest.mark.parametrize("attempts", [1, 3], ids=["no-retry", "retry"])
 async def test_wipe_schema_retries_when_it_loses_a_deadlock_to_a_late_writer(
     db_engine: AsyncEngine,
+    db_committing_engine: AsyncEngine,
     db_schema: str,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
     attempts: int,
 ) -> None:
-    """A write an earlier test left running deadlocks with the next test's wipe.
-
-    The late writer holds FOR KEY SHARE on the second tenant (as an FK check
-    does) while the wipe, having deleted the first tenant, waits on it; the
-    writer then waits on the first tenant. Postgres aborts the wipe, the first
-    waiter to check. One attempt fails the setup (the CI flake); a retry wipes.
-    """
+    """Make the wipe lose a real deadlock, then check whether it retries."""
     import daimon.testing.db as db_module
     from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.ext.asyncio import AsyncConnection
 
-    monkeypatch.setattr(db_module, "_WIPE_ATTEMPTS", attempts)
     first = await make_tenant(db_session)
     second = await make_tenant(db_session)
     await db_session.commit()
     tenants = f'"{db_schema}".tenants'
-    late = sibling_nullpool_engine(db_engine)
-    try:
-        async with late.connect() as writer:
-            await writer.execute(
-                text(f"SELECT 1 FROM {tenants} WHERE id = :id FOR KEY SHARE"), {"id": second.id}
+    started: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    committed = asyncio.Event()
+    outcomes: list[str] = []
+
+    async def observed(conn: AsyncConnection, schema: str, *, lock_timeout: str) -> None:
+        await conn.execute(text("SET LOCAL deadlock_timeout = '25ms'"))
+        if not started.done():
+            # Only the second row remains for the real DELETE on the first attempt.
+            pid = await conn.scalar(
+                text(f"DELETE FROM {tenants} WHERE id = :id RETURNING pg_backend_pid()"),
+                {"id": first.id},
             )
-            wipe = asyncio.create_task(wipe_schema(db_engine, db_schema, lock_timeout="10s"))
-            await asyncio.sleep(0.3)  # the wipe has deleted the first tenant, waits on the second
-            await writer.execute(
-                text(f"UPDATE {tenants} SET id = id WHERE id = :id"), {"id": first.id}
+            assert isinstance(pid, int), "the first tenant was missing"
+            started.set_result(pid)
+        else:
+            await committed.wait()
+
+        try:
+            await truncate_all(conn, schema, lock_timeout=lock_timeout)
+        except DBAPIError as exc:
+            assert getattr(exc.orig, "sqlstate", None) == "40P01"
+            outcomes.append("deadlock")
+            raise
+        outcomes.append("success")
+
+    monkeypatch.setattr(db_module, "_WIPE_ATTEMPTS", attempts)
+    monkeypatch.setattr(db_module, "truncate_all", observed)
+
+    async def run_wipe() -> None:
+        if attempts == 1:
+            with pytest.raises(DBAPIError, match="deadlock") as caught:
+                await wipe_schema(db_engine, db_schema, lock_timeout="10s")
+            assert getattr(caught.value.orig, "sqlstate", None) == "40P01"
+        else:
+            await wipe_schema(db_engine, db_schema, lock_timeout="10s")
+
+    async def blocker(pid: int, expected: set[int], row: uuid.UUID) -> int:
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    pids = await db_session.scalar(
+                        text("SELECT pg_blocking_pids(:pid)"), {"pid": pid}
+                    )
+                    if pids:
+                        assert len(pids) == 1 and pids[0] in expected, (pid, row, pids, expected)
+                        return pids[0]
+                    await asyncio.sleep(0)
+        except TimeoutError:
+            pytest.fail(f"PID {pid} never waited on {expected} for tenant {row}")
+
+    async with db_committing_engine.connect() as a, db_committing_engine.connect() as b:
+        holders: dict[int, AsyncConnection] = {}
+        for conn in (a, b):
+            pid = await conn.scalar(
+                text(f"SELECT pg_backend_pid() FROM {tenants} WHERE id = :id FOR KEY SHARE"),
+                {"id": second.id},
             )
+            assert isinstance(pid, int), "the second tenant was missing"
+            holders[pid] = conn
+        assert len(holders) == 2
+
+        async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+            group.create_task(run_wipe())
+            wipe_pid = await started
+
+            # PostgreSQL waits on one holder at a time. Let the other one write.
+            gate_pid = await blocker(wipe_pid, set(holders), second.id)
+            gate = holders.pop(gate_pid)
+            writer_pid, writer = holders.popitem()
+            await writer.execute(text("SET LOCAL deadlock_timeout = '10s'"))
+            update = group.create_task(
+                writer.execute(
+                    text(f"UPDATE {tenants} SET id = id WHERE id = :id RETURNING id"),
+                    {"id": first.id},
+                )
+            )
+            await blocker(writer_pid, {wipe_pid}, first.id)
+
+            # The wipe now starts a new wait on the writer with the cycle complete.
+            await gate.rollback()
+            assert (await update).scalar_one() == first.id
             await writer.commit()
-            if attempts == 1:
-                with pytest.raises(DBAPIError, match="deadlock"):
-                    await wipe
-                return
-            await wipe
-    finally:
-        await late.dispose()
+            committed.set()
+
+    assert outcomes == (["deadlock"] if attempts == 1 else ["deadlock", "success"])
     async with db_engine.connect() as fresh:
-        count = (await fresh.execute(text(f"SELECT count(*) FROM {tenants}"))).scalar_one()
-    assert count == 0
+        count = await fresh.scalar(text(f"SELECT count(*) FROM {tenants}"))
+    assert count == (2 if attempts == 1 else 0)
 
 
 async def test_sweep_orphan_schemas_drops_dead_pid_and_keeps_live_pid(
@@ -536,7 +748,9 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
     started = asyncio.Event()
     rollback_started = asyncio.Event()
     release_rollback = asyncio.Event()
+    drain_reached_faces = asyncio.Event()
     original_exit = AsyncSessionTransaction.__aexit__
+    cancel_faces = agent_identity.cancel_pending_agent_faces
 
     async def delayed_exit(self: AsyncSessionTransaction, *args: object) -> None:
         rollback_started.set()
@@ -547,6 +761,10 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
         await session.execute(text("SELECT id FROM tenants FOR KEY SHARE"))
         started.set()
         await asyncio.Event().wait()
+
+    def observe_drain_cancellation() -> None:
+        cancel_faces()
+        drain_reached_faces.set()
 
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", blocked_face)
     task: asyncio.Task[None] | None = None
@@ -562,19 +780,24 @@ async def test_background_face_transaction_finishes_before_worker_schema_drop(
             default_agent_name=None,
         )
         assert task is not None
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await started.wait()
         # Existing suite-local autouse fixtures may request cancellation first.
         # The shared DB cleanup must still see and await that task's rollback.
-        agent_identity.cancel_pending_agent_faces()
-        await asyncio.wait_for(rollback_started.wait(), timeout=2)
+        cancel_faces()
+        await rollback_started.wait()
+        monkeypatch.setattr(
+            agent_identity, "cancel_pending_agent_faces", observe_drain_cancellation
+        )
         drain = asyncio.create_task(_drain_background_tasks())
-        await asyncio.sleep(0)
+        # Also wake if the drain exits before reaching face cancellation.
+        drain.add_done_callback(lambda _: drain_reached_faces.set())
+        await drain_reached_faces.wait()
         assert task.cancelling() == 1, "cleanup must not interrupt an in-flight rollback"
         assert not drain.done(), "cleanup must wait for the shielded SQLAlchemy rollback"
         release_rollback.set()
-        await asyncio.wait_for(drain, timeout=2)
+        await drain
         assert task.done(), "cleanup must await cancellation and transaction rollback"
-        await asyncio.wait_for(_drop_schema(engine, schema), timeout=10)
+        await _drop_schema(engine, schema)
     finally:
         release_rollback.set()
         if drain is not None and not drain.done():
@@ -601,26 +824,33 @@ async def test_background_face_transaction_finishes_before_fresh_schema_drop(
     monkeypatch.setattr(agent_identity, "get_or_create_avatar", blocked_face)
     task: asyncio.Task[None] | None = None
     schema: str | None = None
-    fresh = _fresh_schema_session(os.environ["DAIMON_DATABASE__TEST_URL"])
+    schema_dropped = False
+
+    async def drop_after_face(engine: AsyncEngine, name: str) -> None:
+        nonlocal schema_dropped
+        assert task is not None and task.done(), "the face must finish before schema drop"
+        await _drop_schema(engine, name)
+        schema_dropped = True
+
     try:
-        session = await fresh.__aenter__()
-        schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
-        task = agent_identity.queue_agent_face(
-            async_sessionmaker(session.bind),
-            tenant_id=uuid.uuid4(),
-            agent_name="fresh-teardown-race",
-            metadata=None,
-            default_agent_name=None,
-        )
-        assert task is not None
-        await asyncio.wait_for(started.wait(), timeout=2)
-        await asyncio.wait_for(fresh.__aexit__(None, None, None), timeout=10)
-        assert task is not None and task.done()
+        async with _fresh_schema_session(os.environ["DAIMON_DATABASE__TEST_URL"]) as session:
+            schema = (await session.execute(text("SELECT current_schema()"))).scalar_one()
+            task = agent_identity.queue_agent_face(
+                async_sessionmaker(session.bind),
+                tenant_id=uuid.uuid4(),
+                agent_name="fresh-teardown-race",
+                metadata=None,
+                default_agent_name=None,
+            )
+            assert task is not None
+            await started.wait()
+            monkeypatch.setattr(db_fixtures, "_drop_schema", drop_after_face)
+        assert schema_dropped
     finally:
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        if schema is not None:
+        if schema is not None and not schema_dropped:
             cleanup = build_test_engine(
                 os.environ["DAIMON_DATABASE__TEST_URL"], schema, poolclass=NullPool
             )

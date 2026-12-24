@@ -1,12 +1,13 @@
 """Post-delete and deleted-state container builders. No views attached.
 
-Post-delete green (theme.COLOR_GREEN), deleted-state greyple
-(theme.COLOR_GREYPLE). Both are controls-less by construction (no ActionRows).
+No accent colour: the titles ("Account deleted", "Deletion incomplete") say
+the state. Both are controls-less by construction (no ActionRows).
 """
 
 from __future__ import annotations
 
-from daimon.adapters.discord import layout, theme
+from daimon.adapters.discord import layout
+from daimon.core.privacy import RECEIVER_DELETE_RECEIPT
 from daimon.core.purge import AccountPurgeResult
 
 import discord
@@ -15,7 +16,7 @@ import discord
 def build_post_delete_container(
     result: AccountPurgeResult, *, bot_display_name: str = "daimon"
 ) -> discord.ui.Container[discord.ui.LayoutView]:
-    """Green-accent V2 container shown after a successful purge. Controls-less."""
+    """V2 container shown after a successful purge. Controls-less."""
     rows: list[str] = []
     principals_total = result.db.platform_principals + result.db.cli_principals
     if principals_total > 0:
@@ -46,6 +47,11 @@ def build_post_delete_container(
         noun = "chat transcript" if count == 1 else "chat transcripts"
         rows.append(f"-# We could not delete {count} {noun} from Anthropic.")
         rows.append(f"-# You do not need to retry while {bot_display_name} keeps trying.")
+    memory_warning = result.personal_memory_warning(bot_display_name)
+    if memory_warning is not None:
+        rows.append(f"-# {memory_warning}")
+    if result.receiver_cleanup_queued:
+        rows.append(f"-# {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown (same three as cascade-preview).
     rows += [
         "",
@@ -64,7 +70,7 @@ def build_post_delete_container(
             "but chat transcript deletion is incomplete."
         )
     else:
-        title = "✅ Account deleted"
+        title = "⚠ Deletion incomplete" if memory_warning is not None else "✅ Account deleted"
         subtext = (
             f"Your {bot_display_name} account has been deleted.\n"
             f"-# You can start again by using {bot_display_name}."
@@ -76,7 +82,6 @@ def build_post_delete_container(
         ),
         layout.hairline(),
         discord.ui.TextDisplay(checklist),
-        accent_colour=theme.COLOR_GREEN,
     )
     return container
 
@@ -84,7 +89,7 @@ def build_post_delete_container(
 def build_deleted_state_container(
     user_name: str, *, bot_display_name: str = "daimon"
 ) -> discord.ui.Container[discord.ui.LayoutView]:
-    """Grey-accent V2 container shown when /privacy is re-run after delete or no data."""
+    """V2 container shown when /privacy is re-run after delete or no data."""
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
         layout.header(
             "🔒 Privacy",
@@ -92,6 +97,5 @@ def build_deleted_state_container(
         ),
         layout.hairline(),
         discord.ui.TextDisplay(f"You have no {bot_display_name} account."),
-        accent_colour=theme.COLOR_GREYPLE,
     )
     return container

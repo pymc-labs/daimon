@@ -39,6 +39,7 @@ def test_denylist_catches_defaults_and_tests_and_prints_only_file_and_line(
         {
             "defaults/skills/x/SKILL.md": "Sourced from the Zyxwco review.\n",
             "packages/a/tests/test_x.py": 'ROLE = "zyxwco client"\n',
+            "AGENTS.md": "Ask Zyxwco first.\n",
             "docs/page.md": "Nothing to see.\n",
         },
     )
@@ -46,6 +47,7 @@ def test_denylist_catches_defaults_and_tests_and_prints_only_file_and_line(
     assert result.returncode == 1, result.stdout
     assert "defaults/skills/x/SKILL.md:1" in result.stdout
     assert "packages/a/tests/test_x.py:1" in result.stdout
+    assert "AGENTS.md:1" in result.stdout
     assert "docs/page.md" not in result.stdout
     assert "zyxwco" not in result.stdout.casefold(), "a public CI log must not echo the name"
 

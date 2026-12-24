@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 import pytest
-from daimon.core._models import AgentGoogleBinding
+from cryptography.fernet import Fernet
+from daimon.core._models import AgentGoogleBinding, LeadIntakeConfig
 from daimon.core.errors import StoreError
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.lead_intake import IntakeConfig
 from daimon.core.stores.agent_google_binding import (
     get_agent_google_binding,
     upsert_agent_google_binding,
 )
 from daimon.core.stores.domain import AgentGoogleBindingRow
+from daimon.core.stores.lead_intake import IntakeStore
+from daimon.testing.factories import make_tenant
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 @pytest.mark.asyncio
@@ -154,3 +160,105 @@ async def test_upsert_agent_google_binding_rejects_empty_scopes(
             email="nobody@example.com",
             scopes=[],
         )
+
+
+async def _lead_intake_reads(
+    sessions: async_sessionmaker[AsyncSession], mailbox: str, recipients: tuple[str, ...]
+) -> None:
+    async with sessions() as session, session.begin():
+        tenant = await make_tenant(session)
+    store = IntakeStore(sessions, build_multifernet((Fernet.generate_key().decode(),)), tenant.id)
+    await store.configure(
+        IntakeConfig(
+            agent_id=uuid.uuid4(),
+            guild_id="1",
+            channel_id="2",
+            gmail_mailbox=mailbox,
+            source_connection_id="gmail-1",
+            crm_connection_id="crm-1",
+            portal_id="3",
+            recipients=recipients,
+            reconciliation_start=datetime.now(UTC),
+        ),
+        {"hubspot_access_token": "synthetic"},
+    )
+
+
+@pytest.mark.parametrize(
+    "email", ["mailbox@example.test", " Mailbox@Example.TEST ", "intake@example.test"]
+)
+async def test_no_agent_is_bound_to_a_mailbox_lead_intake_reads(
+    db_session_factory: async_sessionmaker[AsyncSession], email: str
+) -> None:
+    await _lead_intake_reads(
+        db_session_factory, "mailbox@example.test", ("intake@example.test", "sales@example.test")
+    )
+    agent_id = uuid.uuid4()
+    async with db_session_factory() as session:
+        with pytest.raises(StoreError, match="lead intake reads that mailbox"):
+            await upsert_agent_google_binding(
+                session,
+                agent_id=agent_id,
+                email=email,
+                scopes=["https://www.googleapis.com/auth/drive"],
+            )
+        assert await get_agent_google_binding(session, agent_id=agent_id) is None
+        other = await upsert_agent_google_binding(
+            session,
+            agent_id=agent_id,
+            email="person@example.test",
+            scopes=["https://www.googleapis.com/auth/drive"],
+        )
+    assert other.email == "person@example.test", "any other address still binds"
+
+
+#: Lead intake settings lead intake itself could not load (`IntakeConfig`).
+UNREADABLE: list[object] = [
+    {"gmail_mailbox": 7},
+    [{"gmail_mailbox": "mailbox@example.test"}],
+    "mailbox@example.test",
+]
+
+
+def _whole(**fields: object) -> dict[str, object]:
+    """A lead intake setting as stored, with `fields` in place of its own."""
+    setting = IntakeConfig(
+        agent_id=uuid.uuid4(),
+        guild_id="1",
+        channel_id="2",
+        gmail_mailbox="mailbox@example.test",
+        source_connection_id="gmail-1",
+        crm_connection_id="crm-1",
+        portal_id="3",
+        recipients=("intake@example.test",),
+        reconciliation_start=datetime.now(UTC),
+    ).model_dump(mode="json")
+    return {**setting, **fields}
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        *UNREADABLE,
+        _whole(gmail_mailbox="   "),
+        _whole(recipients="intake@example.test"),
+        _whole(recipients=["intake@example.test", 7]),
+    ],
+    ids=["mailbox-not-text", "a-list", "text", "blank-mailbox", "recipients-text", "recipient-7"],
+)
+async def test_an_unreadable_lead_intake_setting_binds_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession], setting: object
+) -> None:
+    async with db_session_factory() as session, session.begin():
+        tenant = await make_tenant(session)
+        session.add(
+            LeadIntakeConfig(tenant_id=tenant.id, config=setting, encrypted_credentials=b"x")
+        )
+    async with db_session_factory() as session:
+        with pytest.raises(StoreError, match="lead intake's mailboxes could not be read"):
+            await upsert_agent_google_binding(
+                session,
+                agent_id=uuid.uuid4(),
+                email="person@example.test",
+                scopes=["https://www.googleapis.com/auth/drive"],
+            )

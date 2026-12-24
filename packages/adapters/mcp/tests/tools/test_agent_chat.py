@@ -21,7 +21,8 @@ import re
 import uuid
 from dataclasses import replace
 from decimal import Decimal
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -39,11 +40,14 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.hosted_artifacts import ChartUrl, HostedChartDelivery
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.tools import _provider_chat, agent_chat, hub
+from daimon.adapters.mcp.tools._session_access import hub_session_access
 from daimon.adapters.mcp.tools.agent_chat import (
     AskResult,
     _archive_my_session_impl,
     _ask_impl,
     _ask_tool_result,
+    _await_turn_impl,
     _cancel_turn_impl,
     _continue_turn_impl,
     _deliver_turn_charts_impl,
@@ -56,8 +60,11 @@ from daimon.adapters.mcp.tools.agent_chat import (
     register_agent_chat_tools,
 )
 from daimon.adapters.mcp.tools.sessions import SessionEventOut
+from daimon.core import agent_chat_turns as chats
 from daimon.core import bundle_handle
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.agent_chat_turns import OPERATOR, OPERATOR_PLATFORM, conversation_of
+from daimon.core.authz import Subject
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -69,6 +76,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_BILLING_EXEMPT,
     MA_METADATA_KEY_BUDGET_CHANNEL,
     MA_METADATA_KEY_CHANNEL,
+    MA_METADATA_KEY_ISOLATED,
     MA_METADATA_KEY_SEALED,
 )
 from daimon.core.features.model_input import DEFAULT_TOOLSET
@@ -79,10 +87,19 @@ from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import prepare_app_access as mint_app_access
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import create_owned_agent
 from daimon.core.outside_access import KEEP_GITHUB
-from daimon.core.pricing import MODEL_PRICING, cost_of
-from daimon.core.scope import ChannelScopeRef, DeploymentDefault
-from daimon.core.stores import github_access, github_app_installations
+from daimon.core.pricing import MODEL_PRICING, UsageTokens, cost_of
+from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
+from daimon.core.stores import (
+    agent_backends,
+    github_access,
+    github_app_installations,
+    mux_state,
+    usage_events,
+)
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.github_links import save_verified_link
@@ -90,9 +107,14 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.state import TurnState
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from daimon.testing.ma_models import ma_agent, ma_agent_payload
+from daimon.testing.images import png_bytes
+from daimon.testing.ma_models import ma_agent, ma_agent_payload, ma_environment
+from daimon.testing.session_outputs import SessionOutputs
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -100,6 +122,10 @@ from fastmcp.server.transforms import Visibility
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 from fastmcp.tools import ToolResult
 from mcp.types import ImageContent
+from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
+from mux.contracts.events import Event, NativeProvenance
+from mux.contracts.ids import ChannelRef, ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -118,6 +144,8 @@ from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
+
+from packages.core.tests.test_config import _personal_receiver, _personal_registration_settings
 
 from ..harness import QuietFeed, auth_identity, production_identity_middleware
 
@@ -142,18 +170,16 @@ def default_place_toolset(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def _claude_agents_for_mock_db(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests built on a MagicMock session factory have no backend revisions: their
-    agents are on Claude. The provider guard's own read is tested with a real
-    database (test_j4_create_on_any_provider_e2e)."""
-    from daimon.adapters.mcp.tools import agent_chat
+    agents are on Claude. The provider read itself runs on a real database in the
+    chat_ cases below."""
+    real = _provider_chat.runs_elsewhere
 
-    real = agent_chat._refuse_another_provider  # pyright: ignore[reportPrivateUsage]
+    async def runs_elsewhere(session_factory: Any, tenant_id: Any, agent_id: Any) -> bool:
+        if isinstance(session_factory, MagicMock):
+            return False
+        return await real(session_factory, tenant_id, agent_id)
 
-    async def guard(runtime: Any, auth: Any, **kwargs: Any) -> None:
-        if isinstance(runtime.session_factory, MagicMock):
-            return None
-        return await real(runtime, auth, **kwargs)
-
-    monkeypatch.setattr(agent_chat, "_refuse_another_provider", guard)
+    monkeypatch.setattr(_provider_chat, "runs_elsewhere", runs_elsewhere)
 
 
 @pytest.fixture(autouse=True)
@@ -243,6 +269,14 @@ def _runtime(
         settings=settings,  # type: ignore[arg-type]
         deployment_default=DeploymentDefault(environment_name=environment_name),
     )
+
+
+def test_unavailable_membership_asks_the_mcp_caller_to_retry() -> None:
+    text = agent_chat._denied_text(
+        AdmissionDenied(reason="membership_unavailable"), "Nothing was started."
+    )
+    assert "Try again in a minute." in text
+    assert "Ask an admin" not in text
 
 
 def _auth(agent_id: uuid.UUID | None = _AGENT_UUID) -> AuthIdentity:
@@ -668,6 +702,8 @@ async def test_start_turn_then_poll_get_session_and_read_transcript(
     to avoid its own real-DB writes — the transport-level fake MA handles all
     HTTP interactions.
     """
+    from daimon.core.turn_origin import current_origin_id
+
     call_count: dict[str, int] = {"retrieve": 0}
 
     def on_session_retrieve(req: httpx.Request, m: re.Match[str]) -> httpx.Response:
@@ -703,10 +739,10 @@ async def test_start_turn_then_poll_get_session_and_read_transcript(
         lambda _r, _m: list_response([env_payload]),
     )
     router.add("GET", r"/v1/sessions/([^/]+)", on_session_retrieve)
-    router.add(
-        "POST",
-        r"/v1/sessions/([^/]+)/events",
-        lambda _r, _m: send_events_response(
+
+    def send(_request: httpx.Request, _match: re.Match[str]) -> httpx.Response:
+        assert current_origin_id.get() is None, "agent chat sends without a platform origin"
+        return send_events_response(
             data=[
                 BetaManagedAgentsUserMessageEvent(
                     id="sevt_start_boundary",
@@ -715,8 +751,9 @@ async def test_start_turn_then_poll_get_session_and_read_transcript(
                     processed_at=dt.datetime(2026, 6, 23, 0, 0, tzinfo=dt.UTC),
                 ).model_dump(mode="json")
             ]
-        ),
-    )
+        )
+
+    router.add("POST", r"/v1/sessions/([^/]+)/events", send)
     router.add(
         "GET",
         r"/v1/sessions/([^/]+)/events",
@@ -885,6 +922,7 @@ async def test_ask_delivers_embedded_charts_without_artifact_settings() -> None:
     assert result == AskResult(
         handle="ses_ask001",
         message="Final answer",
+        turn_began=result.turn_began,
         image_blocks=(image,),
     )
     deliver.assert_awaited_once_with(
@@ -1332,6 +1370,7 @@ async def test_deliver_turn_charts_uses_newest_completed_turn_window() -> None:
         turn_started_at=turn_started_at,
         message="Final answer",
         store=None,
+        kept=None,
     )
 
 
@@ -1455,7 +1494,7 @@ async def test_deliver_turn_charts_is_not_annotated_read_only() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _start_client() -> AsyncAnthropic:
+def _start_client(tenant_id: uuid.UUID = _TENANT_ID) -> AsyncAnthropic:
     """A fake MA that holds the tenant's agent and environment and takes the first message."""
     env_payload = {
         "id": _ENV_ID,
@@ -1464,7 +1503,7 @@ def _start_client() -> AsyncAnthropic:
         "config": EMPTY_CLOUD_CONFIG.model_dump(mode="json"),
         "description": "",
         "metadata": {
-            "daimon_tenant": str(_TENANT_ID),
+            "daimon_tenant": str(tenant_id),
             "daimon_name": _ENV_NAME,
         },
         "created_at": "2026-06-23T00:00:00Z",
@@ -1476,7 +1515,7 @@ def _start_client() -> AsyncAnthropic:
         "GET",
         r"/v1/agents",
         lambda _r, _m: list_response(
-            [ma_agent_payload(id=_MA_AGENT_ID, name="test-agent", tenant_id=_TENANT_ID)]
+            [ma_agent_payload(id=_MA_AGENT_ID, name="test-agent", tenant_id=tenant_id)]
         ),
     )
     router.add(
@@ -1532,6 +1571,61 @@ async def test_start_turn_resolves_env_from_deployment_default_when_no_tenant_ro
         "start_turn should resolve the deployment-default environment and create a "
         "session instead of raising 'environment not found'"
     )
+
+
+async def test_start_turn_keeps_its_anthropic_environment_after_selfhosted_init(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`daimon selfhosted init` names a record after the team's environment, newer than it: a
+    chat with an agent kept at Anthropic still opens its session in the Anthropic one."""
+    from anthropic.types.beta import BetaEnvironment
+    from daimon.core.mux_compat import create_owned_environment
+    from mux.contracts.extensions import ExtensionConfig
+    from mux.contracts.resources import EnvironmentSpec
+
+    async with db_session_factory.begin() as session:
+        account = await make_account(session)
+    await create_owned_environment(
+        None,
+        EnvironmentSpec(
+            name=_ENV_NAME,
+            execution="self_hosted",
+            native_config=ExtensionConfig(
+                namespace="selfhosted.environment",
+                version=1,
+                value={
+                    "harness_url": "https://harness.example",
+                    "auth_mode": "bearer_env",
+                    "auth_ref": "HARNESS_TOKEN",
+                },
+            ),
+        ),
+        scope=resource_scope(tenant_id=str(account.tenant_id), account_id=str(account.id)),
+        records=db_session_factory,
+    )
+
+    async def create(*_args: object, environment: BetaEnvironment, **_kw: object) -> object:
+        assert not environment.id.startswith("sh_env_"), "Anthropic rejects a record's id"
+        return ma_session(
+            id="ses_init", agent_id=_MA_AGENT_ID, environment_id=environment.id, status="running"
+        )
+
+    runtime = _runtime(
+        _start_client(account.tenant_id),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    auth = auth_identity(
+        account.id,
+        account.tenant_id,
+        role=Role.USER,
+        agent_id=derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=_MA_AGENT_ID),
+    )
+    spy = AsyncMock(side_effect=create)
+    with patch("daimon.adapters.mcp.tools.agent_chat.create_session", new=spy):
+        await _start_turn_impl(runtime, auth, "Say hello")
+
+    assert spy.await_args is not None and spy.await_args.kwargs["environment"].id == _ENV_ID
 
 
 async def test_start_turn_without_the_servers_notebook_host_leaves_out_the_notebook_tools(
@@ -1817,6 +1911,67 @@ async def test_describe_agent_returns_none_repo_url_for_unbound_agent(
     assert description.repo_url is None, (
         f"describe_agent should report None for a genuinely unbound agent; got {description.repo_url!r}"
     )
+
+
+async def test_describe_agent_reads_an_agent_kept_only_by_daimon(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as session:
+        account = await make_account(session)
+    owned = await create_owned_agent(
+        None,
+        AgentSpec(name="helper", model=ModelRef(provider="openai", id="gpt-5"), system="Helps."),
+        scope=resource_scope(tenant_id=str(account.tenant_id), account_id=str(account.id)),
+        records=db_session_factory,
+    )
+    client = build_fake_anthropic(_describe_agent_router().dispatch)
+    runtime = _runtime(client, session_factory=db_session_factory, environment_name=_ENV_NAME)
+    auth = auth_identity(
+        account.id,
+        account.tenant_id,
+        role=Role.USER,
+        agent_id=derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=owned.id),
+    )
+
+    description = await _describe_agent_impl(runtime, auth)
+
+    assert (description.name, description.role_summary) == ("helper", "Helps."), (
+        "a Daimon record is described as a Managed Agents one is"
+    )
+
+
+async def test_start_turn_refuses_a_daimon_agent_with_no_other_provider_in_words(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """One of Daimon's own agents with no provider preference would reach Anthropic, which
+    can't run it: refused in words before any session."""
+    async with db_session_factory.begin() as session:
+        account = await make_account(session)
+    owned = await create_owned_agent(
+        None,
+        AgentSpec(name="helper", model=ModelRef(provider="openai", id="gpt-5"), system="Helps."),
+        scope=resource_scope(tenant_id=str(account.tenant_id), account_id=str(account.id)),
+        records=db_session_factory,
+    )
+    runtime = _runtime(
+        _start_client(account.tenant_id),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    auth = auth_identity(
+        account.id,
+        account.tenant_id,
+        role=Role.USER,
+        agent_id=derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=owned.id),
+    )
+    create = AsyncMock()
+
+    with (
+        patch("daimon.adapters.mcp.tools.agent_chat.create_session", new=create),
+        pytest.raises(ToolError, match="helper is one of Daimon's own agents"),
+    ):
+        await _start_turn_impl(runtime, auth, "Say hello")
+    create.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -2464,6 +2619,32 @@ async def test_start_turn_with_bundle_whose_file_is_gone_is_refused_as_expired(
     assert create_calls == [], "a gone bundle object must never reach session creation"
 
 
+async def test_start_turn_with_a_kept_bundle_handle_never_reaches_the_files_api(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A handle for a bundle Daimon keeps (the agent was on another provider) is expired."""
+    calls: list[str] = []
+    router = _isolated_agent_and_env_router()
+    router.add(
+        "POST", r"/v1/sessions", lambda r, _m: (calls.append("create"), httpx.Response(200))[1]
+    )
+    router.add(
+        "GET", r"/v1/files/([^/]+)", lambda r, _m: (calls.append("files"), httpx.Response(200))[1]
+    )
+    runtime = _runtime(
+        build_fake_anthropic(router.dispatch),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
+    handle = _mint_bundle(file_id=f"held_{uuid.uuid4()}")
+
+    with pytest.raises(ToolError, match="bundle expired; re-upload"):
+        await _start_turn_impl(runtime, _auth(), "hi", handle)
+
+    assert calls == [], "a kept bundle never reaches the Files API or session creation"
+
+
 async def test_start_turn_with_bundle_on_non_isolated_agent_is_refused_before_verifying_handle(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -2600,6 +2781,8 @@ async def test_start_turn_returns_the_accepted_events_boundary(
     assert set(call_kwargs) == {
         "agent",
         "environment",
+        "private_dm_id",
+        "shared_memory_read_only",
         "mcp_settings",
         "account_id",
         "tenant_id",
@@ -2764,6 +2947,37 @@ async def test_continue_turn_returns_boundary_from_its_own_send(
     )
     assert touch_app.await_args is not None
     assert touch_app.await_args.kwargs == {"session_id": "ses_test001"}
+
+
+async def test_continue_turn_on_a_claude_session_whose_agent_moved_answers_agent_changed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db, id=_TENANT_ID, workspace_id="moved-agent")
+        await make_account(db, tenant=tenant, id=_ACCOUNT_ID)
+        await agent_backends.put_revision(
+            db,
+            tenant_id=_TENANT_ID,
+            agent_id=_AGENT_UUID,
+            local=1,
+            backend="selfhosted",
+            digest="d",
+            previous_local=None,
+            agent_name="test-agent",
+            preview_digest="d",
+        )
+    sends: list[str] = []
+    router = MARouter()
+    router.add_agent(ma_agent(id=_MA_AGENT_ID, tenant_id=_TENANT_ID))
+    router.add(
+        "GET", r"/v1/sessions/([^/]+)", lambda _r, _m: httpx.Response(200, json=_session_json())
+    )
+    router.add("POST", r"/v1/sessions/([^/]+)/events", lambda _r, _m: sends.append("send"))
+    runtime = _runtime(build_fake_anthropic(router.dispatch), session_factory=db_session_factory)
+
+    with pytest.raises(ToolError, match="This agent changed since this conversation started"):
+        await _continue_turn_impl(runtime, _auth(), "ses_test001", "again")
+    assert sends == [], "nothing is sent to the session it left"
 
 
 async def test_continue_turn_rejects_a_closed_app_vault_before_send() -> None:
@@ -3568,6 +3782,49 @@ async def test_continue_and_cancel_reject_another_accounts_session_with_zero_sen
     assert send_calls == []
 
 
+@pytest.mark.parametrize("private", [True, False])
+@pytest.mark.parametrize("signed_in", [True, False], ids=["hub-login", "key"])
+async def test_a_private_coding_tool_conversation_opens_only_to_its_signed_in_person(
+    signed_in: bool, private: bool
+) -> None:
+    """The same account's key neither lists, reads, continues, stops nor archives it."""
+    row = _session_json(session_id="ses_mine", status="idle")
+    if private:
+        row["metadata"]["daimon_private_dm"] = f"person:{_ACCOUNT_ID}"
+    touched: list[str] = []
+
+    def touch(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
+        touched.append(m.group(1))
+        return list_response([])
+
+    router = MARouter()
+    agent = ma_agent_payload(id=_MA_AGENT_ID, name="test-agent", tenant_id=_TENANT_ID)
+    router.add("GET", r"/v1/agents", lambda _r, _m: list_response([agent]))
+    router.add("GET", r"/v1/sessions", lambda _r, _m: list_response([row]))
+    router.add("GET", r"/v1/sessions/([^/]+)", lambda _r, _m: httpx.Response(200, json=row))
+    router.add("GET", r"/v1/sessions/([^/]+)/events", touch)
+    runtime = _runtime(build_fake_anthropic(router.dispatch))
+    auth = replace(_auth(), signed_in_person=signed_in)
+
+    listed = [s.id for s in await _list_sessions_impl(runtime, auth)]
+    if signed_in or not private:
+        assert listed == ["ses_mine"]
+        await _list_events_impl(runtime, auth, "ses_mine", None, 100, "asc")
+        assert touched == ["ses_mine"]
+        return
+    assert listed == []
+    for refused in (
+        _get_session_impl(runtime, auth, "ses_mine"),
+        _list_events_impl(runtime, auth, "ses_mine", None, 100, "asc"),
+        _continue_turn_impl(runtime, auth, "ses_mine", "hi"),
+        _cancel_turn_impl(runtime, auth, "ses_mine"),
+        _archive_my_session_impl(runtime, auth, "ses_mine"),
+    ):
+        with pytest.raises(ToolError, match="conversation not found"):
+            await refused
+    assert touched == []
+
+
 async def test_archive_my_session_rejects_another_accounts_session_with_no_archive() -> None:
     archive_calls: list[str] = []
 
@@ -3777,6 +4034,50 @@ async def test_start_turn_opens_a_bound_keys_session_in_its_channel(
     assert (kwargs["budget_channel_id"], kwargs["origin_channel_id"]) == (bound, bound)
     assert kwargs["origin_seal_ids"] == seal
     assert kwargs["memory_read_only"] is bool(seal), "a sealed channel's memory is read-only"
+
+
+@pytest.mark.parametrize(
+    ("signed_in", "agents", "bound", "private"),
+    [
+        (True, ["test-agent"], None, True),
+        (True, ["other"], None, False),
+        (False, ["test-agent"], None, False),
+        (False, ["test-agent"], "c-2", False),
+    ],
+    ids=["can-read-company-data", "another-agent", "a-key", "a-channels-key"],
+)
+async def test_a_chat_that_can_read_company_data_starts_private_to_its_person(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    signed_in: bool,
+    agents: list[str],
+    bound: str | None,
+    private: bool,
+) -> None:
+    await _seal_tenant(db_session_factory, sealed=())
+    router = _agent_and_env_router()
+    router.add("POST", r"/v1/sessions/([^/]+)/events", _boundary_send_response)
+    runtime = _runtime(
+        build_fake_anthropic(router.dispatch),
+        session_factory=db_session_factory,
+        environment_name=_ENV_NAME,
+    )
+    receiver = _personal_receiver("company", "https://company.example/mcp", agents=agents)
+    configured = _personal_registration_settings([receiver])
+    runtime.settings.mcp = configured.mcp
+    runtime.settings.hub = configured.hub
+    runtime.settings.mcp_identity = configured.mcp_identity
+    auth = replace(_bound_auth(bound), external_id="19", signed_in_person=signed_in)
+    create = AsyncMock(
+        return_value=ma_session(
+            id="ses_test001", agent_id=_MA_AGENT_ID, environment_id=_ENV_ID, status="running"
+        )
+    )
+    with patch("daimon.adapters.mcp.tools.agent_chat.create_session", new=create):
+        await _start_turn_impl(runtime, auth, "hi")
+    assert create.await_args is not None
+    kwargs = create.await_args.kwargs
+    assert bool(kwargs.get("shared_memory_read_only")) is private
+    assert kwargs.get("private_dm_id") == (f"person:{_ACCOUNT_ID}" if private else None)
 
 
 @pytest.mark.parametrize(
@@ -4204,3 +4505,424 @@ async def test_start_then_continue_rotates_the_mounted_chat_token_inside_the_rea
         assert len(sends) == 3 and len(issued) == 2
     finally:
         await client.close()
+
+
+# ---------------------------------------------------------------------------
+# chat_ handles: an agent on another provider, on every handle-taking tool
+# ---------------------------------------------------------------------------
+
+
+def _journal_event(sequence: int, kind: str, payload: dict[str, Any]) -> Event:
+    return Event(
+        id=f"ev{sequence}",
+        session_id="session-1",
+        sequence=sequence,
+        type=kind,
+        observed_at=dt.datetime(2026, 12, 18, 12, sequence, tzinfo=dt.UTC),
+        authority="record",
+        payload=payload,
+        native=NativeProvenance(provider="selfhosted", api_revision="1"),
+    )
+
+
+async def _usage_row(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    auth: AuthIdentity,
+    session_id: str,
+    request: str,
+    usd: str,
+) -> None:
+    """A model request's usage row, settled at `usd` before markup."""
+    async with db_session_factory.begin() as db:
+        await usage_events.record(
+            db,
+            tenant_id=auth.tenant_id,
+            platform_user_id=None,
+            managed_session_id=session_id,
+            model="m",
+            model_usage=UsageTokens(1, 1, 0, 0),
+            event_id=request,
+            settled_usd=Decimal(usd),
+        )
+
+
+async def _chat_world(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    outputs: SessionOutputs | None = None,
+    files: list[bytes] | None = None,
+    *,
+    isolated: bool = False,
+    gate: asyncio.Event | None = None,
+) -> tuple[McpRuntime, AuthIdentity, dict[str, list[Event]]]:
+    """A self-hosted agent, marked `isolated` or not, its member's identity and the
+    journal its turns read; each turn leaves `outputs` in its session and adds the files
+    it carries to `files`, and waits while a given `gate` is clear."""
+    async with db_session_factory.begin() as db:
+        account = await make_account(db)
+        agent_uuid = derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=_MA_AGENT_ID)
+        await agent_backends.put_revision(
+            db,
+            tenant_id=account.tenant_id,
+            agent_id=agent_uuid,
+            local=1,
+            backend="selfhosted",
+            digest="d",
+            previous_local=None,
+            agent_name="helper",
+            preview_digest="d",
+        )
+    agent = ma_agent(
+        id=_MA_AGENT_ID,
+        tenant_id=account.tenant_id,
+        name="helper",
+        metadata={MA_METADATA_KEY_ISOLATED: "true"} if isolated else None,
+    )
+    channel = ChannelRef(tenant_id="t", platform="slack", channel_id="c")
+    config = BackendConfig.model_validate(
+        {"backend": "selfhosted", "profile": "selfhosted.loop", "model": "m"}
+    )
+    admission = Admission(
+        account_id=account.id,
+        agent=agent,
+        environment=ma_environment(),
+        config=ResolvedConfig(agent_name="helper", environment_name="default"),
+        backend_revision=ConfigRevision.create(channel, 1, resolve_default(config)),
+        backend_revision_origin="agent",
+    )
+
+    async def admit(deps: Any, **_: Any) -> Admission:
+        return admission
+
+    class Costs:
+        def turn_debit(self, totals: Any, *, markup: Any, show: Any) -> float:
+            return 3.0
+
+    async def drive(deps: Any, request: Any) -> TurnState:
+        await request.on_session("session-1")
+        if gate is not None:
+            await gate.wait()
+        if files is not None:
+            files.extend([await f.read() for f in request.files])
+        await request.on_outputs(outputs)
+        return TurnState()
+
+    journal: dict[str, list[Event]] = {}
+
+    async def read_events(db: Any, session_id: str, **_: Any) -> list[Event]:
+        return journal.get(session_id, [])
+
+    monkeypatch.setattr(chats, "admit", admit)
+    monkeypatch.setattr(chats, "LATE_TURN_COSTS", Costs())
+    monkeypatch.setattr(mux_state, "read_events", read_events)
+    monkeypatch.setattr(agent_chat, "_resolve_ma_agent", AsyncMock(return_value=agent))
+    router = MARouter()
+    router.add("GET", r"/v1/sessions", lambda _r, _m: list_response([]))
+    runtime = _runtime(build_fake_anthropic(router.dispatch), session_factory=db_session_factory)
+    deps = SimpleNamespace(
+        sessionmaker=db_session_factory, markup=Decimal(1), state_store=None, openai_project=None
+    )
+    object.__setattr__(runtime, "agent_chats", chats.AgentChats(cast(Any, deps), drive=drive))
+    auth = auth_identity(
+        account.id,
+        account.tenant_id,
+        role=Role.USER,
+        agent_id=agent_uuid,
+        platform="slack",
+        platform_user_id="ann",
+    )
+    return runtime, auth, journal
+
+
+async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+    gate.set()
+    runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch, gate=gate)
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    started = await _start_turn_impl(runtime, auth, "hi")
+    handle = started["handle"]
+    assert handle.startswith("chat_"), "an agent on another provider answers in a conversation"
+    await engine.wait()
+    text = [{"type": "text", "text": "hi"}]
+    journal["session-1"] = [
+        _journal_event(1, "user.message", {"input_id": "i1", "content": text}),
+        _journal_event(
+            2, "agent.message", {"item_id": "a", "content": [{**text[0], "text": "yo"}]}
+        ),
+        _journal_event(3, "usage.observed", {"observation_id": "r1", "revision": 1}),
+        _journal_event(4, "usage.observed", {"observation_id": "r1", "revision": 2}),
+        _journal_event(5, "usage.observed", {"observation_id": "r2", "revision": 1}),
+        _journal_event(6, "session.turn_ended", {"root_turn_id": "t", "outcome": "completed"}),
+    ]
+    info = await _get_session_impl(runtime, auth, handle)
+    assert (info.id, info.status) == (handle, "idle"), "the ended turn reads idle"
+    events = await _list_events_impl(runtime, auth, handle, None, None, "asc")
+    assert [e.type for e in events.items if e.type != "usage.observed"] == [
+        "user.message",
+        "agent.message",
+        "session.status_idle",
+    ], "the journal reads as a Claude transcript"
+    news = await _await_turn_impl(runtime, auth, handle, wait_seconds=0)
+    assert (news.status, news.messages) == ("idle", ("yo",)), "await returns the final answer"
+    listed = await _list_sessions_impl(runtime, auth)
+    assert [s.id for s in listed] == [handle], "the caller's conversation is listed"
+    turn = (started["turn_started_at"], started["turn_event_id"])
+    cost = await _get_turn_cost_impl(runtime, auth, handle, *turn)
+    assert cost == {"cost_usd": "3.000000", "event_count": 2}, "its cost and two model requests"
+    same = await _get_turn_cost_impl(runtime, auth, handle, turn[0], "turn_other")
+    assert same == cost, "the latest turn and its start read one record"
+    gate.clear()  # the second turn is still running while the ask gives up
+    with pytest.raises(ToolError, match="did not finish a reply within 0 seconds"):
+        await _ask_impl(runtime, auth, "more", handle=handle, timeout_seconds=0)
+    gate.set()
+    await engine.wait()
+    both = await _get_turn_cost_impl(runtime, auth, handle, *turn)
+    assert both["cost_usd"] == "6.000000", "an earlier turn sums the turns since, as on Claude"
+    cancelled = await _cancel_turn_impl(runtime, auth, handle)
+    assert cancelled["handle"] == handle, "a stop is accepted on the handle"
+    stranger = auth_identity(
+        uuid.uuid4(), auth.tenant_id, role=Role.USER, agent_id=auth.agent_id, platform="slack"
+    )
+    with pytest.raises(ToolError, match="conversation not found"):
+        await _get_session_impl(runtime, stranger, handle)
+    archived = await _archive_my_session_impl(runtime, auth, handle)
+    assert archived["archived"] == "true", "the conversation is archived"
+    with pytest.raises(ToolError, match="This conversation is archived."):
+        await _continue_turn_impl(runtime, auth, handle, "again")
+
+
+async def test_a_report_bundle_rides_into_a_conversation_on_the_agents_provider(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    carried: list[bytes] = []
+    runtime, auth, _ = await _chat_world(
+        db_session_factory, monkeypatch, files=carried, isolated=True
+    )
+    runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
+    engine = runtime.agent_chats
+    assert engine is not None and auth.agent_id is not None, "the world installs an engine"
+    now = dt.datetime.now(dt.UTC)
+    async with db_session_factory.begin() as db:
+        kept = [
+            await conversations.put_bundle(
+                db,
+                tenant_id=auth.tenant_id,
+                agent_id=str(auth.agent_id),
+                sha256="a" * 64,
+                content=content,
+                expires_at=now + dt.timedelta(days=days),
+            )
+            for content, days in ((b"\x1f\x8bkept", 1), (b"old", -1))
+        ]
+    handles = [
+        _mint_bundle(file_id=f"held_{row.id}", tenant_id=auth.tenant_id, agent_id=auth.agent_id)
+        for row in kept
+    ]
+    await _start_turn_impl(runtime, auth, "read it", handles[0])
+    await engine.wait()
+    assert carried == [b"\x1f\x8bkept"], "the bundle Daimon keeps rides into the conversation"
+    for handle, refusal in (
+        (handles[1], "bundle expired; re-upload"),
+        (
+            _mint_bundle(
+                file_id="file_bundle_001", tenant_id=auth.tenant_id, agent_id=auth.agent_id
+            ),
+            "bundle expired",
+        ),
+        (_mint_bundle(file_id=f"held_{kept[0].id}"), "bundle not found"),
+    ):
+        with pytest.raises(ToolError, match=refusal):
+            await _start_turn_impl(runtime, auth, "read it", handle)
+    assert carried == [b"\x1f\x8bkept"], "a refused handle starts nothing"
+
+
+async def test_a_kept_bundle_is_checked_without_loading_its_bytes(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch, isolated=True)
+    runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
+    assert auth.agent_id is not None, "a key's identity"
+    async with db_session_factory.begin() as db:
+        row = await conversations.put_bundle(
+            db,
+            tenant_id=auth.tenant_id,
+            agent_id=str(auth.agent_id),
+            sha256="a" * 64,
+            content=b"big",
+            expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(days=1),
+        )
+    monkeypatch.setattr(conversations, "get_bundle", AsyncMock(side_effect=AssertionError))
+    handle = _mint_bundle(
+        file_id=f"held_{row.id}", tenant_id=auth.tenant_id, agent_id=auth.agent_id
+    )
+    assert await agent_chat._held_bundle(runtime, auth, handle) == row.id  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outputs = SessionOutputs({"chart.png": png_bytes(40, 20), "notes.txt": b"x"})
+    runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch, outputs)
+    runtime.settings.artifacts = None
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    handle = (await _start_turn_impl(runtime, auth, "plot it"))["handle"]
+    await engine.wait()
+    text = [{"type": "text", "text": "plot it"}]
+    journal["session-1"] = [
+        _journal_event(1, "user.message", {"input_id": "i1", "content": text}),
+        _journal_event(
+            2, "agent.message", {"item_id": "a", "content": [{**text[0], "text": "here"}]}
+        ),
+        _journal_event(3, "session.turn_ended", {"root_turn_id": "t", "outcome": "completed"}),
+    ]
+    news = await _await_turn_impl(runtime, auth, handle, wait_seconds=0)
+    delivered = await _deliver_turn_charts_impl(runtime, auth, handle)
+    for name, result in (("await_turn", news), ("deliver_turn_charts", delivered)):
+        assert [block.mimeType for block in result.image_blocks] == ["image/png"], (
+            f"{name} carries the reply's chart as an image"
+        )
+    assert news.messages == ("here",), "the reply's text is unchanged without a chart store"
+
+
+async def test_a_caller_with_no_chat_account_runs_as_the_operator_as_on_claude(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, member, _ = await _chat_world(db_session_factory, monkeypatch)
+    admitted: list[dict[str, Any]] = []
+    fake_admit = chats.admit
+
+    async def spy(deps: Any, **kwargs: Any) -> Admission:
+        admitted.append(kwargs)
+        return await fake_admit(deps, **kwargs)
+
+    monkeypatch.setattr(chats, "admit", spy)
+    token = auth_identity(
+        member.account_id, member.tenant_id, role=Role.USER, agent_id=member.agent_id
+    )
+    handle = (await _start_turn_impl(runtime, token, "hi"))["handle"]
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    await engine.wait()
+    row = await engine.get(member.tenant_id, conversation_of(handle) or uuid.uuid4())
+    assert row is not None, "the conversation is kept"
+    assert (row.platform, row.external_user_id) == (OPERATOR_PLATFORM, OPERATOR)
+    assert row.billing_exempt == "mcp-internal-caller", "no person pays, as on Claude"
+    assert [(a["personless_account_id"], a["billing_exempt"]) for a in admitted] == [
+        (member.account_id, "mcp-internal-caller")
+    ], "admitted under its own account, with no person record"
+
+
+@pytest.mark.parametrize(
+    ("admin", "channel", "sealed", "own", "seen"),
+    [
+        pytest.param(True, "C1", False, False, True, id="admin-reads-a-channel-thread"),
+        pytest.param(False, "C1", False, False, False, id="member-does-not"),
+        pytest.param(True, "C1", True, False, False, id="sealed-channel-hidden"),
+        pytest.param(True, "dm:x", False, False, False, id="dm-fails-closed"),
+        pytest.param(True, "D1", False, True, False, id="admin-own-slack-dm-hidden"),
+        pytest.param(False, "dm:x", False, True, False, id="member-own-dm-hidden"),
+        pytest.param(False, "C1", False, True, True, id="own-channel-thread-is-read"),
+    ],
+)
+async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_session(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    admin: bool,
+    channel: str,
+    sealed: bool,
+    own: bool,
+    seen: bool,
+) -> None:
+    runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch)
+    if sealed:
+        async with db_session_factory.begin() as db:
+            await set_access_policy(
+                db, tenant_id=auth.tenant_id, policy=TenantAccessPolicy(sealed_channel_ids=("C1",))
+            )
+    at = dt.datetime(2026, 12, 18, tzinfo=dt.UTC)
+    thread = mux_state.AgentThread(
+        session_id="s9",
+        platform="slack",
+        channel_id=channel,
+        thread_id="T1",
+        account_id=str(auth.account_id if own else uuid.uuid4()),
+        created_at=at,
+        last_appended_at=at,
+        state="running",
+    )
+    # The bindings query itself is a core store read; here only who may read what.
+    monkeypatch.setattr(mux_state, "agent_threads", AsyncMock(return_value=[thread]))
+    subject = Subject(is_admin=admin, platform_user_id="ann")
+    with hub_session_access(subject, "read"):
+        listed = [s.id for s in await _list_sessions_impl(runtime, auth)]
+        if seen:
+            info = await _get_session_impl(runtime, auth, "thread_s9")
+            assert (info.id, info.status) == ("thread_s9", "running"), "as its journal stands"
+            journal["s9"] = [
+                _journal_event(1, "usage.observed", {"observation_id": "r1", "revision": 1})
+            ]
+            await _usage_row(db_session_factory, auth, "s9", "r1", "0.25")
+            cost = await _get_turn_cost_impl(runtime, auth, "thread_s9", at.isoformat(), "")
+            assert cost == {"cost_usd": "0.250000", "event_count": 1}, "as a Claude session's"
+        else:
+            with pytest.raises(ToolError):
+                await _get_session_impl(runtime, auth, "thread_s9")
+    assert ("thread_s9" in listed) == seen, f"listed {listed}"
+    with hub_session_access(subject, "continue"), pytest.raises(ToolError, match="not continued"):
+        await hub._verify_account_owns_session(runtime, auth, "thread_s9")  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_chat_starts_as_the_keys_agent_and_a_continue_runs_as_its_sender(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch)
+    admitted: list[dict[str, Any]] = []
+    fake_admit = chats.admit
+
+    async def spy(deps: Any, **kwargs: Any) -> Admission:
+        admitted.append(kwargs)
+        return await fake_admit(deps, **kwargs)
+
+    monkeypatch.setattr(chats, "admit", spy)
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    handle = (await _start_turn_impl(runtime, auth, "hi"))["handle"]
+    await engine.wait()
+    assert admitted[-1]["own_agent_id"] == _MA_AGENT_ID, "the key's agent, not a record by name"
+    other = replace(auth, platform="discord", platform_user_id="bo")
+    await _continue_turn_impl(runtime, other, handle, "again")
+    await engine.wait()
+    assert (admitted[-1]["platform"], admitted[-1]["external_user_id"]) == ("discord", "bo")
+
+
+@pytest.mark.parametrize("who", ["other-account", "other-agent", "other-team"])
+async def test_a_chat_handle_is_refused_to_every_stranger_on_every_call(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    who: str,
+) -> None:
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch)
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    handle = (await _start_turn_impl(runtime, auth, "hi"))["handle"]
+    await engine.wait()
+    stranger = {
+        "other-account": replace(auth, account_id=uuid.uuid4()),
+        "other-agent": replace(auth, agent_id=uuid.uuid4()),
+        "other-team": replace(auth, tenant_id=uuid.uuid4()),
+    }[who]
+    calls = [
+        _continue_turn_impl(runtime, stranger, handle, "hi"),
+        _cancel_turn_impl(runtime, stranger, handle),
+        _archive_my_session_impl(runtime, stranger, handle),
+        _list_events_impl(runtime, stranger, handle, None, None, "asc"),
+    ]
+    for call in calls:
+        with pytest.raises(ToolError, match="conversation not found"):
+            await call
+    row = await engine.get(auth.tenant_id, conversation_of(handle) or uuid.uuid4())
+    assert row is not None and row.archived_at is None, "nothing of it was touched"

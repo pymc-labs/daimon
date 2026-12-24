@@ -66,7 +66,7 @@ def _run(command: Callable[[CliRuntime, Console], Awaitable[None]]) -> None:
     console = Console(highlight=False)
 
     async def _with_runtime() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await command(rt, console)
 
     run_cli(_with_runtime(), console=console)
@@ -135,7 +135,7 @@ async def _external_changes(rt: CliRuntime, *, undo: bool) -> dict[str, tuple[Ag
     return external_agent_id_changes(
         rows,
         await list_tenants_by_platform(rt.sessionmaker),
-        rt.settings.mcp_identity.servers,
+        rt.settings.mcp_identity.ordinary_servers,
         undo=undo,
     )
 
@@ -380,7 +380,7 @@ def external_ids_command(
 async def _external_ids(
     rt: CliRuntime, console: Console, *, output: Path | None, undo: bool
 ) -> None:
-    if not rt.settings.mcp_identity.servers:
+    if not rt.settings.mcp_identity.ordinary_servers:
         console.print("No signed-identity server is configured; nothing to re-point.")
         return
     changes = await _external_changes(rt, undo=undo)

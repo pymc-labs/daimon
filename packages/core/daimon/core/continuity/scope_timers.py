@@ -23,9 +23,8 @@ from daimon.core.continuity.wakes import (
     WAKE_RETRY_DELAY,
     busy_retry_at,
     claim_wake,
-    is_transient_denial,
     release_wake,
-    report_wake_failed,
+    retry_admission_denial,
     settle_wake,
     start_wake,
 )
@@ -80,16 +79,9 @@ async def dispatch_scope_timer(
             with wake_turn(claim.owner):
                 await run_timer(row, render_timer_seed(row.requested_work or ""))
         except AnthropicDisabled:
+            # Anthropic stays off for this timer: settled, never offered again.
             log.warning("scope_timer.provider_guard_denied", row_id=str(row.id))
-            report_wake_failed(
-                sessionmaker,
-                row.tenant_id,
-                row.reason,
-                "provider_guard_denied",
-                thread_id=row.thread_id,
-            )
-            await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
-            return
+            skip_reason = "provider_guard_denied"
         except SessionBusyError as busy:
             # Nothing ran: the row goes back to pending with its claim refunded.
             retry_at = busy_retry_at(row, now=now(), not_before=busy.retry_after)
@@ -120,8 +112,7 @@ async def dispatch_scope_timer(
         except SessionPreparationFailed:
             skip_reason = "blocked_preparation_failed"
         except AdmissionDenied as exc:
-            if is_transient_denial(exc):
-                await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
+            if await retry_admission_denial(sessionmaker, claim, row, exc, now=now):
                 return
             skip_reason = f"admission_denied:{exc.reason}"
         except (DaimonError, anthropic_pkg.APIError, *dispatch_errors) as exc:

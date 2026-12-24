@@ -14,4 +14,6 @@ elif ! git cat-file -e "$base^{commit}" 2>/dev/null \
   echo "::notice::Cannot fetch the deployed commit $base; deploying everything."
   base=""
 fi
+# deploy.yml compares this with the commit the harness VM last took.
+[ -z "${GITHUB_OUTPUT:-}" ] || echo "base=$base" >> "$GITHUB_OUTPUT"
 exec python3 scripts/ci/plan.py deploy --base "$base"

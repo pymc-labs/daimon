@@ -69,7 +69,6 @@ SWEPT: dict[str, object] = {
     "PATCH /api/agents/{agent_id}/draft": {"base_version": 1, "config": "AGENT_DOC"},
     "DELETE /api/agents/{agent_id}/draft": None,
     "POST /api/agents/{agent_id}/apply": {},
-    "PUT /api/agents/{agent_id}/helpers": {"helpers": []},
     "POST /api/agents/{agent_id}/skills": {"files": {"SKILL.md": "x"}},
     "PUT /api/agents/{agent_id}/mcp/{key}/token": {"token": "secret"},
     "DELETE /api/agents/{agent_id}/mcp/{key}/token": None,
@@ -116,10 +115,6 @@ _MANAGED = (
     "a seeded agent's managed refusal comes before the seal; the same handler reaches the seal "
     "for the custom agent in the same sweep"
 )
-_CANVAS = (
-    "a custom agent's helpers change on its canvas (PATCH draft, swept), so this route is 422 "
-    "for it before any seal check; the seeded agent in the same sweep reaches the seal"
-)
 
 #: Routes that refuse an outside admin in their own words, with the reason. The key is the
 #: route and whether the agent is a seeded one (None: either). Each is still a 403 or a 422 that
@@ -146,11 +141,6 @@ OTHER_REFUSAL: dict[tuple[str, bool | None], tuple[int, str, str]] = {
         "is managed by defaults",
         _MANAGED,
     ),
-    ("PUT /api/agents/{agent_id}/helpers", False): (
-        422,
-        "Change this agent's helpers on its canvas, then apply.",
-        _CANVAS,
-    ),
 }
 
 _DM_ROUTING = (
@@ -169,6 +159,7 @@ _HOOK = (
 )
 
 #: Every other mutating route, with why it is not swept.
+_PAGE = "an artifact page, not a channel or an agent's settings"
 EXEMPT: dict[str, str] = {
     "POST /auth/logout": ("signs the caller out"),
     "POST /auth/{provider_id}/connect": ("links the caller's own sign-in"),
@@ -279,6 +270,27 @@ EXEMPT: dict[str, str] = {
     "POST /api/routines/{routine_id}/pause": ("as POST /api/routines"),
     "POST /api/routines/{routine_id}/resume": ("as POST /api/routines"),
     "POST /api/routines/{routine_id}/run": ("as POST /api/routines"),
+    "POST /api/evals/suites": ("eval data of the workspace: no channel and no agent"),
+    "PATCH /api/evals/suites/{suite_id}": ("as POST /api/evals/suites"),
+    "PUT /api/evals/suites/{suite_id}/shares": ("as POST /api/evals/suites"),
+    "PUT /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": (
+        "as POST /api/evals/suites"
+    ),
+    "DELETE /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": (
+        "as POST /api/evals/suites"
+    ),
+    "PUT /api/evals/suites/{suite_id}/cases/{case_id}": ("as POST /api/evals/suites"),
+    "POST /api/evals/cases/validate": ("checks a case and stores nothing"),
+    "POST /api/evals/arms": ("as POST /api/evals/suites"),
+    "POST /api/evals/queues": ("as POST /api/evals/suites"),
+    "POST /api/evals/scores": ("as POST /api/evals/suites"),
+    "POST /api/evals/comments": ("as POST /api/evals/suites"),
+    "POST /api/evals/runs/{run_id}/judge": ("as POST /api/evals/suites"),
+    "POST /api/evals/runs/estimate": ("costs a run and stores nothing"),
+    "POST /api/evals/runs": ("as POST /api/evals/suites"),
+    "POST /api/evals/runs/{run_id}/cancel": ("as POST /api/evals/suites"),
+    "POST /api/evals/bundles/export": ("as POST /api/evals/suites"),
+    "POST /api/evals/bundles/import": ("as POST /api/evals/suites"),
     "POST /api/credits/allowances": ("workspace level: no channel and no agent (credit)"),
     "PATCH /api/credits/allowances/{allowance_id}": (
         "workspace level: no channel and no agent (credit)"
@@ -349,6 +361,21 @@ EXEMPT: dict[str, str] = {
     "PATCH /{path:path}": "the app's page fallback: it serves the page and changes nothing",
     "POST /{path:path}": "the app's page fallback: it serves the page and changes nothing",
     "PUT /{path:path}": "the app's page fallback: it serves the page and changes nothing",
+    "DELETE /api/artifacts/{artifact_id}": _PAGE,
+    "DELETE /api/artifacts/{artifact_id}/data/{collection}/{doc_id}": _PAGE,
+    "PATCH /api/artifacts/{artifact_id}": _PAGE,
+    "PUT /api/artifacts/{artifact_id}/data/{collection}/{doc_id}": _PAGE,
+    "POST /api/artifacts/{artifact_id}/link": _PAGE,
+    "POST /api/artifacts/{artifact_id}/transfer": _PAGE,
+    "POST /api/artifacts/{artifact_id}/versions/{version}/restore": _PAGE,
+    "POST /api/artifacts/{artifact_id}/people": _PAGE,
+    "POST /api/artifacts/{artifact_id}/watches/{watch_id}": _PAGE,
+    "DELETE /api/artifacts/{artifact_id}/watches/{watch_id}": _PAGE,
+    "PUT /api/artifacts/{artifact_id}/versions/{version}/thumbnail": _PAGE,
+    "DELETE /api/artifacts/{artifact_id}/consent": _PAGE,
+    "POST /a/{public_id}/_api/consent": _PAGE,
+    "POST /a/{public_id}/_api/ask": _PAGE,
+    "POST /a/{public_id}/_api/{method}": _PAGE,
 }
 
 FILL = {

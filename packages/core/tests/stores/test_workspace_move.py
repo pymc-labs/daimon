@@ -7,23 +7,28 @@ each is rewritten, that nothing mapped is left, and that undo restores them.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import uuid
 
 import pytest
+from daimon.core._models import WriteProof
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.stores.workspace_move import (
     find_mapped_ids,
     id_map_from_rows,
     list_map,
+    matches_workspace_move,
     rewrite_stored_ids,
     upsert_map_entry,
 )
 from daimon.core.workspace_move import IdMap, WorkspaceMoveError
-from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy import text
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from sqlalchemy import insert, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..factories.write_proofs import proof_evidence, proof_values
 
 OLD_AGENT = "agent_016MzruaN19jjMqbk8DbNz9H"
 NEW_AGENT = "agent_01NEWzruaN19jjMqbk8DbNz9"
@@ -308,6 +313,54 @@ async def test_derived_agent_uuids_move_with_the_agent(db_session: AsyncSession)
         "a row keyed by the derived agent UUID follows the agent to its new ID"
     )
     assert await find_mapped_ids(db_session, id_map) == {}, "no old derived UUID is left"
+
+
+async def test_workspace_move_keeps_original_signed_approval(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    principal = await make_platform_principal(
+        db_session, tenant=tenant, platform="discord", external_id="requester"
+    )
+    table = WriteProof.__table__
+    proof = proof_values(tenant.id, principal.account_id, principal.id) | {
+        "agent_id": derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=OLD_AGENT),
+        "arguments": json.dumps({"agent": OLD_AGENT}, separators=(",", ":")),
+        "evidence": proof_evidence(principal.id, provider_session=f"provider-{OLD_AGENT}"),
+    }
+    await db_session.execute(insert(table).values(proof))
+    id_map = id_map_from_rows(
+        [WorkspaceMoveMapRow(kind="agent", old_id=OLD_AGENT, new_id=NEW_AGENT, source_version="1")],
+        tenant_ids=[tenant.id],
+    )
+    await rewrite_stored_ids(db_session, id_map)
+    assert await find_mapped_ids(db_session, id_map) == {}
+    assert (await db_session.execute(select(table))).mappings().one() == proof
+
+
+async def test_workspace_move_requires_one_exact_copy_after_issue(db_session: AsyncSession) -> None:
+    tenant = uuid.uuid4()
+    move = WorkspaceMoveMapRow(kind="agent", old_id=OLD_AGENT, new_id=NEW_AGENT, source_version="1")
+    await upsert_map_entry(db_session, move)
+    old = str(derive_agent_uuid(tenant_id=tenant, ma_agent_id=OLD_AGENT))
+    new = str(derive_agent_uuid(tenant_id=tenant, ma_agent_id=NEW_AGENT))
+    copied = (
+        await db_session.execute(text("SELECT copied_at FROM workspace_move_map"))
+    ).scalar_one()
+
+    async def matches(
+        signed: str = old, current: str = new, issued: dt.datetime = copied - dt.timedelta(days=1)
+    ) -> bool:
+        return await matches_workspace_move(
+            db_session, tenant_id=tenant, signed_id=signed, current_id=current, issued_at=issued
+        )
+
+    assert await matches()
+    assert not await matches(issued=copied)
+    assert not await matches(
+        signed=str(derive_agent_uuid(tenant_id=uuid.uuid4(), ma_agent_id=OLD_AGENT))
+    )
+    assert not await matches(current=str(uuid.uuid4()))
+    await upsert_map_entry(db_session, move.model_copy(update={"old_id": "agent_01" + "C" * 22}))
+    assert not await matches(), "two sources name this destination"
 
 
 async def test_rewrite_refuses_when_a_workflow_spec_names_a_moved_resource(

@@ -11,16 +11,20 @@ import click
 import typer
 from daimon.adapters.cli.commands.admins import admins_app
 from daimon.adapters.cli.commands.agents import agents_app
+from daimon.adapters.cli.commands.artifacts import artifacts_app
 from daimon.adapters.cli.commands.audit import audit_app
 from daimon.adapters.cli.commands.backup import backup_app
 from daimon.adapters.cli.commands.channels import channels_app
+from daimon.adapters.cli.commands.company_data import company_data_app
 from daimon.adapters.cli.commands.config import config_app
 from daimon.adapters.cli.commands.context_provider import context_provider_app
 from daimon.adapters.cli.commands.crypto import crypto_app
+from daimon.adapters.cli.commands.cutover import cutover_app
 from daimon.adapters.cli.commands.defaults import defaults_app
 from daimon.adapters.cli.commands.deployment import deployment_app
 from daimon.adapters.cli.commands.dm import dm_app
 from daimon.adapters.cli.commands.environments import environments_app
+from daimon.adapters.cli.commands.evals import evals_app
 from daimon.adapters.cli.commands.features import features_app
 from daimon.adapters.cli.commands.github import github_app
 from daimon.adapters.cli.commands.help import help_app
@@ -37,6 +41,7 @@ from daimon.adapters.cli.commands.selfhosted import selfhosted_app
 from daimon.adapters.cli.commands.sessions import sessions_app
 from daimon.adapters.cli.commands.skills import skills_app
 from daimon.adapters.cli.commands.smoke import smoke_command
+from daimon.adapters.cli.commands.spaces import spaces_app
 from daimon.adapters.cli.commands.support import support_app
 from daimon.adapters.cli.commands.tags import tags_app
 from daimon.adapters.cli.commands.tenants import tenants_app
@@ -55,11 +60,14 @@ app.add_typer(agents_app, name="agents")
 app.add_typer(admins_app, name="admins")
 app.add_typer(backup_app, name="backup")
 app.add_typer(channels_app, name="channels")
+app.add_typer(company_data_app, name="company-data")
 app.add_typer(deployment_app, name="deployment")
 app.add_typer(environments_app, name="environments")
+app.add_typer(evals_app, name="evals")
 app.add_typer(tenants_app, name="tenants")
 app.add_typer(usage_app, name="usage")
 app.add_typer(audit_app, name="audit")
+app.add_typer(artifacts_app, name="artifacts")
 app.add_typer(issues_app, name="issues")
 app.add_typer(monitoring_app, name="monitoring")
 app.add_typer(sessions_app, name="sessions")
@@ -85,6 +93,9 @@ app.add_typer(tags_app, name="tags")
 app.add_typer(features_app, name="features")
 app.add_typer(dm_app, name="dm")
 app.add_typer(support_app, name="support")
+# Filled by their own modules, hidden until they have commands.
+app.add_typer(spaces_app, name="spaces")
+app.add_typer(cutover_app, name="cutover")
 app.command("run")(run_command)
 app.command("smoke")(smoke_command)
 

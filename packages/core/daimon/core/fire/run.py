@@ -10,16 +10,18 @@ import asyncio
 import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.authz import (
     build_agent_ref,
 )
 from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
+from daimon.core.call_place import of_routine
 from daimon.core.channel_audience import requester_standing
 from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
@@ -40,7 +42,7 @@ from daimon.core.fire.admit import (
     ran_agent_refusal,
 )
 from daimon.core.fire.failure import record_fire_error, report_failure
-from daimon.core.fire.store import FireGuardStore, FireResult, FireStatus, FireStore
+from daimon.core.fire.store import Fence, FireGuardStore, FireResult, FireStatus, FireStore
 from daimon.core.fire.subject import Subject
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import run_turn
@@ -97,6 +99,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
+type UnconfirmedWrite = Literal["failure", TerminationReason.INTERRUPTED] | None
+
 
 @dataclass(frozen=True)
 class Dispatch:
@@ -115,15 +119,15 @@ async def fire(
     dispatch: Dispatch,
     *,
     intake_bound: bool,
-    settle: Callable[[FireStatus], Awaitable[None]] | None = None,
+    settle: Callable[[FireStatus, UnconfirmedWrite], Awaitable[None]] | None = None,
 ) -> FireStatus:
     """Run `turn` under the feature gates, the execution grant and the dispatch bound.
 
     It reads the `routines` feature first; `intake_bound` (bound as lead intake) reads
-    `lead_intake` too. A failure is recorded through `store`; `settle` runs
-    last, with the status, even when the fire is cancelled. A cancel before the turn
-    bound a session ends `unstarted`, whose slot goes back; after, it is an `INTERRUPTED`
-    failure and never runs again.
+    `lead_intake` too. A failure is recorded through `store`. Settlement runs
+    last with the status and the kind of write that needs recovery.
+    A cancel before the turn bound a session ends `unstarted`, whose slot goes
+    back. Once bound, shutdown preserves any saved outcome and never resends input.
     """
     sm = dispatch.sm
     timeout_s = dispatch.timeout_s
@@ -135,6 +139,17 @@ async def fire(
     started = loop.time()
     outcome: FireStatus = "ok"
     skip_reason: str | None = None
+    unconfirmed: UnconfirmedWrite = None
+
+    async def record(
+        msg: str, why: TerminationReason | None, *, error_class: str | None = None
+    ) -> UnconfirmedWrite:
+        recorded = await record_fire_error(sm, subject, store, msg, why, error_class=error_class)
+        # An unreadable gate returns its slot instead of settling a failed occurrence.
+        if recorded is False and not unreadable:
+            return "failure"
+        return None
+
     try:
         async with dispatch.semaphore:
             try:
@@ -152,7 +167,7 @@ async def fire(
                     unreadable = routines is None
                     reason = "feature_read_failed" if unreadable else "routines_turned_off"
                     outcome, skip_reason = "skipped", reason
-                    await record_fire_error(sm, subject, store, reason, None)
+                    unconfirmed = await record(reason, None)
                     return "unreadable" if unreadable else outcome
                 if intake_bound:
                     intake = await place_feature_or_none(sm, None, place, "lead_intake")
@@ -160,7 +175,7 @@ async def fire(
                         unreadable = intake is None
                         reason = "feature_read_failed" if unreadable else "lead_intake_turned_off"
                         outcome, skip_reason = "skipped", reason
-                        await record_fire_error(sm, subject, store, reason, None)
+                        unconfirmed = await record(reason, None)
                         return "unreadable" if unreadable else outcome
                 with observation.activate():
                     async with store.execution(timeout_s):
@@ -172,16 +187,13 @@ async def fire(
                 # sibling tasks continue and the result is still recorded.
                 dispatch.capture(err)
                 timeout = f"timeout: exceeded {timeout_s}s"
-                await record_fire_error(sm, subject, store, timeout, TerminationReason.CEILING)
+                unconfirmed = await record(timeout, TerminationReason.CEILING)
             except Exception as err:
                 outcome = "failed"
                 reason = termination_reason(err)
                 observation.finish(error=err, reason=reason)
                 dispatch.capture(err)
-                await record_fire_error(
-                    sm,
-                    subject,
-                    store,
+                unconfirmed = await record(
                     "execution_failed"
                     if subject.destination_kind == "dm"
                     else f"{type(err).__name__}: {err}"[:500],
@@ -207,9 +219,12 @@ async def fire(
             # Its agent may have acted, so it never runs again: a failure its owner hears of,
             # and its room does not (`routine_delivery.NO_ROOM_NOTICE`).
             outcome = "failed"
-            await record_fire_error(
+            unconfirmed = TerminationReason.INTERRUPTED
+            recorded = await record_fire_error(
                 sm, subject, store, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED
             )
+            if recorded is not False:
+                unconfirmed = None
         raise
     finally:
         observation.finish(reason=TerminationReason.UNKNOWN, fallback=True)
@@ -223,7 +238,7 @@ async def fire(
             duration_ms=int((loop.time() - started) * 1000),
         )
         if settle is not None:
-            await settle("unreadable" if unreadable else outcome)
+            await settle("unreadable" if unreadable else outcome, unconfirmed)
     return outcome
 
 
@@ -330,23 +345,40 @@ async def _has_daimon_tools(deps: FireDeps, subject: Subject, agent_id: str | No
     return not is_isolated(agent)
 
 
-def _dm_routine_relay(
+async def _dm_routine_relay(
     deps: FireDeps, subject: Subject, owner: str
 ) -> tuple[DmRoutineRelay | None, Callable[[], Awaitable[str]] | None]:
-    """What this fire binds into its turn's relay credential, and how to open the owner's
-    DM, when a server signs DM routines: the routine, its owner, this fire's execution and
-    its revision now. (None, None) otherwise: today's turn."""
+    """Bind the owner and execution when this fire can use a signed server."""
+    from daimon.core.db_transient import is_database_io_failure
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import routine_read_receivers
+    from daimon.core.stores.tenants import get_tenant
+
     execution = current_intake_execution.get()
     discord = deps.settings.discord
     held = execution is not None and execution[0] == subject.id
-    if (
-        not deps.settings.mcp_identity.names_dm_routine
-        or discord is None
-        or execution is None
-        or not held
-        or subject.revision is None
-    ):
+    if discord is None or execution is None or not held or subject.revision is None:
         return None, None
+    settings = deps.settings
+    if not settings.mcp_identity.needs_signing_key:
+        candidates = routine_read_receivers(
+            settings, eligible_door_registrations(settings), subject.agent_name
+        )
+        if not candidates:
+            return None, None
+        try:
+            async with deps.sm() as session:
+                tenant = await get_tenant(session, subject.tenant_id)
+        except Exception as error:
+            if not is_database_io_failure(error):
+                raise
+            log.warning("routine.receiver_workspace_unavailable")
+            return None, None
+        if tenant is None or not any(
+            door.workspaces and f"discord:{tenant.external_id}" in door.workspaces
+            for _, door in candidates
+        ):
+            return None, None
     relay = DmRoutineRelay(
         routine_id=subject.id,
         owner=owner,
@@ -454,7 +486,7 @@ async def _fire_dm(
                 is_dm=True,
                 resolver=turn_deps.membership_resolver,
             )
-        relay, open_dm = _dm_routine_relay(deps, subject, owner_user_id)
+        relay, open_dm = await _dm_routine_relay(deps, subject, owner_user_id)
         reply = await deps.run_dm_routine(
             turn_deps,
             requester_org=standing,
@@ -477,13 +509,7 @@ async def _fire_dm(
             tenant_id=str(subject.tenant_id),
             reason=error.reason,
         )
-        async with sm() as s, s.begin():
-            await store.refuse(
-                s,
-                error.reason,
-                error=refusal_text(error) if isinstance(error, AdmissionDenied) else None,
-                fence="destination",
-            )
+        await _refuse_turn(sm, store, error, fence="destination")
         return
     run_text = split_run_text(reply.text)
     payload = (
@@ -524,6 +550,23 @@ async def _record_refusal(
             )
     if lapsed_on is not None:
         await _tell_lapsed_owner(deps, subject, store, lapsed_on)
+
+
+async def _refuse_turn(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    store: FireStore,
+    error: AdmissionDenied | DirectMessageAccessRevoked,
+    *,
+    fence: Fence = "claim",
+) -> None:
+    async with sessionmaker.begin() as session:
+        await store.refuse(
+            session,
+            error.reason,
+            error=refusal_text(error) if isinstance(error, AdmissionDenied) else None,
+            tell=error.reason != "membership_unavailable",
+            fence=fence,
+        )
 
 
 async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
@@ -596,10 +639,20 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         daimon_tag=agent_tag,
         cached_id=subject.agent_id,
         apply_callable=lambda: deps.reconcile_tenant_defaults(
-            client, sm, settings.defaults_root, tenant_id=subject.tenant_id, public_url=_public_url
+            client,
+            sm,
+            settings.defaults_root,
+            tenant_id=subject.tenant_id,
+            public_url=_public_url,
+            door_names=settings.mcp_identity.door_names,
         ),
         cache=deps.resolver_cache,
+        records=sm,
     )
+    # Only Anthropic's own agents run here; a place on another provider fired natively above.
+    if (text := claude_cannot_run(resolved_agent_id, agent_tag)) is not None:
+        await _record_refusal(deps, subject, store, Refused("backend_unsupported", error=text))
+        return
     async with sm() as scope_s:
         scoped = await resolve(
             scope_s,
@@ -615,9 +668,16 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         daimon_tag=scoped.environment_name or "default",
         cached_id=None,
         apply_callable=lambda: deps.reconcile_tenant_defaults(
-            client, sm, settings.defaults_root, tenant_id=subject.tenant_id, public_url=_public_url
+            client,
+            sm,
+            settings.defaults_root,
+            tenant_id=subject.tenant_id,
+            public_url=_public_url,
+            door_names=settings.mcp_identity.door_names,
         ),
         cache=deps.resolver_cache,
+        records=sm,
+        agent_id=resolved_agent_id,
     )
     # The pin and channel isolation are checked again on the agent that
     # will actually run, by every name a pin can be keyed by, after
@@ -683,47 +743,56 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
     # Passed only when held, so an ordinary fire's call stays what it was.
     held_fire: dict[str, Any] = {} if fire_hold is None else {"hold": fire_hold}
 
-    result = await deps.run_turn(
-        anthropic=client,
-        agent_id=resolved_agent_id,
-        environment_id=resolved_env_id,
-        trigger_message=trigger_message,
-        on_state=final_state.append,
-        on_session=output_sessions.append,
-        mcp_settings=settings.mcp,
-        repo_memory=get_repo_memory_settings(settings),
-        account_id=account_id,
-        usage_record_factory=usage_record_factory,
-        tenant_id=subject.tenant_id,
-        agent_uuid=agent_uuid,
-        session_factory=sm,
-        fernet=fernet,
-        github_fallback_pat=github_fallback_pat,
-        github_app_id=github_app_id,
-        github_app_private_key=github_app_private_key,
-        agent_github_app=settings.github_app,
-        github_mcp_router=settings.github.mcp_router,
-        tool_safety=settings.tool_safety,
-        budget_channel_id=subject.channel_id,
-        # Stamped like a turn in the destination, so an isolated or sealed
-        # channel's routine transcript reads only from inside it.
-        origin_place=verdict.origin_place,
-        # Built-in sandbox tools only under an admin's opt-in for the routine or
-        # its agent, and only while the run matches what that opt-in pinned.
-        sandbox=await store.sandbox(settings, platform=platform),
-        # The owner's personal memory, read-only, only for a routine whose
-        # result goes to nobody else; decided again from the facts each fire.
-        personal_memory=mounts_personal_memory(subject),
-        feature_settings=settings,
-        platform=platform,
-        runs_as_user=subject.created_by_user_id,
-        membership_resolver=deps.membership_resolver,
-        routine_id=subject.id,
-        # Where this run posts, fixed now: a later edit moves no claim its relay calls
-        # sign (`daimon.core.mcp_identity.routine_destination_key`).
-        routine_destination=routine_destination_key(subject),
-        **held_fire,
-    )
+    try:
+        result = await deps.run_turn(
+            anthropic=client,
+            agent_id=resolved_agent_id,
+            environment_id=resolved_env_id,
+            trigger_message=trigger_message,
+            on_state=final_state.append,
+            on_session=output_sessions.append,
+            mcp_settings=settings.mcp,
+            repo_memory=get_repo_memory_settings(settings),
+            account_id=account_id,
+            usage_record_factory=usage_record_factory,
+            tenant_id=subject.tenant_id,
+            agent_uuid=agent_uuid,
+            session_factory=sm,
+            fernet=fernet,
+            github_fallback_pat=github_fallback_pat,
+            github_app_id=github_app_id,
+            github_app_private_key=github_app_private_key,
+            agent_github_app=settings.github_app,
+            github_mcp_router=settings.github.mcp_router,
+            tool_safety=settings.tool_safety,
+            budget_channel_id=subject.channel_id,
+            # Stamped like a turn in the destination, so an isolated or sealed
+            # channel's routine transcript reads only from inside it.
+            origin_place=verdict.origin_place,
+            # Built-in sandbox tools only under an admin's opt-in for the routine or
+            # its agent, and only while the run matches what that opt-in pinned.
+            sandbox=await store.sandbox(settings, platform=platform),
+            # The owner's personal memory, read-only, only for a routine whose
+            # result goes to nobody else; decided again from the facts each fire.
+            personal_memory=mounts_personal_memory(subject),
+            feature_settings=settings,
+            platform=platform,
+            runs_as_user=subject.created_by_user_id,
+            membership_resolver=deps.membership_resolver,
+            routine_id=subject.id,
+            # Where this run posts, fixed now: a later edit moves no claim its relay calls
+            # sign (`daimon.core.mcp_identity.routine_destination_key`).
+            routine_destination=routine_destination_key(subject),
+            room_routine=(
+                of_routine(subject, platform=platform, owner=None)
+                if platform == "discord" and subject.destination_kind in ("channel", "thread")
+                else None
+            ),
+            **held_fire,
+        )
+    except AdmissionDenied as error:
+        await _refuse_turn(sm, store, error)
+        return
 
     await _record_run(
         sm,
@@ -863,8 +932,7 @@ async def _fire_native(
             tenant_id=str(subject.tenant_id),
             reason=error.reason,
         )
-        async with sm() as s, s.begin():
-            await store.refuse(s, error.reason, error=refusal_text(error))
+        await _refuse_turn(sm, store, error)
         return
     ran = admission.agent
     if checks_ran_agent(admitted) and (
@@ -904,9 +972,7 @@ async def _fire_native(
             prompt=prompt,
         )
     except AdmissionDenied as error:
-        # An unattended rule refused the turn before its first message.
-        async with sm() as s, s.begin():
-            await store.refuse(s, error.reason, error=refusal_text(error))
+        await _refuse_turn(sm, store, error)
         return
 
     async def files(text: str) -> str:

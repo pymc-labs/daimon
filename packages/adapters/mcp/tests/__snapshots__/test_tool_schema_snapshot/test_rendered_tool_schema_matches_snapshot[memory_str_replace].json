@@ -1,6 +1,6 @@
 {
   "description": [
-    "Replace the one occurrence of `old_str` in a memory file with `new_str`."
+    "Replace the one occurrence of `old_str` with `new_str` in a writable memory file."
   ],
   "parameters": {
     "additionalProperties": false,

@@ -98,7 +98,9 @@ async def listed_agents(runtime: WebRuntime, tenant_id: uuid.UUID) -> list[BetaM
     """The workspace's agents, through the same cache the chat reads."""
     if runtime.turns is None:
         return []
-    return await runtime.agents.agents(runtime.turns.deps.anthropic, tenant_id)
+    return await runtime.agents.agents(
+        runtime.turns.deps.anthropic, tenant_id, records=runtime.sessionmaker
+    )
 
 
 async def person_ids_by_account(db: AsyncSession, tenant_id: uuid.UUID) -> dict[uuid.UUID, str]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -229,6 +230,27 @@ def _compressed_waits() -> Iterator[None]:
             task.cancel()
 
 
+async def _end_leftover_work(started_before: set[asyncio.Task[Any]]) -> list[str]:
+    """Cancel the tasks a test left running, and name them.
+
+    Tests share one event loop. A task that outlives its world runs inside the next test,
+    or between two tests, where the network is the real one."""
+    names: set[str] = set()
+    while True:  # a cancelled task's callback may start another
+        await asyncio.sleep(0)
+        left = [
+            task
+            for task in asyncio.all_tasks() - started_before
+            if task is not asyncio.current_task() and not task.done()
+        ]
+        if not left:
+            return sorted(names)
+        names.update(task.get_name() for task in left)
+        for task in left:
+            task.cancel()
+        await asyncio.gather(*left, return_exceptions=True)
+
+
 @asynccontextmanager
 async def world(
     sessions: async_sessionmaker[AsyncSession],
@@ -257,13 +279,18 @@ async def world(
     saved = {env: os.environ.pop(env, None) for env in envs.values()}
     os.environ.update({env: "sim" for p, env in envs.items() if p in keyed})
     sim = World(settings, sessions, script, network, api, openai, gemini)
+    started_before = asyncio.all_tasks()
     try:
         with network.installed(), _compressed_waits():
             sim.start()
             try:
                 yield sim
             finally:
-                await sim.stop()
+                try:
+                    await sim.stop()
+                finally:
+                    left = await _end_leftover_work(started_before)
+            assert not left, f"the test left work running after its world: {left}"
     finally:
         for key, value in saved.items():
             if value is None:

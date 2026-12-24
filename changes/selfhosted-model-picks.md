@@ -1,0 +1,5 @@
+- **Pick any model your self-hosted harness offers.** Model lists in chat, the
+  web app and MCP show the team's self-hosted models, and an agent, a
+  conversation or a channel pin can pick one without an operator grant; with no
+  model named, the setup's default is used. A team set up with `daimon
+  selfhosted init` has self-hosted models on by default.

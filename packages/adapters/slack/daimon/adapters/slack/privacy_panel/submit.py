@@ -14,8 +14,9 @@ Two responsibilities:
    updates the open modal to the post-delete status view.
 
 Port of packages/adapters/discord/daimon/adapters/discord/privacy_panel/modal.py:50-98.
-Slack-specific: response_action lives in SocketModeResponse.payload,
-not an HTTP body. Catch site covers (DaimonError | anthropic.APIError | SlackApiError).
+Slack's response_action travels in SocketModeResponse.payload. Each completed
+background decision attempts one private view replacement. Delivery failure
+never starts another purge.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from typing import Any
 
 import anthropic
 import structlog
+from daimon.adapters.slack.click_replies import update_modal
 from daimon.adapters.slack.privacy_panel.read import resolve_privacy_account
 from daimon.adapters.slack.privacy_panel.views import (
     build_delete_failed_view,
@@ -36,8 +38,16 @@ from daimon.adapters.slack.privacy_panel.views import (
 )
 from daimon.adapters.slack.runtime import SlackRuntime, resolve_bot_display_name
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.errors import DaimonError
-from daimon.core.purge import AccountPurgeFailed, purge_account
+from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.privacy import DELETION_RESULT_UNAVAILABLE, PrivacyReadFailed, privacy_read
+from daimon.core.purge import (
+    AccountPurgeFailed,
+    AccountPurgeUncertain,
+    ChatConfirmation,
+    ErasureRecordingFailed,
+    StalePurgeConfirmation,
+    purge_account,
+)
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -161,10 +171,9 @@ async def run_purge_and_update(
 ) -> None:
     """Purge the account and update the modal to the post-delete status view.
 
-    Runs AFTER the Socket Mode ack (response_action=update / "Deleting…") so the
-    ~3s deadline is not at risk. Catches DaimonError | anthropic.APIError |
-    SlackApiError at the listener boundary. The operator log is COUNTS ONLY —
-    no platform_user_id, user_name, or guild_id.
+    Runs after the Socket Mode acknowledgement has shown "Deleting…".
+    Each completed decision attempts one private view replacement. Delivery
+    failure never starts another purge. The completion log carries counts.
 
     Ownership guard: `account_id` arrived via the modal's private_metadata; before
     running an irreversible purge we RE-RESOLVE the account from the authenticated
@@ -173,79 +182,69 @@ async def run_purge_and_update(
     the submitter's identity, not to a client-supplied metadata blob.
     """
     if not runtime.settings.privacy.delete_enabled:
-        await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
+        if not await update_modal(
+            web_client,
             view_id=view_id,
             view=build_delete_paused_view(),
-        )
+        ):
+            log.warning("privacy.purge.outcome_not_shown", phase="pause")
         return
+
+    stale = "Could not verify your account — nothing was deleted. Please re-open `/privacy`."
     try:
-        async with runtime.sessionmaker() as s:
-            resolved = await resolve_privacy_account(
-                s, tenant_id=tenant_id, platform_user_id=platform_user_id
-            )
+        with privacy_read():
+            async with runtime.sessionmaker() as s:
+                resolved = await resolve_privacy_account(
+                    s, tenant_id=tenant_id, platform_user_id=platform_user_id
+                )
         if resolved != account_id:
-            log.warning(
-                "privacy.purge.account_mismatch",
-                requested_account_id=str(account_id),
-                resolved_account_id=str(resolved) if resolved is not None else None,
+            view = build_delete_failed_view(UserFacingError(stale))
+        else:
+            result = await purge_account(
+                sm=runtime.sessionmaker,
+                account_id=account_id,
+                doors=runtime.settings.mcp_identity.doors,
+                confirmation=ChatConfirmation(tenant_id, "slack", platform_user_id),
+                anthropic=runtime.anthropic,
+                legacy_anthropic=runtime.turn_deps.legacy_anthropic,
+                openai_project=runtime.turn_deps.openai_project,
             )
-            await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
-                view_id=view_id,
-                view={
-                    "type": "modal",
-                    "title": {"type": "plain_text", "text": "Privacy"},
-                    "close": {"type": "plain_text", "text": "Close"},
-                    "blocks": [
-                        {
-                            "type": "section",
-                            "text": {
-                                "type": "mrkdwn",
-                                "text": (
-                                    "Could not verify your account — nothing was "
-                                    "deleted. Please re-open `/privacy`."
-                                ),
-                            },
-                        }
-                    ],
-                },
+            log.info(
+                "privacy.delete.completed",
+                account_id=str(account_id),
+                principals=result.db.cli_principals + result.db.platform_principals,
+                routines=result.db.routines,
+                links=result.db.principal_links,
+                user_skills=result.db.user_skills,
+                sessions_deleted=result.sessions.deleted,
+                sessions_failed=result.sessions.failed,
             )
-            return
-        result = await purge_account(
-            sm=runtime.sessionmaker,
-            account_id=account_id,
-            anthropic=runtime.anthropic,
-            legacy_anthropic=runtime.turn_deps.legacy_anthropic,
-            openai_project=runtime.turn_deps.openai_project,
-        )
-        # COUNTS-ONLY operator log — no PII fields.
-        log.info(
-            "privacy.delete.completed",
-            account_id=str(account_id),
-            principals=result.db.cli_principals + result.db.platform_principals,
-            routines=result.db.routines,
-            links=result.db.principal_links,
-            user_skills=result.db.user_skills,
-            sessions_deleted=result.sessions.deleted,
-            sessions_failed=result.sessions.failed,
-        )
-        await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
-            view_id=view_id,
-            view=build_post_delete_view(
+            view = build_post_delete_view(
                 result, display_name=resolve_bot_display_name(runtime.settings)
-            ),
-        )
+            )
+    except StalePurgeConfirmation:
+        view = build_delete_failed_view(UserFacingError(stale))
+    except (
+        PrivacyReadFailed,
+        AccountPurgeFailed,
+        ErasureRecordingFailed,
+        AccountPurgeUncertain,
+    ) as exc:
+        view = build_delete_failed_view(exc)
     except (DaimonError, anthropic.APIError, SlackApiError) as exc:
         log.error(
             "privacy.purge.failed",
-            account_id=str(account_id),
             exc_info=exc,
             causes=backend_refusal_causes(exc),
         )
-        if isinstance(exc, AccountPurgeFailed):
-            # The purge rolled back whole: say so, instead of leaving "Deleting…" up.
-            try:
-                await web_client.views_update(  # pyright: ignore[reportUnknownMemberType]
-                    view_id=view_id, view=build_delete_failed_view(str(exc))
-                )
-            except SlackApiError:
-                log.warning("privacy.purge.failed_view_not_shown", account_id=str(account_id))
+        view = build_delete_failed_view(UserFacingError(DELETION_RESULT_UNAVAILABLE))
+    except Exception:
+        await update_modal(
+            web_client,
+            view_id=view_id,
+            view=build_delete_failed_view(UserFacingError(DELETION_RESULT_UNAVAILABLE)),
+        )
+        raise
+
+    if not await update_modal(web_client, view_id=view_id, view=view):
+        log.warning("privacy.purge.outcome_not_shown", phase="receipt")

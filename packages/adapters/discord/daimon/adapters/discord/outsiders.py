@@ -17,7 +17,7 @@ from daimon.core.audience_facts import (
 )
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.outsiders import INTERNAL_ROLES_HINT, OutsiderVisibility, team_channel_note
-from daimon.core.stores.audience_facts import StoredRoom
+from daimon.core.stores.audience_facts import StoredRoom, stored_rooms
 
 import discord
 
@@ -110,10 +110,7 @@ def guild_rooms(
         team_role_ids=team_role_ids,
         team_room_ids=team_room_ids,
     )
-    parents = {c.id: c.parent_id for c in channels}
-    return {
-        channel_id: StoredRoom(room, parents.get(channel_id)) for channel_id, room in facts.items()
-    }
+    return stored_rooms(facts, channels)
 
 
 def channel_outsiders(

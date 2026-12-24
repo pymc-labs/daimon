@@ -26,6 +26,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event
 from daimon.core.errors import TurnError
 from daimon.core.pricing import uncached_input_tokens
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.turn.termination import TerminationReason
 from mux.contracts.usage import UsageObservation
 from mux.profiles import accounting_mode_for
@@ -208,11 +209,12 @@ class TurnState:
 
 
 def join_messages(texts: list[str]) -> str:
-    """Join the messages of one answer as they are."""
-    return "".join(texts)
+    """Join the messages of one answer for display."""
+    return display_reply_links("".join(texts))
 
 
-def _last_tool_index(content: list[ContentBlock]) -> int:
+def last_tool_index(content: list[ContentBlock]) -> int:
+    """Index of the last tool call, or -1 before any tool call."""
     return max(
         (i for i, block in enumerate(content) if isinstance(block, ToolUseBlock)), default=-1
     )
@@ -222,23 +224,25 @@ def final_answer_texts(content: list[ContentBlock]) -> list[str]:
     """The messages after the last tool use, one text each, in order."""
     return [
         block.text
-        for block in content[_last_tool_index(content) + 1 :]
+        for block in content[last_tool_index(content) + 1 :]
         if isinstance(block, TextBlock)
     ]
 
 
-def extract_final_response(content: list[ContentBlock]) -> str:
+def extract_final_response(content: list[ContentBlock], *, display: bool = False) -> str:
     """Extract text after the last ToolUseBlock, or all text if no tools.
 
     In multi-tool turns, intermediate agent.message text (pre-tool narration)
     is positionally before ToolUseBlocks. Only text AFTER the last tool use
     is the actual response. When no tools were used, all text is final.
+    Use `display` when showing the reply to someone.
     """
-    return join_messages(final_answer_texts(content))
+    texts = final_answer_texts(content)
+    return join_messages(texts) if display else "".join(texts)
 
 
 def extract_sealed_responses(
-    content: list[ContentBlock], *, min_chars: int
+    content: list[ContentBlock], *, min_chars: int, display: bool = True
 ) -> list[tuple[int, str]]:
     """Text blocks "sealed" by a later tool use and at least ``min_chars`` long.
 
@@ -249,8 +253,9 @@ def extract_sealed_responses(
     order; the index is a stable dedup key for callers that flush
     incrementally. Text after the last tool use is the final response and is
     never included — that's ``extract_final_response``'s job.
+    Pass ``display=False`` to compare the original text, including link targets.
     """
-    last_tool_idx = _last_tool_index(content)
+    last_tool_idx = last_tool_index(content)
     sealed: list[tuple[int, str]] = []
     for index, block in enumerate(content):
         if not isinstance(block, TextBlock):
@@ -258,5 +263,5 @@ def extract_sealed_responses(
         if index >= last_tool_idx:
             break
         if len(block.text) >= min_chars:
-            sealed.append((index, block.text))
+            sealed.append((index, display_reply_links(block.text) if display else block.text))
     return sealed

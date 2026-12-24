@@ -5,8 +5,11 @@ progress plan and a block of tool lines from the same `TurnState`, in the
 order `CARD_SECTIONS` gives; this module owns the words and that order so the
 cards cannot drift, and each adapter adds only its own markup.
 
-A tool line names the tool. Its arguments stay off the card, because they can
-hold anything a model or a person typed, keys included. The one exception is
+A tool line names the tool: by its title where Daimon knows one (its own tools and an
+attached server's reviewed ones, `_named`), else by its code name spelled out with the
+server name when enabled. The icon alone says whether it runs, finished or failed.
+Its arguments stay off the card, because they can hold anything a model or a person
+typed, keys included. The one exception is
 a short allowlist of the sandbox's own built-in tools, each showing one field
 that says where it looked and cannot carry a secret on its own: the search
 query, the web page's host name, the file's base name (`_DETAILS`).
@@ -21,7 +24,13 @@ from pathlib import PurePosixPath
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
-from daimon.core.turn.outcomes import current_outcome, tool_server_names_shown
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, PROXY_TOOL_NAME
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line
+from daimon.core.turn.outcomes import (
+    current_outcome,
+    server_tool_title,
+    tool_server_names_shown,
+)
 from daimon.core.turn.state import ContentBlock, ToolUseBlock, daimon_tool_input
 from mux.profiles import get_profile
 
@@ -46,25 +55,31 @@ _LIST_ICON = "📜"
 _LOOKUP_ICON = "🔍"
 
 PlanStatus = Literal["pending", "in_progress", "completed"]
-# The card's own words: done as a finished tool, in progress as a running one.
-# Plan lines are drawn in code like the tool lines, since a chat client draws
-# an emoji differently in code and in text. A pending step has no icon; three
-# figure spaces hold its text in line with the steps that have one (in a
-# monospace font an emoji takes two cells and its space one), no client
-# collapses them, and they keep a leading "-" or "1." from becoming a list.
-_PLAN_PENDING = "\u2007\u2007\u2007"
+# The card's own icons: done as a finished tool, in progress as a running one, and an
+# empty box for a step still to come, so every step starts with one in any font.
+_PENDING_ICON = "☐"
 _PLAN_ICONS: Mapping[PlanStatus, str] = {
     "completed": f"{_DONE_ICON} ",
     "in_progress": f"{_WRITE_ICON} ",
-    "pending": _PLAN_PENDING,
+    "pending": f"{_PENDING_ICON} ",
 }
+#: How a plan or tool line starts: an icon, or the count of the lines folded away.
+LINE_STARTS: tuple[str, ...] = (
+    _DONE_ICON,
+    _FAILED_ICON,
+    _WRITE_ICON,
+    _LIST_ICON,
+    _LOOKUP_ICON,
+    _PENDING_ICON,
+    "+",
+)
 
 
 CardSection = Literal["updates", "plan", "tools"]
 # Under the headline, top down: the agent's latest updates (the draft lines)
 # first, as what a person reads for, then the plan, then the tool lines.
 CARD_SECTIONS: tuple[CardSection, ...] = ("updates", "plan", "tools")
-# The plan and the tool lines are drawn alike: a small header, then each line in code.
+# The plan and the tool lines are drawn alike: a small header, then one line each.
 LabelledSection = Literal["plan", "tools"]
 SECTION_LABELS: Mapping[LabelledSection, str] = {"plan": "Plan", "tools": "Details"}
 
@@ -236,8 +251,8 @@ def format_tool_lines(
 
     Finished calls read in the order they finished, per ``finished_ids``; any
     it does not list come first, in call order. Older calls fold into one
-    ``+N earlier`` line on top. Lines carry no backtick, so an adapter can
-    fence them in a code block as they are. With ``plan_shown``, plan updates
+    ``+N earlier`` line on top. Lines are plain text for the adapter to escape;
+    they carry no backtick, which not every client can escape. With ``plan_shown``, plan updates
     are drawn as the plan (`format_plan_lines`), so they get no line here.
     """
     calls = [
@@ -268,10 +283,9 @@ def _tool_line(call: ToolUseBlock) -> str:
         if (detail := _built_in_detail(call)) is not None:
             label = f"{label}: {detail}"
     else:
-        icon, label = _humanize(call.name)
-        label = _clip(label)
-        if call.mcp_server_name and tool_server_names_shown():
-            label = f"{label} ({call.mcp_server_name})"
+        icon, label, server = _named(call)
+        if server:
+            label = f"{label} ({server})"
     if is_finished:
         icon = _FAILED_ICON if call.status == "failed" else _DONE_ICON
     return f"{icon} {label}"
@@ -283,8 +297,30 @@ def tool_label(call: ToolUseBlock) -> tuple[str, str | None]:
     if narration is not None:
         label = narration.finished if call.status != "pending" else narration.running
         return label, _built_in_detail(call)
-    server = call.mcp_server_name if tool_server_names_shown() else None
-    return _clip(_humanize(call.name)[1]), server
+    _, label, server = _named(call)
+    return label, server
+
+
+def _named(call: ToolUseBlock) -> tuple[str, str, str | None]:
+    """A call's icon, its title or code name spelled out, and any server shown with it.
+
+    A title from outside is other people's words: here it becomes one short line of
+    printable characters, and each adapter escapes its own markup. Daimon's search proxy
+    shows the tool it runs, only ever in Daimon's own words for it.
+    """
+    name, title = call.name, None
+    server = call.mcp_server_name
+    if call.mcp_server_name == DAIMON_SERVER_NAME:
+        inner: object = call.input.get("name")
+        if name == PROXY_TOOL_NAME and isinstance(inner, str) and inner in DAIMON_TOOL_TITLES:
+            name = inner
+        title = DAIMON_TOOL_TITLES.get(name)
+    elif server:
+        title = server_tool_title(server, name)
+    icon, spelled_out = _humanize(name)
+    if shown_title := one_line(title or ""):
+        return icon, _clip(shown_title), None
+    return icon, _clip(spelled_out), server if server and tool_server_names_shown() else None
 
 
 def _humanize(name: str) -> tuple[str, str]:
@@ -305,8 +341,25 @@ def _clip(text: str) -> str:
 
 def _one_line(text: str, limit: int) -> str:
     """Printable characters on one line, cut at ``limit`` with an ellipsis."""
-    flat = " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+    flat = one_line(text)
     return flat[:limit] + "…" if len(flat) > limit else flat
+
+
+# Emphasis marks at a word's edge (an underscore inside a name marks nothing), and what
+# they are drawn as; a Markdown link; an emoji's name.
+_EMPHASIS = re.compile(r"[*~]|(?<![^\W_])_|_(?![^\W_])")
+_LOOKS_LIKE = str.maketrans({"*": "∗", "~": "∼", "_": "ˍ"})
+_EMOJI_NAME = re.compile(r":([A-Za-z0-9_+-]*[A-Za-z][A-Za-z0-9_+-]*):")
+
+
+def literal_text(line: str) -> str:
+    """``line`` with no markup left in it, for a client that offers no escape character.
+
+    Slack's text and a Teams card both format ``*``, ``_`` and ``~`` and neither documents
+    a way to escape them, so each mark becomes a character that looks like it.
+    """
+    line = _EMPHASIS.sub(lambda mark: mark.group().translate(_LOOKS_LIKE), line)
+    return _EMOJI_NAME.sub(r"∶\1∶", line).replace("](", "] (").replace("`", "'")
 
 
 def _built_in_detail(call: ToolUseBlock) -> str | None:
@@ -360,7 +413,7 @@ def format_plan_lines(content: Sequence[ContentBlock]) -> tuple[str, ...]:
 
     Finished steps at the top fold into one ``N done`` line first, so the step
     in progress stays in view; a plan still too long ends in ``+N more``. Lines
-    carry no backtick, so an adapter fences each in code, like the tool lines.
+    are plain text without a backtick, like the tool lines.
     """
     steps = list(plan_steps(content))
     folded = 0
@@ -373,5 +426,5 @@ def format_plan_lines(content: Sequence[ContentBlock]) -> tuple[str, ...]:
     ]
     if len(lines) > MAX_PLAN_LINES:
         hidden = len(lines) - (MAX_PLAN_LINES - 1)
-        lines = [*lines[: MAX_PLAN_LINES - 1], f"{_PLAN_PENDING}+{hidden} more"]
+        lines = [*lines[: MAX_PLAN_LINES - 1], f"+{hidden} more"]
     return tuple(line.replace("`", "'") for line in lines)

@@ -87,6 +87,8 @@ from daimon.core.turn.approvals import (
 )
 from daimon.core.turn.ceiling import ceiling_error, current_turn_deadline, remaining_s
 from daimon.core.turn.degraded import degraded_failure_message
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.host_tools import answer_host_tools, host_tools, only_host_calls
 from daimon.core.turn.io import (
     MuxTurnIO,
     TurnConnectionLost,
@@ -94,7 +96,13 @@ from daimon.core.turn.io import (
     TurnStream,
     turn_io,
 )
-from daimon.core.turn.lifecycle import ReconnectReason, TurnLifecycle, acknowledge, stop_rendering
+from daimon.core.turn.lifecycle import (
+    CLEANUP_BUDGET_S,
+    ReconnectReason,
+    TurnLifecycle,
+    acknowledge,
+    stop_rendering,
+)
 from daimon.core.turn.mutation_gate import (
     initial_send_check,
     initial_send_prefix,
@@ -112,6 +120,9 @@ from daimon.core.turn.posture import (
     RequireApproval,
     ToolConfirmation,
     ToolConfirmationResult,
+    approved_on_card,
+    other_tool_decisions_pending,
+    tool_approval_may_wait,
 )
 from daimon.core.turn.provider_actions import ProviderActionApproval
 from daimon.core.turn.reducers import apply, apply_usage_observation
@@ -124,6 +135,7 @@ from daimon.core.turn.termination import (
     stop_termination_reason,
     termination_reason,
 )
+from daimon.core.turn_origin import ExecutionFlags, current_execution_flags
 from daimon.core.usage_billing import ObservationBilled
 from daimon.core.usage_recording import web_search_call
 from mux.contracts.events import Event
@@ -141,17 +153,25 @@ log = structlog.get_logger(__name__)
 # turn ever sent it (and may put back what it would have carried).
 SEND_ATTEMPTED: ContextVar[list[bool] | None] = ContextVar("turn_send_attempted", default=None)
 
+# Nested executions can inherit this value while sharing the same restrictions.
+# Only the execution with this exact flags object owns the binding.
+READ_BINDING_OWNER: ContextVar[ExecutionFlags | None] = ContextVar(
+    "turn_read_binding_owner", default=None
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class SendClaim:
     """A framing the first send consumes, claimed once by whichever turn sends it first.
 
     `take` returns False when another turn already claimed it; the send then goes
-    without it: its text drops `user_prefix` and its system blocks are left out.
+    without it: its text drops `user_prefix` and, with `system_blocks`, its system blocks
+    are left out.
     """
 
     take: Callable[[], Awaitable[bool]]
     user_prefix: str
+    system_blocks: bool = True
 
 
 # Set by the caller around a turn: awaited just before the user's message is handed
@@ -232,7 +252,7 @@ async def _read_after_quiet[R](
 
 def _answers_in_turn(tool_confirmation: ToolConfirmation) -> bool:
     """Whether this posture answers a `requires_action` idle and keeps going."""
-    return isinstance(tool_confirmation, AutoApprove | PolicyApproval)
+    return isinstance(tool_confirmation, AutoApprove | PolicyApproval) or bool(host_tools.get())
 
 
 async def _decide_blocked(
@@ -253,36 +273,66 @@ async def _decide_blocked(
             if observe is not None:
                 observe(state)
             calls = tool_calls_for(state, fresh)
+            pending = set(fresh)
 
             async def decide_one(call: ToolCall) -> ToolConfirmationResult:
-                result = await decide(call)
-                answered[call.tool_use_id] = result
-                return result
+                def others_pending() -> bool:
+                    return bool(pending.difference((call.tool_use_id,)))
+
+                pending_token = other_tool_decisions_pending.set(others_pending)
+                wait_token = tool_approval_may_wait.set(
+                    lambda: (
+                        others_pending()
+                        or any(
+                            result.recheck_before_send is not None for result in answered.values()
+                        )
+                    )
+                )
+                try:
+                    result = await decide(call)
+                    answered[call.tool_use_id] = result
+                    return result
+                finally:
+                    pending.discard(call.tool_use_id)
+                    tool_approval_may_wait.reset(wait_token)
+                    other_tool_decisions_pending.reset(pending_token)
 
             results = await asyncio.gather(*(decide_one(call) for call in calls))
-            return build_decision_events(zip(fresh, results, strict=True))
+
+            async def recheck(tool_use_id: str, result: ToolConfirmationResult) -> None:
+                if result.recheck_before_send is not None:
+                    reason = await result.recheck_before_send()
+                    if reason is not None:
+                        answered[tool_use_id] = dataclasses.replace(
+                            result, allow=False, deny_message=reason
+                        )
+
+            # Keep these checks inside the Stop/turn-end race that owns the deciders.
+            async with asyncio.TaskGroup() as checks:
+                for tool_use_id, result in zip(fresh, results, strict=True):
+                    if result.recheck_before_send is not None:
+                        checks.create_task(recheck(tool_use_id, result))
+            return build_decision_events(
+                (tool_use_id, answered[tool_use_id]) for tool_use_id in fresh
+            )
 
 
 @dataclasses.dataclass(frozen=True)
 class _DecisionBatch:
     events: list[BetaManagedAgentsUserToolConfirmationEventParams]
     retire_unsent: tuple[Callable[[], Awaitable[None]], ...]
+    on_card: frozenset[str] = frozenset()
 
 
 async def _retire_unsent(
     callbacks: Sequence[Callable[[], Awaitable[None]]], *, session_id: str
 ) -> None:
-    """Make approved cards truthful when their allow never reached MA."""
+    """Retire any outstanding approvals when their allow never reached MA."""
     results = await asyncio.gather(*(callback() for callback in callbacks), return_exceptions=True)
     for error in results:
         if isinstance(error, BaseException):
             log.warning("turn.confirmation_retire_failed", session_id=session_id, error=str(error))
 
-
-#: Most time one cleanup step (joining a cancelled card hook, sending the
-#: best-effort deny) may take before it is abandoned. Module-level so a test
-#: can shorten it.
-CLEANUP_BUDGET_S: float = 3.0
 
 # Explicit alternate providers must finish post-run reconciliation within a
 # bound, including when the parent turn has already failed or been cancelled.
@@ -321,13 +371,17 @@ async def _refuse_blocked(
     message: str,
     interrupt_unattended: bool = False,
 ) -> None:
-    """Leave unattended calls paused on abort; attended cleanup sends denials.
+    """Leave calls paused on abort for unattended or read-bound executions.
 
     Attendance is independent of gate capability. The normal Stop handler
     interrupts, or cleanup interrupts here on outside cancellation or failure.
     A denial resumes execution too, even on runtimes without session reads.
+    A stamped execution keeps this posture after its read stamp is revoked.
+    Other attended executions send cleanup denials.
     """
-    if unattended_execution.get():
+    if unattended_execution.get() or (
+        (owner := READ_BINDING_OWNER.get()) is not None and owner is current_execution_flags.get()
+    ):
         # A denial resumes execution too. Once cancellation or a gate failure
         # ends the decision boundary, leave calls paused and only interrupt.
         if interrupt_unattended:
@@ -355,18 +409,17 @@ async def _decide_or_refuse_on_cancel(
 
     The one place blocked calls are decided, for the live stream and the
     replay/eventless path alike. A cancel — before the decision, or landing
-    in the same tick as it — leaves unattended calls paused (or refuses attended
-    calls) and raises `_InterruptInConsume` for the normal interrupt path:
-    a stop request never
-    lets an `allow` out.
+    in the same tick as it — leaves unattended or read-bound calls paused
+    and refuses other calls. It raises `_InterruptInConsume` for the normal
+    interrupt path without sending an `allow`.
 
     This function owns the decide task and its cancel waiter. Whatever ends
     the wait — a decision, a cancel, or this coroutine itself being cancelled
     by the turn ceiling or a caller — cleanup cancels and joins both, so
     a card hook never outlives the turn; the hooks retire their cards on that
-    cancellation. An outside cancellation also cleans up pending ids: unattended
-    calls stay paused and the session is interrupted; attended calls are refused.
-    Cleanup is shielded before cancellation propagates.
+    cancellation. On outside cancellation, cleanup interrupts unattended or
+    read-bound executions and leaves their calls paused. It refuses pending calls
+    for other executions. Cleanup is shielded before cancellation propagates.
     """
     answered: dict[str, ToolConfirmationResult] = {}
     decide_task = asyncio.create_task(
@@ -393,7 +446,7 @@ async def _decide_or_refuse_on_cancel(
                     tuple(
                         result.retire_unsent
                         for result in answered.values()
-                        if result.allow and result.retire_unsent is not None
+                        if result.retire_unsent is not None
                     ),
                     session_id=session_id,
                 ),
@@ -428,8 +481,9 @@ async def _decide_or_refuse_on_cancel(
                 tuple(
                     result.retire_unsent
                     for result in answered.values()
-                    if result.allow and result.retire_unsent is not None
+                    if result.retire_unsent is not None
                 ),
+                frozenset(id_ for id_, r in answered.items() if r.allow and r.on_card),
             )
             await join_children()
             return batch
@@ -506,13 +560,19 @@ async def _send_decision_batch(
                 )
             except _InterruptedDuringRecovery:
                 raise _InterruptInConsume() from None
+            except AdmissionDenied as error:
+                # This gate answers a tool call, so the agent already received the prompt.
+                error.send_attempted = True
+                raise
             finally:
-                cancel_task.cancel()
-                with _suppress_task_exc():
-                    await cancel_task
+                await cancel_and_drain(cancel_task)
             if cancel.is_set():
                 raise _InterruptInConsume()
-        await io.send(batch.events)
+        token = approved_on_card.set(batch.on_card)
+        try:
+            await io.send(batch.events)
+        finally:
+            approved_on_card.reset(token)
     except BaseException as err:
         await _bounded(
             asyncio.create_task(
@@ -760,8 +820,8 @@ async def _await_or_cancel[T](
     being silently ignored the way a plain `await` would ignore it — the
     same idiom the consume loop already uses for `stream.__anext__()`.
 
-    On a cancel win: if the work task had NOT yet finished, cancel + drain
-    it (`_suppress_task_exc()`). If it HAD already finished with a real
+    On a cancel win: if the work task has not finished, cancel and drain
+    it with `cancel_and_drain`. If it has already finished with a real
     result despite losing the race — a genuine tie, e.g. the stream opened
     right as cancel fired — `on_cancel_win_result` (when given) is awaited
     with that result so the caller can release it (close the stream) before
@@ -789,15 +849,13 @@ async def _await_or_cancel[T](
         # abandoned. Same two cases as the cancel-wins branch below, for the
         # same reasons.
         if not work_task.done():
-            work_task.cancel()
-            with _suppress_task_exc():
-                await work_task
+            await cancel_and_drain(work_task)
         elif (
             not work_task.cancelled()
             and work_task.exception() is None
             and on_cancel_win_result is not None
         ):
-            with _suppress_task_exc():
+            with contextlib.suppress(Exception):
                 await on_cancel_win_result(work_task.result())
         raise
     if cancel_task in done:
@@ -809,9 +867,7 @@ async def _await_or_cancel[T](
             ):
                 await on_cancel_win_result(work_task.result())
         else:
-            work_task.cancel()
-            with _suppress_task_exc():
-                await work_task
+            await cancel_and_drain(work_task)
         raise _InterruptedDuringRecovery(phase=phase)
     return work_task.result()
 
@@ -991,7 +1047,8 @@ async def run_turn(
                 # Another turn sent the framing first.
                 text = text.replace(claim.user_prefix, "", 1)
                 content[-1] = BetaManagedAgentsTextBlockParam(type="text", text=text)
-                batch = _batch(())
+                if claim.system_blocks:
+                    batch = _batch(())
             mark = SEND_ATTEMPTED.get()
             if mark is not None:
                 mark.append(True)  # from here the message may have been delivered
@@ -1070,12 +1127,7 @@ async def run_turn(
             try:
                 await _replay_usage(io, billing, [TurnState()], set())
             except Exception as error:
-                log.warning(
-                    "turn.usage_reconciliation_failed",
-                    session_id=session_id,
-                    error_class=type(error).__name__,
-                    causes=backend_refusal_causes(error),
-                )
+                _log_usage_failure(session_id, error)
             raise
         final_cell = [final]
         await _replay_usage(
@@ -1083,6 +1135,9 @@ async def run_turn(
             billing,
             final_cell,
             set(),
+            failed_session_id=session_id
+            if final.termination and final.termination.is_failure
+            else None,
             finalized_rate_limit=(
                 final.termination == TerminationReason.RATE_LIMITED
                 and isinstance(final.error, TurnError)
@@ -1206,11 +1261,7 @@ async def _interrupt_and_settle(
             {recovery, stop}, timeout=_UNWEDGE_SETTLE_S, return_when=asyncio.FIRST_COMPLETED
         )
     finally:
-        for task in (recovery, stop):
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(BaseException):
-                    await task
+        await cancel_and_drain(recovery, stop)
     if stop in done:
         log.info("turn.session_unwedge_cancelled", session_id=session_id)
         return "cancelled"
@@ -1293,8 +1344,7 @@ async def _pump(
         # open-ended (discord.HTTPException, Slack API errors, whatever a
         # future adapter raises). `Exception`, not `BaseException` --
         # CancelledError must still propagate so the render task stays
-        # cancellable; `_suppress_task_exc()` remains the sole
-        # BaseException drain site in this module.
+        # cancellable. `cancel_and_drain` handles the cancelled child.
         #
         # On failure: log and return WITHOUT advancing `prev_cell[0]`. The
         # next tick delivers the state again -- no retry counter, no
@@ -1302,6 +1352,8 @@ async def _pump(
         # every finalizer proceeds to its `on_terminal_*` call regardless,
         # so a render failure can never change the turn's own outcome.
         try:
+            if isinstance(tool_confirmation, PolicyApproval) and tool_confirmation.on_render:
+                await tool_confirmation.on_render(state)
             await lifecycle.on_render(state)
         except Exception as err:
             renders_failed_cell[0] += 1
@@ -1330,12 +1382,7 @@ async def _pump(
 
     async def _cancel_render() -> None:
         stop_rendering(lifecycle)
-        render_task.cancel()
-        silence_task.cancel()
-        with _suppress_task_exc():
-            await render_task
-        with _suppress_task_exc():
-            await silence_task
+        await cancel_and_drain(render_task, silence_task)
 
     # Two-level reconnect structure:
     #
@@ -1840,8 +1887,11 @@ async def _bill_once(billing: BillingPosture, event: object, billed_event_ids: s
         if isinstance(billing, ObservationBilled):
             if await billing.record(observation=event) is False:
                 return  # durable pending; allow same-revision post-run retries
-        elif (outcome := current_outcome.get()) is not None:
-            outcome.note_usage(event, metered=False)
+        else:
+            if billing.observe is not None:
+                await billing.observe(observation=event)
+            if (outcome := current_outcome.get()) is not None:
+                outcome.note_usage(event, metered=False)
         billed_event_ids.add(key)
         return
     if not isinstance(event, BetaManagedAgentsSpanModelRequestEndEvent):
@@ -1886,12 +1936,30 @@ async def _bill_replayed(
         await _bill_once(billing, event, billed_event_ids)
 
 
+def _access_denied(error: BaseException) -> bool:
+    return (
+        isinstance(error, ProviderError)
+        and not error.retryable
+        and error.category in ("auth", "permission")
+    )
+
+
+def _log_usage_failure(session_id: str, error: Exception) -> None:
+    log.warning(
+        "turn.usage_reconciliation_failed",
+        session_id=session_id,
+        error_class=type(error).__name__,
+        causes=backend_refusal_causes(error),
+    )
+
+
 async def _replay_usage(
     io: TurnIO,
     billing: BillingPosture,
     state_cell: list[TurnState],
     billed_event_ids: set[str],
     *,
+    failed_session_id: str | None = None,
     finalized_rate_limit: bool = False,
 ) -> None:
     """Alternate codecs retain real usage beside their compatibility replay."""
@@ -1900,9 +1968,8 @@ async def _replay_usage(
         if isinstance(billing, ObservationBilled):
             raise ValueError("a billed provider codec must implement replay_usage")
         return
-    # Only the finalized Gemini failure can use retained usage after a native
-    # rate-limit fetch error. Ordinary success/reconnect reconciliation remains
-    # mandatory. The hook handles fetching only; accounting below still raises.
+    # Only a finalized failure can use retained usage. Reconnect and success
+    # still require a fresh read, and accounting errors always propagate.
     if (
         finalized_rate_limit
         and isinstance(session := getattr(io, "session", None), ResourceRef)
@@ -1910,7 +1977,16 @@ async def _replay_usage(
     ):
         replay = getattr(io, "replay_usage_after_rate_limit", replay)
     async with asyncio.timeout(USAGE_RECONCILIATION_TIMEOUT_S):
-        values = await cast(Callable[[], Awaitable[Sequence[UsageObservation]]], replay)()
+        try:
+            values = await cast(Callable[[], Awaitable[Sequence[UsageObservation]]], replay)()
+        except ProviderError as error:
+            if failed_session_id is None or not _access_denied(error):
+                raise
+            _log_usage_failure(failed_session_id, error)
+            retained = getattr(io, "retained_usage", None)
+            if retained is None:
+                return
+            values = await retained()
     for usage in values:
         await _bill_once(billing, usage, billed_event_ids)
         state_cell[0] = apply_usage_observation(state_cell[0], usage)
@@ -2079,9 +2155,10 @@ async def _consume_with_reconnect(
                     ProviderError,
                     TimeoutError,
                 ) as error:
-                    # A lost connection or a 429/5xx on the check is no verdict, so it
-                    # never ends the turn: keep waiting, and the turn's deadline still
-                    # bounds it. A scope violation still propagates.
+                    if _access_denied(error) and not next_task.done():
+                        raise
+                    # A lost connection or a 429/5xx is no verdict on the turn.
+                    # The deadline still bounds the wait for the pending fetch.
                     log.warning(
                         "turn.idle_check_failed",
                         session_id=session_id,
@@ -2102,9 +2179,6 @@ async def _consume_with_reconnect(
                 log.info("turn.idle_check_ended", session_id=session_id, idle_check_s=idle_check_s)
                 raise _EventlessCycle(reason="read_timeout")
             if cancel_task in done:
-                next_task.cancel()
-                with _suppress_task_exc():
-                    await next_task
                 raise _InterruptInConsume()
             fetched, next_task = next_task, None
             try:
@@ -2197,6 +2271,19 @@ async def _consume_with_reconnect(
             if stop == "requires_action":
                 seen_before = event.id in seen_requires_action_event_ids
                 seen_requires_action_event_ids.add(event.id)
+                assert isinstance(event, BetaManagedAgentsSessionStatusIdleEvent)
+                pending = pending_confirmation_ids(event.stop_reason, confirmed=set())
+                if results := await answer_host_tools(
+                    state_cell[0], pending, answered=confirmed_tool_use_ids,
+                    posture=tool_confirmation,
+                ):  # fmt: skip
+                    # Sent only on a `requires_action` idle, as confirmations are (below).
+                    await io.send(results)
+                    log.info("turn.host_tools.answered", session_id=session_id,
+                             count=len(results))  # fmt: skip
+                if only_host_calls(state_cell[0], pending):
+                    # Answered now, or a repeat idle while their results land.
+                    continue
                 match tool_confirmation:
                     case AutoApprove() | PolicyApproval():
                         assert isinstance(event, BetaManagedAgentsSessionStatusIdleEvent)
@@ -2210,9 +2297,9 @@ async def _consume_with_reconnect(
                             # decider's own answer for PolicyApproval (built
                             # in approvals, decision 6 -- driver.py only
                             # sends). A decider may wait on a person, so the
-                            # wait races the cancel signal; a cancel refuses
-                            # every pending call before the interrupt, so the
-                            # session is not left paused on them.
+                            # wait races the cancel signal. Stop leaves calls
+                            # paused for unattended or read-bound executions
+                            # and refuses pending calls for other executions.
                             decisions = await _decide_or_refuse_on_cancel(
                                 tool_confirmation,
                                 state_cell[0],
@@ -2266,26 +2353,15 @@ async def _consume_with_reconnect(
             if stop is not None:
                 return
     finally:
-        if not cancel_task.done():
-            cancel_task.cancel()
-            with _suppress_task_exc():
-                await cancel_task
-        if next_task is not None and not next_task.done():
-            next_task.cancel()
-            with _suppress_task_exc():
-                await next_task
-        if opened_stream is not None:
-            # Unconditional close of any stream this attempt opened, on
-            # every exit path -- clean close, read timeout, mid-consume
-            # cancel, and (new) a ceiling `wait_for` cancellation landing
-            # here all leave an open SSE response otherwise.
-            # `httpx.Response.aclose()` is idempotent, so this is safe even
-            # when an explicit path above already closed it. Cleanup
-            # boundary (guideline:architecture): a transport that is
-            # already broken must not replace the real exception with a
-            # close failure.
-            with contextlib.suppress(Exception):
-                await opened_stream.close()
+        try:
+            if next_task is None:
+                await cancel_and_drain(cancel_task)
+            else:
+                await cancel_and_drain(cancel_task, next_task)
+        finally:
+            if opened_stream is not None:
+                with contextlib.suppress(Exception):
+                    await opened_stream.close()
 
 
 # --- Finalizers ----------------------------------------------------------
@@ -2636,16 +2712,33 @@ async def _handle_interrupt_in_consume(
 # --- Misc helpers --------------------------------------------------------
 
 
-@contextlib.contextmanager
-def _suppress_task_exc():
-    """Swallow any exception (including CancelledError) raised while
-    awaiting a cancelled task. Used only to drain the render task.
+async def cancel_and_drain(*tasks: asyncio.Task[object]) -> None:
+    """Cancel owned tasks, finish their cleanup and preserve caller cancellation."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
 
-    This is the sole permitted drain point for
-    `BaseException` in the driver.
-    """
-    with contextlib.suppress(BaseException):
-        yield
+    interrupted: asyncio.CancelledError | None = None
+    while any(not task.done() for task in tasks):
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+
+    fatal: list[BaseException] = []
+    for task in tasks:
+        if task.cancelled():
+            continue
+        error = task.exception()
+        if error is not None and not isinstance(error, Exception):
+            fatal.append(error)
+
+    if len(fatal) == 1:
+        raise fatal[0]
+    if fatal:
+        raise BaseExceptionGroup("turn cleanup", fatal)
+    if interrupted is not None:
+        raise interrupted
 
 
 def _compute_rate_limit(

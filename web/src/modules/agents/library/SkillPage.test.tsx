@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ConfirmProvider } from "@/components/confirm"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { ApiError, api } from "@/lib/api"
 import type { SkillDetail } from "../types"
 import { SkillPage } from "./SkillPage"
@@ -17,28 +18,30 @@ const skill = (version: string, source: SkillDetail["source"] = "custom"): Skill
   version, created_at: "2030-01-01T00:00:00Z", updated_at: "2030-01-01T00:00:00Z", used_by: [],
 })
 
+let versions: { version: string; created_at: string; author: string | null }[] = []
 let latest = "1"
 let source: SkillDetail["source"] = "custom"
 let server: SkillDetail["server"] = null
 const serve = () => vi.mocked(api.get).mockImplementation((url: string) => {
   if (url === "/api/me") return Promise.resolve({ capabilities: [], workspace: { name: "Workspace" } }) as never
   if (url === "/api/agents/skills") return Promise.resolve([skill(latest), { ...skill("1"), id: "sk_2", name: "review-copy" }]) as never
-  if (url.endsWith("/versions")) return Promise.resolve([]) as never
+  if (url.endsWith("/versions")) return Promise.resolve(versions) as never
   if (url.includes("/files")) return Promise.resolve({ skill_id: "sk_1", version: latest, files: [{ path: "SKILL.md", size: 5, content: `v${latest}` }] }) as never
   return Promise.resolve({ ...skill(latest, source), server }) as never
 })
 
 const show = () => render(
   <QueryClientProvider client={new QueryClient()}>
-    <MemoryRouter initialEntries={["/agents/skills/sk_1"]}><ConfirmProvider>
+    <MemoryRouter initialEntries={["/agents/skills/sk_1"]}><TooltipProvider><ConfirmProvider>
       <Routes><Route path="/agents/skills/:id" element={<SkillPage />} /></Routes>
-    </ConfirmProvider></MemoryRouter>
+    </ConfirmProvider></TooltipProvider></MemoryRouter>
   </QueryClientProvider>,
 )
 
 beforeEach(() => {
   vi.clearAllMocks()
   latest = "1"
+  versions = []
   source = "custom"
   server = null
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
@@ -70,6 +73,13 @@ describe("SkillPage", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Reload" }))
     await waitFor(() => expect(screen.getByLabelText("SKILL.md")).toHaveValue("v2"))
     expect(screen.queryByText(/This skill changed/)).not.toBeInTheDocument()
+  })
+
+  it("shows no time for a version whose time is unknown", async () => {
+    versions = [{ version: "2", created_at: "2030-01-01T00:00:00Z", author: "Ann" }, { version: "1", created_at: "", author: null }]
+    show()
+    expect(await screen.findByText("Ann")).toBeInTheDocument()
+    expect(screen.queryByText("Never")).not.toBeInTheDocument()
   })
 
   it("reads files only for a custom skill", async () => {

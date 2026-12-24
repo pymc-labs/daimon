@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from copy import deepcopy
+from pathlib import Path
 from typing import cast
 
 import httpx
@@ -70,6 +71,7 @@ class Wire:
         self.resolve_calls: list[tuple[object, str, str]] = []
         self.fail: str | None = None
         self.echo_defaults = False
+        self.function_flags: Object = {}
         self.secret = "fictional-per-user-bearer"
         self.vaults: dict[str, Object] = {}
         self.credentials: dict[str, Object] = {}
@@ -124,15 +126,23 @@ class Wire:
         if request.url.path == "/v1/agents":
             body = json.loads(request.content)
             self.agent = {"id": "a", "created_at": 0, **body}
+            if self.function_flags:
+                tools = objects(self.agent["tools"])
+                tools[0].update(self.function_flags)
+                self.agent["tools"] = list(tools)
             if self.echo_defaults:
                 tools = objects(self.agent["tools"])
                 tools[0].update(
                     mode="live", context_size="medium", allowed_domains=None, location=None
                 )
-                tools[-1].update(
-                    credential_id=None, request_metadata={}, connection_origin="service"
-                )
-                tools[-1]["transport"] = {**object_json(tools[-1]["transport"]), "headers": {}}
+                for tool in tools:
+                    if tool["type"] == "mcp":
+                        tool.setdefault("allowed_tools", None)
+                        tool.setdefault("required", False)
+                        tool.update(
+                            credential_id=None, request_metadata={}, connection_origin="service"
+                        )
+                        tool["transport"] = {**object_json(tool["transport"]), "headers": {}}
                 self.agent["tools"] = list(tools)
             return httpx.Response(200, json=self.agent)
         if request.url.path == "/v1/agents/a":
@@ -432,38 +442,47 @@ def test_eleven_long_skill_pins_and_mcp_intent_both_survive_agent_round_trip() -
     assert len(object_json(body["metadata"])) <= 15
 
 
-def test_function_tool_decode_tolerates_the_provider_added_defer_loading_flag() -> None:
-    """Observed live against the real OpenAI API: every function tool on a
-    created agent echoes `defer_loading: false`, even though this driver
-    never sets it — see `_non_mcp_tool` in mcp_auth.py."""
-    from .conftest import FakeTransport
-
-    context = Context(FakeTransport(), "project", "openai.persistent_workspace", None)
-    body: Object = {
-        "name": "fixture",
-        "model": "gpt-6-luna",
-        "tools": [
-            {
-                "type": "function",
-                "name": "diag_tool",
-                "description": "diag",
-                "parameters": {"type": "object", "properties": {}},
-                "defer_loading": False,
-            }
-        ],
-    }
-    restored = agent_spec(body, context)
-    assert restored.tools == (
-        ToolSpec(
-            name="diag_tool",
-            kind="custom",
-            description="diag",
-            input_schema={"type": "object", "properties": {}},
-        ),
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"defer_loading": False},
+        {"defer_loading": False, "async": False},
+        {"defer_loading": True, "async": True, "strict": False},
+    ],
+)
+async def test_function_tool_flags_survive_agent_creation_and_session_override(
+    flags: Object,
+) -> None:
+    wire = Wire()
+    wire.function_flags = flags
+    tool = ToolSpec(
+        name="diag_tool",
+        kind="custom",
+        description="diag",
+        input_schema={"type": "object", "properties": {}},
     )
+    requested = spec().model_copy(update={"tools": (tool,)})
+    async with build_async_openai(
+        transport=httpx.MockTransport(wire.handle),
+        api_key="offline-placeholder",
+        base_url="https://openai.invalid/v1",
+    ) as sdk:
+        driver = wire.driver(sdk)
+        agent = await driver.agents.create(SCOPE, requested, key="agent")
+        assert agent.spec.tools == (tool,)
+        await driver.sessions.create(
+            SCOPE,
+            SessionSpec(agent=agent.ref, agent_revision=Revision(local=0), config_revision=1),
+            key="session",
+        )
+    sent = json.loads(wire.requests[0].content)["tools"][0]
+    override = json.loads(wire.requests[-1].content)["agent"]["tools"][0]
+    assert override == {**sent, **flags}
 
 
-def test_function_tool_decode_refuses_a_non_boolean_defer_loading_flag() -> None:
+@pytest.mark.parametrize("flag", ["strict", "defer_loading", "async"])
+def test_function_tool_decode_refuses_a_non_boolean_flag(flag: str) -> None:
     from .conftest import FakeTransport
 
     context = Context(FakeTransport(), "project", "openai.persistent_workspace", None)
@@ -475,11 +494,11 @@ def test_function_tool_decode_refuses_a_non_boolean_defer_loading_flag() -> None
                 "type": "function",
                 "name": "diag_tool",
                 "parameters": {"type": "object", "properties": {}},
-                "defer_loading": "soon",
+                flag: "soon",
             }
         ],
     }
-    with pytest.raises(ValueError, match="defer_loading"):
+    with pytest.raises(ValueError, match=flag):
         agent_spec(body, context)
 
 
@@ -1042,6 +1061,8 @@ def _shared(names: tuple[str, ...] = ("drive", "notion")) -> tuple[MCPConnection
 
 async def test_shared_credential_servers_bind_one_vault_credential_per_destination() -> None:
     wire = Wire()
+    fixture = Path(__file__).with_name("fixtures") / "saved-agent-mcp-tool.json"
+    observed = object_json(json.loads(fixture.read_text())["tool"])
     resolved: list[str] = []
     puts: list[Object] = []
 
@@ -1060,9 +1081,16 @@ async def test_shared_credential_servers_bind_one_vault_credential_per_destinati
             }
             puts.append(raw)
             return httpx.Response(200, json=raw)
-        return wire.handle(request)
+        response = wire.handle(request)
+        if request.method == "POST" and request.url.path == "/v1/agents":
+            tools = objects(wire.agent["tools"])
+            receiver = next(tool for tool in tools if tool.get("server_label") == "receiver")
+            receiver.update(observed)
+            wire.agent["tools"] = list(tools)
+            return httpx.Response(200, json=wire.agent)
+        return response
 
-    connections = _shared()
+    connections = _shared(("drive", "receiver"))
     async with build_async_openai(
         transport=httpx.MockTransport(handle),
         api_key="offline-placeholder",
@@ -1088,7 +1116,7 @@ async def test_shared_credential_servers_bind_one_vault_credential_per_destinati
     intent = json.loads(str(object_json(wire.agent["metadata"])[KEY]))
     assert intent["servers"][1:] == [
         ["drive", "/connectors/drive"],
-        ["notion", "/connectors/notion"],
+        ["receiver", "/connectors/receiver"],
     ]
     assert resolved == [c.url for c in connections], "each destination is authorized"
     assert [object_json(p["auth"])["mcp_server_url"] for p in puts] == resolved, "one per URL"
@@ -1117,7 +1145,7 @@ def test_shared_credential_requires_one_ref_under_the_first_url(
     assert refused.value.missing == (missing,), "mixed refs or foreign URLs refuse"
 
 
-@pytest.mark.parametrize("edit", ["url", "policy", "digest"])
+@pytest.mark.parametrize("edit", ["url", "policy", "lifted", "digest"])
 def test_shared_credential_decode_refuses_a_changed_destination(edit: str) -> None:
     context = _offline_context()
     raw: Object = {
@@ -1131,6 +1159,9 @@ def test_shared_credential_decode_refuses_a_changed_destination(edit: str) -> No
         tools[-1]["transport"] = {"type": "http", "server_url": URL + "/connectors/other"}
     elif edit == "policy":
         tools[-1]["allowed_tools"] = ["delete_everything"]
+    elif edit == "lifted":
+        listed = next(t for t in tools if t.get("allowed_tools"))
+        listed["allowed_tools"] = None
     else:
         intent = json.loads(str(metadata[KEY]))
         metadata[KEY] = json.dumps({**intent, "digest": "0" * 32})

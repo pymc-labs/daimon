@@ -130,6 +130,12 @@ def test_anchored_answer_uses_content_and_multiline_without_footer_join(
     turn.agent_subtext_headers = [{"message_id": "1", "line": "-# qa-agent"}]
     turn.messages[0]["content"] = "-# qa-agent\nB1"
     assert evaluate(assertion, [turn], backend, judge).status == "PASS"
+    # The plain summary line under the answer is matched apart, as a footer was.
+    turn.messages[0] = {
+        "id": "1",
+        "content": "-# qa-agent\nB1\n-# qa-agent\u2003\u20039s\u2003\u2003$0.01 used",
+    }
+    assert evaluate(assertion, [turn], backend, judge).status == "PASS"
     turn.messages[0]["content"] = "Not B1 — options:\nB1\nB2"
     assert evaluate(assertion, [turn], backend, judge).status == "FAIL"
     assertion.pattern = "(?m)^B1$"
@@ -142,6 +148,19 @@ def test_anchored_answer_uses_content_and_multiline_without_footer_join(
     ]
     assertion.kind = "text_absent"
     assertion.pattern = "(?i)refers to"
+    assert evaluate(assertion, [turn], backend, judge).status == "FAIL"
+    # A notice is a V2 card now; its text displays count as the old embed's did.
+    turn.messages = [
+        {
+            "flags": 1 << 15,
+            "components": [
+                {
+                    "type": 17,
+                    "components": [{"type": 10, "content": "### Not sure what B1 refers to"}],
+                }
+            ],
+        }
+    ]
     assert evaluate(assertion, [turn], backend, judge).status == "FAIL"
 
 

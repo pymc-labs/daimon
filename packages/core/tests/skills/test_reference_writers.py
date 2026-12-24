@@ -144,7 +144,7 @@ async def test_an_attach_after_the_final_check_is_left_pinning_the_deleted_skill
     deleting = asyncio.create_task(delete())
     await asyncio.wait_for(checked.wait(), 5)
     await reconcile_agents.reconcile_agent(
-        client, _spec(), tenant_id=tenant.id, dry_run=False, managed=False
+        client, _spec(), tenant_id=tenant.id, dry_run=False, managed=False, door_names=frozenset()
     )
     resume.set()
 
@@ -195,6 +195,7 @@ async def test_sync_keeps_an_orphan_a_channel_still_adds(
             actor_account_id=None,
             platform_skills={},
             surface="panel",
+            settings=None,
         )
         assert not isinstance(rule, str), rule
     tarball = make_tarball({"r1-main/README.md": b"empty"})

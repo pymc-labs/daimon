@@ -16,15 +16,16 @@ from daimon.core.config import Settings
 from daimon.core.stores import workflow_runs
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.code_step import (
-    INPUT_LIMIT,
-    RESULT_LIMIT,
-    TOO_LARGE,
+    INLINE_LIMIT,
+    IO_LIMIT,
     CodeJob,
     CodeResult,
     CodeStepExecutor,
     code_command,
+    input_name,
     read_result,
     result_name,
+    too_large,
 )
 from daimon.core.workflows.code_worker import ManagedCodeWorker, split_outputs
 from daimon.core.workflows.preflight import Refusal
@@ -69,7 +70,7 @@ def run_wrapper(command: str, outputs: Path) -> bytes:
 
 def test_the_wrapper_runs_the_script_and_stamps_the_nonce(tmp_path: Path) -> None:
     nonce = uuid.uuid4().hex
-    raw = run_wrapper(code_command(SCRIPT, {"xs": [1, 2]}, nonce, 30), tmp_path)
+    raw = run_wrapper(code_command(SCRIPT, b'{"xs": [1, 2]}', nonce, 30), tmp_path)
     assert (tmp_path / result_name(nonce)).exists(), "the result file is named by the nonce"
     done = read_result(raw, nonce, NODE)
     assert done == engine.Succeeded({"total": 3}, summary="adding\n"), f"{done}"
@@ -98,8 +99,8 @@ def test_a_result_from_another_attempt_or_a_bad_exit_is_not_trusted() -> None:
 def test_a_large_or_nan_result_fails_naming_why_and_never_retries() -> None:
     nan = b'{"nonce": "n1", "exit_code": 0, "stdout": "", "output": {"total": NaN}}'
     assert read_result(nan, "n1", NODE).reason == "not_json_numbers"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-    large = read_result(b" " * (RESULT_LIMIT + 1), "n1", NODE)
-    assert large == engine.Failed("fatal", TOO_LARGE, "result_too_large"), large
+    large = read_result(b" " * (IO_LIMIT + 1), "n1", NODE)
+    assert large == engine.Failed("fatal", too_large(IO_LIMIT), "result_too_large"), large
 
 
 def test_the_result_record_is_read_and_every_other_output_is_a_step_file() -> None:
@@ -117,7 +118,7 @@ def test_the_result_record_is_read_and_every_other_output_is_a_step_file() -> No
     record, made = split_outputs([meta(result_name("n1")), meta("chart.png"), big], "n1")
     refs = made.refs
     assert record is not None and record.filename == result_name("n1"), "the attempt's record"
-    large, _ = split_outputs([meta(result_name("n1"), RESULT_LIMIT + 1)], "n1")
+    large, _ = split_outputs([meta(result_name("n1"), IO_LIMIT + 1)], "n1")
     assert large is not None, "an oversized record is found, so the step can say so"
     assert [r["filename"] for r in refs] == ["chart.png"], f"the record is no step file: {refs}"
     assert made.dropped == (
@@ -141,17 +142,46 @@ async def test_code_steps_are_refused_while_the_feature_is_off(db_session: Async
 async def test_inputs_over_the_cap_fail_naming_their_size(db_session: AsyncSession) -> None:
     world = await make_world(db_session, CODE, "c")
     world.settings = code_on(world.settings)
-    run = await world.run(inputs={"xs": [1] * INPUT_LIMIT})
+    run = await world.run(inputs={"xs": [1] * INLINE_LIMIT})
 
     async def worker(_work: runs.StepWork, job: CodeJob) -> CodeResult:
         raise AssertionError("never sent")
 
-    executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW)
+    executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW, limit=INLINE_LIMIT)
     claimed = await world.claim(run.id, "c")
     await runs.execute(world.sm, world.settings, {"code": executor}, claimed, clock=lambda: NOW)
     step = (await world.steps(run.id))["c"]
     assert (step.status, step.error_class) == ("failed", "fatal"), step
     assert step.error_message and "192KB, over the 64KB" in step.error_message, step
+
+
+async def test_a_megabyte_travels_in_and_out_as_files(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    echo = "import json\njson.dump(json.load(open('input.json')), open('output.json', 'w'))"
+    nodes = {
+        "c": {"kind": "code", "source": echo, "inputs": {"t": "${{ inputs.t }}"}, "next": "f"},
+        "f": {"kind": "finish", "output": "${{ steps.c.output }}"},
+    }
+    world = await make_world(db_session, nodes, "c")
+    world.settings = code_on(world.settings)
+    text = "x" * (1 << 20)
+    run = await world.run(inputs={"t": text})
+    uploads, outputs = tmp_path / "uploads", tmp_path / "outputs"
+    uploads.mkdir()
+    outputs.mkdir()
+
+    async def worker(_work: runs.StepWork, job: CodeJob) -> CodeResult:
+        assert job.input_file is not None and len(job.command) < INLINE_LIMIT, "not argv"
+        (uploads / input_name(job.nonce)).write_bytes(job.input_file)
+        return CodeResult(
+            run_wrapper(job.command.replace("/mnt/session/uploads", str(uploads)), outputs)
+        )
+
+    executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW)
+    claimed = await world.claim(run.id, "c")
+    await runs.execute(world.sm, world.settings, {"code": executor}, claimed, clock=lambda: NOW)
+    assert (await world.steps(run.id))["f"].output == {"t": text}
 
 
 async def test_the_executor_renders_inputs_and_checks_its_attempts_nonce(

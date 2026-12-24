@@ -3,7 +3,7 @@
     "Read a memory file, or list the memory paths under a directory.",
     "",
     "Memory persists across conversations. `personal` selects the caller's own",
-    "memory instead of the agent's shared memory."
+    "memory instead of the agent's shared memory. Shared memory is read-only in private chats."
   ],
   "parameters": {
     "additionalProperties": false,

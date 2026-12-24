@@ -15,11 +15,12 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.document_versions import SweepOwner
-from daimon.core import direct_messages as core_direct_messages
+from daimon.core import dm_access
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.direct_messages import DirectMessageReply
+from daimon.core.discord_card import component_text
 from daimon.core.dm_access import DmAgent
 from daimon.core.errors import DaimonError
 from daimon.core.membership import CachedMembershipResolver, Membership
@@ -40,9 +41,9 @@ from mux.contracts.ids import Scope
 
 
 def sent_text(call):
-    """The words of one send: an embed's description, or plain content."""
-    if "embed" in call.kwargs:
-        return call.kwargs["embed"].description
+    """The words of one send: a card's text, or plain content."""
+    if isinstance(call.kwargs.get("view"), discord.ui.LayoutView):
+        return "\n".join(component_text(call.kwargs["view"].to_components()))
     return call.args[0] if call.args else None
 
 
@@ -342,12 +343,25 @@ async def test_generic_notice_does_not_skip_later_eligible_discovery(
     )
 
 
-async def test_unknown_prevents_assuming_only_verified_candidate(db_session_factory, monkeypatch):
+@pytest.mark.parametrize("checkpoint", ["discovery", "admission"])
+async def test_unknown_prevents_assuming_only_verified_candidate(
+    db_session_factory, monkeypatch, checkpoint
+):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
-    fetch.side_effect = [Membership(is_member=True), Membership(is_member=None)]
+    if checkpoint == "discovery":
+        fetch.side_effect = [Membership(is_member=True), Membership(is_member=None)]
+    else:
+        admit = module.admit_cold_dm
+
+        async def unverified(deps, **kwargs):
+            if kwargs["tenant_id"] == tenants[1].id:
+                raise AdmissionDenied(reason="membership_unavailable")
+            return await admit(deps, **kwargs)
+
+        monkeypatch.setattr(module, "admit_cold_dm", unverified)
     msg = message()
     await cog.on_message(msg)
-    assert "retry" in msg.channel.send.await_args.args[0]
+    assert "Try again in a minute." in msg.channel.send.await_args.args[0]
     reply.assert_not_awaited()
     assert await conversation(db_session_factory) is None
 
@@ -401,7 +415,7 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
     task = await offered(cog, expired)
     pending = cog._pending[(999, 555)]
     pending.expires_at = 0
-    cog._bursts.wake((999, 555))
+    cog._bursts.wake(pending)
     await asyncio.wait_for(task, 5)
     reply.assert_not_awaited()  # an expired pick answers nothing
     last = message(104)
@@ -415,22 +429,64 @@ async def test_selection_rechecks_membership_and_expiry(db_session_factory, monk
         shown.stop()
 
 
-async def test_revoked_active_conversation_never_discovers_other_tenant(
-    db_session_factory, monkeypatch
+@pytest.mark.parametrize("membership", [False, None], ids=["revoked", "unavailable"])
+async def test_unavailable_or_revoked_active_conversation_never_discovers_other_tenant(
+    db_session_factory, monkeypatch, membership
 ):
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch, count=2)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
     # Start directly in the first tenant, then remove its membership.
     original = module.list_tenants_by_platform
     monkeypatch.setattr(module, "list_tenants_by_platform", AsyncMock(return_value=[tenants[0]]))
     await cog.on_message(message())
     first = await conversation(db_session_factory)
     monkeypatch.setattr(module, "list_tenants_by_platform", original)
-    fetch.return_value = Membership(is_member=False)
+    fetch.return_value = Membership(is_member=membership)
     msg = message(102)
     await cog.on_message(msg)
-    msg.channel.send.assert_not_awaited()
+    if membership is None:
+        msg.channel.send.assert_awaited_once()
+        assert "Try again in a minute." in sent_text(msg.channel.send.await_args)
+    else:
+        msg.channel.send.assert_not_awaited()
     assert reply.await_count == 1
     assert (await conversation(db_session_factory)).scope_id == first.scope_id
+
+
+async def test_membership_refusal_ends_the_posted_dm_card_without_a_second_message(
+    db_session_factory, monkeypatch
+):
+    cog, _, _, reply = await setup(db_session_factory, monkeypatch)
+    monkeypatch.setattr(module, "debounce_seconds", AsyncMock(return_value=0.0))
+    await cog.on_message(message())
+    row = await conversation(db_session_factory)
+    admission = SimpleNamespace(
+        grant=private_reply(row).grant,
+        backend_revision=None,
+        agent=SimpleNamespace(name="private-0", model=SimpleNamespace(id="claude-test")),
+        shown=lambda *_args, **_kwargs: False,
+        display_name=lambda fallback: fallback,
+        answer_message_cap=5,
+        is_admin=False,
+        budget_channel_id=None,
+    )
+    cards = []
+
+    async def refuse(*_args, card_for, **_kwargs):
+        card = card_for(row)(admission, asyncio.Event())
+        cards.append(card)
+        await card.post_initial()
+        raise AdmissionDenied(reason="membership_unavailable")
+
+    reply.side_effect = refuse
+    asked = message(102)
+    await cog.on_message(asked)
+
+    asked.channel.send.assert_awaited_once()
+    assert cards[0].ended
+    edited = asked.channel.send.return_value.edit
+    edited.assert_awaited_once()
+    assert "Try again in a minute." in sent_text(edited.await_args)
 
 
 async def test_switch_creates_empty_scope_without_replaying_text(db_session_factory, monkeypatch):
@@ -542,10 +598,8 @@ async def test_controls_answer_at_once_while_a_reply_is_running(
         else:
             pressed = switch_view(msg).children[0 if control == "switch" else 1].callback(click)
         await asyncio.wait_for(pressed, timeout=1)
-    embed = click.response.send_message.await_args.kwargs["embed"]
-    assert embed.color == module.build_notice_embed("", neutral=True).color, (
-        "a busy notice is a neutral card"
-    )
+    busy = click.response.send_message.await_args.kwargs["view"]
+    assert isinstance(busy, discord.ui.LayoutView), "a busy notice is a card"
     assert click.response.send_message.await_args.kwargs["ephemeral"] is True
     assert (await conversation(db_session_factory)).scope_id == old.scope_id
     await cog.cog_unload()
@@ -805,7 +859,9 @@ async def test_selector_recheck_operational_failure_is_generic_and_consumes_sele
         await view.choose(interaction(), str(tenants[0].id))
         await asyncio.wait_for(task, 5)
         msg.channel.send.assert_awaited_once()
-        assert msg.channel.send.await_args.args == (module._DISCOVERY_FAILURE_NOTICE,)
+        assert sent_text(msg.channel.send.await_args) == (
+            f"{module._DISCOVERY_FAILURE_NOTICE}\n\n{module._DROPPED_NOTICE}"
+        )
         assert (999, 555) not in cog._pending
         assert await conversation(db_session_factory) is None
         reply.assert_not_awaited()
@@ -914,15 +970,16 @@ async def test_dm_turn_card_rechecks_delivery_access_before_every_write(
 
 
 @pytest.mark.parametrize(
-    ("dm_pings", "pings", "expected"),
-    [(False, True, False), (True, False, False), (True, True, True)],
+    ("dm_pings", "pings"),
+    [(False, True), (True, False), (True, True)],
     ids=["dm-off", "pings-off", "both-on"],
 )
-async def test_dm_answer_pings_only_where_dm_completion_pings_and_completion_pings_are_on(
-    db_session_factory, monkeypatch, dm_pings, pings, expected
+async def test_a_dm_answer_is_a_new_message_that_never_mentions_the_asker(
+    db_session_factory, monkeypatch, dm_pings, pings
 ):
-    """On, the answer is a new message, which notifies by itself, and the card is deleted;
-    off, the answer edits the card in place. A DM answer never mentions the asker."""
+    """Whatever the completion pings, the answer is a new plain message under the card,
+    which is then deleted: a card can never become the answer. A DM answer never
+    mentions the asker, since a new DM notifies by itself."""
     from daimon.core.turn.state import TextBlock, TurnState
 
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
@@ -954,11 +1011,9 @@ async def test_dm_answer_pings_only_where_dm_completion_pings_and_completion_pin
     card_message = posted[-1]
     await card.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="The answer")]))
     fresh = posted[posted.index(card_message) + 1 :]
-    assert bool(fresh) is expected, "a ping is a new answer message, only when on"
+    assert [m.kwargs["content"].split("\n")[0] for m in fresh] == ["The answer"]
     assert not any("<@999>" in str(m.kwargs.get("content", "")) for m in posted)
-    assert (card_message.delete.await_count == 1) is expected, (
-        "the card is deleted behind a pinged answer and kept otherwise"
-    )
+    assert card_message.delete.await_count == 1, "the card goes once the answer is up"
 
 
 async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owner_id: int):
@@ -1007,7 +1062,9 @@ async def test_new_in_a_thread_daimon_started_starts_fresh_when_thread_new_is_on
     assert row is not None and row.fresh_start_requested_at is not None, (
         "the caller's session in the thread is marked to start fresh"
     )
-    assert "Starting fresh" in sent.kwargs["embed"].description, "the fresh-start notice"
+    assert "Starting fresh" in "\n".join(component_text(sent.kwargs["view"].to_components())), (
+        "the fresh-start notice"
+    )
 
 
 @pytest.mark.parametrize(("enabled", "owner_id"), [(False, 1), (True, 2)], ids=["off", "not-own"])
@@ -1106,7 +1163,7 @@ async def test_unknown_membership_refuses_a_write_once_the_source_is_sealed(
         budget_channel_id=None,
     )
     card = await _card_from_turn(cog, message(102), reply, admission)
-    monkeypatch.setattr(core_direct_messages, "_source_is_sealed", lambda policy, row: True)
+    monkeypatch.setattr(dm_access, "source_is_sealed", lambda policy, row: True)
     fetch.return_value = Membership()
     with pytest.raises(AdmissionDenied):
         await card.check_output()

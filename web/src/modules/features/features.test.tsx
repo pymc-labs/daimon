@@ -119,4 +119,29 @@ describe("FeatureSettings", () => {
     expect(screen.getByText("Unavailable")).toBeInTheDocument()
     expect(screen.getByText("Needs a sandbox. Ask an admin.")).toBeInTheDocument()
   })
+
+  it("lists a three-value feature as On, Dynamic, Off and saves Dynamic", async () => {
+    schemas = [schema("agent_skills", { name: "Agent skills", values: [{ value: "on", label: "On" }, { value: "dynamic", label: "Dynamic" }, { value: "off", label: "Off" }] })]
+    features = [view("agent_skills")]
+    render(<FeatureSettings place={{ channel: "c1" }} tier="channel" edit />)
+    await userEvent.click(screen.getByRole("combobox", { name: "Agent skills" }))
+    const options = (await screen.findAllByRole("option")).map((o) => o.textContent ?? "")
+    expect(options.filter((o) => ["On", "Dynamic", "Off"].includes(o))).toEqual(["On", "Dynamic", "Off"])
+    await userEvent.click(screen.getByRole("option", { name: "Dynamic" }))
+    expect(run).toHaveBeenCalledWith({ key: "agent_skills", tier: "channel", value: "dynamic", locked: false, expected: "default" })
+  })
+
+  it("says Dynamic runs as On when the server falls back", () => {
+    const summary = "Dynamic, set for this agent; runs as On, since this agent's model provider can't load skills on demand"
+    features = [view("progress_plans", { value: "on", source: "channel", fallback: "backend", summary, tiers: [{ tier: "channel", value: "dynamic", locked: false, text: "dynamic" }] })]
+    render(<FeatureSettings place={{ channel: "c1" }} tier="channel" edit />)
+    expect(screen.getByText(summary)).toBeInTheDocument()
+  })
+
+  it("keeps a two-value feature as On and Off", async () => {
+    render(<FeatureSettings place={{ channel: "c1" }} tier="channel" edit />)
+    await userEvent.click(screen.getByRole("combobox", { name: "Progress plans" }))
+    expect(screen.queryByRole("option", { name: "Dynamic" })).not.toBeInTheDocument()
+    expect(screen.getByRole("option", { name: "Off" })).toBeInTheDocument()
+  })
 })

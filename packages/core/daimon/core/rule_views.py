@@ -22,7 +22,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import agent_aliases, agent_pin_names
-from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.authz import Action, AgentRef, Place, Subject, authorize, build_turn_place
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag, list_agents_by_tenant
 from daimon.core.defaults.metadata import private_routine_stamp
@@ -369,7 +369,7 @@ async def load_rule_viewer(
     policy = await load_access_policy(session, tenant_id=tenant_id)
     agents = (
         await list_live_agent_facts(session, tenant_id=tenant_id)
-        if anthropic_disabled()
+        if anthropic_disabled() and not anthropic_configured(anthropic)
         else await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=records)
     )
     return RuleViewer(
@@ -432,7 +432,7 @@ async def load_location_responders(
 
 async def is_thread_turn_refused(
     sessionmaker: async_sessionmaker[AsyncSession],
-    anthropic: AsyncAnthropic,
+    anthropic: AsyncAnthropic | None,
     *,
     tenant_id: uuid.UUID,
     platform: str,
@@ -445,6 +445,7 @@ async def is_thread_turn_refused(
     Asks `authorize(RUN_AGENT)` of the routed agent before a gate pays for a
     classifier call; admission still decides. The agent is looked up only in
     a channel kept to its own agents, where its other names decide whether it is an own one.
+    None reads Daimon's own agent records only, as for a self-hosted thread.
     """
     async with sessionmaker() as session:
         policy = await load_access_policy(session, tenant_id=tenant_id)

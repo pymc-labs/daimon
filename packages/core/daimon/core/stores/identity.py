@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
-from typing import Any, Literal, cast
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal, NamedTuple, cast
+from uuid import UUID
 
 from daimon.core._models import (
     Account,
     CliPrincipal,
     PlatformPrincipal,
     PrincipalLink,
+    Tenant,
+    WebPerson,
+    WorkspaceMember,
+    WorkspaceMemberSync,
 )
+from daimon.core.signed_contents import is_canonical_id
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
     CliPrincipalRow,
+    PersonalKeyOwnerFailure,
     PlatformPrincipalRow,
 )
 from sqlalchemy import delete, func, or_, select, update
@@ -218,9 +226,257 @@ async def get_principal_by_id(
         cli_stmt = select(CliPrincipal).where(CliPrincipal.id == principal_id)
         cli_orm = (await session.execute(cli_stmt)).scalar_one_or_none()
         return CliPrincipalRow.model_validate(cli_orm) if cli_orm is not None else None
-    pp_stmt = select(PlatformPrincipal).where(PlatformPrincipal.id == principal_id)
-    pp_orm = (await session.execute(pp_stmt)).scalar_one_or_none()
-    return PlatformPrincipalRow.model_validate(pp_orm) if pp_orm is not None else None
+    return await _platform_principal_by_id(session, principal_id=principal_id)
+
+
+async def lock_cli_principal_for_delete(
+    session: AsyncSession,
+    *,
+    principal_id: uuid.UUID,
+) -> CliPrincipalRow | None:
+    rows = await lock_cli_principals_for_delete(session, principal_ids=(principal_id,))
+    return rows[0] if rows else None
+
+
+async def _platform_principal_by_id(
+    session: AsyncSession,
+    *,
+    principal_id: uuid.UUID,
+    lock: Literal["share", "delete"] | None = None,
+) -> PlatformPrincipalRow | None:
+    stmt = select(PlatformPrincipal).where(PlatformPrincipal.id == principal_id)
+    if lock is not None:
+        stmt = stmt.with_for_update(read=lock == "share").execution_options(populate_existing=True)
+    row = await session.scalar(stmt)
+    return PlatformPrincipalRow.model_validate(row) if row is not None else None
+
+
+async def lock_platform_principal(
+    session: AsyncSession, *, principal_id: uuid.UUID, deleting: bool = False
+) -> PlatformPrincipalRow | None:
+    """Recheck the current identity under a lock held through approval write or erasure."""
+    return await _platform_principal_by_id(
+        session, principal_id=principal_id, lock="delete" if deleting else "share"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PersonalIdentity:
+    tenant_id: UUID
+    account_id: UUID
+    principal_id: UUID
+    platform: Literal["discord"]
+    workspace_id: str
+    platform_user_id: str
+
+
+class _PersonalKeyIdentity(NamedTuple):
+    tenant_id: uuid.UUID
+    platform: str
+    workspace_id: str
+    provision_status: str
+    archived_at: object
+    retired_at: object
+    account_id: uuid.UUID | None
+    home_tenant_id: uuid.UUID | None
+    role: str | None
+    person_id: uuid.UUID | None
+    kind: str | None
+    status: str | None
+    principal_id: uuid.UUID | None
+    platform_user_id: str | None
+    foreign_home_id: str | None
+    synced: uuid.UUID | None
+    member: str | None
+
+
+async def _read_personal_identity_rows(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+) -> Sequence[_PersonalKeyIdentity]:
+    from daimon.core.stores import read_persisted_columns
+
+    statement = (
+        select(
+            Tenant.id.label("tenant_id"),
+            Tenant.platform,
+            Tenant.external_id.label("workspace_id"),
+            Tenant.provision_status,
+            Tenant.archived_at,
+            Tenant.retired_at,
+            Account.id.label("account_id"),
+            Account.tenant_id.label("home_tenant_id"),
+            Account.role,
+            WebPerson.id.label("person_id"),
+            WebPerson.kind,
+            WebPerson.status,
+            PlatformPrincipal.id.label("principal_id"),
+            PlatformPrincipal.external_id.label("platform_user_id"),
+            PlatformPrincipal.foreign_home_id,
+            WorkspaceMemberSync.tenant_id.label("synced"),
+            WorkspaceMember.platform_user_id.label("member"),
+        )
+        .select_from(Tenant)
+        .outerjoin(Account, Account.id == account_id)
+        .outerjoin(
+            WebPerson, (WebPerson.tenant_id == Tenant.id) & (WebPerson.account_id == Account.id)
+        )
+        .outerjoin(
+            PlatformPrincipal,
+            (PlatformPrincipal.account_id == Account.id)
+            & (PlatformPrincipal.tenant_id == Tenant.id)
+            & (PlatformPrincipal.platform == Tenant.platform),
+        )
+        .outerjoin(
+            WorkspaceMember,
+            (WorkspaceMember.tenant_id == Tenant.id)
+            & (WorkspaceMember.platform_user_id == PlatformPrincipal.external_id),
+        )
+        .outerjoin(WorkspaceMemberSync, WorkspaceMemberSync.tenant_id == Tenant.id)
+        .where(Tenant.id == tenant_id)
+        .order_by(PlatformPrincipal.id)
+    )
+    rows = (await read_persisted_columns(session, statement, reject_new=True)).all()
+    return [_PersonalKeyIdentity(*row) for row in rows]
+
+
+async def personal_identity(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    account_id: UUID,
+) -> PersonalIdentity | PersonalKeyOwnerFailure:
+    identities = await _read_personal_identity_rows(
+        session, tenant_id=tenant_id, account_id=account_id
+    )
+    if not identities:
+        return "missing_tenant"
+    identity = identities[0]
+    if identity.account_id is None:
+        return "link"
+    if any(row.status == "suspended" for row in identities):
+        return "suspended"
+    people = {row.person_id: row for row in identities if row.person_id is not None}
+    if len(people) > 1:
+        return "link"
+    if any(person.kind != "member" or person.status != "active" for person in people.values()):
+        return "membership"
+    if failure := _personal_workspace_failure(identity):
+        return failure
+    return _current_personal_identity(identities, account_id=identity.account_id)
+
+
+def _personal_workspace_failure(
+    identity: _PersonalKeyIdentity,
+) -> Literal["link", "membership"] | None:
+    from daimon.core.evals.eval_tenant import is_eval_tenant
+
+    if (
+        is_eval_tenant(identity.tenant_id)
+        or identity.platform != "discord"
+        or identity.provision_status != "ready"
+        or identity.archived_at is not None
+        or identity.retired_at is not None
+    ):
+        return "membership"
+    if identity.home_tenant_id != identity.tenant_id:
+        return "link"
+    return None
+
+
+def _current_personal_identity(
+    identities: Sequence[_PersonalKeyIdentity], *, account_id: UUID
+) -> PersonalIdentity | PersonalKeyOwnerFailure:
+    identity = identities[0]
+    if identity.role not in {"user", "admin"}:
+        return "membership"
+    platform_user_id = identity.platform_user_id
+    if (
+        len(identities) != 1
+        or identity.principal_id is None
+        or not is_canonical_id(platform_user_id)
+    ):
+        return "link"
+    if identity.foreign_home_id is not None:
+        return "membership"
+    if not _matches_personal_workspace(identity.tenant_id, identity.workspace_id):
+        return "link"
+    if identity.synced is None or identity.member is None:
+        return "membership"
+    return PersonalIdentity(
+        tenant_id=identity.tenant_id,
+        account_id=account_id,
+        principal_id=identity.principal_id,
+        platform="discord",
+        workspace_id=identity.workspace_id,
+        platform_user_id=platform_user_id,
+    )
+
+
+def _matches_personal_workspace(tenant_id: UUID, workspace_id: str) -> bool:
+    from daimon.core.ma_identity import derive_tenant_uuid
+
+    return (
+        is_canonical_id(workspace_id)
+        and derive_tenant_uuid(platform="discord", workspace_id=workspace_id) == tenant_id
+    )
+
+
+async def _lock_personal_membership(
+    session: AsyncSession,
+    *,
+    expected: PersonalIdentity,
+) -> Literal["link", "membership"] | None:
+    from daimon.core.stores import read_persisted_columns
+
+    account = (
+        select(Account.id)
+        .where(Account.id == expected.account_id, Account.tenant_id == expected.tenant_id)
+        .with_for_update()
+    )
+    if (
+        await read_persisted_columns(session, account, reject_new=True)
+    ).scalar_one_or_none() is None:
+        return "link"
+    member = (
+        select(WorkspaceMember.platform_user_id)
+        .where(
+            WorkspaceMember.tenant_id == expected.tenant_id,
+            WorkspaceMember.platform_user_id == expected.platform_user_id,
+        )
+        .with_for_update(read=True)
+    )
+    if (
+        await read_persisted_columns(session, member, reject_new=True)
+    ).scalar_one_or_none() is None:
+        return "membership"
+    marker = (
+        select(WorkspaceMemberSync.tenant_id)
+        .where(WorkspaceMemberSync.tenant_id == expected.tenant_id)
+        .with_for_update(read=True)
+    )
+    if (
+        await read_persisted_columns(session, marker, reject_new=True)
+    ).scalar_one_or_none() is None:
+        return "membership"
+    return None
+
+
+async def lock_personal_identity(
+    session: AsyncSession,
+    *,
+    expected: PersonalIdentity,
+) -> PersonalIdentity | PersonalKeyOwnerFailure:
+    if failure := await _lock_personal_membership(session, expected=expected):
+        return failure
+    current = await personal_identity(
+        session, tenant_id=expected.tenant_id, account_id=expected.account_id
+    )
+    if isinstance(current, PersonalIdentity) and current != expected:
+        return "link"
+    return current
 
 
 async def list_cli_principals_for_account(
@@ -235,8 +491,36 @@ async def list_platform_principals_for_account(
     session: AsyncSession, *, account_id: uuid.UUID
 ) -> list[PlatformPrincipalRow]:
     stmt = select(PlatformPrincipal).where(PlatformPrincipal.account_id == account_id)
-    rows = (await session.execute(stmt)).scalars().all()
-    return [PlatformPrincipalRow.model_validate(r) for r in rows]
+    return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
+
+
+async def lock_cli_principals_for_delete(
+    session: AsyncSession,
+    *,
+    principal_ids: Collection[uuid.UUID],
+) -> list[CliPrincipalRow]:
+    stmt = (
+        select(CliPrincipal)
+        .where(CliPrincipal.id.in_(principal_ids))
+        .order_by(CliPrincipal.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return [CliPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
+
+
+async def lock_platform_principals_for_delete(
+    session: AsyncSession, *, principal_ids: Collection[uuid.UUID]
+) -> list[PlatformPrincipalRow]:
+    """Lock fenced identities by UUID so moved rows can be distinguished from absent rows."""
+    stmt = (
+        select(PlatformPrincipal)
+        .where(PlatformPrincipal.id.in_(principal_ids))
+        .order_by(PlatformPrincipal.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
 
 
 async def list_tenant_chat_platforms(

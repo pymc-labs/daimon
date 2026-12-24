@@ -41,6 +41,8 @@ async def test_admits_without_anthropic_key_or_calls(
 ):
     monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # A keyed install looks a name no record holds up at Anthropic; this one has no key.
+    monkeypatch.setattr("daimon.core.turn.admission.anthropic_configured", lambda _client: False)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await make_tenant_config(
@@ -70,7 +72,6 @@ async def test_admits_without_anthropic_key_or_calls(
         authorized, environment_spec(), key="env"
     )
 
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     deps = replace(
         deps_for_pinned_mux(ForbiddenAnthropic(), db_session_factory),
         channel_backends=True,
@@ -194,30 +195,29 @@ async def test_bound_responder_is_an_exact_id_never_a_name(db_session, db_sessio
 async def test_agent_selected_selfhosted_is_refused_before_anthropic(
     db_session, db_session_factory, monkeypatch, agent_backends
 ):
-    from uuid import uuid4
-
+    """A record agent's stored self-hosted choice the tenant's offer cannot run (here a
+    legacy one with no model) is refused at its preference, never reaching Anthropic."""
+    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores import agent_backends as preferences
 
     monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
     await make_tenant_config(
         db_session, tenant=tenant, agent_name="daimon", environment_name="default"
     )
-    from sqlalchemy import text
-
-    # Model an invalid legacy row inside this test's isolated DDL schema.
-    await db_session.execute(
-        text(
-            "ALTER TABLE agent_backend_revision DROP CONSTRAINT ck_agent_backend_provider,"
-            " DROP CONSTRAINT ck_agent_backend_environment"
-        )
+    await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
+    await db_session.commit()
+    authorized = scope(str(tenant.id), str(account.id))
+    agent = await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
+    await SelfHostedEnvironments(db_session_factory).create(
+        authorized, environment_spec(), key="env"
     )
     await preferences.put_revision(
         db_session,
         tenant_id=tenant.id,
-        agent_id=uuid4(),
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.ref.id),
         local=1,
         backend=LOOP.provider,
         digest="legacy",
@@ -231,7 +231,7 @@ async def test_agent_selected_selfhosted_is_refused_before_anthropic(
         channel_backends=True,
         agent_backends=agent_backends,
     )
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
+    with pytest.raises(AdmissionDenied, match="backend_unsupported") as refused:
         await admit(
             deps,
             origin="chat",
@@ -242,6 +242,7 @@ async def test_agent_selected_selfhosted_is_refused_before_anthropic(
             channel_id="channel",
             now=datetime.now(UTC),
         )
+    assert refused.value.cause == "agent_backend"
     await drain_outcomes()
 
 
@@ -296,7 +297,6 @@ async def test_keyed_name_only_config_resolves_the_record_holding_the_name(
     await SelfHostedEnvironments(db_session_factory).create(
         authorized, environment_spec(), key="env"
     )
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     deps = replace(
         deps_for_pinned_mux(ForbiddenAnthropic(), db_session_factory),
         channel_backends=True,
@@ -315,5 +315,58 @@ async def test_keyed_name_only_config_resolves_the_record_holding_the_name(
             now=datetime.now(UTC),
         )
 
-    assert denied.value.cause == "agent_backend", f"the record path refuses: {denied.value!r}"
+    assert denied.value.cause == "record_on_claude", f"the record path refuses: {denied.value!r}"
+    await drain_outcomes()
+
+
+async def test_a_step_runs_its_own_model_on_a_selfhosted_channel_pin(
+    db_session, db_session_factory, monkeypatch
+):
+    """The harness record a self-hosted pin runs takes a workflow step's offered model."""
+    from daimon.core._models import Tenant
+    from daimon.core.selfhosted_models import refresh_catalog
+
+    from ..test_selfhosted_models import ASTRA, ENVIRON, FLASH, FakeHarness, selfhosted_setup
+
+    monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    setup = await selfhosted_setup(db_session)
+    async with FakeHarness([ASTRA, FLASH]).client() as http:
+        await refresh_catalog(
+            db_session_factory, setup, http=http, environ=ENVIRON, now=datetime.now(UTC)
+        )
+    tenant = await db_session.get(Tenant, setup.tenant_id)
+    account = await make_account(db_session, tenant=tenant)
+    await make_tenant_config(
+        db_session, tenant=tenant, agent_name="daimon", environment_name="default"
+    )
+    await set_funding_mode(db_session, tenant_id=setup.tenant_id, funding_mode="operator_funded")
+    authorized = scope(str(setup.tenant_id), str(account.id))
+    await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
+    lane = ConfigRevision.create(
+        channel_ref(setup.tenant_id, "discord", "channel"),
+        1,
+        resolve_default(
+            BackendConfig(backend=LOOP.provider, profile=LOOP.profile_id, model=FLASH["id"])
+        ),
+    )
+    await mux_state.put_config_revision(db_session, lane)
+    await db_session.commit()
+    deps = replace(
+        deps_for_pinned_mux(ForbiddenAnthropic(), db_session_factory), channel_backends=True
+    )
+    result = await admit(
+        deps,
+        origin="routine",
+        tenant_id=setup.tenant_id,
+        requester_org=RequesterOrg.HOST,
+        platform="discord",
+        external_user_id="caller",
+        channel_id="channel",
+        now=datetime.now(UTC),
+        step_model=ASTRA["id"],
+    )
+    assert result.backend_revision is not None and result.backend_revision_origin == "channel"
+    assert result.backend_revision.model == ASTRA["id"], "the step's model, not the pin's"
+    assert result.backend_revision.local != lane.local, "a revision of its own"
     await drain_outcomes()

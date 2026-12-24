@@ -133,7 +133,9 @@ async def test_purge_principal_when_limit_history_then_anonymizes_and_keeps_char
 ) -> None:
     principal_id, _ = await _person_with_limit_history(db_session)
     report = (
-        await purge_principal(sm=db_session_factory, principal_id=principal_id, kind="platform")
+        await purge_principal(
+            doors=(), sm=db_session_factory, principal_id=principal_id, kind="platform"
+        )
     ).db
     counts = (
         report.support_escalations,
@@ -160,7 +162,9 @@ async def test_purge_principal_when_limit_history_then_anonymizes_and_keeps_char
     limits = (await db_session.execute(select(SupportLimit))).scalars().all()
     assert [lim.platform_user_id for lim in limits] == [None], "only C1's own limit is left"
     again = (
-        await purge_principal(sm=db_session_factory, principal_id=principal_id, kind="platform")
+        await purge_principal(
+            doors=(), sm=db_session_factory, principal_id=principal_id, kind="platform"
+        )
     ).db
     assert again.support_requests_anonymized == 0, "a re-run finds no one left to erase"
 
@@ -170,7 +174,11 @@ async def test_purge_account_when_limit_history_then_matches_its_preview(
 ) -> None:
     _, account_id = await _person_with_limit_history(db_session)
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account_id)
-    report = (await purge_account(sm=db_session_factory, account_id=account_id)).db
+    report = (
+        await purge_account(
+            doors=(), confirmation=None, sm=db_session_factory, account_id=account_id
+        )
+    ).db
     assert (
         (
             preview.support_requests_anonymized.count,

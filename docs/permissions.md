@@ -1,12 +1,8 @@
 # Permissions
 
-What each channel rule, agent rule and tool rule limits, who can change them,
-and which turns are held to one channel. Read it before you restrict a channel,
-pin an agent to one, or let clients into a shared channel.
-
 Two rules say what reaches whom. A **channel rule** says whose turns may read a
 channel and who may write in it. An **agent rule** says where an agent may run.
-Every limit below follows from these two. Who owns what is on
+Who owns what is on
 [isolation.md](isolation.md), and who counts as an admin on
 [admins.md](admins.md).
 
@@ -35,7 +31,7 @@ thread takes the strictest of its own, its channel's and its category's rule.
 On Discord, a direct @mention in a `writers: none` channel gets a lock
 reaction and a DM naming the rule, so "not allowed here" does not look like
 "Daimon is down". It sends at most one per person per channel within
-[the cooldown](configuration.md#daimon_discord__protected_channel_notice_cooldown_min).
+[the cooldown](https://pymc-labs.github.io/daimon/configuration/#daimon_discord__protected_channel_notice_cooldown_min).
 
 ## What a channel rule limits
 
@@ -97,19 +93,14 @@ MCP tool on one agent:
 daimon agents tool-rules --help
 ```
 
-The MCP tool `set_agent_tool_rule` does the same. The key is exactly
-`server/tool`, bound to the agent and the server URL attached under that name.
-A server name never contains `/`, and attaching one is refused.
-Changing either makes the rule stop matching. Only a person can edit rules: an
-agent key, or an agent acting for an admin, is refused. Every edit is audited.
-Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
-([configuration.md](configuration.md#daimon_tool_safety__enabled)) and
-`DAIMON_TOOL_SAFETY__AGENT_RULES`
-([configuration.md](configuration.md#daimon_tool_safety__agent_rules)) are true.
+Only human admins can edit rules, and each edit is audited. The
+`set_agent_tool_rule` MCP tool takes an exact `server/tool` key, bound to the
+agent and server URL. Renaming the server or changing its URL breaks the match. Enable
+[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules)
+to use agent rules. Tool safety defaults on. Agent rules default off.
 
-- **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` beats `ask`, which beats
-  `allow`; the operator's deny list beats all.
+- **Scope.** Channel rules cover the channel and its threads. `deny` beats
+  `ask`, which beats `allow`. The operator's deny list beats all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
   for a read and refuses unattended outside
@@ -131,32 +122,44 @@ save, and stored ones are ignored and logged. An agent whose Daimon toolset
 enables tools by name sees exactly those tools, listed under their own names.
 
 A third-party tool is a read or a write by its name, unless
-[`DAIMON_TOOL_SAFETY__EFFECTS`](configuration.md#daimon_tool_safety__effects)
+[`DAIMON_TOOL_SAFETY__EFFECTS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__effects)
 pins it. For a server listed in
-[`DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS`](configuration.md#daimon_tool_safety__trusted_annotations),
+[`DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__trusted_annotations),
 the server's own read-only and destructive hints decide instead.
 
 A rule on a publish tool makes it ask in every channel and refuse in routines,
 even where the rule does not name the channel.
 
-> **Warning:** OpenAI, Gemini and self-hosted agents cannot ask first on
-> Daimon's tools. Their turn is refused when the agent has an `ask` rule or a
-> channel-scoped `deny` on one. Agent-wide `deny` rules still work.
-> The operator log records `turn.backend_unsupported`.
+> **Note:** On OpenAI and Gemini, an `ask` rule on a Daimon tool posts an
+> Approve card, as on Claude, and so does a self-hosted agent's. Agent-wide
+> `deny` rules always apply. With the `host_call_gate` feature off, an OpenAI or
+> Gemini turn whose agent has an `ask` rule is refused, and the operator log
+> records `turn.backend_unsupported`.
+
+### Rooms pinned to a Space
+
+The room's agent pin chooses who answers in a fresh thread. The Space
+controls access. `deny` and `ask` rules follow the agent until a Space holds
+them. The agent's room set, a Space for its pinned rooms, keeps its keys and rules.
+
+When moving a room out of that set, unpin the agent, apply, and pin it again
+even if apply is refused. The default agent can answer while the pin is unset.
+[Switch-day steps](switch-day.md#8-store-the-reviewed-permissions).
 
 ## Approval overrides
 
 Admins choose whether attended chat asks before a third-party MCP write, for the
 workspace, an agent, a channel or a thread. The most specific choice wins, and an
 inherited default asks. [Approvals](approvals.md) covers the values, per-agent
-settings, direct messages and who may change them. They apply while `DAIMON_TOOL_SAFETY__ENABLED` is on.
+settings, direct messages and who may change them. They apply while tool safety is on.
 
 An override relaxes only a third-party write. Deny and `ask` rules still apply,
-and Daimon's own confirmed actions, publishing and permission changes always ask.
+and Daimon's own confirmed actions and permission changes always ask.
+[Publishing](#publishing) still asks in restricted sessions.
 Allow writes covers chat replies only. A DM ignores it unless
 [`dm_approvals`](approvals.md#approvals-in-direct-messages) is on, and routines and
 watches follow the
-[unattended rule](configuration.md#daimon_tool_safety__unattended_writes). An
+[unattended rule](unattended.md#how-tool-calls-are-decided). An
 unreadable setting asks.
 
 > **Warning:** Older builds cannot read a policy with saved overrides and
@@ -204,24 +207,25 @@ previous one.
 
 ## Use coding keys
 
-**Use from your coding tools** on an agent's Details makes a key that lets
-Claude Code or another coding tool talk to that one agent. A server admin can
-make one for any agent, and an agent's owner for that agent only. Teams offers
-it to admins only.
+Open **Details → Use from your coding tools** to connect Claude Code or another
+coding tool to one agent. Server admins can create keys for any agent (90 days).
+Owners can create keys for their agents (30 days). Teams requires an admin.
 
-The key acts as the person who made it, with their ordinary member powers and
-never an admin's. Its holder sees only the agent-chat tools. Turns are billed
-to, and capped for, that person's account. An admin's key lasts 90 days and an
-owner's 30.
+A key grants only agent-chat tools with its creator's member permissions.
+Their account pays for turns and sets the spending cap.
 
-Each request checks that the key's maker is still an admin or owns the agent.
-Demoting an admin or removing an owner stops their keys on the next request; a
-running session keeps its one-hour credential. Leaving the server revokes no
-key; an admin removes them as owner. Archiving the agent revokes its keys.
+MCP checks admin or owner status on every request. Demotion or removal stops
+the key on the next request. Leaving the server alone doesn't revoke access.
+An admin must remove ownership. Running sessions keep their one-hour credential.
+These controls revoke keys when archiving agents.
 
-**Coding keys** on Details lists an agent's live keys, never the token (shown
-once). An owner sees and revokes only their own keys. An admin sees and revokes
-every key for the agent.
+**Details → Coding keys** lists live keys. Owners can view and revoke their own.
+Admins can manage all of them. Copy the token at creation. It's shown once.
+
+After a [workspace move](operations.md#move-to-another-anthropic-workspace),
+MCP uses `workspace_move_map` to recognize keys issued before the agent was
+copied. Keep your client configuration. Expiry and channel limits still apply.
+Replace keys from two moves ago.
 
 ## Publishing
 
@@ -302,7 +306,7 @@ are not `own`. If Slack cannot answer, it says **Outsider check skipped**.
 
 Channel and agent rules are admins' calls. Set them from:
 
-- chat: `set_channel_rule` and `set_agent_rule` ([MCP tools](mcp-tools.md));
+- chat: `set_channel_rule` and `set_agent_rule` ([MCP tools](https://pymc-labs.github.io/daimon/mcp-tools/));
 - panels: a channel's **Permissions** screen, from Who answers where in the
   Discord and Slack setup panels, and the Channel settings dialog on Teams;
 - the CLI.

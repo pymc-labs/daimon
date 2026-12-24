@@ -1,0 +1,8 @@
+{
+  "captured_on": "2026-12-23",
+  "capture": "Gemini workspace snapshot paths observed in the output-delivery log when the hook files were attached to the answer. Only the two relevant paths are retained.",
+  "paths": [
+    ".agents/hooks-scripts/daimon-packages.sh",
+    ".agents/hooks.json"
+  ]
+}

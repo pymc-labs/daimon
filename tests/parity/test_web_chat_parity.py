@@ -32,7 +32,7 @@ from daimon.adapters.web.app import create_app
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.config import Settings, WebSettings
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.mcp_identity import encode_seed, generate_signing_key
+from daimon.core.mcp_identity import IdentitySigner, encode_seed, generate_signing_key
 from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TABLE = Path(__file__).with_name("web_chat_parity.json")
 # Only these may go down: fill a gap, then lower the literal. 11 of them are the workflow
 # web routes with no chat tool yet (delete, discard, request, restore, routine moves, webhooks).
-MAX_GAPS = 16
+MAX_GAPS = 15
 MAX_READ_GAPS = 0
 
 PLATFORMS = frozenset({"discord", "slack", "teams"})
@@ -83,7 +83,7 @@ def _app_routes() -> list[APIRoute]:
         sessionmaker=async_sessionmaker(class_=AsyncSession),
         http_client=httpx.AsyncClient(),
         fernet=build_multifernet((Fernet.generate_key().decode(),)),
-        identity_key=key,
+        identity_signer=IdentitySigner(key, door_names=settings.mcp_identity.door_names),
     )
     return [r for r in create_app(runtime).routes if isinstance(r, APIRoute)]
 

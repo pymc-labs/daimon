@@ -36,13 +36,14 @@ from daimon.core.credential_env import (
     github_repo_map_sha256,
     github_repo_script_sha256,
 )
+from daimon.core.db_transient import sqlstate
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.github_app_session import effective_repo_plan
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import memory_scope
 from daimon.core.session_compat import valid_unavailable_repo_urls
-from daimon.core.session_fence_retry import try_fence
+from daimon.core.session_fence_retry import try_fence_or_busy
 from daimon.core.session_ports_compat import retrieve_session_record, session_scope
 from daimon.core.session_snapshot import (
     MaSkill,
@@ -51,6 +52,7 @@ from daimon.core.session_snapshot import (
     fingerprint_identity,
     fingerprint_mutable,
     hash_env_bytes,
+    needs_chat_session,
     snapshot_from_retrieved_session,
 )
 from daimon.core.stores.agent_files import list_agent_files
@@ -69,6 +71,7 @@ from daimon.core.stores.thread_sessions import record_snapshot
 from daimon.core.stores.worker_ownership import owner_is_alive
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -102,6 +105,7 @@ class PreparedReplacement:
 
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     """Empty when the destination model does not accept `system.message`."""
+    has_previous_session: bool = False
 
 
 class WorkspaceTransfer(Protocol):
@@ -155,6 +159,7 @@ class FreshSessionFactory(Protocol):
         predecessor_id: uuid.UUID | None = None,
         transfer_file_id: str | None = None,
         transfer_kind: TransferKind | None = None,
+        fresh_start: bool = False,
     ) -> FreshSession: ...
 
 
@@ -174,7 +179,17 @@ async def lock_preparation(
     Postgres (`hashtextextended`), never with Python's salted `hash()`.
     """
     key = f"{LOCK_NAMESPACE}:{tenant_id}:{platform}:{thread_id}:{account_id}"
-    await try_fence(session, key)
+    try:
+        await try_fence_or_busy(session, key)
+    except DBAPIError as error:
+        if sqlstate(error) != "57014":
+            raise
+        from daimon.core.turn.errors import SessionBusyError
+
+        raise SessionBusyError(
+            pending_reasons=("session_unavailable",),
+            retry_after=dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1),
+        ) from error
 
 
 async def turn_is_active(
@@ -347,6 +362,7 @@ async def desired_snapshot_for(
     public_url: str | None,
     requires_chat_session: bool = False,
     memory_read_only: bool = False,
+    shared_memory_read_only: bool = False,
     asks_before_publishing: bool = False,
     confirmed_tools: frozenset[str] = frozenset(),
     daimon_rule_tools: frozenset[str] = frozenset(),
@@ -358,6 +374,7 @@ async def desired_snapshot_for(
     memory_hold: TurnHold | None = None,
     identity: SessionIdentity = DEFAULT_IDENTITY,
     model_effort: str | None = None,
+    loadable_skills: Sequence[MaSkill] = (),
 ) -> SessionSnapshot:
     """What a session created right now, for this caller, would freeze.
 
@@ -372,8 +389,8 @@ async def desired_snapshot_for(
     it (`session_compat`); the caller's next new session mounts it.
 
     `identity` is the session's identity features: the recorded session's own for a
-    live one, so changing them never replaces it. `channel_skills` and
-    `system_override` come already filtered by it.
+    live one, so changing them never replaces it. `channel_skills`, `loadable_skills`
+    and `system_override` come already filtered by it.
 
     `memory_hold` is the held place, if the turn is held: its channel's store is
     then the only memory (`memory_store_id`), and there is no personal store.
@@ -414,6 +431,20 @@ async def desired_snapshot_for(
             identity=identity,
         )
 
+    shared_memory_read_only = shared_memory_read_only and memory_hold is None
+    if (
+        shared_memory_read_only
+        and recorded is not None
+        and recorded.ma_agent_id == agent.id
+        and recorded.memory_scope is None
+    ):
+        # A live private session with a missing mount is already safe. Retry mounting
+        # on its next fresh session, even if a store binding now exists in the DB.
+        if recorded.memory_store_id is None:
+            memory_store_id = None
+        if recorded.personal_memory_store_id is None:
+            personal_memory_store_id = None
+
     excluded = (
         valid_unavailable_repo_urls(recorded, now=dt.datetime.now(dt.UTC))
         if recorded is not None
@@ -432,15 +463,28 @@ async def desired_snapshot_for(
     # still needs the helper when another installation refused its mint, and
     # one installation with several token groups gets it too (helper entries).
     has_multi_installation_tokens = bool(app_urls[2]) or bool(app_urls[3])
+    hidden = await resolve_hidden_mcp_server_names(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_uuid,
+        account_id=account_id,
+        server_urls={server.name: server.url for server in agent.mcp_servers},
+    )
+    requires_chat_session = requires_chat_session and needs_chat_session(
+        agent,
+        uses_receiver_session_credentials=(
+            recorded is not None
+            and (
+                recorded.uses_receiver_session_credentials or recorded.receiver_vault_id is not None
+            )
+        ),
+        toolset=toolset,
+        hidden=hidden,
+    )
+    grant = None if recorded is None else recorded.chat_session_id
     desired = desired_snapshot(
         agent,
-        hidden_mcp_server_names=await resolve_hidden_mcp_server_names(
-            sessionmaker,
-            tenant_id=tenant_id,
-            agent_id=agent_uuid,
-            account_id=account_id,
-            server_urls={server.name: server.url for server in agent.mcp_servers},
-        ),
+        hidden_mcp_server_names=hidden,
         environment_id=environment_id,
         github_mode="app",
         repo_urls=app_urls[1],
@@ -459,6 +503,7 @@ async def desired_snapshot_for(
         repo_branch=None,
         memory_store_id=memory_store_id,
         memory_read_only=memory_read_only,
+        shared_memory_read_only=shared_memory_read_only,
         personal_memory_store_id=personal_memory_store_id,
         asks_before_publishing=asks_before_publishing,
         confirmed_tools=confirmed_tools,
@@ -466,7 +511,11 @@ async def desired_snapshot_for(
         toolset=toolset,
         legacy_memory_servers=legacy_memory_servers,
         vault_id=None if recorded is None else recorded.vault_id,
-        chat_session_id=None if recorded is None else recorded.chat_session_id,
+        chat_session_id=(
+            None
+            if recorded is not None and recorded.receiver_only and not requires_chat_session
+            else grant
+        ),
         # The session's own mode, never the router setting's current value.
         github_transport="direct" if recorded is None else recorded.github_transport,
         env_file_id=None if recorded is None else recorded.env_file_id,
@@ -477,8 +526,9 @@ async def desired_snapshot_for(
         ),
         channel_skills=channel_skills,
         system_override=system_override,
-        agent_skills=identity.agent_skills,
+        identity=identity,
         identity_features=identity.stored(),
+        loadable_skills=loadable_skills,
         mcp_hold=mcp_hold,
         memory_scope=memory_scope(memory_hold),
         model_effort=model_effort,
@@ -486,11 +536,5 @@ async def desired_snapshot_for(
         public_url=public_url,
     )
     return desired.model_copy(
-        update={
-            "chat_session_id": (
-                (recorded.chat_session_id if recorded is not None else None) or "required"
-            )
-            if requires_chat_session
-            else None
-        }
+        update={"chat_session_id": (grant or "required") if requires_chat_session else None}
     )

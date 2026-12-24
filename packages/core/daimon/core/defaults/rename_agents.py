@@ -21,6 +21,8 @@ from typing import Final
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import (
     BUILTIN_AGENT_NAME,
@@ -30,6 +32,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
 )
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.defaults.report import Action, ResourceOutcome
 from daimon.core.errors import DefaultsError
 from daimon.core.ma import update_agent_with_version_retry
@@ -43,6 +46,7 @@ from daimon.core.stores.agent_rename import (
     rename_policy_keys,
     rename_selfhosted_agent,
 )
+from mux.contracts.ids import Scope
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -152,6 +156,14 @@ def _serves_renamed_seeded(
     )
 
 
+def agent_scope(agent_id: str, tenant_id: uuid.UUID) -> Scope:
+    """The scope that writes `agent_id`: the operator's for a record Daimon keeps, which has no
+    account of its own to act as, else the tenant's service scope."""
+    if agent_id.startswith(DAIMON_ID_PREFIXES):
+        return owned_scope(tenant_id, None)
+    return resource_scope(tenant_id=str(tenant_id))
+
+
 async def rename_on_provider(
     client: AsyncAnthropic,
     agent: BetaManagedAgentsAgent,
@@ -159,8 +171,10 @@ async def rename_on_provider(
     tenant_id: uuid.UUID,
     old: str,
     new: str,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> None:
-    scope = resource_scope(tenant_id=str(tenant_id))
+    """Rename `agent` and its stamp; `records` routes a Daimon-kept agent to its record."""
+    scope = agent_scope(agent.id, tenant_id)
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         metadata = dict(fresh.metadata)
@@ -184,9 +198,10 @@ async def rename_on_provider(
             version=fresh.version,
             payload={"name": renamed, "metadata": metadata},
             scope=scope,
+            records=records,
         )
 
-    await update_agent_with_version_retry(client, agent.id, _apply, scope=scope)
+    await update_agent_with_version_retry(client, agent.id, _apply, scope=scope, records=records)
 
 
 @dataclass(frozen=True)
@@ -283,6 +298,7 @@ async def rename_seeded_agent(
     if rename is None or dry_run:
         return None if rename is None else rename.outcome
     async with session_factory() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": lock_key}
         )

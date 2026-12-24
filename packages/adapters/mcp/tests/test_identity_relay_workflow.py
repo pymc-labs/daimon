@@ -21,9 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .test_identity_relay import OWNER, SERVER, _Person, _token, _tool_call
 from .test_identity_relay_room import _facts, _signed, _sql
 
-DM_SERVER = SERVER.model_copy(
-    update={"routine_claims": True, "dm_routine_claims": True, "requester_meta": True}
-)
+STAMPING = SERVER.model_copy(update={"requester_meta": True})
 WS = "discord:guild-1"
 
 
@@ -81,11 +79,11 @@ async def test_a_step_at_a_channel_signs_its_workflow_as_the_routine_there_would
         "helper", routine_id=row.id, owner=OWNER, destination=routine_destination_key(row),
         execution=fire,
     )  # fmt: skip
-    claims, stamp = await _signed(sm, await _token(sm, person, routine), DM_SERVER, body)
+    claims, stamp = await _signed(sm, await _token(sm, person, routine), STAMPING, body)
     step = RelayBinding(
         "helper", workflow_run_id=run_id, execution=lane_grant(run_id, lane), owner=OWNER
     )
-    as_step = await _signed(sm, await _token(sm, person, step), DM_SERVER, body)
+    as_step = await _signed(sm, await _token(sm, person, step), STAMPING, body)
     async with sm() as s:
         bound = await bound_step(
             s,
@@ -114,13 +112,13 @@ async def test_a_private_step_signs_its_run_as_persons_dm(db_session: AsyncSessi
     step = RelayBinding(
         "helper", workflow_run_id=run_id, execution=grant, owner=OWNER, dm_channel="777"
     )
-    claims, _ = await _signed(sm, await _token(sm, person, step), DM_SERVER, body)
+    claims, _ = await _signed(sm, await _token(sm, person, step), STAMPING, body)
     assert (claims["channel"], claims["room"], claims["sub"]) == ("777", "dm", f"discord:{OWNER}")
     assert claims["workflow"] == str(world.workflow_id) and "routine" not in claims, claims
     other = RelayBinding(
         "helper", workflow_run_id=run_id, execution=grant, owner="999", dm_channel="777"
     )
-    unbound, _ = await _signed(sm, await _token(sm, person, other), DM_SERVER, body)
+    unbound, _ = await _signed(sm, await _token(sm, person, other), STAMPING, body)
     assert "workflow" not in unbound and "room" not in unbound, "another person signs nothing"
 
 
@@ -172,7 +170,7 @@ async def test_each_running_step_and_item_signs_its_own_lane(db_session: AsyncSe
             "helper", workflow_run_id=run.id, execution=lane_grant(run.id, lane), owner=OWNER
         )
         claims, _ = await _signed(
-            world.sm, await _token(world.sm, _person(world), step), DM_SERVER, body
+            world.sm, await _token(world.sm, _person(world), step), STAMPING, body
         )
         return claims.get("workflow"), claims.get("workflow_rev")
 

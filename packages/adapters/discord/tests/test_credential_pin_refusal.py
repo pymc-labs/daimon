@@ -7,21 +7,32 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from daimon.adapters.discord.credential_origin import resolve_credential_target
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
+from daimon.core.config import McpSettings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def _assert_notice_sent(send: Any, text: str) -> None:
+    """The one call to `send` was a private card with exactly `text` and no embed."""
+    (call,) = send.call_args_list
+    assert "embed" not in call.kwargs and call.kwargs["ephemeral"] is True
+    assert "\n".join(component_text(call.kwargs["view"].to_components())) == text
 
 
 async def test_a_pinned_target_is_refused_before_the_form_is_consumed(
@@ -74,9 +85,7 @@ async def test_a_pinned_target_is_refused_before_the_form_is_consumed(
     )
 
     assert target is None
-    interaction.followup.send.assert_awaited_once_with(
-        embed=build_notice_embed(PIN_WRITE_REFUSAL), ephemeral=True
-    )
+    _assert_notice_sent(interaction.followup.send, PIN_WRITE_REFUSAL)
 
 
 async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
@@ -130,12 +139,14 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
         return None
 
     monkeypatch.setattr(credential_origin, "request_pin_refusal", early_check_passes)
+    settings = bare_settings()
+    settings.mcp = McpSettings(
+        public_url="https://daimon.example.com/mcp", jwt_secret=SecretStr("s")
+    )
     runtime = SimpleNamespace(
         anthropic=build_fake_anthropic(router.dispatch),
         sessionmaker=db_session_factory,
-        settings=SimpleNamespace(
-            mcp=SimpleNamespace(app_root_url="https://daimon.example.com", jwt_secret="s")
-        ),
+        settings=settings,
         turn_deps=replace(deps_for(None, None), fernet=object()),
     )
     interaction = SimpleNamespace(
@@ -150,9 +161,7 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
         row=row,
     )
 
-    interaction.followup.send.assert_awaited_once_with(
-        embed=build_notice_embed(PIN_WRITE_REFUSAL), ephemeral=True
-    )
+    _assert_notice_sent(interaction.followup.send, PIN_WRITE_REFUSAL)
     async with db_session_factory() as session:
         live = await peek_credential_request(session, token="tok-late-pin")
     assert live is not None and live.used_at is None, "the refused form was not spent"
@@ -237,6 +246,4 @@ async def test_an_admin_form_for_a_private_channels_agent_works_only_from_inside
     )
     assert refused is not inside
     if not inside:
-        interaction.followup.send.assert_awaited_once_with(
-            embed=build_notice_embed(SEALED_REFUSAL), ephemeral=True
-        )
+        _assert_notice_sent(interaction.followup.send, SEALED_REFUSAL)

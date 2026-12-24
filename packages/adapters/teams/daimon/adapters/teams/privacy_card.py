@@ -12,6 +12,7 @@ import uuid
 from daimon.adapters.teams.card_actions import button, error_text, heading, text_card, text_lines
 from daimon.core.privacy import (
     PRIVACY_TITLE,
+    RECEIVER_DELETE_RECEIPT,
     PurgePreview,
     cascade_lines,
     delete_scope_lines,
@@ -107,12 +108,15 @@ def confirm_card(
     bot: str = "daimon",
     error: str | None = None,
     providers: tuple[str, ...] = (),
+    scope: tuple[str, ...] | None = None,
 ) -> AdaptiveCard:
     """What deleting removes and keeps, then a typed-name confirmation."""
     body: list[CardElement] = [heading("Confirm delete")]
     if error:
         body.append(error_text(error))
-    body += _spaced(*delete_scope_lines(bot, providers))
+    if scope is None:
+        scope = delete_scope_lines(bot, providers)
+    body += _spaced(*scope)
     body += _spaced("⚡ **What will happen**")
     body += text_lines(*_will_happen(preview))
     body += _spaced(*_KEPT)
@@ -144,9 +148,14 @@ def post_delete_card(result: AccountPurgeResult, *, bot: str) -> AdaptiveCard:
         noun = "chat transcript" if sessions.failed == 1 else "chat transcripts"
         lines.append(f"We could not delete {sessions.failed} {noun} from Anthropic.")
         lines.append(f"You do not need to retry while {bot} keeps trying.")
+    memory_warning = result.personal_memory_warning(bot)
+    if memory_warning is not None:
+        lines.append(memory_warning)
+    if result.receiver_cleanup_queued:
+        lines.append(RECEIVER_DELETE_RECEIPT)
     return text_card(
         "⚠ Deletion incomplete"
-        if sessions.failed > 0 or sessions.upstream_error
+        if sessions.failed > 0 or sessions.upstream_error or memory_warning is not None
         else "✅ Account deleted",
         (
             f"Your {bot} account was deleted, but chat transcript deletion is incomplete."

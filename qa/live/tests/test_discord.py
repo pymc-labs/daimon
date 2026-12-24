@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import JsonValue
@@ -439,14 +441,26 @@ def test_progress_reaction_survives_cleanup_in_history(
     driver.trigger["reactions"] = [{"emoji": {"name": "👀"}}]
     driver.current = [{"id": "answer", "channel_id": "thread", "content": "DONE"}]
     original = driver.turn_messages
+    started = utcnow()
+    elapsed = 0.0
+
+    def advance(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(
+        "qa.live.discord.time", SimpleNamespace(monotonic=lambda: elapsed, sleep=advance)
+    )
+    monkeypatch.setattr("qa.live.discord.utcnow", lambda: started + timedelta(seconds=elapsed))
 
     def messages(channel_id: str, *, after: str, daimon_id: str) -> list[Message]:
         # Simulate a fast answer clearing its marker during the slower reads.
         driver.trigger["reactions"] = []
+        advance(0.01)
         return original(channel_id, after=after, daimon_id=daimon_id)
 
     monkeypatch.setattr(driver, "turn_messages", messages)
-    turn = Turn(1, "trigger", "parent", utcnow())
+    turn = Turn(1, "trigger", "parent", started)
     backend.collect(turn, 1)
     assert turn.trigger_reactions == []
     assert turn.trigger_reaction_history[0]["reactions"] == [{"emoji": {"name": "👀"}}]
@@ -466,6 +480,15 @@ def test_unpriced_model_preserves_larger_rounded_footer_cost(
     usage = backend.usage(turn)
     assert usage.models == ["claude-haiku-4-5-20251001"]
     assert usage.usd == 0.5 and usage.source == "turn_outcomes+footer_rounded"
+    # The plain summary line counts; spend quoted in the answer does not.
+    gap = "\u2003\u2003"
+    turn.messages = [
+        {"content": "It cost $9 used before."},
+        {"content": f"Answer\n-# Haiku{gap}12s{gap}$0.500 used{gap}$8.00 left"},
+    ]
+    assert backend.usage(turn).usd == 0.5
+    turn.messages = [{"content": "It cost $9 used before."}]
+    assert backend.usage(turn).usd is None
     ledger.reserve("rounded", 0.1)
     ledger.receipt("rounded", [usage], 0.1)
     receipt = json.loads(ledger.path.read_text())
@@ -1118,6 +1141,15 @@ def test_component_only_progress_retains_unknown_state_instead_of_inventing_work
     with suppress(WatchTimeout):
         backend.collect(turn, 0.1)
     assert turn.progress_text_history[0]["classification"] == "component_state_unknown"
+    # A flagged V2 card the driver reads (a notice) is a known state, not progress;
+    # one the driver cannot read ("empty") stays unknown.
+    driver.current[0]["flags"] = 1 << 15
+    for verdict, history in (("card", []), ("empty", ["component_state_unknown"])):
+        driver.classify = lambda message, verdict=verdict: verdict  # type: ignore[method-assign]
+        turn = Turn(1, "trigger", "parent", utcnow())
+        with suppress(WatchTimeout):
+            backend.collect(turn, 0.1)
+        assert [row["classification"] for row in turn.progress_text_history] == history
 
 
 class SharedThread:

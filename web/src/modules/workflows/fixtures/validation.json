@@ -14,7 +14,15 @@
   "cost",
   "bad_place",
   "private_place",
-  "private_output"
+  "private_output",
+  "waiver_too_long",
+  "approval_options",
+  "schema",
+  "sealed_shared",
+  "sealed_label",
+  "sealed_call",
+  "sealed_state",
+  "retention_unsealed"
  ],
  "cases": [
   {
@@ -7428,6 +7436,475 @@
     "review_auto:a"
    ],
    "warnings": []
+  },
+  {
+   "name": "a workflow waiver over 300 characters",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "approval",
+      "approvers": [
+       "editors"
+      ],
+      "routes": {
+       "approve": "f",
+       "reject": "f"
+      }
+     },
+     "f": {
+      "kind": "finish"
+     }
+    },
+    "untrusted_waiver": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   },
+   "errors": [
+    "waiver_too_long:"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "a step waiver over 300 characters",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "agent",
+       "instructions": "Look.",
+       "output": {
+        "x": {
+         "type": "string"
+        }
+       },
+       "untrusted_waiver": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+      },
+      "next": "f"
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "no_agent:ask",
+    "waiver_too_long:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "an item choice with an option named like an answer",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "approval",
+       "approvers": [
+        "editors"
+       ],
+       "answer": "choice",
+       "options": [
+        "approve",
+        "later"
+       ]
+      },
+      "next": "f",
+      "concurrency": 50
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "approval_options:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "options on an item that is not a choice",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "approval",
+       "approvers": [
+        "editors"
+       ],
+       "options": [
+        "yes",
+        "no"
+       ]
+      },
+      "next": "f"
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "approval_options:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "options on an approval step",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "approval",
+      "approvers": [
+       "editors"
+      ],
+      "answer": "choice",
+      "options": [
+       "yes",
+       "no"
+      ],
+      "routes": {
+       "yes": "f",
+       "no": "f"
+      }
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "approval_options:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "workflow items over 10 at once",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "workflow",
+       "workflow": "child"
+      },
+      "next": "f",
+      "concurrency": 11
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "schema:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "a sealed private workflow keeping runs 7 days",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "retention_days": 7
+   },
+   "errors": [],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow is never shared",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "shared",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "sealed_shared:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow's runs have no label",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "label": "Run"
+   },
+   "errors": [
+    "sealed_label:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow is never called",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "triggers": [
+     {
+      "id": "c",
+      "kind": "call"
+     }
+    ]
+   },
+   "errors": [
+    "sealed_call:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow saves no state",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish",
+      "state": {
+       "k": "1"
+      }
+     }
+    }
+   },
+   "errors": [
+    "sealed_state:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "only a sealed workflow keeps runs its own time",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "retention_days": 7
+   },
+   "errors": [
+    "retention_unsealed:"
+   ],
+   "warnings": [],
+   "grants": []
   }
  ]
 }

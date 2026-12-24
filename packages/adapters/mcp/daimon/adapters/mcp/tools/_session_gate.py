@@ -19,6 +19,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import card_satisfied
 from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._conversation_calls import journal_calls
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 from daimon.core.channel_backend import backend_refusal_causes, backend_selection_enabled
 from daimon.core.config import get_repo_memory_settings
@@ -27,6 +28,7 @@ from daimon.core.confirmation import (
     compute_card_skipped,
     watch_card_skipped,
 )
+from daimon.core.defaults.metadata import MA_METADATA_KEY_PRIVATE_DM
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_toolset
@@ -35,7 +37,7 @@ from daimon.core.mcp_personal_servers import visible_tools
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.relay_scope import without_identity_relays
-from daimon.core.session_seal import session_facts
+from daimon.core.session_seal import is_private_conversation, session_facts
 from daimon.core.session_snapshot import MaTool, hash_tools, session_tools, snapshot_has_skills
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.lead_intake import confirmation_tools
@@ -47,12 +49,14 @@ from daimon.core.tool_safety import (
     DELETE_APPROVAL_TOOLS,
     PROVIDER_MOVE_TOOLS,
     REACH_APPROVAL_TOOLS,
+    ROUTINE_APPROVABLE_TOOLS,
     WATCH_APPROVAL_TOOLS,
     WATCH_CONFIRMED_TOOLS,
     has_confirmation_gate,
     microsoft_send_tools,
 )
 from daimon.core.turn.approvals import daimon_rule_tools_for
+from fastmcp.exceptions import ToolError
 from mux.errors import ScopeViolation
 from mux.profiles import MANAGED_AGENTS
 
@@ -95,7 +99,8 @@ async def session_card_gap(
     it or, failing that, as daimon recorded sending it (`_recorded_as_gated`).
     An `agent_chat` or unattended session has no origin, or an unattended one.
     `gated=False` checks only the session's place and responder, for a tool that
-    asks nobody.
+    asks nobody. A self-hosted harness's call is read from Daimon's journal instead
+    (`_journal_gap`).
     """
     if origin is None:
         return "no_origin"
@@ -119,6 +124,15 @@ async def session_card_gap(
     ):
         # The admin set this agent to start and extend cloud computers without the card.
         return None
+    if auth.anthropic_disabled:
+        return await _journal_gap(
+            runtime,
+            auth,
+            origin,
+            tool_name=tool_name,
+            require_public_context=require_public_context,
+            gated=gated,
+        )
     async with runtime.session_factory() as session:
         live = await get_live_thread_session(
             session,
@@ -190,6 +204,39 @@ async def session_card_gap(
             causes=backend_refusal_causes(exc),
         )
         return "session_unreadable"
+
+
+async def _journal_gap(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    origin: TurnOriginRow,
+    *,
+    tool_name: str,
+    require_public_context: bool,
+    gated: bool,
+) -> CardGap | None:
+    """`session_card_gap` for a self-hosted harness's call, read from Daimon's journal.
+
+    The harness call this request runs must be a call to `tool_name`, still running, with
+    these arguments, that a person approved on Daimon's card (`journal_calls`). Nothing is
+    asked of Anthropic.
+    """
+    try:
+        record = await journal_calls(runtime, auth, origin)
+    except ToolError:
+        # The conversation runs another agent than the turn's responder.
+        return "other_agents_session"
+    if record is None:
+        return "no_live_session"
+    if require_public_context and (
+        MA_METADATA_KEY_PRIVATE_DM in record.metadata
+        or is_private_conversation(origin.parent_channel_id)
+        or is_private_conversation(origin.session_thread_id)
+    ):
+        return "source_context_unavailable"
+    if not gated or any(call.tool == tool_name and call.approved for call in record.calls):
+        return None
+    return "session_not_gated"
 
 
 #: Gated by sessions bound after server skills reached chat. A bind from before holds
@@ -324,6 +371,7 @@ async def _recorded_as_gated_for(
     selection = backend_selection_enabled(runtime.settings.turn)
     confirmed = (
         frozenset(CARDED_TOOLS)
+        | frozenset(ROUTINE_APPROVABLE_TOOLS)
         | backend_switch_tools(enabled=selection)
         | microsoft_send_tools(
             enabled=runtime.settings.microsoft_accounts.configured,
@@ -351,6 +399,11 @@ async def _recorded_as_gated_for(
         before_pin_set,
         before_pin_clear,
     )
+    # A bind from before the approvable writes asked holds none of them gated; it proves
+    # only a call to some other tool.
+    approvable = frozenset(ROUTINE_APPROVABLE_TOOLS)
+    if approvable and tool_name not in approvable:
+        candidates += tuple(candidate - approvable for candidate in candidates)
     # A bind from before the thread pick asked holds only the agent switch gated, and one
     # from while provider moves applied at once holds neither; each still proves every
     # other card it gated.

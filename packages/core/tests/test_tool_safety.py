@@ -163,6 +163,12 @@ def test_an_operator_override_wins_and_a_tool_key_beats_its_server_key() -> None
     )
 
 
+def test_an_operator_pin_on_an_action_step_tool_wins_over_its_listed_effect() -> None:
+    pinned = ToolSafetyPolicy(enabled=True, effects={f"{DAIMON_SERVER_NAME}/read_window": "write"})
+    assert classify_tool(_ON, server_name=DAIMON_SERVER_NAME, tool_name="read_window") == "read"
+    assert classify_tool(pinned, server_name=DAIMON_SERVER_NAME, tool_name="read_window") == "write"
+
+
 def test_disabled_allows_everything() -> None:
     verdict = decide_tool_call(OPEN_TOOL_SAFETY, _call("hubspot", "delete_deal"), attended=False)
     assert (verdict.outcome, verdict.reason) == ("allow", "disabled")
@@ -299,7 +305,6 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "revert_agent",
                 "revoke_web_link",
                 "rotate_watch_key",
-                "set_agent_helpers",
                 "set_agent_owners",
                 "set_agent_web_access",
                 "start_long_job",
@@ -1218,9 +1223,9 @@ def test_the_operators_deny_refuses_every_daimon_tool(
 
 
 def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
-    """Every path asks `operator_denied_key`; a second reading of `denied` is how a path
-    came to skip it. The two readers left project the list, they do not decide a call:
-    the self-hosted harness's own policy and a built-in's `builtin/<name>` entries."""
+    """Every call asks `operator_denied_key`. The harness and built-ins project rules.
+    Personal evidence may copy the complete operator tuple once for validation and
+    comparison. Its call decisions still go through `personal_tools_in`."""
     import ast
     from pathlib import Path
 
@@ -1229,13 +1234,36 @@ def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
         "packages/core/daimon/core/turn/selfhosted_deployment.py",
         "packages/core/daimon/core/continuity/watch_turn.py",
         "packages/core/daimon/core/tool_safety.py",
+        # The switch-day swap reports each operator entry against the new server names;
+        # it never decides a call.
+        "packages/adapters/cli/daimon/adapters/cli/commands/cutover/swap.py",
     }
     found: set[str] = set()
     for path in sorted(root.glob("packages/**/daimon/**/*.py")):
         rel = path.relative_to(root).as_posix()
         if ".venv" in rel:
             continue
-        for node in ast.walk(ast.parse(path.read_text())):
+        tree = ast.parse(path.read_text())
+        projection = None
+        if rel == "packages/core/daimon/core/personal_access.py":
+            (settings,) = (
+                node
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_settings_inputs"
+            )
+            (projection,) = (
+                node.value
+                for node in ast.walk(settings)
+                if isinstance(node, ast.Assign) and ast.unparse(node) == "denied = safety.denied"
+            )
+            assert sorted(
+                ast.unparse(node)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute) and node.attr == "denied"
+            ) == ["safety.denied", "tools.denied"]
+        for node in ast.walk(tree):
+            if node is projection:
+                continue
             if (
                 isinstance(node, ast.Attribute)
                 and node.attr == "denied"

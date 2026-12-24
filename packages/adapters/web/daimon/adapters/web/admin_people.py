@@ -71,7 +71,7 @@ def people_router(runtime: WebRuntime) -> APIRouter:
         """One person with where they stand against their allowance, which costs the
         spend queries a listing leaves out."""
         identities = await identities_store.list_for_person(db, person_id=person.id)
-        role = await role_of(db, person)
+        role = await role_of(db, person, for_management=True)
         meter = await person_meter(
             runtime, person, role, frozenset(g for i in identities for g in i.groups)
         )
@@ -113,7 +113,7 @@ def people_router(runtime: WebRuntime) -> APIRouter:
             identities = await identities_store.list_for_people(
                 db, person_ids=[p.id for p in shown]
             )
-            roles = await roles_of(db, shown)
+            roles = await roles_of(db, shown, for_management=True)
         return [person_json(p, roles[p.id], identities[p.id], None) for p in shown]
 
     @router.get("/groups")

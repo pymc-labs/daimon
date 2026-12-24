@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
+from dataclasses import replace
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_ownership
@@ -13,30 +13,27 @@ from daimon.core.agent_editing import (
     AgentActor,
     AgentEditDeps,
     AgentEditError,
-    check_helper,
     reject_name_taken,
     system_agent_rejection,
 )
 from daimon.core.agent_fork import AgentCopy, copy_agent
+from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import (
-    archive_memory_store_best_effort,
+    AgentArchiveChanged,
+    AgentDiscardFailedError,
+    agent_creation,
+    archive_agent_and_cleanup,
     archive_sealed_refusal,
-    forget_archived_agent,
 )
-from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
-from daimon.core.authz import Action, agent_names, authorize
+from daimon.core.authz import Action, authorize
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import DaimonError
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mux_compat import archive_agent
-from daimon.core.permissions import SEALED_REFUSAL, sealed_outside
+from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import agent_backends, agent_helpers, web_people
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores import agent_backends, web_people
 from mux.contracts.config import DEFAULT_BACKEND
 from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 def require_admin(actor: AgentActor, what: str) -> None:
@@ -130,54 +127,6 @@ async def set_owners_by_ref(
     )
 
 
-async def set_helpers(
-    session_factory: async_sessionmaker[AsyncSession],
-    *,
-    actor: AgentActor,
-    ma_agent_id: str,
-    helper_ids: Iterable[str],
-    roster: Iterable[BetaManagedAgentsAgent],
-    audited: ChangeRecorder | None = None,
-) -> list[str]:
-    """Make ``helper_ids`` the agent's whole helper list, for an admin; the list as saved.
-
-    The list is our own table, never the provider spec, so a seeded agent's helpers can
-    change here without drifting its spec. ``roster`` is the live agents of the workspace
-    the actor may use; the agent and every added helper must be in it. Only an added
-    helper is checked, so one that has since been archived can still be taken off.
-    """
-    require_admin(actor, "Changing helpers")
-    live = {a.id: a for a in roster if a.archived_at is None}
-    agent = live.get(ma_agent_id)
-    if agent is None:
-        raise AgentEditError("No such agent.", kind="not_found")
-    wanted = list(dict.fromkeys(helper_ids))
-    async with session_factory() as session, session.begin():
-        # A private channel's own agent changes only from inside the channel.
-        if sealed_outside(
-            await load_access_policy(session, tenant_id=actor.tenant_id),
-            actor.subject.inside,
-            agent_names=agent_names(agent.name, agent.metadata),
-            operator=actor.subject.operator,
-        ):
-            raise AgentEditError(SEALED_REFUSAL, kind="forbidden")
-        before = await agent_helpers.list_helper_ids(
-            session, tenant_id=actor.tenant_id, agent_id=agent.id
-        )
-        for helper_id in wanted:
-            if helper_id not in before:
-                check_helper(agent.id, helper_id, live=helper_id in live)
-        await agent_helpers.set_helpers(
-            session, tenant_id=actor.tenant_id, agent_id=agent.id, helper_ids=wanted
-        )
-        saved = await agent_helpers.list_helper_ids(
-            session, tenant_id=actor.tenant_id, agent_id=agent.id
-        )
-        if set(saved) != set(before) and audited is not None:
-            await audited(session, _display_name(agent))
-    return saved
-
-
 async def archive(
     deps: AgentEditDeps,
     *,
@@ -204,17 +153,17 @@ async def archive(
         )
     if refusal is not None:
         raise AgentEditError(refusal, kind="forbidden")
-    await archive_agent(deps.client, agent.id, scope=actor.scope(), records=deps.session_factory)
-    await archive_memory_store_best_effort(
-        anthropic=deps.client,
-        sessionmaker=deps.session_factory,
-        tenant_id=actor.tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=agent.id),
-        log_context={"tenant_id": str(actor.tenant_id), "agent_name": name},
-    )
-    await forget_archived_agent(
-        deps.session_factory, tenant_id=actor.tenant_id, name=name, agent=agent
-    )
+    try:
+        await archive_agent_and_cleanup(
+            deps.client,
+            deps.session_factory,
+            tenant_id=actor.tenant_id,
+            name=name,
+            agent=agent,
+            scope=actor.scope(),
+        )
+    except AgentArchiveChanged as exc:
+        raise AgentEditError(str(exc), kind="conflict") from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():
             await audited(session, name)
@@ -243,30 +192,48 @@ async def copy(
         raise AgentEditError(
             f"{target.agent.name} runs on another provider. Copy it from a chat.", kind="invalid"
         )
-    async with contextlib.AsyncExitStack() as stack:
-        await stack.enter_async_context(
-            agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name)
-        )
-        await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
-        try:
-            made = await copy_agent(
-                deps.client,
-                deps.session_factory,
-                tenant_id=actor.tenant_id,
-                source=target.agent,
-                new_name=spec.name,
-                public_url=deps.public_url,
-                subject=actor.subject,
-                default_agent_name=deps.deployment_default.agent_name,
-                owner=actor.account_id,
-            )
-        except AgentEditError:
-            raise
-        except DaimonError as exc:
-            raise AgentEditError(str(exc), kind="invalid") from exc
-    if audited is not None:
-        async with deps.session_factory() as session, session.begin():
-            await audited(session, spec.name)
+    try:
+        async with agent_creation(
+            deps.client,
+            deps.session_factory,
+            tenant_id=actor.tenant_id,
+            name=spec.name,
+            scope=actor.scope(),
+            discard_error=lambda: AgentDiscardFailedError(spec.name),
+        ) as (creation, records):
+            assert records is not None
+            locked = replace(deps, session_factory=records)
+            await reject_name_taken(locked, tenant_id=actor.tenant_id, name=spec.name)
+            try:
+                made = await copy_agent(
+                    deps.client,
+                    records,
+                    tenant_id=actor.tenant_id,
+                    source=target.agent,
+                    new_name=spec.name,
+                    public_url=deps.public_url,
+                    subject=actor.subject,
+                    default_agent_name=deps.deployment_default.agent_name,
+                    owner=actor.account_id,
+                    queue_face=False,
+                    on_provider_create=creation.remember,
+                )
+            except AgentEditError:
+                raise
+            except DaimonError as exc:
+                raise AgentEditError(str(exc), kind="invalid") from exc
+            if audited is not None:
+                async with records.begin() as session:
+                    await audited(session, spec.name)
+    except AgentDiscardFailedError as exc:
+        raise AgentEditError(str(exc), kind="unavailable") from exc
+    queue_agent_face(
+        deps.session_factory,
+        tenant_id=actor.tenant_id,
+        agent_name=spec.name,
+        metadata=made.agent.metadata,
+        default_agent_name=deps.deployment_default.agent_name,
+    )
     return made
 
 

@@ -268,8 +268,10 @@ class _FakeDiscord:
             if self.fail_with is not None:
                 raise self.fail_with
             if method == "PATCH":
-                message["content"] = kwargs["json"]["content"]
-                message["embeds"] = kwargs["json"].get("embeds", message["embeds"])
+                sent = kwargs["json"]
+                for key in ("content", "embeds", "components", "flags"):
+                    if key in sent:
+                        message[key] = sent[key]
                 return message
             if method == "DELETE":
                 del self.messages[tail]

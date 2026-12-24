@@ -41,6 +41,8 @@ describe("usd", () => {
     expect(usd(0)).toBe("$0.00")
     expect(usd(0.0013)).toBe("<$0.01")
     expect(usd(0.005)).toBe("$0.01")
+    expect(usd(1.5, true)).toBe("$1.50 (estimate)")
+    expect(usd(null, true)).toBe("–")
     expect(usd(4.87)).toBe("$4.87")
     expect(usd(null)).toBe("–")
   })

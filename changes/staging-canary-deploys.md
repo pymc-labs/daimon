@@ -1,0 +1,1 @@
+- **Staging health checks wait for deploys.** If a check fails during a deploy, it checks every backend once more and alerts only if the retry fails. Both waits share a 30-minute limit.

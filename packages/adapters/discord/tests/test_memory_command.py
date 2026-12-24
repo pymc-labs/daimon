@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+from daimon.adapters.discord.commands import memory as memory_module
 from daimon.adapters.discord.commands.memory import MemoryCog
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.stores.agent_memory_stores import insert_memory_store
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_selfhosted_channel_memory, make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -143,7 +147,7 @@ async def test_memory_empty_state(db_session, db_session_factory) -> None:
     await cog.memory.callback(cog, interaction, path=None)
 
     sent = interaction.followup.send.call_args
-    text = sent.kwargs["embed"].description
+    text = "\n".join(component_text(sent.kwargs["view"].to_components()))
     assert "no memory to show here." in text.lower()
 
 
@@ -164,7 +168,9 @@ async def test_memory_hides_an_agent_isolation_keeps_out(db_session, db_session_
 
     await cog.memory.callback(cog, interaction, path=None)
 
-    text = interaction.followup.send.call_args.kwargs["embed"].description
+    text = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "no memory to show here." in text.lower(), "the deployment default answers elsewhere too"
 
 
@@ -209,7 +215,11 @@ async def _say(runtime, *, user_id: int, path: str | None) -> str:
     sent = interaction.followup.send.call_args
     assert sent.kwargs.get("ephemeral") is True
     # Memory itself is plain text; Daimon's own words come as a card.
-    return sent.args[0] if sent.args else sent.kwargs["embed"].description
+    return (
+        sent.args[0]
+        if sent.args
+        else "\n".join(component_text(sent.kwargs["view"].to_components()))
+    )
 
 
 async def test_memory_mine_shows_only_the_invokers_own_personal_memory(
@@ -286,8 +296,10 @@ async def _hold_channel(db_session, runtime, *, shared_files: dict[str, str]) ->
 
 def _sent_text(interaction: MagicMock) -> str:
     sent = interaction.followup.send.call_args
-    embed = sent.kwargs.get("embed")
-    return embed.description if embed is not None else sent.args[0]
+    view = sent.kwargs.get("view")
+    if view is None:
+        return sent.args[0]
+    return "\n".join(component_text(view.to_components()))
 
 
 async def test_memory_in_a_shared_channel_shows_the_channel_store_not_the_agent_wide_one(
@@ -317,3 +329,44 @@ async def test_personal_memory_commands_say_it_is_not_used_in_a_shared_channel(
         interaction = _interaction(runtime)
         await cog.memory.callback(cog, interaction, path=path)
         assert "Personal memory isn't used in this channel." in _sent_text(interaction)
+
+
+async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
+    db_session, db_session_factory, monkeypatch
+) -> None:
+    """One memory per agent: a Claude record shows its Anthropic memory even where replies
+    run self-hosted, and an agent that lives on self-hosted shows Daimon's own store."""
+    runtime = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    agent = await find_agent_by_daimon_tag(
+        runtime.anthropic, tenant_id=tenant_id, name="daimon", records=db_session_factory
+    )
+    assert agent is not None, "the deployment default agent exists"
+    for ma_agent_id, path in ((str(agent.id), "/wrong.md"), ("sh_agent_1", "/kept.md")):
+        await make_selfhosted_channel_memory(
+            db_session,
+            tenant_id=tenant_id,
+            platform="discord",
+            channel_id="42",
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id),
+            files={path: "self-hosted"},
+        )
+    await db_session.commit()
+    cog = MemoryCog(MagicMock())
+
+    async def shown() -> str:
+        interaction = _interaction(runtime)
+        await cog.memory.callback(cog, interaction, path=None)
+        sent = interaction.followup.send.call_args
+        return sent.args[0] if sent.args else sent.kwargs.get("content", "")
+
+    text = await shown()
+    assert "/claude.md" in text and "/wrong.md" not in text, "a Claude record's is Anthropic's"
+
+    async def selfhosted_record(*args: Any, **kwargs: Any) -> Any:
+        found = await find_agent_by_daimon_tag(*args, **kwargs)
+        return found and found.model_copy(update={"id": "sh_agent_1"})
+
+    monkeypatch.setattr(memory_module, "find_agent_by_daimon_tag", selfhosted_record)
+    text = await shown()
+    assert "/kept.md" in text and "/claude.md" not in text, "a self-hosted record's is Daimon's"

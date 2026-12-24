@@ -2,9 +2,33 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Hashable, Iterable
 
 from daimon.core.name_mentions import mentions_by_name
+
+_MENTION_TOKENS = re.compile(r"\\+|`+|<@!?([0-9]+)>")
+
+
+def has_explicit_mention(content: str, user_id: int) -> bool:
+    """Find a mention token in prose. An unclosed delimiter makes the rest ineligible."""
+    code_width = 0
+    escaped_at = -1
+    for token in _MENTION_TOKENS.finditer(content):
+        text = token[0]
+        escaped = token.start() == escaped_at
+        if text.startswith("`"):
+            width = len(text) - escaped
+            if code_width == 0:
+                code_width = width
+            elif code_width == width:
+                code_width = 0
+        elif code_width == 0:
+            if text.startswith("\\"):
+                escaped_at = token.end() if len(text) % 2 else -1
+            elif not escaped and token[1] == str(user_id):
+                return True
+    return False
 
 
 def should_process_message(

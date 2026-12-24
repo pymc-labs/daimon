@@ -16,13 +16,18 @@ the agent may not answer this person in a DM (a channel's own agent never does).
 
 Both read the room once a republish of the server's facts is over (`settled_audience`).
 The wait commits the caller's session, which must hold only reads.
+
+A tool that held content back from a place for its asker says so (`record_withheld`), and
+the offer then shows in that room too, contained or not (`content_withheld`). Nothing is
+kept until a log is set (`WITHHELD`).
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Collection
-from typing import Literal
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import structlog
 from daimon.core.authz import Action, AgentRef, authorize, build_subject
@@ -40,7 +45,55 @@ from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.turn_hold import RequesterOrg
 from sqlalchemy.ext.asyncio import AsyncSession
 
+if TYPE_CHECKING:
+    from daimon.core.call_place import CallPlace
+
 _log = structlog.get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class Withheld:
+    """Content a tool held back from the room an answer shows in, for one asker."""
+
+    tenant_id: uuid.UUID
+    platform: str
+    room_id: str
+    """The room or thread the answer shows in."""
+    asker_user_id: str
+    """The asker's user id on `platform`."""
+
+
+class WithheldLog(Protocol):
+    """Where tools' withholdings are kept until the offer is made."""
+
+    async def record(self, session: AsyncSession, note: Withheld) -> None: ...
+
+    async def withheld(self, session: AsyncSession, note: Withheld) -> bool:
+        """Whether something was held back there for that asker, recently enough to offer."""
+        ...
+
+
+WITHHELD: WithheldLog | None = None
+"""The log that keeps withholdings; None keeps nothing and offers as before."""
+
+
+async def record_withheld(session: AsyncSession, place: CallPlace) -> bool:
+    """A tool held content back from `place` for its asker. True when it was kept: a log
+    is set and the place is a known room with a known asker."""
+    room = place.speaks_in
+    if WITHHELD is None or not place.known or room is None or place.asker_user_id is None:
+        return False
+    note = Withheld(place.tenant_id, place.platform, room, place.asker_user_id)
+    await WITHHELD.record(session, note)
+    return True
+
+
+async def content_withheld(session: AsyncSession, note: Withheld) -> bool:
+    """Whether a tool held content back there for that asker. False with no log set."""
+    if WITHHELD is None:
+        return False
+    return await WITHHELD.withheld(session, note)
+
 
 OfferSkip = Literal["dms_off", "agent_no_dms"]
 """Why an offer the press would refuse is not shown: DMs are off on the server, or the
@@ -66,10 +119,11 @@ async def offer_private_answer(
 ) -> bool:
     """Whether the room shows the Private answer offer to `user_id` (Discord only).
 
-    True in mode `on` for a contained room that is not narrow, when the asker holds an
-    internal role and the press would not certainly be refused (`offer_skip`, with the
-    agent as its rules name it, `agent_ref`). Mode `shadow` logs `private_offer` where
-    `on` would show it, and returns False. Mode `off` reads nothing.
+    True in mode `on` for a room that is not narrow and is contained or had content held
+    back from this asker (`content_withheld`), when the asker holds an internal role and
+    the press would not certainly be refused (`offer_skip`, with the agent as its rules
+    name it, `agent_ref`). Mode `shadow` logs `private_offer` where `on` would show it,
+    and returns False. Mode `off` reads nothing.
     """
     if mode == "off":
         return False
@@ -83,7 +137,11 @@ async def offer_private_answer(
         wait=True,
     )
     facts = audience if mode == "on" else audience.shadow
-    if facts is None or not facts.contained or facts.narrow:
+    if facts is None or facts.narrow:
+        return False
+    if not facts.contained and not await content_withheld(
+        session, Withheld(tenant_id, "discord", thread_id or channel_id, user_id)
+    ):
         return False
     standing = await requester_standing(
         session,
@@ -193,8 +251,13 @@ async def read_mode(
 
 
 __all__ = [
+    "WITHHELD",
     "OfferSkip",
     "PrivateAnswerRefusal",
+    "Withheld",
+    "WithheldLog",
+    "content_withheld",
+    "record_withheld",
     "offer_skip",
     "offer_private_answer",
     "private_answer_refusal",

@@ -1,29 +1,39 @@
 """The package install hook, run against stub package managers."""
 
+import hashlib
 import json
 import os
+import shlex
+import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 from mux.contracts.resources import EnvironmentSpec, NetworkPolicy
 from mux.drivers.gemini import compile_environment, inline_bytes, package_sources, packages
+from mux.drivers.gemini.bundles import mounted_files
 from mux.drivers.gemini.packages import HOOKS_TARGET, SCRIPT_TARGET
 from mux.errors import UnsupportedCapability
+from pydantic import JsonValue
 
 PACKAGES = {"system": ("gh",), "python": ("duckdb",), "npm": ()}
 ALLOW = {"decision": "allow"}
 INSTALLED = ["apt-get update -qq", "apt-get install -y -qq gh", "python3 -m pip install -q duckdb"]
 
 
-def stub_managers(tmp_path: Path, *, failing: str = "", slow: float = 0) -> None:
+def stub_managers(tmp_path: Path, *, failing: str = "", held: bool = False) -> None:
     """Stub apt-get, pip and npm to log their calls; `failing` exits 1 with an error line."""
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
     for name in ("apt-get", "python3", "npm"):
         fail = f'echo "E: {name} could not fetch" >&2; exit 1' if name == failing else "exit 0"
-        (bin_ / name).write_text(f'#!/bin/sh\nsleep {slow}\necho "{name} $*" >>"$CALLS"\n{fail}\n')
+        gate = (
+            'touch "$TMPDIR/install-started"\n'
+            'while [ ! -f "$TMPDIR/release-install" ]; do sleep 0.02; done\n'
+            if held
+            else ""
+        )
+        (bin_ / name).write_text(f'#!/bin/sh\n{gate}echo "{name} $*" >>"$CALLS"\n{fail}\n')
     (bin_ / "sudo").write_text('#!/bin/sh\n[ "$1" = -n ] && shift\nexec "$@"\n')
     for stub in bin_.iterdir():
         stub.chmod(0o755)
@@ -70,6 +80,23 @@ def test_package_sources_when_packages_set_then_hook_runs_before_every_sandbox_t
     assert package_sources({"npm": ()}) == [], "no packages, no hook"
 
 
+def test_the_hook_files_in_a_snapshot_are_not_the_agents_output() -> None:
+    fixture = Path(__file__).with_name("fixtures") / "package-hook-snapshot.json"
+    paths: list[str] = json.loads(fixture.read_text())["paths"]
+    sources = package_sources(PACKAGES)
+    environment: JsonValue = {"type": "remote", "sources": sources}
+    mounted = mounted_files(environment, {})
+    source_by_path: dict[str, str] = {}
+    for source in sources:
+        assert isinstance(source, dict)
+        source_by_path[str(source["target"])] = str(source["content"])
+    assert set(source_by_path) == {"/" + path for path in paths}
+    for path in paths:
+        digest = hashlib.sha256(source_by_path["/" + path].encode()).hexdigest()
+        assert mounted.covers(path, digest), f"{path} is Daimon's own"
+        assert not mounted.covers(path, "0" * 64), "a file the agent changed is its output"
+
+
 def test_package_sources_when_a_name_starts_with_a_dash_then_refused() -> None:
     """A leading dash would reach apt, pip or npm as an option despite shell quoting."""
     for manager in ("system", "python", "npm"):
@@ -96,11 +123,30 @@ def test_hook_when_install_is_slow_then_denies_within_the_wait_and_installs_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The install outlives the gated call in a detached worker; a later call sees it done."""
-    stub_managers(tmp_path, slow=1.5)
-    started = time.monotonic()
-    first = run_hook(tmp_path, monkeypatch, wait=1)
-    assert time.monotonic() - started < 4, "the hook returns at its wait, not the install's end"
-    assert first["decision"] == "deny" and "still installing" in first["reason"], "says why"
+    stub_managers(tmp_path, held=True)
+    real_sleep = shutil.which("sleep")
+    assert real_sleep is not None
+    clock = tmp_path / "bin" / "sleep"
+    clock.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = 1 ]; then\n'
+        '  timeout 30 sh -c \'until [ -f "$TMPDIR/install-started" ]; do "$1" 0.02; done\' '
+        f"sh {shlex.quote(real_sleep)} || exit $?\n"
+        '  echo tick >>"$TMPDIR/hook-ticks"\n'
+        "  exit 0\n"
+        "fi\n"
+        f'exec {shlex.quote(real_sleep)} "$@"\n'
+    )
+    clock.chmod(0o755)
+    try:
+        first = run_hook(tmp_path, monkeypatch, wait=1)
+        assert first["decision"] == "deny" and "still installing" in first["reason"], "says why"
+        assert (tmp_path / "install-started").exists()
+        assert (tmp_path / "hook-ticks").read_text().splitlines() == ["tick"]
+        assert calls(tmp_path) == [], "the hook returns while the installer is still held"
+    finally:
+        (tmp_path / "release-install").touch()
+        clock.unlink()
     assert run_hook(tmp_path, monkeypatch) == ALLOW, "the background install finishes"
     assert calls(tmp_path) == INSTALLED, "the install ran once, not once per tool call"
 

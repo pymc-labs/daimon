@@ -20,6 +20,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.errors import StaleChannelValue
+from daimon.core.features import tool_gate
 from daimon.core.features.model_input import (
     DEFAULT_TOOLSET,
     SessionToolset,
@@ -111,7 +112,9 @@ def _dicts(tools: Any) -> list[Any]:
 
 
 #: The capabilities Off until a server admin turns them on, which a web place offers.
-_OFF_BY_DEFAULT = ("compute", "long_jobs")
+_STAGED = ("github_user_access", "spaces")
+"""The staged switches: Off, Report only, On."""
+_OFF_BY_DEFAULT = ("compute", "long_jobs", "artifacts", *_STAGED)
 
 
 def _snapshot(*, plain: bool = False, **values: str) -> FeatureSnapshot:
@@ -291,6 +294,22 @@ def test_a_capability_off_at_the_deployment_hides_its_tools_too() -> None:
     assert toolset.hidden_daimon_tools == CAPABILITY_TOOLS["lead_intake"]
 
 
+def test_a_staged_switch_offers_its_tools_only_at_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off and Report only hide a staged switch's tools from the session; only On offers them.
+    Later tools join through their switch's own module, so the rule is checked with one added."""
+    staged = tuple(key for key in CAPABILITY_KEYS if "shadow" in FEATURES[key].values)
+    assert staged == _STAGED, "every staged switch is a capability with Report only"
+    for key in staged:
+        assert FEATURES[key].default == "off", f"{key} is Off until a server admin turns it on"
+        monkeypatch.setitem(tool_gate._TOOLS, key, frozenset({f"{key}_tool"}))  # pyright: ignore[reportPrivateUsage]
+    for value, hidden in (("off", True), ("shadow", True), ("on", False)):
+        for key in staged:
+            toolset = agent_toolset(_snapshot(**{key: value}), _agent())
+            assert (f"{key}_tool" in toolset.hidden_daimon_tools) is hidden, (key, value)
+    plain = agent_toolset(_snapshot(plain=True), _agent())
+    assert {f"{key}_tool" for key in staged} <= plain.hidden_daimon_tools, "hidden by default"
+
+
 def test_a_capability_without_setup_is_unavailable_with_a_reason() -> None:
     place = FeaturePlace(uuid.uuid4(), "web")
     off = resolve_one(FEATURES["notebooks"], SETTINGS, place, [])
@@ -319,7 +338,7 @@ def test_capabilities_without_setup_hide_their_tools_only_where_the_setup_is_jud
         for key, spec in FEATURES.items()
     }
     toolset = agent_toolset(FeatureSnapshot(place, 1, features), _agent())
-    unset = {"notebooks", "report_publish", "media", "microsoft_365", "compute"}
+    unset = {"notebooks", "report_publish", "artifacts", "media", "microsoft_365", "compute"}
     expected = (unset if server_setup else set()) | set(_OFF_BY_DEFAULT)
     assert toolset.off_capabilities == expected, "setup missing where judged, or Off by default"
     for key in ("watches", "github", "routines", "lead_intake"):
@@ -333,16 +352,17 @@ async def test_a_worker_without_the_mcp_servers_setup_keeps_its_tools_in_the_ses
     keeps their tools for the MCP server to judge, a session that server starts itself (agent
     chat) judges its own settings, and an Off still hides them."""
     tenant = await make_tenant(db_session)
-    # Cloud computers are Off until a server admin turns them on, as here.
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant.id,
-        target=FeatureTarget("workspace"),
-        key="compute",
-        value="on",
-        set_by=None,
-        surface="web",
-    )
+    # Cloud computers and artifacts are Off until turned on, as here.
+    for key in ("compute", "artifacts"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            set_by=None,
+            surface="web",
+        )
     await db_session.commit()
     CACHE.clear()
     place = FeaturePlace(tenant.id, "web", agent_id="agent_tools")

@@ -9,6 +9,7 @@ is `daimon.core.outside_access`; a chat turn reads the same inputs in its admiss
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 
 from daimon.core.channel_audience import (
     AudienceMode,
@@ -25,6 +26,7 @@ from daimon.core.outside_access import (
     log_github_answer,
     outside_access,
 )
+from daimon.core.stores.access_policy import spaces_on
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -74,4 +76,32 @@ async def place_github(
     return github
 
 
-__all__ = ["place_github"]
+async def identity_servers_closed(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    room: str | None | Callable[[], Awaitable[str | None]],
+) -> bool:
+    """Whether relay tools are unavailable. None is unplaced; an empty ID is unresolved.
+
+    The two switches are workspace-wide. Resolve named credentials only when both apply.
+    """
+    if platform != "discord" or room is None:
+        return False
+    mode = await audience_mode(session, FeaturePlace(tenant_id, platform))
+    if mode != "on" or not await spaces_on(session, tenant_id):
+        return False
+    if callable(room):
+        room = await room()
+    if room is None:
+        return False
+    if not room:
+        return True
+    audience = await settled_audience(
+        session, tenant_id=tenant_id, platform=platform, channel_id=room, mode=mode, wait=True
+    )
+    return not audience.known or audience.contained or audience.team_by_mark
+
+
+__all__ = ["identity_servers_closed", "place_github"]

@@ -59,7 +59,7 @@ from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
-from daimon.core.own_tools import candidate_old_names
+from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
@@ -72,6 +72,7 @@ __all__ = [
     "DELETE_APPROVAL_TOOLS",
     "RENAMED_DAIMON_TOOLS",
     "WATCH_APPROVAL_TOOLS",
+    "ROUTINE_APPROVABLE_TOOLS",
     "WATCH_CONFIRMED_TOOLS",
     "DAIMON_SERVER_NAME",
     "OPEN_TOOL_SAFETY",
@@ -147,6 +148,9 @@ VerdictReason = Literal[
     #: A confirmed write in a run nobody watches, whose owner the agent-chat rule counts as
     #: present (`owner_tools`), after every deny and ask rule had its say.
     "agent_chat_owner",
+    #: A confirmed write in a routine whose approval at its revision
+    #: covers it (`daimon.core.routine_approval`), after every deny and ask rule.
+    "routine_approved",
 ]
 
 
@@ -203,10 +207,14 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "change_setting": "origin_context_id",
     "revert_agent": "agent_id",
     "set_agent_owners": "agent_id",
-    "set_agent_helpers": "agent_id",
     "restore_library_skill_version": "skill_id",
     "approve_server_skill_update": "skill_id",
 }
+
+#: Daimon's own server's writes that wait for a press and that a routine may run under an
+#: admin's approval at its revision (`routine_approval`): tool name to the input that names
+#: what it acts on. None today. Every session asks on them.
+ROUTINE_APPROVABLE_TOOLS: Final[Mapping[str, str]] = {}
 
 #: Daimon's own tools that wait for the card like a third-party write, keyed
 #: to the input field whose presence makes the call the write. Without it the
@@ -238,6 +246,7 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "microsoft_send": "action",
     # Every call names its method; asks only with tool safety on.
     "microsoft_write": "method",
+    **ROUTINE_APPROVABLE_TOOLS,
 }
 
 
@@ -902,7 +911,8 @@ def classify_tool(
 ) -> ToolEffect:
     """Return whether `server_name`'s `tool_name` reads or writes.
 
-    Order: operator override (tool key, then server key); `destructive_hint`
+    Order: operator override (tool key, then server key); the effect `ACTION_STEP_TOOLS`
+    lists for one of Daimon's own tools; `destructive_hint`
     true is a write even beside `read_only_hint` true; `read_only_hint` (an
     explicit False is a write whatever the name says); a plainly-read name
     (`_name_says_read`); otherwise `write`. So `destructive_hint=True` or
@@ -916,6 +926,8 @@ def classify_tool(
     override = _keyed(policy.effects, server_name=server_name, tool_name=tool_name)
     if override is not None:
         return override
+    if server_name == DAIMON_SERVER_NAME and tool_name in ACTION_STEP_TOOLS:
+        return ACTION_STEP_TOOLS[tool_name]
     if annotations is not None:
         if annotations.destructive_hint is True or annotations.read_only_hint is False:
             return "write"
@@ -1131,6 +1143,7 @@ def decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Provider permission can tighten a host verdict, never grant consent."""
     verdict = _decide_tool_call(
@@ -1142,6 +1155,7 @@ def decide_tool_call(
         confirmed_tools=confirmed_tools,
         agent_rule=agent_rule,
         owner_tools=owner_tools,
+        routine_approved=routine_approved,
     )
     if call.permission == "deny":
         return ToolVerdict(outcome="deny", effect=verdict.effect, reason="agent_rule_deny")
@@ -1170,6 +1184,7 @@ def _decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Decide one blocked call.
 
@@ -1192,6 +1207,11 @@ def _decide_tool_call(
     `owner_tools` are daimon's own confirmed tools whose owner a verified rule counts as
     present in a run nobody watches (`compute_sessions.agent_chat_owner`). Such a call is
     decided by `_owner_verdict`, with the policy on or off.
+
+    `routine_approved` says a routine's approval at its revision covers the call
+    (`daimon.core.routine_approval`). It counts only for a confirmed write in
+    `ROUTINE_APPROVABLE_TOOLS` in a run nobody watches, which `_owner_verdict` then decides
+    as for an owner.
     """
     trusted = call.server_name is not None and call.server_name in trusted_servers
     if (
@@ -1216,6 +1236,16 @@ def _decide_tool_call(
         )
     ):
         return _owner_verdict(policy, call, agent_rule)
+    if (
+        not attended
+        and routine_approved
+        and trusted
+        and call.tool_name in ROUTINE_APPROVABLE_TOOLS
+        and _confirmed_daimon_write(
+            call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
+        )
+    ):
+        return _owner_verdict(policy, call, agent_rule, allowed="routine_approved")
     trusted_rule = agent_rule if trusted and policy.enabled and policy.agent_rules else None
     if trusted_rule is not None and trusted_rule.rule == "deny":
         confirmed = _confirmed_daimon_write(
@@ -1320,7 +1350,11 @@ def _decide_tool_call(
 
 
 def _owner_verdict(
-    policy: ToolSafetyPolicy, call: ToolCall, agent_rule: ResolvedAgentToolRule | None
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    agent_rule: ResolvedAgentToolRule | None,
+    *,
+    allowed: VerdictReason = "agent_chat_owner",
 ) -> ToolVerdict:
     """A confirmed write in a run nobody watches whose owner a verified rule counts as
     present (`owner_tools`), with the policy on or off. It stays a write through every
@@ -1331,7 +1365,7 @@ def _owner_verdict(
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny")
     if agent_rule is not None and agent_rule.rule == "ask":
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_ask")
-    return ToolVerdict(outcome="allow", effect="write", reason="agent_chat_owner")
+    return ToolVerdict(outcome="allow", effect="write", reason=allowed)
 
 
 def toolset_permission_policy(

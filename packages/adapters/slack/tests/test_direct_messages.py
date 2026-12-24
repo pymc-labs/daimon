@@ -6,7 +6,12 @@ Admission, the live role lookup and the DM store are patched on the module.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import AsyncIterator
+from decimal import Decimal
 from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -21,6 +26,8 @@ from daimon.core.errors import TurnError
 from daimon.core.stores.domain import Role
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
+from daimon.testing.stopped_clock import stopped_clock
+from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -29,9 +36,22 @@ from .conftest import shown_text
 _TEAM = "T_DM_BUDGET"
 _CHANNEL = "C_SOURCE"
 
+
+def _said(text: str) -> SimpleNamespace:
+    """A finished private answer with no saved files."""
+    return SimpleNamespace(text=text, outputs=None)
+
+
 _dm_conversation = partial(
     make_dm_conversation, external_user_id="U1", workspace_id=_TEAM, source_channel_id=_CHANNEL
 )
+
+
+@pytest.fixture(autouse=True)
+def _answer_each_dm_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default quiet gap is 3 s, and a test that is not about bursts waited it out.
+    `_burst_setup` sets its own gap after this runs."""
+    monkeypatch.setattr(dm_module, "debounce_seconds", AsyncMock(return_value=0.0))
 
 
 @pytest.mark.parametrize(
@@ -78,7 +98,7 @@ async def test_reply_in_dm_thread_stays_in_that_thread(
     client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "3.1"})
     monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
-    monkeypatch.setattr(dm_module, "reply_to_dm", AsyncMock(return_value="A" * 7001))
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", AsyncMock(return_value=_said("A" * 7001)))
     runtime = MagicMock()
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
@@ -120,7 +140,7 @@ async def test_error_in_dm_thread_stays_in_that_thread(
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(
         dm_module,
-        "reply_to_dm",
+        "reply_to_dm_result",
         AsyncMock(side_effect=AdmissionDenied(reason="channel_budget_exceeded")),
     )
     runtime = MagicMock()
@@ -207,7 +227,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(
         dm_module,
-        "reply_to_dm",
+        "reply_to_dm_result",
         AsyncMock(side_effect=AdmissionDenied(reason="channel_budget_exceeded")),
     )
     runtime = MagicMock()
@@ -224,9 +244,15 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     assert "thread_ts" not in client.chat_postMessage.await_args.kwargs
 
 
-async def test_excluded_workspace_dm_skips_agent_identity_lookup(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("excluded", [True, False])
+async def test_dm_uses_ordinary_identity_when_excluded_or_lookup_fails(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    excluded: bool,
 ) -> None:
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="slack")
         account = await make_account(session, tenant=tenant)
@@ -238,19 +264,22 @@ async def test_excluded_workspace_dm_skips_agent_identity_lookup(
     client.chat_postMessage = AsyncMock()
     monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
-    find_agent = AsyncMock()
+    find_agent = AsyncMock(wraps=dm_module.find_agent_by_daimon_tag)
     monkeypatch.setattr(dm_module, "find_agent_by_daimon_tag", find_agent)
+    monkeypatch.setattr(dm_module, "debounce_seconds", AsyncMock(return_value=0))
+    checkouts = fail_agent_checkout(monkeypatch, "list", PoolTimeoutError())
 
-    async def reply(*_args: Any, **kwargs: Any) -> str:
+    async def reply(*_args: Any, **kwargs: Any) -> SimpleNamespace:
         await kwargs["on_agent"]("analyst")
-        return "done"
+        return _said("done")
 
-    monkeypatch.setattr(dm_module, "reply_to_dm", reply)
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     runtime = MagicMock()
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
     runtime.settings.agent_identity.enabled = True
-    runtime.settings.agent_identity.excluded_slack_team_ids = [_TEAM]
+    runtime.anthropic = None
+    runtime.settings.agent_identity.excluded_slack_team_ids = [_TEAM] if excluded else []
     await dm_module.handle_direct_message(
         runtime,
         {
@@ -263,8 +292,15 @@ async def test_excluded_workspace_dm_skips_agent_identity_lookup(
         },
         team_id=_TEAM,
     )
-    find_agent.assert_not_awaited()
+    if excluded:
+        find_agent.assert_not_awaited()
+        assert checkouts == []
+    else:
+        find_agent.assert_awaited_once()
+        assert checkouts == ["list"]
+    client.chat_postMessage.assert_awaited_once()
     kwargs = client.chat_postMessage.await_args.kwargs
+    assert kwargs["text"] == "done"
     assert "username" not in kwargs and "icon_url" not in kwargs
 
 
@@ -293,7 +329,7 @@ async def test_a_failed_dm_turn_never_shows_the_provider_text(
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(
         dm_module,
-        "reply_to_dm",
+        "reply_to_dm_result",
         AsyncMock(side_effect=TurnError(kind="upstream", cause=provider_error)),
     )
     runtime = MagicMock()
@@ -339,8 +375,8 @@ async def _burst_setup(
     monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(dm_module, "debounce_seconds", AsyncMock(return_value=seconds))
-    reply = AsyncMock(return_value="done")
-    monkeypatch.setattr(dm_module, "reply_to_dm", reply)
+    reply = AsyncMock(return_value=_said("done"))
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     runtime = MagicMock()
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
@@ -363,6 +399,31 @@ def _marks(call: AsyncMock) -> list[str]:
     return [item.kwargs["timestamp"] for item in call.await_args_list]
 
 
+@contextlib.asynccontextmanager
+async def _first_held_at_its_mark(client: MagicMock) -> AsyncIterator[None]:
+    """Hold the first message at its mark until the block ends.
+
+    What the block sends joins that burst however long the lookups before the mark took,
+    and the quiet gap then counts from the last message the block sent.
+    """
+    marked, release = asyncio.Event(), asyncio.Event()
+
+    async def mark(**_: Any) -> None:
+        if not marked.is_set():
+            marked.set()
+            await release.wait()
+
+    client.reactions_add.side_effect = mark
+    try:
+        await asyncio.wait_for(marked.wait(), 5)
+    except TimeoutError:
+        raise AssertionError("the first message was never marked") from None
+    try:
+        yield
+    finally:
+        release.set()
+
+
 async def test_a_burst_of_dms_is_one_turn_after_the_quiet_gap(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -370,34 +431,38 @@ async def test_a_burst_of_dms_is_one_turn_after_the_quiet_gap(
     first = asyncio.create_task(
         dm_module.handle_direct_message(runtime, _dm("one", "1.1"), team_id=_TEAM)
     )
-    await asyncio.sleep(0.1)
-    await dm_module.handle_direct_message(runtime, _dm("two", "1.2"), team_id=_TEAM)
-    await asyncio.sleep(0.05)
-    assert _marks(client.reactions_add) == ["1.1", "1.2"], "marked as soon as each arrives"
+    async with _first_held_at_its_mark(client):
+        await dm_module.handle_direct_message(runtime, _dm("two", "1.2"), team_id=_TEAM)
+        assert _marks(client.reactions_add) == ["1.1", "1.2"], "marked as soon as each arrives"
+    await asyncio.sleep(0.05)  # part of the quiet gap passes with nothing new
     reply.assert_not_awaited()
-    await asyncio.sleep(0.15)
     await dm_module.handle_direct_message(runtime, _dm("three", "1.3"), team_id=_TEAM)
     await first
     reply.assert_awaited_once()
     kwargs = reply.await_args.kwargs
     assert kwargs["text"] == "one\n\ntwo\n\nthree"
     assert (kwargs["message_id"], kwargs["merged_message_ids"]) == ("1.1", ("1.2", "1.3"))
-    assert _marks(client.reactions_remove) == ["1.1", "1.2", "1.3"], "cleared after the turn"
+    assert sorted(_marks(client.reactions_remove)) == ["1.1", "1.2", "1.3"], (
+        "cleared after the turn"
+    )
     client.chat_postMessage.assert_awaited_once()
 
 
 async def test_an_approval_reply_in_a_burst_is_its_own_turn_without_waiting(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runtime, _client, reply = await _burst_setup(db_session_factory, monkeypatch, 5.0)
-    started = asyncio.get_running_loop().time()
-    first = asyncio.create_task(
-        dm_module.handle_direct_message(runtime, _dm("install it", "2.1"), team_id=_TEAM)
-    )
-    await asyncio.sleep(0.1)
-    await dm_module.handle_direct_message(runtime, _dm("yes", "2.2"), team_id=_TEAM)
-    await first
-    assert asyncio.get_running_loop().time() - started < 4.0
+    runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 5.0)
+
+    async def send_burst() -> None:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                dm_module.handle_direct_message(runtime, _dm("install it", "2.1"), team_id=_TEAM)
+            )
+            async with _first_held_at_its_mark(client):
+                await dm_module.handle_direct_message(runtime, _dm("yes", "2.2"), team_id=_TEAM)
+
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        await clock.finish(send_burst())  # The approval closes the window at once.
     assert [call.kwargs["text"] for call in reply.await_args_list] == ["install it", "yes"]
 
 
@@ -405,9 +470,10 @@ async def test_a_lone_approval_reply_is_never_held(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 5.0)
-    started = asyncio.get_running_loop().time()
-    await dm_module.handle_direct_message(runtime, _dm("yes", "3.1"), team_id=_TEAM)
-    assert asyncio.get_running_loop().time() - started < 4.0
+    with stopped_clock("daimon.core.dm_debounce.monotonic") as clock:
+        await clock.finish(
+            dm_module.handle_direct_message(runtime, _dm("yes", "3.1"), team_id=_TEAM)
+        )
     reply.assert_awaited_once()
     client.reactions_add.assert_not_awaited()
 
@@ -422,15 +488,6 @@ async def test_a_debounce_of_zero_answers_each_dm_at_once(
     client.reactions_add.assert_not_awaited()
 
 
-async def _in_its_wait(client: MagicMock) -> None:
-    """Let the first message reach its wait, so the next one joins it there."""
-    for _ in range(200):
-        if client.reactions_add.await_count:
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("the first message never started waiting")
-
-
 async def test_messages_sent_during_a_turn_are_answered_together_by_the_next(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -438,11 +495,11 @@ async def test_messages_sent_during_a_turn_are_answered_together_by_the_next(
     runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 0.05)
     gate, started = asyncio.Event(), asyncio.Event()
 
-    async def first_waits(*args: Any, **kwargs: Any) -> str:
+    async def first_waits(*args: Any, **kwargs: Any) -> SimpleNamespace:
         if reply.await_count == 1:
             started.set()
             await gate.wait()
-        return "done"
+        return _said("done")
 
     reply.side_effect = first_waits
     first = asyncio.create_task(
@@ -468,11 +525,11 @@ async def test_a_group_queued_behind_a_turn_runs_on_the_role_read_when_it_starts
     monkeypatch.setattr(dm_module, "_live_role", live)
     gate, started = asyncio.Event(), asyncio.Event()
 
-    async def first_waits(*args: Any, **kwargs: Any) -> str:
+    async def first_waits(*args: Any, **kwargs: Any) -> SimpleNamespace:
         if reply.await_count == 1:
             started.set()
             await gate.wait()
-        return "done"
+        return _said("done")
 
     reply.side_effect = first_waits
     first = asyncio.create_task(
@@ -513,12 +570,12 @@ async def test_a_failed_turn_takes_the_eyes_off_the_burst(
     first = asyncio.create_task(
         dm_module.handle_direct_message(runtime, _dm("one", "5.1"), team_id=_TEAM)
     )
-    await _in_its_wait(client)
-    await dm_module.handle_direct_message(runtime, _dm("two", "5.2"), team_id=_TEAM)
+    async with _first_held_at_its_mark(client):
+        await dm_module.handle_direct_message(runtime, _dm("two", "5.2"), team_id=_TEAM)
     await first
     assert len(_notices(client)) == 1, "one notice for the failed turn, no second one"
     assert dm_module._NOT_SENT not in _notices(client), "the failure's own notice tells it"  # pyright: ignore[reportPrivateUsage]
-    assert _marks(client.reactions_remove) == ["5.1", "5.2"], "both marks come off"
+    assert sorted(_marks(client.reactions_remove)) == ["5.1", "5.2"], "both marks come off"
 
 
 async def test_an_unhandled_error_tells_the_rest_of_the_burst_it_was_not_sent(
@@ -531,13 +588,13 @@ async def test_an_unhandled_error_tells_the_rest_of_the_burst_it_was_not_sent(
     first = asyncio.create_task(
         dm_module.handle_direct_message(runtime, _dm("one", "6.1"), team_id=_TEAM)
     )
-    await _in_its_wait(client)
-    await dm_module.handle_direct_message(runtime, _dm("yes", "6.2"), team_id=_TEAM)
+    async with _first_held_at_its_mark(client):
+        await dm_module.handle_direct_message(runtime, _dm("yes", "6.2"), team_id=_TEAM)
     with pytest.raises(RuntimeError):
         await first
     reply.assert_awaited_once()
     assert _notices(client) == [dm_module._NOT_SENT], "one notice for both messages"  # pyright: ignore[reportPrivateUsage]
-    assert _marks(client.reactions_remove) == ["6.1", "6.2"], "both marks come off"
+    assert sorted(_marks(client.reactions_remove)) == ["6.1", "6.2"], "both marks come off"
 
 
 async def test_a_failed_lookup_tells_the_whole_burst_once(
@@ -599,3 +656,262 @@ async def test_with_the_wait_off_a_message_sent_during_the_lookup_gets_its_own_t
     assert [call.kwargs["text"] for call in reply.await_args_list] == ["one", "two"]
     assert _marks(client.reactions_add) == ["9.2"], "only the one that was held is marked"
     assert _marks(client.reactions_remove) == ["9.2"], "and its mark comes off"
+
+
+class _SavedFiles:
+    """A self-hosted session's saved files, through the neutral artifacts port."""
+
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    async def list(self, scope: Any, session: Any, *, page: Any) -> SimpleNamespace:
+        ref = SimpleNamespace(id="out_1")
+        report = SimpleNamespace(
+            ref=ref,
+            filename="report.csv",
+            media_type="text/csv",
+            size_bytes=3,
+            max_download_bytes=None,
+        )
+        return SimpleNamespace(data=[] if self.deleted else [report], has_more=False)
+
+    async def download(self, scope: Any, ref: Any) -> AsyncIterator[bytes]:
+        yield b"a,b"
+
+    async def delete(self, scope: Any, ref: Any, *, key: str) -> None:
+        self.deleted.append(ref.id)
+
+
+@pytest.mark.parametrize("revoked", [None, "recipient_revoked", "source_sealed"])
+async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    revoked: str | None,
+) -> None:
+    """A file-only message reaches the turn; a self-hosted turn's saved file is uploaded to
+    the private chat through the shared sweep, unless access was revoked meanwhile."""
+    from daimon.core.direct_messages import SEALED_SINCE_MESSAGE, DirectMessageAccessRevoked
+    from daimon.core.output_runtime import ArtifactOutputRuntime
+    from mux.contracts.ids import ResourceRef
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack")
+        account = await make_account(session, tenant=tenant)
+        await _dm_conversation(
+            session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_FILES"
+        )
+    client = MagicMock()
+    client.token = "xoxb-test"
+    client.reactions_add = client.reactions_remove = AsyncMock()
+    client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "5.1"})
+    client.files_upload_v2 = AsyncMock(return_value={"ok": True, "files": [{"id": "F1"}]})
+    monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
+    saved = _SavedFiles()
+    run = ResourceRef(provider="selfhosted", kind="session", id="s1", account_scope_id="t")
+    outputs = ArtifactOutputRuntime(saved, run, scope=MagicMock())  # type: ignore[arg-type]
+    reply = AsyncMock(return_value=SimpleNamespace(text="done", outputs=outputs))
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
+    check = AsyncMock(
+        side_effect=DirectMessageAccessRevoked(revoked, message=SEALED_SINCE_MESSAGE)
+        if revoked
+        else None
+    )
+    monkeypatch.setattr(dm_module, "require_dm_delivery", check)
+    runtime = MagicMock()
+    runtime.dm_bursts = new_dm_bursts()
+    runtime.sessionmaker = db_session_factory
+    runtime.settings.mcp.app_root_url = "https://mcp.example"
+    runtime.settings.mcp.jwt_secret = SecretStr("secret")
+    attached = {
+        "id": "F9",
+        "name": "notes.txt",
+        "mimetype": "text/plain",
+        "size": 4,
+        "url_private": "https://files.slack.example/notes.txt",
+    }
+    await dm_module.handle_direct_message(
+        runtime,
+        {
+            "type": "message",
+            "channel_type": "im",
+            "channel": "D_FILES",
+            "user": "U1",
+            "ts": "4.1",
+            "text": "",
+            "files": [attached],
+        },
+        team_id=_TEAM,
+    )
+    assert reply.await_args is not None
+    sent = reply.await_args.kwargs
+    assert [f.name for f in sent["workspace_files"]] == ["notes.txt"], "the file goes in"
+    assert sent["history_notes"] == ["[attachment: notes.txt]"]
+    assert "[attachment] `notes.txt`" in sent["prefix"], "any provider's model is handed a link"
+    assert "https://mcp.example/slack/file/" in sent["prefix"]
+    assert await sent["reseed_prefix"]() == sent["prefix"]
+    check.assert_awaited()
+    notices = [
+        call.kwargs["attachments"]
+        for call in client.chat_postMessage.await_args_list
+        if "attachments" in call.kwargs
+    ]
+    assert notices == (
+        [dm_module.notice_fields(SEALED_SINCE_MESSAGE)["attachments"]]
+        if revoked == "source_sealed"
+        else []
+    )
+    if revoked:
+        client.files_upload_v2.assert_not_awaited()
+        assert saved.deleted == [], "a refused file stays saved"
+    else:
+        upload = client.files_upload_v2.await_args.kwargs
+        assert (upload["channel"], upload["thread_ts"]) == ("D_FILES", None), "in the chat"
+        assert (upload["filename"], upload["content"]) == ("report.csv", b"a,b")
+        assert saved.deleted == ["out_1"], "posted once, then cleared"
+
+
+async def test_a_steered_message_with_a_file_carries_its_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message taken by a running reply keeps its link line, as a new reply's would."""
+    client = MagicMock()
+    client.token = "xoxb-test"
+    monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
+    runtime = MagicMock()
+    runtime.settings.mcp.app_root_url = "https://mcp.example"
+    runtime.settings.mcp.jwt_secret = SecretStr("secret")
+    attached = {
+        "id": "F9",
+        "name": "notes.txt",
+        "mimetype": "text/plain",
+        "size": 4,
+        "url_private": "https://files.slack.example/notes.txt",
+    }
+    taken = await dm_module._attached(  # pyright: ignore[reportPrivateUsage]
+        runtime, {"text": "see this", "files": [attached]}, _TEAM
+    )
+    assert taken.text.endswith("see this")
+    assert "https://mcp.example/slack/file/" in taken.text
+    assert [f.name for f in taken.files] == ["notes.txt"]
+
+
+async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Through the real core on a Managed Agents agent, the model's message carries the link."""
+    from daimon.core.membership import CachedMembershipResolver, Membership
+    from daimon.core.stores.direct_messages import set_dm_agent_name
+    from daimon.testing.builders import plain_turn_deps
+    from daimon.testing.factories import (
+        make_ledger_entry,
+        make_platform_principal,
+        make_tenant_config,
+    )
+    from daimon.testing.ma import resolved_agent_env_router
+    from daimon.testing.ma_models import ma_agent, ma_environment
+    from daimon.testing.turn_router import turn_events
+    from mux.testing.drivers.anthropic.ma import (
+        build_fake_anthropic,
+        json_body,
+        list_response,
+        make_fake_memory_store_handler,
+        send_events_response,
+        sse_response,
+    )
+    from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack", workspace_id=_TEAM)
+        await make_tenant_config(
+            session, tenant=tenant, agent_name="daimon", environment_name="default"
+        )
+        await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("10"))
+        member = await make_platform_principal(
+            session, platform="slack", external_id="U1", tenant=tenant
+        )
+        await _dm_conversation(
+            session, tenant=tenant, account_id=member.account_id, route_key=f"{_TEAM}:D_FILES"
+        )
+        await set_dm_agent_name(session, tenant_id=tenant.id, agent_name="daimon")
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    router.add("POST", r"/v1/memory_stores", lambda r, _m: make_fake_memory_store_handler()(r))
+    sent: list[dict[str, Any]] = []
+
+    def create(request: httpx.Request, _m: object) -> httpx.Response:
+        body = json_body(request)
+        row = ma_session(
+            id="sess_1",
+            agent=ma_session_agent(id=body["agent"], name="daimon"),
+            environment_id=body["environment_id"],
+            resources=body.get("resources", ()),
+        )
+        return httpx.Response(200, json=row.model_dump(mode="json"))
+
+    def events(request: httpx.Request, _m: object) -> httpx.Response:
+        sent.append(json_body(request))
+        return send_events_response()
+
+    router.add("POST", r"/v1/sessions", create)
+    router.add("GET", r"/v1/sessions/sess_1", create)
+    router.add("POST", r"/v1/sessions/sess_1/events", events)
+    router.add(
+        "GET", r"/v1/sessions/sess_1/events/stream", lambda _r, _m: sse_response(turn_events())
+    )
+    router.add("GET", r"/v1/sessions/sess_1/events", lambda _r, _m: list_response([]))
+    deps = plain_turn_deps(
+        build_fake_anthropic(router.dispatch),
+        db_session_factory,
+        defaults_root=tmp_path,
+        membership_resolver=CachedMembershipResolver(
+            AsyncMock(return_value=Membership(is_member=True))
+        ),
+    )
+    client = MagicMock()
+    client.token = "xoxb-test"
+    client.reactions_add = client.reactions_remove = AsyncMock()
+    client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "5.1"})
+    monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
+    monkeypatch.setattr(dm_module, "require_dm_delivery", AsyncMock())
+    runtime = MagicMock()
+    runtime.dm_bursts = new_dm_bursts()
+    runtime.sessionmaker = db_session_factory
+    runtime.turn_deps = deps
+    runtime.settings.mcp.app_root_url = "https://mcp.example"
+    runtime.settings.mcp.jwt_secret = SecretStr("secret")
+    await dm_module.handle_direct_message(
+        runtime,
+        {
+            "type": "message",
+            "channel_type": "im",
+            "channel": "D_FILES",
+            "user": "U1",
+            "ts": "4.1",
+            "text": "read this",
+            "files": [
+                {
+                    "id": "F9",
+                    "name": "notes.txt",
+                    "mimetype": "text/plain",
+                    "size": 4,
+                    "url_private": "https://files.slack.example/notes.txt",
+                }
+            ],
+        },
+        team_id=_TEAM,
+    )
+    texts = [
+        block["text"]
+        for body in sent
+        for event in body["events"]
+        for block in event.get("content", ())
+    ]
+    assert any(
+        "[attachment] `notes.txt`" in t and "https://mcp.example/slack/file/" in t for t in texts
+    ), texts

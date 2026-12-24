@@ -56,7 +56,7 @@ const expiry: McpExpiry = { complete: true, servers: [{ id: "a1b2c3d4e5f6", expi
 const SCOPES = [
   { id: "tenant:read", label: "Read the workspace summary" }, { id: "channels:write", label: "Change channel settings" },
   { id: "agents:archive", label: "Archive channel copies" }, { id: "promo:redeem", label: "Redeem promo codes" },
-  { id: "issues:read", label: "Read failures and warnings" },
+  { id: "issues:read", label: "Read failures and warnings" }, { id: "artifacts:data", label: "Read and write page data" },
   { id: "away:write", label: "Replace away statuses from a feed" },
   { id: "token:renew", label: "Renew itself before it expires" },
 ]

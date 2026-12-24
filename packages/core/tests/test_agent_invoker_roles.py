@@ -197,7 +197,7 @@ def test_recorded_human_owner_does_not_authorize_automated_invocation(automated:
     from daimon.core.turn.admission import (
         AdmissionDenied,
         AdmissionGrant,
-        _require_run_agent,  # pyright: ignore[reportPrivateUsage]
+        require_run_agent,
     )
 
     grant = AdmissionGrant(
@@ -214,8 +214,15 @@ def test_recorded_human_owner_does_not_authorize_automated_invocation(automated:
         human_invocation=automated != "wake",
     )
     with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
-        _require_run_agent(GATED, grant)
-    _require_run_agent(TenantAccessPolicy(), grant)
+        require_run_agent(GATED, grant)
+    require_run_agent(TenantAccessPolicy(), grant)
+
+    from dataclasses import replace
+
+    admin = replace(grant, subject=replace(grant.subject, is_admin=True))
+    pinned = TenantAccessPolicy(agent_rules={"restricted": AgentRule(runs_in=("123",))})
+    with pytest.raises(AdmissionDenied, match="runs_elsewhere"):
+        require_run_agent(pinned, admin)
 
 
 def test_role_gated_agent_refuses_routine_save_even_for_live_admin() -> None:

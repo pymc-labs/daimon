@@ -10,13 +10,9 @@ import uuid
 
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.authz import AgentRef, build_agent_ref
-from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_resolver import ResolverCache, find_agent_by_derived_uuid_cached
-from daimon.core.mux_backend import resource_scope
 from daimon.core.permissions import needs_executing_agent
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -28,24 +24,13 @@ async def executing_agent_ref(
     *,
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID | None,
-    self_hosted: bool = False,
 ) -> AgentRef:
     """The agent `agent_id` (a derived agent uuid), for its agent rule. None is the operator,
     which no rule binds; with no agent rule or own-readers rule nothing is looked up. An
     agent that can't be resolved is `AgentRef.unresolved`, which fails closed while agent
-    rules exist."""
+    rules exist. Agent records at Anthropic are read on every model, a self-hosted one too."""
     if agent_id is None or not needs_executing_agent(policy):
         return AgentRef.none()
-    if self_hosted or anthropic_disabled():
-        record = await SelfHostedAgents(sessions).find_by_derived_uuid(
-            resource_scope(tenant_id=str(tenant_id)), agent_id
-        )
-        if record is None:
-            return AgentRef.unresolved()
-        return build_agent_ref(
-            record.spec.name,
-            {**dict(record.spec.metadata or {}), MA_METADATA_KEY_NAME: record.spec.name},
-        )
     agent = await find_agent_by_derived_uuid_cached(
         client, cache, tenant_id=tenant_id, agent_id=agent_id, records=sessions
     )

@@ -51,6 +51,8 @@ from daimon.adapters.teams.identity import GraphSource
 from daimon.adapters.teams.installations import TeamInstalls
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TimedSender
 from daimon.adapters.teams.memory import show_memory
+from daimon.adapters.teams.model_search import AGENT_DATASET, THREAD_DATASET
+from daimon.adapters.teams.model_search import results as search_results
 from daimon.adapters.teams.privacy_panel import PrivacyPanel
 from daimon.adapters.teams.reactions import ReactionTarget
 from daimon.adapters.teams.restart_catch_up import RestartCatchUp
@@ -93,7 +95,7 @@ from daimon.core.teams_sharepoint import SharePoint
 from daimon.core.workflows import chat_cards
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from microsoft_teams.api import UninstalledActivity
+from microsoft_teams.api import SearchInvokeActivity, SearchInvokeResponse, UninstalledActivity
 from microsoft_teams.api.auth.cloud_environment import PUBLIC
 from microsoft_teams.apps import ActivityContext, App, FastAPIAdapter
 from microsoft_teams.common import Client, ClientOptions
@@ -457,8 +459,12 @@ def create_teams_http_service(
         ),
         run_cards=chat_cards.follower(
             runtime.sessionmaker,
+            runtime.settings,
             platform="teams",
             links=workflow_cards.web_at(runtime),
+            send=workflow_cards.card_sender(
+                runtime.sessionmaker, direct, tenant_id=installs.tenant_id
+            ),
             edit=workflow_cards.card_editor(TimedSender(teams_app)),
         ),
         owner_dm=make_teams_owner_dm(
@@ -492,7 +498,8 @@ def create_teams_http_service(
     teams_app.on_card_action_execute(routines_card.VERB, routines.on_action)
     teams_app.on_card_action_execute(privacy_card.VERB, privacy.on_action)
     teams_app.on_card_action_execute(SETTINGS_VERB, SettingsActions(runtime).on_action)
-    teams_app.on_card_action_execute(THREAD_MODEL_VERB, ThreadModelActions(runtime).on_action)
+    thread_model = ThreadModelActions(runtime)
+    teams_app.on_card_action_execute(THREAD_MODEL_VERB, thread_model.on_action)
     teams_app.on_card_action_execute(billing_panel.VERB, billing.on_action)
     teams_app.on_card_action_execute(tool_confirmation.VERB, turns.confirmations.on_action)
     teams_app.on_card_action_execute(provider_actions.VERB, turns.provider_actions.on_action)
@@ -514,6 +521,16 @@ def create_teams_http_service(
     teams_app.on_dialog_open(routines_card.CREATE_DIALOG, routines.on_dialog_open)
     teams_app.on_dialog_submit(routines_card.CREATE_DIALOG, routines.on_dialog_submit)
     teams_app.on_card_action_execute(setup_card.VERB, setup.on_action)
+
+    async def search_models(ctx: ActivityContext[SearchInvokeActivity]) -> SearchInvokeResponse:
+        dataset = ctx.activity.value.dataset or ""
+        if dataset == THREAD_DATASET:
+            return await thread_model.on_search(ctx)
+        if dataset.startswith(AGENT_DATASET):
+            return await setup.on_search(ctx)
+        return search_results(())
+
+    teams_app.on_card_search(search_models)
     wizards = TeamsWizards(
         runtime, start_turn=turns.start_wizard_turn, draining=lambda: turns.draining
     )

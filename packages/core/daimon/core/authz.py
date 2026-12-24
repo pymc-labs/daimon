@@ -13,6 +13,7 @@ from daimon.core.access_policy import (
     agent_invoker_roles,
     is_invoker_allowed,
     place_thread_id,
+    with_public_thread_room,
 )
 from daimon.core.audience_refusal import AUDIENCE_CONTAINED, audience_refusal
 from daimon.core.defaults.metadata import (
@@ -145,6 +146,9 @@ class Action(StrEnum):
     # of the channel's own agents); otherwise a server admin unless the
     # place's readers are limited.
     HAND_OFF = "hand_off"
+    # Ask another agent from a turn (`daimon.core.helpers`): RUN_AGENT, then who may
+    # bring that agent here, as HAND_OFF decides it (`Request.answers_here`, `reach`).
+    ASK_AGENT = "ask_agent"
     # Read a channel's content.
     READ_CHANNEL = "read_channel"
     # Read or continue a recorded session's transcript.
@@ -222,6 +226,9 @@ class Subject:
     origin_channel_ids: frozenset[str] = frozenset()
     # The deployment operator's own CLI: no person's request, the recovery path.
     operator: bool = False
+    # A configured Discord resolver was asked and could not confirm membership.
+    # Used for refusal copy after a check, never as evidence of access.
+    membership_lookup_failed: bool = False
 
     @property
     def inside(self) -> frozenset[str]:
@@ -306,6 +313,10 @@ class Place:
     # A thread whose parent channel isn't known (a routine saved before its
     # parent was recorded): while some channel's readers are own it may lie in one.
     parent_unresolved: bool = False
+    # The platform's live word that `channel_id` is a public thread under
+    # `parent_channel_id`: it lies in its parent's room even before the room facts list it
+    # (a new or archived thread; `with_public_thread_room`).
+    public_thread: bool = False
     # What the channel rules say here. Filled in by `authorize` from the
     # policy; never pass it.
     permissions: ChannelPermissions = field(default_factory=ChannelPermissions)
@@ -640,7 +651,6 @@ def _scoped_here(req: Request) -> bool:
 
 
 def _decide_hand_off(policy: TenantAccessPolicy, req: Request) -> Decision:
-    subject = req.subject
     started = _decide(policy, replace(req, action=Action.START_TURN))
     if not started:
         return started
@@ -650,6 +660,13 @@ def _decide_hand_off(policy: TenantAccessPolicy, req: Request) -> Decision:
     ran = _decide(policy, replace(req, action=Action.RUN_AGENT, surface=Surface.HANDOFF))
     if not ran:
         return ran
+    return _brought_here(req)
+
+
+def _brought_here(req: Request) -> Decision:
+    """Who may bring the agent to this place: anyone when it is scoped here, else an
+    admin or, for a person's own turn, the agent's owner."""
+    subject = req.subject
     if _scoped_here(req):
         return ALLOW
     if subject.is_admin and not subject.via_agent_key:
@@ -970,6 +987,12 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
     if req.action is Action.HAND_OFF:
         return _decide_hand_off(policy, req)
 
+    if req.action is Action.ASK_AGENT:
+        if not agent.present:
+            return _deny("agent_unresolved")
+        ran = _decide(policy, replace(req, action=Action.RUN_AGENT))
+        return _brought_here(req) if ran else ran
+
     if req.action is Action.FORK:
         # A person may copy the agent answering their own turn (any member may fork it,
         # within its default caps); any other agent is an admin's to copy. Never an
@@ -1034,6 +1057,8 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
             )
         )
     )
+    if unresolved_reader(policy, agent):
+        return _deny("agent_unresolved")
     if hub_read and admin_hub_read:
         return ALLOW
     if not facts.owned:
@@ -1050,8 +1075,6 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
     lies_in = session_homes(
         policy, channel=facts.channel, thread=facts.thread, seal_ids=facts.seal_ids
     )
-    if unresolved_reader(policy, agent):
-        return _deny("agent_unresolved")
     # Held to C, only a session that ran in C is read, as for READ_CHANNEL.
     held = _held_to(agent, req.origin) if agent.present else None
     if held is not None and held not in lies_in:
@@ -1214,6 +1237,10 @@ def authorize(
     """Decide one action against the tenant access policy. Pure; see the module docstring."""
     agent = agent if agent is not None else AgentRef.none()
     place = place if place is not None else Place()
+    if place.public_thread and place.parent_channel_id is not None:
+        policy = with_public_thread_room(
+            policy, channel_id=place.parent_channel_id, thread_id=place.channel_id
+        )
 
     decision = _decide(
         policy,

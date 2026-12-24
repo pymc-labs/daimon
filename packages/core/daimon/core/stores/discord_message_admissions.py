@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from datetime import datetime
+from enum import Enum, auto
 from uuid import UUID
 
 from daimon.core._models import DiscordMessageAdmission, ThreadSession, TurnCardIntent
@@ -9,6 +10,11 @@ from daimon.core.stores.worker_ownership import owner_is_alive
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+class MessageClaim(Enum):
+    NEW = auto()
+    RECLAIMED = auto()
 
 
 async def claim_message(
@@ -19,7 +25,7 @@ async def claim_message(
     message_id: str,
     owner_key: int,
     resume_owned: bool = False,
-) -> bool:
+) -> MessageClaim | None:
     """Claim once, or reclaim an unhandled receipt whose process has exited.
 
     A process holds a session advisory lock for its entire lifetime. PostgreSQL
@@ -40,7 +46,7 @@ async def claim_message(
         )
         is not None
     ):
-        return False
+        return None
     inserted = await session.scalar(
         insert(DiscordMessageAdmission)
         .values(
@@ -50,7 +56,7 @@ async def claim_message(
         .returning(DiscordMessageAdmission.message_id)
     )
     if inserted is not None:
-        return True
+        return MessageClaim.NEW
     row = await session.scalar(
         select(DiscordMessageAdmission)
         .where(
@@ -60,16 +66,16 @@ async def claim_message(
         .with_for_update()
     )
     if row is None or row.handled:
-        return False
+        return None
     if row.owner_key == owner_key:
         # Only the local queue handoff uses this; gateway/replay duplicates
         # never resume a pending input that is already owned here.
-        return resume_owned
+        return MessageClaim.RECLAIMED if resume_owned else None
     if await owner_is_alive(session, row.owner_key):
-        return False
+        return None
     row.owner_key = owner_key
     await session.flush()
-    return True
+    return MessageClaim.RECLAIMED
 
 
 async def finish_messages(

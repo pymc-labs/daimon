@@ -44,6 +44,7 @@ from daimon.adapters.discord.credential_modals import EnvCredentialModal
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.continuity.continuation import ContinuationDecision, claim_continuation
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.discord_card import component_text
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -302,7 +303,9 @@ async def test_retried_submission_of_a_consumed_request_writes_nothing_and_recor
         "the one queued turn is the one the consuming submission recorded"
     )
 
-    retry_message: Any = second.followup.send.call_args.kwargs["embed"].description
+    retry_message: Any = "\n".join(
+        component_text(second.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "no longer valid" in retry_message, (
         "the retry must tell the person the request is spent rather than silently no-op"
     )

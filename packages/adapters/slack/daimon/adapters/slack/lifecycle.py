@@ -65,7 +65,6 @@ from daimon.adapters.slack.blockkit import (
 )
 from daimon.adapters.slack.errors import bound_request_id
 from daimon.adapters.slack.feedback import build_feedback_actions_block
-from daimon.adapters.slack.mrkdwn import notification_text, prose_mentions, seal_markdown_block
 from daimon.adapters.slack.names import look_up_user_names
 from daimon.adapters.slack.split import split_for_slack_safe
 from daimon.adapters.slack.support_escalation import build_ask_human_button
@@ -83,6 +82,7 @@ from daimon.core.outbound.opt_out import opt_out_names, tag_opt_outs
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE, turn_tally_key
 from daimon.core.pricing import MODEL_PRICING, cost_of_totals, format_cost
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.slack_mrkdwn import notification_text, prose_mentions, seal_markdown_block
 from daimon.core.stores.agent_posts import PostRole
 from daimon.core.stores.reach_tallies import approved_people
 from daimon.core.tenant_balance import debit_amount
@@ -478,7 +478,10 @@ class SlackTurnLifecycle(OutputGate):
         if self._provider_draft is not None or isinstance(t, ProviderUsageTotals):
             # Compatibility counters never become an MA meter: priced from the observations.
             cost = LATE_TURN_COSTS.turn_debit(t, markup=self._markup, show=self._show_late_debit)
-            self._state = dataclasses.replace(self._state, cost_str=format_cost(cost))
+            estimated = LATE_TURN_COSTS.estimated(t)
+            self._state = dataclasses.replace(
+                self._state, cost_str=format_cost(cost, estimated=estimated)
+            )
             return
         cost = cost_of_totals(
             state.usage_totals,
@@ -717,9 +720,11 @@ class SlackTurnLifecycle(OutputGate):
         if not self._state.footer_hidden and self._status_ts is not None:
             self._summary_posts.append((self._status_ts, text, blocks, summary, now))
 
-    async def _show_late_debit(self, debit: float) -> bool:
+    async def _show_late_debit(self, debit: float, *, estimated: bool = False) -> bool:
         """Edit a debit priced after the turn ended into each summary line the turn posted."""
-        self._state = dataclasses.replace(self._state, cost_str=format_cost(debit))
+        self._state = dataclasses.replace(
+            self._state, cost_str=format_cost(debit, estimated=estimated)
+        )
         await self._apply_balance()
         if self._state.footer_hidden or not self._summary_posts:
             return False
@@ -827,7 +832,7 @@ class SlackTurnLifecycle(OutputGate):
                     state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS
                 )
             ]
-            final_response = extract_final_response(state.content)
+            final_response = extract_final_response(state.content, display=True)
             if final_response:
                 answer_parts.append(final_response)
             final_text = await self._cap_pings(await self._untag("\n\n".join(answer_parts)))

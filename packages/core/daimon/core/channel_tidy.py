@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from typing import Literal
 
 import structlog
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.agent_posts import PostRole, PostSource, record_post, set_post_role
 from daimon.core.stores.security_audit import append_event, count_tidy_events
@@ -90,6 +91,7 @@ def content_hash(content: str, key: bytes) -> str:
 
 
 async def lock_tidy_agent(session: AsyncSession, actor: TidyActor) -> None:
+    await allow_provider_lock_wait(session)
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": f"{_LOCK_NAMESPACE}{actor.tenant_id}:{actor.agent_id}"},

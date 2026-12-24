@@ -4,9 +4,8 @@ MA transport fakes (MARouter, build_fake_anthropic, list_response, sse_response,
 send_events_response, json_body) are imported from daimon.testing.ma.
 
 DB fixtures come from daimon.testing.db: one schema per worker, wiped before
-every test by `db_clean`. `committing_sessionmaker` adds a factory on the
-engine itself (a separate pool connection from `db_session`) for tests that
-must observe real COMMIT visibility.
+every test by `db_clean`, and `committing_sessionmaker` for tests that must
+observe real COMMIT visibility.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ import pytest
 import pytest_asyncio
 from daimon.testing.db import (  # noqa: F401
     add_background_drain,
+    committing_sessionmaker,
     db_clean,
     db_committing_engine,
     db_committing_pool,
@@ -92,23 +92,6 @@ async def sessionmaker(
 
 
 @pytest_asyncio.fixture
-async def committing_sessionmaker(
-    db_engine: AsyncEngine,  # noqa: F811
-    db_clean: None,  # noqa: F811  # orders this factory after the per-test wipe
-) -> async_sessionmaker[AsyncSession]:
-    """Sessionmaker on a SEPARATE connection from db_session.
-
-    Use for McpRuntime in mutation tests: data written through this factory
-    is only visible from db_session after a real COMMIT. Catches missing
-    .begin() bugs that the shared-connection ``sessionmaker`` fixture masks.
-
-    Every `db_engine` connection is pinned to the worker schema, so no
-    schema mapping is needed here.
-    """
-    return async_sessionmaker(bind=db_engine, expire_on_commit=False)
-
-
-@pytest_asyncio.fixture
 async def pooled_sessionmaker(
     db_committing_engine: AsyncEngine,  # noqa: F811
     db_clean: None,  # noqa: F811
@@ -134,9 +117,12 @@ def current_discord_membership(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fetch(tenant_id, guild_id, user_id):  # type: ignore[no-untyped-def]
         return Membership(is_member=True)
 
+    original = McpRuntime.__post_init__
+
     def initialize(runtime: McpRuntime) -> None:
         if runtime.membership_resolver is None:
             object.__setattr__(runtime, "membership_resolver", CachedMembershipResolver(fetch))
+        original(runtime)
 
     monkeypatch.setattr(McpRuntime, "__post_init__", initialize)
 

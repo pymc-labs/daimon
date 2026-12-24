@@ -1,0 +1,1 @@
+- **Channel copies survive an unconfirmed save.** If Daimon can't confirm the save, it keeps the copy and asks you to check which agent answers in the channel. A retry can use a fresh name when an earlier copy was archived.

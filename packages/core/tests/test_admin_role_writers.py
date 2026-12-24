@@ -4,11 +4,11 @@ import ast
 from pathlib import Path
 
 
-def test_only_platform_turns_and_github_commands_can_write_role_snapshots() -> None:
+def test_only_platform_turns_github_commands_and_card_presses_write_role_snapshots() -> None:
     root = Path(__file__).resolve().parents[2]
     writers: set[str] = set()
     for path in root.rglob("*.py"):
-        if "daimon" not in path.parts or "tests" in path.parts:
+        if "daimon" not in path.parts or {"tests", "testing"} & set(path.parts):
             continue
         tree = ast.parse(path.read_text())
         aliases = {"set_role"}
@@ -33,4 +33,6 @@ def test_only_platform_turns_and_github_commands_can_write_role_snapshots() -> N
         "core/daimon/core/turn/admission.py",
         "adapters/discord/daimon/adapters/discord/commands/github.py",
         "adapters/slack/daimon/adapters/slack/github_connect.py",
+        # A publish request press stores the presser's live platform admin standing.
+        "core/daimon/core/workflows/chat_cards.py",
     }

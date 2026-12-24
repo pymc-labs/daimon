@@ -20,12 +20,18 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from daimon.core import direct_messages
+from daimon.core import direct_messages, private_answer
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Action, AgentRef, Place, authorize
+from daimon.core.call_place import CallPlace
 from daimon.core.channel_audience import channel_has_outsiders
 from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
-from daimon.core.private_answer import offer_private_answer, private_answer_refusal
+from daimon.core.private_answer import (
+    Withheld,
+    offer_private_answer,
+    private_answer_refusal,
+    record_withheld,
+)
 from daimon.core.stores import usage_events
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import (
@@ -134,6 +140,39 @@ async def test_the_offer_shows_in_mode_on_to_an_internal_asker_in_a_contained_ro
     tenant = await _offer_room(db_session, facts)
 
     assert await _offer(db_session_factory, tenant, "on", roles) is shown
+
+
+class _WithheldLog:
+    """A withheld log, faked: what tools said they held back."""
+
+    def __init__(self) -> None:
+        self.notes: set[Withheld] = set()
+
+    async def record(self, session: AsyncSession, note: Withheld) -> None:
+        self.notes.add(note)
+
+    async def withheld(self, session: AsyncSession, note: Withheld) -> bool:
+        return note in self.notes
+
+
+@pytest.mark.parametrize("log", [False, True], ids=["no-log", "log"])
+async def test_content_a_tool_held_back_offers_a_private_answer_in_an_open_room(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    log: bool,
+) -> None:
+    """A held-back answer is kept and offered only where a log is set; with none, an open
+    room offers nothing."""
+    tenant = await _offer_room(db_session, OPEN)
+    monkeypatch.setattr(private_answer, "WITHHELD", _WithheldLog() if log else None)
+    there = CallPlace(tenant.id, "turn", "discord", "channel", None, USER, ROOM, THREAD)
+
+    async with db_session_factory() as session:
+        assert await record_withheld(session, there) is log
+        assert await record_withheld(session, CallPlace.unknown(tenant.id, "discord")) is False
+
+    assert await _offer(db_session_factory, tenant, "on", (INTERNAL,)) is log
 
 
 @pytest.mark.parametrize("mode", ["on", "shadow"])

@@ -5,6 +5,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from daimon.adapters.discord.checks import is_member_guild_admin, member_role_ids
+from daimon.core.discord_rest import classify_discord_member_404
 from daimon.core.membership import CachedMembershipResolver, Membership
 
 import discord
@@ -37,5 +38,7 @@ class GatewayMembershipResolver(CachedMembershipResolver):
         current_guild = await self._client.fetch_guild(int(guild_id))
         try:
             return member_facts(await current_guild.fetch_member(int(user_id)))
-        except discord.NotFound:
-            return Membership(is_member=False)
+        except discord.NotFound as exc:
+            if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+                return Membership(is_member=False)
+            raise

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import uuid
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -18,6 +17,7 @@ from daimon.core.channel_audience import (
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import FeatureTarget, TenantRow
@@ -25,10 +25,9 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared, mark_channel_shared
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
+from daimon.testing.source_scan import REPO_ROOT, on_reads
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
-
-_ROOT = Path(__file__).resolve().parents[3]
 
 
 async def test_a_recorded_channel_is_contained_and_any_other_is_open_as_the_registry_says(
@@ -100,7 +99,8 @@ async def test_a_failed_mode_read_raises_instead_of_picking_a_mode(
 def test_no_code_reads_audience_hold_through_dot_on() -> None:
     """`shadow` is on for `.on`. Every reader of this key compares `.value`."""
     offenders: list[str] = []
-    for base in (_ROOT / "packages/core/daimon", *(_ROOT / "packages/adapters").glob("*/daimon")):
+    packages = REPO_ROOT / "packages"
+    for base in (packages / "core/daimon", *(packages / "adapters").glob("*/daimon")):
         for path in base.rglob("*.py"):
             text = path.read_text()
             if "audience_hold" not in text:
@@ -111,9 +111,7 @@ def test_no_code_reads_audience_hold_through_dot_on() -> None:
                 if "audience_hold" not in (ast.get_source_segment(text, func) or ""):
                     continue
                 offenders += [
-                    f"{path.name}:{node.lineno}"
-                    for node in ast.walk(func)
-                    if isinstance(node, ast.Attribute) and node.attr == "on"
+                    f"{path.name}:{node.lineno}" for node in on_reads(func, ("audience_hold",))
                 ]
     assert not offenders, f"read audience_hold with .on (shadow counts as on): {offenders}"
 
@@ -134,8 +132,8 @@ def test_every_hold_reader_asks_channel_has_outsiders_and_none_reads_the_registr
 ):
     """Admission, `/memory`, routines and the channel list must not go around the one question."""
     offenders: list[str] = []
-    for path in sorted((_ROOT / "packages").glob("*/**/daimon/**/*.py")):
-        rel = path.relative_to(_ROOT).as_posix()
+    for path in sorted((REPO_ROOT / "packages").glob("*/**/daimon/**/*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
         if "/tests/" in rel or rel in _REGISTRY_READERS_ALLOWED:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -400,13 +398,13 @@ async def test_on_is_refused_until_the_server_has_internal_roles(db_session: Asy
     tenant = await make_tenant(db_session, platform="discord", workspace_id="g-2")
     place = FeaturePlace(tenant_id=tenant.id, platform="discord")
 
-    async def turn(value: str) -> None:
+    async def turn(value: str, key: str = "audience_hold") -> None:
         await set_workspace_feature(
             db_session,
             None,
             tenant_id=tenant.id,
             platform="discord",
-            key="audience_hold",
+            key=key,
             value=value,
             account_id=None,
             surface="chat",
@@ -419,6 +417,17 @@ async def test_on_is_refused_until_the_server_has_internal_roles(db_session: Asy
 
     await turn("shadow")  # report only needs no roles
     assert await audience_mode(db_session, place) == "shadow"
+
+    # Spaces tell people apart by their member roles, but only once their switch is On.
+    only_spaces = TenantAccessPolicy(**from_yaml_spaces({"team": {"member_roles": ["301"]}}))
+    await set_access_policy(db_session, tenant_id=tenant.id, policy=only_spaces)
+    with pytest.raises(ChannelChangeRefused):
+        await turn("on")
+    await turn("on", key="spaces")
+    await turn("on")
+    assert await audience_mode(db_session, place) == "on"
+    await turn("off")
+    await turn("off", key="spaces")
 
     await set_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("301",))

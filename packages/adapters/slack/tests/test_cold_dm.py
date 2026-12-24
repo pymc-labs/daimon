@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -221,10 +222,10 @@ def _row(tenant_id: Any) -> DirectMessageRow:
 
 def _starts(monkeypatch: pytest.MonkeyPatch, tenant_id: Any) -> tuple[AsyncMock, AsyncMock]:
     start = AsyncMock(return_value=_row(tenant_id))
-    reply = AsyncMock(return_value="hi there")
+    reply = AsyncMock(return_value=SimpleNamespace(text="hi there", outputs=None))
     monkeypatch.setattr(dm_module, "admit_cold_dm", AsyncMock())
     monkeypatch.setattr(dm_module, "start_cold_dm", start)
-    monkeypatch.setattr(dm_module, "reply_to_dm", reply)
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     return start, reply
 
 

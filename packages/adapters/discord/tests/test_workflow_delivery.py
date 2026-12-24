@@ -14,7 +14,8 @@ from daimon.adapters.discord import workflow_delivery
 from daimon.core import routine_delivery
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
-from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.delivery import DeliveryOutcome, JobPoster, note_words, poll_once
+from daimon.core.discord_card import component_text
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.domain import RoutineRow
@@ -49,6 +50,8 @@ async def _all_delivered(
     identity: bool | None = None,
     inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
     worlds: list[World] | None = None,
+    creator_post_access: bool | None = True,
+    guild_membership: bool | None = True,
 ) -> tuple[DiscordMessageCapture, ...]:
     """Every message the run sent, as `_delivered` runs it; `worlds` collects the world."""
     harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
@@ -84,14 +87,17 @@ async def _all_delivered(
         assert channel_id == thread.id, "only the home thread is fetched"
         return thread
 
-    async def may_post(channel: object, source: object, user_id: int) -> bool:
-        return user_id == 103
+    async def may_post(channel: object, source: object, user_id: int) -> bool | None:
+        return creator_post_access if user_id == 103 else False
 
     async def membership(tenant_id: object, guild_id: object, user_id: object) -> Membership:
-        return Membership(is_member=True)
+        return Membership(is_member=guild_membership)
 
-    async def no_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
-        raise AssertionError("these posts go to the home thread")
+    async def closed_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
+        response = SimpleNamespace(status=403, reason="Forbidden")
+        raise discord.Forbidden(
+            cast("Any", response), {"code": 50007, "message": "Cannot send messages to this user"}
+        )
 
     async def no_routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
@@ -105,7 +111,7 @@ async def _all_delivered(
         settings=world.settings,
         links=no_links,
         fetch_channel=fetch,
-        open_dm=no_dm,
+        open_dm=closed_dm,
         membership_resolver=CachedMembershipResolver(membership),
         output_client=cast("Any", SimpleNamespace()),
         client=cast("Any", SimpleNamespace()),
@@ -119,10 +125,10 @@ async def _all_delivered(
 async def test_a_finish_posts_to_home_pinging_only_who_it_tags(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    message = "Done @everyone, <@104>"
+    message = "Done [report](/workspace/outputs/report.txt) @everyone, <@104>"
     nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": message}}}
     posted = await _delivered(db_session, nodes, monkeypatch)
-    assert posted.content == 'Done @\u200beveryone, <@104>\n-# from the workflow "T"', posted
+    assert posted.content == 'Done report @\u200beveryone, <@104>\n-# from the workflow "T"', posted
     pings = json.loads(posted.payload_json)["allowed_mentions"]
     assert (pings["users"], pings["parse"]) == ([104], []), "only the tagged person is pinged"
 
@@ -218,8 +224,12 @@ async def test_a_failed_run_sends_the_owner_a_notice_card(
 ) -> None:
     nodes = {"f": {"kind": "finish", "outcome": "failed"}}
     posted = await _delivered(db_session, nodes, monkeypatch)
-    assert posted.embed_texts[0] == "Workflow run failed", posted
-    assert posted.embed_texts[1].startswith('Run 1 of "T" failed.'), posted
+    payload = json.loads(posted.payload_json)
+    assert not payload.get("embeds"), "a notice is a card, not an embed"
+    (text,) = component_text(payload["components"])
+    assert posted.embed_texts == (text,), posted
+    assert text.startswith("### Workflow run failed\n"), posted
+    assert 'Run 1 of "T" failed.' in text, posted
 
 
 async def test_a_titled_post_finds_its_thread_active_or_archived(
@@ -360,10 +370,47 @@ async def test_a_bot_discord_will_not_let_post_is_told_apart_not_raised(
     monkeypatch.setattr(discord.Thread, "send", forbidden)
     nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
     assert await _all_delivered(db_session, nodes, monkeypatch) == ()
-    notes = await db_session.scalars(
-        text("SELECT note FROM workflow_deliveries WHERE kind = 'finish'")
+    outcomes = await db_session.execute(
+        text("SELECT kind, note FROM workflow_deliveries ORDER BY kind")
     )
-    assert list(notes) == ["bot_missing_permissions"]
+    assert list(outcomes) == [
+        ("finish", "bot_missing_permissions"),
+        ("notice", "destination_unavailable"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("access", "status", "note", "message"),
+    [
+        (False, "refused", "creator_cannot_post", "cannot post there"),
+        (None, "failed", "creator_access_unavailable", "could not check"),
+    ],
+)
+async def test_workflow_reports_failed_check_separately_from_a_posting_refusal(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, access, status, note, message
+) -> None:
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+    assert await _all_delivered(db_session, nodes, monkeypatch, creator_post_access=access) == ()
+    outcome = await db_session.execute(
+        text("SELECT status, note FROM workflow_deliveries WHERE kind = 'finish'")
+    )
+    assert list(outcome) == [(status, note)]
+    assert message in note_words(note)
+
+
+@pytest.mark.parametrize(
+    ("membership", "status", "note"),
+    [(False, "refused", "invoker_not_allowed"), (None, "failed", "creator_access_unavailable")],
+)
+async def test_workflow_withholds_a_post_when_guild_membership_is_unverified(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, membership, status, note
+) -> None:
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+    assert await _all_delivered(db_session, nodes, monkeypatch, guild_membership=membership) == ()
+    outcome = await db_session.execute(
+        text("SELECT status, note FROM workflow_deliveries WHERE kind = 'finish'")
+    )
+    assert list(outcome) == [(status, note)]
 
 
 async def _in_channel(

@@ -33,6 +33,7 @@ import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, resolve_role
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
+    EVAL_ITEM_CLAIM,
     FOREIGN_HOME_CLAIM,
     SCOPES_CLAIM,
     TOKEN_JTI_CLAIM,
@@ -60,7 +61,7 @@ from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
-from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
+from daimon.core.mcp_auth import ACTION_STEP_CLAIM, HOST_BUILTINS_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.monitoring import (
     capture_tool_call,
@@ -531,7 +532,14 @@ class IdentityMiddleware(Middleware):
         hold = _hold_from_claims(_token.claims if _token else {})
         raw_foreign_home = _token.claims.get(FOREIGN_HOME_CLAIM) if _token else None
         foreign_home_id = raw_foreign_home if isinstance(raw_foreign_home, str) else None
-        if hold is not None or foreign_home_id is not None:
+        # An Action step's own-tool call runs as its person, never with admin standing.
+        action_step = (
+            chat_execution
+            and _token is not None
+            and _token.claims.get(ACTION_STEP_CLAIM) is True
+            and signed_uuid("workflow_run_id") is not None
+        )
+        if hold is not None or foreign_home_id is not None or action_step:
             # The stored role is never relied on for a held credential or for a
             # principal verified to belong to another organisation.
             is_admin = False
@@ -616,6 +624,7 @@ class IdentityMiddleware(Middleware):
             ),
             daimon_tools=daimon_tools,
             new_own_tools=new_own_tools,
+            action_step=action_step,
             **_token_fields(_token.claims if _token else {}),
         )
         await fastmcp_ctx.set_state("auth", identity, serializable=False)
@@ -677,11 +686,9 @@ class IdentityMiddleware(Middleware):
         # Only dedicated external agent_id credentials select the restricted
         # agent-chat surface. Chat execution identity leaves visibility intact.
         # Malformed identity fails closed at tools that require an agent.
-        if _host_memory_visible(identity):
-            await enable_components(fastmcp_ctx, tags={HOST_MEMORY_TAG})
-        if identity.no_confirmation_surface:
-            # No provider-turn backend has a page fetch of its own.
-            await enable_components(fastmcp_ctx, tags={HOST_WEB_FETCH_TAG})
+        if identity.daimon_builtins:
+            # No provider-turn backend or harness has a memory or page fetch of its own.
+            await enable_components(fastmcp_ctx, tags={HOST_MEMORY_TAG, HOST_WEB_FETCH_TAG})
         if agent_id is not None:
             await disable_components(fastmcp_ctx, match_all=True)
             await enable_components(fastmcp_ctx, tags={"agent-chat"})
@@ -774,7 +781,7 @@ class IdentityMiddleware(Middleware):
                 await report_held_refusal(self._sessionmaker, identity, tool_name)
                 raise ToolError(refusal)
         await narrow_to_held_tools(fastmcp_ctx)
-        if not _host_memory_visible(identity):
+        if not identity.daimon_builtins:
             await disable_components(fastmcp_ctx, names=set(HOST_MEMORY_TOOLS))
         if context.method in _TOOL_METHODS:
             await narrow_to_own_tool_set(fastmcp_ctx, identity)
@@ -830,11 +837,6 @@ def _called_tool(message: object) -> tuple[str, bool]:
     return (inner, True) if isinstance(inner, str) else (name, False)
 
 
-def _host_memory_visible(identity: AuthIdentity) -> bool:
-    """Host memory is for provider turns: a Claude session mounts its stores natively."""
-    return identity.no_confirmation_surface and not identity.anthropic_disabled
-
-
 def _hold_from_claims(claims: Mapping[str, object]) -> TurnHold | None:
     """The hold the verifier admitted, or None. An unreadable claim is refused."""
     raw = claims.get(HOLD_CLAIM)
@@ -851,6 +853,7 @@ class _TokenFields(TypedDict):
     token_kind: McpTokenKind | None
     token_label: str | None
     token_jti: uuid.UUID | None
+    eval_item_id: uuid.UUID | None
     scopes: frozenset[str]
 
 
@@ -863,11 +866,13 @@ def _token_fields(claims: Mapping[str, object]) -> _TokenFields:
     jti = claims.get(TOKEN_JTI_CLAIM)
     scopes = claims.get(SCOPES_CLAIM)
     label = claims.get(TOKEN_LABEL_CLAIM)
+    item = claims.get(EVAL_ITEM_CLAIM)
     return _TokenFields(
         is_chat_execution=claims.get(CHAT_EXECUTION_CLAIM) is True,
         token_kind=_TOKEN_KINDS.get(kind) if isinstance(kind, str) else None,
         token_label=label if isinstance(label, str) else None,
         token_jti=_uuid_or_none(jti) if isinstance(jti, str) else None,
+        eval_item_id=_uuid_or_none(item) if isinstance(item, str) else None,
         scopes=(
             frozenset(s for s in cast("list[object]", scopes) if isinstance(s, str))
             if isinstance(scopes, list)

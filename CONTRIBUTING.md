@@ -31,15 +31,45 @@ Dependency rule (enforced by `import-linter` in CI):
 
 ## Dev setup
 
+### Tools you need
+
+| Tool | Used for |
+| --- | --- |
+| [uv](https://docs.astral.sh/uv/getting-started/installation/) | Installs Python 3.12 and manages workspace dependencies |
+| Docker with Compose | Runs local Postgres |
+| Bash and Make | Run the setup and test commands |
+| Node 24 | Web app only. Run `npm ci` and `npm test` in `web/` |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) | Harness tests in `apps/harness` |
+
+### Set up
+
 ```bash
-uv sync --all-extras --all-packages
-docker compose up -d postgres
-docker compose exec postgres createdb -U daimon daimon_test_nc_dev
-DAIMON_DATABASE_URL=postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test_nc_dev \
-  uv run alembic upgrade head
+make dev-setup
+make test PYTEST_ARGS="-q packages/door"
+```
+
+`make dev-setup` creates a local `.env` if needed, syncs the workspace, starts
+Postgres and installs the git hooks. If you already have an `.env`, set
+`POSTGRES_PASSWORD`, `DAIMON_MCP__JWT_SECRET` and `DAIMON_MCP__PUBLIC_URL` there.
+If port 5432 is taken, set `POSTGRES_PORT` in `.env`, and export
+`DAIMON_DATABASE__TEST_URL` with that port before `make test`.
+
+`make test` creates the test database if missing,
+migrates it and runs pytest. Pass a selection with
+`make test PYTEST_ARGS="-q tests/test_changelog.py"`. For a different port,
+credentials or worktree name, export `DAIMON_DATABASE__TEST_URL` first.
+The example below shows the default. To use pytest directly, source the
+helper from Bash so it exports the URL for the rest of the session.
+
+```bash
 export DAIMON_DATABASE__TEST_URL=postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test_nc_dev
+source scripts/setup-test-db.sh
 uv run pytest
 ```
+
+`make up` builds and starts the stack. `make migrate` runs
+`uv run alembic upgrade head` against the application database selected by
+`DAIMON_DATABASE_URL` or `DAIMON_DATABASE__URL` in your shell.
 
 Tests run against a real Postgres, not an in-memory fake. Session-scoped fixtures
 create process-owned schemas (`test_w<pid>_<nonce>`) and drop them at teardown;
@@ -64,8 +94,9 @@ the schema rebuilt for the next one (`DAIMON_TEST_FRESH_SCHEMA=1` gives each suc
 private throwaway schema). Run `scripts/db/sweep_test_schemas.py` to reclaim schemas left
 behind by a killed run.
 
-Install pre-commit hooks once so the gates below run automatically on every
-commit:
+`make dev-setup` installs the git hooks so the gates below run automatically
+when you commit and push. To refresh the hooks on an existing checkout, run
+the install command again.
 
 ```bash
 uv run pre-commit install
@@ -73,7 +104,8 @@ uv run pre-commit install
 
 ## Quality gates
 
-Every PR must keep these four green:
+Use `make lint` for Ruff and import checks, `make typecheck` for Pyright and
+`make check` for both plus `make test`. Every PR must pass these checks.
 
 ```bash
 uv run pytest                              # tests (needs Postgres, see above)
@@ -102,7 +134,7 @@ docs workflow and never committed, so a change to a settings field's
 `Field(description=...)`, the feature registry or an MCP tool's docstring needs
 no page edit. Run `scripts/generate_config_reference.py`,
 `generate_feature_reference.py` and `generate_mcp_tool_catalogue.py` to preview
-them under `docs/`. `CLAUDE.md` says which hand-written page a change belongs
+them under `docs/`. `AGENTS.md` says which hand-written page a change belongs
 on and how to write it; `scripts/check_docs.py` keeps those pages within their
 length budgets.
 
@@ -112,7 +144,7 @@ Regenerate with `uv run pytest packages/adapters/mcp/tests/test_tool_schema_snap
 --snapshot-update` (not under `-n auto`) and review the diff.
 
 CI's `conventions` job (`scripts/check_conventions.py`) enforces the changelog,
-migration and generated-page rules in `CLAUDE.md`; each failure names the section.
+migration and generated-page rules in `AGENTS.md`; each failure names the section.
 
 CI splits the Postgres-backed pytest run into parallel jobs, and the largest
 suites (`core`, `mcp`, `discord`) into shards by test file with
@@ -135,13 +167,18 @@ placed by path hash and the shards drift out of balance.
 
 A pull request runs only the jobs its changed files need: `scripts/ci/plan.py`
 maps each path to the suites that cover it and starts only their jobs and matrix
-legs; main runs everything. A path
+legs; main runs everything. The one exception is the door package's tests, which run
+on every pull request: they check the frozen door contract and replay its recorded
+examples. A path
 the planner does not know runs every job. A test that reads a file outside its
 own package, such as a manifest under `docs/`, needs that file in the planner's
 `FILES`; `tests/test_ci_plan.py` flags the reads it can find.
 
-The pre-commit hooks from the setup above run the linters and the generator
-checks on `git commit`; `pytest` stays a manual step.
+The pre-commit hooks from the setup above run the quick linters and the generator
+checks on `git commit`, and pyright and import-linter, which read the whole project
+and take two to three minutes, on `git push`; `pytest` stays a manual step. If you
+installed the hooks before the push stage existed, run `uv run pre-commit install` again:
+until then both checks are skipped without a warning, and only CI runs them.
 
 `tests/platform_contract/` checks every Slack and Discord payload offline, and against the real
 platform validators when you opt in with `pytest -m platform_contract` and QA bot tokens (see its
@@ -172,8 +209,10 @@ checks both lines against the code.
 The chain is linear and `packages/core/alembic/head.txt` names its head. After
 you merge or rebase `main`, run `uv run python scripts/rechain_migrations.py`:
 it renumbers your branch's new migrations onto `main`'s head, updates the files
-you changed that mention them, and rewrites `head.txt`. From a fork, pass
-`--base upstream/main` (your fork's `main` may be stale). CI runs it with `--check`.
+you changed that mention them, and rewrites `head.txt` and `hashes.txt`. If either
+file conflicts, take `main`'s copy, finish the merge, then run the script.
+From a fork, pass `--base upstream/main` (your fork's `main` may be stale).
+CI runs it with `--check`.
 A migration ships in the same PR as the code that uses it; a `contract`
 migration must not remove or change anything the previous release still uses.
 
@@ -188,9 +227,10 @@ never add one for a rule you have not written down in prose.
 
 `scripts/lint_designators.sh` (pre-commit and CI) guards the other
 direction: this repository is public, so it must not name the maintainers'
-private planning repository, production hostnames or cloud project ids, or a
-person's home directory. Describe the behaviour instead, and use neutral
-example names such as "Acme" or `example-client` in skills and tests.
+private planning repository or a person's home directory. Describe the
+behaviour instead, and use neutral example names such as "Acme" or
+`example-client` in skills and tests. The maintainers also check code for
+production hostnames and cloud project ids, outside the repository.
 
 The lint also reads a private list of names that must never appear, one
 regular expression per line, matched case-insensitively between

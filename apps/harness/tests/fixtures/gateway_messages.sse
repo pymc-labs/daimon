@@ -1,0 +1,18 @@
+event: message_start
+data: {"type":"message_start","message":{"id":"msg-upstream","type":"message","role":"assistant","container":null,"content":[],"model":"qwen/qwen3.7-flash","stop_reason":null,"stop_details":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0,"output_tokens_details":null,"cache_creation_input_tokens":null,"cache_read_input_tokens":null,"cache_creation":null,"inference_geo":null,"server_tool_use":null,"service_tier":null,"speed":"standard"},"provider":"Alibaba"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Thinking"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"container":null,"stop_details":null,"stop_reason":"max_tokens","stop_sequence":null},"usage":{"input_tokens":13,"output_tokens":40,"output_tokens_details":{"thinking_tokens":40},"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":null,"server_tool_use":null,"service_tier":null,"speed":"standard","cost":0.00000559,"is_byok":false,"cost_details":{"upstream_inference_cost":0.00000559,"upstream_inference_prompt_cost":3.9e-7,"upstream_inference_completions_cost":0.0000052}},"context_management":null}
+
+event: message_stop
+data: {"type":"message_stop"}
+

@@ -16,12 +16,13 @@ nodes:
     kind: post
     to: "${{ inputs.channel }}"
     thread: "Weekly digest ${{ run.date }}"
-    mention: ["person:123"]
+    mention: ["person:slack:U123"]
     message: "${{ steps.draft.output.text }}"
 ```
 
 A templated target must be one of the spec's `destinations`, a thread under a listed
-channel, the run's `origin`, or a thread this run opened. Anything else is refused and
+channel, the run's `origin`, or a thread this run opened. A templated person in `to` or
+`also` may also be someone an ask of the run sent a DM. Anything else is refused and
 the step fails. A test run posts to the tester only. A post that fails before any of it
 lands is sent again under the step's `retry`.
 
@@ -30,8 +31,11 @@ post step can run inside a For each, once per item. Its output holds the `status
 `channel`, `thread`, `message` and `link` of the post.
 
 On Discord, a titled post also finds a thread by name. Slack and Teams threads
-are found only from Daimon's own record. A `role:` mention is named but never pinged,
-and a Teams post has no link.
+are found only from Daimon's own record. A person is `person:<account id>` or a chat user
+id like `person:discord:<id>`; a rendered value can drop the `person:`. An id with no
+linked account is left out and the run says so. An approval left unable to reach
+enough people fails; `tolerate_failures` keeps a For each going. A `role:` mention is named but never
+pinged, and a Teams post has no link. An ask in a thread tags the people it asks.
 
 The files a step makes stay available to later posts and to the run page until its run
 leaves the history. A post or finish attaches only files the run's own steps made, ten at
@@ -41,6 +45,32 @@ A post or ask is markdown in chat, and an ask's title is its heading. A post's f
 its message on Discord and after it on Slack. On Teams they follow the message: saved to the channel's
 Files tab where channel files are on, or offered to the person in a 1:1 chat to save to their OneDrive. A file that
 is too big, or that Daimon cannot read or send, is named in the post, which still goes.
+
+## Ask each item
+
+An Approval inside a For each asks each item's people on its own. Its templates read
+`item` and `index`. Each item waits for its own answers, days apart if need be, until
+its timeout or the run's deadline. While its items only wait, the run reads waiting and
+lists who answered and who is still asked.
+
+```yaml
+ask_releases:
+  kind: for_each
+  items: ${{ steps.list.output.releases }}
+  concurrency: 50
+  do:
+    kind: approval
+    approvers: ["${{ item.a }}", "${{ item.b }}"]
+    min_approvals: 2
+    show: "Sign off on ${{ item.name }}?"
+    timeout: {after: 5d, route: reject}
+```
+
+Each item's output is its answer, as an Approval step's output, and the For each lists them
+in item order. A reject or a timeout is an answer. A timeout `route: fail` fails the item.
+An item has no steps to go to, so `routes`, `binds` and `otherwise` are refused. A choice
+lists its answers in `options`. Approval items may run up to 200 at once, other items
+10.
 
 ## Mentions
 
@@ -115,6 +145,49 @@ writes_to:
 A write goes out only when every argument fits. `created_by` allows only ids this run
 made. A write that fits goes out even when outside input steers the step. A scope
 needs `workflow_scoped_writes` and an admin's approval of its grant.
+
+## Trust outside input
+
+A spec's `untrusted_waiver: <reason>` lets every step write after reading outside
+input, with nobody approving each write. Each write still needs its own grant, and the
+run records each write sent under the waiver. The waiver needs an admin's approval, and
+again whenever its reason or a step it lets write changes.
+
+## Code step data
+
+A code step's inputs and result hold up to 4 MiB each, set by
+`DAIMON_WORKFLOWS__CODE_IO_MAX_BYTES`. A run's step results hold up to 64 MiB in all, set
+by `DAIMON_WORKFLOWS__RUN_OUTPUT_MAX_BYTES`; a step past it fails.
+
+## Read a chat window
+
+An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run is for.
+No chat agent sees this tool. It returns every message in up to 20 `channels`, and their
+public threads unless `threads: false`, from `since` up to but not including `until`, oldest
+first. Private threads are never read. `exclude` leaves out threads, or channels with their
+threads. Over 5,000 messages or 4 MiB, or without the bot's message content access, it fails
+and returns nothing. Its result is outside input.
+
+A workflow with such an Action publishes only where `DAIMON_MCP__PUBLIC_URL` and
+`DAIMON_MCP__JWT_SECRET` are set.
+
+## Sealed workflows
+
+A private workflow with `sealed: true` runs only as its owner, and only its owner publishes
+it. A run's inputs, outputs and messages show only to the person it ran as, so a later owner
+sees none of them. Others see each step's status, timings and error class. Only that person
+can rerun or fork a sealed run.
+
+A sealed workflow stays private, has no `label`, `card` or saved `state`, and no workflow can
+call it. It may call an unsealed workflow, whose runs follow that workflow's own visibility.
+Its `retention_days` keeps finished runs for fewer days than the deployment does, at least 1.
+A seal needs an admin's approval.
+A [page lock](imports.md#lock-a-page) can pin one sealed version, whose runs' `artifact_db_write`
+Actions then write the locked page. Such Actions get data back, `{revision, deleted}` from a
+write and `{revision, documents}` from `artifact_db_query`, and it is outside input.
+
+`daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
+as JSON. An operator acting `--as` the person a sealed run ran as sees its data.
 
 ## Board and calendar
 

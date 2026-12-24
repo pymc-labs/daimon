@@ -32,6 +32,13 @@ _MENTION = _W + "test_mentions.py::"
 _STATE = _W + "test_state.py::"
 _POLLS = _W + "test_polls.py::"
 _BOARD = _W + "test_board.py::"
+_WINDOW = "packages/adapters/mcp/tests/test_read_window.py::"
+_PUBLISH_OWN = (
+    _W + "test_publish_checks.py::test_a_sealed_or_own_tool_spec_publishes_only_where_it_can_run"
+)
+_SEALED = (
+    _W + "test_runs.py::test_a_sealed_run_shows_others_how_it_went_and_only_its_owner_what_it_made"
+)
 _UNATT = (
     _W + "test_unattended.py::test_a_matched_scope_writes_even_when_untrusted_data_steers_the_step"
 )
@@ -63,6 +70,34 @@ _PLACE = (
 )
 _PRIVATE = _W + "test_validate.py::test_only_a_post_to_the_person_reads_a_personal_steps_result"
 _RULES_CASES = _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems"
+_EACH = _W + "test_fan_out.py::test_each_item_asks_its_own_people_and_their_answers_are_the_output"
+_LATE = _W + "test_fan_out.py::test_an_item_reminds_then_times_out_to_its_answer"
+_FAIL = (
+    _W + "test_fan_out.py::test_an_item_timing_out_to_fail_ends_the_run_and_closes_the_other_asks"
+)
+_WAIVER = (
+    _W + "test_unattended.py::"
+    "test_a_workflow_waiver_lifts_the_rule_of_two_for_every_step_but_not_its_write_grants",
+    _W
+    + "test_actions.py::test_a_workflow_waiver_sends_an_unbound_write_and_records_it_with_its_reason",
+    _W + "test_actions.py::test_a_workflow_waiver_holds_only_for_the_reason_and_writers_approved",
+)
+_CHAT_ASK = (
+    _W + "test_chat_cards.py::"
+    "test_a_members_publish_reaches_an_admin_in_chat_and_both_cards_hear_the_outcome"
+)
+_THREAD_TAGS = (
+    _W + "test_waits.py::test_an_approval_names_people_by_chat_user_id_and_its_thread_ask_tags_them"
+)
+_CHAT_IDS = (
+    _THREAD_TAGS,
+    _P + "test_a_post_names_people_by_chat_user_id_and_leaves_out_unlinked_ones",
+    _P + "test_a_post_to_a_chat_user_id_goes_to_their_linked_account",
+)
+_TOO_FEW = (
+    _W + "test_waits.py::test_an_approval_that_needs_more_approvals_than_there_are_approvers_fails",
+    _W + "test_fan_out.py::test_too_many_failures_fail_the_for_each_and_cancel_the_rest",
+)
 _IDENTITY = tuple(
     f"packages/adapters/{p}/tests/test_workflow_delivery.py::{t}"
     for p, t in [
@@ -105,8 +140,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "`output_required` does the same": _RULES_CASES,
     "unless it sits under `has()`": _RULES_CASES,
-    "a step can't pick its own model": _W + "test_step_model_lane.py::"
-    "test_publish_refuses_a_step_model_where_its_lane_would",
+    "can be any model that provider offers, on every provider": (
+        _PROVIDER[1],
+        _W + "test_step_model_lane.py::test_publish_takes_a_step_model_where_its_lane_would",
+        "tests/parity/test_workflow_step_model.py::"
+        "test_publish_and_the_run_take_any_offered_model_and_refuse_the_rest",
+    ),
     "needs an owner, its schedules and mentions are skipped": (
         _W + "test_triggers.py::test_a_schedule_is_skipped_while_its_workflow_needs_an_owner",
         _MENTION + "test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner",
@@ -337,6 +376,13 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[a budget over the default]",
         f"{_V}[agents per item at high concurrency with built-ins]",
     ),
+    "from a DM or the inbox": _CHAT_ASK,
+    "The member is told where the answer shows": (
+        _CHAT_ASK,
+        _W + "test_chat_cards.py::"
+        "test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_by_dm",
+        _MCP + "test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_it",
+    ),
     "the grant carries over to later versions": (
         _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
         _W + "test_actions.py::test_a_write_grant_is_requested_approved_and_carried_over",
@@ -401,7 +447,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "completes with its plain reply as its": _PARITY,
     "ends the run quietly when its reply": _PARITY,
     "runs on the model provider of the place it works in": _PROVIDER,
-    "must be one that provider offers": _PROVIDER[1],
     "a step there needs built-in tools on": _SHELL,
     "the draft step, its agent and its home are as published": (
         _SCHED
@@ -438,8 +483,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked",
     "`follow` prints each step change": _OPS
     + "test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked",
-    "decide a publish request": _OPS
-    + "test_a_publish_request_is_approved_or_denied_with_a_comment",
     "acts as that member instead": _OPS + "test_an_ask_is_answered_only_as_the_member_it_is_for",
     "Only the member an ask": _OPS + "test_an_ask_is_answered_only_as_the_member_it_is_for",
     "`inbox` lists the open asks": (
@@ -465,6 +508,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "`to` is `home`, `owner`": _P + "test_addresses_land_in_reach_or_are_refused",
     "`origin` is the thread a mention": _P + "test_addresses_land_in_reach_or_are_refused",
     "A templated target must be one of": _P + "test_addresses_land_in_reach_or_are_refused",
+    "A templated person in `to` or": (
+        _P + "test_a_templated_post_dms_a_person_the_run_asked_and_refuses_anyone_else",
+        _P + "test_a_templated_also_may_dm_an_asked_person_but_a_mention_may_not",
+    ),
     "Anything else is refused and": _P + "test_a_refused_post_fails_its_step",
     "A test run posts to the tester only": _P
     + "test_an_unlisted_address_with_no_channels_listed_is_refused_and_tests_dm_the_tester",
@@ -574,6 +621,19 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A templated `to` must": _P + "test_addresses_land_in_reach_or_are_refused",
     "A `post` step and `finish.deliver` take": _P + "test_addresses_land_in_reach_or_are_refused",
     "`thread` finds or creates": _P + "test_a_titled_thread_is_found_or_made_once",
+    "asks each item's people on its own": _EACH,
+    "Its templates read": _EACH,
+    "Each item waits for its own answers": (_EACH, _LATE),
+    "While its items only wait": (
+        _W
+        + "test_fan_out.py::test_a_run_whose_items_wait_on_people_reads_waiting_with_who_answered"
+    ),
+    "and the For each lists them": _EACH,
+    "A reject or a timeout is an answer.": (_EACH, _LATE),
+    "A timeout `route: fail` fails the item.": _FAIL,
+    "An item has no steps to go to": _RULES_CASES,
+    "A choice lists its answers in `options`.": (_RULES_CASES, _LATE),
+    "may run up to 200 at once": _RULES_CASES,
     # The skill.
     "nothing goes live until someone publishes it": _EDIT,
     "passing that revision as `base_revision`": _EDIT,
@@ -594,6 +654,83 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "A branch condition is one whole expression.": f"{_V}[a branch condition without markers]",
     "take no expressions": f"{_V}[instructions with an expression]",
+    "can `do` an `approval` to ask each item's people": (_EACH, _LATE),
+    "a choice lists `options: [yes, no]`": (_RULES_CASES, _LATE),
+    "allow `concurrency` up to 200": _RULES_CASES,
+    "lets every step write after reading outside": _WAIVER,
+    "needs an admin's approval, and": _WAIVER,
+    "Each write still needs its own grant": _WAIVER,
+    "A spec-level `untrusted_waiver: <reason>` lifts this for every step": _WAIVER,
+    "A person is `person:<account id>` or a chat user id": _CHAT_IDS,
+    "People in `review`, `also` and `mention` are `person:<account id>`": (*_CHAT_IDS, *_TOO_FEW),
+    "An approval left unable to reach enough people fails": _TOO_FEW,
+    "A code step's inputs and result hold up to 4 MiB": _W
+    + "test_code_step.py::test_a_megabyte_travels_in_and_out_as_files",
+    "reads Discord as the person the run is for": (
+        _W
+        + "test_tool_client.py::test_an_own_tool_runs_as_the_run_as_person_on_a_one_call_credential",
+        "packages/adapters/mcp/tests/test_capability_gate.py::"
+        "test_an_action_steps_own_call_runs_only_its_running_steps_listed_tool",
+    ),
+    "It returns every message in up to 20 `channels`": (
+        _WINDOW + "test_the_window_holds_since_and_leaves_out_until",
+        _WINDOW + "test_every_archived_thread_page_is_read_back_to_since",
+    ),
+    "Over 5,000 messages or 4 MiB": (
+        _WINDOW + "test_a_window_over_the_cap_returns_nothing",
+        _WINDOW + "test_one_failed_page_returns_nothing",
+        _WINDOW + "test_a_bot_without_message_content_reads_nothing",
+    ),
+    "Its result is outside input": _W
+    + "test_validate_rules.py::test_an_own_write_after_an_own_read_breaks_the_rule_of_two",
+    "Others see each step's status, timings and error class": _SEALED,
+    "Its `retention_days` keeps finished runs": (
+        _W + "test_runs.py::test_a_sealed_version_keeps_finished_runs_for_its_own_days",
+        _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems",
+    ),
+    "A run's step results hold up to 64 MiB in all": _W
+    + "test_runs.py::test_a_result_past_the_runs_output_cap_fails_its_step",
+    "No chat agent sees this tool": "packages/adapters/mcp/tests/test_own_tool_set.py::"
+    "test_only_an_action_steps_credential_sees_or_calls_read_window",
+    "Private threads are never read": (
+        _WINDOW + "test_a_private_thread_is_never_read",
+        _WINDOW + "test_a_thread_is_read_only_as_the_read_policy_allows",
+    ),
+    "`exclude` leaves out threads, or channels with their threads": (
+        _WINDOW + "test_an_excluded_thread_is_left_out",
+        _WINDOW + "test_an_excluded_channel_takes_its_threads_with_it",
+    ),
+    "publishes only where `DAIMON_MCP__PUBLIC_URL`": _PUBLISH_OWN,
+    "with `sealed: true` runs only as its owner": (_SEALED, _PUBLISH_OWN),
+    "A run's inputs, outputs and messages show only to the person it ran as": _SEALED,
+    "Only that person can rerun or fork a sealed run": _SEALED,
+    "A sealed workflow stays private, has no `label`": (
+        _SEALED,
+        _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems",
+    ),
+    "It may call an unsealed workflow": _W
+    + "test_validate_rules.py::test_a_call_is_checked_against_the_called_workflows_spec",
+    "An operator acting `--as` the person a sealed run ran as": "packages/adapters/cli/tests/"
+    "commands/test_workflows_ops.py::"
+    "test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as",
+    "prints each step's input and output as JSON": "packages/adapters/cli/tests/commands/"
+    "test_workflows_ops.py::test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as",
+    "A seal needs an admin's approval": _W
+    + "test_validate_rules.py::test_a_seal_needs_an_admins_grant",
+    "Such Actions get data back": (
+        "packages/adapters/mcp/tests/test_artifact_lock_action.py::"
+        "test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page",
+    ),
+    "can pin one sealed version": (
+        "packages/adapters/mcp/tests/test_artifact_lock_action.py::"
+        "test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page",
+        "packages/adapters/cli/tests/commands/test_artifacts_import.py::"
+        "test_a_lock_pins_only_a_sealed_private_workflow_version",
+    ),
+    "An ask in a thread tags the people it asks.": (
+        _THREAD_TAGS,
+        _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",
+    ),
 }
 
 #: Sentences that direct the reader or point elsewhere; they claim no behaviour.

@@ -10,6 +10,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
 from daimon.core.features.registry import FEATURES
 from daimon.core.self_knowledge import sections
 
@@ -81,6 +82,27 @@ def _unmarked(text: str) -> str:
     return "\n".join(out)
 
 
+def test_compose_upgrade_and_diagnostics_match_the_stack() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    commands = [
+        line.split()[2:]
+        for block in FENCE.findall(_text("operations.md"))
+        for line in block.splitlines()
+        if line.startswith("docker compose ")
+    ]
+    assert any(cmd[0] == "up" and "--build" in cmd for cmd in commands)
+    assert any(cmd[0] == "ps" and "--all" in cmd for cmd in commands)
+    logged = {cmd[-1] for cmd in commands if cmd[0] == "logs"}
+    assert "init" in logged and logged <= services.keys()
+    assert "alembic upgrade head" in services["init"]["command"][0]
+    workers = logged - {"init"}
+    assert workers
+    for worker in workers:
+        assert (
+            services[worker]["depends_on"]["init"]["condition"] == "service_completed_successfully"
+        )
+
+
 def test_every_feature_names_a_real_page_and_anchor() -> None:
     bad: list[str] = []
     for spec in FEATURES.values():
@@ -90,6 +112,19 @@ def test_every_feature_names_a_real_page_and_anchor() -> None:
         elif anchor and anchor not in _anchors(page):
             bad.append(f"{spec.key}: no anchor {spec.page}")
     assert not bad, "\n".join(bad)
+
+
+def test_mcp_catalogue_documents_personal_change_tools() -> None:
+    catalogue = _text("mcp-tools.md")
+    for tool in (
+        "confirm_change",
+        "confirm_sensitive_change",
+        "check_change",
+        "allow_document_edits",
+        "stop_document_edits",
+    ):
+        assert f"| `{tool}` |" in catalogue
+    assert "use `request`" in " ".join(catalogue.split())
 
 
 @pytest.mark.parametrize("page", PAGES)

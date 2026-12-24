@@ -5,22 +5,30 @@ Drives the real app: the live registry, the real identity middleware and `call_t
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import mcp.types as mt
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware import capability_gate
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware, caller_places
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS
 from daimon.adapters.mcp.tools._web_url import tenant_links
+from daimon.adapters.mcp.tools.skill_loading import session_skills
 from daimon.core.agent_chat_requester import UNREAD, record_driver
+from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.config import (
+    ArtifactPagesSettings,
     ComputeSettings,
     NotebookSettings,
     ReportHostSettings,
@@ -32,9 +40,12 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.tool_gate import SELF_KNOWLEDGE_TOOLS, STOP_TOOLS, server_gate_key
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.own_tools import LEAD_INTAKE_STEP_TOOLS
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.skill_loading import SKILL_LOADER_TOOLS, CallerSkills, LoadableSkill
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -42,6 +53,8 @@ from daimon.core.stores.session_settle_state import (
     SessionProvenance,
     erase_agent_chat_provenance_for_account,
 )
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
 from daimon.testing.factories import make_account, make_routine, make_tenant
@@ -75,6 +88,7 @@ def _set_up() -> Settings:
                 cloud_run_project="p",
                 cloud_run_service_account="s@p.iam.gserviceaccount.com",
             ),
+            "web": WebSettings(public_url=HttpUrl("https://app.example.com/")),
         }
     )
 
@@ -357,6 +371,71 @@ async def test_notebook_tools_when_the_server_lacks_a_host_leave_a_chat_credenti
     assert OFF not in message, f"a missing host is not a feature turned off: {message!r}"
 
 
+async def test_page_tools_outside_the_listed_workspaces_leave_every_list_and_are_refused(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`DAIMON_ARTIFACT_PAGES__WORKSPACES` without the caller's workspace: no page tool exists."""
+    settings = _set_up().model_copy(
+        update={"artifact_pages": ArtifactPagesSettings(workspaces=(uuid.uuid4(),))}
+    )
+    mcp = await _app(sessionmaker, settings)
+    tenant_id = await _tenant(sessionmaker)
+    pages = CAPABILITY_TOOLS["artifacts"]
+    _as(monkeypatch, tenant_id, platform="discord", chat_agent_id=str(uuid.uuid4()))
+    async with Client(mcp) as client:
+        listed_tools = await client.list_tools()
+        message = await _error(client, "artifact_list", {})
+    listed = {t.name for t in listed_tools}
+    assert not listed & pages, f"page tools listed: {listed & pages}"
+    assert "publish_report" in listed, "other tools stay listed"
+    assert message == "artifact_list isn't available here. Nothing was done."
+    _assert_pageless(listed_tools)
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["none-listed", "off-here"])
+async def test_without_pages_the_watch_tools_stay_discords_alone(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, listed: bool
+) -> None:
+    """With no workspace listed, or artifacts off where it runs, a Slack caller sees no watch
+    tool and is refused one."""
+    pages = ArtifactPagesSettings(workspaces="*" if listed else ())
+    mcp = await _app(sessionmaker, _set_up().model_copy(update={"artifact_pages": pages}))
+    tenant_id = await _tenant(sessionmaker)
+    if listed:
+        await _set(sessionmaker, tenant_id, "artifacts", "off")
+    _as(monkeypatch, tenant_id, platform="slack")
+    async with Client(mcp) as client:
+        listed = {t.name for t in await client.list_tools()}
+        message = await _error(client, "list_watches", {})
+    assert not listed & WATCH_TOOLS, f"watch tools listed: {listed & WATCH_TOOLS}"
+    assert message == "list_watches isn't available here. Nothing was done."
+
+
+def _assert_pageless(tools: list[mt.Tool]) -> None:
+    """The watch tools stay listed but never offer or name pages."""
+    watch = {t.name: t for t in tools if t.name in ("create_watch", "rotate_watch_key")}
+    assert set(watch) == {"create_watch", "rotate_watch_key"}, "the watch tools stay listed"
+    for tool in watch.values():
+        text = json.dumps(tool.inputSchema) + (tool.description or "")
+        assert not re.search("page|artifact", text, re.I), f"{tool.name} names pages: {text}"
+    assert watch["create_watch"].inputSchema["properties"]["source"]["enum"] == ["poll", "callback"]
+
+
+async def test_watch_tools_name_no_pages_where_artifacts_is_off(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mcp = await _app(sessionmaker)
+    tenant_id = await _tenant(sessionmaker)
+    _as(monkeypatch, tenant_id, platform="discord")
+    await _set(sessionmaker, tenant_id, "artifacts", "on")
+    async with Client(mcp) as client:
+        [before] = [t for t in await client.list_tools() if t.name == "create_watch"]
+        await _set(sessionmaker, tenant_id, "artifacts", "off")
+        after = await client.list_tools()
+    assert "page_event" in before.inputSchema["properties"]["source"]["enum"], "pages are on"
+    _assert_pageless(after)
+
+
 def test_server_gate_key_covers_every_gated_tool_but_the_stop_tools() -> None:
     for key, tools in {**CAPABILITY_TOOLS, "repo_memory": REPO_MEMORY_TOOLS}.items():
         for tool in tools:
@@ -520,6 +599,185 @@ async def test_self_knowledge_tools_follow_the_feature_for_every_caller(
     assert "read_daimon_docs" not in chat_found_off, "Off: a chat credential's search skips it"
     assert "read_daimon_docs" in chat_found_on, "On: and finds it"
     assert not chat_after & SELF_KNOWLEDGE_TOOLS, "behind search: a pinned catalogue keeps"
+
+
+_LOADER_AGENT = "agent_loader"
+
+
+async def _live_session(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    grant: str,
+    loadable: tuple[tuple[str, str], ...],
+) -> None:
+    """A live chat session with a running turn whose Daimon credential signs `grant`,
+    recording `loadable`."""
+    fields = ("ma_agent_id", "model_id", "system_sha256", "skills_sha256", "environment_id")
+    config = SessionSnapshot.model_validate(
+        {
+            **dict.fromkeys((*fields, "tools_sha256", "mcp_servers_sha256", "agent_name"), "x"),
+            **dict.fromkeys(("repo_url", "repo_branch", "memory_store_id", "vault_id")),
+            "env_sha256": None,
+            "agent_version": 1,
+            "chat_session_id": grant,
+            "loadable_skills": loadable,
+        }
+    )
+    thread = str(uuid.uuid4())
+    now = datetime.now(UTC)
+    async with sessionmaker() as session, session.begin():
+        await create_thread_session(
+            session,
+            tenant_id=tenant_id,
+            platform="discord",
+            thread_id=thread,
+            account_id=account_id,
+            ma_session_id=f"sess_{grant}",
+            effective_config=config,
+        )
+        await create_origin(
+            session,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            platform="discord",
+            parent_channel_id=thread,
+            thread_id=thread,
+            responder_ma_agent_id=_LOADER_AGENT,
+            responder_name="daimon",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=now + timedelta(minutes=5),
+            now=now,
+            sender_foreign=False,
+            shared_channel=False,
+            chat_session_id=grant,
+        )
+
+
+def _chat(
+    monkeypatch: pytest.MonkeyPatch,
+    tenant_id: uuid.UUID,
+    account: uuid.UUID,
+    grant: str,
+    **claims: object,
+) -> None:
+    """Call as `account`'s chat credential for the session that `grant` names."""
+    _as(
+        monkeypatch,
+        tenant_id,
+        sub=str(account),
+        platform="discord",
+        chat_agent_id=str(derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=_LOADER_AGENT)),
+        chat_session_id=grant,
+        **claims,
+    )
+
+
+async def test_the_skill_loader_follows_the_calling_sessions_recorded_skills(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inert and fail-closed: with nothing Dynamic, search reads no session; only a session
+    that recorded skills to load finds the loader by search; a Dynamic value at the place
+    alone shows nothing, every other call refuses, and no tool list ever changes."""
+    mcp = await _app(sessionmaker)
+    tenant_id, account = await _tenant_and_account(sessionmaker)
+    await _live_session(sessionmaker, tenant_id, account, "grant-a", (("skill_a", "1"),))
+    await _live_session(sessionmaker, tenant_id, account, "grant-none", ())
+    search = {"query": "load_skill loadable skills this conversation loads only when needed"}
+    reads: list[str | None] = []
+
+    async def counted(runtime: McpRuntime, auth: AuthIdentity) -> CallerSkills:
+        reads.append(auth.chat_session_id)
+        return await session_skills(runtime, auth)
+
+    monkeypatch.setattr(capability_gate, "session_skills", counted)
+    _chat(monkeypatch, tenant_id, account, "grant-a")
+    async with Client(mcp) as client:
+        inert = str(await client.call_tool("search_tools", search))
+    assert "load_skill" not in inert and not reads, "nothing Dynamic: search reads no session"
+    await _set(sessionmaker, tenant_id, "channel_skills", "dynamic")
+    load: dict[str, object] = {"name": "load_skill", "arguments": {"name": "pdf"}}
+    seen: dict[str, tuple[str, str, set[str]]] = {}
+    for grant in ("grant-a", "grant-none", "grant-unknown"):
+        _chat(monkeypatch, tenant_id, account, grant)
+        async with Client(mcp) as client:
+            found = str(await client.call_tool("search_tools", search))
+            refused = await _error(client, "call_tool", load)
+            listed = {t.name for t in await client.list_tools()}
+        seen[grant] = (found, refused, listed)
+    _as(monkeypatch, tenant_id, platform="cli")
+    async with Client(mcp) as client:
+        cli = {t.name for t in await client.list_tools()}
+    assert "load_skill" in seen["grant-a"][0], "a session with skills to load finds it"
+    for grant in ("grant-none", "grant-unknown"):
+        found, refused, _ = seen[grant]
+        assert "load_skill" not in found, f"{grant}: Dynamic at the place alone shows nothing"
+        assert "no skills to load" in refused, f"{grant}: and a call refuses: {refused!r}"
+    lists = [listed for _, _, listed in seen.values()]
+    assert all(listed == lists[0] for listed in lists), "the chat tool list never changes"
+    assert not (lists[0] | cli) & SKILL_LOADER_TOOLS, "the loader is behind search for everyone"
+
+
+async def test_the_loader_serves_only_the_calling_sessions_skills(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorded skill loads, held turn or not, with files it can't serve named; another
+    session's skill, or the same grant under another account, is refused."""
+    from daimon.adapters.mcp.tools import skill_loading as tools
+
+    mcp = await _app(sessionmaker)
+    tenant_id, account = await _tenant_and_account(sessionmaker)
+    async with sessionmaker() as session, session.begin():
+        tenant = await get_tenant(session, tenant_id)
+        assert tenant is not None, "the tenant exists"
+        other = (await make_account(session, tenant=tenant)).id
+    await _live_session(
+        sessionmaker, tenant_id, account, "grant-a", (("skill_a", "1"), ("skill_c", "1"))
+    )
+    await _live_session(sessionmaker, tenant_id, other, "grant-b", (("skill_b", "1"),))
+    named = {"skill_a": "Report", "skill_b": "Secret", "skill_c": "Plain"}
+
+    async def skills(
+        _c: object, _s: object, held: tuple[tuple[str, str], ...]
+    ) -> tuple[LoadableSkill, ...]:
+        return tuple(LoadableSkill(i, v, named[i], "") for i, v in held)
+
+    async def skill(_c: object, _s: object, skill_id: str, version: str) -> LoadableSkill:
+        return LoadableSkill(skill_id, version, named[skill_id], "")
+
+    async def files(_c: object, _s: object, found: LoadableSkill) -> dict[str, bytes]:
+        extra = {} if found.name == "Plain" else {"logo.png": b"\x89PNG\xff"}
+        return {"SKILL.md": f"# {found.name}".encode(), **extra}
+
+    monkeypatch.setattr(tools, "fetch_loadable_skills", skills)
+    monkeypatch.setattr(tools, "fetch_loadable_skill", skill)
+    monkeypatch.setattr(tools, "fetch_skill_files", files)
+
+    async def call(grant: str, sub: uuid.UUID, name: str, **claims: object) -> str:
+        _chat(monkeypatch, tenant_id, sub, grant, **claims)
+        async with Client(mcp) as client:
+            try:
+                return str(await client.call_tool("load_skill", {"name": name}))
+            except ToolError as exc:
+                return f"refused: {exc}"
+
+    held = {HOLD_CLAIM: {"platform": "discord", "channel_id": "C1", "client": False}}
+    served = await call("grant-a", account, "Report")
+    by_id = await call("grant-a", account, "skill_a", **held)
+    assert "# Report" in served and "logo.png" in served, served
+    assert f"over {MAX_EDIT_BYTES:,} bytes" in served, "a file it can't serve is named"
+    link = re.search(r'curl -fsSL "https?://[^"]+/skill-files/([^"]+)" \| tar -xz', served)
+    assert link, f"a skill with other files gets the command that saves them: {served}"
+    assert "15 minutes" in served, "and how long its link works"
+    assert "skill-files" not in await call("grant-a", account, "Plain"), "none for SKILL.md alone"
+    assert "# Report" in by_id, f"a held turn loads its own skill, by id too: {by_id}"
+    assert (await call("grant-a", account, "Secret")).startswith("refused"), "another session's"
+    assert (await call("grant-a", account, "skill_b")).startswith("refused"), "by id neither"
+    assert "no skills to load" in await call("grant-a", other, "Report"), "another account"
+    described = {t.name: t.description for t in await mcp.local_provider.list_tools()}
+    assert f"{MAX_EDIT_BYTES:,}" in (described["load_skill"] or ""), "it states the size limit"
 
 
 _UNREADABLE = "Couldn't check whether this tool is turned on here. Nothing was done. Try again."
@@ -826,13 +1084,13 @@ async def test_each_caller_kind_reads_the_places_it_is_known_by(
 
 @pytest.mark.parametrize(
     ("surface", "decided"),
-    [({"no_confirmation_surface": True}, True), ({"anthropic_disabled": True}, True), ({}, False)],
+    [({"no_confirmation_surface": True}, True), ({}, False)],
 )
 async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
     monkeypatch: pytest.MonkeyPatch, surface: dict[str, bool], decided: bool
 ) -> None:
-    """A provider turn's credential (its row's surface) or a harness's is decided by the step
-    running in its lane; a Managed Agents credential is decided in its session instead."""
+    """A provider turn's credential (its row's surface) is decided by the step running in
+    its lane; a Managed Agents credential is decided in its session instead."""
     from daimon.adapters.mcp.middleware import capability_gate
 
     asked: list[tuple[uuid.UUID, uuid.UUID | None]] = []
@@ -849,6 +1107,59 @@ async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
     runtime = SimpleNamespace(session_factory=None, settings=None)
     refused = await capability_gate.step_refusal(runtime, auth, "remember", {})  # type: ignore[arg-type]
     assert (refused is not None, asked) == ((True, [(run, grant)]) if decided else (False, []))
+
+
+async def test_a_selfhosted_steps_daimon_call_is_decided_by_its_lanes_step(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The credential a self-hosted step's harness gets names its run and lane, so the
+    server's step decider rules its Daimon calls as it does a provider step's."""
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.middleware import capability_gate
+    from daimon.core.lead_intake_execution import WorkflowExecution
+    from daimon.core.mux_backend import resource_scope
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
+    from mux.contracts.ids import ModelRef, Scope
+    from mux.contracts.resources import AgentSpec
+
+    tenant_id, account_id = await _tenant_and_account(sessionmaker)
+    records = SelfHostedAgents(sessionmaker)
+    harness = await records.create(
+        resource_scope(tenant_id=str(tenant_id), account_id=str(account_id)),
+        AgentSpec(name="harness", model=ModelRef(provider="selfhosted", id="m")),
+        key="harness",
+    )
+    run, grant, secret = uuid.uuid4(), uuid.uuid4(), b"s" * 32
+    minted = await mint_turn_mcp_authorization(
+        sessionmaker,
+        scope=Scope(
+            tenant_id=str(tenant_id),
+            account_id=str(account_id),
+            principal_id="caller",
+            authorization_id="admitted",
+        ),
+        agent=harness.ref,
+        agents=records,
+        secret=secret,
+        deadline_s=300,
+        workflow_execution=WorkflowExecution(run, grant),
+    )
+    verifier = DaimonJWTVerifier(secret=secret, sessionmaker=sessionmaker)
+    access = await verifier.verify_token(minted.header.get_secret_value().removeprefix("Bearer "))
+    assert access is not None, "the harness credential verifies"
+    monkeypatch.setattr(
+        "daimon.adapters.mcp.middleware.mcp_identity.get_access_token", lambda: access
+    )
+    asked: list[tuple[uuid.UUID, object]] = []
+
+    async def no_step(_sm: object, _s: object, *, run_id: uuid.UUID, **kw: object) -> None:
+        asked.append((run_id, kw["execution_id"]))
+
+    monkeypatch.setattr(capability_gate, "running_step_decider", no_step)
+    async with Client(await _app(sessionmaker)) as client:
+        refused = await _error(client, "list_routines", {})
+    assert (refused, asked) == (capability_gate._NO_STEP, [(run, grant)])  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("report_host", [True, False])
@@ -897,3 +1208,33 @@ async def test_a_merged_tool_is_gated_by_the_part_its_call_stands_for(
     assert f"{FEATURES['notebooks'].name} {UNSET}" in refused
     assert ("publish" in listed) is report_host, "listed while one part is set up"
     assert ran == (["report"] if report_host else [])
+
+
+@pytest.mark.parametrize(
+    ("running", "tool", "allowed"),
+    [
+        ("daimon-mcp/read_window", "read_window", True),
+        ("daimon-mcp/read_window", "remember", False),
+        ("daimon-mcp/remember", "remember", False),
+        (None, "read_window", False),
+    ],
+)
+async def test_an_action_steps_own_call_runs_only_its_running_steps_listed_tool(
+    monkeypatch: pytest.MonkeyPatch, running: str | None, tool: str, allowed: bool
+) -> None:
+    from contextlib import nullcontext
+
+    from daimon.adapters.mcp.middleware import capability_gate
+
+    async def found(_s: object, **_kw: object) -> str | None:
+        return running
+
+    monkeypatch.setattr(capability_gate, "running_action_tool", found)
+    auth = AuthIdentity(
+        account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER,
+        workflow_run_id=uuid.uuid4(), execution_id=uuid.uuid4(), action_step=True,
+    )  # fmt: skip
+    runtime = SimpleNamespace(session_factory=nullcontext, settings=None)
+    refused = await capability_gate.step_refusal(runtime, auth, tool, {})  # type: ignore[arg-type]
+    assert (refused is None) is allowed, refused
+    assert not auth.holds_own_authority, "no admin standing"

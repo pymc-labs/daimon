@@ -11,22 +11,36 @@ row and the GitHub user stay hand-written in `purge` and `privacy`.
 
 from __future__ import annotations
 
+import asyncio
+import random
+import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal
 
+import structlog
+from daimon.core.db_transient import is_database_io_failure, sqlstate
+from daimon.core.errors import DaimonError, StoreError
 from daimon.core.stores import (
+    access_policy,
     account_records,
     accounts,
     agent_posts,
+    artifact_pages,
     away,
+    company_data_changes,
     credential_requests,
     direct_messages,
     dm_access,
     dm_carry_overs,
+    door_offers,
+    external_ids,
+    file_grants,
     github_connect,
+    github_user_access,
     held_timers,
     host_call_cards,
     identity,
@@ -34,8 +48,11 @@ from daimon.core.stores import (
     mcp_tokens,
     monitoring,
     ops_events,
+    prompt_backups,
+    routine_approvals,
     routines,
     secret_shares,
+    selfhosted_memory,
     slack_turn_contexts,
     slack_user_tokens,
     support,
@@ -59,31 +76,147 @@ from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
+
+PURGE_LOCK_TIMEOUT: str = "5s"
+PURGE_ATTEMPTS: int = 5
+
+
+class ErasureMembershipChanged(Exception):
+    """Restart discovery in a fresh transaction."""
+
+
+def retryable_purge_error(error: DBAPIError) -> bool:
+    return sqlstate(error) in {"40P01", "55P03"}
+
+
+async def pause_before_purge_retry(attempt: int) -> None:
+    await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
+
+
+async def set_purge_lock_timeout(session: AsyncSession, *, timeout: str) -> None:
+    policy = re.fullmatch(r"([0-9]+)(ms|s)", timeout)
+    if policy is None or int(policy[1]) <= 0:
+        raise ValueError("Invalid purge lock timeout")
+    requested = int(policy[1]) * (1000 if policy[2] == "s" else 1)
+    current = (
+        await session.execute(
+            text("SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'")
+        )
+    ).scalar_one()
+    if current == 0 or current > requested:
+        await session.execute(
+            text("SELECT set_config('lock_timeout', :timeout, true)"),
+            {"timeout": f"{requested}ms"},
+        )
+
+
+@asynccontextmanager
+async def recording_boundary(failure: DaimonError, *, event: str) -> AsyncIterator[None]:
+    try:
+        yield
+    except Exception as error:
+        if isinstance(error, DBAPIError) and retryable_purge_error(error):
+            raise
+        if not isinstance(error, (StoreError, ValueError)) and not is_database_io_failure(error):
+            raise
+        log.warning(event, phase="recording", error_type=type(error).__name__)
+        raise failure from error
+
+
+@asynccontextmanager
+async def purge_attempt(
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    lock_timeout: str,
+    uncertain: DaimonError,
+    commit_event: str,
+    rollback_event: str,
+    close_event: str,
+) -> AsyncIterator[AsyncSession]:
+    session = sm()
+
+    async def close() -> None:
+        try:
+            await session.close()
+        except Exception as error:
+            log.warning(close_event, phase="close", error_type=type(error).__name__)
+
+    try:
+        await session.begin()
+        await set_purge_lock_timeout(session, timeout=lock_timeout)
+        yield session
+        await session.flush()
+        try:
+            await session.commit()
+        except Exception as error:
+            state = sqlstate(error)
+            if (
+                isinstance(error, DBAPIError)
+                and not error.connection_invalidated
+                and (
+                    retryable_purge_error(error)
+                    or state is not None
+                    and (state.startswith("23") or state in {"40000", "40001", "40002"})
+                )
+            ):
+                raise
+            if not is_database_io_failure(error):
+                raise
+            log.warning(commit_event, phase="commit", error_type=type(error).__name__)
+            raise uncertain from error
+    except BaseException:
+        if session.in_transaction():
+            try:
+                await session.rollback()
+            except Exception as error:
+                log.warning(rollback_event, phase="rollback", error_type=type(error).__name__)
+        raise
+    finally:
+        cleanup = asyncio.create_task(close())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            while not cleanup.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(cleanup)
+            raise
+
 
 Principal = CliPrincipalRow | PlatformPrincipalRow
 
 
 @dataclass(frozen=True)
 class Subject:
-    """An account and its principals, as erasure sees them."""
+    """Account-owned data uses discovered tenants. User keys come from principals
+    still linked when the purge starts deleting rows."""
 
     account_id: uuid.UUID
-    cli: tuple[CliPrincipalRow, ...] = ()
-    platform: tuple[PlatformPrincipalRow, ...] = ()
+    cli: tuple[CliPrincipalRow, ...]
+    platform: tuple[PlatformPrincipalRow, ...]
+    tenant_ids: set[uuid.UUID]
 
     @property
     def principals(self) -> tuple[Principal, ...]:
         return (*self.cli, *self.platform)
 
     @property
-    def tenant_ids(self) -> set[uuid.UUID]:
-        return {p.tenant_id for p in self.principals}
-
-    @property
     def user_keys(self) -> list[tuple[uuid.UUID, str]]:
         """(tenant, platform user) keys: rows cast before an account existed carry only these."""
         return [(pp.tenant_id, pp.external_id) for pp in self.platform]
+
+
+async def subject_of(session: AsyncSession, account_id: uuid.UUID) -> Subject:
+    """Read the account's current principals and the tenants they belong to."""
+    cli = tuple(await identity.list_cli_principals_for_account(session, account_id=account_id))
+    platform = tuple(
+        await identity.list_platform_principals_for_account(session, account_id=account_id)
+    )
+    return Subject(account_id, cli, platform, {p.tenant_id for p in (*cli, *platform)})
 
 
 Count = Callable[[AsyncSession, Subject], Awaitable[int]]
@@ -103,6 +236,9 @@ class Erasable:
     principal: ErasePrincipal | None = None
     account: EraseAccount | None = None
     example: Example | None = None
+    tables: tuple[str, ...] = ()
+    """Modelled tables this entry covers, named by the module that erases them; the
+    privacy guard counts them as purged."""
 
 
 def kind_of(principal: Principal) -> Literal["cli", "platform"]:
@@ -342,7 +478,10 @@ async def _count_tenant_contexts(session: AsyncSession, subject: Subject) -> int
 async def _erase_tenant_contexts(session: AsyncSession, subject: Subject) -> int:
     fn = slack_turn_contexts.delete_turn_contexts_for_account
     return sum(
-        [await fn(session, tenant_id=t, account_id=subject.account_id) for t in subject.tenant_ids]
+        [
+            await fn(session, tenant_id=t, account_id=subject.account_id)
+            for t in sorted(subject.tenant_ids)
+        ]
     )
 
 
@@ -386,6 +525,14 @@ async def _count_cards(session: AsyncSession, subject: Subject) -> int:
     # A gated call's card cascades with the account; the principal pass covers a principal
     # purged on its own.
     return await host_call_cards.count_for_account(session, account_id=subject.account_id)
+
+
+async def _erase_principal_proofs(session: AsyncSession, principal: Principal) -> int:
+    if not isinstance(principal, PlatformPrincipalRow):
+        return 0
+    return await account_records.delete_write_proofs_for_principal(
+        session, tenant_id=principal.tenant_id, principal_id=principal.id
+    )
 
 
 ERASABLE: tuple[Erasable, ...] = (
@@ -489,6 +636,17 @@ ERASABLE: tuple[Erasable, ...] = (
         count=_tpu(agent_posts.count_requester),
     ),
     by_user("host_call_cards", _tpu(host_call_cards.delete_for_platform_user), total=_count_cards),
+    Erasable(
+        "write_proofs",
+        count=lambda s, sub: account_records.count_write_proofs(
+            s, account_id=sub.account_id, principals=[(p.tenant_id, p.id) for p in sub.platform]
+        ),
+        principal=_erase_principal_proofs,
+        account=lambda s, sub: account_records.delete_write_proofs_for_account(
+            s, account_id=sub.account_id
+        ),
+        tables=("write_proofs",),
+    ),
     # An agent-chat session keeps its driver record, which names no one; where it came
     # from names its creator's account, so that is cleared and the session is not found.
     by_account(
@@ -550,6 +708,48 @@ ERASABLE: tuple[Erasable, ...] = (
         "user_configs",
         (accounts.count_user_config_for_account, accounts.delete_user_config_for_account),
     ),
+    # The person's accounts elsewhere (a company email, a GitHub account), and the ties an
+    # admin or an import held for their chat user ids before they had an account.
+    by_account(
+        "account_external_ids",
+        (external_ids.count_for_account, external_ids.delete_for_account),
+    ),
+    by_user(
+        "pending_identity_links",
+        _tpu(external_ids.delete_pending_for_platform_user),
+        count=_tpu(external_ids.count_pending_for_platform_user),
+    ),
+    # The notes the person typed on access settings changes they made; the account's own
+    # deletion then clears who made them.
+    by_account(
+        "access_policy_notes",
+        (access_policy.count_notes_by_account, access_policy.clear_notes_by_account),
+    ),
+    # What Daimon keeps of the person's own GitHub access: the module erases its own rows
+    # and names its tables.
+    replace(
+        by_account(
+            "github_user_access",
+            (github_user_access.count_for_account, github_user_access.delete_for_account),
+        ),
+        tables=github_user_access.TABLES,
+    ),
+    # Who approved or withdrew a routine's tool approval (the approval stays, the person
+    # goes), and the rewording step's backups of the person's own text.
+    replace(
+        by_account(
+            "routine_tool_approvals",
+            (routine_approvals.count_for_account, routine_approvals.erase_for_account),
+        ),
+        tables=routine_approvals.TABLES,
+    ),
+    replace(
+        by_account(
+            "prompt_rewrite_backups",
+            (prompt_backups.count_for_account, prompt_backups.erase_for_account),
+        ),
+        tables=prompt_backups.TABLES,
+    ),
     by_account(
         "direct_message_conversations",
         (
@@ -562,10 +762,31 @@ ERASABLE: tuple[Erasable, ...] = (
     ),
     by_imported_user("held_timers", held_timers.count_for_users, held_timers.delete_for_users),
     by_account("tag_opt_outs", (tag_opt_outs.count_for_account, tag_opt_outs.delete_for_account)),
+    replace(
+        by_account("door_offers", (door_offers.count_for_account, door_offers.delete_for_account)),
+        tables=("door_offers",),
+    ),
+    by_account(
+        "company_data_changes",
+        (
+            company_data_changes.count_changes_for_account,
+            company_data_changes.delete_changes_for_account,
+        ),
+    ),
+    by_account("file_grants", (file_grants.count_for_account, file_grants.delete_for_account)),
     # The person's agent picks, personal routing rules and listed-grant entries.
     by_account("dm_picks", (dm_access.count_picks_for_account, dm_access.delete_picks_for_account)),
     by_dm_user("dm_rules", dm_access.count_user_rules, dm_access.delete_user_rules),
     by_dm_user("dm_grant_users", dm_access.count_grants_listing, dm_access.scrub_user_from_grants),
+    # Purge locks owned and shared pages together before it takes watch locks.
+    Erasable(
+        "artifacts",
+        count=lambda s, subject: artifact_pages.count_owned(s, account_id=subject.account_id),
+    ),
+    Erasable(
+        "artifact_mentions",
+        count=lambda s, subject: artifact_pages.count_mentions(s, account_id=subject.account_id),
+    ),
     # Private workflows go; shared ones the person held wait for a new owner.
     by_account("workflows", (workflows.count_for_account, workflows.erase_for_account)),
     # Their identities, tokens and browser sessions cascade from the person.
@@ -579,4 +800,9 @@ ERASABLE: tuple[Erasable, ...] = (
     # The failures a person hit, kept for admins; the admin's own resolve or mute only
     # loses their name (ops_issue_states.by_account_id is SET NULL).
     by_account("ops_events", (ops_events.count_for_account, ops_events.delete_for_account)),
+    # The person's own self-hosted memory: their stores with every agent, archived ones too.
+    by_account(
+        "selfhosted_memories",
+        (selfhosted_memory.count_for_account, selfhosted_memory.delete_for_account),
+    ),
 )

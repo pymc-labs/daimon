@@ -39,7 +39,9 @@ from daimon.core.routine_owner_notice import (
     owner_notice_prompt,
     problem_of,
 )
+from daimon.core.routine_provider import place_provider
 from daimon.core.scheduler import OwnerNotifier
+from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.spend_gate import SpendRequest, spend_gate_in_new_session
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform, RoutineRow, TenantRow
@@ -53,6 +55,7 @@ from daimon.core.stores.routines import (
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_recording import record_auxiliary_usage
+from mux.contracts.ids import Provider
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -246,7 +249,8 @@ async def _agent_text(
     facts: OwnerNoticeFacts,
     platform: ChatPlatform,
 ) -> str | None:
-    """The routine's agent writes the notice on its own instructions, with no tools."""
+    """The routine's agent writes the notice on its own instructions, with no tools: on its
+    tenant's harness when the routine's place is self-hosted, never on Anthropic."""
     owner = row.created_by_user_id
     markup = settings.billing.markup
     request = SpendRequest(
@@ -259,21 +263,29 @@ async def _agent_text(
     if (block := await spend_gate_in_new_session(sm, request=request, markup=markup)) is not None:
         log.info("routine.owner_notice_unwritten", reason=block)
         return None
+    async with sm() as s:
+        selfhosted = await place_provider(s, row, platform=platform) == "selfhosted"
+    provider: Provider | None = "selfhosted" if selfhosted else None
     agent = await retrieve_agent(
-        anthropic, row.agent_id, scope=resource_scope(tenant_id=str(row.tenant_id)), records=sm
+        None if selfhosted else anthropic,
+        row.agent_id,
+        scope=resource_scope(tenant_id=str(row.tenant_id)),
+        records=sm,
     )
     model = agent.model.id
-    done = await auxiliary_complete(
-        anthropic,
-        provider=None,
-        openai_project=settings.channel_openai_project,
-        purpose="owner_notice",
-        system=agent.system or "",
-        prompt=owner_notice_prompt(facts),
-        max_tokens=_MAX_TOKENS,
-        effort="none",
-        anthropic_model=model if model.startswith("claude") else None,
-    )
+    async with open_side_calls(sm, row.tenant_id, provider, settings=settings) as side_calls:
+        done = await auxiliary_complete(
+            anthropic,
+            provider=provider,
+            openai_project=settings.channel_openai_project,
+            purpose="owner_notice",
+            system=agent.system or "",
+            prompt=owner_notice_prompt(facts),
+            max_tokens=_MAX_TOKENS,
+            effort="none",
+            anthropic_model=model if model.startswith("claude") else None,
+            selfhosted=side_calls,
+        )
     await record_auxiliary_usage(
         purpose="owner_notice",
         provider=done.provider,
@@ -284,6 +296,10 @@ async def _agent_text(
         input_tokens=done.usage.input_tokens,
         output_tokens=done.usage.output_tokens,
         cache_read_input_tokens=done.usage.cache_read_input_tokens,
+        cache_write_input_tokens=done.usage.cache_write_input_tokens,
+        event_id=done.usage.request_id,
+        selfhosted=side_calls,
+        reported_cost_usd=done.usage.cost_usd,
         markup=markup,
         agent_id=row.agent_id,
     )

@@ -29,7 +29,11 @@ export type Msg = {
   files?: FileOut[]
   attachments?: { name: string; size: number }[]
   card?: Card
+  /** Pages this reply published. */
+  artifacts?: { id: string; title: string; url: string; version: number; access: "workspace" | "people" | "public" }[]
   cost_usd?: number
+  /** Whether `cost_usd` holds a request billed at an estimate. */
+  cost_estimated?: boolean
   ms?: number
   feedback?: "up" | "down" | null
   stopped?: boolean
@@ -51,4 +55,4 @@ export type StreamEvent =
   | { type: "settled"; message: Msg | null }
 
 /** What a chat can pick its model from; `current` is the pick it runs on, null for the agent's own. */
-export type ThreadModels = { current: string | null; choices: { value: string; label: string; price: string; provider: string }[] }
+export type ThreadModels = { current: string | null; choices: { value: string; label: string; price: string; provider: string; group: string }[] }

@@ -322,8 +322,14 @@ async def edit_own_message(
     message: discord.Message,
     extra_messages: list[discord.Message] | None = None,
     identity_enabled: bool = False,
+    replacement_content: str | None = None,
     **kwargs: Any,  # noqa: ANN401
 ) -> discord.Message | None:
+    """Edit Daimon's own ``message``; one whose webhook is gone is posted anew.
+
+    The new post is plain text: ``replacement_content``, else the edit's
+    ``content``. An edit of a card sends no content, so it names the text here.
+    """
     await ensure_application_id(client)
     hook = (
         await own_webhook(client, channel, create=False, webhook_id=message.webhook_id)
@@ -345,7 +351,7 @@ async def edit_own_message(
                 if exc.code != 10015:  # Unknown Webhook
                     raise
     if ours:
-        content = kwargs.get("content")
+        content = replacement_content or kwargs.get("content")
         if not isinstance(content, str):
             raise ValueError("deleted webhook message needs replacement content")
         return await send_agent_message(

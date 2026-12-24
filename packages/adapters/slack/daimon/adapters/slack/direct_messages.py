@@ -15,12 +15,19 @@ import anthropic
 import structlog
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.agent_post import post_as_agent
+from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.errors import bound_request_id, render_error
 from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
+from daimon.adapters.slack.output_delivery import deliver_session_outputs
 from daimon.adapters.slack.runtime import SlackRuntime, admission_refusal_message
 from daimon.adapters.slack.user_groups import user_group_lookup
+from daimon.adapters.slack.vision import (
+    SlackFile,
+    video_attachments,
+    workspace_files,
+)
 from daimon.adapters.slack.workflow_asks import claim_event
 from daimon.core.agent_identity import (
     AgentIdentity,
@@ -35,11 +42,15 @@ from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     DM_AGENT_REFUSED,
+    SEALED_SINCE_MESSAGE,
     ColdDmNotices,
+    DirectMessageAccessRevoked,
+    DirectMessageReply,
     admit_cold_dm,
     cold_dm_text,
     is_sealed_slack_message,
-    reply_to_dm,
+    reply_to_dm_result,
+    require_dm_delivery,
     require_dm_enabled,
     require_unsealed_source,
     sealed_channel_ids,
@@ -64,6 +75,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.steering import Attached
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.workspace_settings import set_dms
 from slack_sdk.errors import SlackApiError
@@ -135,6 +147,8 @@ def _error_message(exc: Exception, *, settings: Settings, team_id: str) -> str:
     else goes through `render_error`: `UserFacingError` text is shown, any
     other failure gets its cause lines and a Ref, never the exception's text.
     """
+    if isinstance(exc, DirectMessageAccessRevoked) and exc.reason == "source_sealed":
+        return SEALED_SINCE_MESSAGE
     if isinstance(exc, SlackApiError):
         code = exc.response.get("error")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # SlackApiError.response is untyped
         if code in _SCOPE_ERRORS:
@@ -397,7 +411,13 @@ async def handle_direct_message(
     bursts = runtime.dm_bursts
     # No await before this: a message sent meanwhile joins the burst instead of racing it.
     if (joined := bursts.join(key, event)) is not None:
-        # The turn waiting or running here answers this message too.
+        # The turn waiting or running here answers this message too; a running one
+        # may take it at once, files and all (`daimon.core.turn.steering`).
+        await joined.offer(
+            user_id,
+            event,
+            partial(_attached, runtime, event, team_id) if event.get("files") else None,
+        )
         with contextlib.suppress(*_ERRORS):
             if (client := await resolve_web_client(runtime, team_id=team_id)) is not None:
                 await joined.mark(event, partial(_react, client, channel_id))
@@ -437,6 +457,34 @@ async def handle_direct_message(
                     await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                         channel=channel_id, **notice_fields(_NOT_SENT), **thread_kwargs
                     )
+
+
+async def _media(
+    runtime: SlackRuntime, token: str, files: list[SlackFile], team_id: str
+) -> Attached:
+    """A private chat's files as a turn takes them: the signed link lines (as the text),
+    the inlined images, the clips, and every file as a working file."""
+    prefix, images = await attachments_for_turn(
+        files,
+        token=token,
+        http_client=runtime.http_client,
+        proxy=proxy_context(runtime.settings, team_id),
+    )
+    return Attached(
+        prefix,
+        images,
+        video_attachments(files, token=token, http_client=runtime.http_client),
+        workspace_files(files, token=token, http_client=runtime.http_client),
+    )
+
+
+async def _attached(runtime: SlackRuntime, event: dict[str, Any], team_id: str) -> Attached:
+    """A message with files as a new reply takes it, for a running reply to take instead."""
+    client = await resolve_web_client(runtime, team_id=team_id)
+    files = [cast("SlackFile", f) for f in event.get("files") or ()]
+    media = await _media(runtime, (client.token if client else None) or "", files, team_id)
+    text = "\n".join(part for part in (media.text, str(event.get("text") or "")) if part)
+    return Attached(text, media.images, media.videos, media.files)
 
 
 async def _answer_burst(
@@ -572,12 +620,19 @@ def _answerer(
 
     async def answer(group: list[dict[str, Any]]) -> None:
         content = "\n\n".join(t for e in group if (t := str(e.get("text") or "")).strip())
-        if not content:
+        files = [cast("SlackFile", f) for e in group for f in e.get("files") or ()]
+        if not content and not files:
             return
         try:
             # Read per group: one queued behind a running turn must not run on a stale role.
             role = await _live_role(client, user_id=user_id, team_id=team_id)
-            said = await reply_to_dm(
+            media = await _media(runtime, client.token or "", files, team_id)
+            prefix = media.text
+
+            async def reseed_prefix() -> str:
+                return prefix
+
+            reply = await reply_to_dm_result(
                 runtime.turn_deps,
                 platform="slack",
                 route_key=f"{team_id}:{channel_id}",
@@ -587,12 +642,23 @@ def _answerer(
                 platform_channel_id=channel_id,
                 expected_scope_id=conversation.scope_id,
                 text=content,
+                prefix=prefix,
+                reseed_prefix=reseed_prefix,
                 role=role,
                 on_agent=on_agent,
                 groups=groups,
+                image_blocks=list(media.images) or None,
+                video_attachments=media.videos,
+                workspace_files=media.files,
+                history_notes=[f"[attachment: {f['name']}]" for f in files],
             )
-            if said is not None:
-                await _post_answer(client, identity, said, channel_id=channel_id, thread=thread)
+            if reply is not None:
+                await _post_answer(
+                    client, identity, reply.text, channel_id=channel_id, thread=thread
+                )
+                await _deliver_files(
+                    runtime, client, reply, team_id=team_id, channel_id=channel_id, thread=thread
+                )
         except _ERRORS as exc:
             await _tell_failure(
                 runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
@@ -619,6 +685,47 @@ async def _post_answer(
             unfurl_links=False,
             **thread,
         )
+
+
+async def _deliver_files(
+    runtime: SlackRuntime,
+    client: AsyncWebClient,
+    reply: DirectMessageReply,
+    *,
+    team_id: str,
+    channel_id: str,
+    thread: dict[str, Any],
+) -> None:
+    """Send the files the turn saved to the private chat, rechecking access before each."""
+    if reply.outputs is None:
+        return
+
+    async def may_post() -> bool:
+        try:
+            await require_dm_delivery(runtime.turn_deps, reply)
+        except DirectMessageAccessRevoked as exc:
+            log.info("slack.dm.output_suppressed", reason=exc.reason)
+            if exc.reason == "source_sealed":
+                await _tell_failure(
+                    runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
+                )
+            return False
+        return True
+
+    try:
+        await deliver_session_outputs(
+            reply.outputs,
+            client,
+            channel_id=channel_id,
+            thread_ts=thread.get("thread_ts"),
+            notice_keys=runtime.notice_keys,
+            noticed_files=runtime.noticed_files,
+            team_id=team_id,
+            sessions=runtime.sessionmaker,
+            may_post=may_post,
+        )
+    except Exception:  # named boundary: the answer is posted; a failed sweep is only logged
+        log.warning("slack.dm.output_delivery_failed", exc_info=True)
 
 
 async def _tell_failure(

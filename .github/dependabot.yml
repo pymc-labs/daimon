@@ -1,0 +1,24 @@
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule: {interval: weekly, day: monday, time: "06:00", timezone: Etc/UTC}
+    # The lock moves inside the ranges the packages already allow; widening a range is a person's change.
+    versioning-strategy: lockfile-only
+    open-pull-requests-limit: 1
+    # Each rebase would run every check again, with the arm64 image build. Comment `@dependabot rebase` when it is wanted.
+    rebase-strategy: disabled
+    commit-message: {prefix: chore}
+    allow:
+      - dependency-name: anthropic
+      - dependency-name: openai
+      - dependency-name: google-genai
+      - dependency-name: openai-agents
+      - dependency-name: discord.py
+      - dependency-name: slack-sdk
+      - dependency-name: microsoft-teams-apps
+      - dependency-name: fastmcp
+      - dependency-name: mcp
+    groups:
+      vendor-sdks:
+        patterns: ["*"]

@@ -14,7 +14,10 @@ from typing import Any, ClassVar, cast
 
 from daimon.core.broker.errors import NoBindingError, ProviderConfigError
 from daimon.core.config import Settings
-from daimon.core.stores.agent_google_binding import get_agent_google_binding
+from daimon.core.stores.agent_google_binding import (
+    get_agent_google_binding,
+    lead_intake_mailbox_refusal,
+)
 from google.auth import exceptions as google_exceptions
 from google.auth.transport.requests import Request
 from google.oauth2 import credentials, service_account
@@ -27,7 +30,8 @@ class GcloudTokenProvider:
     Only an agent whose operator binding names ``google_user_email`` may mint
     from ``google_user_json``, and only for the binding's scopes. Any other
     binding never touches that credential. Other emails use the service account
-    with domain-wide delegation on the bound scopes.
+    with domain-wide delegation on the bound scopes. A mailbox lead intake reads is
+    never minted for, on either route.
     """
 
     service: ClassVar[str] = "gcloud"
@@ -51,6 +55,11 @@ class GcloudTokenProvider:
             )
         async with sessionmaker() as session:
             binding = await get_agent_google_binding(session, agent_id=agent_id)
+            refusal = (
+                None
+                if binding is None
+                else await lead_intake_mailbox_refusal(session, binding.email)
+            )
         if binding is None:
             raise NoBindingError(
                 "This agent has no Google identity bound. Google access is "
@@ -58,6 +67,9 @@ class GcloudTokenProvider:
                 "from chat — tell them to run `daimon agents bind-google "
                 "<agent> <email> --scopes <scope>...` to bind one."
             )
+        if refusal is not None:
+            # A binding saved before lead intake read the mailbox: checked on every mint.
+            raise NoBindingError(refusal)
         user_email = settings.credentials.google_user_email
         if (
             user_email is not None

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.tools import _conversation_calls as calls
 from daimon.adapters.mcp.tools import compute
 from daimon.adapters.mcp.tools.agent_chat import _bound_posture
 from daimon.core.access_policy import TenantAccessPolicy
@@ -72,21 +73,26 @@ async def test_compute_child_stamp_is_sealed_by_the_provider_credential(
     origin = SimpleNamespace(
         platform="discord",
         thread_id="thread",
+        session_thread_id="thread",
         responder_ma_agent_id="agent",
         parent_channel_id="parent",
     )
     monkeypatch.setattr(compute._session_gate, "session_card_gap", AsyncMock(return_value=None))
+    monkeypatch.setattr(calls.mux_state, "get_binding", AsyncMock(return_value=None))
     monkeypatch.setattr(
-        compute,
+        calls,
         "get_live_thread_session",
         AsyncMock(return_value=SimpleNamespace(ma_session_id="parent-session")),
     )
     monkeypatch.setattr(
-        compute,
+        calls,
         "retrieve_session",
         AsyncMock(
             return_value=SimpleNamespace(
-                id="parent-session", agent=SimpleNamespace(id="agent"), metadata={}
+                id="parent-session",
+                agent=SimpleNamespace(id="agent", version=1),
+                environment_id="env",
+                metadata={},
             )
         ),
     )
@@ -94,14 +100,14 @@ async def test_compute_child_stamp_is_sealed_by_the_provider_credential(
         SimpleNamespace(
             type="agent.mcp_tool_use",
             name="compute_launch_session",
-            mcp_server_name=compute.DAIMON_SERVER_NAME,
+            mcp_server_name=calls.DAIMON_SERVER_NAME,
             input={"template": "mmm", "origin_context_id": "origin", "region": "us-central1"},
             id="tool-call",
         ),
         SimpleNamespace(type="user.tool_confirmation", result="allow", tool_use_id="tool-call"),
     ]
     monkeypatch.setattr(
-        compute, "turn_io", lambda *a, **k: SimpleNamespace(replay=AsyncMock(return_value=events))
+        calls, "turn_io", lambda *a, **k: SimpleNamespace(replay=AsyncMock(return_value=events))
     )
 
     _, metadata = await compute._approved(

@@ -10,6 +10,7 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal
 
+from daimon.adapters.discord.embed import without_summary_line
 from daimon.testing.outcome_oracle import (
     BlankMessageExpectation,
     CheckResult,
@@ -169,6 +170,9 @@ def _balanced(text: str) -> bool:
 
 
 def _has_footer(message: PostMessage) -> bool:
+    """A Discord answer's summary line, its last line; or an older capture's embed footer."""
+    if without_summary_line(message.content) != message.content:
+        return True
     embeds = _payload(message).get("embeds")
     if not isinstance(embeds, list):
         return False

@@ -1,8 +1,10 @@
 """Helper turns: their conversation key and the words a refused helper sends back."""
 
+import contextlib
 import shlex
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -26,6 +28,8 @@ from daimon.core.turn.provider_actions import (
     ProviderActionPrompt,
     ProviderActionRequester,
 )
+from daimon.core.turn_origin import current_origin_id
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 11, 2, tzinfo=UTC)
 
@@ -86,6 +90,41 @@ async def test_only_a_persons_own_turns_serve_helpers() -> None:
         pass
 
 
+@pytest.mark.parametrize(("ask_agents", "served"), [(False, False), (True, True)])
+async def test_a_turn_serves_asks_only_while_ask_agents_is_on(
+    ask_agents: bool, served: bool
+) -> None:
+    """Off, and asking no copies, the turn reads nothing; on, it goes on to read its origin."""
+    admission = SimpleNamespace(
+        grant=SimpleNamespace(human_invocation=True, asked_by=None),
+        request=SimpleNamespace(tenant_id=uuid.uuid4(), platform="slack"),
+        backend_revision=None,
+        agent=SimpleNamespace(multiagent=None),
+        feature_on=lambda key: ask_agents if key == "ask_agents" else True,
+    )
+    reads: list[str] = []
+
+    def sessionmaker() -> Any:
+        reads.append("origin")
+        raise LookupError
+
+    token = current_origin_id.set(uuid.uuid4())
+    try:
+        with contextlib.suppress(LookupError):
+            async with serve_helpers(
+                cast(TurnDeps, SimpleNamespace(sessionmaker=sessionmaker)),
+                cast(Admission, admission),
+                origin="chat",
+                deadline=None,
+                confirm_write=None,
+                provider_action=None,
+            ):
+                pass
+    finally:
+        current_origin_id.reset(token)
+    assert bool(reads) is served
+
+
 def test_a_helpers_turn_is_found_by_its_own_session_thread() -> None:
     helper = _origin(helper_of=uuid.uuid4())
     agent = derive_agent_uuid(tenant_id=helper.tenant_id, ma_agent_id="ag_argon")
@@ -143,3 +182,39 @@ def test_a_hostile_file_name_cannot_inject_into_the_helpers_curl_line() -> None:
         "the name is a single word to the shell, so nothing in it runs"
     )
     assert not set(words[3]) & set('$`"; '), "and it holds no shell characters"
+
+
+async def test_a_helpers_turn_is_guarded_by_its_own_self_hosted_model(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A Claude helper whose own model is self-hosted runs with no side call to Anthropic."""
+    from types import SimpleNamespace
+
+    from daimon.core.anthropic_guard import anthropic_disabled
+    from daimon.core.helpers import _Desk  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.stores import agent_backends
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session, platform="slack")
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_helper"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="helper",
+        preview_digest="d",
+    )
+    await db_session.commit()
+    desk = SimpleNamespace(
+        request=SimpleNamespace(
+            tenant_id=tenant.id, platform="slack", channel_id="C", external_user_id="U"
+        ),
+        origin=SimpleNamespace(thread_id="T"),
+        deps=SimpleNamespace(sessionmaker=db_session_factory),
+    )
+    ask = SimpleNamespace(helper_agent_id="agent_helper")
+    async with _Desk._provider_context(desk, ask, None):  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+        assert anthropic_disabled()

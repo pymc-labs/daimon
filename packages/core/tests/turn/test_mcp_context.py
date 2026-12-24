@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -54,6 +57,9 @@ from daimon.core.turn.mcp_context import (
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.stopped_clock import stopped_clock
+from daimon.testing.wire import compare_wire, recorded_transport
+from mux.contracts.resources import AgentSpec
 from pydantic import JsonValue, PostgresDsn, SecretStr
 
 URL = "https://context.example.com/mcp"
@@ -61,6 +67,10 @@ TENANT = uuid.UUID("00000000-0000-0000-0000-00000000000a")
 KEY = b"k" * 32
 SCOPE = "C1:1700000000.000100"
 CREDENTIAL = ResolvedMcpCredential(mcp_server_url=URL + "/", token="tok-1", version="v1")
+CONTEXT_WIRE = [
+    json.loads(line)
+    for line in Path(__file__).with_name("mcp_context_wire.jsonl").read_text().splitlines()
+]
 CONTEXT_TOOL: dict[str, JsonValue] = {
     "name": "context",
     "inputSchema": {
@@ -90,6 +100,7 @@ class FakeServer:
     opened: int = 0
     requests: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     headers: list[httpx.Headers] = field(default_factory=list[httpx.Headers])
+    raw_requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     def methods(self) -> list[str]:
         return [str(r["method"]) for r in self.requests]
@@ -97,6 +108,7 @@ class FakeServer:
     def forget(self) -> None:
         self.requests.clear()
         self.headers.clear()
+        self.raw_requests.clear()
 
     def restart(self) -> None:
         self.sessions.clear()
@@ -105,6 +117,7 @@ class FakeServer:
         body = cast(dict[str, Any], json.loads(request.content))
         self.requests.append(body)
         self.headers.append(request.headers)
+        self.raw_requests.append(request)
         if self.delay_s:
             await asyncio.sleep(self.delay_s)
         method = body["method"]
@@ -187,8 +200,11 @@ def _rig(
     loader: Loader | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     memo: ContextMemo | None = None,
+    expected_wire: list[dict[str, object]] | None = None,
     **settings: object,
 ) -> Rig:
+    if transport is not None and expected_wire is not None:
+        raise ValueError("transport and expected_wire cannot both be supplied")
     server = server or FakeServer()
     loader = loader or Loader()
     memo = memo or ContextMemo()
@@ -196,7 +212,12 @@ def _rig(
         McpContextSettings.model_validate({"enabled": True, **settings}),
         credentials=loader,
         id_key=KEY,
-        transport=transport or httpx.MockTransport(server.handle),
+        transport=transport
+        or (
+            recorded_transport(server.handle, expected_wire)
+            if expected_wire is not None
+            else httpx.MockTransport(server.handle)
+        ),
         memo=memo,
     )
     assert fetch is not None, "an enabled setting builds a fetch"
@@ -205,6 +226,11 @@ def _rig(
 
 def _thread_id(url: str = URL, *, key: bytes = KEY, scope: str = SCOPE) -> str:
     return thread_session_id(url, key=key, tenant_id=TENANT, platform="slack", thread_scope=scope)
+
+
+def test_context_rig_rejects_transport_with_expected_wire() -> None:
+    with pytest.raises(ValueError, match="transport and expected_wire cannot both be supplied"):
+        _rig(transport=httpx.MockTransport(FakeServer().handle), expected_wire=[])
 
 
 def test_context_tool_offered_only_for_a_prompt_and_a_session() -> None:
@@ -320,16 +346,22 @@ def test_expiring_forgets_the_least_recently_used_past_its_size() -> None:
 
 
 async def test_a_new_server_is_looked_up_in_the_background_then_asked() -> None:
-    rig = _rig()
+    rig = _rig(expected_wire=CONTEXT_WIRE)
 
-    assert await rig.ask() == "", "the first turn does not wait for the lookup"
-    await rig.settle()
+    with patch("daimon.core.turn.mcp_context.uuid.uuid4", return_value=uuid.UUID(int=1)):
+        assert await rig.ask() == "", "the first turn does not wait for the lookup"
+        await rig.settle()
+    assert len(rig.server.raw_requests) == 3
+    for sent, recorded in zip(rig.server.raw_requests, CONTEXT_WIRE[:3], strict=True):
+        compare_wire(sent, recorded)
     assert rig.server.methods() == ["initialize", "notifications/initialized", "tools/list"], (
         "the lookup lists the tools and sends no message"
     )
     rig.server.forget()
 
-    briefing = await rig.ask()
+    with patch("daimon.core.turn.mcp_context.uuid.uuid4", return_value=uuid.UUID(int=1)):
+        briefing = await rig.ask()
+    compare_wire(rig.server.raw_requests[0], CONTEXT_WIRE[3])
 
     assert rig.server.methods() == ["tools/call"], "the next turn is one call on that session"
     assert rig.server.requests[0]["params"] == {
@@ -387,10 +419,13 @@ async def test_a_failing_lookup_rests_longer_each_time() -> None:
 
 async def test_a_slow_new_server_never_slows_a_turn() -> None:
     rig = _rig(FakeServer(delay_s=0.5))
-    started = time.monotonic()
-    assert await rig.ask() == ""
-    assert time.monotonic() - started < 0.2, "the turn did not wait for the lookup"
-    await rig.settle()
+    with stopped_clock() as clock:
+        assert await clock.finish(rig.ask()) == "", "the turn did not wait for the lookup"
+        await clock.settle()
+        rig.server.delay_s = 0.0
+        await clock.advance(0.5)  # the request already waiting on the server
+        await clock.finish(rig.settle())
+    assert rig.server.methods(), "the lookup went on in the background"
 
 
 async def test_fetch_reuses_the_session_with_sse_replies() -> None:
@@ -649,6 +684,102 @@ async def test_prefix_asks_about_a_persons_chat_message_only() -> None:
         "thread_scope": SCOPE,
         "prompt": "what did we agree with acme?",
     }, "the words without the mention; a Slack thread is keyed by channel and timestamp"
+
+
+async def _selfhosted_mount(source: AgentSpec, relayed: Collection[str]) -> Any:
+    """A self-hosted runtime as `prepare_selfhosted` pins it, mounting `relayed`."""
+    from daimon.core.turn.selfhosted_host import (
+        SelfHostedHostRuntime,
+        _pin_planned_agent,  # pyright: ignore[reportPrivateUsage]
+    )
+    from daimon.core.turn.selfhosted_tools import build_turn_tools
+
+    tools = build_turn_tools(
+        daimon_mcp_url="https://d.invalid/mcp",
+        tenant_id=TENANT,
+        platform="slack",
+        channel_id="C1",
+        agent_names=("source",),
+        skill_bundles={},
+        mcp_servers=source.mcp_servers or (),
+        mcp_credential_bindings=(),
+        single_tenant=False,
+        mcp_allowed_http_hosts=(),
+        agent_skills=(),
+        platform_skills=(),
+        channel_skills=(),
+        relayed=relayed,
+    )
+    agent = SimpleNamespace(revision="r1", spec=source)
+
+    async def retrieve(_scope: object, _ref: object) -> object:
+        return agent
+
+    async def resolve(_scope: object, _spec: object) -> object:
+        return tools
+
+    none = cast(Any, None)
+    runtime = SelfHostedHostRuntime(
+        transport_factory=none,
+        journal=None,
+        usage_store=None,
+        account_scope_id=str(TENANT),
+        session_plan=none,
+        agents=cast(Any, SimpleNamespace(retrieve=retrieve)),
+        environments=none,
+        authorization=none,
+        model="m",
+        price=none,
+        infrastructure_usd=none,
+        tools_resolver=cast(Any, resolve),
+    )
+    plan = cast(Any, SimpleNamespace(agent=None, agent_revision="r1"))
+    return await _pin_planned_agent(runtime, cast(Any, None), plan, datetime.now(UTC))
+
+
+@pytest.mark.parametrize("relay_on", [True, False])
+@pytest.mark.parametrize("provider", ["openai", "gemini", "selfhosted", "anthropic"])
+async def test_a_provider_is_briefed_by_exactly_the_connectors_it_mounts(
+    provider: str, relay_on: bool
+) -> None:
+    """The connector switch decides the briefing as it decides the mount: off sends nothing
+    to OpenAI, Gemini or a self-hosted model. Claude mounts every server, so it is asked."""
+    from daimon.core.connector_relay import harness_connectors
+    from daimon.core.turn.run import _mounted_connectors  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.turn.runtime_manifest import relayed_connectors
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import MCPConnection, ToolSpec
+
+    source = AgentSpec(
+        name="source",
+        model=ModelRef(provider="anthropic", id="m"),
+        mcp_servers=(MCPConnection(name="knowledge", url=URL),),
+        tools=(ToolSpec(name="knowledge", kind="mcp_toolset"),),
+    )
+    daimon = MCPConnection(name="daimon-mcp", url="https://d.invalid/mcp", credential_ref="turn")
+    runtime, native = None, source
+    if provider == "selfhosted":
+        runtime = await _selfhosted_mount(source, harness_connectors(source) if relay_on else ())
+    elif provider != "anthropic":
+        mount = relayed_connectors(
+            source, daimon, provider=provider, relay_on=relay_on, public_url=daimon.url
+        )
+        native = source.model_copy(update={"mcp_servers": (daimon, *mount)})
+    revision = None if provider == "anthropic" else SimpleNamespace(backend=provider)
+    prepared = SimpleNamespace(
+        runtime=runtime,
+        admission=SimpleNamespace(backend_revision=revision),
+        _native_spec=native,
+    )
+    fetch = RecordingFetch()
+
+    text = await _prefix(fetch, _admission(), mounted=_mounted_connectors(cast(Any, prepared)))
+
+    asked = relay_on or provider == "anthropic"
+    assert (text != "") is asked and bool(fetch.calls) is asked
+    assert await _prefix(RecordingFetch(), _admission(), mounted={"other"}) == "", (
+        "a server the reply does not mount is never asked"
+    )
 
 
 async def test_prefix_stops_waiting_when_the_turn_is_stopped() -> None:

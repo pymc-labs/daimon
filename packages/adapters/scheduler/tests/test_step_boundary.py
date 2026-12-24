@@ -3,7 +3,8 @@
 `_run_loops` ends all loops when one loop raises, so a database error inside any
 sweep would stop routine dispatch until a restart. `scheduler_step` is the shared
 boundary; the contract test fails when a step in `tick` or the `--once` sequence
-lacks it and is not in the allow-list.
+lacks it and is not in the allow-list. A step handed over through `functools.partial`
+(each staged switch's loop) is checked in the module that defines it.
 """
 
 from __future__ import annotations
@@ -15,14 +16,18 @@ import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anthropic
+import asyncpg
+import httpx
 import pytest
 import structlog.testing
 from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.scheduler import main as scheduler_main
+from daimon.adapters.scheduler import staged
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.main import (
     _close_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
@@ -31,17 +36,20 @@ from daimon.adapters.scheduler.main import (
     _run_one_tick_step,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
     _sweep_github_app_tokens,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
     _sweep_pending_files,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
+    _sweep_write_proofs,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
 )
 from daimon.adapters.scheduler.workflows import loops as workflow_loops
 from daimon.core.config import Settings
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import PendingRollbackError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
-# Awaited calls that need no decorator, with the reason each is safe. Empty: every
-# step goes through `scheduler_step`. Attribute calls (`await obj.method()`) are
-# keyed by their source text.
-ALLOWED_UNGUARDED: dict[str, str] = {}
+ALLOWED_UNGUARDED = {
+    "_check_lock_session": "Loss of the scheduler's own session must stop every loop",
+    "_sweep_erasure": "Handles discovery and exchange failures locally",
+    "_sweep_write_proofs": "Handles discovery and candidate failures locally",
+}
 
 
 def _call_name(call: ast.Call) -> str:
@@ -68,9 +76,10 @@ def _called_names(nodes: list[ast.AST]) -> list[str]:
 def tick_step_names(source: str) -> set[str]:
     """Steps run by the `--once` path and by every callable passed to `_run_loops`.
 
-    A callback can be a lambda, a name, or an expression holding names. A name that
-    resolves to a function nested in the entrypoint (such as `tick`) is searched for
-    its steps. A name that resolves to a module-level function is itself a step.
+    A callback can be a lambda, a name, a `functools.partial`, or an expression holding
+    them. A name that resolves to a function nested in the entrypoint (such as `tick`) is
+    searched for its steps. A name that resolves to a module-level function is itself a
+    step, and so is the function a `functools.partial` wraps (`staged.run_staged_loop`).
     """
     tree = ast.parse(source)
     module_level = {n.name for n in tree.body if isinstance(n, ast.AsyncFunctionDef)}
@@ -97,18 +106,59 @@ def tick_step_names(source: str) -> set[str]:
                         scopes.append(nested[inner.id])
                     elif isinstance(inner, ast.Name) and inner.id in module_level:
                         direct.add(inner.id)
+                    elif (
+                        isinstance(inner, ast.Call)
+                        and _call_name(inner) in ("functools.partial", "partial")
+                        and inner.args
+                    ):
+                        direct.add(ast.unparse(inner.args[0]))
     return set(_called_names(scopes)) | direct
 
 
-def unguarded_steps(source: str) -> set[str]:
-    """Steps that neither carry `@scheduler_step` nor sit in the allow-list."""
-    tree = ast.parse(source)
-    guarded: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.AsyncFunctionDef) and any(
-            isinstance(d, ast.Name) and d.id == "scheduler_step" for d in node.decorator_list
-        ):
-            guarded.add(node.name)
+def once_step_names(source: str) -> set[str]:
+    """Steps run by the `--once` path alone."""
+    return set(
+        _called_names(
+            [
+                inner
+                for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.If)
+                and isinstance(node.test, ast.Attribute)
+                and node.test.attr == "once"
+                for inner in node.body
+            ]
+        )
+    )
+
+
+def _guarded(source: str) -> set[str]:
+    """The module-level functions of `source` that carry `@scheduler_step`."""
+    return {
+        node.name
+        for node in ast.parse(source).body
+        if isinstance(node, ast.AsyncFunctionDef)
+        and any(isinstance(d, ast.Name) and d.id == "scheduler_step" for d in node.decorator_list)
+    }
+
+
+def _module_source(name: str) -> str | None:
+    """The source of the module `main` imports by `name` (`staged`); None when `name` is
+    not one (a local object such as `long_jobs`)."""
+    module = getattr(scheduler_main, name, None)
+    return Path(inspect.getfile(module)).read_text() if isinstance(module, ModuleType) else None
+
+
+def unguarded_steps(source: str, modules: dict[str, str] | None = None) -> set[str]:
+    """Steps that neither carry `@scheduler_step` nor sit in the allow-list. A step named
+    `module.function` is checked in that module's source: `modules[module]`, else the
+    module `main` imports by that name."""
+    guarded = _guarded(source)
+    for step in tick_step_names(source):
+        module, dot, function = step.partition(".")
+        if dot and "." not in function:
+            text = (modules or {}).get(module) or _module_source(module)
+            if text is not None and function in _guarded(text):
+                guarded.add(step)
     return tick_step_names(source) - guarded - set(ALLOWED_UNGUARDED)
 
 
@@ -136,14 +186,40 @@ def test_every_workflow_loop_step_is_behind_the_shared_boundary() -> None:
     assert {"_workflow_loops", "_workflows_once"} <= tick_step_names(_main_source()), "registered"
 
 
+def test_every_staged_loop_is_behind_the_shared_boundary() -> None:
+    """Each staged switch's loop runs through `functools.partial(staged.run_staged_loop, ...)`;
+    the contract follows the partial to `staged`, and flags it when its boundary is gone."""
+    assert "staged.run_staged_loop" in tick_step_names(_main_source())
+    staged_source = Path(inspect.getfile(staged)).read_text()
+    marker = "@scheduler_step\nasync def run_staged_loop("
+    assert marker in staged_source
+    removed = staged_source.replace(marker, "async def run_staged_loop(", 1)
+    assert unguarded_steps(_main_source(), {"staged": removed}) == {"staged.run_staged_loop"}
+
+
 def test_allow_list_has_no_stale_entries() -> None:
     assert set(ALLOWED_UNGUARDED) <= tick_step_names(_main_source())
 
 
 def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
-    steps = tick_step_names(_main_source())
-    assert {"_run_one_tick_step", "_sweep_compute", "_sweep_privacy_deletes"} <= steps
+    source = _main_source()
+    steps = tick_step_names(source)
+    assert {
+        "_run_one_tick_step",
+        "_sweep_compute",
+        "_sweep_erasure",
+        "_sweep_privacy_deletes",
+        "_sweep_selfhosted_catalogs",
+    } <= steps
+    assert "_sweep_erasure" in once_step_names(source)
     assert "run_one_tick" not in steps
+
+
+def test_one_tick_runs_every_pass_of_the_loop() -> None:
+    """`--once` runs the passes the loop runs, each loop's by its one-pass form."""
+    one_pass = {"_workflow_loops": "_workflows_once"}
+    loop = {one_pass.get(step, step) for step in tick_step_names(_main_source())}
+    assert loop - once_step_names(_main_source()) == set()
 
 
 def test_dispatch_shares_its_loop_with_no_other_step() -> None:
@@ -154,13 +230,15 @@ def test_dispatch_shares_its_loop_with_no_other_step() -> None:
         for node in ast.walk(ast.parse(_main_source()))
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "tick"
     ]
-    assert [_called_names([tick]) for tick in ticks] == [["_run_one_tick_step"]]
+    assert [_called_names([tick]) for tick in ticks] == [
+        ["_check_lock_session", "_run_one_tick_step"]
+    ]
 
 
 def test_contract_flags_a_named_unguarded_callback() -> None:
     source = _main_source().replace(
-        "                compute_sweep=lambda: _sweep_compute(compute),\n",
-        "                compute_sweep=extra_loop,\n",
+        "compute_sweep=lambda: _sweep_compute(compute),",
+        "compute_sweep=extra_loop,",
         1,
     )
     source = source.replace(
@@ -184,9 +262,9 @@ def test_contract_flags_an_attribute_call_in_tick() -> None:
 
 def test_contract_flags_a_new_unguarded_step() -> None:
     source = _main_source()
-    marker = "            await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)\n"
+    marker = "\n                    await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)\n"
     assert marker in source
-    added = source.replace(marker, marker + "            await _sweep_new_thing(sm)\n", 1)
+    added = source.replace(marker, marker + "                    await _sweep_new_thing(sm)\n", 1)
     added += "\n\nasync def _sweep_new_thing(sm: object) -> None:\n    return None\n"
     assert unguarded_steps(added) == {"_sweep_new_thing"}
 
@@ -206,7 +284,9 @@ async def test_github_app_token_sweep_logs_a_database_error_instead_of_raising(
     fernet = MultiFernet([Fernet(Fernet.generate_key())])
     with (
         patch.object(
-            scheduler_main, "select_stale_tokens", AsyncMock(side_effect=SQLAlchemyError("down"))
+            scheduler_main,
+            "select_stale_tokens",
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -222,7 +302,7 @@ async def test_pending_file_sweep_logs_a_database_error_instead_of_raising(
         patch.object(
             scheduler_main,
             "sweep_pending_file_deletes",
-            AsyncMock(side_effect=SQLAlchemyError("down")),
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -236,10 +316,14 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     fernet = MultiFernet([Fernet(Fernet.generate_key())])
     with (
         patch.object(
-            scheduler_main, "list_live_app_sessions", AsyncMock(side_effect=SQLAlchemyError("x"))
+            scheduler_main,
+            "list_live_app_sessions",
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         patch.object(
-            scheduler_main, "list_closed_app_sessions", AsyncMock(side_effect=SQLAlchemyError("x"))
+            scheduler_main,
+            "list_closed_app_sessions",
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -253,13 +337,44 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     ]
 
 
-async def test_scheduler_step_does_not_hide_other_errors() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("bug"),
+        PermissionError("bug"),
+        ConnectionRefusedError("bug"),
+        OSError("bug: multiple address attempts"),
+        asyncpg.CannotConnectNowError("bug"),
+    ],
+)
+async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> None:
     @scheduler_step
     async def broken() -> None:
-        raise RuntimeError("bug")
+        raise error
 
-    with pytest.raises(RuntimeError, match="bug"):
+    with pytest.raises(type(error), match="bug"):
         await broken()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProgrammingError("SELECT", None, Exception("sample database bug")),
+        PermissionError("sample database bug"),
+        FileNotFoundError("sample database bug"),
+        OSError("sample database bug"),
+    ],
+    ids=["sql-programming", "permission", "missing-file", "unclassified-os-error"],
+)
+async def test_proof_sweep_propagates_discovery_errors(
+    db_session_factory: async_sessionmaker[AsyncSession], error: Exception
+) -> None:
+    with (
+        patch.object(scheduler_main, "database_clock", AsyncMock(side_effect=error)),
+        pytest.raises(type(error), match="sample database bug") as raised,
+    ):
+        await _sweep_write_proofs(db_session_factory)
+    assert raised.value is error
 
 
 @pytest.mark.parametrize("step", ["tokens", "mapped", "mcp", "close"])
@@ -294,11 +409,13 @@ async def test_a_stop_ends_a_github_session_pass_between_two_sessions(
 
     for attribute, value in {
         "session_mutation_fence": fence,
+        "close_expired_tokens": AsyncMock(return_value=0),
         "select_stale_tokens": rows("tokens"),
         "select_abandoned_pending_tokens": AsyncMock(return_value=[]),
         "select_due_superseded_tokens": AsyncMock(return_value=[]),
         "recheck_token_revoke_due": AsyncMock(return_value=None),
         "list_live_app_sessions": rows("mapped"),
+        "list_live_app_session_ids": AsyncMock(return_value=set()),
         "list_live_mcp_app_sessions": rows("mcp"),
         "list_closed_app_sessions": rows("close"),
         "closed_app_session_for_id": AsyncMock(return_value=None),
@@ -323,13 +440,22 @@ async def test_a_stop_ends_a_github_session_pass_between_two_sessions(
     assert await run(lambda: bool(entered)) == [f"{step}-1"]
 
 
-async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        PoolTimeoutError("sample pool timeout"),
+        anthropic.APIConnectionError(request=httpx.Request("GET", "https://example.invalid")),
+        httpx.ConnectError("sample upstream refusal"),
+    ],
+    ids=["sqlalchemy", "anthropic", "httpx"],
+)
+async def test_a_failing_step_does_not_stop_the_next_tick(error: Exception) -> None:
     stop = asyncio.Event()
     ticks = 0
 
     @scheduler_step
     async def failing_sweep() -> None:
-        raise SQLAlchemyError("down")
+        raise error
 
     async def tick() -> None:
         nonlocal ticks
@@ -339,7 +465,6 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
             stop.set()
 
     noop: Callable[[], Awaitable[None]] = AsyncMock()
-    kwargs: dict[str, Any] = {"usage_sweep": None, "interval_s": 0.01, "stop_event": stop}
     async with asyncio.timeout(5):
         await _run_loops(
             tick=tick,
@@ -348,18 +473,20 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
             privacy_sweep=noop,
             compute_sweep=noop,
             compute_task_poll=noop,
-            **kwargs,
+            usage_sweep=None,
+            interval_s=0,
+            stop_event=stop,
         )
     assert ticks == 3
 
 
-async def test_run_one_tick_step_logs_a_database_error_at_commit(
+async def test_run_one_tick_step_contains_a_failed_transaction_at_commit(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """`run_one_tick` opens its transaction outside its own catches."""
 
     def commit_fails(self: SessionTransaction, *args: object, **kwargs: object) -> None:
-        raise OperationalError("COMMIT", {}, Exception("connection lost"))
+        raise PendingRollbackError("sample transaction needs a rollback")
 
     with (
         patch.object(SessionTransaction, "commit", commit_fails),

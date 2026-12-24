@@ -26,7 +26,7 @@ from daimon.adapters.mcp.middleware.host_call_gate import (
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._outbound import TurnScope, approve
-from daimon.core import host_calls
+from daimon.core import host_calls, routine_approval, tool_safety
 from daimon.core.authz import Subject
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import (
@@ -37,7 +37,9 @@ from daimon.core.confirmation import (
 from daimon.core.features.service import FeatureActor, change_feature
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.host_calls import ConfirmedCallRunner, confirmed_call_prefix, run_confirmed_calls
+from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.outbound.reach import ReachPlan, ReachTally, turn_tally_key
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import agent_tool_rules
@@ -585,6 +587,56 @@ async def test_a_rule_on_an_ungated_tool_is_decided_as_on_claude(
     assert actual == expected, f"{rule} in {channel} ({gate}): the gate and Claude's differ"
 
 
+@pytest.mark.parametrize("approved", [True, False])
+async def test_a_routine_s_approved_write_runs_with_nobody_watching(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, approved: bool
+) -> None:
+    """A routine's fire signed the credential: an approvable confirmed write runs under
+    the routine's approval (`daimon.core.routine_approval`), and without one is refused."""
+    tool = "crm_update"
+    monkeypatch.setitem(cast(dict[str, str], tool_safety.ROUTINE_APPROVABLE_TOOLS), tool, "action")
+    monkeypatch.setitem(cast(dict[str, str], CONFIRMED_DAIMON_TOOLS), tool, "action")
+    routine = uuid.uuid4()
+    asked: list[tuple[uuid.UUID, uuid.UUID, str]] = []
+
+    def approval_for(
+        _sessions: object, *, tenant_id: uuid.UUID, routine_id: uuid.UUID, execution_id: uuid.UUID
+    ) -> Any:
+        async def ask(call: ToolCall) -> bool:
+            asked.append((routine_id, execution_id, call.tool_name))
+            return approved
+
+        return ask
+
+    monkeypatch.setattr(routine_approval, "approval_for", approval_for)
+    rig.extra = (tool,)
+    _attach(rig)
+    grant = f"grant-{uuid.uuid4()}"
+    now = dt.datetime.now(dt.UTC)
+    async with rig.sessions.begin() as session:
+        await create_origin(
+            session, tenant_id=rig.tenant_id, account_id=rig.account_id,
+            platform="discord", parent_channel_id=_CHANNEL, thread_id=_THREAD,
+            responder_ma_agent_id=_MA_AGENT, responder_name="Researcher",
+            configuration_target_ma_agent_id=None, configuration_target_name=None,
+            role=Role.USER, expires_at=now + dt.timedelta(hours=1), now=now,
+            sender_foreign=False, shared_channel=False, chat_session_id=grant,
+            attended=False,
+        )  # fmt: skip
+    fire = uuid.uuid4()
+    identity = rig.identity(chat_session_id=grant, routine_id=routine, execution_id=fire)
+
+    try:
+        await _call(rig, identity, tool, {"action": "x"})
+        outcome = "ran" if rig.ran else "asked"
+    except ToolError:
+        outcome = "refused"
+
+    assert outcome == ("ran" if approved else "refused")
+    assert asked == [(routine, fire, tool)], "asked for this fire of the routine"
+    assert await _cards(rig) == []
+
+
 @pytest.mark.parametrize("name", sorted(COMPUTE_APPROVAL_TOOLS))
 async def test_compute_skip_still_cards_launch_and_extend_where_daimon_posts_the_card(
     rig: Rig, name: str
@@ -937,8 +989,9 @@ async def test_run_confirmed_calls_says_not_run_when_the_call_never_reaches_the_
     assert await _token_revoked(rig, jtis[0]), "the unused credential is revoked"
 
 
-async def test_a_confirmed_call_carries_its_turns_seal_and_slack_context(rig: Rig) -> None:
-    """The one-shot credential is as sealed and Slack-bound as the wake turn running it."""
+async def test_a_confirmed_call_carries_its_turns_flags(rig: Rig) -> None:
+    """The one-shot credential is as sealed and Slack-bound as the wake turn running it,
+    with its built-ins and workflow step."""
     await _approved(rig)
     seen: list[dict[str, Any]] = []
     slack = uuid.uuid4()
@@ -949,13 +1002,23 @@ async def test_a_confirmed_call_carries_its_turns_seal_and_slack_context(rig: Ri
         )
         raise ConnectionError("captured only")
 
-    flags = ExecutionFlags(slack_turn_context_id=slack, seal_ids=frozenset({"seal-1"}))
-    with execution_origin(await _origin_id(rig), flags):
-        await run_confirmed_calls(_runner(rig, call_tool=capture))
+    flags = ExecutionFlags(
+        slack_turn_context_id=slack, seal_ids=frozenset({"seal-1"}), host_builtins=True
+    )
+    step = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
+    token = current_intake_execution.set(step)
+    try:
+        with execution_origin(await _origin_id(rig), flags):
+            await run_confirmed_calls(_runner(rig, call_tool=capture))
+    finally:
+        current_intake_execution.reset(token)
 
     [claims] = seen
     assert claims.get(SEAL_CLAIM) == ["seal-1"], f"the turn's seal travels: {claims}"
     assert claims.get("slack_turn_context_id") == str(slack), f"and its Slack context: {claims}"
+    assert claims.get(HOST_BUILTINS_CLAIM) is True, f"and its built-ins: {claims}"
+    assert claims.get("workflow_run_id") == str(step.run_id), f"and its step: {claims}"
+    assert claims.get("execution_id") == str(step.execution_id), claims
 
 
 async def test_run_confirmed_calls_fails_closed_outside_a_live_turn(rig: Rig) -> None:

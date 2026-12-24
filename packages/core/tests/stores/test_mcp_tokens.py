@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -427,7 +427,6 @@ async def test_agent_kind_row_requires_an_agent_id(db_session: AsyncSession) -> 
 async def test_ephemeral_token_retention_preserves_grace_and_external_history(
     db_session: AsyncSession,
 ) -> None:
-    from datetime import timedelta
 
     from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
     from daimon.core.mcp_auth import (
@@ -450,6 +449,7 @@ async def test_ephemeral_token_retention_preserves_grace_and_external_history(
         ("external", "agent", old),
         ("operator", "operator", old),
         ("cli", "cli", old),
+        ("personal", "cli", old),
     ):
         jti = ids[name] = uuid.uuid4()
         label = (
@@ -457,6 +457,8 @@ async def test_ephemeral_token_retention_preserves_grace_and_external_history(
             if name == "panel"
             else "vault-chat:operator-label"
             if name == "external"
+            else "company-data-read"
+            if name == "personal"
             else None
             if name in {"cli", "operator"}
             else chat_token_label(jti, held=name == "held_chat")
@@ -469,7 +471,8 @@ async def test_ephemeral_token_retention_preserves_grace_and_external_history(
             agent_id=str(uuid.uuid4()) if kind == "agent" else None,
             kind=kind,
             label=label,
-            created_at=old - timedelta(hours=1),
+            purpose="internal" if name == "personal" else None,
+            created_at=old - (timedelta(days=30) if name == "personal" else timedelta(hours=1)),
             expires_at=expiry,
         )
         if name == "revoked_chat":

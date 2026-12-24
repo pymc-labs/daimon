@@ -11,14 +11,14 @@ from mux.contracts.ports import Artifacts, Events, ManagedAgents, Models, Skills
 from mux.contracts.profile import Profile
 from mux.drivers.openai._common import Authorization, Context
 from mux.drivers.openai.agents import OpenAIAgents
-from mux.drivers.openai.artifacts import OpenAIArtifacts
+from mux.drivers.openai.artifacts import OpenAIArtifacts, artifact_route
 from mux.drivers.openai.completions import OpenAICompletions
 from mux.drivers.openai.deployment import (
     OpenAIClients,
     configured_completions,
     configured_transport,
 )
-from mux.drivers.openai.environments import OpenAIEnvironments
+from mux.drivers.openai.environments import SELF_HOSTED, OpenAIEnvironments
 from mux.drivers.openai.mcp_auth import MCPSecretResolver, fits_shared_credential
 from mux.drivers.openai.normalize import SCHEMA_DATE
 from mux.drivers.openai.session_controls import SessionControls
@@ -146,6 +146,7 @@ __all__ = [
     "OpenAIVaults",
     "RecoveryJournal",
     "SCHEMA_DATE",
+    "SELF_HOSTED",
     "SecretResolver",
     "SessionControls",
     "Method",
@@ -153,6 +154,7 @@ __all__ = [
     "SDKTransport",
     "Transport",
     "UsageRevisions",
+    "artifact_route",
     "bundle_digest",
     "configured_completions",
     "configured_transport",

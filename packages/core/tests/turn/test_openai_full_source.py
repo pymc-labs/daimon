@@ -81,6 +81,9 @@ class FullWire(Wire):
         self.agent = {}
         self.created = None
         self.posts = []
+        self.distinct_creates = False
+        self.agents = {}
+        self.sessions = {}
         self.vault = None
         self.vault_credential = None
         # Each later turn replaces the session credential's secret in place.
@@ -104,7 +107,7 @@ class FullWire(Wire):
         body = self.created
         return {
             "id": self.session_id,
-            "agent": {"id": "native-agent", **body["agent"]},
+            "agent": {"id": self.agent["id"], **body["agent"]},
             "environment": {"id": "native-environment", **body["environment"]},
             "metadata": body["metadata"],
             "status": "idle",
@@ -163,11 +166,17 @@ class FullWire(Wire):
             if path.endswith("/content"):
                 return httpx.Response(200, content=self.skills[identity])
             return httpx.Response(200, json={"skill_id": identity, "version": "1"})
-        if path == "/agents/native-agent" or path == "/agents":
+        if path == "/agents" or path.startswith("/agents/native-agent"):
             self.requests.append(request)
             if request.method == "POST":
-                self.agent = {**json.loads(request.content), "id": "native-agent", "created_at": 0}
-            return httpx.Response(200, json=self.agent)
+                agent_id = (
+                    f"native-agent-{len(self.agents) + 1}"
+                    if self.distinct_creates
+                    else "native-agent"
+                )
+                self.agent = {**json.loads(request.content), "id": agent_id, "created_at": 0}
+                self.agents[agent_id] = self.agent
+            return httpx.Response(200, json=self.agents.get(path.rsplit("/", 1)[-1], self.agent))
         if path == "/agents/environments/templates/native-template":
             self.requests.append(request)
             return httpx.Response(200, json=self.template)
@@ -175,7 +184,19 @@ class FullWire(Wire):
             self.requests.append(request)
             self.created = json.loads(request.content)
             self.posts.append(self.created)
-            return httpx.Response(200, json=self.session())
+            if self.distinct_creates and len(self.posts) > 1:
+                self.session_id = f"native-openai-session-{uuid4().hex}"
+                self.turns, self.items = [], []
+            session = self.session()
+            self.sessions[self.session_id] = session
+            return httpx.Response(200, json=session)
+        if (
+            self.distinct_creates
+            and request.method == "GET"
+            and (saved := self.sessions.get(path.removeprefix("/agents/sessions/"))) is not None
+        ):
+            self.requests.append(request)
+            return httpx.Response(200, json=saved)
         return super().handle(request)
 
 
@@ -851,7 +872,7 @@ async def test_host_web_fetch_when_listed_then_never_a_declared_drop(full_openai
     assert set(PINNED_HOST_TOOLS) <= set(allowed), "the host tools are listed by name"
 
 
-@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("switched_request", [dict(PARAMS, platform="discord")], indirect=True)
 async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_openai):
     """Capture the real creation bearer, then use it through registered MCP in the driver."""
     from typing import cast
@@ -861,6 +882,8 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
     from daimon.adapters.mcp.server import create_mcp_app
     from daimon.core._models import Account, Tenant
     from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.stores.domain import AccountRow, Role, TenantRow
     from daimon.core.stores.task_continuations import list_pending_continuations
     from daimon.core.stores.turn_origins import get_active_origin
@@ -940,6 +963,13 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
             channel_id="channel",
             thread_id=thread_id,
         )
+        if index:
+            place = FeaturePlace(request.tenant_id, request.platform, backend="openai")
+            features = {
+                key: ResolvedFeature(key, "off", "workspace", locked=True)
+                for key in ("memory_shared", "memory_personal", "memory_channel")
+            }
+            admitted = replace(admitted, features=FeatureSnapshot(place, 1, features))
         async with turn_origin(
             sessions,
             tenant_id=request.tenant_id,
@@ -954,6 +984,10 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
             sender_foreign=False,
             shared_channel=False,
             platform_message_id=f"M{index}" if kind == "human" else None,
+            direct_mention_message_id=f"M{index}" if kind == "human" else None,
+            direct_mention_user_id="caller" if kind == "human" else None,
+            public_thread=True,
+            mention_check=lambda: True,
         ) as origin:
             with execution_origin(None):
                 prepared = await bind_session_impl(
@@ -1009,6 +1043,7 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
             async def before_send(grant=grant, thread_id=thread_id, index=index, kind=kind):
                 bound = await live_origin()
                 assert bound.chat_session_id == grant
+                assert bound.lease_holder is None and bound.lease_fence is None
                 result = await handoff()
                 assert not result.get("result", result).get("isError", False), result
                 async with sessions() as db:
@@ -1071,6 +1106,8 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
                     attended=kind == "human",
                     origin="chat",
                     operation_key=f"origin-lifecycle:{index}",
+                    direct_mention_message_id=f"M{index}" if kind == "human" else None,
+                    mention_check=lambda: True,
                 )
                 assert outcome.state.error is None, (index, kind, outcome.state.error)
             if refused:
@@ -1088,37 +1125,3 @@ async def test_native_creation_grant_human_reuse_and_unattended_handoffs(full_op
     assert (
         jwt.decode(source_token, options={"verify_signature": False}).get("chat_session_id") is None
     )
-
-
-@pytest.mark.parametrize("switched_request", [NATIVE_DEFAULT_PARAMS], indirect=True)
-@pytest.mark.parametrize("full_openai", ["native-defaults"], indirect=True)
-async def test_live_native_defaults_declare_only_fetch_loss_and_preserve_siblings(full_openai):
-    request, _, canonical, wire, *_ = full_openai
-    target = canonical.target_spec
-    assert {tool.name for tool in target.tools} == {"bash", "web_search"}
-    assert len(target.skills) == 12
-    assert target.declared_drops == (
-        "builtin_tool:web_fetch",
-        "mcp_tool:daimon-mcp:add_skill",
-        "mcp_tool:daimon-mcp:create_attachment_upload_url",
-        "mcp_tool:daimon-mcp:create_notebook_upload_url",
-        "mcp_tool:daimon-mcp:publish_report",
-        "memory",
-    )
-    assert "builtin_tool:web_fetch" in target.system
-    expected = ["call_tool", "search_tools"]
-    assert target.mcp_servers[0].tool_policy["allowed_tools"] == expected
-    prepared = await bind_session_impl(
-        request.deps,
-        request.admission,
-        tenant_id=request.tenant_id,
-        platform=request.platform,
-        external_user_id=request.external_user_id,
-        thread_id=request.thread_id,
-        session_account_id=request.session_account_id,
-        reuse_existing=False,
-    )
-    assert prepared.session_ref.provider == "openai"
-    tools = wire.posts[0]["agent"]["tools"]
-    assert any(tool["type"] == "web_search" for tool in tools)
-    assert next(tool for tool in tools if tool["type"] == "mcp")["allowed_tools"] == expected

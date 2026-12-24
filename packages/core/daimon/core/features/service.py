@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
-from daimon.core.access_policy import Approvals, TenantAccessPolicy
+from daimon.core.access_policy import Approvals, TenantAccessPolicy, tells_people_apart
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.approval_admin import approval_admin
 from daimon.core.approval_gate import ApprovalChange, resolve_approval_gate, set_approval_gate
@@ -57,7 +57,7 @@ from daimon.core.features.snapshot import (
 )
 from daimon.core.permissions import SEALED_REFUSAL, any_own_readers, sealed_outside
 from daimon.core.platform_words import NEUTRAL_ADMIN, space_for, words_for
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_avatars import avatar_names, normalize_agent_name
 from daimon.core.stores.channel_changes import WORKSPACE_ID, WriteHook, record_change
 from daimon.core.stores.domain import (
@@ -373,12 +373,12 @@ def feature_refusal(
     """Why the names, place or lock rule out the change, before any read; None if not. Pure;
     `support` is the workspace's own support setup (`support_setup`)."""
     spec = FEATURES.get(key)
-    if spec is None:
+    reason = None if spec is None else unavailable_reason(spec, settings, place, support)
+    if spec is None or reason == "workspace":
         return _refused(
             f"There is no such setting. Open {_settings_pointer(place.platform)} to see them.",
             "unknown_key",
         )
-    reason = unavailable_reason(spec, settings, place, support)
     if reason == "requires" and unseen_setup_allows(spec, value, settings, place, support):
         reason = None
     for failed, message, code in (
@@ -857,9 +857,10 @@ async def _write_in(
         raise refused
     if spec.key == "audience_hold" and after.value == "on":
         policy = await load_access_policy(session, tenant_id=place.tenant_id)
-        if not policy.internal_role_ids:
-            # Without internal roles every asker counts as outside, so On would hold every
-            # turn on the server (`requester_standing`).
+        spaces = await spaces_on(session, place.tenant_id)
+        if not tells_people_apart(policy, spaces_on=spaces):
+            # Without internal roles or Spaces every asker counts as outside, so On would
+            # hold every turn on the server (`requester_standing`).
             raise _refused(
                 "Set the server's internal roles before you turn this on.",
                 "audience_hold_needs_internal_roles",

@@ -20,11 +20,11 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+from daimon.testing.source_scan import REPO_ROOT, docstring_ids
+
 from .test_no_foreign_platform_names import (
-    _REPO,  # pyright: ignore[reportPrivateUsage]
     _SCANNED,  # pyright: ignore[reportPrivateUsage]
     _SKIPPED_FILES,  # pyright: ignore[reportPrivateUsage]
-    _docstring_ids,  # pyright: ignore[reportPrivateUsage]
     _in_log_call,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -91,7 +91,11 @@ _ALLOWED_TEXT: dict[tuple[str, str], str] = {
         "packages/adapters/discord/daimon/adapters/discord/agent_setup/mcp_access.py",
         "claude mcp add",
     ): "a shell command the person pastes",
-    ("packages/adapters/discord/daimon/adapters/discord/context.py", "a turn starts when"): (
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/connector_relay.py",
+        "Authentication failed. The provided bearer token",
+    ): "the bearer challenge a model provider's client reads; same words as the main route",
+    ("packages/core/daimon/core/chat_history.py", "a turn starts when"): (
         "a hint to the model; never shown"
     ),
     ("packages/core/daimon/core/github_app_session.py", "session creation failed"): (
@@ -133,7 +137,7 @@ def _scanned_files() -> list[Path]:
     return [
         path
         for root in _SCANNED
-        for path in sorted((_REPO / root).rglob("*.py"))
+        for path in sorted((REPO_ROOT / root).rglob("*.py"))
         if not any(part in path.as_posix() for part in _NOT_TEXT)
         and not path.as_posix().endswith(_SKIPPED_FILES)
     ]
@@ -213,7 +217,7 @@ def _person_facing_text(path: Path) -> Iterator[tuple[int, str]]:
     """Each string literal in `path` that a person or the model may read."""
     tree = ast.parse(path.read_text())
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    skip = _docstring_ids(tree)
+    skip = docstring_ids(tree)
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
             continue
@@ -246,7 +250,7 @@ def _allowed_text(rel: str, text: str) -> bool:
 def test_person_facing_text_uses_everyday_words() -> None:
     offences: list[str] = []
     for path in _scanned_files():
-        rel = path.relative_to(_REPO).as_posix()
+        rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in _ALLOWED_FILES:
             continue
         offences += [
@@ -263,11 +267,14 @@ def test_person_facing_text_uses_everyday_words() -> None:
 
 
 def test_person_facing_text_has_no_dot_separators() -> None:
+    # Discord keeps the clickable links for a single table row on one line.
+    table_link_separator = ("packages/adapters/discord/daimon/adapters/discord/tables.py", " · ")
     offences = [
-        f"{path.relative_to(_REPO).as_posix()}:{line}: {text[:90]!r}"
+        f"{path.relative_to(REPO_ROOT).as_posix()}:{line}: {text[:90]!r}"
         for path in _scanned_files()
         for line, text in _person_facing_text(path)
-        if " · " in text or text.startswith("· ") or text.endswith(" ·")
+        if (" · " in text or text.startswith("· ") or text.endswith(" ·"))
+        and (path.relative_to(REPO_ROOT).as_posix(), text) != table_link_separator
     ]
 
     assert offences == [], (
@@ -277,11 +284,11 @@ def test_person_facing_text_has_no_dot_separators() -> None:
 
 
 def test_every_allowance_is_still_needed() -> None:
-    stale_files = [rel for rel in _ALLOWED_FILES if not _offences(_REPO / rel)]
+    stale_files = [rel for rel in _ALLOWED_FILES if not _offences(REPO_ROOT / rel)]
     stale_text = [
         f"{rel}: {start!r}"
         for rel, start in _ALLOWED_TEXT
-        if not any(text.startswith(start) for _, text, _ in _offences(_REPO / rel))
+        if not any(text.startswith(start) for _, text, _ in _offences(REPO_ROOT / rel))
     ]
 
     assert stale_files + stale_text == [], "no longer needed, remove them"

@@ -11,7 +11,7 @@ import subprocess
 import httpx
 import pytest
 import uvicorn
-from daimon_harness import model_adapter
+from daimon_harness import model_adapter, tools
 from daimon_harness.credentials import turn_credentials
 from daimon_harness.model_adapter import AzureModelAdapter
 from daimon_harness.runtime import TurnContext, discard_event
@@ -83,7 +83,7 @@ async def test_mcp_error_result_content_reaches_model(tmp_path, monkeypatch: pyt
             follow_redirects=False,
         )
 
-    monkeypatch.setattr(model_adapter, "bound_mcp_http_client", local_tls_client)
+    monkeypatch.setattr(tools, "bound_mcp_http_client", local_tls_client)
     serving = asyncio.create_task(server.serve(sockets=[listener]))
     bodies: list[dict[str, object]] = []
 

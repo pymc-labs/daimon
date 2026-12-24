@@ -21,6 +21,7 @@ from daimon.core.posted_controls.confirmation import (
     parse_confirmation_custom_id,
 )
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.stopped_clock import stopped_clock
 
 _NOW = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)
 
@@ -37,9 +38,41 @@ def _prompt() -> ConfirmationPrompt:
 
 def test_the_prompt_uses_plain_labels_without_tool_names() -> None:
     prompt = _prompt()
-    assert prompt.title == 'Create issue "Bug"?'
+    assert prompt.title == 'Create issue "Bug" on linear?'
+    assert prompt.action == 'Create issue "Bug" on linear'
+    assert prompt.denied_action == "Create issue on linear not completed"
+    assert prompt.consequence is None
     assert prompt.detail_lines == ("Title: Bug", "Team: ENG")
     assert prompt.expires_at == _NOW + CONFIRMATION_TIMEOUT
+
+
+def test_a_generic_card_without_title_or_name_shows_server_and_first_detail() -> None:
+    call = ToolCall(
+        tool_use_id="tu_file",
+        server_name="docs",
+        tool_name="file",
+        input={"ref": "i:1a2b3c4d", "n": 0},
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    assert prompt.title == "File on docs?"
+    assert prompt.consequence == "Ref: i:1a2b3c4d"
+    assert prompt.action == "File on docs"
+    assert prompt.denied_action == "File on docs not completed"
+    assert prompt.detail_lines == ("Ref: i:1a2b3c4d", "N: 0")
+
+
+def test_a_generic_own_server_card_does_not_name_internal_server() -> None:
+    call = ToolCall(
+        tool_use_id="tu_own",
+        server_name="daimon-mcp",
+        tool_name="custom_action",
+        input={"target": "alpha"},
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    assert prompt.title == "Custom action?"
+    assert prompt.consequence == "Target: alpha"
+    assert "daimon-mcp" not in prompt.title
+    assert "daimon-mcp" not in (prompt.consequence or "")
 
 
 def test_a_long_generic_input_is_cut_to_a_short_line() -> None:
@@ -47,9 +80,40 @@ def test_a_long_generic_input_is_cut_to_a_short_line() -> None:
         tool_use_id="tu_1", server_name="s", tool_name="write_doc", input={"body": "x" * 5000}
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    assert prompt.title == "Write doc on s?"
+    assert prompt.consequence is None
     assert prompt.detail_lines[0].startswith("Body: ")
     assert prompt.detail_lines[0].endswith("…")
     assert len(prompt.detail_lines[0]) < 90
+
+
+@pytest.mark.parametrize(
+    "tool_input",
+    [
+        {"api_key": "sk-live-12345"},
+        {"authorization": "Bearer xyz"},
+        {"body": "private draft text"},
+        {"sql": "select * from payroll"},
+        {"target": "https://example.com/?token=private"},
+    ],
+)
+def test_generic_card_face_hides_non_locator_and_sensitive_inputs(
+    tool_input: dict[str, object],
+) -> None:
+    call = ToolCall(
+        tool_use_id="tu_sensitive",
+        server_name="crm",
+        tool_name="run_action",
+        input=tool_input,
+    )
+    prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    assert prompt.title == "Run action on crm?"
+    assert prompt.consequence is None
+    card = build_confirmation_card(prompt, state="pending", token="tok_abcdefgh")
+    fallback = confirmation_card_text(card)
+    for value in tool_input.values():
+        assert str(value) not in prompt.title
+        assert str(value) not in fallback
 
 
 def test_a_naive_expiry_is_refused() -> None:
@@ -100,12 +164,12 @@ def test_slack_blocks_carry_buttons_only_while_pending() -> None:
     assert "^{time}|" in pending[-1]["elements"][0]["text"]
     assert "|12:10 UTC>" in pending[-1]["elements"][0]["text"]
     assert " · " not in str(pending)
-    assert "linear" not in str(pending)
+    assert "on linear?" in str(pending)
     assert "create_issue" not in str(pending)
     fallback = confirmation_card_text(
         build_confirmation_card(prompt, state="pending", token="tok_abcdefgh")
     )
-    assert "linear" not in fallback and "create_issue" not in fallback
+    assert "on linear?" in fallback and "create_issue" not in fallback
     assert " · " not in fallback
     approved = build_confirmation_blocks(
         build_confirmation_card(prompt, state="approved", answered_by_platform_user_id="U1"),
@@ -290,10 +354,10 @@ def test_generic_details_skip_plumbing_ids_nested_inputs_and_long_urls() -> None
         requester_platform_user_id="U1",
         now=_NOW,
     )
-    assert prompt.title == 'Create issue "Bug"?'
+    assert prompt.title == 'Create issue "Bug" on linear?'
     assert prompt.detail_lines == ("Title: Bug", "Priority: 2", "Note: " + "x" * 79 + "…")
     shown = "\n".join((prompt.title, *prompt.detail_lines))
-    assert "linear" not in shown and "tu-secret" not in shown and "secret" not in shown
+    assert "tu-secret" not in shown and "secret" not in shown
     assert "{" not in shown and "https://" not in shown
 
 
@@ -312,16 +376,18 @@ async def test_a_slow_card_edit_returns_within_budget_and_still_lands() -> None:
         await release.wait()
         landed.append("expired")
 
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    await edit_card_within(
-        slow_edit(),
-        card_key="card-1",
-        budget_s=0.05,
-        failure_errors=(ValueError,),
-        failed_event="test.edit_failed",
-    )
-    assert loop.time() - started < 1.0, "the turn waits no longer than the budget"
+    with stopped_clock() as clock:
+        waiting = asyncio.create_task(
+            edit_card_within(
+                slow_edit(),
+                card_key="card-1",
+                budget_s=0.05,
+                failure_errors=(ValueError,),
+                failed_event="test.edit_failed",
+            )
+        )
+        await clock.advance(0.051)
+        assert waiting.done(), "the turn waits no longer than the budget"
     assert landed == [] and pending_card_edits() == 1
     release.set()
     for _ in range(20):
@@ -354,9 +420,10 @@ async def test_drain_card_edits_is_immediate_when_empty_and_leaves_hung_edit_run
         hung_edit(), card_key="hung-edit", failure_errors=(ValueError,), failed_event="test.failed"
     )
     await started.wait()
-    start = asyncio.get_running_loop().time()
-    assert await drain_card_edits(0.02) == 1
-    assert asyncio.get_running_loop().time() - start < 0.5
+    with stopped_clock() as clock:
+        draining = asyncio.create_task(drain_card_edits(0.02))
+        await clock.advance(0.021)
+        assert draining.done() and draining.result() == 1, "the drain stops at its timeout"
     assert pending_card_edits() == 1 and not task.cancelled()
     release.set()
     assert await drain_card_edits(1.0) == 0
