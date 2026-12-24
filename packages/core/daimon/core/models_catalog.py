@@ -212,10 +212,10 @@ def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[
 
 
 def _replaced(value: str) -> str:
-    """Replace a retired Gemini id in a bare or Gemini-qualified choice."""
-    provider, sep, model_id = value.rpartition(":")
-    if provider and provider != "gemini":
+    """Replace a retired hosted id; a self-hosted choice keeps the model it names."""
+    if value.partition(":")[0] == SELFHOSTED:
         return value
+    provider, sep, model_id = value.rpartition(":")
     return f"{provider}{sep}{RETIRED_MODELS.get(model_id, model_id)}"
 
 
