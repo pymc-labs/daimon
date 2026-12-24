@@ -17,9 +17,9 @@ _TABLES = ("discord_audience_state", "discord_channel_audience")
 _LATER = ("team_by_mark", "public_thread")
 
 
-def migration() -> ModuleType:
-    path = Path(__file__).parents[1] / "alembic/versions/0220_discord_audience_facts.py"
-    spec = importlib.util.spec_from_file_location("discord_audience_facts_migration", path)
+def migration(name: str = "0220_discord_audience_facts") -> ModuleType:
+    path = Path(__file__).parents[1] / f"alembic/versions/{name}.py"
+    spec = importlib.util.spec_from_file_location(f"migration_{name}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -36,10 +36,13 @@ async def test_audience_facts_migration_down_up_matches_the_models(
 ) -> None:
     connection = await db_session.connection()
     module = migration()
+    # It adds a column to workspace_members after this one, so it is cycled too.
+    later = migration("0295_connections")
 
     def cycle(sync: Connection) -> None:
         here = sync.scalar(text("SELECT current_schema()"))
         with Operations.context(MigrationContext.configure(sync)):
+            later.downgrade()
             module.downgrade()
             inspector = inspect(sync)
             assert not set(_TABLES) & set(inspector.get_table_names(schema=here))
@@ -47,6 +50,7 @@ async def test_audience_facts_migration_down_up_matches_the_models(
                 c["name"] for c in inspector.get_columns("workspace_members", schema=here)
             }
             module.upgrade()
+            later.upgrade()
             inspector = inspect(sync)
             for table in (*_TABLES, "workspace_members"):
                 columns = [c["name"] for c in inspector.get_columns(table, schema=here)]

@@ -15,9 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 _TABLES = ("workspace_members", "workspace_member_syncs")
 
 
-def migration() -> ModuleType:
-    path = Path(__file__).parents[1] / "alembic/versions/0156_workspace_members.py"
-    spec = importlib.util.spec_from_file_location("workspace_members_migration", path)
+def migration(name: str = "0156_workspace_members") -> ModuleType:
+    path = Path(__file__).parents[1] / f"alembic/versions/{name}.py"
+    spec = importlib.util.spec_from_file_location(f"migration_{name}", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -34,18 +34,22 @@ async def test_workspace_members_migration_down_up_matches_the_model(
 ) -> None:
     engine = db_session.bind.engine  # the session's schema, on a connection outside its transaction
     module = migration()
+    # It adds a column to workspace_members after this one, so it is cycled too.
+    later_one = migration("0295_connections")
 
     def cycle(sync: Connection) -> None:
         # The index is built concurrently, which needs alembic to own each transaction.
         context = MigrationContext.configure(sync, opts={"transaction_per_migration": True})
         with Operations.context(context):
             with context.begin_transaction(_per_migration=True):
+                later_one.downgrade()
                 module.downgrade()
             here = sync.scalar(text("SELECT current_schema()"))
             assert not set(_TABLES) & set(inspect(sync).get_table_names(schema=here))
             sync.commit()
             with context.begin_transaction(_per_migration=True):
                 module.upgrade()
+                later_one.upgrade()
             inspector = inspect(sync)
             for table in _TABLES:
                 columns = [c["name"] for c in inspector.get_columns(table, schema=here)]
