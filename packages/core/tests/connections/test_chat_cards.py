@@ -9,13 +9,13 @@ from datetime import datetime, timedelta
 from daimon.core import stores
 from daimon.core._models import ConnectionRequest, PlatformPrincipal
 from daimon.core.connections import chat_cards, inbox, requests
-from daimon.core.connections.model import ADMIN_ONLY, Decided, Done, Refused, Waiting
+from daimon.core.connections.model import ADMIN_ONLY, Actor, Decided, Done, Refused, Waiting
 from daimon.core.connections.presser import Presser
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connections import ConnectionToolRow, Level, ToolKind
+from daimon.core.stores.connections import Audience, ConnectionToolRow, Level, ToolKind
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -377,7 +377,12 @@ async def test_the_person_a_share_names_is_told_once_and_nobody_else(world: Worl
     )
     assert isinstance(added, Done) and added.connection is not None
     conn = added.connection.id
-    for audience, person in (("everyone", None), ("person", world.admin), ("person", world.member)):
+    each: tuple[tuple[Audience, Actor | None], ...] = (
+        ("everyone", None),
+        ("person", world.admin),
+        ("person", world.member),
+    )
+    for audience, person in each:
         shared = await requests.share(
             world.deps, world.admin, conn, audience=audience,
             person_id=person and person.person.account_id,

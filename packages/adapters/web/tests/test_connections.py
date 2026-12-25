@@ -468,7 +468,7 @@ class _Chat:
         return {"channel_id": "web", "parent_channel_id": "web", "origin_thread_id": self.thread}
 
     async def _page(self, row: CredentialRequestRow) -> dict[str, Any]:
-        [asker] = [who for who, p in self.people.items() if p.account_id == row.account_id]
+        asker: Who = next(who for who, p in self.people.items() if p.account_id == row.account_id)
         page = await self.clients[asker].get(f"{BASE}/asked/{row.idempotency_key}")
         assert page.status_code == 200, page.text
         return page.json()
