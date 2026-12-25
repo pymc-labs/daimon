@@ -5,5 +5,6 @@
   continue: its working files are gone."; before its first model call nothing is
   billed. If the files go while an approval waits, the card closes, the chat,
   the web page and agent chat say so, and the next message starts a fresh reply
-  in the same conversation. A press on a stale approval card says it is not
+  in the same conversation. A harness with no room for another conversation, or
+  one that cannot be reached, says to try again in a minute. A press on a stale approval card says it is not
   waiting, and the files stay.

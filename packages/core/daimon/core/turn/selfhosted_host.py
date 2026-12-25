@@ -543,6 +543,15 @@ async def prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTur
         return await _prepare_selfhosted(request)
     except UnsupportedCapability as error:
         raise AdmissionDenied(reason="backend_unsupported") from error
+    except ProviderError as error:
+        # The harness could not serve the thread's saved session: nothing was sent.
+        if not error.retryable:
+            raise
+        raise AdmissionDenied(
+            reason="backend_unsupported",
+            cause="provider_busy" if error.category == "rate_limited" else "preparation_busy",
+            provider=SELFHOSTED.provider,
+        ) from error
 
 
 async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTurn:

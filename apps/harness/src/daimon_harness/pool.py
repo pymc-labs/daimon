@@ -115,7 +115,7 @@ READY_TIMEOUT_S: Final = 5.0
 IDLE_CHECK_S: Final = 30.0
 SWEEP_S: Final = 3600.0
 RETAIN_S: Final = 86400.0
-RETRY_AFTER_S: Final = "30"
+RETRY_AFTER_S: Final = "3"  # a caller's few retries then answer its person in seconds
 PROXY: Final = f"http://127.0.0.1:{EGRESS_PORT}"
 REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization")
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
@@ -517,7 +517,7 @@ class Pool:
         key = conversation.key
         async with self.capacity:
             if len(self.running()) + len(self.starting) >= self.config.max_running:
-                await self.evict()
+                await self.evict(key)
             self.starting.add(key)
         try:
             for directory in self.directories(key):
@@ -581,9 +581,9 @@ class Pool:
         stuck."""
         return self.clock() > self.named(conversation).busy_until
 
-    async def evict(self) -> None:
-        """Remove the least recently used container that is idle or overdue, else refuse with
-        `pool_full`.
+    async def evict(self, key: str) -> None:
+        """Remove the least recently used container that is idle or overdue, else refuse `key`
+        with `pool_full`.
         The caller holds the capacity lock."""
         candidates = [c for c in self.running() if not c.in_flight]
         for victim in sorted(candidates, key=lambda c: c.last_seen):
@@ -595,6 +595,7 @@ class Pool:
                 if await self.state(victim) != "busy" or self.overdue(victim):
                     await self.drop(victim)
                     return
+        logger.warning("pool.start_refused key=%s error=pool_full", key)
         raise HTTPException(
             status_code=503, detail="pool_full", headers={"Retry-After": RETRY_AFTER_S}
         )

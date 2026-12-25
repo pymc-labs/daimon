@@ -1011,7 +1011,7 @@ async def test_a_background_pass_that_fails_is_retried_at_the_next(
 
 
 async def test_the_cap_evicts_the_least_recently_used_idle_container(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
     async with running(root, max_running=2) as setup:
@@ -1027,7 +1027,8 @@ async def test_the_cap_evicts_the_least_recently_used_idle_container(
             await until_state(setup, key(n), "busy")
         reply = await setup.client.get(events(4))
         assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
-        assert reply.headers["retry-after"] == "30"
+        assert reply.headers["retry-after"] == "3"
+        assert f"pool.start_refused key={key(4)} error=pool_full" in caplog.text
         assert set(setup.runtime.containers) == {key(2), key(3)}
         for n in (2, 3):
             await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
@@ -1055,7 +1056,7 @@ async def test_eviction_passes_over_a_conversation_locked_while_it_probes(
         try:
             async with asyncio.timeout(5), pool.capacity:
                 with pytest.raises(HTTPException) as refused:
-                    await pool.evict()
+                    await pool.evict(key(3))
         finally:
             later.lock.release()
         assert refused.value.detail == "pool_full"
