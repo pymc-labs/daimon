@@ -570,10 +570,12 @@ async def _copy_owned_agent(
                 ),
             ),
             "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name in kept) or None,
-            "tools": tuple(
-                tool for tool in spec.tools or () if tool.kind != "mcp_toolset" or tool.name in kept
-            )
-            or None,
+            # An emptied list stays a list: no list at all would allow every built-in tool.
+            "tools": None
+            if spec.tools is None
+            else tuple(
+                tool for tool in spec.tools if tool.kind != "mcp_toolset" or tool.name in kept
+            ),
         }
     )
     write_scope = owned_scope(tenant_id, None)
