@@ -179,6 +179,7 @@ def managed_agents(
     resources: frozenset[tuple[str, str]] = frozenset(),
     secrets: SecretResolver | None = None,
     records: None = None,
+    leaving: bool = False,
 ) -> AnthropicManagedAgents: ...
 @overload
 def managed_agents(
@@ -205,13 +206,16 @@ def managed_agents(
     resources: frozenset[tuple[str, str]] = frozenset(),
     secrets: SecretResolver | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    leaving: bool = False,
 ) -> AnthropicManagedAgents:
     """The one Managed Agents constructor for host code.
 
     With `records`, agent and environment ports serve Daimon-owned records from
     the database and refuse Anthropic only for calls that reach it; `client` may
     then be None (a keyless install). In a self-hosted operation records reach
-    Anthropic and sessions do not (`ModelGuardedManagedAgents`).
+    Anthropic and sessions do not (`ModelGuardedManagedAgents`), except `leaving`: the
+    session a conversation moves away from, whose text and files its new self-hosted one
+    takes over. Reading it sends no model anything.
     """
     authorization = ResourceAuthorization(scope, resources) if scope is not None else None
     if records is not None:
@@ -223,7 +227,7 @@ def managed_agents(
         )
     if client is None:
         raise AnthropicUnconfigured("No Anthropic key is configured on this Daimon install.")
-    if not anthropic_disabled():
+    if not anthropic_disabled() or (leaving and anthropic_configured(client)):
         return AnthropicManagedAgents(client, authorization=authorization, secrets=secrets)
     if not anthropic_configured(client):
         require_anthropic_allowed()
