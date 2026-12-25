@@ -31,6 +31,7 @@ from daimon.core.pricing import ProviderPrice, provider_price_on
 from daimon.core.selfhosted_models import (
     CatalogRefreshFailed,
     SelfhostedSideCalls,
+    SelfhostedTurnSetup,
     harness_transport,
     load_turn_setup,
 )
@@ -214,12 +215,31 @@ class DeepSeekWorker:
                     text = again or text
                 elif ended == "stopped":
                     outcome = "stopped"
-            wait_s = min(self.settle_s, 10) if order.stop.is_set() else self.settle_s
+            wait_s = min(self.settle_s, 5) if order.stop.is_set() else self.settle_s
             await session.settle(metered, wait_s)
+        except NotStarted:
+            raise
+        except BaseException:
+            # The ask is charged its whole limit; the workspace pays what the run is known to cost.
+            cost = metered.cost(order, "failed", session.id, time.monotonic() - started)
+            if cost.cost_usd:
+                await self._record(order, cost, ready, transport, price)
+            raise
         finally:
             # This also ends a run that nobody will read.
             await session.delete()
         cost = metered.cost(order, outcome, session.id, time.monotonic() - started)
+        await self._record(order, cost, ready, transport, price)
+        return Answer(outcome, text, cost)
+
+    async def _record(
+        self,
+        order: Order,
+        cost: RunCost,
+        ready: SelfhostedTurnSetup,
+        transport: DirectTransport,
+        price: ProviderPrice,
+    ) -> None:
         await record_auxiliary_usage(
             purpose="github_answer" if order.step == "answer" else "github_review",
             provider=_HARNESS,
@@ -230,7 +250,7 @@ class DeepSeekWorker:
             input_tokens=cost.input_tokens,
             output_tokens=cost.output_tokens,
             cache_read_input_tokens=cost.cached_tokens,
-            managed_session_id=session.id,
+            managed_session_id=cost.native_id,
             event_id=order.step,
             markup=self.settings.billing.markup,
             summed=True,
@@ -241,7 +261,6 @@ class DeepSeekWorker:
             ),
             reported_cost_usd=cost.cost_usd,
         )
-        return Answer(outcome, text, cost)
 
     async def _turn(
         self,
@@ -313,6 +332,8 @@ class _HarnessSession:
                 return
             except ProviderError as error:
                 late = time.monotonic() >= until or stop.is_set()
+                if late and error.category == "transient_network":
+                    raise  # an answer that got lost may have started it
                 if not error.retryable or late:
                     why = error.native_code or error.category
                     raise NotStarted(

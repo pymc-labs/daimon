@@ -167,6 +167,8 @@ async def test_a_turns_host_list_refuses_every_other_host(tmp_path: Path) -> Non
             "CONNECT pypi.org@evil.example:443 HTTP/1.1",
             "CONNECT evil.example:443 HTTP/1.1\r\nHost: pypi.org",
             "GET http://evil.example/pypi.org HTTP/1.1",
+            "GET http://pypi.org/ HTTP/1.1\r\nHost: evil.example",
+            "CONNECT pypi.org:80 HTTP/1.1",
             "GET / HTTP/1.1",
         ):
             assert await ask(refused) == NOT_ALLOWED, refused

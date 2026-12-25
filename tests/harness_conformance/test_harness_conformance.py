@@ -44,6 +44,7 @@ PI_LISTED = LISTED | {
     "steer",
     "web_search",
     "workers",
+    "zero_retention",
 }
 # How each loop names tools to the model. Codex exposes every harness tool as `harness_<name>`.
 MODEL_NAMES: dict[str, dict[str, Callable[..., str]]] = {
@@ -164,6 +165,7 @@ def pi_providers(style: str) -> tuple[FakeProvider, ...]:
     paid = FakeProvider(
         f"fake-{style}".replace("_", "-"),
         web_search_tool={"type": "fake_web_search"},
+        zero_retention={"provider": {"zdr": True}},
     )
     return (paid, FakeProvider(f"{paid.id}-free", price="free"))
 
@@ -180,6 +182,7 @@ def providers_file(path: Path, fake_url: str, style: str) -> None:
             "price": provider.price,
             "defaults": {"supports": ["effort"]},
             "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
+            "zero_retention": dict(provider.zero_retention) if provider.zero_retention else None,
         }
         for provider in pi_providers(style)
     ]

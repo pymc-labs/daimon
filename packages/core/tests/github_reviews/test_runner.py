@@ -514,6 +514,8 @@ async def test_a_worker_that_cannot_start_costs_nothing(
     await world.drain(world.runner(Model([], error=NotStarted("full", later=later))))
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == (state, 0), "it waits for room, or ends unpaid"
+    words = "starts by itself" if later else "Ask a Daimon admin"
+    assert words in world.github.comments[100], "and the comment says which"
 
 
 async def test_a_paid_review_is_posted_when_its_check_cannot_start(world: World) -> None:

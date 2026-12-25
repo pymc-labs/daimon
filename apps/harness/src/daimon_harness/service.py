@@ -1039,6 +1039,11 @@ class Supervisor:
             self.tasks[turn_id] = asyncio.create_task(self.run(resumed, credentials, waiting))
             return True
 
+    def egress_rule(self) -> Admits | None:
+        """What the running turn's tools may reach; None for no rule of its own."""
+        hosts = self.allowed_hosts
+        return None if hosts is None else partial(reaches, hosts=hosts)
+
     async def cancel_parked(self, turn_id: str) -> bool:
         """End an undecided parked turn interrupted; False when none waits."""
         async with self.submissions:
@@ -1625,12 +1630,10 @@ def create_app(
                 await supervisor.report_unsettled()
             egress_socket = os.environ.get("HARNESS_EGRESS_SOCKET")
 
-            def admits() -> Admits | None:
-                hosts = supervisor.allowed_hosts
-                return None if hosts is None else partial(reaches, hosts=hosts)
-
             forwarder = (
-                await forward_loopback(EGRESS_PORT, Path(egress_socket), admits=admits)
+                await forward_loopback(
+                    EGRESS_PORT, Path(egress_socket), admits=supervisor.egress_rule
+                )
                 if egress_socket
                 else None
             )

@@ -25,7 +25,15 @@ from mux.drivers.selfhosted.wire import (
 from ..fake_model_server import Shape, Usage, call_tool, say
 from ..fake_model_server.runner import serve_app
 from .cases_input import file_part, isolation, keys_file, search_tools
-from .cases_options import capabilities, effort, qualified_model, usage_cost, web_search
+from .cases_options import (
+    allowed_hosts,
+    capabilities,
+    effort,
+    qualified_model,
+    usage_cost,
+    web_search,
+    zero_retention,
+)
 from .cases_run import (
     billed_by_estimate,
     budget,
@@ -581,6 +589,8 @@ CASES: tuple[Case, ...] = (
     Case("usage_cost", usage_cost, needs=("providers",)),
     Case("effort", effort, needs=("providers", "effort")),
     Case("web_search", web_search, needs=("providers", "web_search")),
+    Case("zero_retention", zero_retention, needs=("providers", "zero_retention")),
+    Case("allowed_hosts", allowed_hosts, needs=("allowed_hosts",)),
     Case("file_part", file_part, needs=("file_parts",)),
     Case("keys_file", keys_file, needs=("keys_file",)),
     Case("isolation", isolation, needs=("keys_file", "file_parts")),

@@ -1582,7 +1582,7 @@ class GithubReviewsSettings(BaseModel):
         ),
     )
     max_running: int = Field(
-        default=3,
+        default=6,
         gt=0,
         description=(
             "Most GitHub reviews and questions running at once. Each review takes a container "

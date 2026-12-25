@@ -50,6 +50,7 @@ HOUSE_RULES: Final = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md")
 REVIEW_SHARE: Final = Decimal("0.75")
 """How much of an ask's limit the review may use; the second check gets what is left."""
 _RETRY_FOR: Final = timedelta(hours=1)
+_WAITING: Final = "Waiting for a free place to run. It starts by itself."
 _CHECK_MIN_USD: Final = Decimal("0.02")
 _DIFF_MAX, _FILES_MAX, _FILE_MAX = 400_000, 600_000, 120_000
 
@@ -216,15 +217,19 @@ class ReviewRunner:
                 and self.clock() - ask.created_at < _RETRY_FOR
                 and not (running and current.cost_usd)
             )
-            if again and not spending:
+            again = again and not spending
+            if again:
                 await store.put_back(db, ask.id, owner=self.owner)
-                return
-            if spending:
+            elif spending:
                 await store.charge_reserve(db, ask.id)
+        if again:
+            if isinstance(error, NotStarted):
+                await self._quietly(ask, self._say(ask, _WAITING))
+            return
         why = f"{type(error).__name__}: {error}" if error is not None else "cut off by a restart"
         await self._finish(ask, "failed", note=why)
         if running:
-            await self._quietly(ask, self._say(ask, _failed(ask)))
+            await self._quietly(ask, self._say(ask, _failed(ask, error)))
 
     async def _take(self, ask: GithubAskRow) -> None:
         client = self._client(ask)
@@ -589,6 +594,13 @@ def _standing(review: Review, earlier: list[Finding]) -> list[Mapping[str, objec
     return [finding.model_dump() for finding in (*still, *review.findings)]
 
 
-def _failed(ask: GithubAskRow) -> str:
+def _failed(ask: GithubAskRow, error: Exception | None = None) -> str:
     what = "review" if ask.kind == "review" else "answer"
+    if isinstance(error, NotStarted):
+        return (
+            f"No {what}: every place for one was taken for an hour. Ask again later."
+            if error.later
+            else f"No {what}: the model for it is not set up for this repository's workspace. "
+            "Ask a Daimon admin to set it up, then ask again."
+        )
     return f"The {what} failed on our side. Ask again to retry."

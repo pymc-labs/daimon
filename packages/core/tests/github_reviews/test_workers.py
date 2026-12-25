@@ -131,6 +131,10 @@ class Harness:
         default_factory=list[tuple[str, dict[str, JsonValue]]]
     )
     """What the journal gets only after the turn ended."""
+    sofar: list[tuple[str, dict[str, JsonValue]]] = field(
+        default_factory=list[tuple[str, dict[str, JsonValue]]]
+    )
+    """What each turn does at once."""
     requests: list[TurnRequest] = field(default_factory=list[TurnRequest])
     cancelled: list[str] = field(default_factory=list[str])
     deleted: list[str] = field(default_factory=list[str])
@@ -156,6 +160,7 @@ class Harness:
             if self.refusals:
                 return httpx.Response(self.refusals.pop(0), json={"detail": "pool_full"})
             self.requests.append(TurnRequest.model_validate_json(request.content))
+            self.add(self.sofar)
             if not self.running:
                 self.add(self.turns.pop(0))
             return httpx.Response(202, json={"accepted": True})
@@ -315,15 +320,18 @@ async def test_a_run_the_harness_refuses_did_not_start(
     assert await ledger(committing_sessionmaker) == [], "and nothing is charged"
 
 
-async def test_a_deepseek_run_nobody_reads_is_deleted(committing_sessionmaker: Sessions) -> None:
+async def test_a_deepseek_run_nobody_reads_is_deleted_and_paid(
+    committing_sessionmaker: Sessions,
+) -> None:
     given = await order(committing_sessionmaker)
     await harness_setup(committing_sessionmaker, given.tenant_id)
-    harness = Harness([], running=True)
+    harness = Harness([], running=True, sofar=[usage("r1", "0.001")])
     work = asyncio.create_task(harness.worker(committing_sessionmaker).run(given))
     await asyncio.sleep(0.05)
     work.cancel()
     await asyncio.wait({work}, timeout=5)
     assert work.cancelled() and harness.deleted, "it does not go on spending"
+    assert len(await ledger(committing_sessionmaker)) == 1, "what it spent reached the workspace"
 
 
 def run(status: str, **more: Any) -> dict[str, Any]:
