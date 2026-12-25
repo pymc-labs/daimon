@@ -147,7 +147,9 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
     """The card as posted: the exact call it approves, and Approve / Deny for its requester."""
     from daimon.core.confirmation import exact_json
     from daimon.core.posted_controls import CardButton, PostedCard
+    from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line
 
+    page = row.tool_name == "artifact_publish"
     args = canonical_args(row.reference.get("args", {}))
     title, note = row.reference.get("title"), row.reference.get("note")
     plain = row.platform == "web"  # its chat shows a card's words as they are
@@ -156,14 +158,27 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
     # A note that says all the call does stands alone: nothing it leaves out may take effect.
     shown = args if row.reference.get("values", True) else {}
     values = exact_json(shown)
+    facts = (
+        (
+            f"Page: {one_line(str(row.reference.get('page_name') or 'page'))}",
+            "Who can open it: "
+            + one_line(str(row.reference.get("page_audience") or "Anyone with the link")),
+        )
+        if page
+        else (
+            *((note,) if note else ()),
+            *((values if plain else json_block(values),) if shown or not note else ()),
+        )
+    )
     return PostedCard(
         kind="call",
         state="requested",
-        headline=title or f"🔧 {row.agent_name} wants to run {row.tool_name}",
-        facts=(
-            *((note,) if note else ()),
-            *((values if plain else json_block(values),) if shown or not note else ()),
+        headline=(
+            f"{DAIMON_TOOL_TITLES['artifact_publish']}?"
+            if page
+            else title or f"🔧 {row.agent_name} wants to run {row.tool_name}"
         ),
+        facts=facts,
         buttons=(
             CardButton(
                 label="Approve", style="primary", custom_id=card_custom_id(row.id, "approve")

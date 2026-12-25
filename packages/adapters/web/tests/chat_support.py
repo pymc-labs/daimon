@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.invites import issue_link
 from daimon.adapters.web.turns import WebTurns
@@ -35,13 +36,23 @@ from daimon.testing.builders import provision_workspace
 from daimon.testing.turn_router import AGENT_ID, ENV_ID
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, DEFAULT_ENV_NAME, ma_session
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .conftest import web_settings
 
 SESSION_ID = "sesn_web"
 STREAM = rf"/v1/sessions/{SESSION_ID}/events/stream"
 TURN_DEFAULT = DeploymentDefault(agent_name=DEFAULT_AGENT_NAME, environment_name=DEFAULT_ENV_NAME)
+
+
+@pytest.fixture(name="db_session_factory")
+def own_transactions(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> async_sessionmaker[AsyncSession]:
+    """For a module whose turns really end: the request, the turn and the outcome write that
+    outlives it each own a transaction, as they do in production. On one shared connection
+    that write waits 8 s for a row the test's open transaction holds."""
+    return async_sessionmaker(db_committing_engine, expire_on_commit=False)
 
 
 def test_settings() -> Settings:
@@ -202,6 +213,15 @@ async def signed_in(
             login_id=login.login_id,
         )
     return token
+
+
+async def turn_ended(turns: WebTurns, thread_id: str) -> None:
+    """The chat's turn is over, a moment after its last event: until then a press is told to
+    wait, faster than any person presses."""
+    stream = turns.streams.running(uuid.UUID(thread_id))
+    if stream is not None:
+        async for _ in stream.segment(stream.last_id):
+            pass
 
 
 def sse_frames(body: str) -> list[tuple[str, dict[str, Any]]]:

@@ -206,6 +206,19 @@ async def create_guest(
     )
 
 
+async def get_person_by_email(
+    session: AsyncSession, *, tenant_id: uuid.UUID, email: str
+) -> WebPersonRow | None:
+    """The workspace's person with this email (any case), the oldest if it has several."""
+    orm = await session.scalar(
+        select(WebPerson)
+        .where(WebPerson.tenant_id == tenant_id, func.lower(WebPerson.email) == email.lower())
+        .order_by(WebPerson.created_at, WebPerson.id)
+        .limit(1)
+    )
+    return None if orm is None else WebPersonRow.model_validate(orm)
+
+
 async def list_people(
     session: AsyncSession,
     *,

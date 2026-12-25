@@ -67,6 +67,8 @@ class WebTurnLifecycle(TurnLifecycle):
         self.raised: WebCard | None = None
         # The files the turn made, set before it finishes.
         self.files: tuple[WebOutputFile, ...] = ()
+        # What the reply could not send, each a line under its files (`notice`).
+        self.notices: tuple[str, ...] = ()
         # The pages the turn published, set before it finishes, for the reply's cards.
         self.artifacts: tuple[WebArtifactRef, ...] = ()
         # What the turn cost, with the markup, set before it finishes; None while unknown.
@@ -116,6 +118,17 @@ class WebTurnLifecycle(TurnLifecycle):
 
     async def on_terminal_failure(self, state: TurnState, err: Exception) -> None:
         self._state = state
+
+    async def notice(self, text: str) -> None:
+        """Show `text` under the reply's files. It is saved here, not when the reply ends:
+        the files it tells of may leave the listing before that."""
+        before = self.notices
+        self.notices = (*before, text)
+        try:
+            await self._save(self.reply_id, self._view, "running", self.raised, None, (), None)
+        except BaseException:
+            self.notices = before
+            raise
 
     async def raise_card(self, card: WebCard) -> None:
         """Show `card` now; the reply carries it unless it ends on a card of its own."""

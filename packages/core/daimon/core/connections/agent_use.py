@@ -829,6 +829,10 @@ async def room_at(
         return Room(page)
     if place.held is not None or not place.hide_personal:
         return room_of(place, None, None, {})
+    if place.entry == "routine":
+        # Its thread may be archived, which the stored facts leave out. The channel's readers
+        # include the thread's.
+        place = replace(place, thread_id=None)
     try:
         audience = None
         async with sessions() as session:

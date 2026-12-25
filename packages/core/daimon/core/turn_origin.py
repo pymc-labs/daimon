@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.features.tool_gate import connections_told
@@ -581,8 +581,9 @@ def render_turn_origin(
         rendered += (
             "\nIf handoff is present, continue requested_work. The person already knows the "
             "work moved: don't announce the hand-over or list what came across. Never claim "
-            "a running process, notebook kernel or shell survived — only files and the "
-            "conversation did. If a file listed in handoff.files is missing, say which. If "
+            "a running process, notebook kernel or shell survived. Use handoff and "
+            "session_state to say which files or conversation came across. If a file listed "
+            "in handoff.files is missing, say which. If "
             "session_state.state is replaced_after_loss, say what is missing before "
             "continuing; do not claim a "
             "complete restore. If it is replaced and session_state.lost is not empty, tell "
@@ -590,7 +591,46 @@ def render_turn_origin(
             "session_state.applied is live for this turn; anything else applies from the "
             "person's next message."
         )
+    if session_state is not None and "pending retry text" in session_state.lost:
+        rendered += (
+            " Earlier messages posted in this room that its readers can open now may be "
+            "included in this session. The old session's conversation, tool results, files, "
+            "pending retry text, hand-off summary and carried context were left behind."
+        )
     return rendered + "\n</turn_controls>"
+
+
+def with_session_loss(message: str, state: SessionState, lost: list[str]) -> str:
+    """Add a late hand-off loss to the controls already rendered for this turn."""
+    controls_start = "<turn_controls>\n"
+    guidance = (
+        "If session_state.lost includes hand-off summary, say the earlier details were "
+        "left out and ask the person for what you need to continue."
+    )
+    current: dict[str, object] = {}
+    tail = message
+    if message.startswith(controls_start):
+        encoded, separator, rest = message[len(controls_start) :].partition("\n")
+        if separator:
+            try:
+                parsed = json.loads(encoded)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                current = cast("dict[str, object]", parsed)
+                tail = rest
+    named = current.get("session_state")
+    already = cast("dict[str, list[str]]", named).get("lost", []) if named is not None else []
+    current["session_state"] = {
+        "state": state.state,
+        "applied": list(state.applied),
+        "lost": list(dict.fromkeys((*already, *state.lost, *lost))),
+    }
+    if current and tail != message:
+        if guidance not in tail:
+            tail = tail.replace("\n</turn_controls>", f"\n{guidance}\n</turn_controls>", 1)
+        return controls_start + json.dumps(current) + "\n" + tail
+    return controls_start + json.dumps(current) + f"\n{guidance}\n</turn_controls>\n" + message
 
 
 REDACTED_ORIGIN_ID = "[redacted]"

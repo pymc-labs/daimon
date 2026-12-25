@@ -13,7 +13,10 @@ from typing import Any
 import anthropic
 import structlog
 from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
+from daimon.core.audience_refusal import (
+    AUDIENCE_UNCONFIRMED,
+    room_stop_words,
+)
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget import ChannelBudgetError
 from daimon.core.continuity.handoff import HandoffRefusedInSetupThread
@@ -27,7 +30,7 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed, SessionAgentMismatch
-from daimon.core.turn.notices import provider_quota_copy, short_ref
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, provider_quota_copy, short_ref
 from mux.errors import ProviderError
 from ulid import ULID
 
@@ -83,9 +86,6 @@ _OUR_SIDE = (
     "Something went wrong on our side.",
     "Try again. If it keeps happening, tell an admin.",
 )
-#: A turn whose room became contained while it ran: the gate stopped its post, and nothing
-#: is wrong on our side. Short, with no Ref: there is nothing for support to find.
-AUDIENCE_STOPPED = "Answer stopped: people outside the team can see this room now."
 #: The room's facts were being read again and did not come back in time, so the gate held
 #: the answer back. The room may be fine; asking again a little later works.
 AUDIENCE_UNCONFIRMED_LINES = (
@@ -94,10 +94,10 @@ AUDIENCE_UNCONFIRMED_LINES = (
 )
 
 
-def _audience_stopped(exc: BaseException) -> bool:
+def _room_stop_words(exc: BaseException) -> str | None:
     if isinstance(exc, TurnError) and isinstance(exc.cause, Exception):
-        return _audience_stopped(exc.cause)
-    return isinstance(exc, AdmissionDenied) and exc.detail == AUDIENCE_CONTAINED
+        return _room_stop_words(exc.cause)
+    return room_stop_words(exc.detail) if isinstance(exc, AdmissionDenied) else None
 
 
 def _guidance(exc: BaseException) -> str | None:
@@ -147,6 +147,8 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
     """What happened and what to do, by cause. Never the exception's text."""
     if isinstance(exc, TurnError) and isinstance(exc.cause, Exception):
         return _cause_lines(exc.cause)
+    if isinstance(exc, AdmissionDenied) and exc.cause == "publishing_hold_unavailable":
+        return PUBLISHING_HOLD_LINES
     if isinstance(exc, (PolicyBusyError, FenceUnavailable)):
         return _DAIMON_BUSY
     if isinstance(exc, AudienceUnconfirmed) or (
@@ -215,9 +217,10 @@ def render_error(
             offer_button=offer_button,
         )
     lines = list(error_lines(exc))
-    if _audience_stopped(exc):
+    stopped = _room_stop_words(exc)
+    if stopped is not None:
         log.info("error.audience_stopped", rid=request_id)
-        return AUDIENCE_STOPPED
+        return stopped
     if request_id:
         log.warning(
             "error.rendered",

@@ -10,6 +10,7 @@ import asyncio
 import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import httpx
@@ -67,6 +68,7 @@ from daimon.core.provider_routine import (
     refusal_text,
     run_provider_routine,
 )
+from daimon.core.room_space import routine_space_binding
 from daimon.core.routine_delivery import (
     DirectPost,
     agent_delivered_itself,
@@ -585,6 +587,9 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         return
     assert subject.created_by_user_id is not None  # admission refuses an ownerless fire
     platform, account_id, fire_hold = verdict.platform, verdict.account_id, verdict.hold
+    space_binding = await routine_space_binding(
+        sm, subject, platform=platform, clock=lambda: datetime.now(UTC)
+    )
 
     # Admission gate: per-tenant balance — independent of Stripe config.
     if await blocked(sm, settings, subject, platform=platform, check="balance_depleted"):
@@ -607,7 +612,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         )
         return
     if verdict.native is not None:
-        await _fire_native(deps, subject, store, verdict)
+        await _fire_native(deps, subject, store, verdict, space_binding=space_binding)
         return
 
     # Bind routine context now; headless_runner calls the factory once
@@ -819,7 +824,9 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         )
         if output_sessions
         else None,
+        platform=platform,
         hold=fire_hold,
+        space_binding=space_binding,
     )
 
 
@@ -879,12 +886,17 @@ async def _record_run(
     state: TurnState | None,
     *,
     files: Callable[[str], Awaitable[str]] | None,
+    platform: str,
     hold: TurnHold | None,
+    space_binding: str | None,
 ) -> None:
     """Record a finished fire and queue its delivery, on every provider alike.
 
     `files` turns the text to post into the outbox payload with the fire's files. A problem
     the run reported changes nothing here: what it wrote still goes where it goes.
+
+    `space_binding` is the room's Space at the start. Unknown then, as while the bot
+    restarts, it is read once more here; a known one is never replaced.
     """
     problem = reported_problem(state)
     if subject.destination_kind is None:
@@ -901,12 +913,16 @@ async def _record_run(
         # A messaging tool can have posted the text while leaving generated
         # outputs behind. Deliver those without repeating the final reply.
         needs_delivery = needs_delivery or bool(payload)
+    if needs_delivery and space_binding is None:
+        space_binding = await routine_space_binding(
+            sm, subject, platform=platform, clock=lambda: datetime.now(UTC)
+        )
     await store.finish(
         FireResult(
             tail=run_text.record,
             payload=payload,
             # The hold this fire ran under travels with its result to delivery.
-            hold=delivery_hold_value(hold),
+            hold=delivery_hold_value(hold, space_binding=space_binding),
             delivery="pending" if needs_delivery else "skipped",
             note=None if needs_delivery else "agent_posted",
             problem=problem,
@@ -915,7 +931,12 @@ async def _record_run(
 
 
 async def _fire_native(
-    deps: FireDeps, subject: Subject, store: FireStore, admitted: Admitted
+    deps: FireDeps,
+    subject: Subject,
+    store: FireStore,
+    admitted: Admitted,
+    *,
+    space_binding: str | None,
 ) -> None:
     """Run a routine whose place is on OpenAI or Gemini as an unattended chat-path turn.
 
@@ -995,4 +1016,14 @@ async def _fire_native(
     async def files(text: str) -> str:
         return await stage_routine_files(sm, run.outputs, tenant_id=subject.tenant_id, text=text)
 
-    await _record_run(sm, subject, store, run.text, run.state, files=files, hold=hold)
+    await _record_run(
+        sm,
+        subject,
+        store,
+        run.text,
+        run.state,
+        files=files,
+        platform=platform,
+        hold=hold,
+        space_binding=space_binding,
+    )

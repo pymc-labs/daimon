@@ -530,7 +530,8 @@ def create_mcp_app(
                 else nullcontext()
             ):
                 await declared.refresh(effective_sessionmaker, effective_settings.mcp_identity)
-                await open_data_servers(runtime.connections)
+                if runtime.connections is not None:
+                    await open_data_servers(runtime.connections)
                 yield
         finally:
             mark_shutting_down()

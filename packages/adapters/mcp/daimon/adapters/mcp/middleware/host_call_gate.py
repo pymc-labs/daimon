@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.confirmed_call import PERSON_CALL_TOOLS, host_confirmed_call
 from daimon.core import host_calls
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
@@ -23,6 +23,7 @@ from daimon.core.security_audit import record_denial
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.stores.web_people import get_person_for_account
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import (
     CONNECTION_CARD_TOOLS,
@@ -30,10 +31,13 @@ from daimon.core.tool_safety import (
     DELETE_APPROVAL_TOOLS,
     OPERATOR_DENIAL_REASON,
     ToolCall,
+    ToolVerdict,
     confirmation_gated_tools,
     operator_denied_key,
     operator_refusal,
 )
+from daimon.core.turn.invocation import person_refusal
+from daimon.core.web_identity import linked_identity
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from fastmcp.tools import ToolResult
@@ -43,6 +47,7 @@ from mcp.types import TextContent
 if TYPE_CHECKING:
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
     from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.core.stores.domain import TurnOriginRow
 
 log = structlog.get_logger()
 
@@ -157,9 +162,16 @@ class HostCallGate:
         async with self._runtime.session_factory.begin() as session:
             await cards.finish(session, card_id=card_id, status=status, outcome=outcome)
 
-    def off_for(self, identity: AuthIdentity) -> bool:
-        """Whether the host call gate is off on this credential's platform."""
-        return not deployment_on(self._runtime.settings, "host_call_gate", identity.platform or "")
+    async def _presser(self, identity: AuthIdentity, origin: TurnOriginRow) -> str | None:
+        """Whose press a page's card takes. A member with no chat account presses in the web
+        app, as the id their own sign-in has there."""
+        if identity.platform_user_id is not None or origin.platform != "web":
+            return identity.platform_user_id
+        async with self._runtime.session_factory() as session:
+            person = await get_person_for_account(
+                session, tenant_id=identity.tenant_id, account_id=origin.account_id
+            )
+            return None if person is None else (await linked_identity(session, person))[1]
 
     def _off(self, name: str) -> ToolError:
         connections = name in CONNECTION_CARD_TOOLS
@@ -192,16 +204,12 @@ class HostCallGate:
         name, args = _call_of(context)
         settings = self._runtime.settings
         platform = identity.platform or ""
-        # With the gate off a gated tool is refused as before; a tool only a rule sent
-        # here still runs where its rule allows it.
-        off = self.off_for(identity)
-        if off and name in confirmation_gated_tools():
-            raise self._off(name)
         # A held turn gets here only with a held-allowlisted tool, as Claude's card asks.
+        # Only a page needs no chat account: most need no card, so nobody to press one.
         if (
             identity.chat_agent_id is None
             or identity.chat_session_id is None
-            or identity.platform_user_id is None
+            or (identity.platform_user_id is None and name != "artifact_publish")
         ):
             raise _refuse("no_claim")
         now = datetime.now(UTC)
@@ -214,8 +222,7 @@ class HostCallGate:
                 chat_session_id=identity.chat_session_id,
                 now=now,
             )
-        # A web app turn's record says `web`, and its press answers to that platform's switch.
-        origin = origin or await web_origin(self._runtime, identity)
+            origin = origin or await web_origin(self._runtime, identity, session=session)
         if (
             origin is None
             or derive_agent_uuid(
@@ -224,7 +231,12 @@ class HostCallGate:
             != identity.chat_agent_id
         ):
             raise _refuse("no_origin")
-        off = off or not deployment_on(settings, "host_call_gate", origin.platform)
+        # The switch of the place the turn runs in, where the card is pressed. With the gate
+        # off a gated tool is refused as before; a tool only a rule sent here still runs
+        # where its rule allows it.
+        off = not deployment_on(settings, "host_call_gate", origin.platform)
+        if off and name in confirmation_gated_tools():
+            raise self._off(name)
         fastmcp_ctx = context.fastmcp_context
         tool = None if fastmcp_ctx is None else await fastmcp_ctx.fastmcp.get_tool(name)
         if tool is None:
@@ -280,6 +292,31 @@ class HostCallGate:
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)
+        no_person = (
+            person_refusal(origin.human_invocation, helper=origin.helper_of is not None)
+            if name in PERSON_CALL_TOOLS
+            else None
+        )
+        page_decision = None
+        if name == "artifact_publish":
+            # Before the page is read, so such a turn learns nothing of a closed one.
+            if no_person is not None:
+                raise _refuse("no_person", no_person)
+            from daimon.adapters.mcp.tools.artifacts import hosted_page_publish_requires_approval
+
+            page_decision = await hosted_page_publish_requires_approval(
+                self._runtime, identity, origin, args
+            )
+            if page_decision.refusal is not None:
+                raise _refuse("page_permission", page_decision.refusal)
+            if page_decision.needs_card and verdict.outcome == "allow":
+                verdict = ToolVerdict(
+                    outcome="ask" if origin.attended else "deny",
+                    effect="write",
+                    reason="publish_needs_confirmation"
+                    if origin.attended
+                    else "unattended_publish",
+                )
         if verdict.outcome == "allow":
             return await run(context)
         if verdict.outcome != "ask":
@@ -287,6 +324,11 @@ class HostCallGate:
             raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
         if off:
             raise self._off(name)
+        if no_person is not None:
+            raise _refuse("no_person", no_person)
+        presser = await self._presser(identity, origin)
+        if presser is None:
+            raise _refuse("no_claim")
         if name in CONNECTION_CARD_TOOLS:
             asking = await live_asker(self._runtime, identity)
             if asking is None:
@@ -317,7 +359,7 @@ class HostCallGate:
                 tenant_id=identity.tenant_id,
                 origin_id=origin.id,
                 requester_account_id=origin.account_id,
-                requester_platform_user_id=identity.platform_user_id,
+                requester_platform_user_id=presser,
                 platform=origin.platform,
                 channel_id=origin.parent_channel_id,
                 thread_id=origin.thread_id,
@@ -333,6 +375,15 @@ class HostCallGate:
                     "title": title,
                     "note": note,
                     "values": values,
+                    **(
+                        {
+                            "page_name": page_decision.title,
+                            "page_audience": page_decision.audience,
+                            "page_readers": list(page_decision.readers),
+                        }
+                        if page_decision is not None
+                        else {}
+                    ),
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
                     host_calls.OWN_TURN: own,

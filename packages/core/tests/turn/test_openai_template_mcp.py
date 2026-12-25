@@ -771,6 +771,34 @@ async def test_consent_keeps_daimon_tools_and_drops_only_what_the_template_lacks
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("template", [{"model": "gpt-6-luna", "receiver": True}], indirect=True)
+async def test_a_held_openai_answer_keeps_caller_bound_tools(template):
+    from daimon.core.turn.runtime_manifest import capture_preparation_source, preview_source_drops
+    from daimon.core.turn_hold import TurnHold
+
+    request, *_ = template
+    assert request.admission.origin_channel_id is not None
+    settings = (request.deps.settings or bare_settings()).model_copy(
+        update={"features": {"host_call_gate": "on"}}
+    )
+    held = replace(
+        request,
+        admission=replace(
+            request.admission,
+            asks_before_publishing=True,
+            hold=TurnHold(request.platform, request.admission.origin_channel_id, client=False),
+        ),
+        deps=replace(request.deps, settings=settings),
+    )
+    source = await capture_preparation_source(held, fresh=True)
+    (represented,) = [item for item in source.representations if item.target.mcp_servers]
+    assert represented.carded_publish_tools
+    target = preview_source_drops(source, represented.target.model)
+    assert "tools" not in target.declared_drops
+    assert {server.name for server in target.mcp_servers} == {"daimon-mcp"}
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 @pytest.mark.parametrize("template", ["gpt-6-luna"], indirect=True)
 async def test_a_read_only_reply_its_caller_gave_no_origin_runs_under_an_attended_one(
     template, source_mcp, monkeypatch

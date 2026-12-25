@@ -112,10 +112,13 @@ def test_each_source_obligation_changes_the_required_drop_set(captured, obligati
         "asks_before_publishing",
     ],
 )
-def test_incomplete_read_only_projection_is_not_guessed_absent(captured, field):
+@pytest.mark.parametrize(
+    "provider,model", [("openai", "gpt-6-luna"), ("gemini", "gemini-3.8-flash")]
+)
+def test_incomplete_read_only_projection_is_not_guessed_absent(captured, field, provider, model):
     with pytest.raises(UnsupportedCapability) as refused:
         preview_source_drops(
-            captured.model_copy(update={field: None}), ModelRef(provider="openai", id="gpt-6-luna")
+            captured.model_copy(update={field: None}), ModelRef(provider=provider, id=model)
         )
     assert refused.value.missing == ("source_context",)
 
@@ -177,6 +180,52 @@ def test_dropping_execution_does_not_bypass_publishing_approval(captured):
             captured.model_copy(update={"asks_before_publishing": True}), target.model
         )
     assert "tools" in refused.value.missing
+
+
+@pytest.mark.parametrize(
+    "provider,model", [("openai", "gpt-6-luna"), ("gemini", "gemini-3.8-flash")]
+)
+@pytest.mark.parametrize(
+    "carded,credential,allowed,expected",
+    [
+        (True, "caller-bound", ["search_tools", "publish"], False),
+        (False, "caller-bound", ["search_tools", "publish"], True),
+        (True, None, ["search_tools", "publish"], True),
+        (True, "caller-bound", [], True),
+    ],
+)
+def test_held_answer_needs_a_carded_caller_bound_toolset(
+    captured, provider, model, carded, credential, allowed, expected
+):
+    target = preview_source_drops(captured, ModelRef(provider=provider, id=model))
+    target = target.model_copy(
+        update={
+            "mcp_servers": (
+                MCPConnection(
+                    name="daimon-mcp",
+                    url="https://mcp.invalid/mcp",
+                    credential_ref=credential,
+                    tool_policy={"allowed_tools": allowed},
+                ),
+            )
+        }
+    )
+    represented = SourceRepresentation(
+        source_pin=source_preservation_pin(captured),
+        target=target,
+        credential_refs=("caller-bound",),
+        carded_publish_tools=carded,
+    )
+    source = captured.model_copy(
+        update={
+            "representations": (represented,),
+            "asks_before_publishing": True,
+        }
+    )
+    missing = classify_source_obligations(
+        source, target, environment=None, asks_before_publishing=True
+    )
+    assert ("tools" in missing) is expected
 
 
 def test_instruction_changes_are_not_discharged_by_any_drops(captured):

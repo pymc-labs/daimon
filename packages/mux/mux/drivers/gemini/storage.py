@@ -74,6 +74,8 @@ class SessionRecord:
     pruned: bool = False
     # Workspace path -> "environment_id:sha256" of a private file `place_file` put there.
     placed: dict[str, str] = field(default_factory=dict[str, str])
+    # The last turn whose workspace files were listed after it ended.
+    listed_root: str | None = None
 
 
 @dataclass(frozen=True)

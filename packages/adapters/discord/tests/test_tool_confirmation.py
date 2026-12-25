@@ -34,7 +34,7 @@ from daimon.core.posted_controls.confirmation import (
     build_confirmation_card,
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, PagePublishDecision, ToolCall
 from daimon.testing.coordination import (
     MEMBERSHIP_APPROVAL_CASES,
     RETIREMENT_CASES,
@@ -97,6 +97,26 @@ def test_a_pending_card_shows_the_write_and_two_buttons() -> None:
     assert texts[-2] == "-# Only <@111> can approve or deny"
     assert texts[-1].startswith("-# Expires <t:")
     assert [b.label for b in _buttons(view)] == ["Approve", "Deny", "Details"]
+
+
+def test_a_page_card_says_once_who_can_open_the_page_and_stays_manual() -> None:
+    prompt = prompt_for_tool_call(
+        ToolCall(
+            tool_use_id="page",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name="artifact_publish",
+            input={"slug": "votes"},
+        ),
+        requester_platform_user_id="111",
+        now=datetime.now(UTC),
+        page_publish=PagePublishDecision(True, "Votes", "Ana, Ben and 5 more", True),
+    )
+    view = build_confirmation_view(
+        build_confirmation_card(prompt, state="pending", token="tok_abcdefgh"), prompt
+    )
+    said = "\n".join(_texts(view))
+    assert said.count("Page: Votes") == said.count("Who can open it: Ana, Ben and 5 more") == 1
+    assert prompt.lasting_public_link, "the staging test bot never answers it"
 
 
 @pytest.mark.parametrize(

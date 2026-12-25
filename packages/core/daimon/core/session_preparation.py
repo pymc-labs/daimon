@@ -68,6 +68,8 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
+    resolve_space_label,
+    space_binding_changed,
     tightens_shared_memory,
 )
 from daimon.core.session_fence_retry import retry_fences
@@ -162,7 +164,9 @@ CONTINUED = ContinuityOutcome()
 
 SeedCarryOver = Callable[[str], Awaitable[ContinuityOutcome]]
 """Carries a thread's earlier provider into the session just created, by its id."""
-FindCarryOver = Callable[[], Awaitable[SeedCarryOver | None]]
+FoundCarryOver = tuple[SeedCarryOver, str | None]
+"""The seed and the predecessor's recorded Space, carried together."""
+FindCarryOver = Callable[[str | None], Awaitable[FoundCarryOver | None]]
 """What a new session should carry over, found before it is created: once its row
 commits it is the thread's newest, and the earlier session is no longer found."""
 
@@ -485,6 +489,7 @@ async def _run_replacement(
     session_account_id: uuid.UUID,
     deadline: dt.datetime,
     now: dt.datetime,
+    space_binding: str | None = None,
     relay_replacement: bool = False,
 ) -> _Replaced | PreparationFailure:
     """Create the successor, carry the work into it, then retire the old row.
@@ -564,6 +569,7 @@ async def _run_replacement(
             transfer_file_id=None if replacement is None else replacement.transfer_file_id,
             transfer_kind=None if replacement is None else replacement.transfer_kind,
             fresh_start=fresh_start,
+            space_binding=space_binding,
         )
     except (anthropic_pkg.APIError, DaimonError) as error:
         async with deps.sessionmaker() as session, session.begin():
@@ -623,7 +629,14 @@ async def _run_replacement(
         **({"trigger": trigger} if trigger is not None else {}),
     )
     return _Replaced(
-        fresh=fresh, continuity=_replaced_outcome(reasons, replacement, row.ma_session_id)
+        fresh=fresh,
+        continuity=_replaced_outcome(
+            reasons,
+            replacement,
+            row.ma_session_id,
+            crossed_space=recorded is not None
+            and space_binding_changed(recorded.space_binding, space_binding),
+        ),
     )
 
 
@@ -631,6 +644,8 @@ def _replaced_outcome(
     reasons: tuple[ChangeReason, ...],
     replacement: PreparedReplacement | None,
     predecessor_session_id: str,
+    *,
+    crossed_space: bool = False,
 ) -> ContinuityOutcome:
     """Describe the switch, using what the transfer actually managed to carry.
 
@@ -639,12 +654,16 @@ def _replaced_outcome(
     """
     if replacement is None:
         return ContinuityOutcome(
-            state="replaced", applied=reasons, predecessor_session_id=predecessor_session_id
+            state="replaced",
+            applied=reasons,
+            predecessor_session_id=predecessor_session_id,
+            crossed_space=crossed_space,
         )
     return ContinuityOutcome(
         state="replaced",
         applied=reasons,
         predecessor_session_id=predecessor_session_id,
+        crossed_space=crossed_space,
         transfer_kind=replacement.transfer_kind,
         user_prefix=replacement.user_prefix,
         system_blocks=replacement.system_blocks,
@@ -714,6 +733,12 @@ async def prepare_session_for_turn(
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Queue before the advisory-lock transaction checks out a connection."""
 
+    from daimon.core.turn.prepare import room_space_for_turn
+
+    space_binding = await room_space_for_turn(
+        deps, admission, tenant_id=tenant_id, platform=platform, now=now
+    )
+
     prepare = partial(
         _prepare_session_for_turn_locked,
         deps,
@@ -730,6 +755,7 @@ async def prepare_session_for_turn(
         deadline=deadline,
         now=now,
         find_carry_over=find_carry_over,
+        space_binding=space_binding,
     )
     missing_sessions: set[str] = set()
     without_relay_vault: str | None = None
@@ -820,6 +846,7 @@ async def _prepare_session_for_turn_locked(
     deadline: dt.datetime | None = None,
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     find_carry_over: FindCarryOver | None = None,
+    space_binding: str | None = None,
     without_relay_vault: str | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
     """Find, refresh or replace this caller's session, then bind its recorder.
@@ -865,6 +892,13 @@ async def _prepare_session_for_turn_locked(
             continuity=continuity,
             session_model_id=model_id,
             snapshot=snapshot,
+            space_binding=(
+                space_binding
+                if space_binding is not None
+                else snapshot.space_binding
+                if snapshot is not None
+                else None
+            ),
         )
 
     async def from_fresh(
@@ -948,10 +982,13 @@ async def _prepare_session_for_turn_locked(
         )
 
         if row is None:
-            seed = (
-                await find_carry_over()
+            found = (
+                await find_carry_over(space_binding)
                 if find_carry_over is not None and not admission.relay_scoped
                 else None
+            )
+            inherited_space = (
+                found[1] if found is not None and space_binding is None else space_binding
             )
             fresh = await ops.create_fresh(
                 deps,
@@ -960,8 +997,9 @@ async def _prepare_session_for_turn_locked(
                 platform=platform,
                 thread_id=thread_id,
                 session_account_id=session_account_id,
+                space_binding=inherited_space,
             )
-            carried = await seed(fresh.ma_session_id) if seed is not None else None
+            carried = await found[0](fresh.ma_session_id) if found is not None else None
             return await from_fresh(fresh, carried or CONTINUED)
 
         fresh_start = row.fresh_start_requested_at is not None
@@ -1109,6 +1147,19 @@ async def _prepare_session_for_turn_locked(
             memory_hold=admission.hold,
             model_effort=admission.model_effort,
         )
+        observed_space = space_binding
+        space_binding = resolve_space_label(
+            recorded.space_binding if recorded is not None else None, space_binding
+        ).value
+        found = (
+            await find_carry_over(observed_space)
+            if fresh_start and not admission.relay_scoped and find_carry_over is not None
+            else None
+        )
+        if found is not None and observed_space is None and found[1] is not None:
+            # A newer provider is the predecessor here, ahead of the old Claude row.
+            space_binding = found[1]
+        desired = desired.model_copy(update={"space_binding": space_binding})
         if fresh_start:
             decision = ReplaceSession(reasons=())
         elif handed_over:
@@ -1219,6 +1270,7 @@ async def _prepare_session_for_turn_locked(
             and (
                 "agent_identity" in decision.reasons
                 or "budget_channel" in decision.reasons
+                or "space_binding" in decision.reasons
                 or tightening_memory
                 or leaving_memory
             )
@@ -1265,10 +1317,16 @@ async def _prepare_session_for_turn_locked(
             # relay agent takes none in: the old session ran held with `:relay`
             # in its hold key (`mcp_hold.hold_key`).
             relay_source = recorded is not None and (recorded.mcp_hold or "").endswith(":relay")
-            carry = not handed_over or (
-                not admission.relay_scoped
-                and not relay_source
-                and await _destination_may_carry(deps, admission, row)
+            carry = not (
+                recorded is not None
+                and space_binding_changed(recorded.space_binding, desired.space_binding)
+            ) and (
+                not handed_over
+                or (
+                    not admission.relay_scoped
+                    and not relay_source
+                    and await _destination_may_carry(deps, admission, row)
+                )
             )
             await lock_session_mutation(db, row.ma_session_id)
             observed = None
@@ -1302,11 +1360,6 @@ async def _prepare_session_for_turn_locked(
                     retry_after=moment + dt.timedelta(seconds=BUSY_RETRY_S),
                 )
             # A fresh start may be a move here from another provider: carry that over.
-            seed = (
-                await find_carry_over()
-                if fresh_start and not admission.relay_scoped and find_carry_over is not None
-                else None
-            )
             outcome = await _run_replacement(
                 deps,
                 admission,
@@ -1321,6 +1374,7 @@ async def _prepare_session_for_turn_locked(
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
                 transfer=None if tightening_memory or leaving_memory or not carry else transfer,
+                space_binding=space_binding,
                 tenant_id=tenant_id,
                 platform=platform,
                 thread_id=thread_id,
@@ -1330,10 +1384,20 @@ async def _prepare_session_for_turn_locked(
             )
             if isinstance(outcome, PreparationFailure):
                 return outcome
-            carried = await seed(outcome.fresh.ma_session_id) if seed is not None else None
+            if found is not None and outcome.continuity.crossed_space:
+                from daimon.core.stores.pending_carry_overs import delete_pending_carry_over
+
+                async with deps.sessionmaker.begin() as session:
+                    await delete_pending_carry_over(
+                        session, tenant_id=tenant_id, session_id=row.ma_session_id
+                    )
+            carried = await found[0](outcome.fresh.ma_session_id) if found is not None else None
             return await from_fresh(outcome.fresh, carried or outcome.continuity, recorded)
 
         assert recorded is not None, "an in-place path always has a recorded snapshot"
+        adopting_space = recorded.space_binding is None and desired.space_binding is not None
+        if adopting_space:
+            recorded = recorded.model_copy(update={"space_binding": desired.space_binding})
         applying: tuple[UpdateOp, ...] = decision.ops if isinstance(decision, UpdateInPlace) else ()
         if not any(isinstance(op, RemirrorVaultCredentials) for op in applying):
             # Every reused session has re-mirrored the caller's vault on every
@@ -1383,6 +1447,14 @@ async def _prepare_session_for_turn_locked(
             # The mirror can await Anthropic and MCP. The advisory lock has
             # finished its decision; do not keep a pooled connection checked
             # out for that network round trip on every compatible turn.
+            if adopting_space:
+                await record_snapshot(
+                    db,
+                    id=row.id,
+                    snapshot=recorded,
+                    identity_fingerprint=fingerprint_identity(recorded),
+                    mutable_fingerprint=fingerprint_mutable(recorded),
+                )
             await db.commit()
             try:
                 await run_ops()
@@ -1405,13 +1477,13 @@ async def _prepare_session_for_turn_locked(
                 or current_row.identity_fingerprint
                 != (
                     fingerprint_identity(recorded)
-                    if row.effective_config is None
+                    if row.effective_config is None or adopting_space
                     else row.identity_fingerprint
                 )
                 or current_row.mutable_fingerprint
                 != (
                     fingerprint_mutable(recorded)
-                    if row.effective_config is None
+                    if row.effective_config is None or adopting_space
                     else row.mutable_fingerprint
                 )
                 or current_row.fresh_start_requested_at != row.fresh_start_requested_at
@@ -1459,7 +1531,8 @@ async def _prepare_session_for_turn_locked(
                 id=row.id,
                 snapshot=result.snapshot,
                 identity_changed=(
-                    result.snapshot.repo_urls != recorded.repo_urls
+                    adopting_space
+                    or result.snapshot.repo_urls != recorded.repo_urls
                     or result.snapshot.token_repo_urls != recorded.token_repo_urls
                 ),
             )

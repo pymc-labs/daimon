@@ -40,6 +40,7 @@ from daimon.core.continuity.messages import (
     render_wake_target_changed,
 )
 from daimon.core.errors import DaimonError
+from daimon.core.session_compat import work_may_enter
 from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores.credential_requests import get_credential_request_by_idempotency_key
 from daimon.core.stores.domain import (
@@ -202,6 +203,19 @@ class ContinuationDecision(BaseModel):
     action: ContinuationAction
     message: str | None = None
     seed_user_message: str | None = None
+
+
+#: What the agent is asked instead of queued words that may not enter the room, and the
+#: loss its turn controls name.
+HANDOFF_WORK_LEFT_OUT: Final = (
+    "Ask the person what they wanted to continue; earlier details were left out."
+)
+HANDOFF_WORK_LOSS: Final = "earlier hand-off details"
+
+
+def handoff_work_may_cross(row: TaskContinuationRow, *, destination: str | None) -> bool:
+    """Whether queued hand-off words belong to the Space of the room they would enter."""
+    return row.reason != "task_handoff" or work_may_enter(row.source_space_binding, destination)
 
 
 #: A watch's wake: `watch_fired` reports in its bound thread; `watch_report` in the
@@ -593,11 +607,11 @@ async def decide_continuation(
     return ContinuationDecision(action="dispatch", seed_user_message=request.requested_work)
 
 
+def reason_attended(reason: ContinuationReason) -> bool:
+    """Whether a person can be there for a turn queued for `reason`."""
+    return reason not in ("timer", "watch_fired", "watch_report", "job_finished")
+
+
 def continuation_attended(row: TaskContinuationRow) -> bool:
     """Retain trusted initiation across handoffs; a wake never grants attendance."""
-    return row.attended and row.reason not in (
-        "timer",
-        "watch_fired",
-        "watch_report",
-        "job_finished",
-    )
+    return row.attended and reason_attended(row.reason)
