@@ -12,7 +12,6 @@ from typing import Any
 
 import anthropic
 import structlog
-from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.audience_refusal import (
     AUDIENCE_UNCONFIRMED,
     room_stop_words,
@@ -30,7 +29,7 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed, SessionAgentMismatch
-from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, provider_busy_copy, short_ref
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_service_copy, short_ref
 from mux.errors import ProviderError
 from ulid import ULID
 
@@ -69,10 +68,6 @@ NOT_SET_UP_NOTICE = (
 )
 SETUP_OUT_OF_DATE_NOTICE = (
     "This channel's setup is out of date.\n\nAsk an admin to check `/agent-setup`."
-)
-USAGE_LIMIT_LINES = (
-    "Daimon has reached its usage limit.",
-    "Ask the team running it to check the limit.",
 )
 
 # Daimon's own short-lived contention (an admin's settings write held the policy
@@ -154,10 +149,8 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         isinstance(exc, AdmissionDenied) and exc.detail == AUDIENCE_UNCONFIRMED
     ):
         return AUDIENCE_UNCONFIRMED_LINES
-    if spend_limit_error(exc) is not None:
-        return USAGE_LIMIT_LINES
-    if (busy := provider_busy_copy(exc)) is not None:
-        return busy
+    if (service := ai_service_copy(exc)) is not None:
+        return service
     if isinstance(exc, anthropic.APIStatusError):
         if 400 <= exc.status_code < 500:
             return _AI_REFUSED

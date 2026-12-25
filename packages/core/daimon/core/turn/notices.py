@@ -24,13 +24,14 @@ from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "USAGE_LIMIT_LINES",
+    "ai_service_copy",
     "RefusalNouns",
     "TerminationNotice",
     "admission_refusal_text",
     "fit_notice",
     "is_stuck_session",
     "lost_files_copy",
-    "provider_busy_copy",
     "render_termination_notice",
     "short_ref",
     "stale_approval_copy",
@@ -67,6 +68,12 @@ _CARRY = "@mention Daimon to carry on."
 # Names who can top up and where: `{billing}` is the platform's billing command, and
 # `{Who}` is "An admin", or for a sender from another organisation, who to ask instead.
 _TOP_UP = "{Who} can top up with {billing}."
+
+USAGE_LIMIT_LINES = (
+    "Daimon has reached its usage limit.",
+    "Ask the team running it to check the limit.",
+)
+"""The AI account's spending limit or credit is used up, on every platform."""
 
 _COPY: dict[TerminationReason, _Copy] = {
     TerminationReason.INTERRUPTED: _Copy(
@@ -588,6 +595,9 @@ def render_termination_notice(
         return None
     copy = _COPY.get(reason, _FALLBACK)
     failure = error or (state.error if state is not None else None)
+    if reason is TerminationReason.UPSTREAM and ai_service_copy(failure) is not None:
+        # An overload mid-reply keeps its reason (it is not a rate limit) but reads as busy.
+        copy = _COPY[TerminationReason.RATE_LIMITED]
     quota = provider_quota_copy(failure)
     if any(isinstance(cause, GitHubTokenMintUnavailable) for cause in _error_chain(failure)):
         copy = _Copy(
@@ -611,11 +621,8 @@ def render_termination_notice(
             "Daimon couldn't answer that without tools.",
             "Ask again, a little more directly.",
         )
-    elif spend_limit_error(failure) is not None:
-        copy = _Copy(
-            "Daimon has reached its usage limit.",
-            "Ask the team running it to check the limit.",
-        )
+    elif _usage_limit_reached(failure):
+        copy = _Copy(*USAGE_LIMIT_LINES)
     elif any(
         isinstance(cause, ProviderError) and cause.native_code == CLEANUP_EXHAUSTED
         for cause in _error_chain(failure)
@@ -658,11 +665,12 @@ def render_termination_notice(
                 )
             else:
                 title = f"The connections to {names} failed, so there's no reply."
-        # A quota's own words already say when to retry, or that waiting won't help.
+        # A quota's or a usage limit's own words already say when to retry, or that
+        # waiting won't help.
         if (
             reason is TerminationReason.RATE_LIMITED
             and state.rate_limit_until is not None
-            and quota is None
+            and copy is _COPY[TerminationReason.RATE_LIMITED]
         ):
             next_step = f"Try again after {_clock(state.rate_limit_until)}."
     return TerminationNotice(
@@ -731,13 +739,21 @@ def provider_quota_copy(error: BaseException | None) -> tuple[str, str] | None:
     return None
 
 
-def provider_busy_copy(error: BaseException | None) -> tuple[str, str] | None:
-    """Plain words for an AI service too busy to answer (`error`, or a `TurnError`'s cause),
-    else None: the words of a rate-limited answer, whichever app shows them and however
-    far the turn got."""
+def _usage_limit_reached(error: BaseException | None) -> bool:
+    """Whether the AI account's spending limit or credit is used up: no wait clears it."""
+    return spend_limit_error(error) is not None or any(
+        isinstance(cause, ProviderError) and cause.native_error_code == "insufficient_quota"
+        for cause in _error_chain(error)
+    )
+
+
+def ai_service_copy(error: BaseException | None) -> tuple[str, str] | None:
+    """Plain words for an AI service that is too busy to answer or out of its usage limit
+    (`error`, or a `TurnError`'s cause), else None: the same words whichever app shows them
+    and however far the turn got."""
+    if _usage_limit_reached(error):
+        return USAGE_LIMIT_LINES
     cause = error.cause if isinstance(error, TurnError) else error
-    if spend_limit_error(cause) is not None:
-        return None  # A spending limit does not clear with a wait.
     if isinstance(cause, ProviderError):
         if (quota := provider_quota_copy(cause)) is not None:
             return quota  # A model the plan gives no quota names that, not "busy".

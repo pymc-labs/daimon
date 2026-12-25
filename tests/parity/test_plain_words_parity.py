@@ -26,6 +26,7 @@ from daimon.core.errors import TurnError
 from daimon.core.turn import TerminationReason, render_termination_notice
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
+from daimon.core.turn.state import TurnState
 from mux.contracts.errors import ProviderErrorCategory
 from mux.errors import ProviderError
 
@@ -96,28 +97,60 @@ def _anthropic_error(status: int) -> anthropic.APIStatusError:
     )
 
 
+def _spent_anthropic_limit() -> anthropic.APIStatusError:
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/sessions")
+    body = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "You have reached your specified API usage limits. Try next month.",
+        },
+    }
+    return anthropic.APIStatusError(
+        "limit", response=httpx.Response(400, json=body, request=request), body=body
+    )
+
+
+_BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
+_LIMIT = ("Daimon has reached its usage limit.", "Ask the team running it to check the limit.")
+
+
 @pytest.mark.parametrize(
-    "busy",
+    ("refusal", "lines"),
     [
-        ProviderError("rate_limited", retryable=True),
-        ProviderError("overloaded", retryable=True),
-        _anthropic_error(429),
-        _anthropic_error(529),
+        (ProviderError("rate_limited", retryable=True), _BUSY),
+        (ProviderError("overloaded", retryable=True), _BUSY),
+        (_anthropic_error(429), _BUSY),
+        (_anthropic_error(529), _BUSY),
+        (
+            ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
+            _LIMIT,
+        ),
+        (_spent_anthropic_limit(), _LIMIT),
     ],
-    ids=["rate limited", "overloaded", "Claude 429", "Claude 529"],
+    ids=["rate limited", "overloaded", "Claude 429", "Claude 529", "no credit", "Claude limit"],
 )
-@pytest.mark.parametrize("wrapped", [False, True], ids=["preparing", "answering"])
-def test_a_busy_ai_service_reads_as_a_rate_limited_answer_everywhere(
-    busy: Exception, wrapped: bool
+def test_a_busy_or_spent_ai_service_reads_the_same_everywhere(
+    refusal: Exception, lines: tuple[str, str]
 ) -> None:
-    error = TurnError(kind="upstream", cause=busy) if wrapped else busy
-    limited = render_termination_notice(TerminationReason.RATE_LIMITED)
-    assert limited is not None
-    lines = (limited.title, limited.next_step)
+    """Before the reply each app words the error itself; during it the chat apps show the
+    turn's termination notice and the web chat words the turn's error."""
+    text = "\n\n".join(lines)
+    assert discord_error_lines(refusal) == lines
+    assert slack_error_text(refusal, request_id="") == text
+    assert teams_failure_notice(refusal) == text
+    web = web_failed(refusal)
+    assert (web.title, web.help) == lines
+
+    error = TurnError(kind="upstream", cause=refusal)
+    for reason in (TerminationReason.UPSTREAM, TerminationReason.RATE_LIMITED):
+        for in_dm in (False, True):
+            notice = render_termination_notice(
+                reason, state=TurnState(error=error, termination=reason), error=error, in_dm=in_dm
+            )
+            assert notice is not None
+            assert (notice.reason, notice.title, notice.next_step) == (reason, *lines)
     web = web_failed(error)
-    assert discord_error_lines(error) == lines
-    assert slack_error_text(error, request_id="") == "\n\n".join(lines)
-    assert teams_failure_notice(error) == "\n\n".join(lines)
     assert (web.title, web.help) == lines
 
 

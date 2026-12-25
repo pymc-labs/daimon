@@ -177,12 +177,19 @@ async def test_malformed_reply_and_network_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sse_error_is_owned_and_redacted() -> None:
+@pytest.mark.parametrize(
+    ("code", "category", "kept"),
+    [
+        ("rate_limit_exceeded", "rate_limited", None),
+        ("insufficient_quota", "upstream", "insufficient_quota"),
+    ],
+)
+async def test_sse_error_is_owned_and_redacted(code: str, category: str, kept: str | None) -> None:
     wire = {
         "type": "error",
         "event_id": "error",
         "session_id": "s",
-        "error": {"type": "server_error", "code": "rate_limit_exceeded", "message": "sensitive"},
+        "error": {"type": "server_error", "code": code, "message": "sensitive"},
     }
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -202,7 +209,7 @@ async def test_sse_error_is_owned_and_redacted() -> None:
         source = await SDKTransport(sdk).open_stream("/agents/sessions/s/events")
         with pytest.raises(ProviderError) as exc:
             [item async for item in source]
-        assert exc.value.category == "rate_limited"
+        assert (exc.value.category, exc.value.native_error_code) == (category, kept)
         assert "sensitive" not in str(exc.value) and exc.value.__cause__ is None
 
 

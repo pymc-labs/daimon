@@ -227,7 +227,7 @@ from microsoft_teams.api import (
 )
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import ExecuteAction
-from mux.errors import ProviderError, ScopeViolation
+from mux.errors import MuxError, ProviderError, ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
@@ -254,10 +254,10 @@ def failure_notice(exc: BaseException) -> str:
     from daimon.core.errors import TurnError
     from daimon.core.session_fence_retry import FenceUnavailable
     from daimon.core.stores.access_policy import PolicyBusyError
-    from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, provider_busy_copy
+    from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_service_copy
 
-    if (busy := provider_busy_copy(exc)) is not None:
-        return "\n\n".join(busy)
+    if (service := ai_service_copy(exc)) is not None:
+        return "\n\n".join(service)
     cause = exc.cause if isinstance(exc, TurnError) else exc
     if isinstance(cause, AdmissionDenied) and cause.cause == "publishing_hold_unavailable":
         return "\n\n".join(PUBLISHING_HOLD_LINES)
@@ -279,7 +279,7 @@ class _CancelEntry(NamedTuple):
 
 
 # Everything a turn can raise that is not a bug in this adapter.
-_TURN_ERRORS = (DaimonError, anthropic.APIError, SQLAlchemyError, *TEAMS_SEND_ERRORS)
+_TURN_ERRORS = (DaimonError, MuxError, anthropic.APIError, SQLAlchemyError, *TEAMS_SEND_ERRORS)
 _DB_ERRORS = (SQLAlchemyError, OSError)
 _BIND_REFUSALS = (SessionPreparationFailed, SessionBusyError, SessionAgentMismatch)
 TEAMS_REFUSAL_NOUNS = RefusalNouns.for_platform("teams")
@@ -1696,7 +1696,7 @@ class TeamsApp:
             )
             capture_exception_with_scope(exc)
             with contextlib.suppress(*TEAMS_SEND_ERRORS):
-                await self._say(inbound, _FAILED)
+                await self._say(inbound, failure_notice(exc))
 
     async def _run_turn(
         self,

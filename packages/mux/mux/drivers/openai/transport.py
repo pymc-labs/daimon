@@ -64,6 +64,9 @@ class Transport(Protocol):
 SKILL_ARCHIVE_BUSY = "skill_archive_concurrency_limit_exceeded"
 """A skill upload refused, not taken, while OpenAI checks as many archives as it does at once."""
 
+NO_CREDIT = "insufficient_quota"
+"""The key's prepaid credit or billing limit is spent; waiting does not bring it back."""
+
 NATIVE_ERROR_CATEGORIES: dict[str, ProviderErrorCategory] = {
     "authentication_error": "auth",
     "permission_denied": "permission",
@@ -185,7 +188,10 @@ def provider_error(error: APIError | httpx.HTTPError) -> ProviderError:
     if not isinstance(error, APIStatusError):
         category = error_category(error.code or error.type)
         return ProviderError(
-            category, retryable=category in ("rate_limited", "overloaded", "transient_network")
+            category,
+            retryable=category in ("rate_limited", "overloaded", "transient_network"),
+            # The one code people are told about; any other stays out of the error.
+            native_error_code=NO_CREDIT if error.code == NO_CREDIT else None,
         )
     status = error.status_code
     categories: dict[int, ProviderErrorCategory] = {
@@ -208,7 +214,7 @@ def provider_error(error: APIError | httpx.HTTPError) -> ProviderError:
         category = error_category(code)
     # A spent billing quota never refills, so it names no wait; a busy archive check is
     # over in seconds, so it names only a wait OpenAI asked for.
-    waits = status == 429 and code != "insufficient_quota" and not (archive_busy and asked is None)
+    waits = status == 429 and code != NO_CREDIT and not (archive_busy and asked is None)
     return ProviderError(
         category,
         retryable=status in (408, 429) or status >= 500,

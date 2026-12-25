@@ -331,7 +331,8 @@ when it fails before one is known. `provider` is its first part (`gemini`),
 the label for a per-provider count or alert. It is not logged for completed
 turns, stops the user asked for, model refusals, admission refusals such as
 an empty balance, or missing setup. Its reason is `rate_limited` when the
-provider was rate limited or overloaded, also before the reply began.
+provider was rate limited, or overloaded before the reply began. An overload
+during a reply is `upstream`.
 
 Lines logged while a chat or routine turn's reply runs also carry `backend`,
 `profile` and `model`.

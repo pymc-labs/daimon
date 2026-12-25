@@ -13,8 +13,8 @@ from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_lines,
+    ai_service_copy,
     lost_files_copy,
-    provider_busy_copy,
     provider_name,
     stale_approval_copy,
 )
@@ -146,7 +146,7 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
 
 
 def failed(error: BaseException | None = None) -> WebRefusalCard:
-    known = lost_files_copy(error) or stale_approval_copy(error) or provider_busy_copy(error)
+    known = lost_files_copy(error) or stale_approval_copy(error) or ai_service_copy(error)
     if known is not None:
         return _refusal(known[0], _NO_ANSWER, known[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")

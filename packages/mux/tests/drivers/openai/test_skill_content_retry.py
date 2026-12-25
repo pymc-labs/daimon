@@ -236,6 +236,16 @@ async def test_a_busy_upload_waits_as_long_as_asked_or_not_at_all(monkeypatch, r
 
 
 @pytest.mark.parametrize(
+    ("retry_after", "waits"),
+    [("8", [8.0]), ("5", [5.0, 5.0, 5.0]), ("1", [1.0, 1.0, 2.0, 4.0, 7.5])],
+)
+async def test_the_waits_asked_for_never_add_up_past_the_backoff(monkeypatch, retry_after, waits):
+    busy = _refused(429, ARCHIVE_BUSY, {"retry-after": retry_after})
+    error, _, waited = await _upload(monkeypatch, [busy] * 20)
+    assert error is not None and waited == waits and sum(waited) <= 15.5
+
+
+@pytest.mark.parametrize(
     ("status", "code"),
     [
         (400, "invalid_request"),

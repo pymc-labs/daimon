@@ -53,17 +53,22 @@ either way.
 async def _retry[T](call: Callable[[], Awaitable[T]], passes: Callable[[ProviderError], bool]) -> T:
     """Repeat `call` on the backoff while it fails with an error that `passes`.
 
-    Any other exception, one that survives every delay, and one that asks for a longer
-    wait than the longest delay propagate unchanged. The caller's deadline cancels a wait.
+    A wait the provider asks for replaces a shorter delay, but all waits together stay
+    within the backoff's sum: one that asks for more than is left propagates unchanged, as
+    do any other exception and one that survives every delay. The caller's deadline cancels
+    a wait.
     """
+    left = sum(_RETRY_DELAYS_S)
     for delay in _RETRY_DELAYS_S:
         try:
             return await call()
         except ProviderError as error:
             asked = error.retry_after_s or 0.0
-            if not passes(error) or asked > max(_RETRY_DELAYS_S):
+            if not passes(error) or asked > left:
                 raise
-            await asyncio.sleep(max(delay, asked))
+            wait = min(max(delay, asked), left)
+            left -= wait
+            await asyncio.sleep(wait)
     return await call()
 
 

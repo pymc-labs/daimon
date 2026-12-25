@@ -49,10 +49,12 @@ from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .conftest import shown_text
 from .harness import register_conversations_info
 
 _get_or_create_platform_principal = partial(
@@ -759,6 +761,51 @@ async def test_continuation_runs_with_the_requesters_organisation_from_users_inf
         Role.ADMIN if org is RequesterOrg.HOST and requester.is_admin else Role.USER
     )
     assert kwargs["channel_shared"] is True
+
+
+async def test_a_follow_up_the_ai_service_refuses_is_told_once_and_settled(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+) -> None:
+    """A follow-up binds before it has a card, so its notice is a post in the thread."""
+    tenant_id, account_id, key = await _seed_pending_row(
+        db_session,
+        db_session_factory,
+        workspace_id="T_CONT_ENTRY",
+        requested_work="pick up the report",
+    )
+    app = _make_app(db_session_factory, tenant_id_str=str(tenant_id))
+    busy = ProviderError("overloaded", retryable=True)
+
+    with (
+        patch("daimon.adapters.slack.app.resolve_requester", AsyncMock(return_value=_requester())),
+        patch("daimon.core.turn.admission.resolve_agent", AsyncMock(return_value=_AGENT_ID)),
+        patch("daimon.core.turn.admission.resolve_environment", AsyncMock(return_value=_ENV_ID)),
+        patch("daimon.core.spend_gate.is_over_balance", AsyncMock(return_value=False)),
+        patch("daimon.adapters.slack.app.bind_session", AsyncMock(side_effect=busy)),
+    ):
+        await app.dispatch_continuations_in_thread(
+            web_client=fake_slack_web_client.client,
+            tenant_id=tenant_id,
+            channel=_CHANNEL,
+            thread_id=_THREAD_ID,
+            account_id=account_id,
+            team_id="T_CONT_ENTRY",
+        )
+
+    async with db_session_factory() as session:
+        row = await get_continuation(session, idempotency_key=key)
+    assert row is not None
+    assert (row.status, row.skip_reason) == ("skipped", "dispatch_failed")
+    [notice] = [
+        request.kwargs["json"]
+        for (_, url), requests in fake_slack_web_client.mock.requests.items()
+        if url.path == "/api/chat.postMessage"
+        for request in requests
+    ]
+    assert notice["thread_ts"] == _THREAD_ID
+    assert shown_text(notice).startswith("Daimon's AI service is busy.\n\nTry again in a minute.")
 
 
 async def test_a_failed_requester_lookup_settles_the_queued_follow_up_as_admission_denied(

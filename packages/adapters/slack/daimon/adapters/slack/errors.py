@@ -10,18 +10,20 @@ not import each other.
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass, field
 from typing import Any, cast
 
+import aiohttp
 import anthropic
 import structlog
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.blockkit import ERROR_COLOR
-from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget import ChannelBudgetError
 from daimon.core.continuity.handoff import HandoffRefusedInSetupThread
 from daimon.core.cron import InvalidScheduleError
-from daimon.core.errors import AgentNameCollision, TurnError, UserFacingError
+from daimon.core.errors import AgentNameCollision, DaimonError, TurnError, UserFacingError
+from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.notebooks.publish import NotebookRateLimitError
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.slack_mrkdwn import escape_mrkdwn
@@ -29,17 +31,43 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, SessionAgentMismatch
-from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, provider_busy_copy, short_ref
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_service_copy, short_ref
+from mux.errors import MuxError
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
+from sqlalchemy.exc import SQLAlchemyError
 from ulid import ULID
 
 log = structlog.get_logger(__name__)
 
 
+TURN_ERRORS: tuple[type[Exception], ...] = (
+    DaimonError,
+    MAResolverMissError,
+    MuxError,
+    anthropic.APIError,
+    SlackApiError,
+    InvalidToken,
+    SQLAlchemyError,
+    aiohttp.ClientError,
+    TimeoutError,
+)
+"""Every failure a turn may raise that its person is told about, wherever it was started:
+a mention, a queued mention or a direct message."""
+
+
 def generate_request_id() -> str:
     """Generate a ULID for request tracing."""
     return str(ULID())
+
+
+@dataclass
+class TurnFailure:
+    """One turn's failure notice: the id behind its `Ref`, and whether the turn's own status
+    card already shows it, so whoever started the turn does not post it again."""
+
+    request_id: str = field(default_factory=generate_request_id)
+    shown: bool = False
 
 
 def bound_request_id() -> str:
@@ -82,10 +110,6 @@ def setup_out_of_date_notice(*, foreign: bool = False) -> str:
     return _SETUP_OUT_OF_DATE_FOREIGN if foreign else SETUP_OUT_OF_DATE_NOTICE
 
 
-_USAGE_LIMIT = (
-    "Daimon has reached its usage limit.",
-    "Ask the team running it to check the limit.",
-)
 # Daimon's own short-lived contention (an admin's settings write held the policy
 # fence past the wait): nothing is wrong, and the same message works in a moment.
 _DAIMON_BUSY = ("Daimon is busy right now.", "Try again in a moment.")
@@ -152,10 +176,8 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         return PUBLISHING_HOLD_LINES
     if isinstance(exc, (PolicyBusyError, FenceUnavailable)):
         return _DAIMON_BUSY
-    if spend_limit_error(exc) is not None:
-        return _USAGE_LIMIT
-    if (busy := provider_busy_copy(exc)) is not None:
-        return busy
+    if (service := ai_service_copy(exc)) is not None:
+        return service
     if isinstance(exc, anthropic.APIStatusError):
         if 400 <= exc.status_code < 500:
             return _AI_REFUSED

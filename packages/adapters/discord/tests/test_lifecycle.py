@@ -3262,11 +3262,14 @@ async def test_setup_notice_replaces_a_deleted_initial_card():
 
 
 @pytest.mark.parametrize(
-    ("status", "cause"),
-    [(503, "Daimon couldn't reach its AI service."), (529, "Daimon's AI service is busy.")],
+    ("status", "title", "next_step"),
+    [
+        (503, "Daimon's AI service failed on this reply.", "@mention Daimon to try again."),
+        (529, "Daimon's AI service is busy.", "Try again in a minute."),
+    ],
 )
 async def test_terminal_overload_is_plain_and_allows_for_later_file_delivery(
-    status: int, cause: str
+    status: int, title: str, next_step: str
 ) -> None:
     lc, _, edits = _make_lifecycle()
     await lc.on_render(TurnState())
@@ -3282,8 +3285,8 @@ async def test_terminal_overload_is_plain_and_allows_for_later_file_delivery(
     )
     card = _card(edits[-1][1])
     text = card.content
-    assert card.title == "Daimon's AI service failed on this reply."
-    assert card.description.startswith("@mention Daimon to try again.")
+    assert card.title == title
+    assert card.description.startswith(next_step)
     assert "req_private" not in text
     assert "Ref " in text
     assert "tool calls" not in text

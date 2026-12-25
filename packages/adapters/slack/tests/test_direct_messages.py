@@ -28,6 +28,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
 from daimon.testing.stopped_clock import stopped_clock
 from mux.contracts.ids import Page
+from mux.errors import ProviderError
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -356,6 +357,33 @@ async def test_a_failed_dm_turn_never_shows_the_provider_text(
     )
     for private in ("sk-ant", "access_token", "api.internal.example"):
         assert private not in text, private
+
+
+@pytest.mark.parametrize(
+    ("error", "words"),
+    [
+        (
+            ProviderError("overloaded", retryable=True),
+            "Daimon's AI service is busy.\n\nTry again in a minute.",
+        ),
+        (
+            ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
+            "Daimon has reached its usage limit.\n\nAsk the team running it to check the limit.",
+        ),
+    ],
+    ids=["busy", "no credit"],
+)
+async def test_a_dm_the_ai_service_refuses_is_told_why(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    error: ProviderError,
+    words: str,
+) -> None:
+    runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 0)
+    reply.side_effect = error
+    await dm_module.handle_direct_message(runtime, _dm("hello", "3.1"), team_id=_TEAM)
+    [notice] = _notices(client)
+    assert notice.startswith(words)
 
 
 async def _burst_setup(

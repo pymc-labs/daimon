@@ -759,6 +759,11 @@ class SlackTurnLifecycle(OutputGate):
             f"{_STOPPED_TITLE} {_STOPPED_NEXT_STEP}",
         )
 
+    @property
+    def ended(self) -> bool:
+        """Whether this turn's card was given its last words, so nothing may replace them."""
+        return self._terminal or self.final_ts is not None
+
     async def end_unstarted(self, *, stopped: bool, text: str = QUEUE_TIMED_OUT_TEXT) -> None:
         """End a card whose turn never started: Stop while it waited for a slot
         (the stopped turn's words), or `text` (the ordinary error after the
