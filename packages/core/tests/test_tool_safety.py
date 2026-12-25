@@ -509,14 +509,19 @@ def test_page_publish_card_depends_on_who_can_open_it(access, current, people, n
     assert page_publish_needs_card(access=access, current_access=current, people=people) is needs
 
 
-@pytest.mark.parametrize("access,people,expected", [
-    ("public", None, "ask"),
-    ("people", ["reader@example.com"], "ask"),
-    ("workspace", None, "allow"),
-])
+@pytest.mark.parametrize(
+    "access,people,expected",
+    [
+        ("public", None, "ask"),
+        ("people", ["reader@example.com"], "ask"),
+        ("workspace", None, "allow"),
+    ],
+)
 def test_page_publish_decider_cards_only_open_access(access, people, expected):
     call = ToolCall(
-        tool_use_id="page", server_name=DAIMON_SERVER_NAME, tool_name="artifact_publish",
+        tool_use_id="page",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="artifact_publish",
         input={"access": access, "people": people},
     )
     result = decide_tool_call(
