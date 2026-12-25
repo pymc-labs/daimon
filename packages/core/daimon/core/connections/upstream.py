@@ -11,7 +11,7 @@ it again, except that a connection of another workspace is never dialled.
 | none | the connection's, public https, pinned | none |
 | key | the connection's, public https, pinned | the connection's key |
 | person | the connection's, public https, pinned | this person's own token for this connection |
-| signed | the declaration's | a token signed for this person, fresh per request |
+| signed | the declaration's | signed for this person or an agent's turn, fresh per request |
 | signed, kept to its Spaces | the declaration's | the `Sender`'s: signed for each call's turn |
 
 Addresses members add (none, key, person) never leave public https, and a credential goes only
@@ -37,11 +37,14 @@ from daimon.core.connections.model import KEYS_OFF, Person
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
     DirectCallRefused,
+    agent_claims,
+    direct_claims,
     signed_client,
     signed_session,
 )
 from daimon.core.errors import DaimonError
 from daimon.core.github_credentials import decrypt_token
+from daimon.core.mcp_identity import IdentityClaims
 from daimon.core.mcp_oauth.connector_tokens import (
     REFRESH_EARLY,
     ConnectorReconnectRequiredError,
@@ -58,6 +61,8 @@ from daimon.core.mcp_tool_call import (
     pinned_http_client,
     resolve_public_address,
 )
+from daimon.core.place_decision import Operation
+from daimon.core.signed_room import call_room
 from daimon.core.stores import connector_tokens as token_store
 from daimon.core.stores.connections import ConnectionRow
 from pydantic import JsonValue
@@ -130,7 +135,7 @@ class _Public:
 @dataclass(frozen=True, slots=True)
 class _Signed:
     server: SignedIdentityServer
-    person: Person
+    claims: IdentityClaims
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +178,7 @@ async def plan_upstream(
                 if isinstance(server, Refused):
                     return server
                 if not isinstance(server, DoorServer):
-                    return _Signed(server, user)
+                    return _Signed(server, await _claims(deps, server, user, turn))
                 if deps.sender is None:
                     return Refused(NOT_FROM_HERE.format(name=conn.name))
                 return _Sent(server, deps.sender, turn or user)
@@ -202,12 +207,12 @@ async def plan_upstream(
 
 def fingerprint(plan: Plan) -> str:
     """What stands for the credential of `plan`, to key what is cached for it: the token, or
-    for a signed server, the server and person its tokens are made for."""
+    for a signed server, the server and whom and where its tokens name."""
     match plan:
         case _Public(token):
             return token or ""
-        case _Signed(server, person):
-            return f"{server.name}:{person.account_id}"
+        case _Signed(server, claims):
+            return f"{server.name}:{claims}"
         case _Sent(server):
             return server.name
         case _ as unreachable:
@@ -262,11 +267,11 @@ async def open_upstream(
                     transport=deps.wire,
                     limits=limits,
                 )
-            case _Signed(server, person):
+            case _Signed(server, claims):
                 opened = signed_session(
                     deps.identity,
                     server,
-                    person,
+                    claims,
                     limits=limits,
                     clock=deps.clock,
                     wire=deps.wire,
@@ -287,16 +292,14 @@ async def open_channel(
     conn: ConnectionRow,
     *,
     stack: AsyncExitStack,
-    plan: Plan | None = None,
+    turn: AgentTurn | None = None,
 ) -> Channel | NeedsSignIn | Refused | None:
     """`open_upstream` for what is read over plain http (skills and knowledge): the same
     address, pinning, credential and signing, but no tool session is opened. None for a
     server reached through a `Sender`, which has only tools."""
-    if plan is None:
-        planned = await plan_upstream(deps, user, conn)
-        if isinstance(planned, NeedsSignIn | Refused):
-            return planned
-        plan = planned
+    plan = await plan_upstream(deps, user, conn, turn=turn)
+    if isinstance(plan, NeedsSignIn | Refused):
+        return plan
     try:
         match plan:
             case _Sent():
@@ -311,12 +314,12 @@ async def open_channel(
                     )
                 )
                 return Channel(http, Endpoint(conn.url, token))
-            case _Signed(server, person):
+            case _Signed(server, claims):
                 http = await stack.enter_async_context(
                     signed_client(
                         deps.identity,
                         server,
-                        person,
+                        claims,
                         limits=INTERACTIVE_LIMITS,
                         clock=deps.clock,
                         wire=deps.wire,
@@ -327,6 +330,19 @@ async def open_channel(
         return Refused(f"{conn.name} is not at an address Daimon may reach.")
     except DirectCallRefused as refusal:
         return Refused(str(refusal))
+
+
+async def _claims(
+    deps: UpstreamDeps, server: SignedIdentityServer, person: Person, turn: AgentTurn | None
+) -> IdentityClaims:
+    """Whom and where a signed call names: the person alone from their own app, else the turn."""
+    if turn is None:
+        return direct_claims(server, person)
+    asked = Operation(turn.agent_id, server.name, server.url)
+    room = await call_room(
+        deps.sessions, turn.place, asked, person=person.platform_user_id, now=deps.clock()
+    )
+    return agent_claims(server, turn, room)
 
 
 def _operator_server(

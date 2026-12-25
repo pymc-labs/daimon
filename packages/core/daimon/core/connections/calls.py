@@ -881,7 +881,9 @@ async def _shown[T](
 
 async def _channel(deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack) -> Channel:
     conn = reach.connection
-    opened = await open_channel(deps.upstream, _access(caller), conn, stack=stack)
+    opened = await open_channel(
+        deps.upstream, _access(caller), conn, stack=stack, turn=_turn(caller)
+    )
     if opened is None:
         raise _Stop("no_such_tool", f"{conn.name} has only tools.")
     if isinstance(opened, Channel):
