@@ -45,7 +45,14 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
-from daimon.core.stores import watches, web_identities, web_people, workflow_runs, workflows
+from daimon.core.stores import (
+    watches,
+    web_identities,
+    web_people,
+    web_roles,
+    workflow_runs,
+    workflows,
+)
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.domain import (
     AccountRow,
@@ -309,7 +316,7 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
             db, tenant=world.tenant, account=mate, platform="discord", external_id="mate"
         )
     await put_page(world, slug="team", people=(visitor_account.id,))
-    await put_page(world, slug="closed", access="people", people=(visitor_account.id,))
+    await put_page(world, slug="closed", access="people", people=(mate.id, visitor_account.id))
     async with world.factory() as db:
         policy = await load_access_policy(db, tenant_id=world.tenant.id)
 
@@ -376,13 +383,26 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
         assert len(long.audience) == 60
         # The asker's own page shows its readers; one closed to them keeps its title and names.
         own = await decide(slug="closed", agent=named, asker="123")
-        assert (own.title, own.audience) == ("Votes", "Guest reader")
-        for change, audience in (
-            ({}, "People already on the page"),
-            ({"access": "workspace"}, "Everyone on the team, People already on the page"),
+        assert own.title == "Votes"
+        assert own.audience.split(", ")[0] == "Guest reader" and ", " in own.audience, (
+            "the guest who caused the card comes first"
+        )
+        # `mate` may read "closed", but the page tools refuse a reader; "votes" is public.
+        for slug, change, audience in (
+            ("closed", {}, "People already on the page"),
+            ("closed", {"access": "workspace"}, "Everyone on the team, People already on the page"),
+            ("votes", {}, "Anyone with the link"),
         ):
-            shut = await decide(slug="closed", agent=named, asker="mate", **change)
-            assert shut.needs_card and (shut.title, shut.audience) == ("closed", audience)
+            shut = await decide(slug=slug, agent=named, asker="mate", **change)
+            assert shut.needs_card and (shut.title, shut.audience) == (slug, audience)
+        await web_roles.set_workspace_role(
+            db,
+            tenant_id=world.tenant.id,
+            account_id=mate.id,
+            role="admin",
+            granted_by_account_id=None,
+        )
+        assert (await decide(slug="closed", agent=named, asker="mate")).title == "Votes"
 
 
 async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> None:

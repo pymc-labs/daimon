@@ -30,7 +30,7 @@ A page uses `/a/<id>/<slug>` under the web address, for example `https://daimon.
 
 The agent can change settings without an upload. `artifact_source` gives a 15-minute link to download HTML before editing. Publishing, transfer and delete need the person's message or their own [Claude Code plugin](plugin.md) login.
 
-When a conversation asks before sharing beyond the team, a public page, an email invitation or a page a guest can open waits for the requester's approval card. A page only members can open needs no card.
+Where a conversation asks before sharing beyond the team, the requester gets an approval card. It covers a public page, an email invitation and a page a guest can open. A page only members can open needs no card.
 
 ## Who can open a page
 

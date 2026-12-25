@@ -460,13 +460,14 @@ async def page_publish_decision(
 
     A guest who can already open the page, as reader, editor or owner, counts: they get
     the new version. An unreadable page is treated as public. An unresolved agent must ask.
-    A page its requester cannot open keeps its stored title and names off the card.
+    A page its requester cannot use keeps its stored title and names off the card.
     A tool or room rule can still add a card independently of this decision.
     """
-    from daimon.core.artifact_pages.access import role_of
+    from daimon.core.artifact_pages.access import can_use_with_tools, role_of
     from daimon.core.artifact_pages.standing import visitor_accounts
     from daimon.core.authz import Action, authorize
     from daimon.core.stores import artifact_pages, identity, web_people
+    from daimon.core.web_roles_rules import is_admin, role_of_account
 
     try:
         # A savepoint: the reads below still work after this one failed.
@@ -483,26 +484,34 @@ async def page_publish_decision(
     named: list[tuple[uuid.UUID | None, str]] = []
     closed_to_requester = False
     if existing is not None:
-        if existing.access == "people":
-            asker = (
-                await identity.find_platform_principal(
-                    db,
-                    tenant_id=tenant_id,
-                    platform=platform,
-                    external_id=subject.platform_user_id,
-                )
-                if platform is not None and subject.platform_user_id is not None
-                else None
+        asker = (
+            await identity.find_platform_principal(
+                db,
+                tenant_id=tenant_id,
+                platform=platform,
+                external_id=subject.platform_user_id,
             )
-            closed_to_requester = (
-                role_of(
-                    existing,
-                    asker.account_id if asker is not None else None,
-                    is_admin=subject.is_admin,
-                    visitor=False,
-                )
-                == "none"
+            if platform is not None and subject.platform_user_id is not None
+            else None
+        )
+        account_id = asker.account_id if asker is not None else None
+        standing = (
+            await role_of_account(
+                db, tenant_id=tenant_id, account_id=account_id, chat_admin=subject.is_admin
             )
+            if account_id is not None
+            else None
+        )
+        # The page tools' own test: they answer "no page" to anyone who fails it.
+        closed_to_requester = not can_use_with_tools(
+            existing,
+            role_of(
+                existing,
+                account_id,
+                is_admin=standing is not None and is_admin(standing),
+                visitor=False,
+            ),
+        )
         stored = (
             existing.owner_account_id,
             *(existing.editors if listed_editors is None else ()),
