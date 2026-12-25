@@ -4,23 +4,27 @@ credentials it signs for each kind of run."""
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.core._models import HostCallCard
 from daimon.core.config import Settings
+from daimon.core.host_calls import ASKED_AT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import AccountRow, FeatureTarget, Role, TenantRow, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.host_call_cards import create_card
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 AGENT = "agent_analyst"
@@ -93,6 +97,35 @@ class Turns:
                 {"human": human, "id": made.id},
             )
         return made.model_copy(update={"human_invocation": human})
+
+    async def pressed(self, auth: AuthIdentity, origin: TurnOriginRow) -> AuthIdentity:
+        """`auth` for the one call its person approved on a real card of `origin`'s turn, asked
+        just now. The call's context is the test's own: set again by each press."""
+        now = datetime.now(UTC)
+        async with self.runtime.session_factory.begin() as session:
+            made = await create_card(
+                session,
+                tenant_id=self.tenant.id,
+                origin_id=origin.id,
+                requester_account_id=origin.account_id,
+                requester_platform_user_id=auth.platform_user_id or "",
+                platform=origin.platform,
+                channel_id=origin.parent_channel_id,
+                thread_id=origin.thread_id,
+                executing_agent_id=self.agent_id,
+                executing_ma_agent_id=AGENT,
+                agent_name="Analyst",
+                tool_name="make_change",
+                args_digest=uuid.uuid4().hex,
+                reference={ASKED_AT: now.isoformat()},
+                expires_at=now + timedelta(hours=1),
+            )
+            assert made is not None, "the turn holds few open cards"
+            await session.execute(
+                update(HostCallCard).where(HostCallCard.id == made.row.id).values(status="approved")
+            )
+        host_confirmed_call.set(made.row.id)
+        return replace(auth, confirmed_call_id=made.row.id, no_confirmation_surface=True)
 
     async def feature(self, key: str, value: str) -> None:
         agent = key == "agent_connections"

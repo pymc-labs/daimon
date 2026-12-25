@@ -11,14 +11,17 @@ from daimon.core._models import FeatureValue, Space, Tenant, WebPerson
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.connections.access import agents_shared, reachable, reached, shareable_agent
 from daimon.core.connections.decide import decide_read
-from daimon.core.connections.model import Person
+from daimon.core.connections.model import Actor, Person
+from daimon.core.connections.views import audience_options
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts, workspace_members
 from daimon.core.stores import connections as store
 from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connections import Audience, ConnectionRow, ShareRow
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing import ma_agent
 from daimon.testing.factories import (
     make_account,
@@ -402,3 +405,28 @@ async def test_a_reach_says_when_the_persons_spaces_cannot_be_read_for_now(
 
     found = await reached(s, w.member, now=NOW + timedelta(minutes=minutes))
     assert found.spaces_unread is unread, "the same whether or not the Space is theirs"
+
+
+async def test_a_share_may_name_people_met_in_chat_and_a_member_only_the_spaces_they_are_in(
+    committing_sessionmaker: Sessions, workspace: Workspace
+) -> None:
+    w, s = workspace, committing_sessionmaker
+    await _spaces(s, w, on=True)
+    async with s.begin() as session:
+        tenant = await get_tenant(session, w.tenant_id)
+        joined = await make_web_person(session, tenant=tenant, display_name="Ada Web")
+        met = await make_platform_principal(
+            session, platform="discord", external_id="u-9", tenant=tenant
+        )
+        await upsert_user_names(
+            session, tenant_id=w.tenant_id, platform="discord", names={"u-9": KnownName("Bo Chat")}
+        )
+    admin = await audience_options(s, Actor(w.adder, admin=True), query="", limit=50, now=NOW)
+    member = await audience_options(s, Actor(w.member, admin=False), query="", limit=50, now=NOW)
+
+    assert {account: name for account, name in admin.people} == {
+        joined.account_id: "Ada Web",
+        met.account_id: "Bo Chat",
+    }, "people from the web app and from chat are both named"
+    assert sorted(name for _, name in admin.spaces) == ["north", "south"]
+    assert [name for _, name in member.spaces] == ["north"], "a member sees only their Spaces"

@@ -6,14 +6,9 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from daimon.core.connections import views
 from daimon.core.connections.model import Actor, Person, shown_address, shown_host
 from daimon.core.connections.views import detail, listing
 from daimon.core.stores import connections as store
-from daimon.core.stores.platform_names import KnownName, upsert_user_names
-from daimon.core.stores.spaces import put_named_spaces, space_ids
-from daimon.core.stores.tenants import get_tenant
-from daimon.testing.factories import make_platform_principal, make_web_person
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import connection
@@ -188,41 +183,3 @@ async def test_an_admin_sees_the_tools_of_a_connection_nobody_added_before_anyon
     assert "tools/call" not in scene.server.methods
     member = await detail(scene.deps, Actor(scene.adder, admin=False), nobodys.id)
     assert member is None, "looking opened nothing"
-
-
-async def test_a_share_may_name_people_met_in_chat_and_a_member_only_the_spaces_they_are_in(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await scene.build()
-    tenant_id = scene.conn.tenant_id
-    async with scene.sessions.begin() as session:
-        joined = await make_web_person(
-            session, tenant=await get_tenant(session, tenant_id), display_name="Ada Web"
-        )
-        met = await make_platform_principal(
-            session, platform="discord", external_id="u-9", tenant=await get_tenant(session, tenant_id)
-        )  # fmt: skip
-        await upsert_user_names(
-            session, tenant_id=tenant_id, platform="discord",
-            names={"u-9": KnownName("Bo Chat")},
-        )  # fmt: skip
-        await put_named_spaces(session, tenant_id=tenant_id, rooms={"Data": [], "Sales": []})
-        ids = await space_ids(session, tenant_id=tenant_id)
-
-    async def belong(*_args: object) -> frozenset[uuid.UUID]:
-        return frozenset({ids.named["Data"]})
-
-    monkeypatch.setattr(views, "spaces_of", belong)
-    admin = await views.audience_options(
-        scene.sessions, Actor(scene.adder, admin=True), query="", limit=50, now=NOW
-    )
-    member = await views.audience_options(
-        scene.sessions, Actor(scene.adder, admin=False), query="", limit=50, now=NOW
-    )
-
-    assert {account: name for account, name in admin.people} == {
-        joined.account_id: "Ada Web",
-        met.account_id: "Bo Chat",
-    }, "people from the web app and from chat are both named"
-    assert sorted(name for _, name in admin.spaces) == ["Data", "Sales"]
-    assert [name for _, name in member.spaces] == ["Data"], "a member sees only their Spaces"

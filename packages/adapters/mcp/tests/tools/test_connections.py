@@ -6,14 +6,14 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
+from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import connections as tool
+from daimon.adapters.mcp.tools._card import CHANGED_SINCE
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import HubSettings, McpIdentitySettings
 from daimon.core.connections import calls
@@ -31,7 +31,7 @@ from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.teams_installations import record_teams_installation
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_connections import share_with_an_unread_space
 from daimon.testing.shared_helpers import settings as make_settings
@@ -41,6 +41,8 @@ from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, 
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .agent_turns import Turns, agent_turns
+
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 URL = "https://docs.example.com/mcp"
 HUB = "https://daimon.example.com/{platform}/mcp"
@@ -48,10 +50,38 @@ HUB = "https://daimon.example.com/{platform}/mcp"
 
 @dataclass
 class Scene:
-    runtime: Any
-    tenant_id: uuid.UUID
+    turns: Turns
     admin: AuthIdentity
     member: AuthIdentity
+    live: dict[tuple[uuid.UUID, str | None], tuple[Any, str]]
+
+    @property
+    def runtime(self) -> McpRuntime:
+        return self.turns.runtime
+
+    def set_up(self, **fields: Any) -> None:
+        self.turns.runtime = replace(self.turns.runtime, **fields)
+
+    @property
+    def tenant_id(self) -> uuid.UUID:
+        return self.turns.tenant.id
+
+    async def carded(self, who: AuthIdentity) -> AuthIdentity:
+        """`who` as the agent's running turn, for a call they approved on a real card."""
+        if (who.account_id, who.platform) not in self.live:
+            grant = f"grant-{len(self.live) + 1}"
+            origin = await self.turns.turn(
+                platform=who.platform,
+                asker=self.turns.ana if who.account_id == self.turns.ana.id else self.turns.ben,
+                chat_session_id=grant,
+                thread_id=f"dm:{grant}",
+                parent_channel_id=f"D{grant}",
+                platform_message_id=f"m-{grant}",
+            )
+            self.live[who.account_id, who.platform] = (origin, grant)
+        origin, grant = self.live[who.account_id, who.platform]
+        turn = replace(who, chat_agent_id=self.turns.agent_id, chat_session_id=grant)
+        return await self.turns.pressed(turn, origin)
 
 
 def _auth(tenant_id: uuid.UUID, account_id: uuid.UUID, user: str, *, admin: bool) -> AuthIdentity:
@@ -70,10 +100,7 @@ def _auth(tenant_id: uuid.UUID, account_id: uuid.UUID, user: str, *, admin: bool
 @pytest.fixture
 async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Scene:
     sessions = committing_sessionmaker
-    async with sessions.begin() as session:
-        tenant = await make_tenant(session)
-        admin = await make_account(session, tenant=tenant)
-        member = await make_account(session, tenant=tenant)
+    turns = await agent_turns(sessions)
     changes = Deps(
         sessions=sessions,
         client=build_fake_anthropic(make_fake_ma_handler(FakeMAState())),
@@ -95,20 +122,14 @@ async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Sc
         app_root_url=None,
         changes=changes,
     )
-    runtime = SimpleNamespace(session_factory=sessions, connections=deps)
+    turns.runtime = replace(turns.runtime, connections=deps)
+    tenant_id = turns.tenant.id
     return Scene(
-        runtime,
-        tenant.id,
-        _auth(tenant.id, admin.id, "1", admin=True),
-        _auth(tenant.id, member.id, "2", admin=False),
+        turns,
+        _auth(tenant_id, turns.ana.id, "u-ana", admin=True),
+        _auth(tenant_id, turns.ben.id, "u-ben", admin=False),
+        {},
     )
-
-
-@pytest.fixture(autouse=True)
-def pressed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The person approved each carded call: `test_connection_use` covers the card itself."""
-    monkeypatch.setattr(tool, "require_card_in", AsyncMock())
-    monkeypatch.setattr(tool, "require_older_than_card", AsyncMock())
 
 
 async def _added_by(scene: Scene, who: AuthIdentity, name: str = "Docs") -> str:
@@ -133,7 +154,7 @@ async def test_a_member_cannot_name_a_connection_they_do_not_reach(scene: Scene)
     with pytest.raises(ToolError, match="no connection by that name"):
         await tool.show_connection_impl(scene.runtime, scene.member, handle)
     with pytest.raises(ToolError, match="no connection by that name"):
-        await tool.remove_connection_impl(scene.runtime, scene.member, "Docs")
+        await tool.remove_connection_impl(scene.runtime, await scene.carded(scene.member), "Docs")
 
 
 async def test_a_member_hears_why_a_connection_may_be_missing_for_now(scene: Scene) -> None:
@@ -165,9 +186,11 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: S
     kwargs: dict[str, Any] = {"people": (), "everyone": True, "space": None}
 
     waiting = await tool.share_connection_impl(
-        scene.runtime, scene.member, connection=mine, **kwargs
+        scene.runtime, await scene.carded(scene.member), connection=mine, **kwargs
     )
-    done = await tool.share_connection_impl(scene.runtime, scene.admin, connection=theirs, **kwargs)
+    done = await tool.share_connection_impl(
+        scene.runtime, await scene.carded(scene.admin), connection=theirs, **kwargs
+    )
     assert waiting.startswith("Waiting for an admin.")
     assert done == "Shared."
 
@@ -176,7 +199,11 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: S
     assert (asked.connection, asked.detail) == ("Wiki", "Everyone"), "the admin sees the request"
     assert await tool.list_connections_impl(scene.runtime, scene.member) is not None
     approved = await tool.decide_connection_request_impl(
-        scene.runtime, scene.admin, request_ids=[asked.id], approve=True, skills="review"
+        scene.runtime,
+        await scene.carded(scene.admin),
+        request_ids=[asked.id],
+        approve=True,
+        skills="review",
     )
     assert approved == "Approved."
     assert (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests == []
@@ -185,7 +212,12 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: S
 async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> None:
     handle = await _added_by(scene, scene.admin)
     await tool.share_connection_impl(
-        scene.runtime, scene.admin, connection=handle, people=(), everyone=True, space=None
+        scene.runtime,
+        await scene.carded(scene.admin),
+        connection=handle,
+        people=(),
+        everyone=True,
+        space=None,
     )
     seen = await tool.show_connection_impl(scene.runtime, scene.member, handle)
     assert (seen.server, seen.address) == ("docs.example.com", None)
@@ -193,29 +225,31 @@ async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> 
     assert managed.address == "https://docs.example.com/mcp"
 
 
-async def test_a_review_is_refused_for_a_skill_changed_after_its_card(
-    scene: Scene, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_review_is_refused_for_a_skill_changed_after_its_card(scene: Scene) -> None:
     handle = await _added_by(scene, scene.admin)
-    seen = AsyncMock()
-    monkeypatch.setattr(tool, "require_older_than_card", seen)
 
-    async def made(digest: str) -> datetime:
+    async def note(digest: str) -> None:
         async with scene.runtime.session_factory.begin() as session:
             (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
             await store.note_skills(
                 session, tenant_id=scene.tenant_id, connection_id=conn.id,
                 listed=[store.SkillNote("skill://a", "Guide", digest)],
             )  # fmt: skip
-        await tool.review_connection_impl(
-            scene.runtime, scene.admin, connection=handle, skills=["Guide"]
-        )
-        assert seen.await_args is not None
-        return seen.await_args.kwargs["made"]
 
-    first = await made("one")
-    assert await made("one") == first, "read again unchanged, its card still counts"
-    assert await made("two") > first, "a new text is newer than the card"
+    async def review(admin: AuthIdentity) -> object:
+        return await tool.review_connection_impl(
+            scene.runtime, admin, connection=handle, skills=["Guide"]
+        )
+
+    await note("one")
+    shown = await scene.carded(scene.admin)
+    await review(shown)
+    await note("one")
+    await review(shown)  # read again unchanged, its card still counts
+    await note("two")
+    with pytest.raises(ToolError, match=CHANGED_SINCE):
+        await review(shown)
+    await review(await scene.carded(scene.admin))  # a new card shows the new text
 
 
 async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
@@ -229,7 +263,12 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
             listed=[store.ToolNote("search", "d1", "read", {})],
         )  # fmt: skip
     asked = await tool.share_connection_impl(
-        scene.runtime, scene.member, connection=handle, people=(), everyone=True, space=None
+        scene.runtime,
+        await scene.carded(scene.member),
+        connection=handle,
+        people=(),
+        everyone=True,
+        space=None,
     )
     assert asked.startswith("Waiting for an admin.")
     (request,) = (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests
@@ -237,11 +276,18 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
     for level in levels:
         with pytest.raises(ToolError, match="Only an admin"):
             await tool.review_connection_impl(
-                scene.runtime, scene.member, connection=handle, tools={"search": level}
+                scene.runtime,
+                await scene.carded(scene.member),
+                connection=handle,
+                tools={"search": level},
             )
     with pytest.raises(ToolError, match="Only an admin"):
         await tool.decide_connection_request_impl(
-            scene.runtime, scene.member, request_ids=[request.id], approve=True, skills=None
+            scene.runtime,
+            await scene.carded(scene.member),
+            request_ids=[request.id],
+            approve=True,
+            skills=None,
         )
     async with scene.runtime.session_factory() as session:
         (row,) = await store.list_tools(session, tenant_id=scene.tenant_id, connection_id=conn.id)
@@ -254,13 +300,17 @@ async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
     handle = await _added_by(scene, scene.admin)
     kwargs: dict[str, Any] = {"connection": handle, "everyone": False, "space": None}
     with pytest.raises(ToolError, match="not a member of this server"):
-        await tool.share_connection_impl(scene.runtime, scene.admin, people=("999",), **kwargs)
+        await tool.share_connection_impl(
+            scene.runtime, await scene.carded(scene.admin), people=("999",), **kwargs
+        )
     async with scene.runtime.session_factory.begin() as session:
         await members.upsert_member(
             session, tenant_id=scene.tenant_id, platform_user_id="999", is_admin=False, now=NOW
         )
 
-    done = await tool.share_connection_impl(scene.runtime, scene.admin, people=("999",), **kwargs)
+    done = await tool.share_connection_impl(
+        scene.runtime, await scene.carded(scene.admin), people=("999",), **kwargs
+    )
 
     assert "Shared" in done, "a listed member is shared with before they ever message Daimon"
     async with scene.runtime.session_factory() as session:
@@ -294,11 +344,15 @@ async def test_on_teams_a_person_is_shared_with_by_name(scene: Scene) -> None:
             return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
         return await teams.handle(request)
 
+    scene.set_up(
+        teams_client=TeamsBotClient(
+            httpx.AsyncClient(transport=httpx.MockTransport(route)),
+            client_id="app",
+            client_secret="secret",
+            tenant_id="entra",
+        )  # fmt: skip
+    )
     runtime = scene.runtime
-    runtime.teams_client = TeamsBotClient(
-        httpx.AsyncClient(transport=httpx.MockTransport(route)),
-        client_id="app", client_secret="secret", tenant_id="entra",
-    )  # fmt: skip
     admin = replace(scene.admin, platform="teams", platform_user_id=str(uuid.uuid4()))
     handle = await _added_by(scene, admin)
     async with runtime.session_factory.begin() as session:
@@ -314,7 +368,12 @@ async def test_on_teams_a_person_is_shared_with_by_name(scene: Scene) -> None:
 
     async def share(*people: str) -> str:
         return await tool.share_connection_impl(
-            runtime, admin, people=people, connection=handle, everyone=False, space=None
+            runtime,
+            await scene.carded(admin),
+            people=people,
+            connection=handle,
+            everyone=False,
+            space=None,
         )
 
     assert await share("Ada Lovelace") == "Shared."
@@ -349,9 +408,8 @@ async def test_the_list_says_where_to_connect(scene: Scene, platform: str) -> No
         slack_client_secret=SecretStr("secret"),
     )
     deps = scene.runtime.connections
-    scene.runtime.connections = replace(
-        deps, settings=deps.settings.model_copy(update={"hub": hub})
-    )
+    assert deps is not None
+    scene.set_up(connections=replace(deps, settings=deps.settings.model_copy(update={"hub": hub})))
     listed = await tool.list_connections_impl(scene.runtime, member)
     assert listed.coding_tool is not None
     assert listed.coding_tool.address == HUB.format(platform=platform), "the platform's own mount"
@@ -365,9 +423,8 @@ async def test_the_list_offers_no_address_for_a_platform_without_a_mount(scene: 
         discord_client_secret=SecretStr("secret"),
     )
     deps = scene.runtime.connections
-    scene.runtime.connections = replace(
-        deps, settings=deps.settings.model_copy(update={"hub": hub})
-    )
+    assert deps is not None
+    scene.set_up(connections=replace(deps, settings=deps.settings.model_copy(update={"hub": hub})))
     slack = replace(scene.member, platform="slack")
     assert (await tool.list_connections_impl(scene.runtime, slack)).coding_tool is None
 
@@ -398,7 +455,7 @@ async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
 
 
 async def test_nothing_works_where_connections_are_not_set_up(scene: Scene) -> None:
-    scene.runtime.connections = None
+    scene.set_up(connections=None)
     with pytest.raises(ToolError, match="not set up on this Daimon yet"):
         await tool.list_connections_impl(scene.runtime, scene.admin)
 
@@ -413,7 +470,7 @@ async def test_the_record_names_the_agent_beside_the_person(
         return [ma_agent(id="agent_01Helper", name="helper", tenant_id=scene.tenant_id)]
 
     monkeypatch.setattr(tool, "list_agents_by_tenant", listed)
-    scene.runtime.client = None
+    scene.set_up(client=None)
     async with scene.runtime.session_factory.begin() as session:
         for name, user, agent_id in (
             ("own", "2", None),

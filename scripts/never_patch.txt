@@ -4,6 +4,8 @@
 # approve
 daimon.adapters.mcp.tools._session_gate.session_card_gap
 daimon.adapters.mcp.tools._card.require_card
+daimon.adapters.mcp.tools._card.require_card_in
+daimon.adapters.mcp.tools._card.require_older_than_card
 daimon.core.turn.approvals.daimon_rule_tools_for
 daimon.core.turn.approvals.agent_rule_lookup
 daimon.core.turn.approvals.attached_pause
@@ -23,6 +25,7 @@ daimon.core.spaces._all_viewers_in
 daimon.core.place_decision.decide_operation
 daimon.core.connections.access.reachable
 daimon.core.connections.access.list_shares
+daimon.core.connections.access.spaces_of
 daimon.core.connections.declared.within
 daimon.core.operation_policy.decide_operation
 daimon.core.authz.authorize
