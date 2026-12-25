@@ -244,6 +244,15 @@ def other_provider_value(value: str | None) -> str | None:
 OPTION_VALUE_LIMIT: Final = 100
 
 
+def priced_label(label: str, price: str, limit: int = OPTION_VALUE_LIMIT) -> str:
+    """`label (price)` within `limit` characters: a long name is shortened, never the price."""
+    whole = f"{label} ({price})"
+    if len(whole) <= limit:
+        return whole
+    room = max(limit - len(price) - 3, 2)
+    return f"{label[: room - 1].rstrip()}… ({price})"
+
+
 def option_value(value: str) -> str:
     """A choice's `value` as a select option carries it: as it is, or, past
     `OPTION_VALUE_LIMIT`, a short key that `catalog_model` maps back. Pure."""

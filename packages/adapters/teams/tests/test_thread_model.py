@@ -194,6 +194,7 @@ def test_a_long_list_is_a_searchable_choice_with_one_switch_button() -> None:
     body = _dump(module.options_card(dataclasses.replace(OPTIONS, more=True)))["body"]
     pick = next(b for b in body if b["type"] == "Input.ChoiceSet")
     assert pick["choices.data"]["dataset"] == "daimon.models:thread", "asks the bot as typed"
+    assert "narrow" in pick["placeholder"], "and says so"
     assert [
         b["data"]["op"]
         for b in _buttons(module.options_card(dataclasses.replace(OPTIONS, more=True)))

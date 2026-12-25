@@ -1,0 +1,1 @@
+- **`daimon selfhosted init` reads whether a team has provider keys from the team too.** A team that has run on Anthropic, OpenAI or Gemini counts as keyed even when the shell running `init` has no key, so its agents are left alone and its defaults are not seeded as self-hosted records. The run then says the default agents were not seeded and how to seed them.

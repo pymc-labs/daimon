@@ -14,6 +14,7 @@ from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
+from daimon.core.turn.host_spend_cap import SpendLimitPassed
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
 from daimon.core.turn.termination import TerminationReason
@@ -21,6 +22,7 @@ from mux.contracts.config import DEFAULT_BACKEND
 from mux.drivers.selfhosted.wire import (
     ACTION_NOT_PENDING,
     CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
@@ -337,6 +339,17 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         ' say "switch {agent_mid} to {default}".',
     ),
 }
+# A self-hosted turn's two refusals that name the install, not a provider key.
+_SELFHOSTED_REFUSALS: dict[str, _Copy] = {
+    "provider_daily_ceiling_reached": _Copy(
+        "Today's self-hosted budget for this Daimon install is used up.",
+        "It resets at midnight UTC; use another provider until then.",
+    ),
+    "provider_not_configured": _Copy(
+        "Self-hosted models aren't set up for this {scope}.",
+        "Ask whoever runs Daimon to run `daimon selfhosted init`.",
+    ),
+}
 _PROVIDER_NAMES = {
     MANAGED_AGENTS.provider: "Anthropic",
     PERSISTENT_WORKSPACE.provider: "OpenAI",
@@ -351,6 +364,8 @@ def _model_label(model: str | None) -> str:
 
     if not model:
         return "model"
+    if "/" in model:
+        return model  # a self-hosted id, `<provider>/<model>`, as the pickers show it
     provider = (
         INLINE_REUSE.provider
         if model.startswith(INLINE_REUSE.provider)
@@ -482,6 +497,8 @@ def admission_refusal_lines(
             copy = _PREPARATION_FAILED_UNREFERENCED
     elif reason == "balance_depleted" and cause == "no_credit_yet":
         copy = _NO_CREDIT_YET
+    if provider == LOOP.provider:
+        copy = _SELFHOSTED_REFUSALS.get(cause if cause is not None else reason, copy)
     agent = agent_name or "This agent"
     named = provider_name(provider)
     # A daily model cap refusal carries the model id where `provider` would be.
@@ -694,13 +711,23 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
         "Ask whoever runs Daimon to check the key.",
     ),
     THREAD_TOO_LONG: ("This thread is too long.", "Start a new one, or send a shorter message."),
+    MODEL_INCOMPLETE: (
+        "Daimon reached its length limit before it finished.",
+        "Ask it to carry on, or for a shorter answer.",
+    ),
 }
 
 
 def selfhosted_copy(error: BaseException | None) -> tuple[str, str] | None:
-    """Plain words and the next step for a self-hosted reply that failed for a reason the
-    person can act on, else None."""
+    """Plain words and the next step for a reply the host stopped at its spend limit, or a
+    self-hosted one that failed for a reason the person can act on, else None."""
     for cause in _error_chain(error):
+        if isinstance(cause, SpendLimitPassed):
+            return (
+                f"This reply passed its ${cause.limit_cents / 100:.2f} spend limit, "
+                "so Daimon stopped it.",
+                "Ask whoever runs Daimon to raise the limit, or ask for less at once.",
+            )
         if isinstance(cause, ProviderError) and cause.native_code in _SELFHOSTED_COPY:
             return _SELFHOSTED_COPY[cause.native_code]
     return None

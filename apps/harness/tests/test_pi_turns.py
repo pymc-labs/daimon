@@ -402,6 +402,31 @@ async def test_cancel_and_deadline_end_interrupted(tmp_path, monkeypatch, stop):
     assert_one_usage_outcome_each(events)
 
 
+@pytest.mark.parametrize("text", ["Half a", ""])
+async def test_an_answer_cut_at_the_output_limit_says_so_and_can_be_carried_on(
+    tmp_path, monkeypatch, text
+):
+    """The turn fails with its own kind; the next one starts from what the model wrote."""
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say(text), say("Rest")])
+        cut = [REQUEST, *reply(text, stop="length"), session("hi", text)]
+        fake.script([{"expect": "prompt"}, *cut, SETTLED])
+        events = stream_events(await client.post("/v0/turns", json=pi_turn()))
+        rest = [REQUEST, *reply("Rest"), SETTLED]
+        fake.script([{"expect": "prompt"}, *rest])
+        again = stream_events(
+            await client.post(
+                "/v0/turns", json=pi_turn("carry on", turn_id="turn-2", idempotency_key="key-2")
+            )
+        )
+    (ended,) = of(events, "turn_ended")
+    assert (ended["outcome"], ended["error"]["kind"]) == ("errored", "model_incomplete")
+    assert [m["parts"][0]["text"] for m in of(events, "agent_message")] == [text] * bool(text)
+    assert of(again, "turn_ended") == [{"outcome": "completed"}]
+    kept = [json.loads(line) for line in str(fake.records("start")[1]["session"]).splitlines()]
+    assert [e["message"]["content"][0]["text"] for e in kept[1:]] == ["hi", text]
+
+
 @pytest.mark.parametrize(
     ("steps", "kind"),
     [

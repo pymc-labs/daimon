@@ -6,9 +6,11 @@
   billed. If the files go while an approval waits, the card closes, the chat,
   the web page and agent chat say so, and the next message starts a fresh reply
   in the same conversation. A harness with no room for another conversation, or
-  one that cannot be reached, says to try again in a minute. A model request the
+  one that cannot be reached, says to try again. A model request the
   provider refuses for a moment is sent again, twice at most. If the provider is
   still limiting requests, the reply says Daimon's AI service is busy. If the
   provider account is out of credit or its key is refused, the reply says so and
-  to ask whoever runs Daimon. A press on a stale approval card says it is not
+  to ask whoever runs Daimon. An answer cut short by the model's output limit
+  stays, and says "Daimon reached its length limit before it finished." with a
+  tip to ask it to carry on. A press on a stale approval card says it is not
   waiting, and the files stay.

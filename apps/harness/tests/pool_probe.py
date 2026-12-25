@@ -485,6 +485,9 @@ async def lifecycle(fake: FakeModelServer) -> str:
         async def removed() -> bool:
             return not await containers(key)
 
+        log = await run("docker", "logs", await manager_id(), merge=True)
+        need(f"pool.model_request key={key}" in log, "the manager logged no model request")
+
         await until(removed, 150, f"the idle container was not removed (idle limit {IDLE_S} s)")
         volumes = (
             await run("docker", "volume", "ls", "-q", "--filter", f"label=daimon.pool.key={key}")

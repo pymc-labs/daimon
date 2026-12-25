@@ -34,7 +34,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import build_subject
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.model_reactions import model_marks, swapped_marks
-from daimon.core.models_catalog import option_value
+from daimon.core.models_catalog import option_value, priced_label
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.stores.direct_messages import get_conversation
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -515,7 +515,10 @@ class ModelCog(commands.Cog):
         except (DaimonError, SQLAlchemyError, discord.HTTPException):
             return legacy
         offered = [
-            app_commands.Choice(name=f"{c.label} ({c.price})"[:100], value=option_value(c.value))
+            app_commands.Choice(
+                name=(priced_label(c.label, c.price) if c.price else c.label)[:100],
+                value=option_value(c.value),
+            )
             for c in picker.limited(_AUTOCOMPLETE_LIMIT - 1, current)
         ]
         return [*offered, *legacy[-1:]]

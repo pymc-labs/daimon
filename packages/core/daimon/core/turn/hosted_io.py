@@ -14,7 +14,8 @@ import hashlib
 import json
 import math
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar, Protocol, cast
 
@@ -64,6 +65,7 @@ from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
@@ -112,6 +114,7 @@ _TOLD_REASONS = frozenset(
         MODEL_NO_CREDIT,
         MODEL_KEY_REFUSED,
         THREAD_TOO_LONG,
+        MODEL_INCOMPLETE,
     }
 )
 
@@ -371,13 +374,8 @@ class HostedTurnIO:
             over = await guard.exceeded(self.replay_usage)
         except (ProviderError, TurnConnectionLost, TimeoutError) as error:
             over = guard.unread(error)
-        if not over:
-            return
-        await self.interrupt(timeout_s=30.0)
-        await guard.notify()
-        from daimon.core.turn.driver import InterruptedDuringRecovery
-
-        raise InterruptedDuringRecovery(phase="replay")
+        if over:
+            await guard.stop(self.interrupt)
 
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         raise NotImplementedError
@@ -1080,8 +1078,26 @@ class SelfHostedTurnIO(HostedTurnIO):
         # Stopped by the harness at the reply's time limit: what a Claude reply shows there.
         return ceiling_error() if native_reason == "deadline" else root_failed(native_reason)
 
+    @contextmanager
+    def _nothing_sent(self) -> Generator[None]:
+        """A harness lost before it was sent the person's message is not still working on it,
+        and a retry only replays: the reply fails at once, as any failed service does."""
+        try:
+            yield
+        except (TurnConnectionLost, TimeoutError) as error:
+            if self._input_started or self._root is not None:
+                raise
+            raise ProviderError(
+                "upstream", retryable=True, native_code="harness_unreachable"
+            ) from error
+
+    async def open_stream(self, *, read_timeout_s: float) -> TurnStream:
+        with self._nothing_sent():
+            return await super().open_stream(read_timeout_s=read_timeout_s)
+
     async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
-        await super().send(events)
+        with self._nothing_sent():
+            await super().send(events)
         if (reply := steering.current.get()) is not None:
             reply.open(self._session.id, self._steer, self._end)
 

@@ -118,7 +118,6 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 
 KEPT: Final[dict[tuple[str, str], str]] = {
     ("write_proofs", "agent_id"): "the agent that presented the original signed decision",
-    ("agent_helpers", "agent_id"): "nothing reads the old helper lists",
     ("agent_chat_conversation", "agent_revision"): (
         "what a conversation started on; a continue after the move answers that it changed"
     ),
@@ -127,7 +126,6 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ("file_grants", "agent_id"): "the person allowed the old agent; the new one asks again",
     ("company_data_calls", "agent_id"): "history",
     ("company_data_changes", "agent_id"): "a change that waits is refused; ask again",
-    ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",
