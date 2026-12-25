@@ -82,6 +82,18 @@ def migrate_flat_layout(
     for registry in registry_files:
         lock_registry_file(registry)
 
+    # First — drop the flat scratch folders, which the next spawn regenerates. A
+    # notebook called `report_workspace` moves to the very path that the scratch
+    # folder of `report` holds, so this has to come before passes 1 and 2.
+    for path in sorted(data_dir.glob("*_workspace")):
+        if path.is_symlink() or not path.is_dir():
+            continue
+        if _is_notebook_tree(path):
+            # Hides anything ambiguous; a real notebook gets its mode back at its next open.
+            os.chmod(path, SLUG_TREE_MODE)
+        else:
+            shutil.rmtree(path, ignore_errors=True)
+
     migrated: list[str] = []
 
     # Pass 1 — resume any staging directory left by an interrupted run.
@@ -151,18 +163,33 @@ def migrate_flat_layout(
         _finish_staging(staging, final, slug, uids_file, uid_start, uid_end, allow_unjailed)
         migrated.append(slug)
 
-    # Pass 3 — drop the disposable flat leftovers. Both are regenerated on
-    # the next spawn, and neither glob can match the nested equivalents
-    # (`data_dir/<slug>/workspace`, `data_dir/<slug>/marimo.log`), so this is
-    # idempotent by construction.
-    for workspace_dir in data_dir.glob("*_workspace"):
-        shutil.rmtree(workspace_dir, ignore_errors=True)
+    # Last — drop the flat logs. They are regenerated on the next spawn, and a
+    # slug can't contain a dot, so the glob never matches a nested tree.
     for log_file in data_dir.glob("*.marimo.log"):
         log_file.unlink(missing_ok=True)
 
     if migrated:
         _log.info("migrated %d legacy slug(s) to the nested layout: %s", len(migrated), migrated)
     return migrated
+
+
+def _is_notebook_tree(path: Path) -> bool:
+    """Whether a folder named ``*_workspace`` is a notebook, not flat scratch.
+
+    A slug may end in ``_workspace``. The flat layout made ``<slug>_workspace/``
+    with two links, ``data -> ../<slug>.data`` and ``<slug>.py -> ../<slug>.py``;
+    either one is proof. A nested tree holds the real files. A folder that could
+    be either is kept: deleting a notebook loses its source and attachments.
+    """
+    source, slug = path / "notebook.py", path.name.removesuffix("_workspace")
+    if source.is_file() and not source.is_symlink():
+        return True
+    flat_links = {"data": f"{slug}.data", f"{slug}.py": f"{slug}.py"}
+    for name, target in flat_links.items():
+        link = path / name
+        if link.is_symlink() and link.readlink() == Path("..") / target:
+            return False
+    return any(os.path.lexists(path / name) for name in ("data", "workspace", "home"))
 
 
 def _finish_staging(

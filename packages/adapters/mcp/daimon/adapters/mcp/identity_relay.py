@@ -84,7 +84,7 @@ from daimon.core.mcp_identity import (
 from daimon.core.mcp_tool_call import PROTOCOL_VERSION
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.outside_place import identity_servers_closed
+from daimon.core.outside_place import identity_server_closure
 from daimon.core.place_decision import Operation
 from daimon.core.stores import watches
 from daimon.core.stores.agent_avatars import normalize_agent_name
@@ -861,7 +861,7 @@ def build_identity_relay_route(
                     room_pending = tool_list and isinstance(room, Pending)
                     return "" if isinstance(room, Pending) else room
 
-                closed = await identity_servers_closed(
+                close_reason = await identity_server_closure(
                     session,
                     tenant_id=tenant_id,
                     platform=platform,
@@ -869,7 +869,17 @@ def build_identity_relay_route(
                 )
             if room_pending:
                 return _turn_not_bound(server, tenant_id)
-            if closed and (reply := _closed_reply(request.method, parsed, server.name)) is not None:
+            if (
+                close_reason
+                and (reply := _closed_reply(request.method, parsed, server.name)) is not None
+            ):
+                log.info(
+                    "mcp_identity.room_closed",
+                    server=server.name,
+                    tenant_id=str(tenant_id),
+                    tool=_tool_name(parsed),
+                    reason=close_reason,
+                )
                 return reply
         origin, now, held = turn_of(who), who.now, who.held
         headers = {

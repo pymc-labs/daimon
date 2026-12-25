@@ -1213,6 +1213,42 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     ], "none of them waited for a turn"
 
 
+async def test_a_closed_room_logs_lists_and_calls_without_their_contents(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.audience_facts import RoomFacts
+    from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-closed", grant="closed")
+    now = dt.datetime.now(dt.UTC)
+    async with db_session_factory() as db, db.begin():
+        await set_feature_value(
+            db, tenant_id=person.tenant_id, target=FeatureTarget("workspace"),
+            key="audience_hold", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        await publish_facts(
+            db, tenant_id=person.tenant_id, now=now, fresh_until=now + dt.timedelta(hours=1),
+            rooms={"chan-1": StoredRoom(RoomFacts(True, False))},
+        )  # fmt: skip
+    upstream = _Upstream()
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
+            listed = await _post(client, token, _LIST)
+            called = await _post(client, token, _tool_call())
+    assert listed.json()["result"]["tools"] == []
+    assert called.json()["result"]["isError"] is True
+    assert upstream.requests == []
+    closed = [entry for entry in logs if entry["event"] == "mcp_identity.room_closed"]
+    assert [(entry["server"], entry["tool"], entry["reason"]) for entry in closed] == [
+        ("tools", None, "outside_readers"),
+        ("tools", "send", "outside_readers"),
+    ]
+    assert "hi" not in json.dumps(closed)
+
+
 _NOT_ONLY_LISTING = {
     "method is a list": {"jsonrpc": "2.0", "id": 1, "method": []},
     "method is an object": {"jsonrpc": "2.0", "id": 1, "method": {"tools/list": 1}},

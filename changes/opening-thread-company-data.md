@@ -1,0 +1,1 @@
+- **Company data in an opened thread.** A first question can use an eligible data server when another bot or a person opened its public thread.

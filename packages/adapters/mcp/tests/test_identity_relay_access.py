@@ -337,7 +337,7 @@ async def test_a_new_session_lists_tools_after_its_room_is_written(
 
 
 @pytest.mark.parametrize("disabled", ["spaces", "audience_hold"])
-async def test_an_unwritten_bearer_session_lists_tools_with_either_switch_off(
+async def test_an_unwritten_bearer_session_waits_only_while_rooms_can_close(
     db_session_factory: Sessions, disabled: str
 ) -> None:
     factory = db_session_factory
@@ -346,8 +346,15 @@ async def test_an_unwritten_bearer_session_lists_tools_with_either_switch_off(
         await _switch(factory, person, key, "off" if key == disabled else "on")
     token = await _token(factory, person, RelayBinding("Agent A", session_key=uuid.uuid4()))
     upstream = _UpstreamWithTools()
-    async with _relay(factory, upstream, None, BEARER_SERVER, bearers=_BEARERS) as client:
+    async with _relay(
+        factory, upstream, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=QUICK
+    ) as client:
         response = await _post(client, token, _rpc("tools/list"))
+    if disabled == "spaces":
+        # The room is not known yet, and it may be one that closes: try again, never an empty list.
+        assert (response.status_code, response.headers["retry-after"]) == (503, "5")
+        assert upstream.requests == []
+        return
     assert response.status_code == 200
     assert response.json()["result"] == _CATALOGUE
     assert len(upstream.requests) == 1
