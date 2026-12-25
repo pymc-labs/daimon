@@ -32,7 +32,7 @@ from daimon.core.thread_model_flow import build_thread_pick
 from daimon.core.thread_model_switch import pick_thread
 from daimon.core.thread_models import conversation_key
 from mux.contracts.ids import ModelRef, SkillRef
-from mux.contracts.resources import AgentSpec, MCPConnection
+from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from mux.testing.fake_model_server import say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -81,7 +81,9 @@ async def e2e(
         yield running
 
 
-async def _scribe(e2e: E2E, origin: str) -> tuple[str, str]:
+async def _scribe(
+    e2e: E2E, origin: str, tools: tuple[ToolSpec, ...] | None = None
+) -> tuple[str, str]:
     """A self-hosted agent on `MODEL` answering the channel, by name and id. A `seeded` record
     names Daimon's server; one from `init` or `agents convert` names none; or a `fork` of it."""
     server = MCPConnection(name="daimon-mcp", url=str(e2e.deps.public_url))
@@ -91,6 +93,7 @@ async def _scribe(e2e: E2E, origin: str) -> tuple[str, str]:
             name="scribe",
             model=ModelRef(provider="selfhosted", id=MODEL),
             system=INSTRUCTIONS,
+            tools=tools,
             mcp_servers=(server,) if origin == "seeded" else None,
             skills=(SkillRef(id="marimo_notebooks"),),
         ),
@@ -173,8 +176,13 @@ async def _change_thread(e2e: E2E, _name: str) -> None:
     assert not isinstance(done, SwitchRefusal), done
 
 
+CHANGES = pytest.mark.parametrize(
+    "change", [_change_agent, _change_thread], ids=["agent", "thread"]
+)
+
+
 @pytest.mark.parametrize("origin", ["seeded", "init", "fork"])
-@pytest.mark.parametrize("change", [_change_agent, _change_thread], ids=["agent", "thread"])
+@CHANGES
 async def test_a_self_hosted_agent_on_another_self_hosted_model_keeps_everything(
     e2e: E2E, change: Callable[[E2E, str], Awaitable[None]], origin: str
 ) -> None:
@@ -191,5 +199,26 @@ async def test_a_self_hosted_agent_on_another_self_hosted_model_keeps_everything
     offered = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
     assert {"bash", "write", "daimon-mcp__memory_view"} <= offered, offered
     assert "\nSkill marimo_notebooks:" in start["system"], start["system"]
+    assert e2e.gateway.requests[-1].body["model"] == "m2"
+    await e2e.assert_answered_by(agent_id)
+
+
+@pytest.mark.parametrize("kept", [(), ("read",)], ids=["none", "one"])
+@CHANGES
+async def test_a_restricted_tool_list_stays_restricted_on_another_self_hosted_model(
+    e2e: E2E, change: Callable[[E2E, str], Awaitable[None]], kept: tuple[str, ...]
+) -> None:
+    tools = tuple(ToolSpec(name=name, kind="builtin") for name in kept)
+    name, agent_id = await _scribe(e2e, "seeded", tools)
+    await change(e2e, name)
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
+
+    reply = await e2e.reply("Hello")
+
+    assert reply.outcome.state.error is None, reply.outcome.state.error
+    offered = json.loads(e2e.pi.records("start")[-1]["bridge"])["tools"]
+    own = [tool["name"] for tool in offered if not tool["name"].startswith("daimon-mcp__")]
+    assert own == list(kept), own
     assert e2e.gateway.requests[-1].body["model"] == "m2"
     await e2e.assert_answered_by(agent_id)
