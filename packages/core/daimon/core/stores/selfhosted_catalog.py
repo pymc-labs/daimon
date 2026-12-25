@@ -10,12 +10,19 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 
-from daimon.core._models import SelfHostedEnvironmentRecord, SelfHostedModel, SelfHostedSetup
+from daimon.core._models import (
+    AgentBackendRevisionRecord,
+    ProviderBinding,
+    SelfHostedEnvironmentRecord,
+    SelfHostedModel,
+    SelfHostedSetup,
+)
 from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.selfhosted import HarnessConfig
 from mux.errors import ScopeViolation
-from sqlalchemy import Select, delete, func, insert, or_, select
+from mux.profiles.selfhosted import LOOP
+from sqlalchemy import Select, delete, exists, func, insert, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +35,20 @@ async def get_setup(session: AsyncSession, *, tenant_id: uuid.UUID) -> SelfHoste
 def setup_tenant_ids() -> Select[tuple[uuid.UUID]]:
     """Every team with a setup, as a subquery for another store's filter."""
     return select(SelfHostedSetup.tenant_id)
+
+
+async def uses_other_provider(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
+    """Whether the team ever ran a conversation, or pinned an agent, on a provider other than
+    self-hosted: the database's evidence that it has agents a self-hosted record could hide."""
+    bound = exists().where(
+        ProviderBinding.tenant_id == tenant_id, ProviderBinding.provider != LOOP.provider
+    )
+    pinned = exists().where(
+        AgentBackendRevisionRecord.tenant_id == tenant_id,
+        AgentBackendRevisionRecord.backend.is_not(None),
+        AgentBackendRevisionRecord.backend != LOOP.provider,
+    )
+    return bool(await session.scalar(select(bound | pinned)))
 
 
 async def upsert_setup(session: AsyncSession, setup: SelfHostedSetupRow) -> None:

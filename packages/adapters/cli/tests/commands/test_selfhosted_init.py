@@ -459,6 +459,26 @@ def _audited(sessions, tenant_id):
     return asyncio.run(read())
 
 
+def _pin_to_openai(sessions, tenant_id) -> None:
+    """A backend revision for an agent the team runs on OpenAI."""
+
+    async def put():
+        async with sessions.begin() as db:
+            await agent_backends.put_revision(
+                db,
+                tenant_id=tenant_id,
+                agent_id=uuid.uuid4(),
+                local=1,
+                backend="openai",
+                digest="d",
+                previous_local=None,
+                agent_name="research",
+                preview_digest="d",
+            )
+
+    asyncio.run(put())
+
+
 def _research_on_openai(sessions, tenant_id) -> str:
     """An agent record that runs on another provider, for `--agent` to move."""
     record = AgentSpec(
@@ -597,6 +617,18 @@ def test_init_repairs_a_default_record_an_earlier_run_left_on_a_keyed_team(cli_d
     assert result.exit_code == 0, result.output
     assert "renamed agent: default to self-hosted" in result.stdout
     assert _records(cli_db, tenant) == ["self-hosted"]
+    assert not _answers(cli_db, tenant, "default")
+
+
+def test_init_treats_a_team_that_used_another_provider_as_keyed_without_a_key_here(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    _research_on_openai(cli_db, tenant)
+    _pin_to_openai(cli_db, tenant)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert "default agents: seeded" not in result.stdout
+    assert "to do: The default agents were not seeded" in result.stdout
+    assert sorted(_records(cli_db, tenant)) == ["research", "self-hosted"]
     assert not _answers(cli_db, tenant, "default")
 
 

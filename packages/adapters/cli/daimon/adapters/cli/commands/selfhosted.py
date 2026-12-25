@@ -564,7 +564,13 @@ def selfhosted_init_command(
                     param_hint="--default-model",
                 )
             settings = _settings(database_url)
-            keyless = _keyless(settings)
+            async with sessions() as session:
+                other_provider = await selfhosted_catalog.uses_other_provider(
+                    session, tenant_id=tenant
+                )
+            # A key in this process or the team's own history of another provider means
+            # agents that a record under their name would hide.
+            keyless = _keyless(settings) and not other_provider
             record_name = name or BUILTIN_AGENT_NAME
             replaces = None
             if not keyless:
@@ -642,6 +648,11 @@ def selfhosted_init_command(
                 outcome.todo.append(
                     "An admin must add selfhosted to this team's provider list "
                     "before anyone can pick these models."
+                )
+            if _keyless(settings) and not keyless:
+                outcome.todo.append(
+                    "The default agents were not seeded: this team has used another provider "
+                    "but this process has no key. Run daimon defaults apply where the key is set."
                 )
             if keyless or agent_names:
                 async with build_runtime(settings, engine=engine) as rt:
