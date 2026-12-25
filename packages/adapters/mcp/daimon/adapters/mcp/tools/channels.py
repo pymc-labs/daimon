@@ -59,6 +59,7 @@ from daimon.adapters.mcp.tools.discord import (
 from daimon.adapters.mcp.tools.discord._window import (
     Window,
     _read_window_impl,  # pyright: ignore[reportPrivateUsage]
+    require_live_run,
 )
 from daimon.adapters.mcp.tools.own_tool_texts import POST_INPUTS, POST_TEXT
 from daimon.adapters.mcp.tools.slack._models import (
@@ -669,17 +670,19 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> Window:
         """Read permitted messages from since up to (not including) until, oldest first.
 
+        Only for a scheduled routine's run or a workflow's Action step, never a chat.
         Takes up to 20 channel ids and ISO 8601 times with a time zone. With threads, it
         also reads each thread under them, active or archived, that you can open; exclude
         names channels or threads to leave out. Returns the whole window or fails: never
         part of it. Sealed thread notices and forwarded text are withheld. An unreadable
         channel or public thread fails the window. It fails over 5,000 messages or 4 MiB,
-        so read a shorter window.
+        so read a shorter window. author_name is each author's name; write that, not the id.
         Discord only.
         """
         auth = await _auth(ctx)
         if auth.platform in ("slack", "teams"):
             raise _slack_unsupported("read_window")
+        await require_live_run(runtime, auth)
         read_policy = await _read_policy(runtime, auth, origin_context_id)
         return await _read_window_impl(
             runtime,

@@ -77,6 +77,7 @@ from daimon.core.turn.unattended_capabilities import (
     capability_posture,
     constrain_capabilities,
     protected_tools,
+    session_reads_windows,
 )
 from mux.contracts.ids import Scope
 from mux.contracts.resources import AgentSpec
@@ -301,6 +302,7 @@ async def gate_session_snapshot(
     routine_sandbox_tools: bool = False,
     principal_check: PrincipalCheck | None = None,
     step_tools: StepTools | None = None,
+    reads_windows: bool = False,
 ) -> None:
     """Make `session`'s gated calls pause under `policy`, before anything is sent.
 
@@ -317,6 +319,7 @@ async def gate_session_snapshot(
     ungated session. An `entry_point` of None gets no built-ins and no skills.
     A role-gated agent is refused unless `principal_check` confirms the runs-as
     owner still holds its roles; without one (the CLI, a transfer) it is refused.
+    `reads_windows` lets a routine's run read a room's whole window (`session_reads_windows`).
     """
     # Attended turns are admitted and reauthorized by the turn driver. Of the
     # unattended entry points, only MCP chat has proved a principal.
@@ -350,6 +353,7 @@ async def gate_session_snapshot(
         allow_skills=allowed.allow_skills,
         tool_allowlist=frozenset() if entry_point == "long_job" else None,
         step_tools=step_tools,
+        reads_windows=reads_windows,
     )
     await apply_capabilities(
         client, session, constrained, scope=scope, session_factory=session_factory
@@ -478,6 +482,7 @@ def session_gate(
     routine_sandbox_tools: bool = False,
     principal_check: PrincipalCheck | None = None,
     step_tools: StepTools | None = None,
+    reads_windows: bool = False,
 ) -> Callable[[], Awaitable[None]]:
     """The gate a driven unattended turn runs before each send (`unattended_sends`).
 
@@ -505,6 +510,7 @@ def session_gate(
             routine_sandbox_tools=routine_sandbox_tools,
             principal_check=principal_check,
             step_tools=step_tools,
+            reads_windows=reads_windows,
         )
 
     return gate
@@ -682,6 +688,9 @@ async def dm_session_authority(
             entry_point=entry_point,
             routine_sandbox_tools=builtins,
             principal_check=grant_owner_check(deps, admission, tenant_id),
+            reads_windows=session_reads_windows(
+                entry_point, platform="discord", hold=admission.hold
+            ),
         )
 
     return posture, gate, builtins

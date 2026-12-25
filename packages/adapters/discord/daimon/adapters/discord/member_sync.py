@@ -152,7 +152,7 @@ class MemberSync:
             # Accounts before the member list, the order a person's own request locks them in.
             await end_for_member(session, tenant_id=tenant_id, platform_user_id=str(user_id))
             await members_store.delete_member(
-                session, tenant_id=tenant_id, platform_user_id=str(user_id)
+                session, tenant_id=tenant_id, platform_user_id=str(user_id), now=self._clock()
             )
 
     async def admins_changed(self, guild: discord.Guild, members: Iterable[discord.Member]) -> None:

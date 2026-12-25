@@ -10,6 +10,7 @@ replaced; the MCP catalogue is the real verifier and middleware.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -24,6 +25,7 @@ from typing import Any
 import httpx
 import jwt
 import pytest
+from daimon.core.errors import TurnError
 from daimon.core.mcp_auth import token_jti
 from daimon.core.stores import mux_state
 from daimon.core.stores.mcp_tokens import get_mcp_token
@@ -33,6 +35,7 @@ from daimon.core.turn.gemini_deployment import GeminiPlan
 from daimon.core.turn.prepare import CONTINUED, admitted_session_scope
 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
+from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
@@ -398,13 +401,21 @@ async def test_a_catalogue_blip_at_a_preview_records_no_loss(
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
-async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(template):
+@pytest.mark.parametrize("minutes_left", [None, 40])
+async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(
+    template, minutes_left, monkeypatch
+):
     from daimon.core.github_turn_router import turn_session_id
     from daimon.core.stores import github_router_sessions
     from daimon.testing.crypto import make_fernet
 
     request, _, native, calls, _ = template
     request = replace(request, deps=replace(request.deps, fernet=make_fernet()))
+    if minutes_left is not None:
+        from daimon.core.turn import template_mcp
+
+        monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+        request = replace(request, deadline=request.now() + timedelta(minutes=minutes_left))
     selected, runtime = await _prepared(request)
     assert native["tools"] and native["tools"][-1]["type"] == "mcp_server"
     assert "headers" not in native["tools"][-1], "the stored agent holds no credential"
@@ -423,8 +434,13 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(te
         row = await get_mcp_token(db, jti=token_jti(token))
     assert row is not None and row.revoked_at is None
     assert str(row.account_id) == request.scope.account_id
-    assert row.expires_at <= datetime.now(UTC) + timedelta(seconds=30 + 60 + 5)
-    assert row.expires_at <= datetime.now(UTC) + timedelta(seconds=900)
+    assert request.deadline + timedelta(seconds=59) <= row.expires_at
+    assert row.expires_at <= request.deadline + timedelta(seconds=60)
+    if minutes_left is not None:
+        assert row.renewed_until is None, "minting during preparation starts no renewal"
+        assert runtime.start_credential_renewal is not None
+        runtime.start_credential_renewal(False)
+        await _renewed(request, token)
     # The relay's GitHub router for this credential (`github_turn_router`) ends with it.
     async with request.deps.sessionmaker.begin() as db:
         _, bearer = await github_router_sessions.create(
@@ -436,12 +452,87 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(te
             ma_session_id=turn_session_id(row.jti),
         )
     await runtime.end_of_turn()
+    assert not any(
+        task.get_name() == "provider_turn.credential_renew" for task in asyncio.all_tasks()
+    )
     async with request.deps.sessionmaker() as db:
         assert await github_router_sessions.verify(db, bearer=bearer) is None
     async with request.deps.sessionmaker() as db:
         revoked = await get_mcp_token(db, jti=token_jti(token))
     assert revoked is not None and revoked.revoked_at is not None
     await runtime.end_of_turn()  # idempotent once nothing is minted
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_prepared_turn_cancelled_before_running_never_renews(template, monkeypatch):
+    from daimon.core.turn import template_mcp
+
+    request, *_ = template
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    token = await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    try:
+        await asyncio.sleep(0.04)
+        async with request.deps.sessionmaker() as db:
+            row = await get_mcp_token(db, jti=token_jti(token))
+        assert row is not None and row.renewed_until is None
+    finally:
+        await runtime.end_of_turn()
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_running_renewal_waits_for_a_join_replayed_after_reload(template, monkeypatch):
+    from daimon.core.stores import workspace_members
+    from daimon.core.turn import template_mcp
+
+    request, *_ = template
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    async with request.deps.sessionmaker.begin() as db:
+        principal = await _requester(db, request)
+        await workspace_members.replace_members(
+            db,
+            tenant_id=request.tenant_id,
+            members={principal.external_id: False},
+            workspace_name="Workspace",
+            now=request.now(),
+        )
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    token = await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    assert runtime.start_credential_renewal is not None
+    runtime.start_credential_renewal(False)
+    try:
+        await _renewed(request, token)
+        async with request.deps.sessionmaker.begin() as db:
+            await workspace_members.replace_members(
+                db,
+                tenant_id=request.tenant_id,
+                members={},
+                workspace_name="Workspace",
+                now=request.now(),
+            )
+
+        async def stopped() -> bool:
+            before = await _renewed(request, token)
+            await asyncio.sleep(0.05)
+            return await _renewed(request, token) == before
+
+        # A renewal that read the old list may still finish first.
+        assert await eventually(stopped)
+        blocked = await _renewed(request, token)
+        async with request.deps.sessionmaker.begin() as db:
+            await workspace_members.apply_changes(
+                db,
+                tenant_id=request.tenant_id,
+                changes={principal.external_id: False},
+                now=request.now(),
+            )
+        await _renewed(request, token, after=blocked)
+    finally:
+        await runtime.end_of_turn()
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
@@ -592,6 +683,66 @@ async def test_a_tool_added_behind_a_staged_switch_keeps_a_stored_copy_valid_unt
     assert logged["extra"] == sorted(added.values()), "On lists them: the copy is stale"
 
 
+async def _renewed(request, token, *, after=None):
+    """The token's renewal time once the background task has moved it past `after`."""
+    row = None
+
+    async def moved():
+        nonlocal row
+        async with request.deps.sessionmaker() as db:
+            row = await get_mcp_token(db, jti=token_jti(token))
+        return bool(row and row.renewed_until and (after is None or row.renewed_until > after))
+
+    assert await eventually(moved)
+    return row.renewed_until
+
+
+async def _live_turn_token(request, *, after=None):
+    """Whether the request's one live turn credential gets renewed past `after`."""
+
+    async def renewed():
+        async with request.deps.sessionmaker() as db:
+            live = [
+                row
+                for row in await _tokens(db, request)
+                if row.revoked_at is None and row.surface == "provider_turn"
+            ]
+        return (
+            len(live) == 1
+            and live[0].renewed_until is not None
+            and (after is None or live[0].renewed_until > after)
+        )
+
+    return await eventually(renewed)
+
+
+async def _requester(db, request):
+    """The asker's account on the workspace's own platform, made if the turn has none."""
+    from daimon.core._models import Account, PlatformPrincipal, Tenant
+    from daimon.testing.factories import make_platform_principal
+    from sqlalchemy import select
+
+    tenant = await db.get(Tenant, request.tenant_id)
+    account = await db.get(Account, request.admission.account_id)
+    assert tenant is not None and account is not None
+    principal = await db.scalar(
+        select(PlatformPrincipal).where(
+            PlatformPrincipal.tenant_id == request.tenant_id,
+            PlatformPrincipal.account_id == request.admission.account_id,
+            PlatformPrincipal.platform == tenant.platform,
+        )
+    )
+    if principal is None:
+        principal = await make_platform_principal(
+            db,
+            platform=tenant.platform,
+            external_id=request.external_user_id,
+            tenant=tenant,
+            account=account,
+        )
+    return principal
+
+
 async def _tokens(db, request):
     from daimon.core._models import McpToken
     from sqlalchemy import select
@@ -704,6 +855,328 @@ async def test_a_real_turn_revokes_its_credential_however_it_ends(template, monk
         prefix = f".agents/skills/{uploaded}/"
         assert {p.removeprefix(prefix): s for p, s in _uploaded(calls).items()} == assets
         assert sent[0]["environment"] == f"env-{calls.index(made) + 1}", sent[0]["environment"]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_gemini_running_turn_is_renewed_at_minute_twenty(template, monkeypatch):
+    from daimon.core.turn import template_mcp
+    from daimon.core.turn.prepare import bind_session_impl
+    from daimon.core.turn.run import run_prepared_turn
+    from daimon.testing.turn_fakes import RecordingLifecycle
+
+    request, *_ = template
+    await _prepared(request)
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    clock = [datetime.now(UTC)]
+    prepared = await bind_session_impl(
+        request.deps,
+        request.admission,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        thread_id=request.thread_id,
+        session_account_id=request.session_account_id,
+        reuse_existing=True,
+        now=lambda: clock[0],
+        deadline=clock[0] + timedelta(minutes=40),
+    )
+    seen: list[bool] = []
+    original = httpx.MockTransport.handle_async_request
+
+    async def at_twenty(self, call):
+        if not seen and call.method == "POST" and "interactions" in call.url.path:
+            clock[0] += timedelta(minutes=20)
+            seen.append(await _live_turn_token(request, after=clock[0]))
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", at_twenty)
+
+    async def no_recovery():
+        pytest.fail("the template turn changed its admitted source/session")
+
+    await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        thread_id=request.thread_id,
+        external_user_id=request.external_user_id,
+        user_message="Use a Daimon tool",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=no_recovery,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        operation_key="template-mcp:minute-twenty",
+        now=lambda: clock[0],
+        deadline=clock[0] + timedelta(minutes=40),
+    )
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_gemini_provider_routine_renews_without_member_roster(template, monkeypatch):
+    from daimon.core._models import Account, Tenant
+    from daimon.core.provider_routine import run_provider_routine
+    from daimon.core.stores import workspace_members
+    from daimon.core.turn import template_mcp
+    from daimon.testing.factories import make_platform_principal
+
+    request, *_ = template
+    await _prepared(request)
+    request = replace(
+        request,
+        admission=replace(request.admission, routine_sandbox_tools=True),
+        deps=replace(request.deps, settings=bare_settings()),
+    )
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    async with request.deps.sessionmaker.begin() as db:
+        tenant = await db.get(Tenant, request.tenant_id)
+        account = await db.get(Account, request.admission.account_id)
+        assert tenant is not None and account is not None
+        await make_platform_principal(
+            db,
+            platform=tenant.platform,
+            external_id="unlisted-owner",
+            tenant=tenant,
+            account=account,
+        )
+        await workspace_members.replace_members(
+            db, tenant_id=tenant.id, members={}, workspace_name="Guild", now=datetime.now(UTC)
+        )
+    renewed: list[bool] = []
+    original = httpx.MockTransport.handle_async_request
+
+    async def on_interaction(self, call):
+        if not renewed and call.method == "POST" and "interactions" in call.url.path:
+            renewed.append(await _live_turn_token(request))
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", on_interaction)
+    await run_provider_routine(
+        request.deps,
+        request.admission,
+        routine_id=uuid.uuid4(),
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        owner=request.external_user_id,
+        prompt="Use a Daimon tool",
+    )
+    assert renewed == [True]
+
+
+# Without built-in tools, which no provider runs on an agent chat turn.
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "tools": PARAMS["tools"][1:]}], indirect=True
+)
+@pytest.mark.parametrize(
+    "admitted, person, renews",
+    [
+        pytest.param("agent_chat", "leaves", False, id="agent-chat-person-who-left"),
+        pytest.param("agent_chat", "stays", True, id="agent-chat-member"),
+        pytest.param("agent_chat", "no chat account", True, id="agent-chat-without-a-person"),
+        pytest.param("timer", "leaves", True, id="unattended-continuation"),
+    ],
+)
+async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_member(
+    template, monkeypatch, admitted, person, renews
+):
+    """An agent chat turn runs unattended, as nobody can answer a card, yet a person asked."""
+    from daimon.core.agent_chat_turns import ChatCaller, DriveRequest, agent_chat_scope, drive_turn
+    from daimon.core.stores import workspace_members
+    from daimon.core.turn import template_mcp
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn_hold import RequesterOrg
+    from daimon.testing.turn_fakes import RecordingLifecycle
+
+    request, *_ = template
+    await _prepared(request)
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    # The host call gate, which an unattended turn's MCP tools need, is on by default.
+    request = replace(request, deps=replace(request.deps, settings=bare_settings()))
+    admitted_on = AdmitRequest(
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        channel_id=request.admission.origin_channel_id,
+        thread_id=None,
+        role=None,
+        role_ids=(),
+        verified_membership=None,
+        is_dm=False,
+        dm_source_channel_id=None,
+        category_id=None,
+        category_unresolved=False,
+        requester_org=RequesterOrg.HOST,
+        requester_home_id=None,
+        channel_shared=None,
+        origin=admitted,
+        attended=False,
+        spend_person=None,
+        surface=None,
+        principal_platform=None,
+    )
+
+    async def member_list(*user_ids: str) -> None:
+        async with request.deps.sessionmaker.begin() as db:
+            await workspace_members.replace_members(
+                db,
+                tenant_id=request.tenant_id,
+                members=dict.fromkeys(user_ids, False),
+                workspace_name="Workspace",
+                now=request.now(),
+            )
+
+    members: list[str] = []
+    if person != "no chat account":
+        async with request.deps.sessionmaker.begin() as db:
+            members.append((await _requester(db, request)).external_id)
+    await member_list(*members)
+    seen: list[bool] = []
+    original = httpx.MockTransport.handle_async_request
+
+    async def reload_during_the_turn(self, call):
+        if not seen and call.method == "POST" and "interactions" in call.url.path:
+            seen.append(await _live_turn_token(request))
+            await member_list(*(members if person == "stays" else ()))
+            # Only a renewal that began after the reload reaches past this.
+            reloaded = request.now() + template_mcp.RENEW_TTL
+            if not renews:
+                await asyncio.sleep(0.2)
+                async with request.deps.sessionmaker() as db:
+                    rows = [r.renewed_until for r in await _tokens(db, request) if r.renewed_until]
+                seen.append(all(until <= reloaded for until in rows))
+                await member_list(*members)  # back: the same loop was only refused
+            seen.append(await _live_turn_token(request, after=reloaded))
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", reload_during_the_turn)
+
+    async def ignore(_: object) -> None:
+        return None
+
+    state = await drive_turn(
+        request.deps,
+        DriveRequest(
+            admission=replace(request.admission, request=admitted_on),
+            caller=ChatCaller(
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                external_user_id=request.external_user_id,
+            ),
+            scope=agent_chat_scope(uuid.uuid4()),
+            message="Use a Daimon tool",
+            operation_key="template-mcp:agent-chat",
+            reuse_existing=False,
+            cancel=asyncio.Event(),
+            lifecycle=RecordingLifecycle(),
+            on_session=ignore,
+            on_outputs=ignore,
+        ),
+    )
+    assert state.error is None
+    assert seen == [True] * (2 if renews else 3)
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("answers", [True, False], ids=["provider-answers", "provider-fails"])
+async def test_a_routine_whose_owner_leaves_loses_its_tools_and_ends_once(
+    template, monkeypatch, answers
+):
+    """The removal ends the running credential for good; the run ends as any other does."""
+    from daimon.core.provider_routine import run_provider_routine
+    from daimon.core.stores import workspace_members
+    from daimon.core.turn import template_mcp
+    from daimon.core.turn.termination import TerminationReason, termination_reason
+
+    request, *_ = template
+    await _prepared(request)
+    request = replace(
+        request,
+        admission=replace(request.admission, routine_sandbox_tools=True),
+        deps=replace(request.deps, settings=bare_settings()),
+    )
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    async with request.deps.sessionmaker.begin() as db:
+        owner = (await _requester(db, request)).external_id
+        await workspace_members.replace_members(
+            db,
+            tenant_id=request.tenant_id,
+            members={owner: False},
+            workspace_name="Workspace",
+            now=request.now(),
+        )
+    sends: list[bool] = []
+    original = httpx.MockTransport.handle_async_request
+
+    async def owner_leaves(self, call):
+        if "interactions" not in call.url.path:
+            return await original(self, call)
+        if call.method == "POST":
+            sends.append(await _live_turn_token(request))
+            async with request.deps.sessionmaker.begin() as db:
+                await workspace_members.delete_member(
+                    db, tenant_id=request.tenant_id, platform_user_id=owner, now=request.now()
+                )
+        answer = await original(self, call)
+        return answer if answers else httpx.Response(200, json=answer.json() | {"status": "failed"})
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", owner_leaves)
+    run = run_provider_routine(
+        request.deps,
+        request.admission,
+        routine_id=uuid.uuid4(),
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        owner=request.external_user_id,
+        prompt="Use a Daimon tool",
+    )
+    if answers:
+        assert (await run).text == "answer"
+    else:
+        with pytest.raises(TurnError) as ended:
+            await run
+        assert termination_reason(ended.value) is TerminationReason.UPSTREAM
+    assert sends == [True], "one send, with a live credential, and no retry without one"
+    async with request.deps.sessionmaker() as db:
+        (row,) = [r for r in await _tokens(db, request) if r.renewed_until is not None]
+    assert row.revoked_at is not None
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_credential_minted_after_a_failed_mint_is_renewed_too(template, monkeypatch):
+    """Only the end of the turn switches renewal off, not one mint the server refused."""
+    from daimon.core.turn import template_mcp
+
+    request, *_ = template
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    original = httpx.MockTransport.handle_async_request
+    refused: list[bool] = []
+
+    async def refuse_once(self, call):
+        if call.url.host == "mcp.invalid" and not refused:
+            refused.append(True)
+            return httpx.Response(503, json={"error": "unavailable"})
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", refuse_once)
+    assert runtime.start_credential_renewal is not None
+    runtime.start_credential_renewal(False)
+    try:
+        with pytest.raises(ScopeViolation):
+            await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+        assert refused == [True]
+        token = await transport.mcp_secrets(
+            request.scope, connection.credential_ref, connection.url
+        )
+        await _renewed(request, token)
+    finally:
+        await runtime.end_of_turn()
+    assert not any(
+        task.get_name() == "provider_turn.credential_renew" for task in asyncio.all_tasks()
+    )
 
 
 GATED = (
@@ -1108,6 +1581,74 @@ def no_agent_notices(monkeypatch):
 
     monkeypatch.setattr(run_module, "_with_agent_notices", unchanged)
     monkeypatch.setattr(run_module, "_queue_agent_notices", dropped)
+
+
+async def test_cancel_in_runner_preamble_never_starts_credential_renewal(monkeypatch):
+    from types import SimpleNamespace
+
+    from daimon.core.turn import run as run_module
+
+    async def cancelled(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    # patch-ok: inject cancellation at the existing preamble await, before its guard.
+    monkeypatch.setattr(run_module, "_with_handoff_summary", cancelled)
+    started: list[bool] = []
+    finalized: list[bool] = []
+
+    async def finalize() -> None:
+        finalized.append(True)
+
+    prepared = SimpleNamespace(
+        continuity=CONTINUED,
+        watermark=None,
+        reused=False,
+        snapshot=None,
+        admission=SimpleNamespace(observation=SimpleNamespace(model_by_session={})),
+        _start_credential_renewal=started.append,
+        _finalize=finalize,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await run_module.run_prepared_turn(
+            SimpleNamespace(),  # pyright: ignore[reportArgumentType]
+            prepared,  # pyright: ignore[reportArgumentType]
+            tenant_id=uuid.uuid4(),
+            platform="discord",
+            thread_id="t",
+            external_user_id="u",
+            user_message="m",
+            lifecycle=None,  # pyright: ignore[reportArgumentType]
+            cancel=asyncio.Event(),
+            reseed_user_message=None,  # pyright: ignore[reportArgumentType]
+            recovery_lifecycle=None,  # pyright: ignore[reportArgumentType]
+        )
+    assert started == [] and finalized == [], "the preamble never entered the guarded run"
+
+
+async def test_inline_credential_finalizer_preserves_its_callers_cancel() -> None:
+    from daimon.core.turn.template_mcp import TemplateMCPCredential
+
+    started, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def renewal() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            stopping.set()
+            await release.wait()
+
+    credential = object.__new__(TemplateMCPCredential)
+    credential._renewal = asyncio.create_task(renewal())  # pyright: ignore[reportPrivateUsage]
+    credential._minted = None  # pyright: ignore[reportPrivateUsage]
+    credential._running = True  # pyright: ignore[reportPrivateUsage]
+    await started.wait()
+    caller = asyncio.create_task(credential.finalize())
+    await stopping.wait()
+    caller.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
 
 
 @pytest.mark.usefixtures("no_agent_notices")
