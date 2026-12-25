@@ -88,7 +88,7 @@ class Connector:
     default: Permission
     tools: Mapping[str, Permission] = field(default_factory=dict[str, Permission])
     moved_to: tuple[uuid.UUID, ...] = ()
-    """The connections it became (`connections.moved`): people's sign-ins are kept there."""
+    """The connections it became (`connection.moved`): people's sign-ins are kept there."""
 
     def permission(self, tool: str) -> Permission:
         return self.tools.get(tool, self.default)

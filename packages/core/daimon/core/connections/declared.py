@@ -189,13 +189,13 @@ async def refresh(
                 if tenant is not None:
                     await _put(session, tenant.id, _named_in(identity, workspace))
         except (SQLAlchemyError, StoreError, OSError):
-            log.exception("connections.refresh_failed", workspace=workspace)
+            log.exception("connection.refresh_failed", workspace=workspace)
     try:
         async with sessions.begin() as session:
             if withdrawn := await store.withdraw_signed(session, declared=named):
-                log.info("connections.withdrawn", count=withdrawn)
+                log.info("connection.withdrawn", count=withdrawn)
     except (SQLAlchemyError, StoreError, OSError):
-        log.exception("connections.withdraw_failed")
+        log.exception("connection.withdraw_failed")
 
 
 async def add_new(
@@ -238,7 +238,7 @@ async def _put(
                 to=key,
                 set_by="daimon",
             )
-            log.info("connections.key_changed", connection_id=str(holder.id), key=key)
+            log.info("connection.key_changed", connection_id=str(holder.id), key=key)
         await store.upsert_signed(
             session,
             tenant_id=tenant_id,

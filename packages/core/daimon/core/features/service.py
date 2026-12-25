@@ -487,7 +487,7 @@ async def _check_admin_on(
     try:
         admin = not actor.via_agent_key and await actor.admin_for(None)
     except Exception:  # named boundary: an unreadable admin state never turns it on
-        log.warning("feature.admin_unreadable", key=spec.key, exc_info=True)
+        log.warning("feature.admin_read_failed", key=spec.key, exc_info=True)
         admin = False
     if not admin:
         who = admin_word(platform)

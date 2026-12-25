@@ -136,7 +136,7 @@ async def safety_of(
     try:
         names = await names_of(sessions, reach)
     except Exception:  # named boundary: as a rule that cannot be read, it refuses or asks
-        log.warning("connections.names_unread", exc_info=True)
+        log.warning("connection.names_read_failed", exc_info=True)
         names, unread = [reach.handle], True
     found = [
         await _judged(

@@ -454,7 +454,7 @@ async def _answer(
             link = start_url(deps.app_root_url, state=flow.state)
             return Step("link", link=link, row=row, state="received")
         row = await _finish(session, deps, person, row, shown, conn, listed)
-    log.info("connections.connect.pressed", kind=row.kind, connection_id=str(conn.id))
+    log.info("connection.connect_pressed", kind=row.kind, connection_id=str(conn.id))
     return Step("done", row=row)
 
 
@@ -518,7 +518,7 @@ async def _heard(
     except McpCallError as err:
         if err.kind == "refused" and err.status in (401, 403):
             raise _Stop(f"{plain(row.target)} asks for a sign-in now. {_ASK_AGAIN}") from None
-        log.info("connections.connect.not_listed", failure=err.kind)
+        log.info("connection.connect_not_listed", failure=err.kind)
         return ()
 
 
@@ -611,7 +611,7 @@ async def signed_in(
         try:
             listed = await look.listing(deps.upstream, flow.mcp_server_url, token)
         except McpCallError as err:
-            log.info("connections.connect.not_listed", failure=err.kind)
+            log.info("connection.connect_not_listed", failure=err.kind)
             listed = ()
 
         async def finish(session: AsyncSession, conn: ConnectionRow) -> None:

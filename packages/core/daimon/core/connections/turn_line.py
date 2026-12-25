@@ -86,7 +86,7 @@ async def connections_line(
                 **await _titles(sessions, settings, use, tenant_id=turn.place.tenant_id),
             }
     except Exception:  # named boundary: the message goes out without the line
-        log.warning("connections.line_unreadable", exc_info=True)
+        log.warning("connection.line_read_failed", exc_info=True)
         return ""
     if not isinstance(use, AgentUse):
         return ""

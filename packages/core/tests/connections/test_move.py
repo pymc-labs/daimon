@@ -624,7 +624,7 @@ async def test_without_a_public_address_the_agent_keeps_its_server(install: Inst
     install.now = NOW + timedelta(days=6)
     with capture_logs() as logs:
         assert await install.sweep() is False, "its days are put off again next hour"
-    [skipped] = [each for each in logs if each["event"] == "connections.move_skipped"]
+    [skipped] = [each for each in logs if each["event"] == "connection.move_skipped"]
     assert skipped["reason"] == "DAIMON_MCP__PUBLIC_URL is not set"
     assert install.servers() and not await install.held()
 

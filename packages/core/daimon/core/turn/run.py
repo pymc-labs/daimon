@@ -791,7 +791,7 @@ async def _connections(
                 starts=(human, attended),
             )
     except Exception:  # named boundary: the message goes out without the line
-        log.warning("connections.line_unreadable", exc_info=True)
+        log.warning("connection.line_read_failed", exc_info=True)
         return "", None
     if found is None:
         return "", None

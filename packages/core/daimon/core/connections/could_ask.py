@@ -139,7 +139,7 @@ async def who_could_ask(
         ValueError,
     ) as err:
         log.warning(
-            "connections.askers_unread", agent_id=str(agent.id), error=f"{type(err).__name__}"
+            "connection.askers_read_failed", agent_id=str(agent.id), error=f"{type(err).__name__}"
         )
         return CouldAsk(frozenset(), ready=False)
 

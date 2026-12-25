@@ -135,7 +135,7 @@ async def person_of(
     try:
         found = await get_account_with_tenant(session, account_id=account_id)
     except MultipleResultsFound:
-        log.warning("connections.person_ambiguous", account_id=str(account_id))
+        log.warning("connection.person_matched_twice", account_id=str(account_id))
         return None
     if (
         found is None

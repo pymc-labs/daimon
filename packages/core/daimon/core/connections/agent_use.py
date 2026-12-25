@@ -589,7 +589,7 @@ async def agent_use(
     try:
         return await _read(sessions, settings, turn, now)
     except Exception:  # named boundary: what can't be read is never used
-        log.warning("connections.agent_use_unreadable", exc_info=True)
+        log.warning("connection.agent_use_read_failed", exc_info=True)
         return Refused(UNCHECKED)
 
 
@@ -849,7 +849,7 @@ async def room_at(
             ids = await space_ids(session, tenant_id=place.tenant_id)
         decision = await decide_operation(sessions, place, _ROOM, clock=lambda: now)
     except Exception:  # named boundary: a room that can't be read is never open
-        log.warning("connections.room_unreadable", exc_info=True)
+        log.warning("connection.room_read_failed", exc_info=True)
         return Room("unreadable")
     return room_of(place, audience, decision, ids.named)
 
@@ -877,7 +877,7 @@ async def member_owners(
                     members.add(account_id)
             return frozenset(members)
     except Exception:  # named boundary: an unreadable owner or role means asking first
-        log.warning("connections.owners_unreadable", exc_info=True)
+        log.warning("connection.owners_read_failed", exc_info=True)
         return None
 
 

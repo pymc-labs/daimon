@@ -559,7 +559,7 @@ async def _tell_share(
     )
     name = conn.name if conn is not None else agent.name if agent is not None else None
     if user is None or name is None:
-        log.info("connection.share_not_told", share_id=str(share.id), reached=user is not None)
+        log.info("connection.share_untold", share_id=str(share.id), reached=user is not None)
         return 0
     card = shared_card(
         name,

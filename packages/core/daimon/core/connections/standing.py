@@ -227,7 +227,7 @@ async def ask(
                 connection_id=connection_id,
             )
     except Exception:  # named boundary: a note that cannot be written never fails the run
-        log.warning("connections.run_ask_failed", exc_info=True)
+        log.warning("connection.run_ask_failed", exc_info=True)
         return False
 
 
@@ -249,7 +249,7 @@ async def owner_gone(
                 place_id=place_id,
             )
     except Exception:  # named boundary: as `ask`
-        log.warning("connections.run_lost_failed", exc_info=True)
+        log.warning("connection.run_lost_failed", exc_info=True)
 
 
 @dataclass(frozen=True)

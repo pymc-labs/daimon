@@ -117,7 +117,7 @@ async def answer(
         step = await connect.press(deps, presser, row.token, choice=choice, key=key)
     except Exception as err:
         # Boundary: class name only, as the exception may carry the submitted key.
-        log.warning("connection_cards.press_failed", err_type=type(err).__name__)
+        log.warning("connection.card_press_failed", err_type=type(err).__name__)
         await say(connect.FAILED, error=True)
         return
     if step.row is not None:
@@ -232,7 +232,7 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
         pressed = await chat_cards.press(deps.changes, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
-        log.exception("connection_card.press_failed", custom_id=custom_id)
+        log.exception("connection.card_press_failed", custom_id=custom_id)
         await say(chat_cards.UNAVAILABLE)
         return
     if isinstance(pressed, Refused):
@@ -247,7 +247,7 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
         )
     except SlackApiError as err:
         log.warning(
-            "connection_card.edit_failed",
+            "connection.card_edit_failed",
             error=str(err.response.get("error", "slack_api_error")),  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]
         )
 

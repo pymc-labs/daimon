@@ -35,7 +35,7 @@ async def move_servers(state: ServerMove) -> None:
     try:
         done = await sweep(state.deps, again=not state.started)
     except Exception:  # named boundary: nothing in the move may end the scheduler's other loops
-        log.exception("connections.sweep_failed")
+        log.exception("connection.sweep_failed")
         return
     state.started = state.started or done is not None
     if done:

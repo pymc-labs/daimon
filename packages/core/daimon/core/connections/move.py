@@ -124,7 +124,7 @@ async def before_turn(
     except NotYet:
         return agent
     except Exception:  # named boundary: a move that fails must not cost the person their turn
-        log.warning("connections.move_failed", agent_id=agent_id, exc_info=True)
+        log.warning("connection.move_failed", agent_id=agent_id, exc_info=True)
         return agent
     if cache is not None:
         cache.agents.pop((tenant_id, agent_id), None)
@@ -173,7 +173,7 @@ async def move_agent(
         updated = await definitions.change(deps, tenant_id, agent_id, still_there)
     except definitions.AgentGone:
         return None
-    log.info("connections.moved", agent_id=agent_id, servers=len(servers))
+    log.info("connection.moved", agent_id=agent_id, servers=len(servers))
     return updated
 
 
@@ -787,7 +787,7 @@ async def undo(deps: CallDeps, tenant_id: uuid.UUID) -> list[Undone]:
         try:
             undone = await _undo_agent(deps, tenant_id, agent_id)
         except Exception:  # named boundary: one agent must not stop the others
-            log.warning("connections.undo_failed", agent_id=agent_id, exc_info=True)
+            log.warning("connection.undo_failed", agent_id=agent_id, exc_info=True)
             undone = Undone(name, (), (), (), failed=True)
         if undone is not None:
             done.append(undone)

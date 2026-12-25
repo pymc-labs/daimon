@@ -135,7 +135,7 @@ async def tell_admins(
             try:
                 sent = await send(tenant_id, admin.platform_user_id, message)
             except Exception as err:  # named boundary: a chat API call for one admin
-                log.warning("connections.move_notice_failed", error=type(err).__name__)
+                log.warning("connection.move_notice_failed", error=type(err).__name__)
                 continue
             reached += sent is not None
         told += reached
@@ -144,5 +144,5 @@ async def tell_admins(
                 await moves.unclaim(session, tenant_id=tenant_id, claimed_at=now)
         elif not admins:
             names = sorted({row.name for row in rows})
-            log.warning("connections.move_no_admin", tenant_id=str(tenant_id), servers=names)
+            log.warning("connection.move_admin_missed", tenant_id=str(tenant_id), servers=names)
     return told

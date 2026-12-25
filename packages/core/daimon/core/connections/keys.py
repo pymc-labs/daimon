@@ -69,7 +69,7 @@ async def check(deps: UpstreamDeps, name: str, url: str, value: str) -> Keyed | 
     except McpCallError as err:
         if err.kind == "refused" and err.status in (401, 403):
             return Refused(f"{name} did not accept this key. Check it and try again.")
-        log.info("connections.key.not_listed", failure=err.kind)
+        log.info("connection.key_not_listed", failure=err.kind)
         return Keyed(key, ())
 
 

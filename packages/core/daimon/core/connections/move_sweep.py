@@ -185,7 +185,7 @@ async def list_moved(deps: CallDeps) -> bool:
                 return look
             except Exception:  # named boundary: one server must not stop the others
                 log.warning(
-                    "connections.move_listing_failed",
+                    "connection.move_listing_failed",
                     connection_id=str(connection_id),
                     exc_info=True,
                 )
@@ -209,7 +209,7 @@ async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool 
     waits, and what is found in a definition is reviewed by an admin."""
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     if deps.settings.mcp.public_url is None:
-        log.warning("connections.move_skipped", reason="DAIMON_MCP__PUBLIC_URL is not set")
+        log.warning("connection.move_skipped", reason="DAIMON_MCP__PUBLIC_URL is not set")
         # The days count from when there is one, so this puts their end off every hour.
         async with sessions.begin() as session:
             return not await moves.set_open_until(session, now + APPROVE_FOR)
@@ -238,7 +238,7 @@ async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool 
                 await keep_data_servers(deps, tenant_id, agents)
                 left = await _move_all(deps, tenant_id, agents, again=again, pace_s=pace_s)
             except Exception:  # named boundary: one workspace must not stop the others
-                log.warning("connections.move_failed", tenant_id=str(tenant_id), exc_info=True)
+                log.warning("connection.move_failed", tenant_id=str(tenant_id), exc_info=True)
             done = done and not left
             if not left or (until is not None and until <= now):
                 over.append(tenant_id)
@@ -268,7 +268,7 @@ async def _move_all(
         except NotYet:
             left += 1
         except Exception:  # named boundary: one agent must not stop the others
-            log.warning("connections.move_failed", agent_id=str(agent.id), exc_info=True)
+            log.warning("connection.move_failed", agent_id=str(agent.id), exc_info=True)
             left += 1
         await asyncio.sleep(pace_s)
     return left

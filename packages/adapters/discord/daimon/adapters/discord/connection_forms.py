@@ -142,7 +142,7 @@ async def _answer(
         return
     except Exception as err:
         # Class name only: the exception may carry the submitted key.
-        _log.warning("connection_forms.press_failed", err_type=type(err).__name__)
+        _log.warning("connection.form_press_failed", err_type=type(err).__name__)
         await _say(interaction, connect.FAILED)
         return
     if step.row is not None:

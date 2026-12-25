@@ -134,7 +134,7 @@ class TeamsConnectionCards:
             user = row.requester_platform_user_id
             native = (await admin_caller(self._runtime, user_id=user)).is_server_admin
             step = await self._step(row.tenant_id, user, native, row, choice, None)
-            log.info("teams.connection.press_resumed", outcome=step.kind)
+            log.info("connection.card_press_resumed", outcome=step.kind)
             await self._draw(step, SERVICE_URL)
             if step.row is None:
                 await connect.let_go(deps, row)
@@ -175,7 +175,7 @@ class TeamsConnectionCards:
             return await chat_cards.press(deps.changes, self._runtime.settings, presser, custom_id)
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
-            log.exception("teams.connection.request_press_failed", custom_id=custom_id)
+            log.exception("connection.request_press_failed", custom_id=custom_id)
             return Refused(chat_cards.UNAVAILABLE)
 
     async def _press(
@@ -205,7 +205,7 @@ class TeamsConnectionCards:
             return await connect.press(deps, presser, row.token, choice=choice, key=key)
         except Exception as err:
             # Boundary: class name only, as the exception may carry the submitted key.
-            log.warning("teams.connection.press_failed", err_type=type(err).__name__)
+            log.warning("connection.card_press_failed", err_type=type(err).__name__)
             return Step("refused", connect.FAILED)
 
     def _presser(self, tenant_id: uuid.UUID, user_id: str, admin: bool) -> Presser:
@@ -262,7 +262,7 @@ class TeamsConnectionCards:
             )
         except TEAMS_SEND_ERRORS as err:
             # A sign-in link must not fall back to a message everyone reads.
-            log.warning("teams.connection.tell_failed", err_type=type(err).__name__)
+            log.warning("connection.card_tell_failed", err_type=type(err).__name__)
 
 
 __all__ = [

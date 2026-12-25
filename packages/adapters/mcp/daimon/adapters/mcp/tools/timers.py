@@ -74,7 +74,7 @@ async def _own_turn(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginR
                 shared=auth.requester_account_id is not None,
             )
     except Exception:  # named boundary: a read that fails never stops the timer
-        log.warning("timers.own_turn_unreadable", exc_info=True)
+        log.warning("timers.own_turn_read_failed", exc_info=True)
         return False
     return found is not None and found[1].own
 

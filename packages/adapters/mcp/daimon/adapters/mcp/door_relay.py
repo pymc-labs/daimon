@@ -288,7 +288,7 @@ def at_its_level(
             try:
                 why = await why_not(request.credential, request.declaration.name, tool)
             except Exception as error:
-                log.warning("door.level_unchecked", error_type=type(error).__name__)
+                log.warning("door.level_check_failed", error_type=type(error).__name__)
                 why = UNCHECKED
             if why is not None and listing:
                 return JSONResponse(

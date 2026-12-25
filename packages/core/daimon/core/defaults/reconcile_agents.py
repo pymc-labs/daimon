@@ -303,7 +303,7 @@ def _without_refused(spec: AgentSpec, settings: Settings | None) -> AgentSpec:
     }
     if not gone:
         return spec
-    _log.warning("reconcile.servers_skipped_add_as_connections", name=spec.name, servers=[*gone])
+    _log.warning("reconcile.servers_skipped", name=spec.name, servers=[*gone])
     return spec.model_copy(
         update={
             "mcp_servers": [s for s in spec.mcp_servers or () if s["name"] not in gone],

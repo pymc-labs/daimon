@@ -202,7 +202,7 @@ async def test_connections_that_cannot_be_read_cost_the_message_that_line_alone(
     finally:
         event.remove(engine, "before_cursor_execute", down)
     assert "<connections>" not in sent and "When does acme renew?" in sent
-    assert "connections.line_unreadable" in [entry["event"] for entry in logs]
+    assert "connection.line_read_failed" in [entry["event"] for entry in logs]
 
 
 async def test_a_named_connection_answers_a_message_once_its_tool_is_approved(chat: Chat) -> None:

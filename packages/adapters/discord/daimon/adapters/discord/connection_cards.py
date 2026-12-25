@@ -67,7 +67,7 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
         await interaction.response.defer()
     except discord.NotFound:
         log.info(
-            "connection_card.press_expired", custom_id=custom_id, rule="discord_interaction_window"
+            "connection.card_press_expired", custom_id=custom_id, rule="discord_interaction_window"
         )
         return
     try:
@@ -79,7 +79,7 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
         pressed = await chat_cards.press(deps.changes, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
-        log.exception("connection_card.press_failed", custom_id=custom_id)
+        log.exception("connection.card_press_failed", custom_id=custom_id)
         await _say(interaction, chat_cards.UNAVAILABLE)
         return
     try:
@@ -91,7 +91,7 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
             )
     except discord.NotFound:
         log.info(
-            "connection_card.press_expired", custom_id=custom_id, rule="discord_interaction_window"
+            "connection.card_press_expired", custom_id=custom_id, rule="discord_interaction_window"
         )
 
 

@@ -226,7 +226,7 @@ async def tell(
             sent += int(await send(ask.tenant_id, user, card) is not None)
         except Exception as err:
             # Boundary: a chat API call; the web app still shows what the task lacks.
-            log.warning("connection.run_ask_failed", error=type(err).__name__)
+            log.warning("connection.run_card_failed", error=type(err).__name__)
     return sent if sent or not users else None
 
 

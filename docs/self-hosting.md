@@ -195,7 +195,7 @@ copied rows do not come back.
 
 ### Move agents' servers to connections
 
-An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. The scheduler does this when it starts, then each hour until nothing is left. An agent's next turn moves its servers too. The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url). Without it agents keep their servers, and the log says `connections.move_skipped` each hour.
+An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. The scheduler does this when it starts, then each hour until nothing is left. An agent's next turn moves its servers too. The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url). Without it agents keep their servers, and the log says `connection.move_skipped` each hour.
 
 An agent waits until Daimon can tell who could ask it and has loaded the workspace's member list. That takes minutes, and at most 7 days. Until then the agent works as before.
 

@@ -260,7 +260,7 @@ def build_oauth_mcp_routes(
                     expected = await discovered_issuer(http, flow=flow, clients=clients)
             except (DaimonError, httpx.HTTPError) as err:
                 log.warning(
-                    "mcp_oauth.issuer_unchecked",
+                    "mcp_oauth.issuer_check_failed",
                     mcp_server_url=flow.mcp_server_url,
                     err_type=type(err).__name__,
                     error=str(err)[:300],

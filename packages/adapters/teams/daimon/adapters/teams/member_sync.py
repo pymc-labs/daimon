@@ -151,7 +151,7 @@ class TeamMembers:
                     self.wake()
             except Exception:
                 # Boundary: a failed round is tried again; until then the last answer stands.
-                log.exception("teams.members.round_failed")
+                log.exception("teams.member_round_failed")
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._woken.wait(), ROUND_S)
             await asyncio.sleep(WAKE_GAP_S)
@@ -167,7 +167,7 @@ class TeamMembers:
             try:
                 rosters.append(await self._read(team_id))
             except TEAMS_SEND_ERRORS as err:
-                log.info("teams.members.team_failed", error=type(err).__name__)
+                log.info("teams.member_team_failed", error=type(err).__name__)
         found = listed(rosters, ours=self._ours)
         complete = len(rosters) == len(teams)
         read = [chat for chat in chats if self._partner.get(chat) not in found]
@@ -180,7 +180,7 @@ class TeamMembers:
                 # The bot is out of the chat, or it is gone: nobody is in it.
                 gone = isinstance(err, HTTPStatusError) and err.response.status_code in (403, 404)
                 complete = complete and gone
-                log.info("teams.members.chat_failed", error=type(err).__name__)
+                log.info("teams.member_chat_failed", error=type(err).__name__)
                 continue
             for user_id in person:
                 self._partner[chat] = user_id
@@ -205,7 +205,7 @@ class TeamMembers:
             await connection_requests.forget_left(
                 session, tenant_id=self._tenant_id, platform="teams", user_ids=left
             )
-        log.info("teams.members.read", teams=len(rosters), people=len(found), left=len(left))
+        log.info("teams.members_read", teams=len(rosters), people=len(found), left=len(left))
         return True
 
     async def _read(self, conversation_id: str) -> Sequence[TeamsChannelAccount]:
