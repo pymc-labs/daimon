@@ -555,6 +555,20 @@ async def test_a_new_thread_on_a_full_harness_says_it_is_busy(composed):
     assert wire.posts == 0
 
 
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_new_thread_on_an_unreachable_harness_never_says_it_may_still_work(composed):
+    request, wire, _, _ = composed
+
+    def refuse(call):
+        raise httpx.ConnectError("down", request=call)
+
+    wire.intercept = refuse
+    notice = await failed_reply(request)
+    assert notice.title == "Daimon's AI service failed on this reply."
+    assert notice.next_step == "@mention Daimon to try again."
+    assert wire.posts == 0
+
+
 @pytest.mark.parametrize("prior_observations", [0, 501])
 async def test_two_real_host_turns_keep_roots_and_usage_separate(composed, prior_observations):
     from daimon.core.turn.outcomes import drain_outcomes
