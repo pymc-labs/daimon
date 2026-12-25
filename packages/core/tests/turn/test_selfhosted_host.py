@@ -687,6 +687,10 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "restarted_decision"),
         (False, False, "ask_deny"),
         (False, False, "ask_disabled"),
+        (False, False, "page_team"),
+        (False, False, "page_team_safety"),
+        (False, False, "page_public"),
+        (False, False, "page_team_own_ask"),
         (False, False, "mcp_ask_accept"),
         (False, False, "stored_deny"),
         (False, False, "proxy_default"),
@@ -755,6 +759,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             tenant_id=TENANT,
             policy=TenantAccessPolicy(
                 enabled_backends=("anthropic", "selfhosted"),
+                # An agent tied to its rooms asks before publishing.
+                agent_channel_pins={"test": (REVISION.channel.channel_id,)}
+                if scenario.startswith("page")
+                else {},
             ),
         )
         await mux_state.put_config_revision(db, REVISION)
@@ -842,6 +850,11 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                     name="reports",
                     kind="mcp_toolset",
                     permission="auto" if scenario.startswith("inspection") else "ask",
+                ),
+                *(
+                    (ToolSpec(name="daimon-mcp", kind="mcp_toolset", permission="ask"),)
+                    if scenario == "page_team_own_ask"
+                    else ()
                 ),
             ),
             mcp_servers=(
@@ -965,6 +978,15 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             _env_file=None,
         )
         request = replace(request, deps=replace(request.deps, settings=off))
+    if scenario.startswith("page"):
+        pages_on = Settings(
+            database={"url": os.environ["DAIMON_DATABASE__TEST_URL"]},
+            features={"artifacts": "on"},
+            artifact_pages={"workspaces": "*"},
+            web={"public_url": "https://daimon.example"},
+            _env_file=None,
+        )
+        request = replace(request, deps=replace(request.deps, settings=pages_on))
     monkeypatch.setenv("DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST", "offline")
     # Supply the tempting secret too: refusal must come from destination
     # authority, rather than from the referenced variable being absent.
@@ -1002,9 +1024,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         "mcp_ask_accept",
         "stored_deny",
         "proxy_safety",
-    ) or scenario.startswith("inspection")
+    ) or scenario.startswith(("inspection", "page"))
     if approval_case and scenario not in {
         "ask_disabled",
+        "page_team",
+        "page_public",
+        "page_team_own_ask",
         "inspection_safety_off_unattended",
     }:
         from daimon.core.tool_safety import ToolSafetyPolicy
@@ -1212,8 +1237,17 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             and (approval_case or scenario == "proxy_default")
         ):
             body = json.loads(call.content)
+            tool_input = (
+                {"name": "get_current_time", "arguments": {}}
+                if scenario.startswith("proxy")
+                else {"slug": "votes", "access": "public" if scenario == "page_public" else None}
+                if scenario.startswith("page")
+                else {"path": "result.txt"}
+            )
             tool = (
-                "reports/get_report"
+                "daimon-mcp/artifact_publish"
+                if scenario.startswith("page")
+                else "reports/get_report"
                 if scenario == "stored_deny" or scenario.startswith("inspection")
                 else "reports/summarize"
                 if scenario == "mcp_ask_accept"
@@ -1239,9 +1273,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                             call_id="call-approval",
                             name=tool,
                             executor="mcp" if "/" in tool else "agent",
-                            input={"name": "get_current_time", "arguments": {}}
-                            if scenario.startswith("proxy")
-                            else {"path": "result.txt"},
+                            input=tool_input,
                         ),
                     )
                 )
@@ -1256,9 +1288,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                             action_id="approval",
                             call_id="call-approval",
                             name=tool,
-                            input={"name": "get_current_time", "arguments": {}}
-                            if scenario.startswith("proxy")
-                            else {"path": "result.txt"},
+                            input=tool_input,
                         ),
                     )
                 )
@@ -1385,9 +1415,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         ]
         assert len(cards) == (
             0
-            if scenario in ("stored_deny", "proxy_safety") or scenario.startswith("inspection")
+            if scenario in ("stored_deny", "proxy_safety", "page_team", "page_team_safety")
+            or scenario.startswith("inspection")
             else 1
-        )
+        ), "the host's own pause on a team page is no card; the agent's own ask is"
         assert bool(executions) == (scenario not in ("ask_deny", "stored_deny"))
         assert action_headers == turn_headers, "a decision carries the reply's own credential"
     if scenario == "proxy_default":

@@ -449,7 +449,8 @@ async def page_publish_decision(
     agent: AgentRef,
     origin: Place,
     hold: TurnHold | None,
-    platform: str | None,
+    account_id: uuid.UUID | None,
+    chat_admin: bool,
     slug: str,
     title: str | None,
     access: str | None,
@@ -460,14 +461,14 @@ async def page_publish_decision(
 
     A guest who can already open the page, as reader, editor or owner, counts: they get
     the new version. An unreadable page is treated as public. An unresolved agent must ask.
-    A page its requester cannot use keeps its stored title and names off the card.
+    `account_id` is the requester's, as the turn knows it, and `chat_admin` their admin
+    standing in chat. Where the page tools would not answer them, the card keeps the stored
+    title and names off, and shows whom they name as they typed it.
     A tool or room rule can still add a card independently of this decision.
     """
-    from daimon.core.artifact_pages.access import can_use_with_tools, role_of
     from daimon.core.artifact_pages.standing import visitor_accounts
     from daimon.core.authz import Action, authorize
-    from daimon.core.stores import artifact_pages, identity, web_people
-    from daimon.core.web_roles_rules import is_admin, role_of_account
+    from daimon.core.stores import artifact_pages, identity, tenants, web_people
 
     try:
         # A savepoint: the reads below still work after this one failed.
@@ -482,36 +483,22 @@ async def page_publish_decision(
     listed_editors = cast(list[object], editors) if isinstance(editors, list) else None
     # Everyone named on the page after this call; None where no account is known.
     named: list[tuple[uuid.UUID | None, str]] = []
-    closed_to_requester = False
+    # The page tools' own rule; a client's or a held turn reaches none of them.
+    if account_id is None or subject.client or hold is not None:
+        closed_to_requester = True
+    elif existing is not None:
+        closed_to_requester = (
+            await artifact_pages.tool_role(db, existing, account_id, chat_admin=chat_admin)
+            == "none"
+        )
+    else:
+        closed_to_requester = (
+            await artifact_pages.tool_standing(
+                db, tenant_id=tenant_id, account_id=account_id, chat_admin=chat_admin
+            )
+            is None
+        )
     if existing is not None:
-        asker = (
-            await identity.find_platform_principal(
-                db,
-                tenant_id=tenant_id,
-                platform=platform,
-                external_id=subject.platform_user_id,
-            )
-            if platform is not None and subject.platform_user_id is not None
-            else None
-        )
-        account_id = asker.account_id if asker is not None else None
-        standing = (
-            await role_of_account(
-                db, tenant_id=tenant_id, account_id=account_id, chat_admin=subject.is_admin
-            )
-            if account_id is not None
-            else None
-        )
-        # The page tools' own test: they answer "no page" to anyone who fails it.
-        closed_to_requester = not can_use_with_tools(
-            existing,
-            role_of(
-                existing,
-                account_id,
-                is_admin=standing is not None and is_admin(standing),
-                visitor=False,
-            ),
-        )
         stored = (
             existing.owner_account_id,
             *(existing.editors if listed_editors is None else ()),
@@ -525,6 +512,9 @@ async def page_publish_decision(
             for account in dict.fromkeys(stored)
         )
     on_page = len(named)
+    # A chat id names a member on the workspace's own platform, from the web app too.
+    tenant = await tenants.get_tenant(db, tenant_id)
+    platform = tenant.platform if tenant is not None else None
     for ref in (*(listed or ()), *(listed_editors or ())):
         if not isinstance(ref, str):
             continue
@@ -543,7 +533,7 @@ async def page_publish_decision(
                 db, tenant_id=tenant_id, platform=platform, platform_user_id=bare
             )
         if person is not None:
-            named.append((person.account_id, person.display_name))
+            named.append((person.account_id, bare if closed_to_requester else person.display_name))
             continue
         principal = (
             await identity.find_platform_principal(
@@ -578,7 +568,7 @@ async def page_publish_decision(
             readers += [n for account, n in shown if not is_guest(account) and account != owner]
         else:
             readers.insert(0, "Everyone on the team")
-        if closed_to_requester:
+        if closed_to_requester and existing is not None:
             readers.append("People already on the page")
         audience = _name_list(readers) or "Named readers"
     decision = authorize(
@@ -1654,8 +1644,9 @@ def session_tools_for_policy(
         ),
         *sorted(confirmed_tools),
         *(sorted(PUBLISH_TOOLS) if asks_before_publishing else ()),
-        *(("artifact_publish",) if asks_before_publishing else ()),
         *sorted(rule_asked),
+        # Last: a session bound before pages asked is this list without it (`_session_gate`).
+        *(("artifact_publish",) if asks_before_publishing else ()),
     )
     changed = False
     out: list[dict[str, Any]] = []

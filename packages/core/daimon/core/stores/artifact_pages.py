@@ -53,6 +53,7 @@ from daimon.core.stores.domain import (
     PageLock,
     WebArtifactRef,
 )
+from daimon.core.web_identity import WebRoleName
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from pydantic import JsonValue
 from sqlalchemy import (
@@ -205,6 +206,21 @@ async def _require_inviter_or_admin(
             )
 
 
+async def tool_standing(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, chat_admin: bool
+) -> WebRoleName | None:
+    """The account's workspace role when page tools answer it at all: None for a suspended
+    person, a visitor or an outsider."""
+    standing = await role_of_account(
+        session, tenant_id=tenant_id, account_id=account_id, chat_admin=chat_admin
+    )
+    if standing is None or standing == "visitor":
+        return None
+    if await visitor_accounts(session, tenant_id=tenant_id, account_ids=[account_id]):
+        return None
+    return standing
+
+
 async def tool_role(
     session: AsyncSession, artifact: ArtifactRow, account_id: uuid.UUID, *, chat_admin: bool
 ) -> Role:
@@ -212,13 +228,11 @@ async def tool_role(
     a visitor or an outsider never may (`access.can_use_with_tools` for the rest), and a
     workspace page's members are its viewers. Page watches are made and fed under this one
     rule."""
-    standing = await role_of_account(
+    standing = await tool_standing(
         session, tenant_id=artifact.tenant_id, account_id=account_id, chat_admin=chat_admin
     )
     # A locked page's tools are the tool layer's own narrow path; nothing here feeds it.
-    if artifact.lock is not None or standing is None or standing == "visitor":
-        return "none"
-    if await visitor_accounts(session, tenant_id=artifact.tenant_id, account_ids=[account_id]):
+    if artifact.lock is not None or standing is None:
         return "none"
     role = access.role_of(artifact, account_id, is_admin=is_admin(standing), visitor=False)
     if not access.can_use_with_tools(artifact, role):

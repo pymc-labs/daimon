@@ -70,6 +70,7 @@ from daimon.core.tool_safety import (
     gate_protected_tool,
     is_publish_call,
     operator_refusal,
+    page_publish_decision,
     proxy_refusal,
     stricter_agent_tool_rule,
     unwrap_daimon_call,
@@ -102,6 +103,7 @@ if TYPE_CHECKING:
     from daimon.core.place_decision import Restriction
     from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
+    from daimon.core.turn.admission import Admission
     from daimon.core.turn.file_edits import FileEditCards
     from daimon_door import ToolKind
     from mux.contracts.ids import Scope
@@ -113,8 +115,9 @@ AnnotationLookup = Callable[[ToolCall], Awaitable[ToolAnnotations | None]]
 RuleCardFor = Callable[[ToolCall], ToolRuleCardReference | None]
 
 SkillUpdateLookup = Callable[[ToolCall], Awaitable[ServerSkillUpdateCard | None]]
-PagePublishLookup = Callable[[ToolCall], Awaitable[PagePublishDecision]]
 """The waiting update a skill-approval call names, read from the mirror."""
+PagePublishLookup = Callable[[ToolCall], Awaitable[PagePublishDecision]]
+"""Whether a page call needs the person's card, and what the card says."""
 
 
 def channel_for_tool_rules(
@@ -150,6 +153,36 @@ def skill_update_lookup(
         )
 
     return _lookup
+
+
+async def admitted_page_publish(
+    factory: async_sessionmaker[AsyncSession], admission: Admission, call: ToolCall
+) -> PagePublishDecision:
+    """`page_publish_decision` for a page call of the admitted turn."""
+    from daimon.core.stores.access_policy import load_access_policy
+
+    grant = admission.grant
+    slug = call.input.get("slug")
+    if grant is None or not isinstance(slug, str):
+        return PagePublishDecision(True, "page", "Anyone with the link", True)
+    access, title = call.input.get("access"), call.input.get("title")
+    async with factory() as db:
+        return await page_publish_decision(
+            db,
+            tenant_id=grant.tenant_id,
+            policy=await load_access_policy(db, tenant_id=grant.tenant_id),
+            subject=grant.subject,
+            agent=grant.agent,
+            origin=grant.run_place,
+            hold=grant.hold,
+            account_id=admission.account_id,
+            chat_admin=admission.is_admin,
+            slug=slug,
+            title=title if isinstance(title, str) else None,
+            access=access if isinstance(access, str) else None,
+            people=call.input.get("people"),
+            editors=call.input.get("editors"),
+        )
 
 
 def agent_rule_lookup(

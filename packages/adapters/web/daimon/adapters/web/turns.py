@@ -363,7 +363,9 @@ class WebTurns:
             await asyncio.shield(self._end(lifecycle, "stopped"))
             raise
         except Exception as exc:
-            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+            if isinstance(exc, AdmissionDenied) and (
+                exc.reason == "membership_unavailable" or exc.cause == "publishing_hold_unavailable"
+            ):
                 await self._end(lifecycle, "done", refusal_for(exc))
             else:
                 log.error("web.turn.failed", thread_id=str(thread.id), exc_info=exc)

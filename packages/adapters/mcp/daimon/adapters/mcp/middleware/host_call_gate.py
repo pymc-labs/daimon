@@ -23,6 +23,7 @@ from daimon.core.security_audit import record_denial
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.stores.web_people import get_person_for_account
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -34,6 +35,7 @@ from daimon.core.tool_safety import (
     operator_denied_key,
     operator_refusal,
 )
+from daimon.core.web_identity import linked_identity
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from fastmcp.tools import ToolResult
@@ -43,6 +45,7 @@ from mcp.types import TextContent
 if TYPE_CHECKING:
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
     from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.core.stores.domain import TurnOriginRow
 
 log = structlog.get_logger()
 
@@ -156,9 +159,16 @@ class HostCallGate:
         async with self._runtime.session_factory.begin() as session:
             await cards.finish(session, card_id=card_id, status=status, outcome=outcome)
 
-    def off_for(self, identity: AuthIdentity) -> bool:
-        """Whether the host call gate is off on this credential's platform."""
-        return not deployment_on(self._runtime.settings, "host_call_gate", identity.platform or "")
+    async def _presser(self, identity: AuthIdentity, origin: TurnOriginRow) -> str | None:
+        """Whose press a page's card takes. A member with no chat account presses in the web
+        app, as the id their own sign-in has there."""
+        if identity.platform_user_id is not None or origin.platform != "web":
+            return identity.platform_user_id
+        async with self._runtime.session_factory() as session:
+            person = await get_person_for_account(
+                session, tenant_id=identity.tenant_id, account_id=origin.account_id
+            )
+            return None if person is None else (await linked_identity(session, person))[1]
 
     async def ask(
         self, context: MiddlewareContext, identity: AuthIdentity, run: CallNext
@@ -181,16 +191,12 @@ class HostCallGate:
         name, args = _call_of(context)
         settings = self._runtime.settings
         platform = identity.platform or ""
-        # With the gate off a gated tool is refused as before; a tool only a rule sent
-        # here still runs where its rule allows it.
-        off = self.off_for(identity)
-        if off and name in confirmation_gated_tools():
-            raise _refuse("off")
         # A held turn gets here only with a held-allowlisted tool, as Claude's card asks.
+        # Only a page needs no chat account: most need no card, so nobody to press one.
         if (
             identity.chat_agent_id is None
             or identity.chat_session_id is None
-            or identity.platform_user_id is None
+            or (identity.platform_user_id is None and name != "artifact_publish")
         ):
             raise _refuse("no_claim")
         now = datetime.now(UTC)
@@ -217,6 +223,12 @@ class HostCallGate:
             != identity.chat_agent_id
         ):
             raise _refuse("no_origin")
+        # The switch of the place the turn runs in, where the card is pressed. With the gate
+        # off a gated tool is refused as before; a tool only a rule sent here still runs
+        # where its rule allows it.
+        off = not deployment_on(settings, "host_call_gate", origin.platform)
+        if off and name in confirmation_gated_tools():
+            raise _refuse("off")
         fastmcp_ctx = context.fastmcp_context
         tool = None if fastmcp_ctx is None else await fastmcp_ctx.fastmcp.get_tool(name)
         if tool is None:
@@ -295,6 +307,9 @@ class HostCallGate:
             raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
         if off:
             raise _refuse("off")
+        presser = await self._presser(identity, origin)
+        if presser is None:
+            raise _refuse("no_claim")
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))
         async with self._runtime.session_factory.begin() as session:
             created = await cards.create_card(
@@ -302,7 +317,7 @@ class HostCallGate:
                 tenant_id=identity.tenant_id,
                 origin_id=origin.id,
                 requester_account_id=origin.account_id,
-                requester_platform_user_id=identity.platform_user_id,
+                requester_platform_user_id=presser,
                 platform=origin.platform,
                 channel_id=origin.parent_channel_id,
                 thread_id=origin.thread_id,

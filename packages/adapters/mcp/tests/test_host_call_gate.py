@@ -58,6 +58,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.reach_tallies import lock_tally, save_tally
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import create_origin, get_session_origin
 from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
@@ -70,7 +71,13 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import agent_rule_lookup, interactive_decider, unattended_decider
 from daimon.core.turn.unattended_capabilities import protected_tools
 from daimon.core.turn_origin import ExecutionFlags, current_execution_origin_id, execution_origin
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.core.web_identity import place_of, principal_of
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_tenant,
+    make_web_person,
+)
 from daimon.testing.ma_models import ma_agent
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -835,18 +842,18 @@ async def test_an_independent_page_tool_rule_keeps_its_card_for_a_team_page(rig:
     assert (await _card(rig)).tool_name == "artifact_publish"
 
 
-async def test_linked_web_turn_can_publish_a_team_page(rig: Rig) -> None:
-    rig.extra = ("artifact_publish",)
+async def _web_turn(rig: Rig, account_id: uuid.UUID, person_id: uuid.UUID) -> str:
+    """A live web chat turn of the account; its session grant."""
     grant = f"web-{uuid.uuid4()}"
     now = dt.datetime.now(dt.UTC)
     async with rig.sessions.begin() as session:
         await create_origin(
             session,
             tenant_id=rig.tenant_id,
-            account_id=rig.account_id,
+            account_id=account_id,
             platform="web",
-            parent_channel_id=f"web:{rig.account_id}",
-            thread_id=f"web:{rig.account_id}",
+            parent_channel_id=place_of(person_id),
+            thread_id=f"web:{person_id}",
             responder_ma_agent_id=_MA_AGENT,
             responder_name="Researcher",
             configuration_target_ma_agent_id=None,
@@ -858,6 +865,12 @@ async def test_linked_web_turn_can_publish_a_team_page(rig: Rig) -> None:
             shared_channel=False,
             chat_session_id=grant,
         )
+    return grant
+
+
+async def test_linked_web_turn_can_publish_a_team_page(rig: Rig) -> None:
+    rig.extra = ("artifact_publish",)
+    grant = await _web_turn(rig, rig.account_id, uuid.uuid4())
     _attach(rig, host_call_gate="on")
     await _call(
         rig,
@@ -867,6 +880,92 @@ async def test_linked_web_turn_can_publish_a_team_page(rig: Rig) -> None:
     )
     assert [name for name, _, _ in rig.ran] == ["artifact_publish"]
     assert await _cards(rig) == []
+
+
+async def test_a_member_with_no_chat_account_publishes_from_the_web(rig: Rig) -> None:
+    """They joined by email. A team page needs no card; a public one waits for the card only
+    their own sign-in can press, and then runs. Other gated tools stay refused."""
+    rig.extra = ("artifact_publish",)
+    async with rig.sessions.begin() as session:
+        account = await make_account(session, tenant=await get_tenant(session, rig.tenant_id))
+        person = await make_web_person(
+            session, tenant=await get_tenant(session, rig.tenant_id), account=account
+        )
+        await set_access_policy(
+            session,
+            tenant_id=rig.tenant_id,
+            policy=TenantAccessPolicy(agent_channel_pins={"Researcher": (_CHANNEL,)}),
+        )
+    grant = await _web_turn(rig, account.id, person.id)
+    identity = rig.identity(account_id=account.id, platform_user_id=None, chat_session_id=grant)
+    _attach(rig, host_call_gate="on")
+
+    await _call(rig, identity, "artifact_publish", {"slug": "page", "access": "workspace"})
+    assert [name for name, _, _ in rig.ran] == ["artifact_publish"]
+    assert await _cards(rig) == [], "a team page needs no card"
+
+    public = {"slug": "page", "access": "public"}
+    await _call(rig, identity, "artifact_publish", public)
+    assert len(rig.ran) == 1, "a public page waits"
+    card = await _card(rig)
+    assert (card.platform, card.requester_account_id) == ("web", account.id)
+
+    async def press(clicker: str) -> host_calls.CallPress | None:
+        async def admin(_: str) -> bool:
+            return False
+
+        return await host_calls.press_host_call(
+            sessionmaker=rig.sessions,
+            enabled=True,
+            tenant_id=rig.tenant_id,
+            card_id=card.id,
+            action="approve",
+            clicker=clicker,
+            message_id=card.message_id or "",
+            current_admin=admin,
+            now=dt.datetime.now(dt.UTC),
+            queue_wake=False,
+        )
+
+    assert await press(_USER) is None, "nobody else's press"
+    async with rig.sessions() as session:
+        presser = await principal_of(session, person, "member")
+    pressed = await press(presser.external_id)
+    assert pressed is not None and pressed.approved
+    approved = replace(await _credential(rig, card.id), account_id=account.id)
+    await _call(rig, approved, "artifact_publish", public)
+    assert [name for name, _, _ in rig.ran] == ["artifact_publish", "artifact_publish"]
+
+    with pytest.raises(ToolError, match=host_calls.REFUSED_TEXT):
+        await _call(rig, identity, "delete_allowance", _ARGS)
+    assert len(await _cards(rig)) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("artifact_publish", {"slug": "page", "access": "public"}),
+        ("delete_allowance", {"allowance_id": "a1"}),
+    ],
+)
+async def test_the_card_switch_is_read_where_the_turn_runs(
+    rig: Rig, tool: str, args: dict[str, Any]
+) -> None:
+    """A web chat's card follows the web's switch, as the press on it does, whatever platform
+    the workspace is on: one with no chat app has no switch of its own."""
+    rig.extra = ("artifact_publish",)
+    async with rig.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=rig.tenant_id,
+            policy=TenantAccessPolicy(agent_channel_pins={"Researcher": (_CHANNEL,)}),
+        )
+    grant = await _web_turn(rig, rig.account_id, uuid.uuid4())
+    _attach(rig, host_call_gate="on")
+    web = rig.identity(platform="cli", chat_session_id=grant)
+    assert await _call(rig, web, tool, args) == host_calls.waiting_text("the person who asked")
+    assert (await _card(rig)).platform == "web"
+    assert rig.ran == []
 
 
 async def test_dispatch_refuses_a_gated_tool_when_no_gate_is_attached(rig: Rig) -> None:

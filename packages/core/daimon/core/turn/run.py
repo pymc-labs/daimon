@@ -103,12 +103,7 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
-from daimon.core.tool_safety import (
-    PagePublishDecision,
-    ToolCall,
-    daimon_endpoint,
-    trusted_servers_for,
-)
+from daimon.core.tool_safety import ToolCall, daimon_endpoint, trusted_servers_for
 from daimon.core.turn import steering
 from daimon.core.turn.admission import (
     Admission,
@@ -129,6 +124,7 @@ from daimon.core.turn.approvals import (
     DOOR_CHECK_UNAVAILABLE,
     DOOR_WRITE_DENIED,
     RoomWriteHost,
+    admitted_page_publish,
     agent_rule_lookup,
     channel_for_tool_rules,
     chat_tool_confirmation,
@@ -3176,34 +3172,6 @@ async def run_prepared_turn_impl(
                 tool_confirmation, tool_allowlist=_JOB_ALLOWLIST if job_row is not None else None
             )
         else:
-
-            async def page_publish_for(call: ToolCall) -> PagePublishDecision:
-                from daimon.core.stores.access_policy import load_access_policy
-                from daimon.core.tool_safety import PagePublishDecision, page_publish_decision
-
-                grant = prepared.admission.grant
-                slug = call.input.get("slug")
-                if grant is None or not isinstance(slug, str):
-                    return PagePublishDecision(True, "page", "Anyone with the link", True)
-                async with deps.sessionmaker() as db:
-                    access = call.input.get("access")
-                    title = call.input.get("title")
-                    return await page_publish_decision(
-                        db,
-                        tenant_id=grant.tenant_id,
-                        policy=await load_access_policy(db, tenant_id=grant.tenant_id),
-                        subject=grant.subject,
-                        agent=grant.agent,
-                        origin=grant.run_place,
-                        hold=grant.hold,
-                        platform=grant.platform,
-                        slug=slug,
-                        title=title if isinstance(title, str) else None,
-                        access=access if isinstance(access, str) else None,
-                        people=call.input.get("people"),
-                        editors=call.input.get("editors"),
-                    )
-
             tool_confirmation = chat_tool_confirmation(
                 deps.tool_safety,
                 provider_permissions=(
@@ -3214,7 +3182,9 @@ async def run_prepared_turn_impl(
                 confirm=confirm_write,
                 trusted_servers=trusted_servers,
                 asks_before_publishing=prepared.admission.asks_before_publishing,
-                page_publish_for=page_publish_for,
+                page_publish_for=lambda call: admitted_page_publish(
+                    deps.sessionmaker, prepared.admission, call
+                ),
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),
