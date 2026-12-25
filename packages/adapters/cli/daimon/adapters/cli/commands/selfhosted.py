@@ -623,7 +623,19 @@ def selfhosted_init_command(
                     else reply_cents,
                 }
             )
+            record = await SelfHostedAgents(sessions).resolve(
+                _SCOPE.model_copy(update={"tenant_id": str(tenant)}), agent_id
+            )
             async with sessions() as session, session.begin():
+                # A record nothing says where to run is refused as one Claude can't run.
+                await record_born_backend(
+                    session,
+                    tenant_id=tenant,
+                    record_id=agent_id,
+                    agent_name=record.spec.name,
+                    provider=LOOP.provider,
+                    model=chosen,
+                )
                 await selfhosted_catalog.upsert_setup(session, setup)
                 await selfhosted_catalog.replace_models(
                     session,
@@ -665,21 +677,6 @@ def selfhosted_init_command(
             if keyless or agent_names:
                 async with build_runtime(settings, engine=engine) as rt:
                     if keyless:
-                        # The tenant's own agent is its default, so it runs here from the start.
-                        async with sessions() as session, session.begin():
-                            await record_born_backend(
-                                session,
-                                tenant_id=tenant,
-                                record_id=agent_id,
-                                agent_name=(
-                                    await SelfHostedAgents(sessions).resolve(
-                                        _SCOPE.model_copy(update={"tenant_id": str(tenant)}),
-                                        agent_id,
-                                    )
-                                ).spec.name,
-                                provider=LOOP.provider,
-                                model=chosen,
-                            )
                         await _seed_defaults(rt, tenant, outcome)
                     await _move_agents(rt, tenant, agent_names, chosen, outcome)
             if not outcome.moved and not keyless:

@@ -6,6 +6,7 @@ import datetime
 import json
 import re
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +19,23 @@ from daimon.adapters.cli.main import app
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
+from daimon.core.scope import ChannelScopeRef
 from daimon.core.selfhosted_models import TOKEN_PREFIX
-from daimon.core.stores import agent_backends, security_audit, selfhosted_catalog
+from daimon.core.stores import (
+    agent_backends,
+    scoped_config_write,
+    security_audit,
+    selfhosted_catalog,
+)
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
-from daimon.core.stores.tenants import background_tenant_ids
+from daimon.core.stores.tenants import background_tenant_ids, set_funding_mode
+from daimon.core.turn.admission import AdmissionDenied, admit
+from daimon.core.turn.outcomes import drain_outcomes
+from daimon.core.turn.runtimes import build_channel_runtime
 from daimon.core.turn.selfhosted_records import names_a_record
+from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
+from daimon.testing.turn_fakes import deps_for_pinned_mux
 from mux.contracts.ids import ModelRef, PageRequest, Scope
 from mux.contracts.resources import AgentFilter, AgentSpec
 from mux.drivers.selfhosted.config import HarnessConfig
@@ -461,6 +473,16 @@ def _agent_backend(sessions, tenant_id, agent_id):
     return asyncio.run(read())
 
 
+def _unpin(sessions) -> None:
+    """What a keyed team's old run left: a record nothing says where to run."""
+
+    async def unpin():
+        async with sessions.begin() as db:
+            await db.execute(text("DELETE FROM agent_backend_revision"))
+
+    asyncio.run(unpin())
+
+
 def _records(sessions, tenant_id):
     async def read():
         scope = Scope(
@@ -578,6 +600,48 @@ def _answers(sessions, tenant_id, name: str) -> bool:
     return asyncio.run(names_a_record(sessions, scope, name))
 
 
+def _admitted_backend(sessions, tenant_id, name: str) -> tuple[str, str | None] | None:
+    """Where a message in a channel set to the agent `name` runs, by the real admission."""
+
+    class NoAnthropic:
+        def __getattr__(self, attribute: str) -> object:
+            raise AssertionError(f"Anthropic access: {attribute}")
+
+    async def ask():
+        async with sessions.begin() as db:
+            await set_funding_mode(db, tenant_id=tenant_id, funding_mode="operator_funded")
+            await scoped_config_write.set_fields(
+                db,
+                scope=ChannelScopeRef(tenant_id=tenant_id, channel_id="room"),
+                tenant_id=tenant_id,
+                agent_name=name,
+                environment_name="default",
+            )
+        admission = await admit(
+            replace(
+                deps_for_pinned_mux(NoAnthropic(), sessions),
+                channel_backends=True,
+                agent_backends=True,
+                turn_runtime_factory=build_channel_runtime,
+            ),
+            origin="chat",
+            tenant_id=tenant_id,
+            requester_org=RequesterOrg.HOST,
+            platform="discord",
+            external_user_id="caller",
+            channel_id="room",
+            now=datetime.datetime.now(datetime.UTC),
+        )
+        await drain_outcomes()
+        revision = admission.backend_revision
+        return None if revision is None else (revision.backend, revision.model)
+
+    with pytest.MonkeyPatch.context() as env:
+        # The self-hosted runtime reads the deployment's settings, which need a database.
+        env.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://unused/unused")
+        return asyncio.run(ask())
+
+
 def test_init_on_a_keyed_team_leaves_its_own_default_agent_answering(
     cli_db, harness, keyed_install
 ):
@@ -595,10 +659,24 @@ def test_init_on_a_keyed_team_leaves_its_own_default_agent_answering(
     assert _records(cli_db, tenant) == ["self-hosted"]
     assert not _answers(cli_db, tenant, "default"), "a mention of default still reaches Claude"
     assert _answers(cli_db, tenant, "self-hosted")
-    assert _agent_backend(cli_db, tenant, setup.agent_id) is None, "no agent was moved"
+    assert _admitted_backend(cli_db, tenant, "self-hosted") == ("selfhosted", FLASH)
     again = runner.invoke(app, _args("--default-model", FLASH))
     assert again.exit_code == 0 and again.stdout == result.stdout, "a rerun keeps its record"
     assert _records(cli_db, tenant) == ["self-hosted"]
+
+
+def test_a_rerun_repairs_an_agent_an_earlier_run_left_nowhere_to_run(
+    cli_db, harness, keyed_install
+):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    keyed_install.tenant = tenant
+    runner = CliRunner()
+    assert runner.invoke(app, _args("--default-model", FLASH)).exit_code == 0
+    _unpin(cli_db)
+    with pytest.raises(AdmissionDenied):
+        _admitted_backend(cli_db, tenant, "self-hosted")
+    assert runner.invoke(app, _args()).exit_code == 0
+    assert _admitted_backend(cli_db, tenant, "self-hosted") == ("selfhosted", FLASH)
 
 
 @pytest.mark.parametrize("taken", ["default", "daimon", "research"])
@@ -633,17 +711,13 @@ def test_init_repairs_a_default_record_an_earlier_run_left_on_a_keyed_team(cli_d
     runner = CliRunner()
     assert runner.invoke(app, _args("--default-model", FLASH)).exit_code == 0
 
-    # What a keyed team's old run left: the record named default, never pinned here.
-    async def unpin():
-        async with cli_db.begin() as db:
-            await db.execute(text("DELETE FROM agent_backend_revision"))
-
-    asyncio.run(unpin())
+    _unpin(cli_db)
     assert _answers(cli_db, tenant, "default")
     claude.activate()
     result = runner.invoke(app, _args("--default-model", FLASH))
     assert result.exit_code == 0, result.output
     assert "renamed agent: default to self-hosted" in result.stdout
+    assert _admitted_backend(cli_db, tenant, "self-hosted") == ("selfhosted", FLASH)
     assert _records(cli_db, tenant) == ["self-hosted"]
     assert not _answers(cli_db, tenant, "default")
 
