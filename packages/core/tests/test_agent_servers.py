@@ -84,7 +84,10 @@ async def test_who_tries_a_connection_out_alone_has_its_waiting_tools_as_in_chat
             session, tenant_id=tenant.id, connection_id=conn.id, audience="everyone",
             state="approved", requested_by=adder.id,
         )  # fmt: skip
-    assert await allowed() == set(), "once shared an admin decides"
+    assert await allowed() == {"search", "save"}, "shared, but its tools not reviewed"
+    async with committing_sessionmaker.begin() as session:
+        await store.mark_reviewed(session, tenant_id=tenant.id, connection_id=conn.id)
+    assert await allowed() == set(), "once reviewed an admin decides"
 
 
 async def test_an_agent_has_its_definitions_servers_and_what_its_person_reaches(
