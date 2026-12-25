@@ -15,9 +15,14 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from daimon.core._models import ConnectorToken
+from daimon.core._models import (
+    AgentMcpCredential,
+    ConnectorToken,
+    CredentialRequest,
+    McpOAuthFlow,
+)
 from daimon.core.stores.domain import ConnectorRefreshOwner, ConnectorTokenRow
-from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, union, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -154,6 +159,36 @@ async def list_mount_token_urls(
         )
     )
     return frozenset(rows)
+
+
+async def list_sign_in_urls(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> frozenset[str]:
+    """The server URLs that anything saved in the tenant says take a sign-in or a key.
+
+    Anyone's token, and any sign-in that got as far as an OAuth client (a finished one whose
+    mark a disconnect cleared included), on any agent; and this agent's shared key, stored or
+    sent through its card and removed since (`credential_requests` keeps that until retention).
+    """
+    rows = await session.scalars(
+        union(
+            select(ConnectorToken.server_url).where(ConnectorToken.tenant_id == tenant_id),
+            select(McpOAuthFlow.mcp_server_url).where(
+                McpOAuthFlow.tenant_id == tenant_id,
+                or_(McpOAuthFlow.completed_at.is_not(None), McpOAuthFlow.client_id.is_not(None)),
+            ),
+            select(AgentMcpCredential.mcp_server_url).where(
+                AgentMcpCredential.tenant_id == tenant_id, AgentMcpCredential.agent_id == agent_id
+            ),
+            select(CredentialRequest.mcp_server_url).where(
+                CredentialRequest.tenant_id == tenant_id,
+                CredentialRequest.agent_id == agent_id,
+                CredentialRequest.kind == "mcp",
+                CredentialRequest.outcome == "applied",
+            ),
+        )
+    )
+    return frozenset(url for url in rows if url is not None)
 
 
 async def list_connector_tokens(

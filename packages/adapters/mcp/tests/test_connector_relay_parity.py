@@ -66,6 +66,7 @@ from daimon.core.config import (
     DatabaseSettings,
     DiscordSettings,
     McpIdentitySettings,
+    McpOAuthSettings,
     McpSettings,
     Settings,
     SignedIdentityServer,
@@ -101,7 +102,12 @@ from daimon.core.mcp_tool_call import (
     pinned_http_client,
 )
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import agent_tool_rules
+from daimon.core.stores import (
+    agent_mcp_credentials,
+    agent_tool_rules,
+    credential_requests,
+    mcp_oauth_flows,
+)
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import FeatureTarget, Role, TenantRow
@@ -207,7 +213,7 @@ class Upstream:
             result = {"content": [{"type": "text", "text": "done"}]}
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": result})
 
-    def open(self, url: str, token: str) -> AbstractAsyncContextManager[McpToolSession]:
+    def open(self, url: str, token: str | None) -> AbstractAsyncContextManager[McpToolSession]:
         return mcp_tool_session(
             url,
             token,
@@ -257,6 +263,8 @@ class Rig:
     features: dict[str, str] = field(default_factory=lambda: {"mcp_connector_relay": "on"})
     policy: ToolSafetyPolicy | None = None
     receivers: tuple[dict[str, Any], ...] = ()
+    #: `DAIMON_MCP_OAUTH__CLIENTS`: the sign-ins an operator set up by hand.
+    oauth_clients: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     #: What the signed handler was given.
     signed: list[SessionRequest] = field(default_factory=list[SessionRequest])
 
@@ -300,6 +308,10 @@ class Rig:
         if self.receivers:
             identity = McpIdentitySettings.model_validate({"servers": list(self.receivers)})
             settings = settings.model_copy(update={"mcp_identity": identity})
+
+        if self.oauth_clients:
+            clients = McpOAuthSettings.model_validate({"clients": self.oauth_clients})
+            settings = settings.model_copy(update={"mcp_oauth": clients})
 
         async def signed_door(request: SessionRequest) -> Response:
             self.signed.append(request)
@@ -532,7 +544,8 @@ def test_tools_cache_is_keyed_by_requester_and_token() -> None:
 # --- the upstream client ---------------------------------------------------------
 
 
-async def test_upstream_refuses_private_addresses_and_redirects() -> None:
+@pytest.mark.parametrize("token", ["t", None], ids=["key", "no-key"])
+async def test_upstream_refuses_private_addresses_and_redirects(token: str | None) -> None:
     """The connector call is pinned to a public address and never follows a redirect."""
 
     async def private(_host: str, _port: int) -> str:
@@ -542,17 +555,17 @@ async def test_upstream_refuses_private_addresses_and_redirects() -> None:
         return httpx.Response(302, headers={"location": "https://169.254.169.254/"})
 
     with pytest.raises(McpCallError) as refused:
-        async with mcp_tool_session(_UP, "t", resolve=private, limits=INTERACTIVE_LIMITS):
+        async with mcp_tool_session(_UP, token, resolve=private, limits=INTERACTIVE_LIMITS):
             pass
     assert refused.value.kind == "address", f"a private address is refused: {refused.value.kind}"
     with pytest.raises(McpCallError) as moved:
         async with mcp_tool_session(
-            _UP, "t", resolve=_public, transport=httpx.MockTransport(redirect)
+            _UP, token, resolve=_public, transport=httpx.MockTransport(redirect)
         ):
             pass
     assert moved.value.kind == "redirect", f"a redirect is refused: {moved.value.kind}"
     with pytest.raises(McpCallError) as plain:
-        async with mcp_tool_session("http://tools.example.com/mcp", "t", resolve=_public):
+        async with mcp_tool_session("http://tools.example.com/mcp", token, resolve=_public):
             pass
     assert plain.value.kind == "address", "only https is called"
 
@@ -984,11 +997,262 @@ async def test_the_data_server_still_serves_a_hosted_turn_in_a_marked_team_room(
     assert len(rig.signed) == 1
 
 
+async def _sign_in(
+    rig: Rig, *, agent_id: uuid.UUID | None = None, done: bool = True, url: str = _UP
+) -> None:
+    """A sign-in at the connector: finished, or only set up (`done` false)."""
+    now, state = dt.datetime.now(dt.UTC), str(uuid.uuid4())
+    async with rig.sessions.begin() as session:
+        member = await make_account(session, tenant=rig.tenant)
+        agent = agent_id or rig.agent_id
+        await _credential_request(session, rig, state, "mcp_oauth", agent, member.id, url)
+        await mcp_oauth_flows.create_flow(
+            session,
+            state=state,
+            request_token=state,
+            tenant_id=rig.tenant_id,
+            account_id=member.id,
+            agent_id=agent,
+            server_name=_KEY,
+            mcp_server_url=url,
+            redirect_uri="https://daimon.example.com/oauth/mcp/callback",
+            code_verifier="v" * 64,
+            expires_at=now + dt.timedelta(minutes=15),
+        )
+        await mcp_oauth_flows.save_flow_client(
+            session,
+            state=state,
+            client_id="cid",
+            client_secret_encrypted=None,
+            token_endpoint_auth_method="none",
+            token_endpoint=_TOKEN_URL,
+            authorization_endpoint="https://auth.example.com/authorize",
+            resource=None,
+            scope=None,
+        )
+        if done:
+            await mcp_oauth_flows.mark_flow_completed(session, state=state, now=now)
+
+
+async def _credential_request(
+    session: AsyncSession,
+    rig: Rig,
+    token: str,
+    kind: Literal["mcp", "mcp_oauth"],
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    url: str = _UP,
+) -> None:
+    await credential_requests.create_credential_request(
+        session,
+        token=token,
+        kind=kind,
+        tenant_id=rig.tenant_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        target=_KEY,
+        mcp_server_url=url,
+        requester_platform_user_id=_USER,
+        channel_id="channel-1",
+        expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=15),
+        idempotency_key=uuid.uuid4(),
+        target_ma_agent_id=_MA_AGENT,
+        target_name="Researcher",
+        requested_work=None,
+    )
+
+
 async def test_a_missing_token_asks_the_person_to_reconnect(rig: Rig) -> None:
     """No usable sign-in counts as ungranted: the person gets the Reconnect sign-in."""
+    await _sign_in(rig)
     rig.token[0] = None
     body = (await rig.send("tools/list", claims=_harness(rig))).json()
     assert body["error"]["message"] == RECONNECT_TEXT, f"reconnect: {body}"
+    assert rig.upstream.raw_requests == [], "nothing goes out without a key"
+
+
+@pytest.mark.parametrize("attended", [True, False], ids=["chat", "routine"])
+@pytest.mark.parametrize("carded", [True, False], ids=["provider", "self-hosted"])
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_a_server_that_needs_no_sign_in_works_without_a_key(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    attended: bool,
+    carded: bool,
+    platform: Literal["discord", "slack"],
+) -> None:
+    """Nobody saved a key and nothing says the server needs one: it is asked without one, as
+    Claude asks it, and a write still needs its approval."""
+    rig = await _make_rig(committing_sessionmaker, attended=attended, platform=platform)
+    rig.token[0] = None
+    claims = rig.claims(platform=platform) if carded else _harness(rig, platform=platform)
+    listed = _result(await rig.send("tools/list", claims=claims))
+    assert [tool["name"] for tool in listed["tools"]] == ["read", "write"]
+    read = _result(await rig.send("tools/call", {"name": "read"}, claims=claims))
+    assert _text(read) == "done" and rig.upstream.calls == ["read"], f"a read runs: {read}"
+    write = _result(await rig.send("tools/call", {"name": "write", "arguments": {}}, claims=claims))
+    if not attended:
+        assert _text(write) == REFUSED_TEXT, "nobody is there to approve a write"
+    elif carded:
+        assert _text(write) == host_calls.waiting_text("the person who asked")
+    assert len(rig.posted) == int(attended and carded), "one Approve card, for a provider's chat"
+    assert rig.upstream.calls == ["read", *["write"] * int(attended and not carded)]
+    for request in rig.upstream.raw_requests:
+        assert not {"authorization", "cookie"} & set(request.headers), "no key goes out"
+        assert not any("Bearer" in value for value in request.headers.values())
+
+
+async def test_an_approved_card_runs_without_a_key_too(rig: Rig) -> None:
+    """The pressed call reaches a server that needs no sign-in, once and without a key."""
+    rig.token[0] = None
+    args = {"text": "hi"}
+    confirmed, _ = await _approved_credential(rig, args)
+    ran = _result(
+        await rig.send("tools/call", {"name": "write", "arguments": args}, claims=confirmed)
+    )
+    assert _text(ran) == "done" and rig.upstream.calls == ["write"], f"it ran once: {ran}"
+    assert rig.upstream.tokens == {""}, "no key goes out"
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("asks_at", ["initialize", "tools/call"])
+@pytest.mark.parametrize("carded", [True, False], ids=["provider", "self-hosted"])
+async def test_a_server_that_asks_for_a_sign_in_without_a_key_says_reconnect(
+    rig: Rig, carded: bool, asks_at: str, status: int
+) -> None:
+    """The server's own demand for a sign-in reads as a missing sign-in does."""
+    rig.token[0] = None
+    answer = rig.upstream.handle
+
+    def guarded(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content)["method"] == asks_at:
+            return httpx.Response(status, headers={"www-authenticate": "Bearer"})
+        return answer(request)
+
+    rig.upstream.handle = guarded  # type: ignore[method-assign]
+    claims = rig.claims() if carded else _harness(rig)
+    with capture_logs() as logs:
+        called = (await rig.send("tools/call", {"name": "read"}, claims=claims)).json()
+        listed = (await rig.send("tools/list", claims=claims)).json()
+    if carded:
+        assert called["result"]["isError"] and _text(called["result"]) == RECONNECT_TEXT
+        assert bool(listed["result"]["tools"]) is (asks_at == "tools/call")
+        assert {e["reason"] for e in logs if e["event"].endswith("hosted_failure")} == {"no_token"}
+    else:
+        assert called["error"]["message"] == RECONNECT_TEXT
+        assert ("error" in listed) is (asks_at == "initialize")
+    needed = [e for e in logs if e["event"] == "connector_relay.reconnect_needed"]
+    assert len(needed) == (2 if asks_at == "initialize" else 1), f"logged as today: {logs}"
+
+
+@pytest.mark.parametrize("carded", [True, False], ids=["provider", "self-hosted"])
+@pytest.mark.parametrize(
+    "known",
+    [
+        "signed-in",
+        "signed-in-on-another-agent",
+        "sign-in-set-up",
+        "client-by-hand",
+        "refused-token",
+        "unread-key",
+        "removed-key",
+    ],
+)
+async def test_nothing_goes_out_without_a_key_to_a_server_known_to_need_one(
+    rig: Rig, known: str, carded: bool
+) -> None:
+    """Whatever tells Daimon that the server takes a sign-in keeps today's answer."""
+    rig.token[0] = None
+    if known == "signed-in":
+        await _sign_in(rig, url="https://TOOLS.example.com/mcp/")
+    elif known == "signed-in-on-another-agent":
+        await _sign_in(rig, agent_id=uuid.uuid4())
+    elif known == "sign-in-set-up":
+        await _sign_in(rig, done=False)
+    elif known == "client-by-hand":
+        rig.oauth_clients = [
+            {"authorization_server_host": "auth.example.com", "mcp_servers": [_UP],
+             "client_id": "cid", "client_secret": "cs"}
+        ]  # fmt: skip
+    elif known == "refused-token":
+        await _seed_token(rig, make_fernet(), account_id=rig.account_id, access="at")
+    elif known == "unread-key":
+        async with rig.sessions.begin() as session:
+            await agent_mcp_credentials.upsert_credential(
+                session,
+                tenant_id=rig.tenant_id,
+                agent_id=rig.agent_id,
+                mcp_server_url=_UP,
+                encrypted_token=encrypt_token(make_fernet(), "key"),
+            )
+    else:
+        async with rig.sessions.begin() as session:
+            await _credential_request(session, rig, "r", "mcp", rig.agent_id, rig.account_id)
+            await credential_requests.set_credential_request_outcome(
+                session, token="r", outcome="applied"
+            )
+    claims = rig.claims() if carded else _harness(rig)
+    called = (await rig.send("tools/call", {"name": "read"}, claims=claims)).json()
+    said = _text(called["result"]) if carded else called["error"]["message"]
+    assert said == RECONNECT_TEXT, f"the person signs in again: {called}"
+    assert rig.upstream.raw_requests == [], "nothing goes out without a key"
+
+
+async def test_another_workspaces_sign_in_says_nothing_about_this_one(
+    rig: Rig, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """Whether a server takes a sign-in is read from this workspace alone, as on Claude."""
+    other = await _make_rig(committing_sessionmaker, attended=True, place=("guild-2", "c", "t"))
+    await _sign_in(other)
+    rig.token[0] = None
+    assert _result(await rig.send("tools/list"))["tools"], "the server is asked without a key"
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+async def test_claude_leaves_out_the_servers_the_relay_keeps_closed(
+    rig: Rig, signed_in: bool
+) -> None:
+    """One member's sign-in marks a server for everybody else, on Claude and on the relay;
+    with none, both ask the server without a key."""
+    from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+
+    if signed_in:
+        await _sign_in(rig)
+    rig.token[0] = None
+    hidden = await resolve_hidden_mcp_server_names(
+        rig.sessions,
+        tenant_id=rig.tenant_id,
+        agent_id=rig.agent_id,
+        account_id=rig.account_id,
+        server_urls={_KEY: _UP},
+    )
+    assert hidden == (frozenset({_KEY}) if signed_in else frozenset())
+    await rig.send("tools/list")
+    assert bool(rig.upstream.lists) is not signed_in
+
+
+async def test_a_list_read_without_a_key_is_kept_per_agent(rig: Rig) -> None:
+    """One person's two agents never share a cached list, key or no key."""
+    rig.token[0] = None
+    relay, now = rig.relay(), dt.datetime.now(dt.UTC)
+    async with rig.sessions.begin() as session:
+        await create_origin(
+            session, tenant_id=rig.tenant_id, account_id=rig.account_id, platform="discord",
+            parent_channel_id="channel-1", thread_id="thread-2", responder_ma_agent_id="agent_y",
+            responder_name="Writer", configuration_target_ma_agent_id=None,
+            configuration_target_name=None, role=Role.USER, expires_at=now + dt.timedelta(hours=1),
+            now=now, sender_foreign=False, shared_channel=False, chat_session_id="grant-2",
+            attended=True,
+        )  # fmt: skip
+    writer = derive_agent_uuid(tenant_id=rig.tenant_id, ma_agent_id="agent_y")
+    for _ in range(2):
+        assert _result(await rig.send("tools/list", relay=relay))["tools"]
+    assert rig.upstream.lists == 1, "an agent's own second list is cached"
+    others = rig.claims(chat_agent_id=str(writer), chat_session_id="grant-2")
+    assert _result(await rig.send("tools/list", relay=relay, claims=others))["tools"]
+    assert rig.upstream.lists == 2, "another agent's list is read afresh"
+    rig.token[0] = "signed-in-since"
+    await rig.send("tools/list", relay=relay)
+    assert rig.upstream.lists == 3, "a sign-in replaces the list read without one"
 
 
 async def test_github_goes_through_the_router_and_never_asks_to_reconnect(rig: Rig) -> None:
@@ -999,8 +1263,12 @@ async def test_github_goes_through_the_router_and_never_asks_to_reconnect(rig: R
     assert rig.connectors["github"].url == github_router_url(_PUBLIC)
     assert rig.connectors[_KEY].url == _UP, "other connectors keep their own server"
     rig.token[0] = None
-    body = (await rig.send("tools/list", claims=_harness(rig), key="github")).json()
-    assert body["error"]["message"] == GITHUB_TEXT, f"names GitHub: {body}"
+    for url in (rig.connectors["github"].url, GITHUB_COPILOT_MCP_URL):
+        rig.connectors["github"] = Connector("github", url, "auto")
+        body = (await rig.send("tools/list", claims=_harness(rig), key="github")).json()
+        assert body["error"]["message"] == GITHUB_TEXT, f"names GitHub: {body}"
+    assert rig.upstream.raw_requests == [], "GitHub is never asked without a key"
+    await _sign_in(rig)
     body = (await rig.send("tools/list", claims=_harness(rig))).json()
     assert body["error"]["message"] == RECONNECT_TEXT, f"others still reconnect: {body}"
 
@@ -1930,6 +2198,7 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
     if case == "hold-rpc-error":
         claims[HOLD_CLAIM] = "h"
     if case == "reconnect-rpc-error":
+        await _sign_in(rig)
         rig.token[0] = None
     if case == "confirmed-exception":
         claims, _ = await _approved_credential(rig, args)
