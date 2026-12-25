@@ -170,10 +170,10 @@ hub.
 
 A Discord run whose agent can read rooms can read all they said between two times, with
 [`read_window`](workflows-advanced.md#read-a-chat-window). Chats, held routines and OpenAI,
-Gemini or self-hosted agents can't. A large answer reaches the agent as a file: ask for a week
-or two.
+Gemini or self-hosted agents can't. Ask for a week or two: a huge answer fails, or needs file
+tools to open.
 
-A run into its owner's private messages also reads limited rooms its owner can open.
+A run into its owner's private messages also reads limited rooms they can open.
 
 ## Delivery
 

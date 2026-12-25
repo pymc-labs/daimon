@@ -2154,7 +2154,7 @@ async def test_only_the_dm_routines_session_switches_read_window_on_and_is_marke
     [daimon] = [t for t in agent["tools"] if t["mcp_server_name"] == "daimon-mcp"]
     allow = {"permission_policy": {"type": "always_allow"}}
     daimon["default_config"] = {"enabled": False, **allow}
-    daimon["configs"] = [{"name": "post", "enabled": True, **allow}]
+    daimon["configs"] = [{"name": "read_channel", "enabled": True, **allow}]
 
     def windows(session_id: str) -> list[bool]:
         return [

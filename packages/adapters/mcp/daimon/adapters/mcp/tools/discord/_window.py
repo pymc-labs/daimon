@@ -148,8 +148,10 @@ async def walk_window(
         and may_read(t)
     ]
     messages: list[WindowMessage] = []
-    # discord.py asks for messages after the whole millisecond, so `since` itself is asked for.
-    after = since - timedelta(milliseconds=1)
+    # Discord's times are whole milliseconds, so ask from the first id of `since`'s millisecond
+    # to the last of `until`'s; the check below keeps the period exact.
+    after = discord.Object(id=max(0, discord.utils.time_snowflake(since) - 1))
+    before = until + timedelta(milliseconds=1)
     size = 0
     count = 0
     places = [(p, None) for p in parents if str(p.id) not in exclude]
@@ -158,7 +160,7 @@ async def walk_window(
         saw_message = False
         parent_room = parents_by_id[parent] if parent is not None else None
         try:
-            async for m in place.history(limit=None, after=after, before=until, oldest_first=True):
+            async for m in place.history(limit=None, after=after, before=before, oldest_first=True):
                 saw_message = True
                 if m.created_at < since or m.created_at >= until:
                     continue
