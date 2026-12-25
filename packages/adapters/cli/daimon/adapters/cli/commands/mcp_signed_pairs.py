@@ -84,7 +84,7 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
             revision = chosen.get(ids[agent.id])
             for name in names:
                 if name in doors:
-                    continue  # A data server has a route, and a check, of its own.
+                    continue  # An attached server has its own route and check.
                 server = servers.get(name)
                 pairs.append(
                     SignedPair(

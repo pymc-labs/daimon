@@ -495,7 +495,7 @@ async def _helpers_turn(case: Case) -> None:
     )
 
 
-async def _data_server(case: Case) -> None:
+async def _attached_server(case: Case) -> None:
     case.server = DoorServer(
         name="tools", url="https://tools.example.com/mcp", issuer="daimon", audience="tools",
         workspaces=frozenset({"discord:guild-1"}), agents=(AGENT,), door=DoorSettings(tools=()),
@@ -513,7 +513,7 @@ PROVIDER_REFUSALS = {
     "credential of another person": _anothers_grant,
     "shared thread": _shared_thread,
     "another agent's helper": _helpers_turn,
-    "data server": _data_server,
+    "attached server": _attached_server,
 }
 
 

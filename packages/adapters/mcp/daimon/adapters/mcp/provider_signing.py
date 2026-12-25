@@ -241,7 +241,7 @@ def signed_server(
     if server is None:
         raise SignedRefused("unknown_server", text=NOT_LISTED_TEXT)
     if isinstance(server, DoorServer):
-        # A data server has a route of its own.
+        # An attached server has its own route.
         raise SignedRefused("receiver_not_ready")
     return server
 
