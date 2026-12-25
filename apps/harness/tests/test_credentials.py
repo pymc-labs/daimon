@@ -421,12 +421,13 @@ def test_invalid_operator_binding_configuration_refused(monkeypatch, raw):
 
 async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monkeypatch, caplog):
     import logging
+    import traceback
 
     from daimon_harness import tools
+    from daimon_harness.errors import HarnessError
     from daimon_harness.model_adapter import AzureModelAdapter
     from daimon_harness.runtime import discard_event
-    from mux.drivers.selfhosted.wire import MCPServer
-    from pydantic import ValidationError
+    from mux.drivers.selfhosted.wire import DAIMON_UNREACHABLE, MCPServer
 
     secret = "Bearer synthetic-mcp-initialization-secret"
     monkeypatch.setenv("HARNESS_DAIMON_MCP_URL", "https://mcp.example/mcp")
@@ -456,9 +457,12 @@ async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monke
         return httpx.AsyncClient(transport=httpx.MockTransport(invalid_response), **kwargs)
 
     monkeypatch.setattr(tools, "bound_mcp_http_client", client_factory)
-    with caplog.at_level(logging.WARNING), pytest.raises(ValidationError):
+    with caplog.at_level(logging.WARNING), pytest.raises(HarnessError) as refused:
         await AzureModelAdapter().run(runtime, [])
-    assert caplog.records
+    assert refused.value.kind == DAIMON_UNREACHABLE, "the reply ends, and says why"
+    shown = "".join(traceback.format_exception(refused.value))
+    assert "synthetic-mcp-initialization-secret" not in shown
+    assert "mcp.unavailable server=daimon-mcp error=ValidationError" in caplog.text
     assert "synthetic-mcp-initialization-secret" not in caplog.text
     assert "[redacted]" in caplog.text
 
