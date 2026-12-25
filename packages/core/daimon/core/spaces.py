@@ -1123,19 +1123,18 @@ def room_space_name(
         )
     if home_of(pol.rules, channel, here if here != channel else None) is not None:
         return ""
-    matched = [
-        sp
-        for sp in _matched_unpinned(pol, viewer_roles)
-        if space_fits(
-            sp,
-            here,
-            viewer_roles,
-            internal_roles,
-            pinned,
-            stored_named_pins=stored_named_pins,
-        )
-    ]
-    return matched[0].name if len(matched) == 1 else ""
+    matched = _matched_unpinned(pol, viewer_roles)
+    if len(matched) != 1:  # as `decide`: a second Space whose guests fit is ambiguous too
+        return ""
+    fits = space_fits(
+        matched[0],
+        here,
+        viewer_roles,
+        internal_roles,
+        pinned,
+        stored_named_pins=stored_named_pins,
+    )
+    return matched[0].name if fits else ""
 
 
 def _may_use(pol: _Policy, f: _Facts, asker: str | None, sp: SpaceSpec) -> bool:

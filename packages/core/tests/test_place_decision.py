@@ -256,6 +256,14 @@ SPACE_LAYOUTS: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, tuple[s
         {},
         {},
     ),
+    "ambiguous through a guest role": (
+        {
+            "north": {"member_roles": [TEAM]},
+            "south": {"member_roles": [OTHER_ROLE], "guest_roles": [TEAM]},
+        },
+        {},
+        {},
+    ),
     "no internal reader": (
         {"north": {"member_roles": [TEAM]}},
         {"internal_role_ids": [OTHER_ROLE]},
