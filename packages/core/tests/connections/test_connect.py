@@ -20,7 +20,6 @@ from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed, Step
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import KEYS_OFF, Actor, Done, Refused
-from daimon.core.connections.upstream import Refused as Turned
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.ma_identity import derive_agent_uuid
@@ -568,10 +567,10 @@ async def test_the_adder_goes_on_with_waiting_tools_until_an_admin_reviews_them(
     async def use(who: Actor, name: str) -> object:
         return await calls.call(scene.deps, who.person, conn.key, name, {}, via="direct")
 
-    assert not isinstance(await use(admin, "find_bug"), Turned), "a read runs for the adder"
-    assert not isinstance(await use(admin, "file_bug"), Turned), "a change asks first, then runs"
-    assert isinstance(await use(member, "find_bug"), Turned), "no one else has a waiting tool"
-    assert isinstance(await use(member, "file_bug"), Turned)
+    assert not isinstance(await use(admin, "find_bug"), Refused), "a read runs for the adder"
+    assert not isinstance(await use(admin, "file_bug"), Refused), "a change asks first, then runs"
+    assert isinstance(await use(member, "find_bug"), Refused), "no one else has a waiting tool"
+    assert isinstance(await use(member, "file_bug"), Refused)
     assert not (await scene.stored(conn)).reviewed
 
     [asks] = await scene.open()
@@ -583,11 +582,11 @@ async def test_the_adder_goes_on_with_waiting_tools_until_an_admin_reviews_them(
     assert (await scene.stored(conn)).reviewed and await scene.open() == []
     assert await scene.tool_levels() == {"find_bug": "full", "file_bug": "ask"}
     for who in (admin, member):
-        assert not isinstance(await use(who, "find_bug"), Turned), "after the review both can"
+        assert not isinstance(await use(who, "find_bug"), Refused), "after the review both can"
 
     scene.server.tools[0] = tool("find_bug", reads=True, words="Finds it another way")
     scene.deps = replace(scene.deps, tools=ToolsCache())
-    assert isinstance(await use(admin, "find_bug"), Turned), "once reviewed, a reworded tool waits"
+    assert isinstance(await use(admin, "find_bug"), Refused), "once reviewed, a reworded tool waits"
 
 
 # Between the card and the press

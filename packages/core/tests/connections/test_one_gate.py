@@ -20,7 +20,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
-from daimon.core.connections import calls, model, upstream
+from daimon.core.connections import calls, model
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, agent_use
@@ -243,7 +243,7 @@ async def test_every_use_of_a_tool_goes_by_its_level(committing_sessionmaker: Se
         assert found == LEVEL_TABLE[row], name
         read = await calls.readable(held.deps, callers["alone"], "docs", name)
         ran = LEVEL_TABLE[row]["alone read"] == "ran"
-        assert isinstance(read, model.Refused | upstream.Refused) is not ran, name
+        assert isinstance(read, model.Refused) is not ran, name
 
     (reach,) = await reachable(held.sessions, person, now=datetime.now(UTC))
     for who in ("app", "agent"):
@@ -553,10 +553,7 @@ async def test_every_caller_in_core_goes_by_the_tables(
         card = await connection_card(
             sessions, settings, turn, "helper", asked, client=None, admin=False
         )
-        return tuple(
-            a.text if isinstance(a, model.Refused | upstream.Refused) else ""
-            for a in (called, card)
-        )  # type: ignore[return-value]
+        return tuple(a.text if isinstance(a, model.Refused) else "" for a in (called, card))  # type: ignore[return-value]
 
     unknown = await answers("nothing")
     assert all(unknown), "a name that does not exist is refused"

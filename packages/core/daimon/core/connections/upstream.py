@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final, Protocol, assert_never
 
@@ -33,7 +33,7 @@ from cryptography.fernet import MultiFernet
 from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.declared import agrees, server_of
-from daimon.core.connections.model import KEYS_OFF, Person
+from daimon.core.connections.model import KEYS_OFF, Person, Refused
 from daimon.core.connections.signing import (
     NO_DIRECT_CALLS,
     DirectCallRefused,
@@ -113,16 +113,6 @@ class NeedsSignIn:
     """The person has no working sign-in to this connection yet."""
 
     connection: ConnectionRow
-
-
-@dataclass(frozen=True, slots=True)
-class Refused:
-    """`text` is the plain reason, for the person. `again` says a later try may get past it, `sent`
-    that a change went out and may have happened."""
-
-    text: str
-    again: bool = field(default=False, compare=False)
-    sent: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

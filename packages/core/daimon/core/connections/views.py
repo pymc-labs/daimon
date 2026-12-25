@@ -38,7 +38,6 @@ from daimon.core.connections.model import (
 )
 from daimon.core.connections.requests import ConnectionStatus, status
 from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
-from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.stores import connections as store
@@ -183,7 +182,7 @@ def _asked_note(conn: ConnectionRow, *outcomes: object) -> str | None:
     for outcome in outcomes:
         if isinstance(outcome, NeedsSignIn):
             return f"Sign in to {conn.name} first."
-        if isinstance(outcome, Unreached):
+        if isinstance(outcome, Refused):
             return outcome.text
     return None
 
@@ -191,7 +190,7 @@ def _asked_note(conn: ConnectionRow, *outcomes: object) -> str | None:
 def _usable_tools(
     reach: Reach,
     rows: list[ConnectionToolRow],
-    offered: list[Offered] | NeedsSignIn | Unreached,
+    offered: list[Offered] | NeedsSignIn | Refused,
 ) -> list[ConnectionToolRow]:
     """The tool rows someone who does not manage the connection may see: the wordings offered
     to them now, or, where the server was not asked, each tool they have (`review.usable`),
@@ -214,7 +213,7 @@ def _usable_tools(
 def _usable_skills(
     conn: ConnectionRow,
     rows: list[ConnectionSkillRow],
-    visible: list[SkillEntry] | NeedsSignIn | Unreached,
+    visible: list[SkillEntry] | NeedsSignIn | Refused,
 ) -> list[ConnectionSkillRow]:
     """`_usable_tools` for skills."""
     if isinstance(visible, list):
@@ -272,9 +271,9 @@ async def detail(
     if reach is None and not manage:
         return None
 
-    offered: list[Offered] | NeedsSignIn | Unreached = Unreached("")
-    visible: list[SkillEntry] | NeedsSignIn | Unreached = Unreached("")
-    knowledge: list[tuple[str, str]] | NeedsSignIn | Unreached = Unreached("")
+    offered: list[Offered] | NeedsSignIn | Refused = Refused("")
+    visible: list[SkillEntry] | NeedsSignIn | Refused = Refused("")
+    knowledge: list[tuple[str, str]] | NeedsSignIn | Refused = Refused("")
     note = None if reach is None else unasked
     if reach is not None and unasked is None:
         offered, visible, knowledge = await asyncio.gather(

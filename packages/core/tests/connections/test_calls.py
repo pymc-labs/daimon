@@ -44,8 +44,8 @@ from daimon.core.connections.calls import (
     start_sign_in,
 )
 from daimon.core.connections.decide import Rule
-from daimon.core.connections.model import GONE, Actor, Deps, Offered, Person, Reach
-from daimon.core.connections.upstream import Refused, UpstreamDeps
+from daimon.core.connections.model import GONE, Actor, Deps, Offered, Person, Reach, Refused
+from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid

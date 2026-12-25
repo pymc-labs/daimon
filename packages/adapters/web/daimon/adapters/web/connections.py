@@ -48,7 +48,6 @@ from daimon.core.connections.model import (
     shown_host,
 )
 from daimon.core.connections.requests import ConnectionStatus
-from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.credential_requests import read_button_value
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_identity import derive_agent_uuid
@@ -766,9 +765,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def start_sign_in(connection_id: uuid.UUID, caller: User) -> Link:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
         link = await calls.start_sign_in(deps(), actor, connection_id)
-        await settle(
-            actor, "sign_in", Refused(link.text) if isinstance(link, Unreached) else Done()
-        )
+        await settle(actor, "sign_in", link if isinstance(link, Refused) else Done())
         assert isinstance(link, str), "a refusal was raised"
         return Link(link=link)
 

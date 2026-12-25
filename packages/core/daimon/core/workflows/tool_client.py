@@ -25,8 +25,7 @@ from daimon.core.connections.agent_safety import (
 from daimon.core.connections.agent_use import AgentTurn, owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps
 from daimon.core.connections.decide import Rule
-from daimon.core.connections.model import Offered, Reach
-from daimon.core.connections.upstream import Refused
+from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.continuity.poll_tools import (
     SourceChanged,
     ToolUnlisted,

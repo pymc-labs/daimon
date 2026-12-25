@@ -11,14 +11,8 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections.model import Person
-from daimon.core.connections.upstream import (
-    NeedsSignIn,
-    Refused,
-    UpstreamDeps,
-    open_upstream,
-    signed_out,
-)
+from daimon.core.connections.model import Person, Refused
+from daimon.core.connections.upstream import NeedsSignIn, UpstreamDeps, open_upstream, signed_out
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_tool_call import McpCallError, McpToolSession
 from daimon.core.stores import connections as store

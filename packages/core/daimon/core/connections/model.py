@@ -100,9 +100,12 @@ class Waiting:
 
 @dataclass(frozen=True, slots=True)
 class Refused:
-    """Nothing changed. `text` is plain words and ends with a next step."""
+    """Nothing changed. `text` is plain words and ends with a next step. `again` says a later
+    try may get past it, `sent` that a change went out and may have happened."""
 
     text: str
+    again: bool = field(default=False, compare=False)
+    sent: bool = field(default=False, compare=False)
 
 
 Outcome = Done | Waiting | Refused

@@ -22,10 +22,9 @@ from daimon.core.connections import calls
 from daimon.core.connections.agent_use import UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps, Caller, Result
 from daimon.core.connections.decide import Via
-from daimon.core.connections.model import Offered, Reach
-from daimon.core.connections.model import Refused as NotPicked
+from daimon.core.connections.model import Offered, Reach, Refused
 from daimon.core.connections.review import INSTRUCTIONS
-from daimon.core.connections.upstream import NeedsSignIn, Refused
+from daimon.core.connections.upstream import NeedsSignIn
 from daimon.core.workflows.agent_step import LISTED_ONLY
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -192,7 +191,7 @@ def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
 
 async def _pick(found: Found, wanted: str) -> Connection:
     picked = pick(found.sources, wanted, missing=found.missing)
-    if isinstance(picked, NotPicked):
+    if isinstance(picked, Refused):
         if found.unmet is not None:
             await found.unmet(wanted)
         raise ToolError(picked.text)

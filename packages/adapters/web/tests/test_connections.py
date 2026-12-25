@@ -18,8 +18,7 @@ from daimon.core.connections import calls
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import Shown
-from daimon.core.connections.model import Person
-from daimon.core.connections.upstream import Refused as Unreached
+from daimon.core.connections.model import Person, Refused
 from daimon.core.credential_requests import CUSTOM_ID_PATTERN
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import card_for_request
@@ -74,8 +73,8 @@ def _settings(*, on: bool = True) -> Settings:
 def _no_server(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
     """A connection's server is never dialed: it answers nothing."""
 
-    async def unreached(*_args: Any, **_kwargs: Any) -> Unreached:
-        return Unreached("The server did not answer.")
+    async def unreached(*_args: Any, **_kwargs: Any) -> Refused:
+        return Refused("The server did not answer.")
 
     for name in ("list_tools", "list_skills", "list_knowledge"):
         monkeypatch.setattr(calls, name, unreached)

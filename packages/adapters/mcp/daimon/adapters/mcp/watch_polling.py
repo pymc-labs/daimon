@@ -58,7 +58,7 @@ from daimon.core.connections import calls
 from daimon.core.connections.agent_safety import connection_rule, inner_verdict
 from daimon.core.connections.agent_use import owner_turn
 from daimon.core.connections.calls import ByAgent, CallDeps
-from daimon.core.connections.upstream import Refused
+from daimon.core.connections.model import Refused
 from daimon.core.continuity.poll_tools import (
     PAGE_DATA_TOOL,
     SourceChanged,

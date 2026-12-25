@@ -19,7 +19,7 @@ from daimon.core.connections import definitions, moved, review
 from daimon.core.connections.calls import LISTING_LIMITS, CallDeps
 from daimon.core.connections.could_ask import CouldAsk, who_could_ask
 from daimon.core.connections.definitions import AgentGone, Server, outside_servers
-from daimon.core.connections.model import Person, SignIn, ToolKind
+from daimon.core.connections.model import Person, Refused, SignIn, ToolKind
 from daimon.core.connections.move import (
     APPROVE_FOR,
     NotYet,
@@ -30,7 +30,7 @@ from daimon.core.connections.move import (
     waits,
 )
 from daimon.core.connections.moved import over_https
-from daimon.core.connections.upstream import NeedsSignIn, Refused, open_upstream
+from daimon.core.connections.upstream import NeedsSignIn, open_upstream
 from daimon.core.db import allow_provider_transaction_idle
 from daimon.core.defaults.ma_index import list_agents_by_tenants
 from daimon.core.ma_identity import derive_agent_uuid

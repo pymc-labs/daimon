@@ -53,13 +53,13 @@ from daimon.core.connections.model import (
     Offered,
     Person,
     Reach,
+    Refused,
     keys_missing,
     manages,
 )
 from daimon.core.connections.upstream import (
     Channel,
     NeedsSignIn,
-    Refused,
     UpstreamDeps,
     fingerprint,
     open_channel,

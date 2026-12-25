@@ -255,7 +255,7 @@ async def sign_in_card(
 ) -> Proposed | Refused:
     """The card for a person's own account on a connection that is there."""
     if (refusal := await calls.sign_in_refusal(deps, actor, conn.id)) is not None:
-        return Refused(refusal.text)
+        return refusal
     if await _needs(deps, actor.person, conn) is None:
         return Refused(HAVE_IT)
     shown = Shown(

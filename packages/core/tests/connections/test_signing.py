@@ -16,14 +16,14 @@ import pytest
 from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.agent_use import AgentTurn
-from daimon.core.connections.model import Person
+from daimon.core.connections.model import Person, Refused
 from daimon.core.connections.signing import (
     NIL_AGENT,
     NO_DIRECT_CALLS,
     SignedTransport,
     agent_claims,
 )
-from daimon.core.connections.upstream import Refused, UpstreamDeps, open_upstream
+from daimon.core.connections.upstream import UpstreamDeps, open_upstream
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import (
     IdentityClaims,

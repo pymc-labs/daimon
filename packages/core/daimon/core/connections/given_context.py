@@ -19,8 +19,7 @@ from daimon.core.config import McpContextSettings
 from daimon.core.connections import calls
 from daimon.core.connections.agent_safety import inner_verdict
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
-from daimon.core.connections.model import Reach
-from daimon.core.connections.upstream import Refused
+from daimon.core.connections.model import Reach, Refused
 from daimon.core.stores import connections as store
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.mcp_context import (
