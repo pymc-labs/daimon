@@ -3675,6 +3675,7 @@ class SlackApp:
                     thread_id=thread_id,
                     reason="dispatch_failed",
                     state=state.value,
+                    causes=backend_refusal_causes(exc),
                 )
             raise
         async with self.runtime.sessionmaker() as intent_session:
