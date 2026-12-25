@@ -1,0 +1,8 @@
+{
+  "a comment on a line outside the diff is refused": 422,
+  "folders at the top of the archive": 1,
+  "the diff comes as text": true,
+  "the head names its repository and that repository's owner by number": true,
+  "the permission answer has a base permission and a role": true,
+  "the permission answer names the account by number": true
+}

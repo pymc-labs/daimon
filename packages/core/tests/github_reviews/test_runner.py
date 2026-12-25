@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
@@ -23,19 +22,17 @@ from daimon.core.config import (
     GithubReviewsSettings,
     Settings,
 )
-from daimon.core.github_reviews.client import RepoFile, pack
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, Order, Outcome
 from daimon.core.stores import github_asks as store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_tenant
+from daimon.testing.github_reviews import SHA, GitHub
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type Sessions = async_sessionmaker[AsyncSession]
 
-SHA = "a" * 40
-DIFF = "--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n one\n+two\n"
 FINDING = {"path": "a.py", "line": 2, "severity": "must_fix", "title": "Wrong sign", "body": "b"}
 _KEY = (
     rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -46,104 +43,6 @@ _KEY = (
     )
     .decode()
 )
-
-
-@dataclass
-class GitHub:
-    """GitHub's REST API as observed in the trial of 24 December 2026."""
-
-    pushers: dict[str, int] = field(default_factory=lambda: {"ana": 5, "bo": 6})
-    author: str = "bo"
-    head: str = SHA
-    refuse_lines: bool = False
-    down: bool = False
-    fail_posts: int = 0
-    """How many review posts GitHub answers with 502 although it saved them."""
-    head_owner: int | None = None
-    """Whose fork holds the commits; None for a branch of the repository."""
-    comments: dict[int, str] = field(default_factory=dict[int, str])
-    reviews: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-    replies: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
-    reactions: list[str] = field(default_factory=list[str])
-    token_bodies: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-
-    def __call__(self, request: httpx.Request) -> httpx.Response:
-        if self.down:
-            return httpx.Response(503)
-        method, path = request.method, request.url.path
-        body: dict[str, Any] = (
-            json.loads(request.content) if request.content and method != "GET" else {}
-        )
-        if path.endswith("/access_tokens"):
-            self.token_bodies.append(body)
-            return httpx.Response(201, json={"token": "t"})
-        path = path.removeprefix("/repos/acme/model/")
-        if found := re.fullmatch(r"collaborators/(.+)/permission", path):
-            login = found[1]
-            ids = {"ana": 5, "bo": 6, "eve": 8}
-            level = "write" if login in self.pushers else "read"
-            return httpx.Response(
-                200,
-                json={"permission": level, "user": {"id": self.pushers.get(login, ids[login])}},
-            )
-        if path == "pulls/12":
-            if "diff" in request.headers["accept"]:
-                return httpx.Response(200, text=DIFF)
-            ids = {"ana": 5, "bo": 6, "eve": 8}
-            return httpx.Response(
-                200,
-                json={
-                    "title": "T",
-                    "body": None,
-                    "head": {
-                        "sha": self.head,
-                        "repo": {
-                            "id": 3 if self.head_owner is None else 4,
-                            "owner": {"id": self.head_owner or 1},
-                        },
-                    },
-                    "base": {
-                        "ref": "main",
-                        "repo": {"id": 3, "owner": {"id": 1}, "default_branch": "main"},
-                    },
-                    "user": {"id": ids[self.author], "login": self.author},
-                },
-            )
-        if path.startswith("tarball/"):
-            return httpx.Response(200, content=pack([RepoFile("top/a.py", b"one\ntwo\n")]))
-        if path.startswith("contents/"):
-            return httpx.Response(404)
-        if path.endswith("/reactions"):
-            self.reactions.append(path)
-            return httpx.Response(201, json={})
-        if path == "pulls/12/reviews":
-            if method == "GET":
-                return httpx.Response(200, json=self.reviews)
-            if self.refuse_lines and body["comments"]:
-                return httpx.Response(422, json={"message": "Unprocessable Entity"})
-            self.reviews.append(
-                body | {"user": {"id": 1, "login": "pymc-daimon[bot]"}, "html_url": "https://r/1"}
-            )
-            if self.fail_posts:
-                self.fail_posts -= 1
-                return httpx.Response(502)
-            return httpx.Response(200, json=self.reviews[-1])
-        if found := re.fullmatch(r"pulls/12/comments/(\d+)/replies", path):
-            self.replies.append((found[1], body["body"]))
-            return httpx.Response(201, json={"html_url": "https://r/reply"})
-        if path in ("issues/12/comments", "pulls/12/comments") and method == "GET":
-            return httpx.Response(200, json=[])
-        if path == "issues/12/comments":
-            made = len(self.comments) + 100
-            self.comments[made] = body["body"]
-            return httpx.Response(201, json={"id": made})
-        if found := re.fullmatch(r"issues/comments/(\d+)", path):
-            if method == "DELETE":
-                del self.comments[int(found[1])]
-                return httpx.Response(204)
-            self.comments[int(found[1])] = body["body"]
-            return httpx.Response(200, json={"html_url": "https://r/c"})
-        raise AssertionError(f"unexpected call {method} {path}")
 
 
 @dataclass

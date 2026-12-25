@@ -134,7 +134,8 @@ fixed and which are still open.
 Daimon works from the repository's code and the pull request alone. It has no
 access to your chat, your agents or your company data there. It runs code in a
 sandbox that reaches only Python package sites. When the pull request's author
-cannot push, Daimon reads the code and never runs it.
+cannot push, or its commits are in someone else's fork, Daimon reads the code and
+never runs it.
 
 ### Turn on reviews
 
