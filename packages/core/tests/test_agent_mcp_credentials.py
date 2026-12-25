@@ -359,7 +359,7 @@ async def test_forgetting_a_token_deletes_every_copy_in_the_agents_vaults(
         public_url=_PUBLIC_URL,
     )
 
-    assert failed == ()
+    assert failed == {}
     assert fake.held(alices) == [
         ("static_bearer", _PUBLIC_URL),
         ("static_bearer", "https://docs.example/mcp"),
@@ -389,7 +389,7 @@ async def test_forgetting_a_token_leaves_other_agents_and_personal_sign_ins_alon
         public_url=_PUBLIC_URL,
     )
 
-    assert failed == ()
+    assert failed == {}
     assert fake.held(other) == [("static_bearer", _BRIDGE_URL)], (
         "another agent's own token for the same server is not a copy"
     )
@@ -418,5 +418,5 @@ async def test_forgetting_a_token_reports_a_vault_it_could_not_clear_and_clears_
         public_url=_PUBLIC_URL,
     )
 
-    assert failed == (refused,)
+    assert failed == {refused: False}, "its copy could be anything: it was not read"
     assert fake.held(cleared) == [], "one vault failing must not stop the others"

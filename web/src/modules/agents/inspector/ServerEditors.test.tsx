@@ -12,7 +12,7 @@ beforeEach(() => vi.clearAllMocks())
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
-const open = (held: Partial<McpServer>, no_shared_token: string[] = []) => {
+const open = (held: Partial<McpServer>, no_shared_token?: string[]) => {
   const client = new QueryClient()
   const refetch = vi.spyOn(client, "invalidateQueries")
   const server = { key: "notes", name: "notes", url: "https://notes.example.com/mcp", tools: [], ...held } as unknown as McpServer
@@ -37,8 +37,11 @@ it.each([
   expect(refetch).toHaveBeenCalledWith({ queryKey: ["agents", "ag_w"], exact: true })
 })
 
-it("offers Remove only while a token is saved", () => {
-  open({ auth: "none", credential: null })
+it.each([
+  ["", []],
+  [", also from a server that does not say who takes a token", undefined],
+])("offers Remove only while a token is saved%s", (_, no_shared_token) => {
+  open({ auth: "none", credential: null }, no_shared_token)
   expect(screen.getByText("Token")).toBeTruthy()
   expect(remove()).toBeNull()
 })

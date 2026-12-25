@@ -65,6 +65,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core.agent_mcp_credentials import sync_agent_mcp_credentials
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import skill_room
@@ -572,7 +573,8 @@ async def run_turn_impl(
     (`unattended_capabilities.capability_policy`).
 
     ``session_id`` continues that session instead of opening one: nothing is
-    assembled, and the gate and decider read it as it is now. ``step`` runs the
+    assembled, only the shared tokens in its vault are brought up to date, and
+    the gate and decider read it as it is now. ``step`` runs the
     turn as a workflow step (`StepTurn`): the `workflow_step` entry point with the
     step's tools, its decider, its stamps on a new session, and its brief sent as
     is, without the routine framing.
@@ -832,12 +834,38 @@ async def run_turn_impl(
                     log.warning("session.door_fallback", stage=failure.stage)
         return await create()
 
+    async def _continued_session(session_id: str) -> BetaManagedAgentsSession:
+        """The session, its vault brought up to date as every reused conversation's is: a
+        shared token replaced or removed since the last step reaches this one."""
+        session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
+        if (
+            session.vault_ids
+            and session_factory is not None
+            and fernet is not None
+            and agent_uuid is not None
+            and mcp_settings is not None
+            and mcp_settings.public_url is not None
+            and mcp_settings.jwt_secret is not None
+        ):
+            await sync_agent_mcp_credentials(
+                anthropic,
+                sessionmaker=session_factory,
+                fernet=fernet,
+                tenant_id=tenant_id,
+                agent_id=agent_uuid,
+                account_id=account_id,
+                jwt_secret=mcp_settings.jwt_secret.get_secret_value().encode(),
+                public_url=str(mcp_settings.public_url),
+                now=datetime.now(UTC),
+                exclude_github_copilot=True,
+                hold=hold,
+            )
+        return session
+
     entry_point: UnattendedEntryPoint = "routine" if step is None else "workflow_step"
     try:
         session = await asyncio.wait_for(
-            _assemble_session()
-            if session_id is None
-            else retrieve_session_record(anthropic, session_id, scope=turn_scope),
+            _assemble_session() if session_id is None else _continued_session(session_id),
             timeout=remaining_s(effective_deadline, now=datetime.now(UTC)),
         )
     except TimeoutError as err:

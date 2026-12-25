@@ -1685,7 +1685,7 @@ async def add_external_mcp_credential(
                     "mcp_server_url": mcp_server_url,
                     "token": token,
                 },
-                "metadata": dict(metadata or {}),
+                **({"metadata": dict(metadata)} if metadata else {}),
             },
             scope=scope,
         )

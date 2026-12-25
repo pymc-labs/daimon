@@ -23,11 +23,12 @@ SIGN_IN_URL = "https://mcp.example.com/mcp"
 class SignInVaults(Vaults):
     """The simulated vaults, holding people's sign-ins.
 
-    While `refusing`, every vault call answers 403; one about a vault in `refused` always does."""
+    While `refusing`, every vault call answers 403, and while `refusing_deletes`, every delete;
+    a call about a vault in `refused` always does."""
 
     def __init__(self, router: MARouter | None = None) -> None:
         super().__init__()
-        self.refusing = False
+        self.refusing = self.refusing_deletes = False
         self.refused: set[str] = set()
         self.calls = 0
         self.router = router or MARouter()
@@ -62,7 +63,8 @@ class SignInVaults(Vaults):
         match: re.Match[str],
     ) -> httpx.Response:
         self.calls += 1
-        if not self.refusing and self.refused.isdisjoint(match.groups()):
+        refusing = self.refusing or (self.refusing_deletes and request.method == "DELETE")
+        if not refusing and self.refused.isdisjoint(match.groups()):
             return handler(request, match)
         # synthetic: any refusal will do, and the SDK does not retry this one
         error = {"type": "permission_error", "message": "no"}

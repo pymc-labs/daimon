@@ -18,6 +18,7 @@ from daimon.adapters.mcp.tools.agent_removal import (
     _remove_skill_impl,
 )
 from daimon.adapters.mcp.tools.agents import AgentInfo
+from daimon.core.agent_mcp_credentials import SHARED_TOKEN_COPY_MAY_REMAIN
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
@@ -391,7 +392,7 @@ async def test_detach_mcp_server_impl_removes_the_tokens_copies_from_callers_vau
     """Every caller's vault holds a copy of a bridge key, mirrored in at
     session create. Detaching the key's server must remove those copies, and
     leave another agent's own key for the same server where it is. A copy that
-    cannot be deleted now is no failure: the answer says when it goes."""
+    cannot be deleted now is no failure: the answer says what helps."""
     tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
     account_id, caller = uuid.uuid4(), uuid.uuid4()
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_removal")
@@ -428,7 +429,7 @@ async def test_detach_mcp_server_impl_removes_the_tokens_copies_from_callers_vau
     assert request_log.count("DELETE /v1/vaults/{id}/credentials/{id}") == 2
     notice = info.model_dump().get("saved_token")
     if one_is_stuck:
-        assert "goes before Claude can use it" in str(notice)
+        assert notice == SHARED_TOKEN_COPY_MAY_REMAIN, "no stamp, so no later clean-up"
     else:
         assert notice is None, "nothing to tell the person"
 

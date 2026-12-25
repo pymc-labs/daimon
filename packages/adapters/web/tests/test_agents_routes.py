@@ -651,7 +651,7 @@ async def test_removing_a_servers_token_clears_every_vault_copy_or_says_which_wa
         done = await client.delete(path, headers=_OWN)
     for answer in (partly, unread):
         assert answer.status_code == 200, f"the token is removed: {answer.text}"
-        assert answer.json()["notice"].startswith("Daimon stopped using this token. Some copies")
+        assert "cancel the token at the service it came from" in answer.json()["notice"]
     assert done.json() == {"ok": True, "notice": None}, "nothing is left"
     assert set(vaults.credentials) == kept, "sign-ins, other servers and other agents stay"
 

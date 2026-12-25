@@ -34,7 +34,6 @@ from daimon.core.agent_changes import AgentChangeDeps, Change, Draft
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_mcp_credentials import (
-    SHARED_TOKEN_COPIES_LEFT,
     remove_agent_mcp_token,
     save_agent_mcp_credential,
     shared_token_refusal,
@@ -142,7 +141,7 @@ class TokenBody(BaseModel):
 
 class TokenRemoved(BaseModel):
     ok: bool = True
-    notice: str | None = None  # what to tell the person when copies wait for a later turn
+    notice: str | None = None  # what to tell the person when copies may be left
 
 
 _BLANK = Template(
@@ -566,7 +565,7 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
         edit = deps().edit
-        copies_left = await remove_agent_mcp_token(
+        notice = await remove_agent_mcp_token(
             edit.client,
             sessionmaker=runtime.sessionmaker,
             tenant_id=caller.person.tenant_id,
@@ -574,7 +573,7 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             mcp_server_url=url,
             public_url=edit.public_url,
         )
-        return TokenRemoved(notice=SHARED_TOKEN_COPIES_LEFT if copies_left else None)
+        return TokenRemoved(notice=notice)
 
     @router.get("/{agent_id}/versions")
     async def versions(caller: Viewer, agent_id: str) -> list[AgentVersionDoc]:  # pyright: ignore[reportUnusedFunction]

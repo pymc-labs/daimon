@@ -55,6 +55,7 @@ from daimon.adapters.mcp.tools.teams._send import (
     edit_teams_card_state,
 )
 from daimon.core.access_policy import DM_SCOPE_PREFIX
+from daimon.core.agent_mcp_credentials import shared_token_refusal
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.config import PollableTool, load_watches_settings
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
@@ -767,6 +768,14 @@ async def _request_mcp_token_impl(
     except McpUrlError as err:
         raise ToolError(str(err)) from err
     _reject_reserved_server(runtime, server_name=server_name, url=url)
+    public_url = runtime.settings.mcp.public_url
+    if refusal := shared_token_refusal(
+        server_name=server_name,
+        url=url,
+        public_url=None if public_url is None else str(public_url),
+        door_names=frozenset(),  # those are refused once the caller's access is known
+    ):
+        raise ToolError(refusal)
     # Normalise the trailing slash once, here, before the URL is persisted.
     # The vault stores it as the credential's `auth.mcp_server_url` and
     # mcp_vault's idempotent replace matches on that string exactly, so

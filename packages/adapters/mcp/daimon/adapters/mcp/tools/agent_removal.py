@@ -40,7 +40,7 @@ from daimon.adapters.mcp.tools.setup_target import (
     resolve_setup_agent,
 )
 from daimon.adapters.mcp.tools.skill_uploads import require_skill_change
-from daimon.core.agent_mcp_credentials import SHARED_TOKEN_COPIES_LEFT, remove_agent_mcp_token
+from daimon.core.agent_mcp_credentials import remove_agent_mcp_token
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.skills import resolve_custom_skill_titles
@@ -171,7 +171,7 @@ async def _detach_mcp_server_impl(
     # URL would silently reuse the token that was just rejected.
     agent_id: uuid.UUID = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     public_url = runtime.settings.mcp.public_url
-    copies_left = await remove_agent_mcp_token(
+    notice = await remove_agent_mcp_token(
         runtime.client,
         sessionmaker=runtime.session_factory,
         tenant_id=auth.tenant_id,
@@ -180,9 +180,7 @@ async def _detach_mcp_server_impl(
         public_url=None if public_url is None else str(public_url),
     )
     info = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
-    if copies_left:
-        return info.model_copy(update={"saved_token": SHARED_TOKEN_COPIES_LEFT})
-    return info
+    return info if notice is None else info.model_copy(update={"saved_token": notice})
 
 
 async def _remove_skill_impl(

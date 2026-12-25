@@ -50,15 +50,21 @@ from anthropic.types.beta.vaults import BetaManagedAgentsCredential
 from cryptography.fernet import MultiFernet
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.connector_relay import daimon_destination
+from daimon.core.connector_relay import RELAY_PATH
 from daimon.core.db import allow_provider_lock_wait
-from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
+from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_attach import McpServerReplaceRefusedError
 from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
-from daimon.core.mcp_identity import identity_relay_urls
+from daimon.core.mcp_identity import relay_base
 from daimon.core.mcp_personal_servers import hidden_mcp_server_names
-from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_endpoint, same_mcp_url
+from daimon.core.mcp_server_url import (
+    canonical_mcp_url,
+    github_router_url,
+    is_under_mcp_endpoint,
+    same_mcp_endpoint,
+    same_mcp_url,
+)
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
     SHARED_VAULT_PREFIX,
@@ -718,7 +724,9 @@ async def mirror_grants_into_vault(
     granted = {_url_key(grant.server_url) for grant in grants}
     shared = {_url_key(url) for url in shared_urls}
     slots: dict[str, tuple[str, str, str | None]] = {}
-    async for existing in list_credentials(client, vault_id, scope=scope):
+    # Collect first: deleting while the list paginates can skip an entry.
+    held = [existing async for existing in list_credentials(client, vault_id, scope=scope)]
+    for existing in held:
         if existing.auth.type != "mcp_oauth" and existing.auth.type != "static_bearer":
             continue
         stamp = (existing.metadata or {}).get(METADATA_VERSION_KEY)
@@ -804,13 +812,15 @@ def is_shared_token_copy(
     return not (same_mcp_url(url, GITHUB_COPILOT_MCP_URL) or _daimon_signs_in(url, public_url))
 
 
-def _daimon_signs_in(url: str, public_url: str | None) -> bool:
-    """Whether ``url`` is served at Daimon's own address: its server, a server it signs in to
-    for people, or a relayed connector."""
+def _daimon_signs_in(url: str, public_url: str | None, *, server_name: str = "") -> bool:
+    """Whether this is Daimon's own server, by name or address, or another address of its own:
+    a server it signs in to for people, a relayed connector or its GitHub one."""
+    if get_reserved_mcp_rejection(server_name=server_name, url=url, public_url=public_url):
+        return True
     return public_url is not None and (
-        same_mcp_endpoint(url, public_url)
-        or bool(identity_relay_urls((url,), public_url=public_url))
-        or daimon_destination(canonical_mcp_url(url), canonical_mcp_url(public_url)) is not None
+        is_under_mcp_endpoint(url, relay_base(public_url))
+        or is_under_mcp_endpoint(url, public_url.rstrip("/") + RELAY_PATH)
+        or same_mcp_endpoint(url, github_router_url(public_url))
     )
 
 
@@ -819,19 +829,25 @@ def shared_token_refusal(
 ) -> str | None:
     """Why nobody may save a shared token for this server, or None when they may.
 
-    It says nothing about what a vault holds: `is_shared_token_copy` tells that.
+    The web app and the chat request for a token both ask it. It says nothing about what a
+    vault holds: `is_shared_token_copy` tells that.
     """
     if server_name in door_names:
         return DOOR_CONNECTION_REFUSAL
-    if server_name == DAIMON_MCP_SERVER_NAME or _daimon_signs_in(url, public_url):
+    if _daimon_signs_in(url, public_url, server_name=server_name):
         return "Daimon signs in to this server itself, so it takes no shared token."
     return None
 
 
-#: What a person reads when `remove_agent_mcp_token` may have left copies.
-SHARED_TOKEN_COPIES_LEFT: Final = (
+#: What a person reads after a removal that left copies which all go by themselves.
+SHARED_TOKEN_COPIES_WAIT: Final = (
     "Daimon stopped using this token. Some copies of it at Anthropic could not be deleted yet. "
     "Each goes before Claude can use it to answer that person again."
+)
+#: What they read when a copy may stay: canceling the token is the one step that always helps.
+SHARED_TOKEN_COPY_MAY_REMAIN: Final = (
+    "Daimon stopped using this token, but a copy of it may remain at Anthropic, where Claude "
+    "could still use it. To be sure, cancel the token at the service it came from."
 )
 
 
@@ -843,13 +859,14 @@ async def remove_agent_mcp_token(
     agent_id: uuid.UUID,
     mcp_server_url: str,
     public_url: str | None,
-) -> bool:
+) -> str | None:
     """Remove the agent's shared token for one server, with every vault copy of it.
 
     Every way to remove a shared token goes through here. The stored token goes first, so the
     relay stops using it at once and a mirror that starts later has nothing to copy. Returns
-    whether copies may be left (`SHARED_TOKEN_COPIES_LEFT`). Those need nobody: the per-turn
-    mirror deletes a stamped copy before the turn uses the vault (`mirror_grants_into_vault`).
+    what to tell the person when copies may be left, else None. A stamped copy needs nobody:
+    the per-turn mirror deletes it before the turn uses the vault (`mirror_grants_into_vault`).
+    Nothing deletes one from before the stamp, or tells what a vault held that was not read.
     """
     async with agent_mcp_write_lock(
         sessionmaker, tenant_id=tenant_id, agent_id=agent_id
@@ -858,7 +875,7 @@ async def remove_agent_mcp_token(
             session, tenant_id=tenant_id, agent_id=agent_id, mcp_server_url=mcp_server_url
         )
     if not anthropic_configured(client):
-        return False  # with no Anthropic key there is no vault that could hold one
+        return None  # with no Anthropic key there is no vault that could hold one
     try:
         failed = await forget_mirrored_mcp_token(
             client,
@@ -875,8 +892,10 @@ async def remove_agent_mcp_token(
             error=type(err).__name__,
             causes=backend_refusal_causes(err),
         )
-        return True
-    return bool(failed)
+        return SHARED_TOKEN_COPY_MAY_REMAIN
+    if not failed:
+        return None
+    return SHARED_TOKEN_COPIES_WAIT if all(failed.values()) else SHARED_TOKEN_COPY_MAY_REMAIN
 
 
 async def forget_mirrored_mcp_token(
@@ -887,7 +906,7 @@ async def forget_mirrored_mcp_token(
     agent_id: uuid.UUID,
     mcp_server_url: str,
     public_url: str | None,
-) -> tuple[str, ...]:
+) -> dict[str, bool]:
     """Delete every vault copy of the agent's token for ``mcp_server_url``.
 
     Run after the stored token is deleted. A copy sits in each caller's vault
@@ -903,8 +922,8 @@ async def forget_mirrored_mcp_token(
     already holding it finishes first. Every mirror reads the stored tokens
     under that lock (`mirror_stored_credentials`), so none writes a copy back.
 
-    Best effort per vault: returns the ids of vaults whose copy could not be
-    deleted, after trying all of them.
+    Best effort per vault: after trying all of them, returns the ids of the vaults that
+    could not be cleared, each with whether every copy in it is known and stamped.
     """
     # Enumerating vaults needs the platform scope, as the janitor's walk does:
     # a tenant scope only sees vaults it was granted by id. The agent id is
@@ -917,23 +936,25 @@ async def forget_mirrored_mcp_token(
         owner = _agent_vault_owner(vault.display_name, agent_id=agent_id)
         if owner is not None:
             agent_vaults.append((vault.id, owner))
-    failed: list[str] = []
+    failed: dict[str, bool] = {}
     deleted = 0
     for vault_id, owner in agent_vaults:
         owner_scope = resource_scope(tenant_id=str(tenant_id), account_id=str(owner))
+        stamped = False
         try:
             async with hold_agent_vault_lock(sessionmaker, account_id=owner, agent_id=agent_id):
                 # Collect first: deleting while the list paginates can skip an entry.
                 copies = [
-                    existing.id
+                    existing
                     async for existing in list_credentials(client, vault_id, scope=owner_scope)
                     if existing.auth.type == "static_bearer"
                     and same_mcp_url(existing.auth.mcp_server_url, mcp_server_url)
                     and is_shared_token_copy(existing, public_url=public_url)
                 ]
-                for credential_id in copies:
+                stamped = all(METADATA_VERSION_KEY in (copy.metadata or {}) for copy in copies)
+                for copy in copies:
                     try:
-                        await delete_credential(client, vault_id, credential_id, scope=owner_scope)
+                        await delete_credential(client, vault_id, copy.id, scope=owner_scope)
                     except anthropic.NotFoundError:
                         continue
                     deleted += 1
@@ -946,14 +967,14 @@ async def forget_mirrored_mcp_token(
                 error=type(err).__name__,
                 causes=backend_refusal_causes(err),
             )
-            failed.append(vault_id)
+            failed[vault_id] = stamped
     log.info(
         "mcp_credentials.copies_deleted",
         agent_id=str(agent_id),
         deleted=deleted,
         failed=len(failed),
     )
-    return tuple(failed)
+    return failed
 
 
 def _agent_vault_owner(display_name: str, *, agent_id: uuid.UUID) -> uuid.UUID | None:
