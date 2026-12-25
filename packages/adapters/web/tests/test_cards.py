@@ -31,18 +31,11 @@ from .chat_support import (
     build_turns,
     funded_workspace,
     one_session,
+    own_transactions,  # noqa: F401
     signed_in,
     sse_frames,
 )
 from .conftest import PUBLIC_URL, WebClientFactory, web_settings
-
-
-@pytest.fixture(name="db_session_factory")
-def card_sessions(
-    db_clean: None, db_committing_engine: AsyncEngine
-) -> async_sessionmaker[AsyncSession]:
-    """The HTTP request, turn and detached writers own independent transactions."""
-    return async_sessionmaker(db_committing_engine, expire_on_commit=False)
 
 
 def _text(text: str) -> TurnState:

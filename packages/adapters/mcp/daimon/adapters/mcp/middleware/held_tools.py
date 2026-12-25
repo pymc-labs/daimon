@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.core.mcp_hold import HELD_PROXY_TOOLS, HELD_TOOL_ALLOWLIST
+from daimon.core.mcp_hold import HELD_PROXY_TOOLS, HELD_TOOL_ALLOWLIST, held_tool_refusal
 from daimon.core.workflows.step_tools import warn_held_tool_refused
 from fastmcp.server.context import Context
 from fastmcp.server.transforms.visibility import disable_components, enable_components
@@ -34,16 +34,6 @@ __all__ = [
 ]
 
 log = structlog.get_logger(__name__)
-
-
-def held_tool_refusal(tool_name: str) -> str | None:
-    """Why a held credential may not call `tool_name`, or None when it may."""
-    if tool_name in HELD_TOOL_ALLOWLIST or tool_name in HELD_PROXY_TOOLS:
-        return None
-    return (
-        "This conversation is limited to its own channel, so that tool isn't "
-        "available here. Tell the person it can't be done from this conversation."
-    )
 
 
 async def report_held_refusal(

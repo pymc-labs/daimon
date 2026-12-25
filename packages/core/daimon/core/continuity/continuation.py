@@ -589,11 +589,11 @@ async def decide_continuation(
     return ContinuationDecision(action="dispatch", seed_user_message=request.requested_work)
 
 
+def reason_attended(reason: ContinuationReason) -> bool:
+    """Whether a person can be there for a turn queued for `reason`."""
+    return reason not in ("timer", "watch_fired", "watch_report", "job_finished")
+
+
 def continuation_attended(row: TaskContinuationRow) -> bool:
     """Retain trusted initiation across handoffs; a wake never grants attendance."""
-    return row.attended and row.reason not in (
-        "timer",
-        "watch_fired",
-        "watch_report",
-        "job_finished",
-    )
+    return row.attended and reason_attended(row.reason)
