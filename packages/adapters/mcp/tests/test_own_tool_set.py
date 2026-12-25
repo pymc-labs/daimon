@@ -183,18 +183,63 @@ async def test_the_new_set_is_shown_report_routine_problem_only_inside_a_routine
             await client.call_tool("report_routine_problem", {})
 
 
-async def test_only_an_action_steps_credential_sees_or_calls_read_window() -> None:
-    for daimon_tools in (_NEW_SET, None):
-        listed, found = await _seen(_agent(daimon_tools))
-        assert "read_window" not in listed | found, "no chat agent sees it"
+def _run() -> dict[str, object]:
+    return {"routine_id": uuid.uuid4(), "execution_id": uuid.uuid4()}
+
+
+def _step(**fields: object) -> dict[str, object]:
+    return {"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4(), **fields}
+
+
+_NO_WINDOW = "Only a scheduled routine or a workflow's Action step"
+_KEPT_IN = "This routine is kept to the room it posts in"
+
+#: Who calls, and what `read_window` says to them: None is a caller that may read one.
+_WINDOW_CALLERS: dict[str, tuple[dict[str, object], str | None]] = {
+    "routine run": (_run(), None),
+    "Action step": (_step(action_step=True), None),
+    "chat": ({}, _NO_WINDOW),
+    "other workflow step": (_step(), _NO_WINDOW),
+    "a run and a step at once": ({**_run(), "workflow_run_id": uuid.uuid4()}, _NO_WINDOW),
+    "held run": ({**_run(), "hold": TurnHold("discord", "c", client=False)}, _KEPT_IN),
+    "outsider's run": ({**_run(), "foreign_home_id": "T-OTHER"}, _KEPT_IN),
+}
+
+
+@pytest.mark.parametrize("caller", _WINDOW_CALLERS)
+@pytest.mark.parametrize(
+    "daimon_tools",
+    [_NEW_SET, frozenset({"post"}), None, _NEW_SET | {"read_window"}],
+    ids=["new set", "new set without search", "older set", "a list naming it"],
+)
+async def test_only_a_routine_run_or_an_action_step_lists_finds_or_calls_read_window(
+    caller: str, daimon_tools: frozenset[str] | None
+) -> None:
+    fields, refusal = _WINDOW_CALLERS[caller]
+    identity = _agent(daimon_tools, **fields)
+    listed, found = await _seen(identity)
+    assert ("read_window" in listed) is (refusal is None), "listed by name, search or not"
+    # An Action step lists no search; every other caller that may read one finds it too.
+    searches = "search_tools" in listed
+    assert ("read_window" in found) is (refusal is None and searches)
+    mcp = _server(identity)
+    async with Client(mcp) as client:
+        for name, arguments in (
+            ("read_window", {}),
+            ("call_tool", {"name": "read_window", "arguments": {}}),
+        ):
+            if refusal is None:
+                await client.call_tool(name, arguments)
+            else:
+                with pytest.raises(ToolError, match=refusal):
+                    await client.call_tool(name, arguments)
+    ran = ["read_window"] * 2 if refusal is None else []
+    assert mcp.calls == ran, "a refused call never reaches the tool"  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def test_an_actions_page_tools_stay_a_chats() -> None:
     listed, found = await _seen(_agent(None))
-    assert "artifact_db_query" in listed | found, "an Action's page tools stay a chat's"
-    with pytest.raises(ToolError, match="Only a workflow's Action step"):
-        async with Client(_server(_agent(_NEW_SET))) as client:
-            await client.call_tool("read_window", {})
-    step = _agent(_NEW_SET, workflow_run_id=uuid.uuid4(), action_step=True)
-    async with Client(_server(step)) as client:
-        assert (await client.call_tool("read_window", {})).data == "read_window"
+    assert "artifact_db_query" in listed | found
 
 
 def test_every_replaced_name_is_a_registered_tool() -> None:

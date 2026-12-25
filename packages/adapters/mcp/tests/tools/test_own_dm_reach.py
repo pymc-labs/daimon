@@ -11,7 +11,7 @@ import datetime as dt
 import importlib.util
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import discord
 import discord.http
@@ -46,7 +46,9 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import Role
 from daimon.core.stores.turn_origins import create_origin, get_live_origin, mark_reach_read
-from daimon.testing.asgi import call_mcp_tool
+from daimon.core.turn_hold import TurnHold
+from daimon.testing.asgi import call_mcp_tool, mcp_session
+from daimon.testing.builders import new_routine, new_routine_execution
 from daimon.testing.factories import make_platform_principal, make_tenant
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -90,6 +92,14 @@ def _room_rule_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(policy_store, "audience_mode", on)
 
 
+#: documented: https://docs.discord.com/developers/resources/application, message content on.
+_APPLICATION: dict[str, Any] = {
+    "id": "1", "name": "daimon", "description": "", "icon": None, "bot_public": True,
+    "bot_require_code_grant": False, "verify_key": "k", "flags": 1 << 18,
+    "owner": {"id": "9", "username": "owner", "discriminator": "0", "avatar": None},
+}  # fmt: skip
+
+
 class _Room:
     """What the fake Discord says about the caller, changeable between two calls."""
 
@@ -97,6 +107,8 @@ class _Room:
         self.deny: dict[str, int] = {}
         self.private_member = True
         self.fetched: list[str] = []
+        #: What a room's history holds, for a test that needs more than one plain message.
+        self.rows: dict[str, list[dict[str, Any]]] = {}
 
     def overwrites(self, channel_id: str) -> list[dict[str, Any]]:
         bits = self.deny.get(channel_id, 0)
@@ -110,6 +122,8 @@ class _Room:
         )
 
     async def handler(self, route: discord.http.Route, kwargs: dict[str, Any]) -> Any:
+        if route.path == "/oauth2/applications/@me":
+            return _APPLICATION
         if route.path == "/guilds/{guild_id}":
             return {
                 **_payloads._guild_payload(guild_id=_GUILD),  # pyright: ignore[reportPrivateUsage]
@@ -152,6 +166,8 @@ class _Room:
             return {"threads": [], "members": [], "has_more": False}
         if route.method == "GET" and route.path == "/channels/{channel_id}/messages":
             self.fetched.append(str(route.channel_id))
+            if str(route.channel_id) in self.rows:
+                return self.rows[str(route.channel_id)]
             return [
                 _payloads._message_payload(  # pyright: ignore[reportPrivateUsage]
                     message_id="1001", channel_id=str(route.channel_id), content="sealed words"
@@ -224,13 +240,16 @@ async def _caller(
     policy: TenantAccessPolicy | None = None,
     narrow: bool = True,
     seals: frozenset[str] = frozenset(),
+    run: Literal["live", "ended"] | None = None,
+    hold: TurnHold | None = None,
 ) -> _Caller:
     """A Discord DM turn (or a turn in the limited room's neighbour) with its signed token.
 
     `narrow` is what the room facts say of the two limited rooms; `policy` is what an admin
     set by hand, nothing by default. A routine run's credential is the session-specific one and a
     call of it names no turn origin (`_call(origin=False)`); `seals` signs its room into it
-    (`ensure_agent_mcp_vault` with a `chat_session_id`).
+    (`ensure_agent_mcp_vault` with a `chat_session_id`). `run` signs a routine's fire into it,
+    which still runs or has ended, and `hold` the room a held run is kept to.
     """
     tenant = await make_tenant(db, platform="discord", workspace_id=_GUILD)  # pyright: ignore[reportArgumentType]
     principal = await make_platform_principal(
@@ -278,6 +297,19 @@ async def _caller(
             db, account_id=principal.account_id, secret=_SECRET, now=now
         )
     else:
+        fire: tuple[uuid.UUID, uuid.UUID] | None = None
+        if run is not None:
+            routine = await new_routine(db, tenant.id, created_by_user_id=_CALLER)
+            execution = uuid.uuid4()
+            if run == "live":
+                execution = await new_routine_execution(
+                    db,
+                    tenant_id=tenant.id,
+                    routine_id=routine.id,
+                    expires_at=now + dt.timedelta(minutes=10),
+                    revision=None,
+                )
+            fire = (routine.id, execution)
         token, _jti, _expiry = await mint_chat_mcp_token(
             db,
             account_id=principal.account_id,
@@ -285,6 +317,8 @@ async def _caller(
             secret=_SECRET,
             chat_session_id=session,
             seal_ids=seals,
+            routine_execution=fire,
+            hold=hold,
             now=now,
         )
     await db.commit()
@@ -542,6 +576,211 @@ async def test_a_routine_run_with_no_room_signed_is_still_refused(
         f"got {payload!r}"
     )
     assert room.fetched == []
+
+
+# --- A routine run's whole window ------------------------------------------------------
+
+#: The fake room's one message is from the first moment of Discord's own clock.
+_PERIOD = {"since": "2015-01-01T00:00:00Z", "until": "2015-01-02T00:00:00Z"}
+
+
+def _window(*channels: str) -> dict[str, object]:
+    return {"channels": list(channels), **_PERIOD}
+
+
+async def _both_ways(
+    app: ASGIApp, who: _Caller, arguments: dict[str, object], *, origin: bool = True
+) -> list[dict[str, Any]]:
+    """`read_window` called by name, then through `call_tool`."""
+    named = {**arguments, "origin_context_id": who.origin_id} if origin else arguments
+    proxied = {"name": "read_window", "arguments": named}
+    return [
+        await _call(app, who, "read_window", arguments, origin=origin),
+        await _call(app, who, "call_tool", proxied, origin=False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_dm_run_reads_a_limited_rooms_window_and_then_posts_only_to_its_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    who = await _caller(db_session, reach=True, attended=False, run="live")
+    room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+    app = _app(sessionmaker)
+
+    # Without this run's own origin the room stays shut, as for `read_channel`.
+    for refused in await _both_ways(app, who, _window(_LIMITED), origin=False):
+        assert refused.get("isError") and "limited to conversations inside it" in _text(refused)
+    assert room.fetched == [] and not await _latched(sessionmaker, who)
+
+    for read in await _both_ways(app, who, _window(_LIMITED)):
+        assert not read.get("isError"), f"got {read!r}"
+        assert "sealed words" in _text(read)
+    assert await _latched(sessionmaker, who)
+
+    sent = await _call(
+        app,
+        who,
+        "send_message",
+        {"channel_id": _OPEN, "content": "the digest", "plan": {"places": 1}},
+    )
+    assert sent.get("isError") and "only into the caller's own direct messages" in _text(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [_VIEW, _HISTORY], ids=["no-view", "no-history"])
+async def test_a_dm_runs_window_needs_its_owners_own_view_and_history_of_every_room(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    missing: int,
+) -> None:
+    who = await _caller(db_session, reach=True, attended=False, run="live")
+    room = _Room()
+    room.deny[_LIMITED] = missing
+    patch_discord_http(monkeypatch, room.handler)
+
+    for refused in await _both_ways(_app(sessionmaker), who, _window(_OPEN, _LIMITED)):
+        assert refused.get("isError") and "sealed words" not in _text(refused), f"got {refused!r}"
+    assert room.fetched == [], "one room it may not read fails the window before any page"
+    assert not await _latched(sessionmaker, who)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_hand", [False, True], ids=["room-facts", "sealed-by-hand"])
+async def test_a_run_into_a_limited_room_reads_that_rooms_window_and_no_other(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    by_hand: bool,
+) -> None:
+    who = await _caller(
+        db_session,
+        reach=False,
+        narrow=not by_hand,
+        policy=TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS) if by_hand else None,
+        seals=frozenset({_LIMITED}),
+        run="live",
+    )
+    room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+    app = _app(sessionmaker)
+
+    for own in await _both_ways(app, who, _window(_LIMITED), origin=False):
+        assert not own.get("isError") and "sealed words" in _text(own), f"got {own!r}"
+    for other in await _both_ways(app, who, _window(_LIMITED, _LIMITED_TOO), origin=False):
+        assert other.get("isError") and "limited to conversations inside it" in _text(other)
+    assert _LIMITED_TOO not in room.fetched
+
+
+@pytest.mark.asyncio
+async def test_a_room_sealed_by_hand_is_refused_to_a_dm_run(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sealed = TenantAccessPolicy(sealed_channel_ids=_LIMITED_ROOMS)
+    who = await _caller(db_session, reach=True, attended=False, policy=sealed, run="live")
+    room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+
+    for refused in await _both_ways(_app(sessionmaker), who, _window(_LIMITED)):
+        assert refused.get("isError") and "limited to conversations inside it" in _text(refused)
+    assert room.fetched == [] and not await _latched(sessionmaker, who)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "words", "listed"),
+    [
+        pytest.param({}, "Only a scheduled routine or a workflow", False, id="chat"),
+        pytest.param(
+            {"run": "live", "hold": TurnHold("discord", _OPEN, client=False)},
+            "This routine is kept to the room it posts in",
+            False,
+            id="held run",
+        ),
+        pytest.param({"run": "ended"}, "This routine's run has ended", True, id="ended run"),
+    ],
+)
+async def test_any_other_credential_reads_no_window_even_of_an_open_room(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    fields: dict[str, Any],
+    words: str,
+    listed: bool,
+) -> None:
+    """Through the real server and a signed credential: a chat with the same person, agent and
+    origin as a run, a run held to its room, and a credential that outlived its run."""
+    who = await _caller(db_session, reach=True, **fields)
+    room = _Room()
+    patch_discord_http(monkeypatch, room.handler)
+    app = _app(sessionmaker)
+
+    for refused in await _both_ways(app, who, _window(_OPEN)):
+        assert refused.get("isError") and words in _text(refused), f"got {refused!r}"
+    assert room.fetched == []
+    tools: Any = await mcp_session(app, token=who.token, method="tools/list")
+    names = {tool["name"] for tool in tools["result"]["tools"]}
+    found = await _call(
+        app, who, "search_tools", {"query": "read messages in a time range window"}, origin=False
+    )
+    assert ("read_window" in names, "read_window" in _text(found)) == (listed, listed)
+
+
+@pytest.mark.asyncio
+async def test_a_window_names_each_author_from_what_discord_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    who = await _caller(db_session, reach=False, run="live")
+    room = _Room()
+
+    def said(number: int, author: dict[str, Any], **extra: Any) -> dict[str, Any]:
+        row = _payloads._message_payload(message_id=str(1000 + number), channel_id=_OPEN)  # pyright: ignore[reportPrivateUsage]
+        person = {"id": str(500 + number), "discriminator": "0", "avatar": None, "bot": False}
+        return {**row, "author": {**person, **author}, **extra}
+
+    room.rows[_OPEN] = [
+        # A person who left reads the same: `author` is their account, member or not.
+        said(1, {"username": "ana.k", "global_name": "Ana K"}),
+        # synthetic: Discord documents `member` on gateway messages only, so a nickname shows
+        # when discord.py holds the member, and the display name otherwise.
+        said(
+            2,
+            {"username": "bo", "global_name": "Bo L"},
+            member={"nick": "Bo (Ops)", "roles": [], "joined_at": None, "flags": 0},
+        ),
+        # documented: a deleted account keeps an author under a placeholder username.
+        said(3, {"username": "deleted_user_1", "global_name": None}),
+        said(4, {"username": "Build Bot", "global_name": None, "bot": True}),
+        # documented: a webhook post's author is the webhook, by the name it posted under.
+        said(5, {"username": "Release notes", "bot": True}, webhook_id="505"),
+    ]
+    asked: list[str] = []
+
+    async def handler(route: discord.http.Route, kwargs: dict[str, Any]) -> Any:
+        asked.append(route.path)
+        return await room.handler(route, kwargs)
+
+    patch_discord_http(monkeypatch, handler)
+
+    read = await _call(_app(sessionmaker), who, "read_window", _window(_OPEN), origin=False)
+
+    messages = read["structuredContent"]["messages"]
+    assert [(m["author"], m["author_name"], m["bot"], m["webhook"]) for m in messages] == [
+        ("501", "Ana K", False, False),
+        ("502", "Bo (Ops)", False, False),
+        ("503", "deleted_user_1", False, False),
+        ("504", "Build Bot", True, False),
+        ("505", "Release notes", True, True),
+    ]
+    assert asked.count("/guilds/{guild_id}/members/{member_id}") == 1, "only the run's owner"
 
 
 @pytest.mark.asyncio

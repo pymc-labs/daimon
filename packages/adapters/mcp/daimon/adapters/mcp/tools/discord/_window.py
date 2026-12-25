@@ -1,5 +1,5 @@
 """`read_window`: permitted messages in some channels and their threads over a time window, whole
-or not at all, for a workflow that reads what happened since its last run."""
+or not at all, for a routine or a workflow that reads what happened since its last run."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.own_tools import RETRY_HINT
+from daimon.core.stores.lead_intake import execution_is_active
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel
 
@@ -38,6 +39,7 @@ MAX_CHANNELS: Final = 20
 MAX_MESSAGES: Final = 5000
 MAX_BYTES: Final = 4 << 20
 NO_INTENT: Final = "Daimon's bot has no message content access, so it can't read a window."
+RUN_ENDED: Final = "This routine's run has ended, so it reads nothing more. Nothing was read."
 #: A private thread is never read: a window holds what its channels' readers all see.
 _PUBLIC_THREADS: Final = (discord.ChannelType.public_thread, discord.ChannelType.news_thread)
 TOO_MUCH: Final = (
@@ -62,6 +64,8 @@ class WindowMessage(BaseModel):
     #: The thread's channel, for a message in a thread.
     parent: str | None
     author: str
+    #: The author's server nickname when Discord sent one, else their display name.
+    author_name: str
     bot: bool
     webhook: bool
     type: str
@@ -88,6 +92,7 @@ def _row(m: discord.Message, parent: str | None) -> WindowMessage:
         channel=str(m.channel.id),
         parent=parent,
         author=str(m.author.id),
+        author_name=m.author.display_name,
         bot=m.author.bot,
         webhook=m.webhook_id is not None,
         type=m.type.name,
@@ -202,6 +207,20 @@ def _when(value: str, name: Literal["since", "until"]) -> datetime:
     if at.tzinfo is None:
         raise ToolError(f"{name} needs a time zone, like 2026-01-01T00:00:00Z")
     return at
+
+
+async def require_live_run(runtime: McpRuntime, auth: AuthIdentity) -> None:
+    """Refuse a routine's credential once its fire is over: only the running fire reads a
+    window, as an Action step's credential serves only its running step."""
+    if auth.routine_id is None:
+        return
+    if auth.execution_id is not None:
+        async with runtime.session_factory() as session:
+            if await execution_is_active(
+                session, auth.tenant_id, auth.routine_id, auth.execution_id
+            ):
+                return
+    raise ToolError(RUN_ENDED)
 
 
 async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]

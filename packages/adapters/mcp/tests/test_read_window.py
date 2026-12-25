@@ -24,7 +24,7 @@ UNTIL = SINCE + timedelta(days=1)
 
 def _message(place: SimpleNamespace, at: datetime) -> SimpleNamespace:
     return SimpleNamespace(
-        id=time_snowflake(at), channel=place, author=SimpleNamespace(id=7, bot=False),
+        id=time_snowflake(at), channel=place, author=SimpleNamespace(id=7, bot=False, display_name="Ana"),
         webhook_id=None, type=discord.MessageType.default, reference=None,
         message_snapshots=[], created_at=at, content=f"at {at.isoformat()}",
     )  # fmt: skip

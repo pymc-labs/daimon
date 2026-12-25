@@ -2144,6 +2144,56 @@ async def test_dm_routine_disables_sandbox_and_gates_all_mcp_calls(harness: Harn
     assert reply.text == "private answer"
 
 
+async def test_only_the_dm_routines_session_switches_read_window_on_and_is_marked_as_a_run(
+    harness: Harness,
+):
+    """The same agent, with a chosen tool list, in its owner's live DM and then in their DM
+    routine. A chat's session names no `read_window`, and its credential names no routine,
+    which is what the server's gate reads (`own_tools.reads_room_windows`)."""
+    agent = harness.upstream.state.ma.agents["ag_daimon"]
+    [daimon] = [t for t in agent["tools"] if t["mcp_server_name"] == "daimon-mcp"]
+    allow = {"permission_policy": {"type": "always_allow"}}
+    daimon["default_config"] = {"enabled": False, **allow}
+    daimon["configs"] = [{"name": "post", "enabled": True, **allow}]
+
+    def windows(session_id: str) -> list[bool]:
+        return [
+            config["enabled"]
+            for tool in harness.upstream.state.sessions[session_id].agent.tools
+            if (body := tool.model_dump(mode="json")).get("mcp_server_name") == "daimon-mcp"
+            for config in body["configs"]
+            if config["name"] == "read_window"
+        ]
+
+    def routines_named(session_id: str) -> set[str | None]:
+        """The routine each of the session's own Daimon credentials is signed for."""
+        import jwt
+
+        return {
+            jwt.decode(
+                harness.upstream.crypto.decrypt(
+                    harness.upstream.encrypted_tokens[credential["id"]]
+                ),
+                b"t" * 32,
+                algorithms=["HS256"],
+            ).get("routine_id")
+            for vault in harness.upstream.state.sessions[session_id].vault_ids
+            for credential in harness.upstream.credentials[vault].values()
+            if credential["metadata"].get("daimon_chat_session")
+        }
+
+    assert await harness.live_dm("hello", "m1") == "private answer"
+    live = await harness.live_session_id()
+    run = await harness.routine()
+
+    assert (windows(live), windows(run.session_id)) == ([], [True])
+    assert routines_named(live) == {None}
+    assert routines_named(run.session_id) == {str(run.routine_id)}
+
+    assert await harness.live_dm("and now?", "m2", start=False) == "private answer"
+    assert windows(await harness.live_session_id()) == [], "the chat after the run has none"
+
+
 def _bash_agent(harness: Harness) -> None:
     harness.upstream.state.ma.agents["ag_daimon"]["tools"].append(
         {

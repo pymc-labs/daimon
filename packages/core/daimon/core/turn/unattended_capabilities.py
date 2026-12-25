@@ -54,7 +54,9 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
 )
 from daimon.core.context_prompt import TurnContext
 from daimon.core.features.model_input import with_read_kept
+from daimon.core.lead_intake_execution import current_routine_fire
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
+from daimon.core.own_tools import ROOM_WINDOW_TOOLS, reads_room_windows
 from daimon.core.session_ports_compat import update_session_record
 from daimon.core.stores.thread_sessions import invalidate_session_tools
 from daimon.core.tool_safety import (
@@ -74,6 +76,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Revision, Scope
 from mux.drivers.anthropic import URL_TOOLS
 from pydantic import BaseModel
@@ -196,6 +199,20 @@ def unattended_entry_point(origin: TurnContext) -> UnattendedEntryPoint:
     if origin == "routine":
         return "routine"
     return "wake"
+
+
+def session_reads_windows(
+    entry_point: UnattendedEntryPoint | None, *, platform: str | None, hold: TurnHold | None
+) -> bool:
+    """Whether a session gets `ROOM_WINDOW_TOOLS` switched on: a Discord routine's own run
+    that is not held. The same rule (`reads_room_windows`) as Daimon's server, which reads
+    it from the credential this run's fire signs; a timer has no fire, so it gets none."""
+    return platform == "discord" and reads_room_windows(
+        in_routine_run=entry_point == "routine" and current_routine_fire() is not None,
+        in_workflow_step=entry_point == "workflow_step",
+        action_step=False,
+        held=hold is not None,
+    )
 
 
 def protected_tools(policy: ToolSafetyPolicy) -> frozenset[str]:
@@ -649,6 +666,22 @@ def step_daimon_names(
     return frozenset(named & kept) - CARDED_TOOLS.keys()
 
 
+def _with_windows(tool: dict[str, Any]) -> dict[str, Any]:
+    """Daimon's toolset with `ROOM_WINDOW_TOOLS` on, for a toolset whose default is off:
+    Managed Agents shows the model only the names such a toolset enables. A tool its agent
+    names itself keeps that setting."""
+    if tool.get("type") != MCP_TOOLSET or tool.get("mcp_server_name") != DAIMON_SERVER_NAME:
+        return tool
+    default_config: Mapping[str, Any] = tool.get("default_config") or {}
+    if default_config.get("enabled", True):
+        return tool
+    configs = _configs(tool)
+    named = {str(config.get("name")) for config in configs}
+    missing = sorted(ROOM_WINDOW_TOOLS - named)
+    added = [{**default_config, "name": name, "enabled": True} for name in missing]
+    return {**tool, "configs": [*configs, *added]}
+
+
 def _without_carded(tool: dict[str, Any]) -> dict[str, Any]:
     """Daimon's toolset with each carded tool disabled and still asking.
 
@@ -735,6 +768,7 @@ async def constrain_capabilities(
     allow_skills: bool = False,
     tool_allowlist: frozenset[ServerTool] | None = None,
     step_tools: StepTools | None = None,
+    reads_windows: bool = False,
 ) -> ConstrainedSession:
     """The tools and servers `snapshot` may run with unattended. No provider call.
 
@@ -749,6 +783,7 @@ async def constrain_capabilities(
     `protected_tools` and rule tools are listed as `session_tools_for_policy`
     lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
     workflow step further: only its reviewed built-ins, only its listed tools.
+    `reads_windows` switches `ROOM_WINDOW_TOOLS` on (`session_reads_windows`).
     A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
     restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
     a read call does not pause; a read config set to ask still pauses, and
@@ -775,6 +810,8 @@ async def constrain_capabilities(
         for tool in tools
         if tool.get("type") != CUSTOM_TOOL
     ]
+    if reads_windows:
+        tools = [_with_windows(tool) for tool in tools]
     # Only this read, and the Daimon tools a step keeps (`step_daimon_names`), keep
     # own-server access, and only on the deployment's own endpoint, as
     # `heal_reserved_server` trusts it.
