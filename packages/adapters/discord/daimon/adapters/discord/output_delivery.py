@@ -195,9 +195,7 @@ async def deliver_session_outputs(
             log.info("discord.output_delivery.skipped_already_posted", filename=name)
             return
         await thread.send(
-            view=notice_card(
-                render_skip_notice(skipped, max_bytes=max_bytes, for_whom=mention)
-            ),
+            view=notice_card(render_skip_notice(skipped, max_bytes=max_bytes, for_whom=mention)),
             **attributed,
         )
 
