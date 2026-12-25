@@ -13,6 +13,7 @@ from typing import cast
 from daimon.core._models import PlatformPrincipal, Tenant, WorkspaceMember, WorkspaceMemberSync
 from daimon.core.member_reloads import MemberState, MemberValue
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatStandingRow
+from daimon.core.stores.mcp_tokens import revoke_member_turn_tokens
 from sqlalchemy import bindparam, delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +38,15 @@ async def replace_members(
 
     Atomic in the caller's transaction, which also marks the list as loaded in full.
     """
+    removed = (
+        await session.scalars(
+            select(WorkspaceMember.platform_user_id).where(
+                WorkspaceMember.tenant_id == tenant_id,
+                WorkspaceMember.platform_user_id.not_in(members),
+            )
+        )
+    ).all()
+    await revoke_member_turn_tokens(session, tenant_id=tenant_id, user_ids=removed, now=now)
     await session.execute(delete(WorkspaceMember).where(WorkspaceMember.tenant_id == tenant_id))
     rows = [
         {
@@ -91,9 +101,12 @@ async def upsert_member(
 
 
 async def delete_member(
-    session: AsyncSession, *, tenant_id: uuid.UUID, platform_user_id: str
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform_user_id: str, now: datetime
 ) -> None:
     """Remove a member who left, was kicked or banned."""
+    await revoke_member_turn_tokens(
+        session, tenant_id=tenant_id, user_ids=[platform_user_id], now=now
+    )
     await session.execute(
         delete(WorkspaceMember).where(
             WorkspaceMember.tenant_id == tenant_id,
@@ -113,6 +126,7 @@ async def apply_changes(
 
     A change with no role ids leaves a stored list alone."""
     gone = [user_id for user_id, change in changes.items() if change is None]
+    await revoke_member_turn_tokens(session, tenant_id=tenant_id, user_ids=gone, now=now)
     for start in range(0, len(gone), _BATCH):
         await session.execute(
             delete(WorkspaceMember).where(

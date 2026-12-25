@@ -727,7 +727,7 @@ async def test_personal_identity_requires_a_completed_member_sync(
             )
         else:
             await workspace_members.delete_member(
-                writer, tenant_id=tenant.id, platform_user_id="27"
+                writer, tenant_id=tenant.id, platform_user_id="27", now=datetime.now(UTC)
             )
     async with identity_sessions() as reader:
         assert (

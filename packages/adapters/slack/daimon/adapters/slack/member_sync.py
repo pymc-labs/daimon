@@ -207,7 +207,7 @@ class SlackMemberSync:
         async with self._runtime.sessionmaker.begin() as session:
             if entry is None:
                 await members_store.delete_member(
-                    session, tenant_id=tenant_id, platform_user_id=user_id
+                    session, tenant_id=tenant_id, platform_user_id=user_id, now=self._clock()
                 )
             else:
                 await members_store.upsert_member(

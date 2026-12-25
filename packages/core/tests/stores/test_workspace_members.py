@@ -4,11 +4,107 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token, token_jti
 from daimon.core.stores import workspace_members as members_store
+from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _NOW = datetime(2026, 5, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("removal", ["event", "reload", "changes"])
+async def test_member_removal_revokes_only_live_turn_credentials(
+    db_session: AsyncSession, removal: str
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="333333333333333333")
+    gone = await make_account(db_session, tenant=tenant)
+    staying = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="gone", tenant=tenant, account=gone
+    )
+    await make_platform_principal(
+        db_session, platform="discord", external_id="staying", tenant=tenant, account=staying
+    )
+    await members_store.replace_members(
+        db_session,
+        tenant_id=tenant.id,
+        members={"gone": False, "staying": False},
+        workspace_name="Guild",
+        now=_NOW,
+    )
+    provider = await mint_agent_mcp_token(
+        db_session,
+        account_id=gone.id,
+        tenant_id=tenant.id,
+        agent_id=gone.id,
+        label="turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    _, claude_jti, _ = await mint_chat_mcp_token(
+        db_session,
+        account_id=gone.id,
+        agent_id=gone.id,
+        secret=b"s" * 32,
+        now=_NOW,
+    )
+    kept = await mint_agent_mcp_token(
+        db_session,
+        account_id=staying.id,
+        tenant_id=tenant.id,
+        agent_id=staying.id,
+        label="turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    if removal == "event":
+        await members_store.delete_member(
+            db_session, tenant_id=tenant.id, platform_user_id="gone", now=_NOW
+        )
+    elif removal == "reload":
+        await members_store.replace_members(
+            db_session,
+            tenant_id=tenant.id,
+            members={"staying": False},
+            workspace_name="Guild",
+            now=_NOW,
+        )
+    else:
+        await members_store.apply_changes(
+            db_session, tenant_id=tenant.id, changes={"gone": None}, now=_NOW
+        )
+    provider_row = await get_mcp_token(db_session, jti=token_jti(provider))
+    claude_row = await get_mcp_token(db_session, jti=claude_jti)
+    kept_row = await get_mcp_token(db_session, jti=token_jti(kept))
+    assert provider_row is not None and provider_row.revoked_at == _NOW
+    assert claude_row is not None and claude_row.revoked_at == _NOW
+    assert kept_row is not None and kept_row.revoked_at is None
+    await members_store.upsert_member(
+        db_session, tenant_id=tenant.id, platform_user_id="gone", is_admin=False, now=_NOW
+    )
+    fresh = await mint_agent_mcp_token(
+        db_session,
+        account_id=gone.id,
+        tenant_id=tenant.id,
+        agent_id=gone.id,
+        label="next turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=900 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    fresh_row = await get_mcp_token(db_session, jti=token_jti(fresh))
+    assert fresh_row is not None and fresh_row.revoked_at is None
+    assert provider_row.jti != fresh_row.jti
 
 
 async def test_replace_members_swaps_the_whole_list_and_marks_it_loaded(
@@ -69,7 +165,9 @@ async def test_standing_follows_join_leave_and_admin_flags(db_session: AsyncSess
         db_session, platform_user_id="stranger", tenant_ids=[tenant.id]
     ), "a flag update never adds a member"
 
-    await members_store.delete_member(db_session, tenant_id=tenant.id, platform_user_id="u1")
+    await members_store.delete_member(
+        db_session, tenant_id=tenant.id, platform_user_id="u1", now=_NOW
+    )
     left = (await members_store.list_chat_standings(db_session, people=[key]))[key]
     assert not left.admitted, "leaving refuses at once"
 

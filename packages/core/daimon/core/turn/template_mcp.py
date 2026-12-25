@@ -18,6 +18,9 @@ the held allowlist), the Slack turn context, and the origin's read-only stamp.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
@@ -36,6 +39,10 @@ if TYPE_CHECKING:
     from mux.contracts.ids import Provider, Scope
     from mux.contracts.resources import AgentSpec
     from pydantic import JsonValue
+
+
+RENEW_INTERVAL_S = 30
+RENEW_TTL = timedelta(seconds=150)
 
 
 def needs_turn_credential(admission: Admission) -> bool:
@@ -126,6 +133,7 @@ class TemplateMCPCredential:
         self._session_scope = session_scope or scope
         self.catalogue: frozenset[str] | None = None
         self._minted: tuple[str, UUID] | None = None
+        self._renewal: asyncio.Task[None] | None = None
         self._bound = False
 
     async def resolve(self, authorized: Scope, reference: str, destination: str) -> str:
@@ -214,6 +222,7 @@ class TemplateMCPCredential:
                 workflow_execution=step,
             )
         self._minted = token, token_jti(token)
+        self._renewal = asyncio.create_task(self._renew(), name="provider_turn.credential_renew")
         try:
             await validate_agent_mcp_token(
                 request.deps.sessionmaker,
@@ -240,6 +249,27 @@ class TemplateMCPCredential:
             await self.finalize()
             raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
         return token
+
+    async def _renew(self) -> None:
+        """Renew only while this turn owns the credential; a missed write retries next tick."""
+        import structlog
+        from daimon.core.stores.mcp_tokens import renew_provider_turn_token
+
+        assert self._minted is not None
+        jti = self._minted[1]
+        while True:
+            await asyncio.sleep(RENEW_INTERVAL_S)
+            try:
+                async with self._request.deps.sessionmaker.begin() as db:
+                    live = await renew_provider_turn_token(
+                        db, jti=jti, now=self._request.now(), ttl=RENEW_TTL
+                    )
+                if not live:
+                    return
+            except Exception as error:
+                structlog.get_logger(__name__).warning(
+                    "template_mcp.renew_failed", error_type=type(error).__name__
+                )
 
     async def _bind(self, token: str, *, agent_id: UUID) -> str:
         """Bind `token` to the executing turn, if one runs (unchanged otherwise)."""
@@ -269,6 +299,11 @@ class TemplateMCPCredential:
 
     async def finalize(self) -> None:
         """Revoke this turn's MCP credential and close what the relay opened under it."""
+        if self._renewal is not None:
+            self._renewal.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._renewal
+            self._renewal = None
         if self._minted is None:
             return
         await end_turn_credential(self._request, self._minted[1])

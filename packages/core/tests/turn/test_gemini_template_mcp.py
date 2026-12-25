@@ -10,6 +10,7 @@ replaced; the MCP catalogue is the real verifier and middleware.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -400,7 +401,7 @@ async def test_a_catalogue_blip_at_a_preview_records_no_loss(
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 @pytest.mark.parametrize("minutes_left", [None, 40])
 async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(
-    template, minutes_left
+    template, minutes_left, monkeypatch
 ):
     from daimon.core.github_turn_router import turn_session_id
     from daimon.core.stores import github_router_sessions
@@ -409,6 +410,9 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(
     request, _, native, calls, _ = template
     request = replace(request, deps=replace(request.deps, fernet=make_fernet()))
     if minutes_left is not None:
+        from daimon.core.turn import template_mcp
+
+        monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
         request = replace(request, deadline=request.now() + timedelta(minutes=minutes_left))
     selected, runtime = await _prepared(request)
     assert native["tools"] and native["tools"][-1]["type"] == "mcp_server"
@@ -430,6 +434,14 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(
     assert str(row.account_id) == request.scope.account_id
     assert request.deadline + timedelta(seconds=59) <= row.expires_at
     assert row.expires_at <= request.deadline + timedelta(seconds=60)
+    if minutes_left is not None:
+        for _ in range(30):
+            async with request.deps.sessionmaker() as db:
+                renewed = await get_mcp_token(db, jti=token_jti(token))
+            if renewed is not None and renewed.renewed_until is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert renewed is not None and renewed.renewed_until is not None
     # The relay's GitHub router for this credential (`github_turn_router`) ends with it.
     async with request.deps.sessionmaker.begin() as db:
         _, bearer = await github_router_sessions.create(
@@ -441,6 +453,9 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(
             ma_session_id=turn_session_id(row.jti),
         )
     await runtime.end_of_turn()
+    assert not any(
+        task.get_name() == "provider_turn.credential_renew" for task in asyncio.all_tasks()
+    )
     async with request.deps.sessionmaker() as db:
         assert await github_router_sessions.verify(db, bearer=bearer) is None
     async with request.deps.sessionmaker() as db:

@@ -31,11 +31,11 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
-from daimon.core._models import McpToken
+from daimon.core._models import McpToken, PlatformPrincipal, Tenant
 from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
 from sqlalchemy import (
@@ -118,6 +118,56 @@ async def get_mcp_token(
     if orm is None:
         return None
     return McpTokenRow.model_validate(orm)
+
+
+async def renew_provider_turn_token(
+    session: AsyncSession, *, jti: uuid.UUID, now: datetime, ttl: timedelta
+) -> bool:
+    """Keep a running turn's row live without reviving a revoked or expired token."""
+    result = await session.execute(
+        update(McpToken)
+        .where(
+            McpToken.jti == jti,
+            McpToken.surface == "provider_turn",
+            McpToken.revoked_at.is_(None),
+            McpToken.expires_at > now,
+        )
+        .values(renewed_until=func.greatest(func.coalesce(McpToken.renewed_until, now), now + ttl))
+        .returning(McpToken.jti)
+    )
+    return result.scalar_one_or_none() is not None
+
+
+async def revoke_member_turn_tokens(
+    session: AsyncSession, *, tenant_id: uuid.UUID, user_ids: Collection[str], now: datetime
+) -> int:
+    """Revoke live provider and vault chat rows when their workspace member leaves."""
+    if not user_ids:
+        return 0
+    accounts = (
+        select(PlatformPrincipal.account_id)
+        .join(Tenant, PlatformPrincipal.tenant_id == Tenant.id)
+        .where(
+            PlatformPrincipal.tenant_id == tenant_id,
+            PlatformPrincipal.external_id.in_(user_ids),
+            PlatformPrincipal.platform == Tenant.platform,
+        )
+    )
+    revoked = await session.execute(
+        update(McpToken)
+        .where(
+            McpToken.tenant_id == tenant_id,
+            McpToken.account_id.in_(accounts),
+            McpToken.kind == "agent",
+            McpToken.revoked_at.is_(None),
+            McpToken.expires_at > now,
+            (McpToken.surface == "provider_turn")
+            | (McpToken.label.like("vault-chat%") & (McpToken.purpose == "internal")),
+        )
+        .values(revoked_at=now)
+        .returning(McpToken.jti)
+    )
+    return len(revoked.scalars().all())
 
 
 async def read_locked_door_token(

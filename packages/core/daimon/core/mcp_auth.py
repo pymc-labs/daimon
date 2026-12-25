@@ -709,7 +709,8 @@ async def mint_agent_mcp_token(
     Writes an mcp_tokens row (jti registry) then signs a token carrying
     exactly {sub, agent_id, jti, exp} — no role, no tenant_id. Explicit
     ``chat_execution`` instead signs ``chat_agent_id`` and limits its lifetime
-    by surface: a provider turn can last 46 minutes; a pinned file, 15 minutes.
+    by surface: a provider turn can last 46 minutes. Pinned file validation
+    limits the original lifetime to 15 minutes.
     Existing external agent credentials retain ``agent_id`` and their narrower
     surface; callers must validate the expected mode before provider exposure.
     The verifier re-derives role and tenant from the DB on each request.
@@ -900,6 +901,7 @@ def registered_agent_claims_match(
         else PINNED_CHAT_TOKEN_MAX_TTL_S
     )
     max_ttl_s = surface_cap if max_ttl_s is None else min(max_ttl_s, surface_cap)
+    lifetime_cap = max_ttl_s
     expiry = claims.get("exp")
     expected = {"sub", identity_claim, "jti", "exp"}
     # A provider turn's Slack DM context, as on MA's chat credential. The hold
@@ -928,6 +930,7 @@ def registered_agent_claims_match(
                 return False
             expected.add("confirmed_call")
             max_ttl_s = min(max_ttl_s, CONFIRMED_CALL_MAX_TTL_S)
+            lifetime_cap = min(lifetime_cap, CONFIRMED_CALL_MAX_TTL_S)
     return (
         0 < max_ttl_s <= surface_cap
         and set(claims) == expected
@@ -941,7 +944,12 @@ def registered_agent_claims_match(
         and row.created_at <= now
         and (
             not chat_execution
-            or 0 < (row.expires_at - row.created_at).total_seconds() <= surface_cap
+            or 0 < (row.expires_at - row.created_at).total_seconds() <= lifetime_cap
+        )
+        and (
+            row.surface != "provider_turn"
+            or now < row.created_at + dt.timedelta(seconds=PINNED_CHAT_TOKEN_MAX_TTL_S)
+            or (row.renewed_until is not None and row.renewed_until > now)
         )
     )
 
