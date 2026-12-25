@@ -26,7 +26,7 @@ _NEED_NOT = {
     "core/workspace_move_copy.py": "an operator copies a workspace",
     "core/defaults/reconcile_agents.py": "Daimon's own agents, as the deployment defines them",
     "core/defaults/rename_agents.py": "Daimon's own agents",
-    "core/server_skills/anthropic.py": "ended by `follows` where a person decides",
+    "core/server_skills/anthropic.py": "ended by its callers, `follows` and `sync`",
     "core/connections/definitions.py": "a move takes servers off the agent",
     "core/skills/attachments.py": "a deleted skill leaves its agents",
     "adapters/cli/commands/cutover/swap_apply.py": "an operator's cutover",

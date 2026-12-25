@@ -29,6 +29,7 @@ from daimon.core.server_skills.sync import (
 )
 from daimon.core.skill_library_files import skill_lock
 from daimon.core.skills.ingest import SkillBundle
+from daimon.core.stores import connection_consents, connections
 from daimon.core.stores import server_skills as store
 from daimon.core.stores.domain import ServerSkillRow
 from daimon.testing.factories import make_account, make_held_update, make_tenant
@@ -190,6 +191,37 @@ async def test_text_update_reaches_every_provider_but_pinned_agents(
     assert world.second.agents == {"other": "2"}
     row = await _row(world)
     assert row.status == "current" and "guide.md" in row.manifest
+
+
+async def test_an_update_ends_the_yeses_people_gave_the_agents_it_reaches(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Nobody can say who changed a skill on its server. A person's own choice to follow it is
+    their change, and ends none of theirs."""
+    world = await _world(db_session, db_session_factory)
+    tenant_id, ana = world.mirror.tenant_id, world.mirror.added_by_account_id
+    docs = await connections.create_connection(
+        db_session, tenant_id=tenant_id, key="docs", name="Docs", sign_in="none",
+        url="https://docs.example.com/mcp", signed_server=None, added_by=ana,
+    )  # fmt: skip
+    for agent in ("follows", "other", "pins"):
+        key = connection_consents.private_key(tenant_id=tenant_id, account_id=ana, agent_id=agent)
+        await connection_consents.allow(db_session, key, docs.id)
+
+    async def lasting() -> list[str]:
+        return await connection_consents.private_agents(
+            db_session, tenant_id=tenant_id, account_id=ana, connection_id=docs.id
+        )
+
+    world.upstream.server.skills[NAME]["guide.md"] = b"More.\n"
+    assert await check_mirror(world.deps, world.mirror.id) == "updated"
+    assert await lasting() == ["pins"], "a pinned agent did not change"
+
+    await store.set_follow(
+        db_session, tenant_id=tenant_id, agent_id="pins", skill_id="skill_1", follow=True, now=NOW
+    )
+    await follow_now(world.deps, tenant_id=tenant_id, skill_id="skill_1", agent_id="pins")
+    assert world.first.agents["pins"] == "2" and await lasting() == ["pins"]
 
 
 async def test_a_failing_provider_keeps_its_agents_and_retries(
