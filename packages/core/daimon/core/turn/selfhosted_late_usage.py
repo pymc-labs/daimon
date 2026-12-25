@@ -9,7 +9,7 @@ person pays for) was seen `TAKE_AFTER` ago, or once a
 reply whose last read or cancel failed marked its session's tail unread, reads the
 session's events past the binding's replay cursor (from the start for a long job, which
 keeps none) and records them as a turn does, billed to whom each turn's admission names.
-A read that succeeds once the reply could have ended (the setup's deadline plus
+A read that succeeds once the reply could have ended (the longest time limit plus
 `TAKE_AFTER`) is the binding's last: a failed request is never reported, and an unread
 tail is then read to its end; a request the harness closed with an estimate is read on for
 `CLOSED_WAIT` more, as the harness reports it within seconds or when its container next
@@ -37,6 +37,7 @@ import httpx
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.stores import selfhosted_usage as contexts
+from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S
 
 if TYPE_CHECKING:
     from daimon.core.stores.selfhosted_usage import AwaitedUsage
@@ -331,15 +332,12 @@ async def reread(
         record=record,
     )
     seen = waiting.seen_at
-    if (
-        waiting.request_id in measured
-        or waiting.estimated
-        or now - seen <= timedelta(seconds=setup.deadline_s) + TAKE_AFTER
-    ):
+    over_by = seen + timedelta(seconds=LONGEST_TURN_CEILING_S) + TAKE_AFTER
+    if waiting.request_id in measured or waiting.estimated or now <= over_by:
         return True
     if waiting.request_id is not None:
         async with sessionmaker() as db:
-            if now - seen <= timedelta(seconds=setup.deadline_s) + TAKE_AFTER + CLOSED_WAIT and (
+            if now <= over_by + CLOSED_WAIT and (
                 await contexts.closed(
                     db, tenant_id=tenant_id, binding_id=binding_id, request_id=waiting.request_id
                 )

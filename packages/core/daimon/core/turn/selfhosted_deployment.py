@@ -239,8 +239,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     ended_turns: set[str] = set()
     agent_policy: dict[str, JsonValue] = {}
     host_policy: dict[str, Literal["auto", "ask", "deny"]] = {}
-    token_deadline_s = min(setup.deadline_s, (request.deadline - request.now()).total_seconds())
-    if token_deadline_s <= 0:
+
+    def left_s() -> float:
+        """What is left of the reply's time limit, the one its place sets for every agent."""
+        return (request.deadline - request.now()).total_seconds()
+
+    if left_s() <= 0:
         raise ValueError("self-hosted MCP token requires a positive remaining turn deadline")
 
     def check(configured: ConfigRevision, authorized: Scope) -> None:
@@ -430,9 +434,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             tenant_id=scope.tenant_id,
             account_id=turn_scope.account_id,
         )
-
-    def left_s() -> float:
-        return min(token_deadline_s, (request.deadline - request.now()).total_seconds())
 
     async def mint_reply_credential() -> MintedMcpAuthorization:
         """This reply's MCP credential: its limits, valid to its deadline at most."""
@@ -897,7 +898,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         authorization=authorize,
         model=model,
         max_tool_calls=setup.max_tool_calls,
-        deadline_s=min(setup.deadline_s, (request.deadline - request.now()).total_seconds()),
+        deadline_s=left_s(),
     )
 
 

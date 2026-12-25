@@ -1194,6 +1194,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 # The price changes after admission, before the paid request runs.
                 await store_catalog({"input": "20", "output": "100"})
             turn_headers.append(call.headers["X-Daimon-MCP-Authorization"])
+            if not late:  # the setup row stores no limit of its own: its place's 45 minutes
+                assert 2600 < body["limits"]["deadline_s"] <= 2700
             if searching:
                 assert body.get("web_search", False) is (
                     scenario in ("proxy_default", "routine_sandbox_unattended")
@@ -1210,6 +1212,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 options={"verify_aud": False},
             )
             assert claims["anthropic_disabled"] is True
+            if not late:
+                assert claims["exp"] - datetime.now(UTC).timestamp() > 2600, "tools last as long"
             token_ids.append(uuid.UUID(claims["jti"]))
             if scenario == "anthropic_disabled":
                 # Exercise the exact credential received by daimon-mcp while

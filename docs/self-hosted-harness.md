@@ -187,7 +187,8 @@ web_search_price = "0.01"
   internet access.
 - **Spend limit.** Each reply and side call checks the balance and limits
   first. A reply stops once its bill before markup, infrastructure included,
-  passes the setup's reply limit, or at its tool-call or time limit. A
+  passes the setup's reply limit, or at its tool-call or time limit. The time
+  limit is the one other agents have there, 45 minutes by default. A
   [long job](long-jobs.md) stops at its own limit.
   The daily limits above stop a team's turns on one model, and
   all teams' turns, for the day.
