@@ -206,7 +206,8 @@ web_search_price = "0.01"
   does one writing, even in the background, under 1 GiB free disk.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
-  sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
+  sees neither. A connector that is signed out or down leaves only its own tools
+  out of the reply. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
   with an App token that ends with the reply. Only the harness holds it, adding
   it to git's requests, so agent commands cannot read it. A server with a
   `credential_ref` is called directly with the operator's own credential.

@@ -30,7 +30,6 @@ from .catalog import DEFAULT_CONTEXT_WINDOW, Catalog, ModelsUnavailableError
 from .errors import HarnessError, ToolErrorResult
 from .journal import Parked
 from .model_adapter import placeholder
-from .outputs import outputs_note
 from .pi_history import (
     ModelRef,
     append_message,
@@ -51,7 +50,7 @@ from .providers import (
 )
 from .relay import ModelRelay, settle, upstream_transport
 from .runtime import PendingInput, TurnContext, current_thread, thread_emit
-from .tools import Args, HarnessTool, ToolOutput, delegate_tool, harness_tools
+from .tools import Args, HarnessTool, ToolOutput, delegate_tool, harness_tools, system_prompt
 
 PI_VERSION = "1.10.0"
 # Outside the tool range (10001-60000), next to the export UID and the proc GID.
@@ -528,9 +527,7 @@ class PiModelAdapter:
             )
             relay = ModelRelay(client, self.auth)
             await stack.enter_async_context(relay.serve())
-            system = "\n\n".join(
-                (request.instructions, outputs_note(context.work), await context.skills())
-            )
+            system = await system_prompt(context)
 
             async def launch(
                 thread_id: str | None,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -15,12 +16,14 @@ from agents.mcp import MCPServerStreamableHttp
 from mux.drivers.selfhosted.wire import CALL_META, CallRef
 from pydantic import JsonValue, TypeAdapter
 
-from .credentials import mcp_headers
+from .credentials import RESERVED_SERVER, mcp_headers
 from .errors import HarnessError, ToolErrorResult
+from .outputs import outputs_note
 from .relay import settle
 from .runtime import TurnContext, current_thread
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+logger = logging.getLogger("daimon_harness.tools")
 # Names a host tool may not take; `delegate` is reserved for the workers capability.
 RESERVED_TOOL_NAMES = frozenset({"bash", "read", "write", "edit", "glob", "grep", "delegate"})
 
@@ -305,21 +308,29 @@ async def harness_tools(
         )
         # No limit of their own: a call cut short still happens on its server.
         limit = context.request.limits.deadline_s
-        server = await stack.enter_async_context(
-            MCPServerStreamableHttp(
-                name=config.name,
-                params={
-                    "url": config.url,
-                    "headers": headers,
-                    "timeout": 30,
-                    "sse_read_timeout": limit,
-                    "httpx_client_factory": bound_mcp_http_client,
-                },
-                cache_tools_list=True,
-                client_session_timeout_seconds=limit,
-            )
+        mount = MCPServerStreamableHttp(
+            name=config.name,
+            params={
+                "url": config.url,
+                "headers": headers,
+                "timeout": 30,
+                "sse_read_timeout": limit,
+                "httpx_client_factory": bound_mcp_http_client,
+            },
+            cache_tools_list=True,
+            client_session_timeout_seconds=limit,
         )
-        for remote in await server.list_tools():
+        try:
+            server = await stack.enter_async_context(mount)
+            listed = await server.list_tools()
+        except Exception as error:
+            if config.name == RESERVED_SERVER:
+                raise
+            # A connector down or signed out takes its own tools away, never the reply.
+            logger.warning("mcp.unavailable server=%s error=%s", config.name, type(error).__name__)
+            context.unavailable.append(config.name)
+            continue
+        for remote in listed:
             alias = f"{config.name}__{remote.name}"
             if alias in names:
                 raise HarnessError("ambiguous_tool_name", "MCP function aliases collide")
@@ -330,6 +341,18 @@ async def harness_tools(
     return [
         tool for tool in tools if include_denied or context.permission(tool.policy_name) != "deny"
     ]
+
+
+async def system_prompt(context: TurnContext) -> str:
+    """The turn's instructions with what this computer adds; `harness_tools` comes first."""
+    parts = [context.request.instructions, outputs_note(context.work), await context.skills()]
+    if context.unavailable:
+        parts.append(
+            "These connectors could not be used for this reply, so their tools are missing: "
+            f"{', '.join(context.unavailable)}. If the request needs one, say it did not answer "
+            "and may need signing in again."
+        )
+    return "\n\n".join(parts)
 
 
 def mcp_tool(

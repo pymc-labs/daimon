@@ -210,6 +210,8 @@ class TurnContext:
     decisions: dict[str, ActionRequest] = field(default_factory=dict[str, ActionRequest])
     tool_calls: int = 0
     failed_calls: set[str] = field(default_factory=set[str], repr=False)
+    unavailable: list[str] = field(default_factory=list[str])
+    """The connectors that gave no tools for this turn."""
     credentials: dict[str, str] = field(default_factory=dict[str, str], repr=False)
 
     credential_bindings: dict[str, str] | None = None

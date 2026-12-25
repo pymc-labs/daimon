@@ -705,7 +705,9 @@ def _loopback(url: str, **_: object) -> str:
 SELFHOSTED = ModelRef(provider="selfhosted", id=MODEL)
 
 
-async def _pin_scribe(e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef) -> Any:
+async def _pin_scribe(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef, *connectors: MCPConnection
+) -> Any:
     """`scribe`, another of the team's own agents on `model`, answering the channel pinned to
     the self-hosted model."""
     # Daimon's MCP server listens on loopback here; a deployment's is public HTTPS.
@@ -718,7 +720,10 @@ async def _pin_scribe(e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef
             model=model,
             system="You are Scribe, who signs every answer.",
             # As the defaults seed a record: Daimon's server listed, no tools of its own.
-            mcp_servers=(MCPConnection(name="daimon-mcp", url=str(e2e.deps.public_url)),),
+            mcp_servers=(
+                MCPConnection(name="daimon-mcp", url=str(e2e.deps.public_url)),
+                *connectors,
+            ),
             skills=(SkillRef(id="marimo_notebooks"),),
         ),
         key="scribe",
@@ -778,6 +783,23 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
     e2e.gateway.script([say("Again")])
     assert (await e2e.reply("Hello again")).outcome.state.error is None
     await e2e.assert_answered_by(e2e.agent_id)
+
+
+async def test_an_agent_with_a_connector_of_its_own_replies(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its connector is mounted at Daimon's relay, under the turn's own Daimon credential. Nobody
+    signed in to it here, which costs the reply that connector's tools and nothing else."""
+    notes = MCPConnection(name="notes", url="https://notes.example/mcp")
+    await _pin_scribe(e2e, monkeypatch, SELFHOSTED, notes)
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
+
+    reply = await e2e.reply("Hello")
+
+    assert reply.outcome.state.error is None, reply.outcome.state.error
+    assert "Hi" in reply.text
+    assert "their tools are missing: notes." in e2e.pi.records("start")[-1]["system"]
 
 
 async def _seal_channel_on(

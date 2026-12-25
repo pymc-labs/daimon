@@ -7,7 +7,9 @@ import socket
 from contextlib import AsyncExitStack
 
 import httpx
+import pytest
 import uvicorn
+from agents.exceptions import UserError
 from daimon_harness import tools
 from daimon_harness.runtime import TurnContext, discard_event
 from mcp.server.fastmcp import FastMCP
@@ -56,6 +58,30 @@ async def test_a_tool_slower_than_the_sdks_five_seconds_returns_its_result(
         await asyncio.wait_for(serving, 10)
         listener.close()
     assert "slow-result" in output.text
+
+
+async def test_a_connector_that_is_down_costs_its_tools_and_daimons_own_the_turn(
+    tmp_path, monkeypatch
+) -> None:
+    request = TurnRequest.model_validate(turn())
+    request.mcp_servers = [MCPServer(name="notes", url="http://127.0.0.1:1/mcp")]
+    context = TurnContext(request, tmp_path, discard_event)
+    async with AsyncExitStack() as stack:
+        found = {tool.name for tool in await tools.harness_tools(context, stack)}
+    assert "bash" in found
+    assert "tools are missing: notes." in await tools.system_prompt(context)
+
+    monkeypatch.delenv("HARNESS_DAIMON_MCP_URL", raising=False)
+    headers = {"Authorization": "DAIMON_MCP_AUTHORIZATION"}
+    request.mcp_servers = [
+        MCPServer(name="daimon-mcp", url="http://127.0.0.1:1/mcp", headers_env=headers)
+    ]
+    context = TurnContext(
+        request, tmp_path, discard_event, credentials={"DAIMON_MCP_AUTHORIZATION": "Bearer test"}
+    )
+    async with AsyncExitStack() as stack:
+        with pytest.raises(UserError):
+            await tools.harness_tools(context, stack)
 
 
 async def test_credential_http_client_does_not_follow_redirects(monkeypatch) -> None:
