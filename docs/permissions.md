@@ -107,9 +107,8 @@ to use agent rules. Tool safety defaults on. Agent rules default off; a connecti
   for a read and refuses unattended outside
   [workflows](workflows.md#grants-and-the-rule-of-two). `deny` always refuses.
 - **Always allow.** With both settings on, a card for a third-party write also
-  shows **Always allow**. A current admin, who may be someone other than the
-  requester, can press it to save an agent-wide `allow` for chat. A non-admin's
-  click leaves the card pending.
+  shows **Always allow**. Any current admin can press it to save an agent-wide
+  `allow` for chat. A non-admin's click leaves the card pending.
 
 Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
 newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
