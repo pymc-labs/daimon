@@ -8,18 +8,23 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import discord
 import httpx
 import pytest
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
+from daimon.adapters.discord.routine_delivery import make_discord_routine_poster
+from daimon.adapters.discord.routines_panel.embeds import build_panel_container
+from daimon.adapters.discord.routines_panel.state import RoutineEntry, RoutinesPanelState
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import session_credential
-from daimon.adapters.scheduler.main import _build_fire
+from daimon.adapters.scheduler.main import _build_fire, _fire_deps
 from daimon.core import sessions as session_builder
+from daimon.core.audience_refusal import ROOM_ACCESS_STOPPED
 from daimon.core.authz import Subject
 from daimon.core.call_place import of_routine
 from daimon.core.caller_proof import (
@@ -27,8 +32,12 @@ from daimon.core.caller_proof import (
     REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_UNVERIFIED_ROUTINE_DESTINATION,
 )
+from daimon.core.config import DirectMessagePolicy
+from daimon.core.discord_card import component_text
 from daimon.core.door_decision import ReadRefused, decide_read
 from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.fire.run import fire_turn
+from daimon.core.fire.subject import routine_subject
 from daimon.core.headless_runner import StepTurn, run_turn
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
@@ -36,8 +45,11 @@ from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mcp_auth import SessionCredential
 from daimon.core.provider_routine import ProviderRoutineRun
 from daimon.core.routine_approval import revision_now
+from daimon.core.routine_delivery import poll_deliveries_once
 from daimon.core.routine_service import RoutineCaller, RoutineEnv, run_now
-from daimon.core.scheduler import RoutineDispatcher, run_one_tick
+from daimon.core.routine_service import get_routine as owners_view
+from daimon.core.routines import derive_glyph
+from daimon.core.scheduler import RoutineDispatcher, RoutineFireStore, run_one_tick
 from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
 from daimon.core.stores import tenant_ledger, usage_events
@@ -171,16 +183,30 @@ async def _routine(
     return routine
 
 
-async def _tick(world: World) -> None:
-    fire = await _build_fire(
-        client=world.deps.anthropic,
-        sm=world.sessions,
-        settings=world.deps.settings,
-        deployment_default=DeploymentDefault(),
-        resolver_cache=new_resolver_cache(),
-        membership_resolver=world.deps.membership_resolver,
-        dm_turn_deps=world.deps,
-    )
+async def _tick(world: World, *, hosted_run=None) -> None:
+    """One scheduler tick. `hosted_run` answers for a hosted provider's turn."""
+    runtime = {
+        "client": world.deps.anthropic,
+        "sm": world.sessions,
+        "settings": world.deps.settings,
+        "deployment_default": DeploymentDefault(),
+        "resolver_cache": new_resolver_cache(),
+        "membership_resolver": world.deps.membership_resolver,
+        "dm_turn_deps": world.deps,
+    }
+    fire = await _build_fire(**runtime)
+    if hosted_run is not None:
+        deps = replace(
+            _fire_deps(**runtime)(),
+            admit_provider_routine=AsyncMock(
+                return_value=SimpleNamespace(agent=world.admission.agent)
+            ),
+            run_provider_routine=hosted_run,
+        )
+
+        async def fire(row: RoutineRow) -> None:
+            await fire_turn(routine_subject(row), RoutineFireStore(world.sessions, row, None), deps)
+
     await run_one_tick(
         now=datetime.now(UTC),
         sm=world.sessions,
@@ -453,7 +479,7 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
     assert finished.delivery_payload is not None
     assert "There are 28." in str(finished.delivery_payload)
     assert finished.destination_id == (THREAD if thread_case else GENERAL)
-    # The unpinned Spaces have no stored facts yet when the run starts.
+    # The unpinned Spaces have no current stored facts at the start or at the end.
     space = {} if spaces_change else {"space_binding": "member"}
     assert finished.delivery_hold == {"held": False} | space
     assert not any(
@@ -726,6 +752,134 @@ async def test_native_room_routine_keeps_its_provider_path(
     run.assert_awaited_once()
     assert (await _finished(world, routine)).delivery_payload == "Native result"
     assert not world.creates and not world.wire.calls
+
+
+async def _room_is(world: World, state: str) -> None:
+    """Put the room in a Space with current facts, or let its facts lapse (`unknown`)."""
+    known = state != "unknown"
+    if known:
+        space = {"member_roles": [TEAM], "rooms": [GENERAL]}
+        await _set_spaces(world.room, {state: space})
+    now = datetime.now(UTC) - timedelta(hours=0 if known else 1)
+    async with world.sessions.begin() as db:
+        generation = await publish_facts(
+            db,
+            tenant_id=world.room.tenant_id,
+            rooms=world.room.rows,
+            now=now,
+            fresh_until=now + timedelta(minutes=3),
+        )
+        await replace_raw_facts(
+            db,
+            tenant_id=world.room.tenant_id,
+            facts=world.room.raw,
+            generation=generation,
+            now=now,
+        )
+
+
+@pytest.mark.parametrize("backend", ["claude", "openai"])
+@pytest.mark.parametrize(
+    ("start", "end", "delivery", "label", "posts"),
+    [
+        ("unknown", "member", "member", "member", True),
+        ("member", "unknown", "member", "member", True),
+        ("member", "other", "other", "member", False),
+        ("unknown", "member", "other", "member", False),
+        ("unknown", "unknown", "member", None, False),
+        ("unknown", "unknown", "unknown", None, True),
+    ],
+)
+async def test_a_result_keeps_its_space_when_the_rooms_facts_lapse_for_a_moment(
+    world: World,
+    backend: str,
+    start: str,
+    end: str,
+    delivery: str,
+    label: str | None,
+    posts: bool,
+) -> None:
+    from daimon.core.channel_backend import channel_ref, set_channel_backend
+    from mux.contracts.config import BackendConfig
+
+    await _start(world, declared=False)
+    routine = await _routine(world)
+    await _room_is(world, "member")
+    await _room_is(world, start)
+
+    async def hosted_run(*_args: object, **_kwargs: object) -> ProviderRoutineRun:
+        await _room_is(world, end)
+        return ProviderRoutineRun("The digest.", TurnState(content=[]))
+
+    if backend == "claude":
+        world.next_stream = session_turn_sse(
+            make_agent_message(event_id="answer", text="The digest."),
+            make_status_idle(event_id="end", stop_reason=make_end_turn()),
+        )
+        world.while_routine_running = lambda: _room_is(world, end)
+        await _tick(world)
+    else:
+        async with world.sessions.begin() as db:
+            await set_channel_backend(
+                db,
+                channel_ref(routine.tenant_id, "discord", GENERAL),
+                BackendConfig(
+                    backend="openai", profile="openai.conversation_only", model="gpt-6-luna"
+                ),
+            )
+        await _tick(world, hosted_run=hosted_run)
+
+    finished = await _finished(world, routine)
+    assert finished.delivery_payload == "The digest."
+    assert finished.delivery_hold == {"held": False} | (
+        {} if label is None else {"space_binding": label}
+    )
+
+    await _room_is(world, delivery)
+    allowed = SimpleNamespace(
+        view_channel=True, send_messages=True, send_messages_in_threads=True, manage_threads=False
+    )
+    owner = SimpleNamespace(guild_permissions=SimpleNamespace(administrator=False))
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.id, channel.category_id = int(GENERAL), None
+    channel.guild = SimpleNamespace(
+        id=int(GUILD), get_member=lambda _user: owner, filesize_limit=1024
+    )
+    channel.permissions_for.return_value = allowed
+    channel.send = AsyncMock(return_value=SimpleNamespace(id=1))
+    poster = make_discord_routine_poster(
+        world.sessions,
+        fetch_channel=AsyncMock(return_value=channel),
+        open_dm=AsyncMock(side_effect=AssertionError("the result has a room")),
+        dm_policy=lambda _row: DirectMessagePolicy(mode="members"),
+        membership_resolver=world.deps.membership_resolver,
+    )
+    await poll_deliveries_once(
+        world.sessions, platform="discord", post=poster, now=datetime.now(UTC)
+    )
+
+    assert channel.send.await_count == int(posts)
+    seen = await owners_view(
+        RoutineEnv(world.sessions, world.deps.anthropic),
+        RoutineCaller(
+            routine.tenant_id,
+            Subject(platform_user_id=ASKER, is_admin=False),
+            "discord",
+            is_admin=False,
+        ),
+        routine.id,
+    )
+    assert seen.last_result_tail == "The digest."
+    assert (seen.delivery_status, seen.delivery_note) == (
+        ("delivered", None) if posts else ("skipped", ROOM_ACCESS_STOPPED)
+    )
+    entry = RoutineEntry(routine=seen, agent_name="reader", glyph=derive_glyph(seen), label="Daily")
+    panel = build_panel_container(
+        RoutinesPanelState.initial(rows=[entry], over_cap_count=0, agent_name_map={}),
+        now=datetime.now(UTC),
+    )
+    shown = "\n".join(component_text([panel.to_component_dict()]))
+    assert (ROOM_ACCESS_STOPPED in shown) is not posts
 
 
 async def test_workflow_step_does_not_mount_room_receiver(world: World) -> None:

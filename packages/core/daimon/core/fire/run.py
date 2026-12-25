@@ -812,6 +812,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         )
         if output_sessions
         else None,
+        platform=platform,
         hold=fire_hold,
         space_binding=space_binding,
     )
@@ -873,6 +874,7 @@ async def _record_run(
     state: TurnState | None,
     *,
     files: Callable[[str], Awaitable[str]] | None,
+    platform: str,
     hold: TurnHold | None,
     space_binding: str | None,
 ) -> None:
@@ -880,6 +882,9 @@ async def _record_run(
 
     `files` turns the text to post into the outbox payload with the fire's files. A problem
     the run reported changes nothing here: what it wrote still goes where it goes.
+
+    `space_binding` is the room's Space at the start. Unknown then, as while the bot
+    restarts, it is read once more here; a known one is never replaced.
     """
     problem = reported_problem(state)
     if subject.destination_kind is None:
@@ -896,6 +901,10 @@ async def _record_run(
         # A messaging tool can have posted the text while leaving generated
         # outputs behind. Deliver those without repeating the final reply.
         needs_delivery = needs_delivery or bool(payload)
+    if needs_delivery and space_binding is None:
+        space_binding = await routine_space_binding(
+            sm, subject, platform=platform, clock=lambda: datetime.now(UTC)
+        )
     await store.finish(
         FireResult(
             tail=run_text.record,
@@ -997,6 +1006,7 @@ async def _fire_native(
         run.text,
         run.state,
         files=files,
+        platform=platform,
         hold=hold,
         space_binding=space_binding,
     )
