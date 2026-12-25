@@ -115,7 +115,13 @@ class Rig:
             yield client, ws
 
     @asynccontextmanager
-    async def client_for(self, *, enrolled: bool, delete_enabled: bool = True):
+    async def client_for(
+        self,
+        *,
+        enrolled: bool,
+        delete_enabled: bool = True,
+        anthropic: anthropic.AsyncAnthropic | None = None,
+    ):
         settings = Settings(
             _env_file=None,  # pyright: ignore[reportCallIssue]
             database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
@@ -123,7 +129,11 @@ class Rig:
             privacy={"delete_enabled": delete_enabled},  # pyright: ignore[reportArgumentType]
         )
         async with self.web_client(
-            web_settings(), sessionmaker=self.factory, turns=self.turns, settings=settings
+            web_settings(),
+            sessionmaker=self.factory,
+            turns=self.turns,
+            settings=settings,
+            anthropic=anthropic,
         ) as client:
             client.cookies.set(_SESSION, self.token, domain="web.example.com")
             client.headers.update(_OWN)
@@ -343,6 +353,26 @@ async def test_deleting_needs_the_name_and_the_setting(rig: Rig) -> None:
             assert "set-cookie" not in paused.headers
 
 
+async def test_deleting_says_which_sign_ins_are_still_at_anthropic(rig: Rig) -> None:
+    vaults = SignInVaults()
+    vaults.router.add_agent_list()
+    async with (
+        rig.open() as (_, ws),
+        rig.client_for(enrolled=False, anthropic=vaults.client()) as client,
+    ):
+        vaults.hold(ws.person.account_id, uuid.uuid4())
+        vaults.refusing = True
+        done = await client.post(
+            "/api/profile/delete",
+            json={"confirm": ws.person.display_name, "account_id": str(ws.person.account_id)},
+        )
+        assert done.status_code == 200, done.text
+        assert done.json()["warnings"] == [
+            "We could not delete all your saved sign-ins from Anthropic.",
+            "You do not need to retry while Daimon keeps trying.",
+        ]
+
+
 @pytest.mark.parametrize("visitor", [False, True], ids=["member", "visitor"])
 async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig, visitor: bool) -> None:
     async with rig.open(visitor=visitor) as (client, ws):
@@ -357,7 +387,7 @@ async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig, visito
             "/api/profile/delete", json={"confirm": confirm, "account_id": preview["account_id"]}
         )
         assert done.status_code == 200, done.text
-        assert done.json() == {"ok": True, "receiver_cleanup_queued": False}
+        assert done.json() == {"ok": True, "receiver_cleanup_queued": False, "warnings": []}
         assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
         assert "max-age=0" in done.headers["set-cookie"].lower()
         assert _SESSION not in client.cookies
@@ -466,7 +496,7 @@ async def test_web_delete_rejects_another_tabs_workspace_switch(
             headers=_OWN,
         )
         assert done.status_code == 200, done.text
-        assert done.json() == {"ok": True, "receiver_cleanup_queued": False}
+        assert done.json() == {"ok": True, "receiver_cleanup_queued": False, "warnings": []}
         assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
         assert "max-age=0" in done.headers["set-cookie"].lower()
         assert _SESSION not in client.cookies
@@ -757,7 +787,7 @@ async def test_web_delete_receipt_follows_commit_when_enrollment_changes(
             )
 
             assert done.status_code == 200, done.text
-            assert done.json() == {"ok": True, "receiver_cleanup_queued": queued}
+            assert done.json() == {"ok": True, "receiver_cleanup_queued": queued, "warnings": []}
             assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
             assert "max-age=0" in done.headers["set-cookie"].lower()
             assert _SESSION not in posting.cookies
@@ -1050,6 +1080,7 @@ async def test_browser_confirmation_locks_the_current_person(
         assert result.status_code == 200 and result.json() == {
             "ok": True,
             "receiver_cleanup_queued": True,
+            "warnings": [],
         }
         async with sm() as db:
             assert not await accounts.account_exists(db, account_id=ws.person.account_id)
@@ -1111,7 +1142,7 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
             result = await deletion
 
         assert result.status_code == 200
-        assert result.json() == {"ok": True, "receiver_cleanup_queued": True}
+        assert result.json() == {"ok": True, "receiver_cleanup_queued": True, "warnings": []}
         async with sm() as db:
             assert await erasure_work.get_pending(db, request_id=request_id) == "missing"
 

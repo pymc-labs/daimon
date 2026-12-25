@@ -164,6 +164,6 @@ export const profileHandlers: HttpHandler[] = [
     if (b.confirm.trim().toLowerCase() !== person.name.trim().toLowerCase()) {
       return HttpResponse.json({ detail: "Type your name exactly to confirm." }, { status: 422 })
     }
-    return HttpResponse.json({ ok: true, receiver_cleanup_queued: false })
+    return HttpResponse.json({ ok: true, receiver_cleanup_queued: false, warnings: [] })
   }),
 ]

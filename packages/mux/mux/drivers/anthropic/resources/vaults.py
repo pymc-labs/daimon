@@ -55,7 +55,9 @@ class Vaults(CoreVaults, Protocol):
     async def create_credential_id(
         self, scope: Scope, vault: ResourceRef, config: CredentialCreate, *, key: str
     ) -> str: ...
-    def walk(self, scope: Scope) -> AsyncIterator[VaultRecord]: ...
+    def walk(
+        self, scope: Scope, *, include_archived: bool = False
+    ) -> AsyncIterator[VaultRecord]: ...
     async def retrieve(self, scope: Scope, vault: ResourceRef) -> VaultRecord: ...
     async def create(self, scope: Scope, display_name: str, *, key: str) -> VaultRecord: ...
     async def delete(self, scope: Scope, vault: ResourceRef, *, key: str) -> DeletionReceipt: ...
@@ -193,9 +195,17 @@ class AnthropicVaults:
         # MCP repo binding consumes only the identity, even on a partial reply.
         return (await self._send_credential(scope, vault, config)).id
 
-    async def walk(self, scope: Scope) -> AsyncIterator[VaultRecord]:
+    async def walk(
+        self, scope: Scope, *, include_archived: bool = False
+    ) -> AsyncIterator[VaultRecord]:
         authorize(self._authorization, scope, "vault")
-        async for item in provider_iter(self._client.beta.vaults.list(limit=100)):
+        # Omit the archive filter unless asked, so existing requests keep their bytes.
+        vaults = (
+            self._client.beta.vaults.list(limit=100, include_archived=True)
+            if include_archived
+            else self._client.beta.vaults.list(limit=100)
+        )
+        async for item in provider_iter(vaults):
             if visible(scope, item.metadata) and visible_grant(
                 self._authorization, scope, "vault", item.id
             ):

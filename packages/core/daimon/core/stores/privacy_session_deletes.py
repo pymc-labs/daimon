@@ -9,6 +9,11 @@ from daimon.core._models import PrivacySessionDelete
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+# A key of `pending_session_ids` that is no tenant's: the account's vaults are still to be
+# deleted. Every version finishes a row only when no key holds anything, and reads the other
+# keys by tenant id, so a version that knows nothing of vaults keeps the row for one that does.
+_VAULTS = "vaults"
+
 
 @dataclass(frozen=True)
 class PrivacySessionDeleteRow:
@@ -28,18 +33,27 @@ def _row(model: PrivacySessionDelete) -> PrivacySessionDeleteRow:
 async def ensure_work(
     session: AsyncSession, *, account_id: uuid.UUID, tenant_ids: set[uuid.UUID]
 ) -> None:
-    """Called inside the local purge transaction, before account deletion."""
+    """Called inside the local purge transaction, before account deletion. The vaults are owed."""
     row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
     if row is None:
         session.add(
             PrivacySessionDelete(
                 account_id=account_id,
                 tenant_ids=sorted(str(value) for value in tenant_ids),
-                pending_session_ids={},
+                pending_session_ids={_VAULTS: ["owed"]},
             )
         )
     else:
         row.tenant_ids = sorted(set(row.tenant_ids) | {str(value) for value in tenant_ids})
+        row.pending_session_ids = row.pending_session_ids | {_VAULTS: ["owed"]}
+    await session.flush()
+
+
+async def set_vaults_owed(session: AsyncSession, *, account_id: uuid.UUID, owed: bool) -> None:
+    row = await session.get(PrivacySessionDelete, account_id, with_for_update=True)
+    if row is None:
+        return
+    row.pending_session_ids = row.pending_session_ids | {_VAULTS: ["owed"] if owed else []}
     await session.flush()
 
 

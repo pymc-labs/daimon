@@ -54,12 +54,14 @@ class SessionDeletionReport:
     `anthropic.APIError` AFTER the DB purge committed — counts may
     undercount the sessions actually remaining upstream. Set by
     `purge_account`, not by `delete_sessions_for_account` (which only
-    absorbs per-session status errors into `failed`).
+    absorbs per-session status errors into `failed`). `vaults_left` says that a
+    vault of the account may still be there; its deletion stays queued.
     """
 
     deleted: int = 0
     failed: int = 0
     upstream_error: bool = False
+    vaults_left: bool = False
 
 
 # Local alias for SDK ergonomics — short import for call sites. No
