@@ -17,14 +17,14 @@ import type { ConnectionRequest, Decision, Level, SkillsMode } from "./types"
 const APPROVE = "w-28"
 
 /** Decline and Approve for one request; the first share offers what happens to skills. */
-export function RequestActions({ r, levels, className }: { r: ConnectionRequest; levels?: Record<string, Level>; className?: string }) {
+export function RequestActions({ r, levels, seen, className }: { r: ConnectionRequest; levels?: Record<string, Level>; seen?: string[]; className?: string }) {
   // The row goes once the screen refreshes, so the toast comes from the write, not the click.
   const decide = useWrite(
     async (body: Decision) => { await api.post(`${BASE}/requests/${r.id}/decision`, body); return body },
     (body) => toast(body.approve ? "Approved" : "Declined"),
   )
-  // What the admin saw goes with the answer: anything that changed since waits for another look.
-  const send = (body: Decision) => decide.mutate({ ...body, ...(body.approve && { seen: r.digests, ...(levels && r.first_share && { levels }) }) })
+  // What the admin saw goes with the answer: anything that changed since waits for another look. Where the request sits in a panel, that is what the panel shows.
+  const send = (body: Decision) => decide.mutate({ ...body, ...(body.approve && { seen: seen ?? r.digests, ...(levels && r.first_share && { levels }) }) })
   return (
     <span className={cn("flex justify-end gap-1.5 max-sm:grid max-sm:grid-cols-2 max-sm:[&>*]:w-auto", className)}>
       <Button variant="outline" size="sm" className="w-20" disabled={decide.isPending} onClick={() => send({ approve: false })}>Decline</Button>

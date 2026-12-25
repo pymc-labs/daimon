@@ -17,7 +17,7 @@ import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
-import { BASE, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, proposedLevels, seenTools, useRequests, useWrite, type Picked } from "./connection-words"
+import { BASE, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, proposedLevels, seenPanel, seenTools, useRequests, useWrite, type Picked } from "./connection-words"
 import { Block, ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
 import { ConnectionTools } from "./ConnectionTools"
 import { RequestActions } from "./Requests"
@@ -72,7 +72,7 @@ function Open({ c }: { c: Connection }) {
   const shares = (useRequests(c.can.review).data ?? []).filter((r) => r.connection?.id === c.id && r.kind === "share")
   return (
     <>
-      {shares.length > 0 && <PanelRequests shares={shares} levels={proposedLevels(c, picked)} />}
+      {shares.length > 0 && <PanelRequests shares={shares} levels={proposedLevels(c, picked)} seen={seenPanel(c)} />}
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
       {c.can.outside && c.everyone && <Outside c={c} />}
@@ -194,7 +194,7 @@ function SignInRow({ c }: { c: Connection }) {
 }
 
 /** Requests to share this connection, decided without leaving the drawer. New tools and skills are approved where they are listed. */
-function PanelRequests({ shares: mine, levels }: { shares: ConnectionRequest[]; levels: Picked }) {
+function PanelRequests({ shares: mine, levels, seen }: { shares: ConnectionRequest[]; levels: Picked; seen: string[] }) {
   return (
     <Block title="Requests">
       <div className="-mx-2 divide-y">
@@ -206,7 +206,7 @@ function PanelRequests({ shares: mine, levels }: { shares: ConnectionRequest[]; 
                 <div className="flex items-center gap-2 text-sm"><Pill>{REQUEST_KIND[r.kind]}</Pill><span className="min-w-0 break-words">{first}</span></div>
                 {more.map((line) => <div key={line} className="text-xs break-words text-muted-foreground">{line}</div>)}
               </div>
-              <div className="ml-auto max-sm:w-full"><RequestActions r={r} levels={levels} /></div>
+              <div className="ml-auto max-sm:w-full"><RequestActions r={r} levels={levels} seen={seen} /></div>
             </div>
           )
         })}

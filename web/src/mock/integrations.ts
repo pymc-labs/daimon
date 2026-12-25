@@ -219,13 +219,14 @@ function approveShare(r: Rec, s: Share, skills?: SkillsMode) {
 function status(r: Rec): ConnectionStatus {
   if (r.withdrawn) return "withdrawn"
   if (r.paused) return "paused"
+  if (r.sign_in === "key" && !r.key) return "needs_key"
   if (approved(r) && (waits(r) || r.skill_list.some((k) => k.state === "waiting"))) return "review"
   return r.shares.some((s) => s.state === "pending") ? "waiting" : "ready"
 }
 const row = (r: Rec): ConnectionRow => {
   const mine = r.added_by?.id === me()!.id
   return {
-    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, paused: r.paused, status: writer() || mine ? status(r) : r.withdrawn ? "withdrawn" : r.paused ? "paused" : "ready",
+    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, paused: r.paused, status: writer() || mine ? status(r) : r.withdrawn ? "withdrawn" : r.paused ? "paused" : r.sign_in === "key" && !r.key ? "needs_key" : "ready",
     shares: writer() || mine ? r.shares : [], spaces_only: !!r.kept, everyone: r.shares.some((s) => s.state === "approved" && s.audience === "everyone"),
     spaces: r.shares.flatMap((s) => (s.space && s.state === "approved" && (writer() || inSpace(me()!.id, s.space.id)) ? [s.space] : [])), added_by: r.added_by, mine,
   }

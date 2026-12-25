@@ -55,6 +55,15 @@ describe("Connections", () => {
     expect(screen.queryByText("GitHub")).not.toBeInTheDocument()
   })
 
+  it("says a connection that needs a key and has none needs a key, in the list and the panel", async () => {
+    const keyless = { ...row("docs", "Docs search"), sign_in: "key" as const, status: "needs_key" as const }
+    show(["connections.use"], [], { ...list, connections: [keyless] }, "/integrations/connections?connection=docs", { ...open, ...keyless })
+    const panel = await screen.findByRole("dialog")
+    expect(await within(panel).findByText("Needs a key")).toBeInTheDocument()
+    expect(screen.getAllByText("Needs a key").length).toBeGreaterThan(1)
+    expect(screen.queryByText("Ready")).not.toBeInTheDocument()
+  })
+
   it("says Not shared only on a connection the reader manages", async () => {
     show(["connections.use"])
     expect(await screen.findByText("Team wiki")).toBeInTheDocument()
@@ -123,9 +132,11 @@ describe("Connections", () => {
     expect(tab).not.toHaveBeenCalled()
   })
 
-  it("approves a request from the open connection", async () => {
+  it("approves a request from the open connection, as far as the panel showed it", async () => {
     vi.mocked(api.post).mockResolvedValue(undefined as never)
-    show(["integrations.view", "integrations.manage", "connections.use"], [request], list, "/integrations/connections?connection=docs")
+    // The list of requests was read later than the panel: it names a wording the panel never showed.
+    const tools = [tool("add", { level: "ask" }), tool("get", { kind: "read", level: "full" })]
+    show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, digests: ["d_add", "d_get", "d_new"] }], list, "/integrations/connections?connection=docs", { ...open, tools })
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
     expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true, seen: ["d_add", "d_get"] })
@@ -136,7 +147,7 @@ describe("Connections", () => {
     show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, first_share: true }], list, "/integrations/connections?connection=docs")
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
-    const sent = { approve: true, seen: ["d_add", "d_get"], levels: {} }
+    const sent = { approve: true, seen: [], levels: {} }
     expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { ...sent, skills: "review" })
     await userEvent.click(within(panel).getByRole("button", { name: "Skills" }))
     await userEvent.click(await screen.findByRole("menuitem", { name: "Flow freely" }))

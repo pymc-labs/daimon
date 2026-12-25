@@ -30,7 +30,7 @@ export type Level = "none" | "ask" | "full"
 export type SkillsMode = "review" | "free"
 export type Audience = "person" | "everyone" | "space"
 /** What the Status pill says: paused, not set up any more, or ready to use; for who manages the connection also a share that waits or something new to review. */
-export type ConnectionStatus = "ready" | "waiting" | "review" | "paused" | "withdrawn"
+export type ConnectionStatus = "ready" | "needs_key" | "waiting" | "review" | "paused" | "withdrawn"
 export type ToolKind = "read" | "change"
 
 export type Ref = { id: string; name: string }
