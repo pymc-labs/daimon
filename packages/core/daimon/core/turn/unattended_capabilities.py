@@ -669,13 +669,15 @@ def step_daimon_names(
 def _with_windows(tool: dict[str, Any]) -> dict[str, Any]:
     """Daimon's toolset with `ROOM_WINDOW_TOOLS` on, for a toolset whose default is off:
     Managed Agents shows the model only the names such a toolset enables. A tool its agent
-    names itself keeps that setting."""
+    names itself keeps that setting, and an agent with every Daimon tool off gets none."""
     if tool.get("type") != MCP_TOOLSET or tool.get("mcp_server_name") != DAIMON_SERVER_NAME:
         return tool
     default_config: Mapping[str, Any] = tool.get("default_config") or {}
     if default_config.get("enabled", True):
         return tool
     configs = _configs(tool)
+    if not any(config.get("enabled") for config in configs):
+        return tool
     named = {str(config.get("name")) for config in configs}
     missing = sorted(ROOM_WINDOW_TOOLS - named)
     added = [{**default_config, "name": name, "enabled": True} for name in missing]

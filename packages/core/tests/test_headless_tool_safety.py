@@ -360,6 +360,7 @@ _DAIMON = {"name": "daimon-mcp", "type": "url", "url": _PUBLIC_URL}
             False,
             id="switched off by name",
         ),
+        pytest.param(_daimon_names(), {}, False, id="every Daimon tool off"),
         pytest.param(_LINEAR_TOOLSET, {}, False, id="agent without Daimon's tools"),
     ],
 )

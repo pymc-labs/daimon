@@ -772,6 +772,7 @@ async def test_a_window_names_each_author_from_what_discord_sent(
 
     read = await _call(_app(sessionmaker), who, "read_window", _window(_OPEN), origin=False)
 
+    assert read["structuredContent"]["trust"] == "untrusted", "other people wrote these"
     messages = read["structuredContent"]["messages"]
     assert [(m["author"], m["author_name"], m["bot"], m["webhook"]) for m in messages] == [
         ("501", "Ana K", False, False),

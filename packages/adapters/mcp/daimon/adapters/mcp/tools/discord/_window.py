@@ -11,6 +11,7 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
+from daimon.adapters.mcp.tools._untrusted import UntrustedResult
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_discord_identity,  # pyright: ignore[reportPrivateUsage]
@@ -76,7 +77,7 @@ class WindowMessage(BaseModel):
     content: str
 
 
-class Window(BaseModel):
+class Window(UntrustedResult):
     until: str
     channels: list[WindowChannel]
     threads: list[WindowThread]
