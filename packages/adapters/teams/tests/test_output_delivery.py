@@ -28,13 +28,14 @@ from daimon.adapters.teams.output_delivery import (
 )
 from daimon.core import delivery_records
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.output_delivery import DeliverableFile
+from daimon.core.output_delivery import MAX_BYTES_PER_FILE, DeliverableFile, listing_limit_notice
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.teams_file_offers import UploadOffer, sign_offer
 from daimon.core.teams_graph import GraphClient, TeamGroups
 from daimon.core.teams_sharepoint import SharePoint
 from daimon.testing.builders import file_meta
+from daimon.testing.gemini_outputs import GeminiChat, gemini_chat, gemini_outputs, snapshot
 from microsoft_teams.api import Attachment, FileConsentCard, FileConsentInvokeActivity
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -425,6 +426,181 @@ async def test_a_pending_offer_is_not_sent_twice(
     assert len(harness.sender.activities) == 2, "no second consent card"
 
 
+async def test_unanswered_offers_take_nothing_from_a_later_reply(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ten cards wait. The next replies still offer their own files, one of them made beside
+    the outputs folder, which a waiting file from that folder must not hold back."""
+    harness = _harness(db_session_factory)
+    files = {f"outputs/file-{n:02}.csv": b"x" for n in range(10)}
+    outputs, transport = await gemini_outputs(files)
+
+    async def offered_by_a_reply() -> list[str]:
+        before = len(harness.sender.activities)
+        await harness.delivery.sweep(make_inbound(), outputs)
+        cards = range(before, len(harness.sender.activities))
+        return [str(_card(harness.sender, index).name) for index in cards]
+
+    assert len(await offered_by_a_reply()) == 10
+    files["outputs/summary.csv"] = b"new"
+    transport.snapshots["e1"] = snapshot(files)
+    assert await offered_by_a_reply() == ["outputs_summary.csv"]
+    files["notes.csv"] = b"new"
+    transport.snapshots["e1"] = snapshot(files)
+    assert await offered_by_a_reply() == ["notes.csv"]
+    assert await offered_by_a_reply() == []
+
+
+async def test_an_expired_offer_never_hides_the_next_turns_work_file(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    now = [0.0]
+    harness = _harness(db_session_factory, clock=lambda: now[0])
+    chat = await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"ok"})
+    await harness.delivery.sweep(make_inbound(), chat.runtime)
+    now[0] += output_delivery.OFFER_TTL_S + 1
+    await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
+    await harness.delivery.sweep(make_inbound(), chat.runtime)
+    assert [_card(harness.sender, n).name for n in range(3)] == [
+        "outputs_report.csv",
+        "analysis.csv",
+        "outputs_report.csv",
+    ]
+
+
+async def _offered(
+    harness: _Harness, chat: GeminiChat
+) -> tuple[list[str | None], list[str | None]]:
+    """The files one reply offers and the pictures it shows."""
+    before, answer = len(harness.sender.activities), _Answer()
+    await harness.delivery.sweep(make_inbound(), chat.runtime, append=answer)
+    sent = [_card(harness.sender, n) for n in range(before, len(harness.sender.activities))]
+    cards = [card.name for card in sent if card.content_type == FILE_CONSENT_CONTENT_TYPE]
+    images = [card.name for card in sent if card.content_type.startswith("image/")]
+    return cards, [name for edit in answer.previews for name in edit] + images
+
+
+async def test_a_picture_takes_no_documents_place_in_a_reply(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ten documents, each with its picture, all go out; an eleventh waits with its picture."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    names = [f"outputs/r{n:02}.pdf" for n in range(11)]
+    await chat.turn(
+        {**dict.fromkeys(names, b"%PDF"), **{f"{n}.preview.png": picture for n in names}}
+    )
+    cards, shown = await _offered(harness, chat)
+    assert cards == [f"outputs_r{n:02}.pdf" for n in range(10)]
+    assert len(shown) == 10, "no picture without its document"
+    cards, shown = await _offered(harness, chat)
+    assert cards == ["outputs_r10.pdf"] and len(shown) == 1
+
+
+@pytest.mark.parametrize(
+    ("document", "picture", "card"),
+    [
+        ("work/My_Report.pdf", "outputs/My Report.pdf.preview.png", "work_My_Report.pdf"),
+        ("work/deck", "outputs/deck.pdf.preview.png", "work_deck.bin"),
+    ],
+)
+async def test_a_picture_brings_its_document_by_the_saved_name(
+    db_session_factory: async_sessionmaker[AsyncSession], document: str, picture: str, card: str
+) -> None:
+    _, content = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"x", picture: content, document: b"%PDF"})
+    cards, shown = await _offered(harness, chat)
+    assert sorted(map(str, cards)) == ["outputs_report.csv", card]
+    assert len(shown) == 1
+
+
+async def test_a_picture_waits_with_the_document_the_reply_had_no_place_for(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A work-folder copy of the document, which stays out, never takes its picture along."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    tables = {f"outputs/a{n:02}.csv": b"x" for n in range(10)}
+    deck = {"aa/deck.pdf": b"%PDF", "outputs/sub/deck.pdf": b"%PDF"}
+    await chat.turn({**tables, **deck, "outputs/deck.pdf.preview.png": picture})
+    cards, shown = await _offered(harness, chat)
+    assert cards == [f"outputs_a{n:02}.csv" for n in range(10)] and shown == []
+    cards, shown = await _offered(harness, chat)
+    assert cards == ["outputs_sub_deck.pdf"] and len(shown) == 1
+
+
+async def test_a_channel_document_in_another_folder_than_its_picture_gets_no_thumbnail(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, picture = _png("file_pic")
+    asked: list[httpx.Request] = []
+    files = _channel_files(_uploaded, _thumbnail_sets(THUMBNAIL_URL, asked=asked))
+    harness, chat = _harness(db_session_factory, channel_files=files), await gemini_chat()
+    await chat.turn({"outputs/deck.pdf.preview.png": picture, "zz/deck.pdf": b"%PDF"})
+    answer = _Answer()
+    await harness.delivery.sweep(_in_channel(), chat.runtime, append=answer)
+    assert [len(names) for names in answer.previews] == [1], "the agent's picture alone"
+    assert asked == []
+
+
+async def test_a_picture_brings_no_second_copy_of_a_document_already_shared(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The agent copied its document into the outputs folder: the original stays out."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    shared = {"outputs/deck.pdf": b"%PDF", "outputs/deck.pdf.preview.png": picture}
+    await chat.turn({**shared, "deck.pdf": b"%PDF"})
+    cards, shown = await _offered(harness, chat)
+    assert cards == ["outputs_deck.pdf"] and len(shown) == 1
+
+
+async def test_pictures_alone_are_capped_too(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    await chat.turn({f"outputs/p{n:02}.preview.png": picture for n in range(30)})
+    cards, shown = await _offered(harness, chat)
+    assert cards == [] and len(shown) == 10
+
+
+@pytest.mark.parametrize("too_large", [False, True], ids=["no document", "document too large"])
+async def test_a_picture_that_stands_alone_leaves_the_work_files_out(
+    db_session_factory: async_sessionmaker[AsyncSession], too_large: bool
+) -> None:
+    """As on Discord and Slack, where a picture is a file like any other."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    deck = {"outputs/chart.pdf": b"x" * (MAX_BYTES_PER_FILE + 1)} if too_large else {}
+    await chat.turn({**deck, "outputs/chart.pdf.preview.png": picture, "scratch.csv": b"x"})
+    cards, shown = await _offered(harness, chat)
+    assert cards == [] and len(shown) == 1
+    assert await _offered(harness, chat) == ([], []), "nor are they the next reply's news"
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["picture alone", "beside a report"])
+async def test_a_picture_in_the_outputs_folder_brings_its_document_from_the_work_folder(
+    db_session_factory: async_sessionmaker[AsyncSession], beside: bool
+) -> None:
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    others = [f"outputs/z{n}.csv" for n in range(9)] if beside else []
+    await chat.turn(
+        {
+            "outputs/deck.pdf.preview.png": picture,
+            "zz/deck.pdf": b"%PDF",
+            "zz/scratch.py": b"x",
+            **dict.fromkeys(others, b"x"),
+        }
+    )
+    cards, shown = await _offered(harness, chat)
+    assert "zz_deck.pdf" in cards and len(shown) == 1
+    assert ("zz_scratch.py" in cards) is not beside, "a picture alone holds nothing back"
+
+
 async def test_channel_outputs_are_logged_not_posted_and_are_deleted(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -651,23 +827,99 @@ async def test_an_unprompted_turn_posts_no_links_message_when_the_answer_cannot_
     assert harness.deletes == ["file_csv"], "the file was still saved to the channel's Files"
 
 
-async def test_oversize_output_in_a_dm_is_only_logged(
+def _notices(harness: _Harness) -> list[str]:
+    """The words of each notice card, and of nothing else, that was sent."""
+    bodies = [a.model_dump_json(by_alias=True) for a in harness.sender.activities]
+    return [text for body in bodies for text in re.findall(r'"text":"([^"]*files?[^"]*)"', body)]
+
+
+_TEN = "This reply can send at most 10 files. Ask me to put any others you need in `outputs/`."
+_WORK = {f"f{n:02}.csv": b"x" for n in range(13)}
+
+
+def _place(kind: str) -> tuple[Any, ChannelFiles | None]:
+    return (make_inbound(), None) if kind == "dm" else (_in_channel(), _channel_files(_uploaded))
+
+
+@pytest.mark.parametrize("kind", ["dm", "channel"])
+async def test_the_limit_of_ten_is_said_in_a_message_of_its_own(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    """The files past it stay out of later replies, so the person must hear of them."""
+    inbound, files = _place(kind)
+    harness, chat, answer = (
+        _harness(db_session_factory, channel_files=files),
+        await gemini_chat(),
+        _Answer(),
+    )
+    await chat.turn(_WORK)
+    await harness.delivery.sweep(inbound, chat.runtime, append=answer)
+    assert _notices(harness) == [_TEN]
+    assert all(_TEN not in (text or "") for text, _ in answer.edits), "the answer is left alone"
+    assert await chat.runtime.list_outputs() == () or kind == "dm"
+    sent = len(harness.sender.sent)
+    await harness.delivery.sweep(inbound, chat.runtime, append=answer)
+    assert len(harness.sender.sent) == sent, "said once, and the old files do not follow"
+
+
+async def test_files_past_the_limit_stay_when_their_notice_cannot_be_sent(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The per-file cap is core's: no consent card, no note, a log line; the file is kept."""
-    harness = _harness(db_session_factory, [_csv(size=21 * 1024 * 1024)])
-    appended: list[str] = []
+    inbound, files = _place("channel")
+    harness, chat = _harness(db_session_factory, channel_files=files), await gemini_chat()
+    harness.sender.fail_on = {0}
+    await chat.turn(_WORK)
+    await harness.delivery.sweep(inbound, chat.runtime, append=_Answer())
+    left = [output.filename for output in await chat.runtime.list_outputs()]
+    assert left == ["f10.csv", "f11.csv", "f12.csv"]
 
-    async def append(text: str | None, *_: object) -> bool:
-        appended.append(text)
-        return True
 
+async def test_an_unprompted_turn_says_nothing_of_the_limit_and_keeps_the_files(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Nobody asked, so only the answer is posted: a later reply brings the files."""
+    inbound, files = _place("channel")
+    harness, chat = _harness(db_session_factory, channel_files=files), await gemini_chat()
+    big = {"outputs/big.bin": b"x" * (MAX_BYTES_PER_FILE + 1)}
+    await chat.turn({**_WORK, **big})
+    unprompted = dataclasses.replace(inbound, unprompted=True)
     with structlog.testing.capture_logs() as logs:
-        await harness.delivery.sweep(make_inbound(), harness.outputs, append=append)
+        await harness.delivery.sweep(unprompted, chat.runtime, append=_Answer())
+    assert harness.sender.sent == [] and len(await chat.runtime.list_outputs()) == 4
+    assert not any(e["event"] == "output_delivery.file_failed" for e in logs), "no failure"
+    answer = _Answer()
+    await harness.delivery.sweep(inbound, chat.runtime, append=answer)
+    [(links, _)] = answer.edits
+    assert links is not None and links.count("sharepoint.com") == 3
+    [too_large] = _notices(harness)
+    assert too_large.startswith("`outputs_big.bin` is ")
 
-    assert appended == [] and harness.sender.activities == [], "nothing posted"
-    assert any(e["event"] == "teams.output.oversize" for e in logs)
-    assert harness.deletes == [], "an oversize file stays listed rather than being lost"
+
+@pytest.mark.parametrize("kind", ["dm", "channel"])
+async def test_a_file_too_large_to_send_is_named_once_and_kept(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    inbound, files = _place(kind)
+    harness = _harness(db_session_factory, [_csv(size=21 * 1024 * 1024)], channel_files=files)
+    answer = _Answer()
+    for _ in range(2):
+        await harness.delivery.sweep(inbound, harness.outputs, append=answer)
+    [notice] = _notices(harness)
+    assert "over the 20 MB upload limit here" in notice and len(harness.sender.sent) == 1
+    assert answer.edits == [] and harness.deletes == [], "the file stays listed"
+
+
+@pytest.mark.parametrize("kind", ["dm", "channel"])
+async def test_a_listing_that_stopped_is_said_and_one_that_did_not_is_not(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    inbound, files = _place(kind)
+    for made, expected in ((5, [listing_limit_notice(4, lists_workspace=True)]), (4, [])):
+        harness = _harness(db_session_factory, channel_files=files)
+        chat = await gemini_chat(page_limit=2, max_pages=2)
+        await chat.turn({f"outputs/{n}.csv": b"x" for n in range(made)})
+        await harness.delivery.sweep(inbound, chat.runtime, append=_Answer())
+        assert _notices(harness) == expected
 
 
 @pytest.mark.parametrize("action", ["accept", "decline"])
@@ -790,8 +1042,6 @@ async def test_a_workflow_dm_offer_without_a_host_is_accepted_on_the_regional_on
 async def test_neutral_offer_memory_is_bounded_and_expired_bytes_are_released(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    from daimon.core.output_delivery import MAX_BYTES_PER_FILE
-
     harness = _harness(db_session_factory, listing=[])
     now = [0.0]
     harness.delivery._clock = lambda: now[0]
@@ -814,8 +1064,6 @@ async def test_neutral_offer_memory_is_bounded_and_expired_bytes_are_released(
 async def test_neutral_inflight_consent_bytes_still_count_toward_memory_cap(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    from daimon.core.output_delivery import MAX_BYTES_PER_FILE
-
     harness = _harness(db_session_factory, listing=[])
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -882,6 +1130,7 @@ async def test_a_channel_with_file_access_keeps_an_oversize_output(
     await harness.delivery.sweep(_in_channel(), harness.outputs, append=append)
 
     assert harness.deletes == ["file_csv"], "the uploaded file leaves; the oversize one stays"
+    assert [notice[:15] for notice in _notices(harness)] == ["`render.mp4` is"]
 
 
 async def test_dm_image_output_is_previewed_in_the_answer_above_its_consent_card(
@@ -1346,19 +1595,6 @@ async def test_channel_preview_output_is_shown_not_uploaded_and_stands_in_for_th
     assert answer.previews == [["deck.pptx"]], "the agent's picture is the one preview"
     assert asked == [], "a pictured document needs no Graph thumbnail"
     assert sorted(harness.deletes) == ["file_deck", "file_pic"], "both leave the listing"
-
-
-def test_previews_first_puts_each_picture_just_before_its_document() -> None:
-    """Unpaired files keep their places; a picture of no listed file stays where it was."""
-    names = ["a.csv", "Q3 report.pdf", "b.png", "Q3 report.pdf.preview.png", "x.preview.png"]
-    order = output_delivery.previews_first(names)
-    assert [names[i] for i in order] == [
-        "a.csv",
-        "Q3 report.pdf.preview.png",
-        "Q3 report.pdf",
-        "b.png",
-        "x.preview.png",
-    ], "the picture moves up to its document"
 
 
 @pytest.mark.parametrize(

@@ -86,7 +86,7 @@ from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import legacy_call, sdk_agent, sdk_environment
 from daimon.core.output_runtime import OutputRuntime
-from daimon.core.routine_files import file_key
+from daimon.core.routine_files import LANE_UNLISTED, file_key, skipped_entry_key
 from daimon.core.routine_sandbox import RoutineSandbox, run_matches_pin
 from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_allowed
 from daimon.core.rule_views import RoutineOrigin
@@ -165,10 +165,14 @@ class LaneFiles:
             return
         try:
             listed = await outputs.list_outputs() if outputs is not None else ()
+            skipped = outputs.skipped_output_entries if outputs is not None else ()
         except (MuxError, anthropic.APIError) as error:
             log.warning("workflow.lane_snapshot_failed", causes=backend_refusal_causes(error))
             listed = ()
+            skipped = ()
+            self.keys |= {LANE_UNLISTED}
         self.keys |= {file_key(meta.id) for meta in listed}
+        self.keys |= {skipped_entry_key(path, kind) for path, kind in skipped}
         await self.take(self.keys)
         self.take = None
 
