@@ -1247,6 +1247,29 @@ async def test_tool_policy_and_multiple_pending_approvals(permission):
         assert [action.id for action in snapshot.required_actions] == ["second"]
 
 
+@pytest.mark.parametrize("capabilities", [(), ("deny_message",)])
+async def test_a_denial_says_why_only_to_a_harness_that_takes_it(capabilities):
+    """An older harness refuses the field, so it gets the decision alone. Another replica may
+    word the same denial differently; it is still the same decision."""
+    fake, actions = Harness("approval", capabilities=capabilities), []
+
+    def handle(request):
+        if request.url.path.endswith("/actions"):
+            actions.append(json.loads(request.content))
+            return httpx.Response(503)
+        return fake.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        driver, session = await setup(client, fake)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        for key, why in (("first", "Nobody answered."), ("second", "The user denied it.")):
+            denied = UserToolConfirmation(action_id="approval", decision="deny", deny_message=why)
+            await driver.events.send(SCOPE, session.ref, [denied], key=key)
+    assert {action["decision"] for action in actions} == {"deny"}
+    told = [action.get("message") for action in actions]
+    assert set(told) == ({"Nobody answered.", "The user denied it."} if capabilities else {None})
+
+
 @pytest.mark.parametrize(
     "url, allowed",
     [

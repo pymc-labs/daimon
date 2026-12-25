@@ -45,6 +45,7 @@ async def test_health_lists_only_working_capabilities(
     client, _, _ = harness
     assert (await client.get("/v0/healthz")).json()["capabilities"] == [
         "command_limit",
+        "deny_message",
         "file_parts",
         "keys_file",
         "open_events",
@@ -531,6 +532,7 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
     async with serve_harness(tmp_path / "none", FakeModelAdapter()) as (client, _, _):
         assert (await client.get("/v0/healthz")).json()["capabilities"] == [
             "command_limit",
+            "deny_message",
             "file_parts",
             "keys_file",
             "open_events",
@@ -607,7 +609,7 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
     both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
     base = {"command_limit", "file_parts", "keys_file", "open_events", "repositories"}
-    base |= {"search_tools", "workspace"}
+    base |= {"deny_message", "search_tools", "workspace"}
     pi = base | {
         "cost_limit",
         "effort",

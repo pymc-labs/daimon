@@ -393,7 +393,7 @@ class TurnContext:
                 if decision.decision == "result":
                     return await result(decision.result)
                 if host or decision.decision == "deny":
-                    return await result("Tool execution denied", True)
+                    return await result(decision.message or "Tool execution denied", True)
             output = await execute()
         except asyncio.CancelledError:
             if not result_sent and call_id != self.suspended:

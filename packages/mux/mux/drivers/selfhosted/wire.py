@@ -508,19 +508,29 @@ class ActionRequest(WireModel):
     action_id: str
     decision: Literal["allow", "deny", "result"]
     result: JsonValue = None
+    #: Why a denied call did not run, in the words the model reads as its result.
+    message: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def validate_decision(self) -> ActionRequest:
         has_result = "result" in self.model_fields_set
         if (self.decision == "result") != has_result:
             raise ValueError("result must be present exactly when decision is result")
+        if self.message is not None and self.decision != "deny":
+            raise ValueError("message goes with a deny decision only")
         return self
+
+    def decides_as(self, other: ActionRequest) -> bool:
+        """The same decision, whatever words a denial carries."""
+        return (self.decision, self.result) == (other.decision, other.result)
 
     @model_serializer(mode="wrap")
     def serialize_decision(self, handler: SerializerFunctionWrapHandler) -> dict[str, JsonValue]:
         data = cast(dict[str, JsonValue], handler(self))
         if self.decision != "result":
             data.pop("result", None)
+        if self.message is None:  # a harness without `deny_message` refuses the field
+            data.pop("message", None)
         return data
 
 
@@ -534,6 +544,7 @@ CAPABILITIES = (
     "command_limit",
     "complete",
     "cost_limit",
+    "deny_message",
     "effort",
     "file_parts",
     "keys_file",

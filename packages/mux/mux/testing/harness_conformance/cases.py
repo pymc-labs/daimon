@@ -283,7 +283,11 @@ async def approval_allow(ctx: CaseContext) -> None:
 
 async def approval_deny(ctx: CaseContext) -> None:
     turn_id, action_id, _ = await _ask_for_approval(ctx, "deny-call")
-    answer = await ctx.client.act(turn_id, ActionRequest(action_id=action_id, decision="deny"))
+    told = "deny_message" in (await ctx.client.health()).capabilities
+    action = ActionRequest(
+        action_id=action_id, decision="deny", message="Nobody answered in time." if told else None
+    )
+    answer = await ctx.client.act(turn_id, action)
     check(answer.status_code == 200, f"deny answered {answer.status_code}")
     events = await ctx.client.wait_ended(ctx.session_id, turn_id)
     check(
@@ -292,6 +296,7 @@ async def approval_deny(ctx: CaseContext) -> None:
     check(len(ctx.model_requests()) == 2, "model should see the refusal and continue")
     follow_up = text_of(ctx.model_requests()[1].history)
     check("deny-call" in follow_up, "the refusal did not reach the model")
+    check(not told or "Nobody answered in time." in follow_up, "the model never read why")
 
 
 async def approval_client_result(ctx: CaseContext) -> None:

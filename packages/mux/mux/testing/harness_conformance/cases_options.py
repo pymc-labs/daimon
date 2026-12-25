@@ -13,6 +13,7 @@ from pydantic import JsonValue
 
 from mux.drivers.selfhosted.wire import (
     CAPABILITIES,
+    ActionRequest,
     CompleteRequest,
     FilePart,
     Repository,
@@ -85,6 +86,9 @@ async def capabilities(ctx: CaseContext) -> None:
         SteerRequest(input_id="probe", input=[TextPart(text="probe")]),
         session_id=ctx.session_id,
     )
+    probes["deny_message"] = lambda: ctx.client.act(
+        "no-such-turn", ActionRequest(action_id="probe", decision="deny", message="probe")
+    )
     probes["complete"] = lambda: ctx.client.complete(
         CompleteRequest(
             request_id=f"probe-{uuid4().hex[:8]}", model=unknown_model, prompt="x", max_tokens=8
@@ -97,7 +101,11 @@ async def capabilities(ctx: CaseContext) -> None:
         set(probes) == set(CAPABILITIES),
         f"the kit has no probe for {sorted(set(CAPABILITIES) ^ set(probes))}",
     )
-    served = {"steer": (404, None), "providers": (422, "unknown_model")}
+    served = {
+        "steer": (404, None),
+        "deny_message": (404, None),
+        "providers": (422, "unknown_model"),
+    }
     served["complete"] = served["providers"]
     served["workspace"] = (200, None)
     for name, send in probes.items():

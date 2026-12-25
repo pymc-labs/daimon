@@ -776,6 +776,7 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "ask_accept"),
         (False, False, "restarted_decision"),
         (False, False, "ask_deny"),
+        (False, False, "ask_expired"),
         (False, False, "ask_disabled"),
         (False, False, "mcp_ask_accept"),
         (False, False, "stored_deny"),
@@ -1068,6 +1069,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     ):
         monkeypatch.delenv(name, raising=False)
     requests, admitted_keys, token_ids, admitted_tariffs = [], [], [], []
+    wire.capabilities += ["deny_message"]
     if scenario == "revoke_failure":
 
         async def fail_revoke(*args, **kwargs):
@@ -1088,6 +1090,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         "ask_accept",
         "restarted_decision",
         "ask_deny",
+        "ask_expired",
         "ask_disabled",
         "mcp_ask_accept",
         "stored_deny",
@@ -1126,7 +1129,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
 
     async def confirm(prompt):
         cards.append(prompt)
-        return "denied" if scenario == "ask_deny" else "approved"
+        return {"ask_deny": "denied", "ask_expired": "expired"}.get(scenario, "approved")
 
     late = scenario in ("late_usage", "late_reconcile", "unread_tail")
     deferred = []
@@ -1471,18 +1474,20 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     )
     await drain_outcomes()
     if approval_case:
-        assert actions == [
-            dict(
-                action_id="approval",
-                decision="deny" if scenario in ("ask_deny", "stored_deny") else "allow",
-            )
-        ]
+        refused = scenario in ("ask_deny", "ask_expired", "stored_deny")
+        [action] = actions
+        why = action.pop("message", None)
+        assert action == dict(action_id="approval", decision="deny" if refused else "allow")
+        assert bool(why) == refused, "a refused call says why, an allowed one nothing"
+        if scenario in ("ask_deny", "ask_expired"):
+            said = "The user denied" if scenario == "ask_deny" else "Nobody approved"
+            assert why.startswith(said) and "Do not retry it." in why
         assert len(cards) == (
             0
             if scenario in ("stored_deny", "proxy_safety") or scenario.startswith("inspection")
             else 1
         )
-        assert bool(executions) == (scenario not in ("ask_deny", "stored_deny"))
+        assert bool(executions) == (not refused)
         assert action_headers == turn_headers, "a decision carries the reply's own credential"
     if scenario == "proxy_default":
         assert executions == ["neutral"] and cards == [] and actions == []

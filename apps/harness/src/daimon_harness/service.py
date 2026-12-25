@@ -141,6 +141,7 @@ LOOPS = ("agents_sdk", "codex", "pi")
 CAPABILITIES = frozenset(
     {
         "command_limit",
+        "deny_message",
         "file_parts",
         "keys_file",
         "open_events",
@@ -1006,7 +1007,7 @@ class Supervisor:
             if waiting is None or waiting.parked.action_id != action.action_id:
                 raise LookupError(turn_id)
             if waiting.decision is not None:
-                if waiting.decision != action:
+                if not waiting.decision.decides_as(action):
                     raise ConflictError("Action already decided differently")
                 return True
             request = waiting.request
@@ -1795,7 +1796,7 @@ def create_app(
             return {"accepted": accepted}
         prior = context.decisions.get(action.action_id)
         if prior is not None:
-            if prior != action:
+            if not prior.decides_as(action):
                 raise HTTPException(status_code=409, detail="Action already decided differently")
             return {"accepted": True}
         future = context.pending.get(action.action_id)
