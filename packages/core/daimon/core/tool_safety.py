@@ -427,11 +427,16 @@ class PagePublishDecision:
 
 #: The names a page card lists before it says how many more there are.
 MAX_AUDIENCE_NAMES: Final = 20
+#: The characters it keeps of each name, so a long one cannot stop the card from posting.
+MAX_AUDIENCE_NAME_CHARS: Final = 60
 
 
 def _name_list(names: Sequence[str]) -> str:
     more = len(names) - MAX_AUDIENCE_NAMES
-    shown = ", ".join(names[:MAX_AUDIENCE_NAMES])
+    shown = ", ".join(
+        name if len(name) <= MAX_AUDIENCE_NAME_CHARS else f"{name[: MAX_AUDIENCE_NAME_CHARS - 1]}…"
+        for name in names[:MAX_AUDIENCE_NAMES]
+    )
     return f"{shown} and {more} more" if more > 0 else shown
 
 
@@ -455,8 +460,10 @@ async def page_publish_decision(
 
     A guest who can already open the page, as reader, editor or owner, counts: they get
     the new version. An unreadable page is treated as public. An unresolved agent must ask.
+    A page its requester cannot open keeps its stored title and names off the card.
     A tool or room rule can still add a card independently of this decision.
     """
+    from daimon.core.artifact_pages.access import role_of
     from daimon.core.artifact_pages.standing import visitor_accounts
     from daimon.core.authz import Action, authorize
     from daimon.core.stores import artifact_pages, identity, web_people
@@ -474,7 +481,28 @@ async def page_publish_decision(
     listed_editors = cast(list[object], editors) if isinstance(editors, list) else None
     # Everyone named on the page after this call; None where no account is known.
     named: list[tuple[uuid.UUID | None, str]] = []
+    closed_to_requester = False
     if existing is not None:
+        if existing.access == "people":
+            asker = (
+                await identity.find_platform_principal(
+                    db,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    external_id=subject.platform_user_id,
+                )
+                if platform is not None and subject.platform_user_id is not None
+                else None
+            )
+            closed_to_requester = (
+                role_of(
+                    existing,
+                    asker.account_id if asker is not None else None,
+                    is_admin=subject.is_admin,
+                    visitor=False,
+                )
+                == "none"
+            )
         stored = (
             existing.owner_account_id,
             *(existing.editors if listed_editors is None else ()),
@@ -487,6 +515,7 @@ async def page_publish_decision(
             (account, known[account].display_name if account in known else "Named reader")
             for account in dict.fromkeys(stored)
         )
+    on_page = len(named)
     for ref in (*(listed or ()), *(listed_editors or ())):
         if not isinstance(ref, str):
             continue
@@ -521,22 +550,28 @@ async def page_publish_decision(
             visitors = await visitor_accounts(db, tenant_id=tenant_id, account_ids=account_ids)
     except Exception:
         visitors = account_ids
-    guests = [name for account, name in named if account is None or account in visitors]
+
+    def is_guest(account: uuid.UUID | None) -> bool:
+        return account is None or account in visitors
+
+    guests = [name for account, name in named if is_guest(account)]
     beyond = page_publish_needs_card(
         access=access, current_access=current_access, people=listed
     ) or bool(guests)
     owner = existing.owner_account_id if existing is not None else None
+    # Guests first: they are why the card asks.
+    shown = named[on_page:] if closed_to_requester else named
+    readers = [name for account, name in shown if is_guest(account)]
     if final_access in {"public", "unknown"}:
         audience = "Anyone with the link"
-    elif final_access == "people":
-        readers = [
-            name
-            for account, name in named
-            if account is None or account != owner or account in visitors
-        ]
-        audience = _name_list(readers) or "Named readers"
     else:
-        audience = _name_list(["Everyone on the team", *guests])
+        if final_access == "people":
+            readers += [n for account, n in shown if not is_guest(account) and account != owner]
+        else:
+            readers.insert(0, "Everyone on the team")
+        if closed_to_requester:
+            readers.append("People already on the page")
+        audience = _name_list(readers) or "Named readers"
     decision = authorize(
         policy, subject=subject, action=Action.PUBLISH, agent=agent, origin=origin, hold=hold
     )
@@ -547,7 +582,8 @@ async def page_publish_decision(
     )
     return PagePublishDecision(
         needs_card=beyond and (not agent.resolved or decision.reason == "needs_approval"),
-        title=title or (existing.title if existing is not None else slug),
+        title=title
+        or (existing.title if existing is not None and not closed_to_requester else slug),
         audience=audience,
         beyond_team=beyond,
         refusal=refusal,

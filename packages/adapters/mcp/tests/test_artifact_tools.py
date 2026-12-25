@@ -304,7 +304,12 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
             invite_id=None,
             invited_by_account_id=world.account.id,
         )
+        mate = await make_account(db, tenant=world.tenant)
+        await make_platform_principal(
+            db, tenant=world.tenant, account=mate, platform="discord", external_id="mate"
+        )
     await put_page(world, slug="team", people=(visitor_account.id,))
+    await put_page(world, slug="closed", access="people", people=(visitor_account.id,))
     async with world.factory() as db:
         policy = await load_access_policy(db, tenant_id=world.tenant.id)
 
@@ -315,12 +320,13 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
             access: str | None = None,
             people: list[str] | None = None,
             editors: list[str] | None = None,
+            asker: str = "123",
         ):
             return await page_publish_decision(
                 db,
                 tenant_id=world.tenant.id,
                 policy=policy,
-                subject=Subject(platform_user_id="123"),
+                subject=Subject(platform_user_id=asker),
                 agent=agent,
                 origin=Place.from_origin(parent_channel_id="4241", thread_id="4242"),
                 hold=None,
@@ -364,6 +370,19 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
         emails = [f"reader-{n}@example.com" for n in range(25)]
         many = await decide(slug="new-page", agent=named, access="people", people=emails)
         assert many.audience.endswith("reader-19@example.com and 5 more")
+        long = await decide(
+            slug="new-page", agent=named, access="people", people=["a@" + "b" * 3000]
+        )
+        assert len(long.audience) == 60
+        # The asker's own page shows its readers; one closed to them keeps its title and names.
+        own = await decide(slug="closed", agent=named, asker="123")
+        assert (own.title, own.audience) == ("Votes", "Guest reader")
+        for change, audience in (
+            ({}, "People already on the page"),
+            ({"access": "workspace"}, "Everyone on the team, People already on the page"),
+        ):
+            shut = await decide(slug="closed", agent=named, asker="mate", **change)
+            assert shut.needs_card and (shut.title, shut.audience) == ("closed", audience)
 
 
 async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> None:
