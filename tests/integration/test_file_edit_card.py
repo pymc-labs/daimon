@@ -580,9 +580,10 @@ async def test_a_card_that_cannot_be_drawn(chat, status):
 
 @pytest.mark.parametrize("status", [403, aiohttp.ClientError("lost")])
 async def test_a_card_that_cannot_be_posted(chat, status):
-    chat.refusals.append(("POST", status))
+    # The second edit shares the first one's card, or asks on its own when that has just failed.
+    chat.refusals.extend([("POST", status)] * 2)
     assert await chat.turn([EDIT, EDIT]) == ["I couldn't show the question here. Ask again."] * 2
-    assert await chat.rows() == [("ended", "not_shown")] and not chat.edits()
+    assert set(await chat.rows()) == {("ended", "not_shown")} and not chat.edits()
 
 
 async def test_a_file_that_was_not_read_or_is_view_only_gets_no_card(chat):
