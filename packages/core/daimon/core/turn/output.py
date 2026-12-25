@@ -16,7 +16,7 @@ from daimon.core.audience_gate import (
     log_shadow_refusal,
     read_audience_mode,
 )
-from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED, audience_refusal
+from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED, ROOM_ACCESS_CHANGED, audience_refusal
 from daimon.core.channel_audience import AudienceMode, settled_audience
 from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
 from daimon.core.turn_hold import TurnHold
@@ -164,6 +164,8 @@ def audience_output_check(
     hold: TurnHold | None,
     agent: str | None,
     mode: AudienceMode | None = None,
+    space_binding: str | None = None,
+    space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> Callable[[], Awaitable[None]] | None:
     """Gate A: the check a turn's output latch runs before each post and edit in its room.
 
@@ -190,6 +192,12 @@ def audience_output_check(
     state: dict[str, AudienceMode | bool] = {} if mode is None else {"mode": mode}
 
     async def check() -> None:
+        async def check_space() -> None:
+            if space_binding is not None and space_check is not None:
+                current_space = await space_check()
+                if current_space is not None and current_space != space_binding:
+                    raise AdmissionDenied(reason="invoker_not_allowed", detail=ROOM_ACCESS_CHANGED)
+
         mode = state.get("mode")
         if mode is None:
             mode = state["mode"] = await read_audience_mode(
@@ -200,6 +208,7 @@ def audience_output_check(
                 parent_id=parent,
             )
         if mode == "off":
+            await check_space()
             return
         # A held answer in its own room passes whatever the fact says: it reads the fact
         # (an unreadable one still refuses) but never waits for it.
@@ -226,13 +235,16 @@ def audience_output_check(
                 reason=type(exc).__name__,
                 kind="fact_unreadable",
             )
+            await check_space()
             return
         if audience_refusal(fact, hold, destination, parent) is None:
+            await check_space()
             return
         if mode == "shadow":
             if not state.get("logged"):
                 state["logged"] = True
                 log_shadow_refusal(tenant_id=tenant_id, channel_id=destination, agent=agent)
+            await check_space()
             return
         if fact.known:
             raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)

@@ -3946,7 +3946,7 @@ async def test_an_answer_whose_room_stays_unconfirmed_ends_the_turn_and_posts_no
     assert "outside the team" not in description
 
 
-@pytest.mark.parametrize("room", ["unconfirmed", "contained"])
+@pytest.mark.parametrize("room", ["unconfirmed", "contained", "space_changed"])
 async def test_the_ceiling_ends_a_refused_turns_card_with_the_refusals_own_text(
     room: str,
 ) -> None:
@@ -3955,8 +3955,13 @@ async def test_the_ceiling_ends_a_refused_turns_card_with_the_refusals_own_text(
     swallows that at the ceiling); then the card ends with the refusal's own text through
     the end card's exemption, at once, nothing posted, the gate not asked again."""
     from daimon.adapters.discord.bot import end_card_refused_by_the_room
-    from daimon.adapters.discord.errors import AUDIENCE_STOPPED, AUDIENCE_UNCONFIRMED_LINES
-    from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+    from daimon.adapters.discord.errors import AUDIENCE_UNCONFIRMED_LINES
+    from daimon.core.audience_refusal import (
+        AUDIENCE_CONTAINED,
+        AUDIENCE_STOPPED,
+        ROOM_ACCESS_CHANGED,
+        ROOM_ACCESS_STOPPED,
+    )
     from daimon.core.turn.errors import AdmissionDenied
     from daimon.core.turn.output import OutputAuthorization
 
@@ -3969,7 +3974,8 @@ async def test_the_ceiling_ends_a_refused_turns_card_with_the_refusals_own_text(
 
         async def authorize() -> None:
             calls.append(False)
-            raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+            detail = ROOM_ACCESS_CHANGED if room == "space_changed" else AUDIENCE_CONTAINED
+            raise AdmissionDenied(reason="invoker_not_allowed", detail=detail)
 
     lc.set_audience_latch(OutputAuthorization(authorize))
     answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))
@@ -3984,18 +3990,23 @@ async def test_the_ceiling_ends_a_refused_turns_card_with_the_refusals_own_text(
     description = _notice(edits[-1][1])
     if room == "unconfirmed":
         assert description.startswith("\n\n".join(AUDIENCE_UNCONFIRMED_LINES))
+    elif room == "space_changed":
+        assert description == ROOM_ACCESS_STOPPED
     else:
         assert description == AUDIENCE_STOPPED
     assert [s for s in sends[1:] if "content" in s] == [], "only the working card was sent"
     assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.")]
 
 
-async def test_a_turn_whose_answer_the_room_refused_still_ends_its_card_with_the_reason() -> None:
-    """The room gained an outsider, so the gate refused the answer and kept the refusal.
+@pytest.mark.parametrize("detail", ["audience_contained", "room_access_changed"])
+async def test_a_turn_whose_answer_the_room_refused_still_ends_its_card_with_the_reason(
+    detail: str,
+) -> None:
+    """The room's audience or data access changed, so the gate kept the refusal.
     The end card is Daimon's own fixed text, which the gate exempts: the card shows why and
     the turn's card record can close, so boot recovery never calls it a restart."""
-    from daimon.adapters.discord.errors import AUDIENCE_STOPPED, render_error
-    from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+    from daimon.adapters.discord.errors import render_error
+    from daimon.core.audience_refusal import AUDIENCE_STOPPED, ROOM_ACCESS_STOPPED
     from daimon.core.turn.errors import AdmissionDenied
     from daimon.core.turn.output import OutputAuthorization
 
@@ -4003,18 +4014,19 @@ async def test_a_turn_whose_answer_the_room_refused_still_ends_its_card_with_the
     await lc.post_initial()
 
     async def authorize() -> None:
-        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+        raise AdmissionDenied(reason="invoker_not_allowed", detail=detail)
 
     latch = OutputAuthorization(authorize)
     lc.set_audience_latch(latch)
     with pytest.raises(AdmissionDenied) as refused:
         await lc.on_terminal_success(_make_success_state("the private answer"))
-    assert refused.value.detail == AUDIENCE_CONTAINED and latch.failed
+    assert refused.value.detail == detail and latch.failed
     assert not lc.ended and edits == []
     await lc.end_card(render_error(refused.value, request_id="01TESTRID"))
     assert lc.ended, "the card ended, so its record is retired, not left for recovery"
     [(_, card)] = edits
-    assert _notice(card) == AUDIENCE_STOPPED, "the card is the reason, as a notice card"
+    expected = AUDIENCE_STOPPED if detail == "audience_contained" else ROOM_ACCESS_STOPPED
+    assert _notice(card) == expected, "the card is the reason, as a notice card"
     assert "private answer" not in str(sends) + str(edits)
 
 

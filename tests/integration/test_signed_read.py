@@ -96,7 +96,7 @@ from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn_hold import TurnHold
-from daimon.core.turn_origin import turn_origin
+from daimon.core.turn_origin import render_turn_origin, turn_origin
 from daimon.core.workspace_transfer import PreparedReplacement
 from daimon.testing.builders import (
     admit_chat,
@@ -261,6 +261,7 @@ class World:
         self.next_stream = self.allowed_call = None
         self.refuse_receivers = False
         self.lose_first_send = False
+        self.answer_send = None
         self.discovered = []
         self.catalogue = None
         self.reads = []
@@ -359,6 +360,10 @@ class World:
 
     def _observe(self, request):
         if request.method == "POST":
+            path = request.url.path
+            answering = self.answer_send is not None and path.endswith("/events")
+            if answering and (answer := self.answer_send(path.split("/")[-2])) is not None:
+                return answer
             if (
                 self.lose_first_send
                 and len(self.creates) == 1
@@ -1199,11 +1204,104 @@ async def test_an_existing_thread_waits_for_an_eligible_turn(world, place):
     elif place == "unattended":
         admission = replace(admission, grant=replace(admission.grant, human_invocation=False))
     still_open = await world.bind(admission)
-    assert still_open.reused and still_open.mapping_id == old.mapping_id
-    assert len(world.creates) == 1
+    if place == "outside-space":
+        assert not still_open.reused and still_open.mapping_id != old.mapping_id
+        assert still_open.continuity.crossed_space
+        assert len(world.creates) == 2
+    else:
+        assert still_open.reused and still_open.mapping_id == old.mapping_id
+        assert len(world.creates) == 1
     if place == "unattended":
         resumed = await world.bind()
         assert resumed.mapping_id != old.mapping_id and resumed.snapshot.receiver_bindings
+
+
+@pytest.mark.parametrize("crossing", ["at-bind", "at-recovery"])
+@pytest.mark.parametrize("refused", [True, False])
+async def test_what_a_space_change_left_behind_is_told_until_a_send_is_accepted(
+    world, crossing, refused
+):
+    """No hand-off summary waits here. The clean session is made either as the turn is
+    prepared, or when the old session turns out to be gone."""
+    await world.start(management=True)
+    old = await world.bind()
+    refusing = refused
+    gone = {old.ma_session_id} if crossing == "at-recovery" else set()
+
+    def answer_send(session_id):
+        if session_id in gone:
+            return not_found_response(f"no such session: {session_id}")
+        if refusing:
+            error = {"type": "invalid_request_error", "message": "refused"}
+            return httpx.Response(400, json={"type": "error", "error": error})
+        return None
+
+    world.answer_send = answer_send
+
+    async def turn(prepared):
+        async with turn_origin(
+            world.sessions,
+            tenant_id=world.room.tenant_id,
+            account_id=world.admission.account_id,
+            platform="discord",
+            parent_channel_id=GENERAL,
+            thread_id=THREAD,
+            responder_ma_agent_id=world.admission.agent.id,
+            responder_name=world.admission.agent.name,
+            role=Role.USER,
+            sender_foreign=False,
+            shared_channel=False,
+            public_thread=True,
+        ) as origin:
+            controls = render_turn_origin(
+                origin,
+                session_state=prepared.continuity.session_state(),
+                effective_is_admin=False,
+            )
+
+            async def reseed():
+                return f"{controls}\nhello"
+
+            return await run_prepared_turn(
+                world.deps,
+                prepared,
+                tenant_id=world.room.tenant_id,
+                platform="discord",
+                thread_id=THREAD,
+                external_user_id=ASKER,
+                user_message=f"{controls}\nhello",
+                request_text="hello",
+                lifecycle=RecordingLifecycle(),
+                cancel=asyncio.Event(),
+                reseed_user_message=reseed,
+                recovery_lifecycle=lambda _: RecordingLifecycle(),
+                attended=True,
+            )
+
+    if crossing == "at-bind":
+        await _set_spaces(world.room, {})
+        first = await world.bind()
+        assert first.continuity.crossed_space
+    else:
+        first = await world.bind()
+        assert first.ma_session_id == old.ma_session_id
+        await _set_spaces(world.room, {})
+    outcome = await turn(first)
+    assert (outcome.state.error is not None) is refused
+    assert outcome.recovered is (crossing == "at-recovery")
+    assert outcome.continuity.crossed_space
+    refusing = False
+    for _ in range(2):
+        again = await world.bind()
+        assert again.ma_session_id == outcome.ma_session_id
+        assert again.continuity.state == "continued"
+        assert (await turn(again)).state.error is None
+    told = [
+        '"earlier conversation"' in json.dumps(batch).replace('\\"', '"')
+        for session_id, batch in world.transport.state.sent_batches
+        if session_id == outcome.ma_session_id
+    ]
+    assert told == ([True, False] if refused else [True, False, False])
 
 
 async def test_an_existing_thread_replaces_only_for_a_changed_declaration(world):

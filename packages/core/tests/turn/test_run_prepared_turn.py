@@ -184,6 +184,7 @@ def _router(
     archived_session_ids: set[str] | None = None,
     events_by_session: dict[str, list[dict[str, object]]] | None = None,
     created_model: str = "claude-sonnet-4-6",
+    refused_session_ids: frozenset[str] = frozenset(),
 ) -> MARouter:
     """A router serving memory-store cold-provision, session-create (each
     call assigns the next `sess_N` id), events.send, events.list and
@@ -196,6 +197,8 @@ def _router(
     the signature whose event log is still readable (capability matrix
     P9.d/P9.c), which `events_by_session` supplies -- a session absent from
     that mapping 404s on `events.list`, exactly as a deleted one does.
+
+    A session in `refused_session_ids` lives, but its sends answer a plain 400.
 
     `created_model` is the model every session created through this router
     freezes; it decides whether the replacement can be sent a
@@ -247,6 +250,9 @@ def _router(
 
     def _send(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
         sid = match.group("sid")
+        if sid in refused_session_ids:
+            error = {"type": "invalid_request_error", "message": "refused"}
+            return httpx.Response(400, json={"type": "error", "error": error})
         if sid in archived:
             return httpx.Response(
                 400,

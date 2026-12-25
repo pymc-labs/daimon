@@ -10,6 +10,7 @@ from typing import Literal, cast
 
 from daimon.core._models import ThreadAgentBinding
 from daimon.core.continuity.handoff import HandoffRefusedInSetupThread
+from daimon.core.session_compat import work_may_enter
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import ThreadAgentBindingRow
 from sqlalchemy import func, or_, select, update
@@ -513,6 +514,7 @@ async def set_handoff_summary(
     account_id: uuid.UUID,
     from_name: str,
     summary: str,
+    space_binding: str | None = None,
 ) -> None:
     """Leave `summary` for `responder_ma_agent_id`'s first turn with `account_id` here.
 
@@ -534,7 +536,12 @@ async def set_handoff_summary(
         )
         .values(
             handoff_summary=json.dumps(
-                {"from": from_name, "summary": summary, "account": str(account_id)}
+                {
+                    "from": from_name,
+                    "summary": summary,
+                    "account": str(account_id),
+                    **({"space_binding": space_binding} if space_binding is not None else {}),
+                }
             )
         )
     )
@@ -550,8 +557,10 @@ async def take_handoff_summary(
     thread_id: str,
     responder_ma_agent_id: str,
     account_id: uuid.UUID,
-) -> tuple[str, str] | None:
-    """(from, summary) waiting for this responder and person here, cleared as read.
+    space_binding: str | None = None,
+    omitted: list[str] | None = None,
+) -> tuple[str, str, str | None] | None:
+    """(from, summary, recorded Space) waiting here, cleared as read.
 
     Another participant's turn in the same thread leaves it waiting. The row is
     locked first, so two first turns racing take it once between them.
@@ -582,7 +591,13 @@ async def take_handoff_summary(
         return None  # someone else's conversation: theirs to take
     row.handoff_summary = None
     await session.flush()
+    recorded = record.get("space_binding")
+    recorded_space = recorded if isinstance(recorded, str) else None
+    if not work_may_enter(recorded_space, space_binding):
+        if omitted is not None:
+            omitted.append("hand-off summary")
+        return None
     origin, summary = record.get("from"), record.get("summary")
     if not isinstance(origin, str) or not isinstance(summary, str) or not summary:
         return None
-    return origin, summary
+    return origin, summary, recorded_space
