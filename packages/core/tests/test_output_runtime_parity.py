@@ -19,12 +19,14 @@ from typing import cast
 
 import httpx
 import pytest
+from daimon.core.headless_runner import LaneFiles
 from daimon.core.output_delivery import (
     DeliverableFile,
     NoticedFiles,
     OutputDeliveryDeferred,
     SkippedFile,
     render_oversize_notice,
+    render_skip_notice,
     sweep_outputs,
 )
 from daimon.core.output_runtime import AnthropicOutputRuntime, ArtifactOutputRuntime, OutputRuntime
@@ -259,6 +261,95 @@ async def test_gemini_chat_counts_deferred_offers_and_notices_once() -> None:
     assert posted == 5
     assert len(offered) == 10
     assert [file.reason for file in skipped] == ["count"]
+
+
+async def _reply(
+    runtime: OutputRuntime, noticed: NoticedFiles | None = None, *, max_bytes: int = 1000
+) -> tuple[list[str], list[SkippedFile]]:
+    posted: list[str] = []
+    skipped: list[SkippedFile] = []
+
+    async def post(file: DeliverableFile) -> None:
+        posted.append(file.filename)
+
+    async def on_skip(file: SkippedFile) -> None:
+        skipped.append(file)
+
+    await sweep_outputs(
+        runtime,
+        post=post,
+        on_skip=on_skip,
+        sleep=_no_sleep,
+        noticed=noticed,
+        max_bytes=max_bytes,
+    )
+    return posted, skipped
+
+
+async def test_files_held_back_by_the_outputs_folder_are_not_the_next_replys_news() -> None:
+    runtime, transport = await _gemini()
+    work = {"scratch.py": b"x", "data/raw.json": b"{}"}
+    transport.snapshots["e1"] = _snapshot({"outputs/report.csv": b"ok", **work}, ("linked.csv",))
+    assert await _reply(runtime) == (["outputs/report.csv"], [])
+    posted, skipped = await _reply(runtime)
+    assert posted == [] and [file.entries for file in skipped] == [_links("linked.csv")]
+    transport.snapshots["e1"] = _snapshot(
+        {"outputs/report.csv": b"ok", **work, "analysis.csv": b"new", "scratch.py": b"changed"}
+    )
+    assert await _reply(runtime) == (["analysis.csv", "scratch.py"], [])
+
+
+async def test_only_a_file_that_can_be_sent_holds_work_files_back() -> None:
+    runtime, transport = await _gemini()
+    noticed = NoticedFiles()
+    transport.snapshots["e1"] = _snapshot(
+        {"outputs/big.csv": b"x" * 20, "one.csv": b"1"}, ("outputs/linked.csv",)
+    )
+    posted, skipped = await _reply(runtime, noticed, max_bytes=10)
+    assert posted == ["one.csv"] and [file.reason for file in skipped] == ["link", "oversize"]
+    transport.snapshots["e1"] = _snapshot(
+        {"outputs/big.csv": b"x" * 20, "one.csv": b"1", "two.csv": b"2"}, ("outputs/linked.csv",)
+    )
+    assert await _reply(runtime, noticed, max_bytes=10) == (["two.csv"], [])
+
+
+async def test_a_reply_names_all_its_links_in_one_notice() -> None:
+    runtime, transport = await _gemini()
+    names = [f"link-{n:03}" for n in range(300)]
+    transport.snapshots["e1"] = _snapshot({}, tuple(names))
+    noticed = NoticedFiles()
+    _, skipped = await _reply(runtime, noticed)
+    assert [file.entries for file in skipped] == [_links(*names)]
+    assert render_skip_notice(skipped[0]) == (
+        "`link-000`, `link-001`, `link-002` and 297 more could not be sent because they were "
+        "links. Ask me to save them as regular files."
+    )
+    assert await _reply(runtime, noticed) == ([], [])
+
+
+async def test_a_later_step_of_a_lane_gets_its_own_work_file(db_session: AsyncSession) -> None:
+    runtime, transport = await _gemini()
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    transport.snapshots["e1"] = _snapshot({"outputs/report.csv": b"ok", "scratch.py": b"x"})
+    first, _ = await stage_files(world.sm, runtime, tenant_id=world.tenant_id, step=True)
+    assert [file.filename for file in first] == ["outputs/report.csv"]
+
+    async def keep(keys: frozenset[str]) -> None:
+        del keys
+
+    lane = LaneFiles(take=keep)
+    await lane.snapshot(runtime)
+    transport.snapshots["e1"] = _snapshot(
+        {"outputs/report.csv": b"ok", "scratch.py": b"x", "analysis.csv": b"new"}
+    )
+    second, notes = await stage_files(
+        world.sm, runtime, tenant_id=world.tenant_id, step=True, earlier=lane.keys
+    )
+    assert [file.filename for file in second] == ["analysis.csv"] and notes == []
+
+
+def _links(*paths: str) -> tuple[tuple[str, str], ...]:
+    return tuple((path, "link") for path in paths)
 
 
 async def test_plain_work_file_reaches_staging_and_chat(db_session: AsyncSession) -> None:

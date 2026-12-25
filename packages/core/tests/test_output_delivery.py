@@ -50,7 +50,11 @@ NOW = datetime(2026, 8, 25, 12, 0, 0, tzinfo=UTC)
 
 def test_chat_skip_notice_names_one_link_and_the_gemini_file_cap() -> None:
     assert (
-        render_skip_notice(SkippedFile("link", "linked.csv", 0, reason="link"))
+        render_skip_notice(
+            SkippedFile(
+                "link", "linked.csv", 0, reason="link", entries=(("outputs/linked.csv", "link"),)
+            )
+        )
         == "`linked.csv` could not be sent because it was a link. Ask me to save it as a regular file."
     )
     assert render_skip_notice(SkippedFile("cap", "", 0, reason="count")) == (

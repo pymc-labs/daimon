@@ -400,6 +400,12 @@ class ProjectionSnapshot(Contract):
     taken_at: datetime
 
 
+def in_outputs_folder(filename: str) -> bool:
+    """Whether an artifact named by its workspace path sits where an agent leaves
+    the files meant for the person."""
+    return filename.startswith(("outputs/", "mnt/session/outputs/"))
+
+
 class Artifact(Contract):
     ref: ResourceRef
     filename: str

@@ -8,6 +8,7 @@ whatever provider ran the session. The Anthropic runtime keeps the Files API
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -21,7 +22,8 @@ from daimon.core.output_ports_compat import (
     read_output_record,
 )
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
-from mux.contracts.ports import Artifacts
+from mux.contracts.ports import Artifacts, DismissesArtifacts
+from mux.contracts.resources import in_outputs_folder
 from mux.errors import ProviderError, UnsupportedCapability
 from mux.profiles import chat_output_file_limit_for
 
@@ -42,6 +44,40 @@ class SessionOutput:
     size_bytes: int
     max_read_bytes: int | None = None
     """The provider's own download limit; a larger file is never read."""
+
+
+@dataclass(frozen=True)
+class NewWork:
+    """What one delivery offers, out of all the new files its session lists."""
+
+    files: tuple[SessionOutput, ...]
+    skipped: tuple[tuple[str, str], ...]
+    held_back: tuple[SessionOutput, ...] = ()
+    """Work files beside the outputs folder that this delivery leaves out."""
+
+
+def choose_new_work(
+    runtime: OutputRuntime,
+    listed: Sequence[SessionOutput],
+    skipped: Sequence[tuple[str, str]],
+    *,
+    can_send: Callable[[SessionOutput], bool],
+) -> NewWork:
+    """The outputs folder comes first where a listing covers the whole workspace.
+
+    `listed` and `skipped` hold only what earlier deliveries did not: chat and steps know
+    that in different ways, so the choice is made here and not in the listing. Only a file
+    that can be sent decides: a link or an oversize file stays in the folder on every
+    later turn, and must not hold back the files those turns make elsewhere.
+    """
+    whole = isinstance(runtime, ArtifactOutputRuntime) and runtime.lists_workspace
+    if not whole or not any(in_outputs_folder(m.filename) and can_send(m) for m in listed):
+        return NewWork(tuple(listed), tuple(skipped))
+    return NewWork(
+        tuple(m for m in listed if in_outputs_folder(m.filename)),
+        tuple(entry for entry in skipped if in_outputs_folder(entry[0])),
+        tuple(m for m in listed if not in_outputs_folder(m.filename)),
+    )
 
 
 class OutputRuntime(Protocol):
@@ -124,6 +160,7 @@ class ArtifactOutputRuntime:
         self._refs: dict[str, ResourceRef] = {}
         self.session_id = session.id
         self.chat_file_limit = chat_output_file_limit_for(session.provider)
+        self.lists_workspace = isinstance(artifacts, DismissesArtifacts)
         self._page_limit, self._max_pages = page_limit, max_pages
         self.listing_limit: int | None = None
         self.skipped_output_entries: tuple[tuple[str, str], ...] = ()
@@ -179,6 +216,22 @@ class ArtifactOutputRuntime:
             self._delete_failed(output_id, exc)
         except UnsupportedCapability as exc:
             self._delete_failed(output_id, exc)
+
+    async def dismiss_outputs(self, output_ids: Sequence[str]) -> None:
+        """Leave these files out of later listings; a failure only offers them again."""
+        if not output_ids or not isinstance(self._artifacts, DismissesArtifacts):
+            return
+        try:
+            await self._artifacts.dismiss(
+                self._scope, self._session, [self._ref(id_) for id_ in output_ids]
+            )
+        except Exception as exc:
+            _log.warning(
+                "output_delivery.dismiss_failed",
+                session_id=self.session_id,
+                count=len(output_ids),
+                error=str(exc)[:300],
+            )
 
     def _ref(self, output_id: str) -> ResourceRef:
         return self._refs[output_id]

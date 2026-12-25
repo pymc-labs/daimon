@@ -19,7 +19,6 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
-from daimon.core.media.filenames import sanitize_title
 from daimon.core.output_delivery import (
     MAX_BYTES_CEILING,
     DeliverableFile,
@@ -28,12 +27,17 @@ from daimon.core.output_delivery import (
     file_label,
     poll_output_files,
     render_oversize_notice,
+    skipped_entries_notice,
 )
-from daimon.core.output_runtime import ArtifactOutputRuntime, OutputRuntime
+from daimon.core.output_runtime import (
+    ArtifactOutputRuntime,
+    OutputRuntime,
+    SessionOutput,
+    choose_new_work,
+)
 from daimon.core.stores.file_uploads import (
     MAX_UPLOAD_BYTES,
     ROUTINE_OUTPUT_TITLE,
-    UploadTooLargeError,
     delete_uploads,
     get_upload,
     is_staged_output,
@@ -57,24 +61,6 @@ ROUTINE_FILES_FAILED = "I couldn't check whether this run made files."
 STEP_FILES_UNREADABLE = "This step's files could not be read, so it went without them."
 ROUTINE_FILES_UNREADABLE = "Generated files could not be attached."
 STEP_FILE_COLLECTION_FAILURES = frozenset({STEP_FILES_FAILED, STEP_FILES_UNREADABLE})
-
-
-def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
-    """Name up to three workspace entries that could not be sent."""
-    names = [sanitize_title(path.rsplit("/", 1)[-1]) for path, _ in entries[:3]]
-    shown = ", ".join(f"`{name}`" for name in names)
-    extra = f" and {len(entries) - 3} more" if len(entries) > 3 else ""
-    if len(entries) == 1:
-        reason = "a link" if entries[0][1] == "link" else "not a plain file"
-        return (
-            f"{shown} could not be sent because it was {reason}. "
-            "Ask me to save it as a regular file."
-        )
-    reason = "links" if all(kind == "link" for _, kind in entries) else "not plain files"
-    return (
-        f"{shown}{extra} could not be sent because they were {reason}. "
-        "Ask me to save them as regular files."
-    )
 
 
 def too_large_to_keep(filename: str, size_bytes: int) -> str:
@@ -210,6 +196,10 @@ def skipped_entry_key(path: str, kind: str) -> str:
     return file_key(f"skipped:{kind}:{path}")
 
 
+def _keep_limit(meta: SessionOutput) -> int:
+    return min(MAX_UPLOAD_BYTES, meta.max_read_bytes or MAX_UPLOAD_BYTES)
+
+
 async def stage_files(
     sessions: async_sessionmaker[AsyncSession],
     outputs: OutputRuntime | None,
@@ -234,19 +224,25 @@ async def stage_files(
         return files, notices
     try:
         listed = [m for m in await outputs.list_outputs() if file_key(m.id) not in earlier]
+        work = choose_new_work(
+            outputs,
+            listed,
+            [
+                (path, kind)
+                for path, kind in outputs.skipped_output_entries
+                if skipped_entry_key(path, kind) not in earlier
+            ],
+            can_send=lambda meta: 0 < meta.size_bytes <= _keep_limit(meta),
+        )
+        listed = work.files
         if isinstance(outputs, ArtifactOutputRuntime) and outputs.listing_limit is not None:
             notices.append(listing_limit_note(outputs.listing_limit))
-        skipped = [
-            (path, kind)
-            for path, kind in outputs.skipped_output_entries
-            if skipped_entry_key(path, kind) not in earlier
-        ]
-        if skipped:
-            notices.append(skipped_entries_notice(skipped))
+        if work.skipped:
+            notices.append(skipped_entries_notice(work.skipped))
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send
         return files, notices
     except Exception as error:
-        listed = []
+        listed = ()
         log.exception(
             "routine.files_staging_failed",
             session_id=outputs.session_id,
@@ -258,7 +254,7 @@ async def stage_files(
         for meta in listed:
             if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes == 0:
                 continue
-            limit = min(MAX_UPLOAD_BYTES, meta.max_read_bytes or MAX_UPLOAD_BYTES)
+            limit = _keep_limit(meta)
             if meta.size_bytes > limit:
                 skipped = SkippedFile(
                     file_id=meta.id, filename=meta.filename, size_bytes=meta.size_bytes
@@ -300,12 +296,13 @@ async def stage_files(
                     staged=True,
                 )
             )
-    except (MuxError, UploadTooLargeError) as error:
+    except Exception as error:
         # File collection must not discard a routine's completed reply.
         log.exception(
             "routine.files_staging_failed",
             session_id=outputs.session_id,
-            causes=backend_refusal_causes(error),
+            causes=backend_refusal_causes(error) if isinstance(error, MuxError) else (),
+            error_type=type(error).__name__,
         )
         notices.append(STEP_FILES_UNREADABLE if step else ROUTINE_FILES_UNREADABLE)
     if more:

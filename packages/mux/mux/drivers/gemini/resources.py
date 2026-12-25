@@ -6,12 +6,18 @@ import hashlib
 import io
 import tarfile
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Sequence
 from uuid import uuid4
 
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope, SkillRef
 from mux.contracts.receipts import DeletionReceipt
-from mux.contracts.resources import Artifact, Skill, SkillUpload, SkillVersion
+from mux.contracts.resources import (
+    Artifact,
+    Skill,
+    SkillUpload,
+    SkillVersion,
+    in_outputs_folder,
+)
 from mux.drivers.gemini.bundles import (
     SKILL_SOURCE,
     fits_inline,
@@ -49,38 +55,29 @@ _NON_OUTPUT_FOLDERS = frozenset(
 )
 
 
-def _output_path(path: str) -> bool:
-    return path.startswith(("outputs/", "mnt/session/outputs/"))
+def _tool_roots(paths: Iterable[str]) -> set[str]:
+    """Cloned repositories and Python environments, by the entry that marks each. The
+    workspace root itself is never one."""
+    roots: set[str] = set()
+    for path in paths:
+        parts = path.split("/")
+        if ".git" in parts:
+            roots.add("/".join(parts[: parts.index(".git")]))
+        elif parts[-1] == "pyvenv.cfg":
+            roots.add("/".join(parts[:-1]))
+    return roots - {""}
 
 
-def _fallback_path(path: str, repo_roots: set[str]) -> bool:
-    folders = path.split("/")[:-1]
-    return not (
-        any(part.startswith(".") or part in _NON_OUTPUT_FOLDERS for part in folders)
-        or any(path.startswith(root + "/") for root in repo_roots)
-    )
-
-
-def _workspace_path(path: str, repo_roots: set[str]) -> bool:
-    """Outputs paths keep their contents but for caches and git's own files; fallback
+def _workspace_path(path: str, roots: set[str]) -> bool:
+    """Outputs paths keep their contents but for caches and git's own files; other
     paths exclude workspace clutter too."""
-    if not {"__pycache__", ".git"}.isdisjoint(path.split("/")[:-1]):
+    parts = path.split("/")
+    if not {"__pycache__", ".git"}.isdisjoint(parts):
         return False
-    return _output_path(path) or _fallback_path(path, repo_roots)
-
-
-def _workspace_outputs(
-    files: dict[str, tuple[str, bytes]],
-    skipped: tuple[tuple[str, str], ...],
-) -> tuple[dict[str, tuple[str, bytes]], tuple[tuple[str, str], ...]]:
-    """Select after delivered files are removed, before any artifact row is stored.
-
-    Only a file decides: a link stays in `outputs/` on every later turn, and must not
-    hold back the files those turns make elsewhere."""
-    if any(_output_path(path) for path in files):
-        files = {path: value for path, value in files.items() if _output_path(path)}
-        skipped = tuple((path, kind) for path, kind in skipped if _output_path(path))
-    return files, skipped
+    return in_outputs_folder(path) or not (
+        any(part.startswith(".") or part in _NON_OUTPUT_FOLDERS for part in parts[:-1])
+        or any(path.startswith(root + "/") for root in roots)
+    )
 
 
 def parse_snapshot(
@@ -426,12 +423,7 @@ class GeminiArtifacts(Base):
             ids: list[str] = []
             async with self._storage.read(session_keys(session.id)) as records:
                 request = self._record(records, scope, session).request
-            repo_roots = {
-                root_path
-                for path in (*files, *(path for path, _ in skipped))
-                if ".git" in (parts := path.split("/"))
-                if (root_path := "/".join(parts[: parts.index(".git")]))
-            }
+            roots = _tool_roots((*files, *(path for path, _ in skipped)))
             # Not the turn: an unchanged file keeps its id on every later turn.
             candidates = {
                 path: (
@@ -446,7 +438,7 @@ class GeminiArtifacts(Base):
                     data,
                 )
                 for path, data in files.items()
-                if _workspace_path(path, repo_roots)
+                if _workspace_path(path, roots)
             }
             keys = Keys(
                 lock=(session_key(session.id),),
@@ -473,11 +465,10 @@ class GeminiArtifacts(Base):
                 skipped = tuple(
                     (path, kind)
                     for path, kind in skipped
-                    if _workspace_path(path, repo_roots)
+                    if _workspace_path(path, roots)
                     and path not in current.placed
                     and not mounted.covers_skipped(path)
                 )
-                candidates, skipped = _workspace_outputs(candidates, skipped)
                 for path, (id_, data) in sorted(candidates.items(), reverse=order == "desc"):
                     sha = hashlib.sha256(data).hexdigest()
                     artifact = Artifact(
@@ -559,6 +550,16 @@ class GeminiArtifacts(Base):
                 raise ProviderError("conflict", retryable=False, native_code="artifact_changed")
         for start in range(0, len(body), 65536):
             yield body[start : start + 65536]
+
+    async def dismiss(
+        self, scope: Scope, session: ResourceRef, refs: Sequence[ResourceRef]
+    ) -> None:
+        """Leave these workspace files out of later listings, all in one write."""
+        for ref in refs:
+            self._check(scope, ref, "artifact")
+        async with self._storage.transaction(Keys(lock=(session_key(session.id),))) as records:
+            self._record(records, scope, session)
+            records.delivered_artifacts.update({ref.id: session.id for ref in refs})
 
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
         self._check(scope, ref, "artifact")

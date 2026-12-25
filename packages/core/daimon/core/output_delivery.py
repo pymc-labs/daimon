@@ -52,6 +52,7 @@ from daimon.core.output_runtime import (
     ArtifactOutputRuntime,
     OutputRuntime,
     SessionOutput,
+    choose_new_work,
 )
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -104,7 +105,9 @@ class SkippedFile:
     mime_type: str = "application/octet-stream"
     max_bytes: int | None = None
     """The limit that skipped it, when lower than the caller's own."""
-    reason: Literal["oversize", "link", "other", "count", "listing_limit"] = "oversize"
+    reason: Literal["oversize", "link", "count", "listing_limit"] = "oversize"
+    entries: tuple[tuple[str, str], ...] = ()
+    """For `link`: every workspace path this reply could not send, each with its kind."""
 
 
 class OutputPostingUnavailable(DaimonError):
@@ -171,10 +174,24 @@ def render_skip_notice(
             f"{prefix}I could check only the first {skipped.size_bytes:,} files; "
             "ask me to check the rest."
         )
-    noun = "a link" if skipped.reason == "link" else "not a plain file"
+    return prefix + skipped_entries_notice(skipped.entries)
+
+
+def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
+    """Name up to three workspace entries that could not be sent."""
+    names = [sanitize_title(path.rsplit("/", 1)[-1]) for path, _ in entries[:3]]
+    shown = ", ".join(f"`{name}`" for name in names)
+    extra = f" and {len(entries) - 3} more" if len(entries) > 3 else ""
+    if len(entries) == 1:
+        reason = "a link" if entries[0][1] == "link" else "not a plain file"
+        return (
+            f"{shown} could not be sent because it was {reason}. "
+            "Ask me to save it as a regular file."
+        )
+    reason = "links" if all(kind == "link" for _, kind in entries) else "not plain files"
     return (
-        f"{prefix}`{sanitize_title(skipped.filename)}` could not be sent because it was "
-        f"{noun}. Ask me to save it as a regular file."
+        f"{shown}{extra} could not be sent because they were {reason}. "
+        "Ask me to save them as regular files."
     )
 
 
@@ -365,7 +382,18 @@ async def sweep_outputs(
     larger one, which no destination could take, is still kept.
     """
     session_id = runtime.session_id
-    listed = await _poll_outputs(runtime, sleep=sleep, quiet_s=quiet_s)
+
+    def limit_of(meta: SessionOutput) -> int:
+        # The provider's own download limit applies too: a larger file only fails to read.
+        return max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
+
+    work = choose_new_work(
+        runtime,
+        await _poll_outputs(runtime, sleep=sleep, quiet_s=quiet_s),
+        runtime.skipped_output_entries,
+        can_send=lambda meta: 0 < meta.size_bytes <= limit_of(meta),
+    )
+    listed = list(work.files)
     if order is not None:
         listed = [listed[index] for index in order([meta.filename for meta in listed])]
 
@@ -397,17 +425,25 @@ async def sweep_outputs(
                 if noticed is not None:
                     noticed.add(limit_id)
 
-    for path, kind in runtime.skipped_output_entries:
-        skip_id = "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest()
-        if on_skip is None or (noticed is not None and skip_id in noticed):
-            continue
+    entry_ids = {
+        "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest(): (
+            path,
+            kind,
+        )
+        for path, kind in work.skipped
+    }
+    if noticed is not None:
+        entry_ids = {id_: entry for id_, entry in entry_ids.items() if id_ not in noticed}
+    if entry_ids and on_skip is not None:
+        entries = tuple(entry_ids.values())
         try:
             await on_skip(
                 SkippedFile(
-                    file_id=skip_id,
-                    filename=path.rsplit("/", 1)[-1],
+                    file_id=next(iter(entry_ids)),
+                    filename=entries[0][0].rsplit("/", 1)[-1],
                     size_bytes=0,
-                    reason="link" if kind == "link" else "other",
+                    reason="link",
+                    entries=entries,
                 )
             )
         except OutputPostingUnavailable:
@@ -418,7 +454,8 @@ async def sweep_outputs(
             )
         else:
             if noticed is not None:
-                noticed.add(skip_id)
+                for skip_id in entry_ids:
+                    noticed.add(skip_id)
 
     posted = 0
     allowance_used = 0
@@ -442,8 +479,7 @@ async def sweep_outputs(
             await runtime.delete_output(meta.id)
             continue
 
-        # The provider's own download limit applies too: a larger file only fails to read.
-        limit = max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
+        limit = limit_of(meta)
         try:
             if chat_limit is not None and allowance_used >= chat_limit:
                 if on_skip is not None and not count_noticed:
@@ -552,4 +588,8 @@ async def sweep_outputs(
             size_bytes=meta.size_bytes,
         )
 
+    if allowance_used and isinstance(runtime, ArtifactOutputRuntime):
+        # The person got the outputs folder: this turn's other work files are not
+        # the next reply's news.
+        await runtime.dismiss_outputs([meta.id for meta in work.held_back])
     return posted
