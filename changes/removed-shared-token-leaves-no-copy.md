@@ -5,4 +5,5 @@
   whether you should cancel the token at the service it came from. Disconnecting
   a server in chat now says the same instead of failing. People's own sign-ins
   stay. Servers that Daimon signs in to itself no longer take a token, in the web
-  app or in chat.
+  app or in chat. A session opened with `daimon sessions create` now gets the
+  agent's shared tokens, and `daimon run` brings them up to date.

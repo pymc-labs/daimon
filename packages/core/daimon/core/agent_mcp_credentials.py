@@ -530,7 +530,8 @@ async def sync_session_vault(
     hold: TurnHold | None = None,
 ) -> None:
     """`sync_agent_mcp_credentials` for a session run outside a chat: a workflow step that
-    continues one, or an operator's new one. No call when there is nothing it could do.
+    continues one, or an operator's (`daimon sessions create`, `daimon run`). No call when
+    there is nothing it could do.
     """
     if (
         mcp is None
