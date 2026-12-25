@@ -120,8 +120,7 @@ async def _connection(
 
 
 MIXED_ALPHABETS: Final = (
-    "A name cannot mix alphabets, as it could pass for another server's. "
-    "Use one alphabet, or ask an admin."
+    "A name cannot mix alphabets, as it could pass for another server's. Use one alphabet."
 )
 
 

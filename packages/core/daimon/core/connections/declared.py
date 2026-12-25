@@ -138,19 +138,15 @@ def _plain(name: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKD", name).casefold())
 
 
-_JAPANESE: Final = frozenset({"HIRAGANA", "KATAKANA", "CJK"})
+#: Alphabets with letters that look the same, by the first word of a letter's Unicode name.
+_ALIKE: Final = frozenset({"LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
 
 
 def mixes_alphabets(name: str) -> bool:
-    """Whether the letters of a name come from more than one alphabet, as in a Latin name with
-    one Cyrillic letter, which reads like another server's name and is not equal to it. Kana
-    and Han count as one, as Japanese uses both."""
-    kinds = {
-        "CJK" if (kind := unicodedata.name(c, "?").split()[0].split("-")[0]) in _JAPANESE else kind
-        for c in unicodedata.normalize("NFKC", name)
-        if c.isalpha()
-    }
-    return len(kinds) > 1
+    """Whether a name mixes alphabets whose letters look the same, as in a Latin name with one
+    Cyrillic letter, which reads like another server's name and is not equal to it."""
+    kinds = {unicodedata.name(c, "?").split()[0] for c in unicodedata.normalize("NFKC", name)}
+    return len(kinds & _ALIKE) > 1
 
 
 def looks_declared(

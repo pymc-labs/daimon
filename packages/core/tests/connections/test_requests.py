@@ -472,6 +472,7 @@ async def test_a_name_that_mixes_alphabets_is_refused(world: World) -> None:
         "Caf\u00e9 2",
         "\u0417\u0430\u043f\u0438\u0441\u0438",
         "\u6771\u4eac\u30c9\u30c3\u30af",
+        "Records \u65e5\u672c",
     ):
         added = await requests.add(world.deps, world.admin, name=name, url=URL, sign_in="none")
         assert isinstance(added, Done), name

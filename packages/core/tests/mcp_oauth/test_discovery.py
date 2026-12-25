@@ -199,10 +199,22 @@ async def test_discover_takes_metadata_that_names_the_issuer_it_was_read_for(iss
     assert found.authorization_server_url == issuer
 
 
+async def test_discover_takes_metadata_that_only_adds_a_slash_to_its_issuer() -> None:
+    """Servers that write their addresses as URL objects say `https://host/` for `https://host`,
+    and a sign-in answer names the issuer as the document does."""
+    server = ConnectionServer(
+        wants="person", issuer="https://auth.example.com", says="https://auth.example.com/"
+    )
+    found = await discover_authorization_server(
+        _client(httpx.MockTransport(server)), mcp_server_url=URL
+    )
+    assert found.authorization_server.issuer == "https://auth.example.com/"
+
+
 @pytest.mark.parametrize(
     "says",
-    ["https://honest.example.org", "https://auth.example.com/", "https://auth.example.com/other"],
-    ids=["another-provider", "slash-added", "another-path"],
+    ["https://honest.example.org", "https://auth.example.com/other"],
+    ids=["another-provider", "another-path"],
 )
 async def test_discover_refuses_metadata_that_names_another_issuer(says: str) -> None:
     """RFC 8414 section 3.3: the document must not be used, so a server cannot lend its
