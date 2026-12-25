@@ -163,13 +163,14 @@ async def admitted_page_publish(
     from daimon.core.stores.access_policy import load_access_policy
 
     grant = admission.grant
+    if grant is not None:
+        refusal = person_refusal(grant.human_invocation, helper=grant.asked_by is not None)
+        if refusal is not None:
+            # The tool would refuse it after the press, so nobody is asked.
+            return PagePublishDecision(False, "page", "", False, refusal)
     slug = call.input.get("slug")
     if grant is None or not isinstance(slug, str):
         return PagePublishDecision(True, "page", "Anyone with the link", True)
-    refusal = person_refusal(grant.human_invocation, helper=grant.asked_by is not None)
-    if refusal is not None:
-        # The tool would refuse it after the press, so nobody is asked.
-        return PagePublishDecision(False, "page", "", False, refusal)
     access, title = call.input.get("access"), call.input.get("title")
     async with factory() as db:
         return await page_publish_decision(

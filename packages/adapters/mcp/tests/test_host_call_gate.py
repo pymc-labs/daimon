@@ -18,7 +18,7 @@ import jwt as pyjwt
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.confirmed_call import PERSON_CALL_TOOLS, host_confirmed_call
 from daimon.adapters.mcp.middleware.host_call_gate import (
     MISMATCH_TEXT,
     REACH_PLAN_TEXT,
@@ -953,7 +953,7 @@ async def test_an_independent_page_tool_rule_keeps_its_card_for_a_team_page(rig:
     assert (await _card(rig)).tool_name == "artifact_publish"
 
 
-async def _web_turn(rig: Rig, account_id: uuid.UUID, person_id: uuid.UUID) -> Turn:
+async def _web_turn(rig: Rig, account_id: uuid.UUID, person_id: uuid.UUID, **started: Any) -> Turn:
     """A live web chat turn of the account."""
     return await _turn(
         rig.sessions,
@@ -962,6 +962,7 @@ async def _web_turn(rig: Rig, account_id: uuid.UUID, person_id: uuid.UUID) -> Tu
         platform="web",
         channel_id=place_of(person_id),
         thread_id=f"web:{person_id}",
+        **started,
     )
 
 
@@ -1006,8 +1007,7 @@ async def _wake(rig: Rig) -> str:
         platform=card.platform,
         channel_id=card.channel_id,
         thread_id=card.thread_id,
-        # The chat apps admit the wake under its own reason, the web as its chat.
-        started_by="chat" if card.platform == "web" else "confirmed_call",
+        started_by="confirmed_call",
     )
     runner = _runner(
         rig,
@@ -1073,12 +1073,13 @@ async def _guest(rig: Rig) -> uuid.UUID:
     return account.id
 
 
-async def _on(rig: Rig, platform: str) -> Rig:
-    """The same person asking the same agent on another platform."""
+async def _on(rig: Rig, platform: str, **started: Any) -> Rig:
+    """The same person's turn with the same agent on `platform`, `started` as `_turn` takes it."""
     if platform == "discord":
-        return rig
+        turn = await _turn(rig.sessions, rig.tenant_id, rig.account_id, **started)
+        return replace(rig, turn=turn)
     if platform == "web":
-        return replace(rig, turn=await _web_turn(rig, rig.account_id, uuid.uuid4()))
+        return replace(rig, turn=await _web_turn(rig, rig.account_id, uuid.uuid4(), **started))
     async with rig.sessions.begin() as session:
         tenant, account = await _workspace(session, platform)
     return replace(
@@ -1087,7 +1088,7 @@ async def _on(rig: Rig, platform: str) -> Rig:
         tenant_id=tenant.id,
         account_id=account.id,
         agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_MA_AGENT),
-        turn=await _turn(rig.sessions, tenant.id, account.id, platform=platform),
+        turn=await _turn(rig.sessions, tenant.id, account.id, platform=platform, **started),
     )
 
 
@@ -1143,35 +1144,37 @@ _PERSON_CALLS: dict[str, dict[str, Any]] = {
 _RULES_ON = ToolSafetyPolicy(enabled=True, agent_rules=True)
 
 
+def test_every_tool_that_runs_only_for_a_person_is_a_case_here() -> None:
+    """The gate's list and the cases below name the same tools."""
+    assert set(_PERSON_CALLS) == PERSON_CALL_TOOLS
+
+
 @pytest.mark.parametrize(
-    ("started_by", "attended", "helper"),
+    ("platform", "started_by", "attended", "helper"),
     [
-        ("page", True, False),
-        ("timer", True, False),
-        ("confirmed_call", True, False),
-        ("chat", True, True),
-        ("watch_fired", False, False),
-        ("routine", False, False),
+        ("web", "page", True, False),
+        ("discord", "timer", True, False),
+        ("discord", "confirmed_call", True, False),
+        ("slack", "confirmed_call", True, False),
+        ("teams", "confirmed_call", True, False),
+        ("web", "confirmed_call", True, False),
+        ("web", "private_input_applied", True, False),
+        ("discord", "chat", True, True),
+        ("discord", "watch_fired", False, False),
+        ("discord", "routine", False, False),
     ],
-    ids=["page_ask", "timer", "after_a_press", "helper", "watch", "routine"],
 )
 @pytest.mark.parametrize("tool", _PERSON_CALLS)
 async def test_a_turn_no_person_started_posts_no_card(
-    rig: Rig, tool: str, started_by: str, attended: bool, helper: bool
+    rig: Rig, tool: str, platform: str, started_by: str, attended: bool, helper: bool
 ) -> None:
     """A press could only fail there, or let that turn act as the person: nobody is asked."""
+    asking = rig.turn.id if helper else None
+    rig = await _on(rig, platform, started_by=started_by, attended=attended, helper_of=asking)
     rig.extra = tuple(name for name in _PERSON_CALLS if not name.startswith("artifact_"))
     await _tie_agent(rig)
     await _put_page(rig)
     await _set_rule(rig, tool, "ask", None)
-    rig.turn = await _turn(
-        rig.sessions,
-        rig.tenant_id,
-        rig.account_id,
-        started_by=started_by,
-        attended=attended,
-        helper_of=rig.turn.id if helper else None,
-    )
     _attach(rig, safety=_RULES_ON, host_call_gate="on")
     args = {"origin_context_id": str(rig.turn.id), **_PERSON_CALLS[tool]}
 
@@ -1183,6 +1186,21 @@ async def test_a_turn_no_person_started_posts_no_card(
         assert why in str(refused.value)
     assert await _cards(rig) == [] and rig.posted == [], "nobody is asked"
     assert rig.ran == [] and await _saved(rig) == ("workspace", 1), "and nothing changed"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams", "web"])
+async def test_the_turn_a_press_wakes_publishes_nothing_more(rig: Rig, platform: str) -> None:
+    """Not even a team page, which asks for no card: only the approved call is the person's."""
+    rig = await _on(rig, platform, started_by="confirmed_call")
+    await _tie_agent(rig)
+    await _put_page(rig)
+    _attach(rig, host_call_gate="on")
+    more = _publish(rig, "workspace", upload=await _upload(rig, rig.identity()))
+
+    with pytest.raises(ToolError, match="Only a person in this conversation"):
+        await _call(rig, rig.identity(), "artifact_publish", more)
+
+    assert await _saved(rig) == ("workspace", 1) and await _cards(rig) == []
 
 
 @pytest.mark.parametrize("tool", ["artifact_source", "artifact_delete", "artifact_transfer"])

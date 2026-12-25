@@ -35,6 +35,7 @@ from daimon.core.artifact_pages.model import page_url
 from daimon.core.authz import Surface
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings, WebSettings
+from daimon.core.continuity.continuation import reason_attended
 from daimon.core.direct_messages import bounded_turns
 from daimon.core.errors import UserFacingError
 from daimon.core.handoff_context import TranscriptTurn, render_previous_session
@@ -51,6 +52,7 @@ from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import file_uploads
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import (
+    ContinuationReason,
     Role,
     TaskContinuationRow,
     WebCard,
@@ -169,13 +171,15 @@ class WebTurns:
         thread: WebThreadRow,
         message: WebMessageRow,
         selected_node: str | None = None,
+        wake: ContinuationReason | None = None,
     ) -> TurnStream:
         """Run a turn answering `message`; its stream at once, before it is admitted.
 
         `selected_node` is the workflow node the person had selected, for a workflow's
-        Ask Daimon chat."""
+        Ask Daimon chat. `wake` is why the chat apps would queue this turn: `message` is then
+        the agent's cue, no message of the person's own."""
         stream = self.streams.open(thread.id, message.id)
-        self.spawn(self._run(person, principal, thread, message, stream, selected_node))
+        self.spawn(self._run(person, principal, thread, message, stream, selected_node, wake))
         return stream
 
     async def run_watch(
@@ -211,7 +215,7 @@ class WebTurns:
             raise SessionBusyError(
                 pending_reasons=(row.reason,), retry_after=datetime.now(UTC) + timedelta(seconds=30)
             ) from None
-        await self._run(person, principal, thread, cue, stream, watch=row)
+        await self._run(person, principal, thread, cue, stream, wake=row.reason, watch=row)
 
     async def stop(self, thread_id: uuid.UUID, clicker: str) -> bool:
         """Stop the running turn; a card it waits on is answered Deny so it can end."""
@@ -243,6 +247,7 @@ class WebTurns:
         message: WebMessageRow,
         stream: TurnStream,
         selected_node: str | None = None,
+        wake: ContinuationReason | None = None,
         watch: TaskContinuationRow | None = None,
     ) -> None:
         turn_id, key, place = uuid.uuid4(), thread_key(thread.id), place_of(thread.person_id)
@@ -353,6 +358,7 @@ class WebTurns:
                             lifecycle,
                             cancel,
                             selected_node,
+                            wake,
                             watch,
                         )
                 finally:
@@ -398,6 +404,7 @@ class WebTurns:
         lifecycle: WebTurnLifecycle,
         cancel: asyncio.Event,
         selected_node: str | None,
+        wake: ContinuationReason | None,
         watch: TaskContinuationRow | None,
     ) -> None:
         deps, key, tenant_id = self.deps, thread_key(thread.id), thread.tenant_id
@@ -422,12 +429,8 @@ class WebTurns:
                 principal_platform=principal.platform,
                 spend_person=principal.spend_person,
                 # A page's ask is no person's own message: person-only tools refuse it.
-                origin=watch.reason
-                if watch is not None
-                else "chat"
-                if thread.artifact_id is None
-                else PAGE_ASK_ORIGIN,
-                attended=None if watch is None else False,
+                origin=wake or ("chat" if thread.artifact_id is None else PAGE_ASK_ORIGIN),
+                attended=None if wake is None else reason_attended(wake),
             )
         except (
             MissingTurnConfigError,
@@ -487,6 +490,7 @@ class WebTurns:
                     cancel,
                     markers,
                     selected_node,
+                    wake,
                     watch,
                 )
         finally:
@@ -505,7 +509,8 @@ class WebTurns:
         cancel: asyncio.Event,
         markers: set[uuid.UUID],
         selected_node: str | None,
-        watch: TaskContinuationRow | None = None,
+        wake: ContinuationReason | None,
+        watch: TaskContinuationRow | None,
     ) -> None:
         deps, key, tenant_id = self.deps, thread_key(thread.id), thread.tenant_id
         place = place_of(thread.person_id)
@@ -551,6 +556,9 @@ class WebTurns:
             link=self._link_for(tenant_id),
         )
         config = admission.config
+        # A page's text or a wake's cue settles none of the person's pending previews or
+        # grants, briefs none of the agent's MCP servers and is not kept as their question.
+        own_words = None if message.blocks.from_page or wake else message.content
         async with turn_origin(
             self.sessionmaker,
             tenant_id=tenant_id,
@@ -566,9 +574,8 @@ class WebTurns:
             is_setup=config.thread_binding_kind == "setup",
             sender_foreign=admission.hold is not None and admission.hold.client,
             shared_channel=admission.shared_channel,
-            attended=watch is None,
-            # Page text never settles the person's pending previews or grants, nor does a watch.
-            message_text=None if message.blocks.from_page or watch else message.content,
+            attended=wake is None or reason_attended(wake),
+            message_text=own_words,
             platform_channel_id=key,
             platform_message_id=str(message.id),
         ) as origin:
@@ -613,12 +620,11 @@ class WebTurns:
                     if prepared.reused or prepared.continuity.has_previous_session
                     else await reseed()
                 ),
-                # Page text never briefs the agent's MCP servers or counts as the person's question.
-                request_text=None if message.blocks.from_page or watch else message.content,
+                request_text=own_words,
                 # A watch's turn reads and reports, unattended (`watch_turn`).
                 watch_row=watch,
                 continues=watch,
-                attended=None if watch is None else False,
+                attended=None if wake is None else reason_attended(wake),
                 request_ref=str(message.id),
                 lifecycle=lifecycle,
                 cancel=cancel,

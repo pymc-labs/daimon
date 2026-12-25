@@ -709,8 +709,11 @@ async def test_a_web_turns_page_card_knows_its_person_and_the_people_they_name(
         ({"asked_by": "agent_asking"}, "You are helping another agent"),
     ):
         nobody = replace(admission, grant=replace(grant, **changed))
-        refused = await admitted_page_publish(db_session_factory, nobody, call)
-        assert refused.refusal is not None and refused.refusal.startswith(why), "no card is shown"
+        # A page the call names badly is refused the same way, not put on a card.
+        for slug in ({"slug": "votes"}, {}, {"slug": 7}):
+            named = call.model_copy(update={"input": slug})
+            refused = await admitted_page_publish(db_session_factory, nobody, named)
+            assert refused.refusal is not None and refused.refusal.startswith(why), named
 
 
 async def test_stop_saves_the_reply_as_stopped(
