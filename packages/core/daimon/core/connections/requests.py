@@ -19,7 +19,12 @@ import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import inbox
-from daimon.core.connections.access import agent_share_refusal, list_shares, set_space_entry
+from daimon.core.connections.access import (
+    agent_share_refusal,
+    list_shares,
+    set_space_entry,
+    shares_of,
+)
 from daimon.core.connections.declared import looks_declared, mixes_alphabets, within
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -280,13 +285,6 @@ async def _first_share_effects(
     return approved
 
 
-async def _has_approved_share(session: AsyncSession, conn: ConnectionRow) -> bool:
-    return any(
-        s.state == "approved" and s.connection_id == conn.id
-        for s in await list_shares(session, tenant_id=conn.tenant_id)
-    )
-
-
 async def _audience_problem(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -365,6 +363,33 @@ async def share(
         )
 
 
+async def _approve_pending(
+    session: AsyncSession,
+    row: ShareRow,
+    *,
+    connection_id: uuid.UUID | None,
+    by: uuid.UUID,
+    now: datetime,
+) -> ShareRow:
+    """Approve a share an admin just made, closing its open ask; any other row is as it was."""
+    if row.state != "pending":
+        return row
+    row = (
+        await store.approve_share(session, tenant_id=row.tenant_id, share_id=row.id, by=by, now=now)
+        or row
+    )
+    await queue.approve_open(
+        session,
+        tenant_id=row.tenant_id,
+        kind="share",
+        connection_id=connection_id,
+        share_id=row.id,
+        by=by,
+        now=now,
+    )
+    return row
+
+
 async def share_in(
     session: AsyncSession,
     actor: Actor,
@@ -432,22 +457,7 @@ async def share_in(
             share_id=row.id,
             payload=payload,
         )
-    if row.state == "pending":
-        row = (
-            await store.approve_share(
-                session, tenant_id=conn.tenant_id, share_id=row.id, by=me, now=now
-            )
-            or row
-        )
-        await queue.approve_open(
-            session,
-            tenant_id=conn.tenant_id,
-            kind="share",
-            connection_id=conn.id,
-            share_id=row.id,
-            by=me,
-            now=now,
-        )
+    row = await _approve_pending(session, row, connection_id=conn.id, by=me, now=now)
     approved = (
         await _first_share_effects(session, conn, named=named, skills=None, by=me, now=now)
         if first
@@ -538,10 +548,7 @@ async def set_outside(
             return Refused(GONE)
         if conn.kept_to_spaces:
             return Refused(SPACES_ONLY)
-        team_wide = any(
-            s.audience == "everyone" and s.state == "approved" and s.connection_id == conn.id
-            for s in await store.list_shares(session, tenant_id=conn.tenant_id)
-        )
+        team_wide = any(s.audience == "everyone" for s in await shares_of(session, conn))
         changed = actor.admin and (team_wide or not outside)
         if changed:
             await store.set_outside(
@@ -700,9 +707,7 @@ async def _set_paused(
             return Refused(GONE)
         if not manages(actor, conn):
             return Refused(NOT_YOURS)
-        if not paused and not may_resume(
-            actor, conn, shared=await _has_approved_share(session, conn)
-        ):
+        if not paused and not may_resume(actor, conn, shared=bool(await shares_of(session, conn))):
             return Refused(
                 "This connection is shared, so only an admin can resume it. Ask an admin."
             )
@@ -770,22 +775,8 @@ async def share_agent(
             decided_by=me if actor.admin else None,
             now=deps.clock(),
         )
-        if actor.admin and row.state == "pending":
-            row = (
-                await store.approve_share(
-                    session, tenant_id=row.tenant_id, share_id=row.id, by=me, now=deps.clock()
-                )
-                or row
-            )
-            await queue.approve_open(
-                session,
-                tenant_id=row.tenant_id,
-                kind="share",
-                connection_id=None,
-                share_id=row.id,
-                by=me,
-                now=deps.clock(),
-            )
+        if actor.admin:
+            row = await _approve_pending(session, row, connection_id=None, by=me, now=deps.clock())
         if row.state == "approved":
             return Done("Shared.", share=row)
         return await _ask(

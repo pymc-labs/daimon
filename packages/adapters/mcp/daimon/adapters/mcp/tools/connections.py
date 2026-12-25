@@ -22,6 +22,7 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.adapters.mcp.tools._live_asker import Asking, live_asker
 from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools.agents import require_agent_setup_change
+from daimon.adapters.mcp.tools.connection_use import NOT_SET_UP
 from daimon.adapters.mcp.tools.setup_target import (
     get_chat_origin,
     origin_channel_id,
@@ -62,6 +63,7 @@ from daimon.core.connections.people import (
     PEOPLE,
     SPACE_MEMBERS,
     Listed,
+    audience_words,
     can_name,
     is_id,
     named,
@@ -85,7 +87,6 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-_NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
 _NOT_HERE = "Connections can only be managed from a chat by a person."
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _NOBODY_LISTED = "The chat app did not say who is here, so nothing was done. Try again in a moment."
@@ -233,7 +234,7 @@ async def _asker(
     tool that runs only on that person's press."""
     deps = runtime.connections
     if deps is None:
-        raise ToolError(_NOT_SET_UP)
+        raise ToolError(NOT_SET_UP)
     platform = auth.platform
     if platform is None or platform not in PEOPLE or auth.platform_user_id is None:
         raise ToolError(_NOT_HERE)
@@ -430,14 +431,12 @@ async def _share_lines(
     spaces = {space_id: label for label, space_id in spaces_here.items()}
 
     def who(share: store.ShareRow) -> str:
-        match share.audience:
-            case "everyone":
-                return "Everyone"
-            case "space":
-                return (share.space_id and spaces.get(share.space_id)) or "A Space"
-            case "person":
-                user_id = None if share.person_id is None else users.get(share.person_id)
-                return ONE_PERSON if user_id is None else who_is.get(user_id, ONE_PERSON)
+        user_id = None if share.person_id is None else users.get(share.person_id)
+        return audience_words(
+            share.audience,
+            space=share.space_id and spaces.get(share.space_id),
+            person=user_id and who_is.get(user_id),
+        )
 
     return [ShareLine(who=who(s), state=s.state) for s in shares]
 

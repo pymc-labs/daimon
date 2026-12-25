@@ -2,10 +2,10 @@
 and what the approval card says.
 
 A connection reaches an agent through Daimon's own tools, so the session's rules see only
-`use_tool` or `make_change`. `inner_verdict` judges the tool behind them as a server attached
-to the agent under the connection's key would be judged. `connection_card` is what the carded
-tools show: names and sign-ins come from the database, and where they cannot be read there is
-no card.
+`use_tool` or `make_change`. `inner_verdict` judges the tool behind them as a server in
+the agent's definition would be judged, under the connection's key. `connection_card` is what
+the carded tools show: names and sign-ins come from the database, and where they cannot be
+read there is no card.
 """
 
 from __future__ import annotations

@@ -50,8 +50,6 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-#: An admin's request card and a task owner's card: `cnr:<request>:<action>`.
-REQUEST_CARD_PREFIX: Final = "cnr:"
 #: How long a dialog's press may take before Teams is answered without its outcome.
 ANSWER_S: Final = 3.0
 WORKING: Final = "Working on it. The card changes when it is done."
@@ -270,7 +268,6 @@ class TeamsConnectionCards:
 __all__ = [
     "ANSWER_S",
     "BUSY",
-    "REQUEST_CARD_PREFIX",
     "WORKING",
     "TeamsConnectionCards",
     "link_card",

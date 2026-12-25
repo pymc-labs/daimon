@@ -20,7 +20,7 @@ from daimon.core.agent_github import agent_name_of
 from daimon.core.config import McpIdentitySettings
 from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_words
 from daimon.core.connections import inbox, requests, views
-from daimon.core.connections.access import Sessions, agent_share_refusal, list_shares
+from daimon.core.connections.access import Sessions, agent_share_refusal, shares_of
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     NOT_YOURS,
@@ -170,11 +170,7 @@ class _Reading:
     async def holders(self, conn: ConnectionRow) -> str:
         """Who has the connection today: what a change to it changes for them."""
         async with self.sessions() as session:
-            shares = [
-                s
-                for s in await list_shares(session, tenant_id=conn.tenant_id)
-                if s.connection_id == conn.id and s.state == "approved"
-            ]
+            shares = await shares_of(session, conn)
             spaces = {
                 id_: name
                 for name, id_ in (await space_ids(session, tenant_id=conn.tenant_id)).named.items()

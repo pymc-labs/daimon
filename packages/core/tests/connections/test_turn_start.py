@@ -16,8 +16,8 @@ import pytest
 from daimon.core.call_place import CallPlace
 from daimon.core.config import McpContextSettings
 from daimon.core.connections.agent_use import AgentTurn
-from daimon.core.connections.given_context import GivenContext
 from daimon.core.connections.model import Person
+from daimon.core.connections.named_context import NamedContext
 from daimon.core.connections.review import tool_notes
 from daimon.core.connections.turn_line import agent_chat_line, connections_line, routine_line
 from daimon.core.stores import connections as store
@@ -112,7 +112,7 @@ class Chat:
                 transport=httpx.MockTransport(transport),
             ),
             self.sessions, defaults_root=self.home, settings=self.settings,
-            given_context=GivenContext(self.docs.deps, McpContextSettings(), b"k"),
+            named_context=NamedContext(self.docs.deps, McpContextSettings(), b"k"),
             turn_context=_no_servers,
         )  # fmt: skip
         return self
@@ -206,7 +206,7 @@ async def test_connections_that_cannot_be_read_cost_the_message_that_line_alone(
 
 
 async def test_a_named_connection_answers_a_message_once_its_tool_is_approved(chat: Chat) -> None:
-    ask = GivenContext(chat.docs.deps, McpContextSettings(), b"k")
+    ask = NamedContext(chat.docs.deps, McpContextSettings(), b"k")
 
     async def told(turn: AgentTurn, *names: uuid.UUID) -> str:
         return await ask(

@@ -67,7 +67,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from daimon.core.connections.given_context import GivenContext
+    from daimon.core.connections.named_context import NamedContext
 
 
 @dataclass(frozen=True)
@@ -156,7 +156,7 @@ class TurnDeps:
     # message (`daimon.core.turn.mcp_context`). None asks nothing.
     turn_context: TurnContextFetch | None = None
     # The same for connections named for an agent. None asks none.
-    given_context: GivenContext | None = None
+    named_context: NamedContext | None = None
     # Each default agent's platform-limited skills, read from `defaults_root`
     # once (`load_platform_skills`); admission adds them on their platforms.
     platform_skills: Mapping[str, tuple[SkillRef, ...]] = field(
@@ -225,7 +225,7 @@ def build_turn_deps(
     """Derive `TurnDeps` from `settings`, once per adapter runtime."""
     # Deferred: the connection rules import the turn's own machinery.
     from daimon.core.connections.deps import build as build_connections
-    from daimon.core.connections.given_context import GivenContext
+    from daimon.core.connections.named_context import NamedContext
 
     turn_settings = cast(object, settings.turn)
     crypto_keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
@@ -298,8 +298,8 @@ def build_turn_deps(
             if fernet is not None and isinstance(context, McpContextSettings)
             else None
         ),
-        given_context=(
-            GivenContext(
+        named_context=(
+            NamedContext(
                 build_connections(
                     sessions=sessionmaker, client=anthropic, fernet=fernet, settings=whole
                 ),

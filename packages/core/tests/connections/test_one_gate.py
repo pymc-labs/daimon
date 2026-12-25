@@ -25,8 +25,8 @@ from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
 from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, agent_use
 from daimon.core.connections.decide import decide_call
-from daimon.core.connections.given_context import GivenContext
 from daimon.core.connections.model import Person
+from daimon.core.connections.named_context import NamedContext
 from daimon.core.connections.turn_line import connections_line
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
@@ -147,7 +147,7 @@ CALLERS = {
     "core/connections/calls.py",
     "core/connections/agent_safety.py",
     "core/connections/turn_line.py",
-    "core/connections/given_context.py",
+    "core/connections/named_context.py",
     "core/connections/standing.py",
     "core/workflows/connected.py",
     "adapters/mcp/tools/connection_use.py",
@@ -183,7 +183,7 @@ def test_what_an_agent_may_use_is_decided_in_one_place_for_a_turn_on_record() ->
 #: whose answers are held against the table of levels below; the wording of the two servers'
 #: tools, and what a coding tool lists, is in the MCP adapter's own tests.
 USERS = {
-    "core/connections/given_context.py",
+    "core/connections/named_context.py",
     "core/workflows/tool_client.py",
     "adapters/mcp/connection_tools.py",
     "adapters/mcp/watch_polling.py",
@@ -563,7 +563,7 @@ async def test_every_caller_in_core_goes_by_the_tables(
     assert {key for key in HAS if await answers(key) != unknown} == runs
 
     world.server.calls.clear()
-    context = GivenContext(world.deps, McpContextSettings(), b"k")
+    context = NamedContext(world.deps, McpContextSettings(), b"k")
     await context(
         turn, ToolSafetyPolicy(enabled=True), connections=world.ids.values(),
         thread_scope="t", prompt="Hello",

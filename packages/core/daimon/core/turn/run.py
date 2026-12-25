@@ -167,7 +167,7 @@ from daimon.core.turn.lifecycle import (
     TurnLifecycle,
     acknowledge,
 )
-from daimon.core.turn.mcp_context import AskGiven, mcp_context_prefix, tool_permission
+from daimon.core.turn.mcp_context import AskNamed, mcp_context_prefix, tool_permission
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
     OutputAuthorization,
@@ -765,7 +765,7 @@ async def _connections(
     platform: str,
     attended: bool,
     recheck: Callable[[], Awaitable[None]],
-) -> tuple[str, AskGiven | None]:
+) -> tuple[str, AskNamed | None]:
     """What this message is told of the connections the agent can use (`connections_line`), and
     how to ask some of them about it. Nothing for a turn whose caller registered no record: a
     routine, a workflow step and an agent chat say it in the message they send. What cannot be
@@ -774,7 +774,7 @@ async def _connections(
     from daimon.core.connections.agent_use import turn_on_record
     from daimon.core.connections.turn_line import connections_line
 
-    settings, ask = deps.settings, deps.given_context
+    settings, ask = deps.settings, deps.named_context
     if origin_id is None or settings is None:
         return "", None
     human = admission.grant is not None and admission.grant.human_invocation
@@ -2260,7 +2260,7 @@ async def run_prepared_turn_impl(
         # recovery on the same admission re-sends the same answer.
         if briefing_cell and briefing_cell[0][0] is admission:
             return briefing_cell[0][1]
-        line, given = await _connections(
+        line, named = await _connections(
             deps,
             admission,
             origin_id=callers_origin,
@@ -2286,7 +2286,7 @@ async def run_prepared_turn_impl(
             ),
             cancel=attempt_cancel,
             mounted=_mounted_connectors(prepared),
-            given=given,
+            named=named,
         )
         # A watch's report and a finished job's turn may call no tool of a connection.
         if watch_row is None and job_row is None:

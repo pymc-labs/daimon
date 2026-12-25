@@ -15,7 +15,7 @@ One the operator's settings name no more reaches nobody.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final
@@ -206,6 +206,16 @@ async def list_shares(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[Sh
     return [*others, *_entry_shares(list(kept.values()), policy, named)]
 
 
+def approved_of(shares: Iterable[ShareRow], connection_id: uuid.UUID) -> list[ShareRow]:
+    """The approved shares of one connection: who has it, and whether it is shared yet."""
+    return [s for s in shares if s.connection_id == connection_id and s.state == "approved"]
+
+
+async def shares_of(session: AsyncSession, conn: ConnectionRow) -> list[ShareRow]:
+    """The approved shares of one connection, read once from `list_shares`."""
+    return approved_of(await list_shares(session, tenant_id=conn.tenant_id), conn.id)
+
+
 async def set_space_entry(
     session: AsyncSession,
     conn: ConnectionRow,
@@ -336,11 +346,13 @@ __all__ = [
     "Reached",
     "agent_share_refusal",
     "agents_shared",
+    "approved_of",
     "list_shares",
     "on_the_team",
     "reachable",
     "reached",
     "set_space_entry",
     "shareable_agent",
+    "shares_of",
     "spaces_of",
 ]

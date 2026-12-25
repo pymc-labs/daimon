@@ -19,6 +19,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls, review, skills_knowledge
 from daimon.core.connections.access import (
     agent_share_refusal,
+    approved_of,
     list_shares,
     reachable,
     reached,
@@ -293,7 +294,7 @@ async def detail(
         rows = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
         tools = within(deps.upstream.identity, conn, rows)
         skills = await store.list_skills(session, tenant_id=tenant_id, connection_id=conn.id)
-    shared = any(s.connection_id == conn.id and s.state == "approved" for s in shares)
+    shared = bool(approved_of(shares, conn.id))
     return Detail(
         entry=_entry(actor, conn, shares, tools, skills, manage),
         signed_in=signed_in,

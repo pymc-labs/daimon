@@ -148,7 +148,7 @@ async def _answer(
     if step.row is not None:
         await edit_posted_card(interaction.client, row=step.row, state=step.state)
     if step.link is not None:
-        text = f"Sign in to {row.target}. This link is yours alone and works for ten minutes."
+        text = connect.LINK_FOR.format(server=row.target)
         await interaction.followup.send(view=build_invite_card(text, step.link), ephemeral=True)
     elif step.text:
         await _say(interaction, step.text)

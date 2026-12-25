@@ -69,6 +69,18 @@ NO_SPACE_MEMBERS = "Spaces have no members here, so share with a person or with 
 ONE_PERSON: Final = "One person"
 
 
+def audience_words(audience: str, *, space: str | None = None, person: str | None = None) -> str:
+    """Who a share is for, in a few words: `space` is the Space's name and `person` the one
+    person's, each as the reader may see it."""
+    match audience:
+        case "everyone":
+            return "Everyone"
+        case "space":
+            return space or "A Space"
+        case _:
+            return person or ONE_PERSON
+
+
 def is_id(platform: str, user_id: str) -> bool:
     return PEOPLE[platform].pattern.fullmatch(user_id) is not None
 

@@ -24,6 +24,7 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.model import Refused
 from daimon.core.connections.presser import Presser
+from daimon.core.connections.run_cards import CARD_PREFIX
 from daimon.core.credential_requests import build_button_value, read_button_value
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
@@ -38,12 +39,9 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 log = structlog.get_logger(__name__)
 
-#: A card button of an admin's request card routes by its own id, `cnr:<request>:<action>`.
-REQUEST_CARD_PREFIX = "cnr:"
-
 
 def is_request_card_action(action_id: str) -> bool:
-    return action_id.startswith(REQUEST_CARD_PREFIX)
+    return action_id.startswith(CARD_PREFIX)
 
 
 def _thread_of(row: CredentialRequestRow) -> str | None:

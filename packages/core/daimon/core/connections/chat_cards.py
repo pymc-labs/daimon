@@ -44,7 +44,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 log = structlog.get_logger(__name__)
 
 #: A card button: `cnr:<request id>:<action>`.
-CUSTOM_ID_PATTERN: Final[str] = r"cnr:(?P<id>[0-9a-f-]{36}):(?P<action>approve|decline|allow|later)"
+CUSTOM_ID_PATTERN: Final[str] = (
+    rf"{run_cards.CARD_PREFIX}(?P<id>[0-9a-f-]{{36}}):(?P<action>approve|decline|allow|later)"
+)
 _CUSTOM_ID = re.compile(CUSTOM_ID_PATTERN)
 Action = Literal["approve", "decline", "allow", "later"]
 
@@ -80,18 +82,6 @@ def parse_custom_id(custom_id: str) -> tuple[uuid.UUID, Action] | None:
     if match is None:
         return None
     return uuid.UUID(match["id"]), match["action"]  # pyright: ignore[reportReturnType]
-
-
-def _id(request_id: uuid.UUID, action: Action) -> str:
-    return f"cnr:{request_id}:{action}"
-
-
-def _card(
-    headline: str, facts: tuple[str, ...] = (), buttons: tuple[CardButton, ...] = ()
-) -> PostedCard:
-    return PostedCard(
-        kind="workflow", state="applied", headline=headline, facts=facts, buttons=buttons
-    )
 
 
 def _ask(entry: Asked) -> str:
@@ -156,9 +146,11 @@ def _in_parts(headline: str, facts: list[str], buttons: tuple[CardButton, ...]) 
             parts.append([])
         parts[-1].append(fact)
     if len(parts) == 1:
-        return [_card(headline, tuple(facts), buttons)]
+        return [run_cards.card(headline, tuple(facts), buttons)]
     return [
-        _card(f"{headline} ({i} of {len(parts)})", tuple(part), buttons if i == len(parts) else ())
+        run_cards.card(
+            f"{headline} ({i} of {len(parts)})", tuple(part), buttons if i == len(parts) else ()
+        )
         for i, part in enumerate(parts, 1)
     ]
 
@@ -184,23 +176,27 @@ def request_cards(
     if used_by:
         headline = f"{' and '.join(used_by)} used {entry.name}. Who may use it?"
         make = partial(_tools, entry.tools, inbox.TOOLS_IT_APPROVES)
-        approve = CardButton(label="Everyone here", style="primary", custom_id=_id(rid, "approve"))
+        approve = CardButton(
+            label="Everyone here", style="primary", custom_id=run_cards.custom_id(rid, "approve")
+        )
         lead = () if url is None else (CardButton(label="Choose", style="link", url=url),)
     else:
         headline = f"🔐 {_ask(entry)}"
         make = partial(_facts, entry, asker=asker, who=who, owner=owner)
-        approve = CardButton(label="Approve", style="primary", custom_id=_id(rid, "approve"))
+        approve = CardButton(
+            label="Approve", style="primary", custom_id=run_cards.custom_id(rid, "approve")
+        )
         lead = () if url is None else (CardButton(label="Open in web", style="link", url=url),)
     facts, cut = make(whole=False)
     decline = CardButton(
         label="Not now" if used_by else "Decline",
         style="secondary",
-        custom_id=_id(rid, "decline"),
+        custom_id=run_cards.custom_id(rid, "decline"),
     )
     if not cut:
-        return [_card(headline, tuple(facts), (*lead, decline, approve))]
+        return [run_cards.card(headline, tuple(facts), (*lead, decline, approve))]
     if url is not None:
-        return [_card(headline, (*facts, CANNOT_SHOW_ALL), (*lead, decline))]
+        return [run_cards.card(headline, (*facts, CANNOT_SHOW_ALL), (*lead, decline))]
     facts, _ = make(whole=True)
     return _in_parts(headline, facts, (decline, approve))
 
@@ -217,7 +213,7 @@ def outcome_card(
     facts.append(f"{'Approved' if approved else 'Declined'} by {decider}.")
     if not approved and entry.request.payload.get("moved"):
         facts.append("Nobody can use it until an admin shares it.")
-    return _card(f"{'✅' if approved else '🚫'} {_ask(entry)}", tuple(facts))
+    return run_cards.card(f"{'✅' if approved else '🚫'} {_ask(entry)}", tuple(facts))
 
 
 async def enabled(
@@ -460,7 +456,7 @@ async def _send_request(
         first = await queue.mark_no_admin(session, request.id, now)
     if first:
         headline = f"🔐 No admin can get your request about {entry.name} by private message."
-        card = _card(headline, (NO_ADMIN,))
+        card = run_cards.card(headline, (NO_ADMIN,))
         if await _tell_requester(sm, settings, request, platform, send, card) is None:
             async with sm.begin() as session:  # the send failed: tell them on a later try
                 await queue.unmark_no_admin(session, request.id)
@@ -493,7 +489,7 @@ async def _tell_outcome(
     if entry is None:
         return 0
     mark = "✅" if request.state == "approved" else "🚫"
-    card = _card(f"{mark} {inbox.told(request, entry.name)}")
+    card = run_cards.card(f"{mark} {inbox.told(request, entry.name)}")
     return await _tell_requester(sm, settings, request, platform, send, card) or 0
 
 
@@ -529,9 +525,11 @@ def shared_card(
     """What the person a share names reads: what is shared, and where they use it."""
     what = "The agent" if agent else "The connection"
     if platform in NO_CODING_TOOL_SIGN_IN:
-        return _card(f"🔗 {what} {name} is shared with you.", () if agent else (USE_IT_IN_CHAT,))
+        return run_cards.card(
+            f"🔗 {what} {name} is shared with you.", () if agent else (USE_IT_IN_CHAT,)
+        )
     facts = (USE_IT, *(() if address is None else (f"Address to add to it: {address}",)))
-    return _card(f"🔗 {what} {name} is shared with you.", facts)
+    return run_cards.card(f"🔗 {what} {name} is shared with you.", facts)
 
 
 async def _tell_share(

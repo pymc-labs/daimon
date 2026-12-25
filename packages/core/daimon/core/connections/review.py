@@ -20,7 +20,7 @@ from typing import Final
 
 import structlog
 from daimon.core.connections import moved
-from daimon.core.connections.access import list_shares
+from daimon.core.connections.access import shares_of
 from daimon.core.connections.decide import decide_call, decide_read
 from daimon.core.connections.model import Level, Offered, Reach, ToolKind
 from daimon.core.mcp_skills.manifest import SkillEntry
@@ -166,7 +166,7 @@ def _found(
     """What `reach` finds the wording `worded` (its digest) to be and to do; no level while it
     waits for an admin. No access holds for every wording of a tool. The tester, who is trying the
     connection out alone, has every waiting tool: with full access where its server marks it as a
-    read, as tool safety takes an attached server's word, else as a change that asks first, since
+    read, as tool safety takes a listed server's word, else as a change that asks first, since
     its name is only a guess."""
     mine = [row for row in rows if row.name == _name(tool)]
     if any(row.level == "none" for row in mine):
@@ -280,10 +280,7 @@ def instructions(
 async def _asks_admins(session: AsyncSession, conn: ConnectionRow) -> bool:
     """Whether admins are asked about what waits: once others rely on the connection by an
     approved share."""
-    return any(
-        share.connection_id == conn.id and share.state == "approved"
-        for share in await list_shares(session, tenant_id=conn.tenant_id)
-    )
+    return bool(await shares_of(session, conn))
 
 
 async def _ask_admins(session: AsyncSession, conn: ConnectionRow) -> None:

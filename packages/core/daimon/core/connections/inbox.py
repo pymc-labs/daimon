@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Final, Literal, cast
 
 from daimon.core.connections import review
-from daimon.core.connections.people import ONE_PERSON
+from daimon.core.connections.people import audience_words
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
@@ -207,13 +207,7 @@ def audience(entry: Asked, *, who: str | None = None) -> str:
     """Who a share is for. `who` is the adapter's name for the one person it names."""
     if entry.share is None:
         return "A share"
-    match entry.share.audience:
-        case "everyone":
-            return "Everyone"
-        case "space":
-            return entry.space or "A Space"
-        case "person":
-            return who or ONE_PERSON
+    return audience_words(entry.share.audience, space=entry.space, person=who)
 
 
 def detail(entry: Asked, *, who: str | None = None) -> str:

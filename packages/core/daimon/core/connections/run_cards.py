@@ -50,7 +50,11 @@ class Task:
         self.name, self.agent, self.where = name, agent, where
 
 
-def _card(
+#: A card button of this feature: `cnr:<request or ask id>:<action>`.
+CARD_PREFIX: Final = "cnr:"
+
+
+def card(
     headline: str, facts: tuple[str, ...] = (), buttons: tuple[CardButton, ...] = ()
 ) -> PostedCard:
     return PostedCard(
@@ -58,13 +62,13 @@ def _card(
     )
 
 
-def custom_id(ask_id: uuid.UUID, action: RunAction) -> str:
-    return f"cnr:{ask_id}:{action}"
+def custom_id(card_id: uuid.UUID, action: str) -> str:
+    return f"{CARD_PREFIX}{card_id}:{action}"
 
 
 def ask_card(ask_id: uuid.UUID, task: Task, connection: str) -> PostedCard:
     """The card a run's owner gets: what to allow, and where its answers go."""
-    return _card(
+    return card(
         f"🔐 Let {task.name} use your {connection}?",
         (f"Its answers go to {task.where}.",) if task.where else (),
         (
@@ -76,7 +80,7 @@ def ask_card(ask_id: uuid.UUID, task: Task, connection: str) -> PostedCard:
 
 def lost_card(task: Task, connection: str, *, owner: bool) -> PostedCard:
     """What the owner, or the admins where there is none, are told once: it cannot use it."""
-    return _card(
+    return card(
         f"🔐 {task.name} cannot use {connection} any more",
         (standing.LOST.format(name=connection), ASK_AN_ADMIN if owner else ASK_THEM),
     )
@@ -85,8 +89,8 @@ def lost_card(task: Task, connection: str, *, owner: bool) -> PostedCard:
 def outcome_card(task: Task, connection: str, *, allowed: bool) -> PostedCard:
     """What the pressed card shows once answered."""
     if allowed:
-        return _card(f"✅ {task.name} can use your {connection}")
-    return _card(
+        return card(f"✅ {task.name} can use your {connection}")
+    return card(
         f"🚫 Not now: {task.name} cannot use your {connection}",
         (LATER.format(agent=task.agent),) if task.agent else (),
     )

@@ -29,7 +29,7 @@ up threads; rotating the first crypto key changes them. A turn waits at most
 `timeout_s` for each server's answer, and Stop ends the wait; a server that
 failed rests for a minute.
 
-Connections named for the agent are asked too (`connections.given_context`).
+Connections named for the agent are asked too (`connections.named_context`).
 """
 
 from __future__ import annotations
@@ -184,8 +184,8 @@ class CredentialsLoader(Protocol):
     ) -> tuple[ResolvedMcpCredential, ...]: ...
 
 
-class AskGiven(Protocol):
-    """`connections.given_context.GivenContext`, for one turn."""
+class AskNamed(Protocol):
+    """`connections.named_context.NamedContext`, for one turn."""
 
     async def __call__(self, *, thread_scope: str, prompt: str) -> str: ...
 
@@ -579,7 +579,7 @@ async def mcp_context_prefix(
     permitted: ToolPermitted,
     cancel: asyncio.Event,
     mounted: Collection[str] | None = None,
-    given: AskGiven | None = None,
+    named: AskNamed | None = None,
 ) -> str:
     """The servers' answers about this turn's message, else ``""``.
 
@@ -588,7 +588,7 @@ async def mcp_context_prefix(
     or a turn held to a shared channel or in a sealed one. Only the connectors the
     reply mounts are asked (`mounted`, by name; None: all of the agent's, as on
     Claude), so a provider is never sent answers from a server it cannot call.
-    `given` asks the connections named for the agent.
+    `named` asks the connections named for the agent.
     Returns ``""`` as soon as `cancel` is set.
     """
     if fetch is None or origin != "chat" or request_text is None or cancel.is_set():
@@ -606,7 +606,7 @@ async def mcp_context_prefix(
     if admission.origin_seal_ids:
         return ""
     scope = plan_thread_scope_id(platform, admission.origin_channel_id, thread_id)
-    asks = [given(thread_scope=scope, prompt=prompt)] if given is not None else []
+    asks = [named(thread_scope=scope, prompt=prompt)] if named is not None else []
     if servers:
         fetched = fetch(
             tenant_id=tenant_id,

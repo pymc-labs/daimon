@@ -140,7 +140,7 @@ class CallDeps:
 
 type Verdict = Callable[[Reach, Offered, Mapping[str, JsonValue]], Awaitable[Rule]]
 """What tool safety says of one call an agent makes, with the operator's, the agent's and the
-channel's rules, as for a server attached to the agent."""
+channel's rules, as for an external server the agent's definition lists."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -36,7 +36,7 @@ log = structlog.get_logger(__name__)
 
 
 @dataclass
-class GivenContext:
+class NamedContext:
     """Asks for one process: `resting` keeps those that just failed from holding up turns, and
     `looks` the listings that outlast the turn that began them, for the next one."""
 
@@ -142,4 +142,4 @@ class GivenContext:
         return ""
 
 
-__all__ = ["GivenContext"]
+__all__ = ["NamedContext"]

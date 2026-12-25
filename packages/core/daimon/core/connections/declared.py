@@ -60,6 +60,12 @@ def server_of(identity: McpIdentitySettings, conn: ConnectionRow) -> SignedIdent
     return next((s for s in servers(identity) if s.name == conn.signed_server), None)
 
 
+def _door_of(identity: McpIdentitySettings, conn: ConnectionRow) -> DoorServer | None:
+    """The declaration behind a signed connection when it describes the server's tools."""
+    server = server_of(identity, conn)
+    return server if isinstance(server, DoorServer) else None
+
+
 def _kept_to_spaces(server: SignedIdentityServer) -> bool:
     return isinstance(server, DoorServer)
 
@@ -92,8 +98,8 @@ class Limit:
 
 def limits(identity: McpIdentitySettings, conn: ConnectionRow) -> dict[str, Limit]:
     """The declared limits of a signed connection's tools, by name; none for any other."""
-    server = server_of(identity, conn) if conn.signed_server is not None else None
-    if not isinstance(server, DoorServer):
+    server = _door_of(identity, conn)
+    if server is None:
         return {}
     return {
         name: Limit(
@@ -122,15 +128,14 @@ def within(
 def fit(identity: McpIdentitySettings, conn: ConnectionRow, tool: str, where: CallWhere) -> ToolFit:
     """Whether a tool of the connection works where it is used: anywhere, unless the operator
     describes the server's tools. Listing and calling both ask this."""
-    server = server_of(identity, conn) if conn.signed_server is not None else None
-    return tool_fit(server.door, tool, where) if isinstance(server, DoorServer) else "runs"
+    server = _door_of(identity, conn)
+    return tool_fit(server.door, tool, where) if server is not None else "runs"
 
 
 def own_card_server(identity: McpIdentitySettings, conn: ConnectionRow, tool: str) -> str | None:
     """The name of the connection's server when it declares a card of its own for this tool."""
-    server = server_of(identity, conn) if conn.signed_server is not None else None
-    own = isinstance(server, DoorServer) and has_own_card(server.door, tool)
-    return server.name if server is not None and own else None
+    server = _door_of(identity, conn)
+    return server.name if server is not None and has_own_card(server.door, tool) else None
 
 
 def _plain(name: str) -> str:
