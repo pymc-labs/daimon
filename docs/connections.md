@@ -20,21 +20,21 @@ Daimon asks the server how people sign in, then posts one card with the server's
 
 | Button | What happens |
 | --- | --- |
-| **For everyone here** | An admin's press shares it at once and approves the tools the card names. Anyone else's connects it for them and asks the admins to share it. In a public thread of one Space the button names the Space and shares with its people. |
+| **For everyone here** | An admin's press shares it at once and approves the tools the card names. Where a key or sign-in comes first, the tools wait as one request to that admin. Anyone else's connects it for them and asks the admins to share it. In a public thread of one Space the button names the Space and shares with its people. |
 | **Only for me** | It is connected for that person, and nobody else is asked. |
 | **Cancel** | Nothing is connected. |
 
 If the server needs a key or a sign-in, the form or the link follows. The same press lets the agent use the connection in that conversation until tomorrow, and it goes on by itself. Where people from outside read there is no card: ask in a private chat.
 
-A server they can already use needs no card. If someone else added the address, those who have the connection are asked only for a missing sign-in or key. Everyone else learns only that an admin can share it.
+A server they can already use needs no card. A server someone else added for themselves alone gets a card of its own.
 
-A coding tool adds a connection for the person alone, without a card.
+A coding tool at Daimon's address lists and uses connections but adds none. Add one in chat.
 
 <!-- knowledge: web -->
-In the web app, open Integrations, then Connections, press **Add connection** and choose the sign-in.
+In the web app, open Integrations, then Connections, press **Add connection** and give a name and an address. If the server wants a key, the panel that opens asks for it. A server that does not answer is not added.
 <!-- /knowledge -->
 
-In chat, a card asks the person before the agent changes, removes, shares or reviews a connection, decides requests, or shares an agent. The card says all that Approve sets off, such as the tools a first share approves.
+In chat, a card asks the person before the agent changes, removes, shares or reviews a connection, decides requests, or shares an agent.
 
 People sign in to a server in one of these ways:
 
@@ -43,11 +43,11 @@ People sign in to a server in one of these ways:
 | None | The server asks for nothing. | Anyone |
 | Shared key | Everyone uses one key, saved with the connection. | Anyone |
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
-| Signed by Daimon | Daimon signs each call with the person who makes it. | An operator |
+| Automatic | Daimon signs each call with the person who makes it. | An operator |
 
 A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and shows it to nobody. Keys and sign-ins need the operator's [encryption keys](configuration.md#daimon_crypto__keys).
 
-Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
+Only the person who added a connection and admins see its full address. Everyone else sees the host name.
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until admins review its tools and share it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Without its entry nobody reaches it, and its shares and reviews stay. Nobody can add another connection with its name or address.
 
