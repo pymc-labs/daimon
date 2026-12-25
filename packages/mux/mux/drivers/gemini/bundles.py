@@ -269,7 +269,8 @@ class MountedFiles:
     """What Daimon placed in a session's workspace; none of it is the agent's output.
 
     An installed skill's own files stay out even when edited; new files beside them
-    are the agent's. An inline input stays out while its bytes are the mounted ones.
+    are in a hidden folder, which a listing leaves out by itself. An inline input stays
+    out while its bytes are the mounted ones.
     Anything under a mounted directory whose files are unknown (a clone) stays out.
     """
 
@@ -281,6 +282,14 @@ class MountedFiles:
         return (
             path in self.paths
             or self.files.get(path) == sha256
+            or any(path == d or path.startswith(d + "/") for d in self.directories)
+        )
+
+    def covers_skipped(self, path: str) -> bool:
+        """A skipped entry has no bytes to hash, but mounted paths are still inputs."""
+        return (
+            path in self.paths
+            or path in self.files
             or any(path == d or path.startswith(d + "/") for d in self.directories)
         )
 

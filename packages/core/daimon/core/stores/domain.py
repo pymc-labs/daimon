@@ -2221,6 +2221,8 @@ class WebMessageBlocks(BaseModel):
     card: WebCard | None = None
     # Artifacts this reply's turn published (`artifact_pages.published_in`).
     artifacts: tuple[WebArtifactRef, ...] = ()
+    # What this reply could not send, in the core words (`render_skip_notice`).
+    notices: tuple[str, ...] = ()
     # A page's code wrote this message (`daimon.ask`), not the person: untrusted text.
     from_page: bool = False
 

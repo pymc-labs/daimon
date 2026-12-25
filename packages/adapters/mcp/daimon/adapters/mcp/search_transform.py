@@ -42,6 +42,10 @@ that sees only the proxies can conclude the step tools are missing and end the s
 result. A provider turn's step keeps that listing too (`AuthIdentity.server_decides_step`):
 its turn checks the list against the catalogue it captured (`template_mcp`), and this server
 decides its calls.
+
+A routine's run lists `read_window` by name too, also for an agent with a chosen tool list
+(`_run_tools`): its session switches the tool on (`session_reads_windows`), and a name this
+server left out would be dropped.
 """
 
 from __future__ import annotations
@@ -53,7 +57,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
-from daimon.core.own_tools import ACTION_STEP_TOOLS
+from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -79,6 +83,16 @@ class RunningStep(Protocol):
     def __call__(
         self, *, tenant_id: uuid.UUID, run_id: uuid.UUID, execution_id: uuid.UUID | None
     ) -> Awaitable[StepTools | None]: ...
+
+
+def _run_tools(auth: AuthIdentity) -> frozenset[str]:
+    """What a run nobody watches is listed by name beside its agent's own tools: a workflow
+    step its step tools, a routine's run the tools that read a whole period of a room
+    (`own_tool_set`), unless its agent's list reads no room."""
+    names = WORKFLOW_STEP_TOOLS if auth.workflow_run_id is not None else frozenset[str]()
+    if auth.daimon_tools is not None and not list_reads_rooms(auth.daimon_tools):
+        return names
+    return names | {name for name in ROOM_WINDOW_TOOLS if not hidden_from(auth, name)}
 
 
 class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
@@ -158,17 +172,13 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         if auth.daimon_tools is not None:
             # A step's credential carries its agent's allowlist: its step tools stay.
             names = auth.daimon_tools
-            if auth.workflow_run_id is not None:
-                names = names | WORKFLOW_STEP_TOOLS
-            return await self._enabled_by_name(tools, names)
+            return await self._enabled_by_name(tools, names | _run_tools(auth))
         if auth.agent_id is not None or auth.is_operator:
             # Narrowed agent or operator session: skip the search collapse so
             # the visibility filter can surface the tools it was narrowed to.
             return tools
         listed = await super().transform_tools(tools)
-        if auth.workflow_run_id is not None:
-            listed = [*listed, *(t for t in tools if t.name in WORKFLOW_STEP_TOOLS)]
-        return listed
+        return [*listed, *(t for t in tools if t.name in _run_tools(auth))]
 
     async def _step_names(self, auth: AuthIdentity) -> frozenset[str] | None:
         """The Daimon tools the session of the step running in `auth`'s lane enables

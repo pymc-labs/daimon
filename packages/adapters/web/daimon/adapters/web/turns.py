@@ -42,8 +42,10 @@ from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.output_delivery import (
     DeliverableFile,
+    NoticedFiles,
     OutputPostingUnavailable,
     SkippedFile,
+    render_skip_notice,
     sweep_outputs,
 )
 from daimon.core.output_runtime import OutputRuntime
@@ -104,7 +106,7 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.context import WorkflowContext
 from daimon.core.workflows.service import Env
-from mux.errors import ProviderError
+from mux.errors import MuxError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -142,6 +144,7 @@ class WebTurns:
         )
         self.controls = WebControlCards(settings, deps, self.lifecycles.get)
         self.draining = False
+        self._noticed = NoticedFiles()
         self._cancels: dict[uuid.UUID, asyncio.Event] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -257,7 +260,11 @@ class WebTurns:
             cost_usd: Decimal | None = None,
         ) -> WebMessageRow:
             blocks = WebMessageBlocks(
-                steps=view.steps, files=files, card=card, artifacts=lifecycle.artifacts
+                steps=view.steps,
+                files=files,
+                card=card,
+                artifacts=lifecycle.artifacts,
+                notices=lifecycle.notices,
             )
             async with self.sessionmaker.begin() as session:
                 row = await chat_store.upsert_assistant_message(
@@ -659,7 +666,9 @@ class WebTurns:
         else:
             used_tools = any(isinstance(b, ToolUseBlock) for b in outcome.state.content)
             if used_tools and outcome.outputs is not None:
-                lifecycle.files = await self._outputs(outcome.outputs, tenant_id, thread.person_id)
+                lifecycle.files = await self._outputs(
+                    outcome.outputs, lifecycle, tenant_id, thread.person_id
+                )
             async with self.sessionmaker() as session:
                 published = await artifact_store.published_in(
                     session,
@@ -724,7 +733,11 @@ class WebTurns:
         return link
 
     async def _outputs(
-        self, outputs: OutputRuntime, tenant_id: uuid.UUID, person_id: uuid.UUID
+        self,
+        outputs: OutputRuntime,
+        lifecycle: WebTurnLifecycle,
+        tenant_id: uuid.UUID,
+        person_id: uuid.UUID,
     ) -> tuple[WebOutputFile, ...]:
         """The files the turn left in its session's outputs, kept for its reply."""
         kept: list[WebOutputFile] = []
@@ -741,20 +754,26 @@ class WebTurns:
             )
 
         async def skip(file: SkippedFile) -> None:
-            log.info("web.output.too_large", size=file.size_bytes)
+            event = "web.output.too_large" if file.reason == "oversize" else "web.output.skipped"
+            log.info(event, size=file.size_bytes, reason=file.reason)
+            await lifecycle.notice(
+                render_skip_notice(file, max_bytes=file_uploads.MAX_UPLOAD_BYTES)
+            )
 
         try:
             await sweep_outputs(
                 outputs,
                 post=post,
                 on_skip=skip,
+                noticed=self._noticed,
                 max_bytes=file_uploads.MAX_UPLOAD_BYTES,
                 tenant_id=tenant_id,
                 platform="web",
                 sessions=self.sessionmaker,
             )
-        except (anthropic.APIError, ProviderError, OutputPostingUnavailable) as err:
+        except (anthropic.APIError, MuxError, OutputPostingUnavailable) as err:
             # Files missed now stay listed; the session's next tool turn sweeps them.
+            # A MuxError is also a listing that another listing of the session ended.
             log.warning(
                 "web.output.sweep_failed",
                 err_type=type(err).__name__,
