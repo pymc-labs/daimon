@@ -42,7 +42,13 @@ from daimon.core._models import (
 )
 from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.chat_standing import chat_standings
-from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
+from daimon.core.stores.domain import (
+    CHAT_PLATFORMS,
+    McpTokenKind,
+    McpTokenPurpose,
+    McpTokenRow,
+    McpTokenSurface,
+)
 from sqlalchemy import (
     ColumnElement,
     CursorResult,
@@ -198,7 +204,9 @@ async def revoke_member_turn_tokens(
         PlatformPrincipal.tenant_id == tenant_id,
         PlatformPrincipal.account_id.in_(
             select(named.account_id).where(
-                named.tenant_id == tenant_id, named.external_id.in_(user_ids)
+                named.tenant_id == tenant_id,
+                named.platform.in_(CHAT_PLATFORMS),
+                named.external_id.in_(user_ids),
             )
         ),
     ).subquery()
