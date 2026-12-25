@@ -255,6 +255,8 @@ class ArtifactOutputRuntime:
                         carried_over=self.lists_workspace and artifact.turn_id != page.turn_id,
                     )
                 )
+            if page.truncated:
+                self.listing_limit = checked
             if not page.has_more or page.next_cursor is None:
                 break
             if index + 1 == self._max_pages:

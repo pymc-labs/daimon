@@ -686,6 +686,7 @@ class _SelfHostedHarness:
         self.saved = dict(FILES)
         self.legacy = legacy
         self.listed_size: dict[str, int] = {}
+        self.listing_max = 500
         self.reads = 0
 
     def _ids(self) -> dict[str, str]:
@@ -706,7 +707,10 @@ class _SelfHostedHarness:
                 }
                 for key, path in ids.items()
             ]
-            return httpx.Response(200, json={"outputs": listed})
+            cut = len(listed) > self.listing_max
+            return httpx.Response(
+                200, json={"outputs": listed[: self.listing_max], "truncated": cut}
+            )
         path = ids[tail[0]]
         if tail[1:] == ["delete"]:
             del self.saved[path]
@@ -889,6 +893,20 @@ async def test_selfhosted_output_when_over_harness_limit_then_noticed_once_and_n
     assert [file.filename for file in skipped] == ["big.bin"], "announced once"
     notice = render_oversize_notice(skipped[0], max_bytes=200 * 1024 * 1024)
     assert "over the 32 MB upload limit" in notice, f"the harness limit is quoted: {notice}"
+
+
+async def test_selfhosted_outputs_past_the_harness_listing_are_named_then_sent() -> None:
+    """The harness lists so many files and no more: the reply says so, the next has the rest."""
+    harness = _SelfHostedHarness()
+    harness.saved = {f"file-{n}.csv": b"x" for n in range(5)}
+    harness.listing_max = 3
+    async with httpx.AsyncClient(transport=httpx.MockTransport(harness.handle)) as client:
+        runtime = await _selfhosted(client)
+        first, [notice] = await _reply(runtime)
+        assert render_skip_notice(notice).startswith("I could check only the first 3 files.")
+        rest, notices = await _reply(runtime)
+    assert sorted(first + rest) == [f"file-{n}.csv" for n in range(5)]
+    assert notices == []
 
 
 async def test_gemini_outputs_are_delivered_once_then_ledgered() -> None:
