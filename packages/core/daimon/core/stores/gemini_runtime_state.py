@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequen
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import UUID
 
@@ -29,6 +30,11 @@ if TYPE_CHECKING:
 PRE_DISPATCH_BUSY_BOUND_S = 5.0
 """How long a pre-dispatch transaction waits for a busy Records row before it
 gives up. Busy is safely retryable only before the provider POST."""
+
+# Nine values per upsert and two per row-id pair; both stay below asyncpg's
+# 32,767-query-argument limit, including the owner and conflict values.
+_WRITE_BATCH = 1000
+_ID_BATCH = 1000
 
 
 async def complete(operation: Awaitable[None]) -> None:
@@ -322,40 +328,49 @@ class PostgresRecordsDatabase:
     ) -> list[GeminiRecordRow]:
         """Rows by id (None: every row) and of `kinds`; `lock` in the one lock order."""
         wanted = list(ids) if ids is not None else None
+        if wanted and lock:  # each batch orders itself; this orders the batches
+            rank = {"account": 0, "session": 2}
+            wanted.sort(key=lambda row: (rank.get(row[0], 1), row))
         kinds = list(kinds)
         if wanted == [] and not kinds:
             return []
-        clauses: list[ColumnElement[bool]] = []
-        if wanted:
-            clauses.append(tuple_(GeminiRecord.kind, GeminiRecord.id).in_(wanted))
-        if kinds:
-            clauses.append(GeminiRecord.kind.in_(kinds))
-        statement = select(
-            GeminiRecord.kind,
-            GeminiRecord.id,
-            GeminiRecord.body,
-            GeminiRecord.version,
-            GeminiRecord.touched_at,
-            GeminiRecord.refs,
-        ).where(*self._where(), *([or_(*clauses)] if wanted is not None else []))
-        if lock:
-            order = case(
-                (GeminiRecord.kind == "account", 0), (GeminiRecord.kind == "session", 2), else_=1
+        found: list[GeminiRecordRow] = []
+        batches = list(batched(wanted, _ID_BATCH)) if wanted else [()]
+        for index, batch in enumerate(batches):
+            clauses: list[ColumnElement[bool]] = []
+            if batch:
+                clauses.append(tuple_(GeminiRecord.kind, GeminiRecord.id).in_(batch))
+            if kinds and index == 0:
+                clauses.append(GeminiRecord.kind.in_(kinds))
+            statement = select(
+                GeminiRecord.kind,
+                GeminiRecord.id,
+                GeminiRecord.body,
+                GeminiRecord.version,
+                GeminiRecord.touched_at,
+                GeminiRecord.refs,
+            ).where(*self._where(), *([or_(*clauses)] if wanted is not None else []))
+            if lock:
+                order = case(
+                    (GeminiRecord.kind == "account", 0),
+                    (GeminiRecord.kind == "session", 2),
+                    else_=1,
+                )
+                statement = statement.order_by(
+                    order, GeminiRecord.kind, GeminiRecord.id
+                ).with_for_update(nowait=True)
+            found.extend(
+                GeminiRecordRow(
+                    kind=row.kind,
+                    id=row.id,
+                    body=row.body,
+                    version=row.version,
+                    touched_at=row.touched_at,
+                    refs=tuple(row.refs),
+                )
+                for row in await session.execute(statement)
             )
-            statement = statement.order_by(
-                order, GeminiRecord.kind, GeminiRecord.id
-            ).with_for_update(nowait=True)
-        return [
-            GeminiRecordRow(
-                kind=row.kind,
-                id=row.id,
-                body=row.body,
-                version=row.version,
-                touched_at=row.touched_at,
-                refs=tuple(row.refs),
-            )
-            for row in await session.execute(statement)
-        ]
+        return found
 
     async def _load(
         self, session: AsyncSession, keys: "Keys", *, locking: bool
@@ -389,7 +404,7 @@ class PostgresRecordsDatabase:
         self, session: AsyncSession, writes: Sequence[RecordWrite], deletes: Sequence[RowId]
     ) -> None:
         tenant, account, project = self._owner
-        if writes:
+        for group in batched(writes, _WRITE_BATCH):
             statement = insert(GeminiRecord).values(
                 [
                     {
@@ -403,7 +418,7 @@ class PostgresRecordsDatabase:
                         "session_id": w.session_id,
                         "refs": list(w.refs),
                     }
-                    for w in writes
+                    for w in group
                 ]
             )
             await session.execute(
@@ -419,10 +434,10 @@ class PostgresRecordsDatabase:
                     },
                 )
             )
-        if deletes:
+        for group in batched(deletes, _ID_BATCH):
             await session.execute(
                 delete(GeminiRecord).where(
-                    *self._where(), tuple_(GeminiRecord.kind, GeminiRecord.id).in_(list(deletes))
+                    *self._where(), tuple_(GeminiRecord.kind, GeminiRecord.id).in_(group)
                 )
             )
 

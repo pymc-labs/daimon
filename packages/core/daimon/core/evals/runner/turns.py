@@ -188,6 +188,7 @@ class PodOutputs:
     """The pod's outputs folder as an `OutputRuntime`, for `sweep_outputs`."""
 
     settles = False
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     def __init__(self, runtime: SandboxRuntime, pod: PodHandle) -> None:
         self.session_id, self._runtime, self._pod = pod.id, runtime, pod
