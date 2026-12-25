@@ -949,10 +949,13 @@ async def test_a_wildcard_deny_refuses_every_proxied_daimon_call_in_the_driver(
             _ON, trusted_servers=frozenset({_DAIMON}), daimon_rules=True, rules_for=lookup
         ),
     ):
-        for inner in ("get_session", "hubspot_update_objects"):
+        for inner, label in (
+            ("get_session", '"Look up a conversation"'),
+            ("hubspot_update_objects", "daimon-mcp/hubspot_update_objects"),
+        ):
             result = await decide(_proxy(inner))
             assert not result.allow
-            assert f"denies daimon-mcp/{inner}" in (result.deny_message or "")
+            assert f"denies {label}." in (result.deny_message or "")
 
 
 async def test_a_wildcard_row_does_nothing_for_other_servers_or_without_the_daimon_endpoint(
@@ -1104,7 +1107,10 @@ async def test_an_agent_without_daimon_rules_costs_no_lookup_and_keeps_every_car
     assert looked_up == ["linear/get_issue"]
 
 
-async def test_a_failed_rule_read_on_a_daimon_call_asks_in_chat_and_refuses_unattended() -> None:
+@pytest.mark.parametrize("answer", ["denied", "approved"])
+async def test_a_failed_rule_read_on_a_daimon_call_asks_in_chat_and_refuses_unattended(
+    answer: ConfirmationAnswer,
+) -> None:
     async def failed(_call: ToolCall) -> ResolvedAgentToolRule | None:
         raise RuntimeError("database down")
 
@@ -1112,7 +1118,7 @@ async def test_a_failed_rule_read_on_a_daimon_call_asks_in_chat_and_refuses_unat
 
     async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
         prompts.append(prompt)
-        return "denied"
+        return answer
 
     chat = interactive_decider(
         _ON,
@@ -1125,7 +1131,12 @@ async def test_a_failed_rule_read_on_a_daimon_call_asks_in_chat_and_refuses_unat
     routine = unattended_decider(
         _ON, trusted_servers=frozenset({_DAIMON}), rules_for=failed, daimon_rules=True
     )
-    assert not (await chat(_proxy("get_session"))).allow
+    result = await chat(_proxy("get_session"))
+    assert not result.allow
+    if answer == "approved":
+        assert result.deny_message == (
+            """Refused: could not check this agent's rule for "Look up a conversation"."""
+        )
     assert len(prompts) == 1 and prompts[0].tool_rule is None
     assert not (await routine(_proxy("get_session"))).allow
 
@@ -1288,7 +1299,7 @@ async def test_a_channel_rule_on_a_publish_tool_cards_everywhere_and_denies_in_i
         )
 
     refused = await decider("home")(publish)
-    assert not refused.allow and "denies daimon-mcp/publish_report" in (refused.deny_message or "")
+    assert not refused.allow and 'denies "Publish a report".' in (refused.deny_message or "")
     assert prompts == []
     elsewhere = await decider("elsewhere")(publish)
     assert elsewhere.allow and len(prompts) == 1, "no rule here, but the publish card still shows"

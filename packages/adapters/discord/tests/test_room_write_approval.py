@@ -215,6 +215,7 @@ async def card_case(db_committing_engine, db_clean, request):
             "channel_scoped": False,
             "door": {
                 "tools": [["change", "write"]],
+                "titles": {"change": "Save a change"},
                 "cards": {
                     "change": {
                         "question": "Save this change?",
@@ -461,7 +462,7 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
     assert result.result().allow is (state == "approved")
     if state == "denied":
         reason = result.result().deny_message
-        assert reason is not None and reason.startswith("The user denied ")
+        assert reason is not None and reason.startswith('The user denied "Save a change";')
         assert (
             await card.case.commit(card.case.claim(), seconds=2)
         ).outcome is not proofs.Outcome.CLAIMED
@@ -703,7 +704,7 @@ async def test_turn_ends_with_the_stored_notice(card_case, end, monkeypatch):
     if end == "stop":
         assert result.deny_message == REFUSE_WRITE_NEEDS_PERSON
     else:
-        assert result.deny_message.startswith("Nobody approved ")
+        assert result.deny_message.startswith('Nobody approved "Save a change" in time,')
     assert not any(isinstance(event, proofs.Press) for event in card.events)
     assert (await card.stored()).status == ("retired" if end == "stop" else "expired")
     notice = "Nothing changed." if end == "stop" else "Expired"

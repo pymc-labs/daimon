@@ -25,10 +25,9 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, PROXY_TOOL_NAME
-from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line, reviewed_tool_title
 from daimon.core.turn.outcomes import (
     current_outcome,
-    server_tool_title,
     tool_server_names_shown,
 )
 from daimon.core.turn.state import ContentBlock, ToolUseBlock, daimon_tool_input
@@ -308,17 +307,14 @@ def _named(call: ToolUseBlock) -> tuple[str, str, str | None]:
     printable characters, and each adapter escapes its own markup. Daimon's search proxy
     shows the tool it runs, only ever in Daimon's own words for it.
     """
-    name, title = call.name, None
+    name = call.name
     server = call.mcp_server_name
-    if call.mcp_server_name == DAIMON_SERVER_NAME:
+    if server == DAIMON_SERVER_NAME:
         inner: object = call.input.get("name")
         if name == PROXY_TOOL_NAME and isinstance(inner, str) and inner in DAIMON_TOOL_TITLES:
             name = inner
-        title = DAIMON_TOOL_TITLES.get(name)
-    elif server:
-        title = server_tool_title(server, name)
     icon, spelled_out = _humanize(name)
-    if shown_title := one_line(title or ""):
+    if shown_title := reviewed_tool_title(server, name):
         return icon, _clip(shown_title), None
     return icon, _clip(spelled_out), server if server and tool_server_names_shown() else None
 

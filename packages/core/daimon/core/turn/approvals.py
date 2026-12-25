@@ -73,6 +73,7 @@ from daimon.core.tool_safety import (
     stricter_agent_tool_rule,
     unwrap_daimon_call,
 )
+from daimon.core.tool_titles import refusal_tool_name
 from daimon.core.turn.posture import (
     PolicyApproval,
     RequireApproval,
@@ -1020,28 +1021,30 @@ def refusal_message(call: ToolCall, verdict: ToolVerdict) -> str:
     """What the model is told when `call` is refused without a person."""
     if verdict.reason == "denied_by_operator":
         return operator_refusal(call.key)
+    name = refusal_tool_name(call.key)
     if verdict.reason == "agent_rule_deny":
-        return f"Refused: this agent's tool rule denies {call.key}. Do not retry it."
+        return f"Refused: this agent's tool rule denies {name}. Do not retry it."
     if verdict.reason == "agent_rule_ask":
         return (
-            f"Refused: this agent's tool rule requires approval for {call.key}, "
+            f"Refused: this agent's tool rule requires approval for {name}, "
             "and nobody is here to approve. Do not retry it."
         )
     if verdict.reason == "unattended_publish":
         return (
-            f"Refused: {call.tool_name} publishes, which this agent does only after the "
+            f"Refused: {name} publishes, which this agent does only after the "
             "requester approves it, and nobody is here to approve. Do not retry it in this run."
         )
     return (
-        f"Refused: {call.key} changes data outside this conversation and nobody is here to "
+        f"Refused: {name} changes data outside this conversation and nobody is here to "
         "approve it, so it did not run. Do not retry it in this run; report what you "
         "would have written instead."
     )
 
 
 def _card_failed_message(call: ToolCall) -> str:
+    name = refusal_tool_name(call.key)
     return (
-        f"The approval card for {call.key} could not be shown, so it did not run and the "
+        f"The approval card for {name} could not be shown, so it did not run and the "
         "person did not refuse it. Do not retry it. Tell the person in one line that the "
         "approval card could not be shown, so nothing was changed, and they can ask again."
     )
@@ -1056,15 +1059,21 @@ def _answer_message(call: ToolCall, answer: str) -> str:
     return not_approved_message(call.key, expired=answer == "expired")
 
 
-def not_approved_message(key: str, *, expired: bool) -> str:
+def not_approved_message(
+    key: str,
+    *,
+    expired: bool,
+    reviewed_titles: Mapping[str, Mapping[str, str]] | None = None,
+) -> str:
     """What the agent is told when a person left or cancelled an approval card."""
+    name = refusal_tool_name(key, reviewed_titles=reviewed_titles)
     if expired:
         return (
-            f"Nobody approved {key} in time, so it did not run. Do not retry it. "
+            f"Nobody approved {name} in time, so it did not run. Do not retry it. "
             "Tell the person in one line: ask again and approve the card when it appears."
         )
     return (
-        f"The user denied {key}; it did not run. Do not retry it. Ask them what they want instead."
+        f"The user denied {name}; it did not run. Do not retry it. Ask them what they want instead."
     )
 
 
@@ -1357,7 +1366,8 @@ def interactive_decider(
                                 ),
                             )
                             if not read_failed
-                            else f"Refused: could not check this agent's rule for {call.key}."
+                            else "Refused: could not check this agent's rule for "
+                            f"{refusal_tool_name(call.key)}."
                         ),
                     )
             return ToolConfirmationResult(
@@ -1456,9 +1466,10 @@ def _selected_only(
             call.server_name in trusted_servers and call.tool_name in confirmed_tools
         ):
             return await decide(call)
+        name = refusal_tool_name(call.key)
         return ToolConfirmationResult(
             allow=False,
-            deny_message=f"Refused: {call.key} waits for an approval nobody here can give, "
+            deny_message=f"Refused: {name} waits for an approval nobody here can give, "
             "so it did not run. Do not retry it.",
         )
 

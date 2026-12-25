@@ -1574,6 +1574,8 @@ class RoomWriteApprovals:
         return ToolConfirmationResult(
             allow=False,
             deny_message=not_approved_message(
-                f"{row.server}/{row.tool}", expired=notice_row.status == "expired"
+                f"{row.server}/{row.tool}",
+                expired=notice_row.status == "expired",
+                reviewed_titles={server.name: server.door.titles},
             ),
         )
