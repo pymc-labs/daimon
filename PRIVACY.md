@@ -111,6 +111,7 @@ workspace retired.
 | Finished task requests | 30 days | [`DAIMON_RETENTION__TASK_CONTINUATIONS_DAYS`](docs/configuration.md#daimon_retention__task_continuations_days) |
 | Changes to company data confirmed in your own app: the values and the answer | 24 hours after the change ended | Fixed |
 | The same changes: who, when, which tool and how it ended | 30 days after the change ended | Fixed |
+| The token of a tool-server sign-in that did not finish | 24 hours | Fixed |
 | Uploads with no owner (routine files awaiting delivery: 7 days) | 24 hours | Fixed |
 | File and team lookups for a change you may ask for | 30 minutes, then deleted within about an hour | Fixed |
 | A permission to edit a file, and the record of its edits | 24 hours after it ended; it lasts at most 30 minutes | Fixed |

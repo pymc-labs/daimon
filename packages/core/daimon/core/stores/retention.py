@@ -17,6 +17,7 @@ from daimon.core._models import (
     AgentChatConversation,
     ChannelChange,
     ComputeTaskRecord,
+    ConnectorToken,
     CredentialRequest,
     DirectMessageConversation,
     GitHubAccessRequest,
@@ -305,6 +306,33 @@ async def delete_credential_requests(
     condition = and_(closed_at < before, ~signed_in)
     return await _delete_batch(
         session, CredentialRequest, condition, limit, order=closed_at, cursor=cursor
+    )
+
+
+async def delete_unfinished_sign_in_tokens(
+    session: AsyncSession, *, before: datetime, limit: int, cursor: Position | None = None
+) -> int:
+    """People's connector tokens stored before the cutoff whose sign-in has no finished mark.
+
+    The person disconnected, or the sign-in failed after its token was stored. A finished
+    sign-in keeps its mark as long as its token (`delete_credential_requests` keeps the
+    record), and a new one is marked within its callback, so the cutoff must leave that
+    time. A sign-in again restarts `created_at`; a refresh does not. The agent's own
+    tokens (no account) have no sign-in record and stay.
+    """
+    _check(before)
+    finished = exists().where(
+        McpOAuthFlow.tenant_id == ConnectorToken.tenant_id,
+        McpOAuthFlow.account_id == ConnectorToken.account_id,
+        McpOAuthFlow.agent_id == ConnectorToken.agent_id,
+        func.rtrim(McpOAuthFlow.mcp_server_url, "/") == func.rtrim(ConnectorToken.server_url, "/"),
+        McpOAuthFlow.completed_at.is_not(None),
+    )
+    condition = and_(
+        ConnectorToken.account_id.is_not(None), ConnectorToken.created_at < before, ~finished
+    )
+    return await _delete_batch(
+        session, ConnectorToken, condition, limit, order=ConnectorToken.created_at, cursor=cursor
     )
 
 

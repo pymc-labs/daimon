@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any, cast
 
 from daimon.core._models import McpOAuthFlow
+from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.stores.domain import McpOAuthFlowRow, McpOAuthGrantRow, McpSignInRow
 from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -199,18 +200,20 @@ async def forget_account_sign_in(
     """Clear the completed mark of the person's flows for one agent and server.
 
     The rows stay as the handshake's record; without the mark the person no longer counts
-    as signed in. Returns how many flows were cleared.
+    as signed in. Every spelling of the server's URL counts (`same_mcp_url`). Returns how
+    many flows were cleared.
     """
-    result = await session.execute(
-        update(McpOAuthFlow)
-        .where(
+    rows = await session.execute(
+        select(McpOAuthFlow.state, McpOAuthFlow.mcp_server_url).where(
             McpOAuthFlow.tenant_id == tenant_id,
             McpOAuthFlow.account_id == account_id,
             McpOAuthFlow.agent_id == agent_id,
-            func.rtrim(McpOAuthFlow.mcp_server_url, "/") == server_url.rstrip("/"),
             McpOAuthFlow.completed_at.is_not(None),
         )
-        .values(completed_at=None)
+    )
+    states = [state for state, url in rows.tuples() if same_mcp_url(url, server_url)]
+    result = await session.execute(
+        update(McpOAuthFlow).where(McpOAuthFlow.state.in_(states)).values(completed_at=None)
     )
     await session.flush()
     return cast(CursorResult[Any], result).rowcount

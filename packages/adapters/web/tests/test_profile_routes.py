@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+import anthropic
 import httpx
 import pytest
 from daimon.adapters.web import profile as profile_module
@@ -19,6 +20,7 @@ from daimon.core._models import WebPerson
 from daimon.core.config import Settings
 from daimon.core.errors import StoreError
 from daimon.core.features.registry import BACKEND_NAMES
+from daimon.core.mcp_oauth.connector_tokens import connector_access_token
 from daimon.core.platform_words import WORDS
 from daimon.core.stores import (
     accounts,
@@ -36,6 +38,7 @@ from daimon.core.stores import (
 from daimon.core.stores.domain import CHAT_PLATFORMS, Platform, WebPersonRow
 from daimon.core.web_admin import token_sha256
 from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
+from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
     enable_all_providers,
     make_account,
@@ -43,6 +46,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_web_person,
 )
+from daimon.testing.mcp_sign_ins import SIGN_IN_URL, SignInVaults, record_sign_in, store_token
 from daimon.testing.turn_router import build_turn_router
 from mux.profiles import (
     INLINE_REUSE,
@@ -91,7 +95,9 @@ class Rig:
         ws = await funded_workspace(self.factory)
         if visitor:
             ws = Workspace(ws.tenant_id, await visitor_of(self.factory, ws))
-        self.turns = build_turns(self.factory, build_turn_router(str(ws.tenant_id)), self.tmp_path)
+        router = build_turn_router(str(ws.tenant_id))
+        self.vaults = SignInVaults(router)
+        self.turns = build_turns(self.factory, router, self.tmp_path)
         self.token = await signed_in(self.factory, ws.person)
         async with self.factory() as db:
             tenant = await tenants.get_tenant(db, ws.tenant_id)
@@ -216,6 +222,47 @@ async def test_the_last_sign_in_stays_and_a_spare_can_go(rig: Rig) -> None:
         )
         assert (await client.delete(f"/api/profile/sign-ins/{spare}")).status_code == 200
         assert len((await client.get("/api/profile")).json()["sign_ins"]) == 1
+
+
+async def test_disconnecting_a_tool_server_leaves_no_key_and_never_claims_success_early(
+    rig: Rig,
+) -> None:
+    async with rig.open() as (client, ws):
+        fernet, agent_id = make_fernet(), uuid.uuid4()
+        owner = {
+            "tenant_id": ws.tenant_id,
+            "account_id": ws.person.account_id,
+            "agent_id": agent_id,
+        }
+        async with rig.factory.begin() as db:
+            await record_sign_in(db, **owner)
+            await store_token(db, fernet, **owner)
+        rig.vaults.hold(ws.person.account_id, agent_id)
+        listed = (await client.get("/api/profile")).json()["connections"]
+        assert [(c["kind"], c["key"]) for c in listed] == [("mcp", SIGN_IN_URL)], listed
+        body = {"kind": "mcp", "agent_id": str(agent_id), "key": SIGN_IN_URL}
+
+        rig.vaults.refusing = True
+        with pytest.raises(anthropic.PermissionDeniedError):  # a 500 page: a copy is left
+            await client.post("/api/profile/connections/disconnect", json=body)
+        rig.vaults.refusing = False
+        done = await client.post("/api/profile/connections/disconnect", json=body)
+        assert (done.status_code, done.json()) == (200, {"ok": True}), done.text
+
+        assert (await client.get("/api/profile")).json()["connections"] == []
+        assert rig.vaults.credentials == {}, "the vault copy went"
+        key = await connector_access_token(
+            rig.factory,
+            tenant_id=ws.tenant_id,
+            agent_id=agent_id,
+            server_url=SIGN_IN_URL,
+            requester_account_id=ws.person.account_id,
+            hide_personal=False,
+            fernet=fernet,
+        )
+        assert key is None, "the relay has no key for them"
+        again = await client.post("/api/profile/connections/disconnect", json=body)
+        assert again.status_code == 404, "there is nothing left to disconnect"
 
 
 def _assert_preview_identity(
