@@ -146,10 +146,12 @@ def without_removed_blocks(
     values: Mapping[str, object], environ: Mapping[str, str]
 ) -> dict[str, object]:
     """Raw settings input minus removed blocks, each variable of one logged by its name: from
-    `environ`, from a `.env` file (which passes it on flat, as `daimon_<block>__<field>`) and
-    from a block passed in directly."""
+    `environ`, from a `.env` file (which passes it on flat, as `<block>__<field>`, and before
+    pydantic-settings 2.16 as `daimon_<block>__<field>`) and from a block passed in directly."""
     prefixes = tuple(f"DAIMON_{block.upper()}__" for block in REMOVED_BLOCKS)
-    found = {name.upper() for name in (*environ, *values) if name.upper().startswith(prefixes)}
+    flat = {name: f"DAIMON_{name.upper().removeprefix('DAIMON_')}" for name in values}
+    found = {name.upper() for name in environ if name.upper().startswith(prefixes)}
+    found |= {variable for variable in flat.values() if variable.startswith(prefixes)}
     for block in REMOVED_BLOCKS:
         passed = values.get(block)
         if isinstance(passed, dict):
@@ -161,5 +163,5 @@ def without_removed_blocks(
     return {
         key: value
         for key, value in values.items()
-        if key not in REMOVED_BLOCKS and not key.upper().startswith(prefixes)
+        if key not in REMOVED_BLOCKS and not flat[key].startswith(prefixes)
     }
