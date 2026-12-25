@@ -1,0 +1,59 @@
+"""In-memory capture for tests that exercise the production Sentry setup."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from functools import partial
+from typing import TYPE_CHECKING
+
+import pytest
+import sentry_sdk
+from daimon.core.observability import init_sentry
+from sentry_sdk.transport import Transport
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
+    from sentry_sdk.envelope import Envelope
+    from sentry_sdk.integrations import Integration
+
+
+class CapturingTransport(Transport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: list[object] = []
+
+    def capture_envelope(self, envelope: Envelope) -> None:
+        for item in envelope.items:
+            self.payloads.append(
+                item.payload.json if item.payload.json is not None else item.payload.bytes
+            )
+
+    def rendered(self) -> str:
+        return repr(self.payloads)
+
+
+@contextmanager
+def capture_sentry(*, integrations: Sequence[Integration] = ()) -> Iterator[CapturingTransport]:
+    transport = CapturingTransport()
+    global_scope = sentry_sdk.get_global_scope()
+    previous_client = global_scope.client
+
+    with sentry_sdk.isolation_scope(), pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(sentry_sdk, "init", partial(sentry_sdk.init, transport=transport))
+        try:
+            init_sentry(
+                dsn="https://public@o0.ingest.sentry.io/0",
+                environment="test",
+                process="mcp",
+                release=None,
+                traces_sample_rate=1.0,
+                integrations=list(integrations),
+            )
+            yield transport
+        finally:
+            client = global_scope.client
+            # A client can propagate traces even after its transport is closed.
+            global_scope.set_client(previous_client)
+            if client is not previous_client:
+                client.close()

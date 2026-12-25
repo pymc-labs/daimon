@@ -15,6 +15,8 @@ import pytest
 from daimon.adapters.cli.commands import watches as watch_commands
 from daimon.adapters.cli.commands.watches import watches_app
 from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import agent_backends
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.builders import new_thread_session
 from daimon.testing.factories import make_tenant
@@ -37,7 +39,7 @@ async def operator(db_nullpool_engine, db_clean, monkeypatch):
         tenant = await make_tenant(db, platform="discord", workspace_id=GUILD)
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=factory, anthropic=object(), settings=None)
 
     async def agent(*_args, **_kwargs):
@@ -475,26 +477,51 @@ async def test_go_live_and_full_import_leave_another_agents_timers_alone(
     ]
 
 
-async def test_go_live_names_the_timers_an_agent_off_managed_agents_cannot_run(
-    operator, tmp_path, monkeypatch
-):
-    async def off_managed_agents(*_args, **_kwargs):
-        return False
+async def put_backend(operator, backend: str) -> None:
+    async with operator.factory.begin() as db:
+        await agent_backends.put_revision(
+            db,
+            tenant_id=operator.tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=operator.tenant.id, ma_agent_id="agent-1"),
+            local=1,
+            backend=backend,
+            model="m",
+            digest="d",
+            previous_local=None,
+            agent_name="analyst",
+            preview_digest="d",
+        )
 
-    monkeypatch.setattr(watch_commands, "agent_runs_scope_timers", off_managed_agents)
+
+async def go_live_with_timers(operator, tmp_path, backend: str):
+    await put_backend(operator, backend)
     tenant = str(operator.tenant.id)
     timers = [timer("room", place="channel"), timer("dm", place="direct-message"), timer("t")]
     await run("import", str(manifest(tmp_path, timers=timers)), "--tenant", tenant)
+    return await run(*GO_LIVE, tenant, "--agent-id", "agent-1", "--agent-name", "analyst")
 
-    live = await run(*GO_LIVE, tenant, "--agent-id", "agent-1", "--agent-name", "analyst")
+
+async def test_go_live_names_the_timers_an_openai_agent_cannot_run(operator, tmp_path):
+    live = await go_live_with_timers(operator, tmp_path, "openai")
 
     assert live.exit_code == 0, live.output
     assert "timer dm not scheduled" in live.output and "timer room not scheduled" in live.output
-    assert "timers not_scheduled=2 scheduled=1" in live.output, live.output
+    assert "OpenAI" in live.output and "timers not_scheduled=2 scheduled=1" in live.output
     held = await rows(
         operator, "SELECT source_id FROM held_timers WHERE outcome IS NULL ORDER BY 1"
     )
     assert held == [("dm",), ("room",)], "they stay held, never counted as scheduled"
+
+
+@pytest.mark.parametrize("backend", ["selfhosted", "gemini"])
+async def test_go_live_schedules_dm_and_channel_timers_of_agents_that_can_run_them(
+    operator, tmp_path, backend
+):
+    live = await go_live_with_timers(operator, tmp_path, backend)
+
+    assert live.exit_code == 0, live.output
+    assert "not scheduled" not in live.output and "timers scheduled=3" in live.output, live.output
+    assert await rows(operator, "SELECT 1 FROM held_timers WHERE outcome IS NULL") == []
 
 
 async def test_each_callback_watch_commits_on_its_own(operator, tmp_path, monkeypatch):

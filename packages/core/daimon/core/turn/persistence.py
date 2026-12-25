@@ -67,6 +67,10 @@ class _CancelledBeforeSend(Exception):
 current_persistence: ContextVar[TurnPersistence | None] = ContextVar(
     "turn_persistence", default=None
 )
+# The prepared turn may need its fence for a terminal write after the pump stops.
+before_lease_release: ContextVar[
+    Callable[[TurnPersistence, Lease, bool], Awaitable[None]] | None
+] = ContextVar("before_turn_lease_release", default=None)
 
 
 class UncertainSend(Exception):
@@ -356,6 +360,7 @@ class TurnPersistence:
         self._lease = await self._acquire_lease()
         work: asyncio.Task[T] | None = None
         renew: asyncio.Task[None] | None = None
+        timed_out = False
         try:
             # A binding CAS while acquisition waited must not route a stale turn.
             await self._check_binding(queued=self._lease_wait is not None)
@@ -373,6 +378,9 @@ class TurnPersistence:
             if renew in done:
                 await renew  # A renewal failure owns the exit, even if the pump also finished.
             return await work
+        except TimeoutError:
+            timed_out = True
+            raise
         finally:
 
             async def cleanup() -> None:
@@ -383,9 +391,13 @@ class TurnPersistence:
                 await asyncio.gather(
                     *(cast(Awaitable[object], task) for task in tasks), return_exceptions=True
                 )
-                with contextlib.suppress(StaleFence):
-                    await self.store.release_lease(self._fence())
-                self._lease = None
+                try:
+                    if (before_release := before_lease_release.get()) is not None:
+                        await before_release(self, self._fence(), timed_out)
+                finally:
+                    with contextlib.suppress(StaleFence):
+                        await self.store.release_lease(self._fence())
+                    self._lease = None
 
             pending = asyncio.ensure_future(cleanup())
             _PENDING_FINALIZERS.add(pending)
@@ -732,6 +744,12 @@ class TurnPersistence:
             fence=self._fence(),
             resource=session,
         )
+
+    async def cancel_asked(self, session: ResourceRef) -> bool:
+        """Whether this turn durably asked to stop (a `mutate` cancel), as read after a restart."""
+        self.check_session(self.scope, session)
+        key = f"{self.operation_key}:cancel:0"
+        return await self.store.get_operation(self.scope, key) is not None
 
     async def gap(self, session: ResourceRef) -> None:
         """Checkpoint a stream ending without inventing a terminal outcome."""

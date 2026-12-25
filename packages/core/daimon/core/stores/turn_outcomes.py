@@ -9,8 +9,9 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from daimon.core._models import ThreadSession, TurnOutcome
+from daimon.core._models import ThreadSession, TurnOutcome, UsageEvent
 from daimon.core.context_prompt import TurnContext
+from daimon.core.stores.turn_usage import marked_calls, turn_cost
 
 if TYPE_CHECKING:
     from daimon.core.turn.termination import TerminationReason
@@ -54,18 +55,19 @@ class OutcomeRecord:
 
 
 async def record(session: AsyncSession, outcome: OutcomeRecord) -> None:
-    """Store the outcome and mark its conversation used.
+    """Store the outcome and mark its conversation used on the first insert.
 
     Every turn kind (chat, MCP, watch, continuation, routine, job) records an
     outcome, so this is where a thread mapping's `last_turn_at`, the clock
     conversation retention ages from, moves forward.
     """
-    await session.execute(
+    inserted = await session.scalar(
         insert(TurnOutcome)
         .values(**asdict(outcome))
         .on_conflict_do_nothing(index_elements=[TurnOutcome.id])
+        .returning(TurnOutcome.id)
     )
-    if outcome.tenant_id is None or outcome.session_id is None:
+    if inserted is None or outcome.tenant_id is None or outcome.session_id is None:
         return
     await session.execute(
         update(ThreadSession)
@@ -165,6 +167,8 @@ class AnswerStats:
     cost_usd: Decimal
     costed: int
     """Completed answers the cost average is over: those with a known cost."""
+    estimated: bool = False
+    """Whether the cost average holds an estimate: a request priced before its usage was read."""
 
 
 async def answer_stats(
@@ -184,8 +188,15 @@ async def answer_stats(
                 func.count().filter(TurnOutcome.recovered),
                 func.percentile_cont(0.5).within_group(TurnOutcome.duration_ms).filter(completed),
                 func.percentile_cont(0.95).within_group(TurnOutcome.duration_ms).filter(completed),
-                func.coalesce(func.sum(TurnOutcome.cost_usd).filter(completed), 0),
-                func.count().filter(and_(completed, TurnOutcome.cost_usd.is_not(None))),
+                func.coalesce(func.sum(turn_cost()).filter(completed), 0),
+                func.count().filter(and_(completed, turn_cost().is_not(None))),
+                func.count().filter(
+                    and_(
+                        completed,
+                        turn_cost().is_not(None),
+                        marked_calls(UsageEvent.estimated) > 0,
+                    )
+                ),
             ).where(
                 TurnOutcome.tenant_id == tenant_id,
                 TurnOutcome.started_at >= since,
@@ -203,6 +214,7 @@ async def answer_stats(
         p95_ms=None if row[5] is None else float(row[5]),
         cost_usd=Decimal(row[6]),
         costed=int(row[7]),
+        estimated=int(row[8]) > 0,
     )
 
 

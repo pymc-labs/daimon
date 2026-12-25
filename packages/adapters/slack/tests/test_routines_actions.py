@@ -137,6 +137,44 @@ def _delete_payload(
 
 
 @pytest.mark.asyncio
+async def test_create_routine_captures_local_listing_timeout(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.slack.routines_panel import actions
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    from structlog.testing import capture_logs
+
+    client = MagicMock()
+    client.views_push = AsyncMock()
+    runtime = MagicMock()
+    runtime.anthropic = None
+    runtime.sessionmaker = async_sessionmaker()
+    capture = MagicMock()
+    monkeypatch.setattr(actions, "resolve_web_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(actions, "resolve_is_admin", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "capture_exception_with_scope", capture)
+    error = PoolTimeoutError()
+    checkouts = fail_agent_checkout(monkeypatch, "list", error)
+    payload = {
+        "team": {"id": _TEAM_ID},
+        "user": {"id": _USER_ID},
+        "actions": [{"action_id": "routines_create"}],
+    }
+
+    with capture_logs() as logs:
+        await handle_routine_action(runtime, payload)
+
+    assert checkouts == ["list"]
+    failures = [row for row in logs if row["event"] == "slack.routine_action_failed"]
+    assert [(row["action_id"], row["log_level"]) for row in failures] == [
+        ("routines_create", "error")
+    ]
+    capture.assert_called_once_with(error)
+    client.views_push.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_handle_routine_action_pause_flips_enabled_to_false_and_triggers_views_update(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

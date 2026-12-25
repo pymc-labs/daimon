@@ -32,20 +32,59 @@ from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 import jwt as pyjwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.core.erasure_wire import erasure_body
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_ascii_mcp_url
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
+from daimon.core.token_exchange import SUBJECT_TOKEN_TTL
 from daimon.core.turn_origin import origin_place
+from daimon_door import (
+    CardWrite,
+    Document,
+    FileGrantWrite,
+    GateOff,
+    LiveCaller,
+    PersonalCaller,
+    Placed,
+    Read,
+    digest,
+    document_text,
+    key_id,
+    may_run_under_sitting,
+    strict_json,
+)
 
 if TYPE_CHECKING:
+    from daimon.core.config import DoorServer, McpIdentitySettings, Settings
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.signed_room import SignedRoom
     from daimon.core.stores.domain import WatchRow
+    from daimon.core.stores.erasure_work import ErasureWorkRow
+
+type SessionKind = Literal["private", "room"]
+
+SESSION_KIND_CLAIM: Final = "session_kind"
+RECEIVER_SESSION_CLAIM: Final = "daimon_session_receiver"
+PRIVATE_DRAFT: Final = "google_mail_draft"
+
+
+def session_kind_for_thread(thread_id: str) -> SessionKind:
+    return "private" if thread_id.startswith("dm:") else "room"
+
+
+def parse_session_kind(value: object) -> SessionKind | None:
+    if value == "private":
+        return "private"
+    if value == "room":
+        return "room"
+    return None
+
 
 #: Relay path under the app root; the server's configured name follows it.
 RELAY_PATH: Final = "/mcp-identity"
 #: Signed chat-credential claim binding a relay credential to one session.
 RELAY_CLAIM: Final = "daimon_relay"
+DOOR_CLAIM: Final = "daimon_door"
 #: The longest `routine` claim a server accepts.
 ROUTINE_CLAIM_MAX: Final = 80
 #: Why a call runs without a fresh message, as the `wake` claim says: `turn`, a person's
@@ -130,6 +169,10 @@ def relay_url(public_url: str, name: str) -> str:
 
 
 _RELAY_NAME: Final = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+
+
+def parse_session_receiver(value: object) -> str | None:
+    return value if isinstance(value, str) and _RELAY_NAME.fullmatch(value) else None
 
 
 def relay_server_name(url: str, public_url: str) -> str | None:
@@ -375,6 +418,23 @@ def parse_relay_claim(raw: object) -> RelayBinding:
         dm_channel=cast("str | None", dm_channel),
         workflow_run_id=None if run is None else uuid.UUID(cast("str", run)),
     )
+
+
+def parse_door_binding(raw: object) -> RelayBinding:
+    if not isinstance(raw, Mapping):
+        raise ValueError("invalid personal relay binding")
+    claim = cast("Mapping[str, object]", raw)
+    if set(claim) != {"agent_name", "session", "grant"}:
+        raise ValueError("invalid personal relay binding")
+    try:
+        binding = parse_relay_claim(claim)
+        if binding.grant is None or str(uuid.UUID(binding.grant)) != binding.grant:
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid personal relay binding") from None
+    if binding.session_key is None or binding.claim() != claim:
+        raise ValueError("invalid personal relay binding")
+    return binding
 
 
 def _workflow_run_shape(claim: Mapping[str, object]) -> bool:
@@ -723,34 +783,230 @@ def workflow_revision(
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def sign_identity(
-    claims: IdentityClaims,
-    *,
-    key: Ed25519PrivateKey,
-    now: datetime,
-    ttl: timedelta = TOKEN_TTL,
-    jti: str | None = None,
-) -> str:
-    """Compact JWS, header `{"alg":"EdDSA","typ":"JWT"}`, with a fresh `jti` unless one is given.
+@dataclass(frozen=True, slots=True)
+class SignedEdit:
+    """One edit whose attempt is recorded: what is signed, and which way its permission came."""
 
-    A server may accept each `jti` once, so every relayed request gets its own token: a
-    replayed one is refused there. That stops a replay, not a stale claim."""
-    payload: dict[str, str | int] = {
-        **claims.payload(now=now, ttl=ttl),
-        "jti": jti or uuid.uuid4().hex,
-    }
-    return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+    tool: str
+    arguments: str
+    origin: Literal["chat", "app"]
+
+
+class ReservedAudience(ValueError):
+    """The configured identity key cannot issue for this receiver name."""
 
 
 class IdentitySigner:
-    """Signs one token per relayed request (`sign_identity`); nothing is cached or reused."""
+    """Signs ordinary identity and exchange tokens for one validated identity."""
 
-    def __init__(self, key: Ed25519PrivateKey, *, ttl: timedelta = TOKEN_TTL) -> None:
-        self._key = key
+    def __init__(
+        self,
+        key: Ed25519PrivateKey,
+        *,
+        door_names: frozenset[str],
+        doors: tuple[DoorServer, ...] = (),
+        ttl: timedelta = TOKEN_TTL,
+    ) -> None:
+        def encode(payload: dict[str, str | int]) -> str:
+            if payload["aud"] in door_names:
+                raise ReservedAudience("reserved identity audience")
+            return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+
+        def encode_door(
+            server: DoorServer,
+            workspace: str,
+            now: datetime,
+            document: Document | None,
+            *,
+            draft_arguments: str | None = None,
+            edit: SignedEdit | None = None,
+        ) -> tuple[str, str | None, str]:
+            if edit is not None:
+                if draft_arguments is not None or not edits(server, now, document, edit):
+                    raise ReservedAudience("receiver registration differs")
+                return encode_document(server, workspace, now, document)
+            draft = (
+                draft_arguments is not None
+                and document is not None
+                and isinstance(document.operation, GateOff)
+                and document.operation.by == "rule"
+                and isinstance(document.caller, LiveCaller)
+                and document.caller.person.email_how == "imported"
+                and isinstance(document.place, Placed)
+                and document.place.kind == "private"
+                and dict(server.door.tools).get(PRIVATE_DRAFT) == "write"
+                and document.operation.op
+                == digest(f"{server.name}\n{PRIVATE_DRAFT}\n{draft_arguments}")
+            )
+            if (draft_arguments is not None and not draft) or (
+                document is not None and not (isinstance(document.operation, Read) or draft)
+            ):
+                raise ReservedAudience("receiver registration differs")
+            return encode_document(server, workspace, now, document)
+
+        def edits(
+            server: DoorServer, now: datetime, document: Document | None, edit: SignedEdit
+        ) -> bool:
+            """A permission opened by a chat's card serves that chat's live person alone, and one
+            opened in the person's own app serves that person's app alone."""
+            if edit.origin not in ("chat", "app"):
+                return False
+            try:
+                arguments = strict_json(edit.arguments)
+                op = digest(f"{server.name}\n{edit.tool}\n{edit.arguments}")
+            except ValueError:
+                return False
+            carried = LiveCaller if edit.origin == "chat" else PersonalCaller
+            return (
+                document is not None
+                and isinstance(document.operation, FileGrantWrite)
+                and isinstance(document.caller, carried)
+                and document.caller.person.email_how == "imported"
+                and isinstance(document.place, Placed)
+                and document.place.kind == "private"
+                and may_run_under_sitting(dict(server.door.tools).get(edit.tool))
+                and document.operation.op == op
+                and isinstance(arguments, dict)
+                and arguments.get("file") == document.operation.file
+                and now.timestamp() < document.operation.until <= now.timestamp() + 1800
+            )
+
+        def encode_approved_write(
+            server: DoorServer, workspace: str, now: datetime, document: Document
+        ) -> tuple[str, str | None, str]:
+            if not isinstance(document.operation, CardWrite):
+                raise ReservedAudience("approved write required")
+            return encode_document(server, workspace, now, document)
+
+        def encode_document(
+            server: DoorServer, workspace: str, now: datetime, document: Document | None
+        ) -> tuple[str, str | None, str]:
+            """Bind the audience bytes and return only a digest for call correlation."""
+            if (
+                server not in doors
+                or server.workspaces is None
+                or workspace not in server.workspaces
+                or (document is not None and document.server != server.name)
+            ):
+                raise ReservedAudience("receiver registration differs")
+            issued = int(now.timestamp())
+            jti = uuid.uuid4().hex
+            payload: dict[str, str | int] = {
+                "iss": server.issuer,
+                "aud": server.audience,
+                "ws": workspace,
+                "iat": issued,
+                "exp": issued + int(TOKEN_TTL.total_seconds()),
+                "jti": jti,
+            }
+            text = None if document is None else document_text(document)
+            if text is not None:
+                payload["aud_sha"] = digest(text)
+            return (
+                pyjwt.encode(
+                    payload,
+                    key,
+                    algorithm="EdDSA",
+                    headers={"kid": key_id(key.public_key()), "typ": "JWT"},
+                ),
+                text,
+                digest(jti),
+            )
+
+        def encode_erasure(
+            *, settings: Settings, work: ErasureWorkRow, now: datetime
+        ) -> tuple[str, str | None, str, bytes]:
+            from daimon.core.door_registration import erasure_destination
+
+            destination = erasure_destination(settings, work=work)
+            if not isinstance(destination, tuple):
+                raise ReservedAudience(destination) from None
+            door, target = destination
+            if (
+                door.name not in door_names
+                # The same name can be attached to a replacement declaration.
+                or door not in doors
+            ):
+                raise ReservedAudience("registration_conflict")
+            body = erasure_body(
+                work.op,
+                account_id=work.account_id,
+                workspace=work.workspace,
+                server=work.server,
+                issuer=work.issuer,
+                origin=work.origin,
+            )
+            issued = int(now.timestamp())
+            payload: dict[str, str | int] = {
+                "iss": door.issuer,
+                "aud": door.audience,
+                "iat": issued,
+                "exp": issued + int(TOKEN_TTL.total_seconds()),
+                "jti": uuid.uuid4().hex,
+                "purpose": "erasure",
+                "op": work.op,
+                "body_sha": digest(body.decode("utf-8")),
+            }
+            token = pyjwt.encode(
+                payload,
+                key,
+                algorithm="EdDSA",
+                headers={"kid": key_id(key.public_key()), "typ": "JWT"},
+            )
+            return target, door.ca_certificate, token, body
+
+        self.door_token = encode_door
+        self.approved_write_token = encode_approved_write
+        self.erasure_request = encode_erasure
+        self._encode = encode
+        self._door_names = door_names
         self._ttl = ttl
 
-    def token(self, claims: IdentityClaims, *, now: datetime) -> str:
-        return sign_identity(claims, key=self._key, now=now, ttl=self._ttl)
+    @property
+    def door_names(self) -> frozenset[str]:
+        return self._door_names
+
+    def token(self, claims: IdentityClaims, *, now: datetime, jti: str | None = None) -> str:
+        payload: dict[str, str | int] = {
+            **claims.payload(now=now, ttl=self._ttl),
+            "jti": jti or uuid.uuid4().hex,
+        }
+        return self._encode(payload)
+
+    def subject_token(
+        self,
+        *,
+        issuer: str,
+        audience: str,
+        subject: str,
+        workspace: str,
+        now: datetime,
+        jti: str,
+    ) -> str:
+        issued = int(now.timestamp())
+        payload = {
+            "iss": issuer,
+            "aud": audience,
+            "iat": issued,
+            "exp": issued + int(SUBJECT_TOKEN_TTL.total_seconds()),
+            "jti": jti,
+            "sub": subject,
+            "ws": workspace,
+        }
+        return self._encode(payload)
+
+
+def identity_signer(identity: McpIdentitySettings) -> IdentitySigner | None:
+    """The sole issuing signer for a validated identity configuration."""
+    _ = identity.ordinary_servers
+    key = identity.signing_key
+    if key is None:
+        return None
+    return IdentitySigner(
+        load_signing_key(key.get_secret_value()),
+        door_names=identity.door_names,
+        doors=identity.doors,
+    )
 
 
 def matching_turn(

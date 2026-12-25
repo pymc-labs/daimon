@@ -44,6 +44,7 @@ jobs:
       daimon_digest: ${{ steps.soaked.outputs.daimon_digest }}
       notebook_digest: ${{ steps.soaked.outputs.notebook_digest }}
       report_digest: ${{ steps.soaked.outputs.report_digest }}
+      harness_digest: ${{ steps.soaked.outputs.harness_digest }}
       registry: ${{ steps.soaked.outputs.registry }}
     env:
       AR_HOST: ${{ vars.GCP_REGION }}-docker.pkg.dev
@@ -114,6 +115,21 @@ jobs:
             echo "$REGISTRY/daimon:$SHA was built from '$release', not from main at or before $SHA" >&2
             exit 1
           }
+          # Optional: staging tags a harness only where its harness VM ran. Only a missing
+          # tag means "no harness"; any other error fails.
+          if harness=$(gcloud artifacts docker images describe "$REGISTRY/daimon-harness:$SHA" \
+            --format='value(image_summary.digest)' 2>"$RUNNER_TEMP/harness.err"); then
+            [[ "$harness" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "Malformed harness digest '$harness' at $REGISTRY/daimon-harness:$SHA" >&2
+              exit 1
+            }
+          else
+            grep -q 'Image not found' "$RUNNER_TEMP/harness.err" \
+              || { cat "$RUNNER_TEMP/harness.err" >&2; exit 1; }
+            harness=""
+            echo "::notice::No soaked harness image at $REGISTRY/daimon-harness:$SHA; production keeps its harness."
+          fi
+          echo "harness_digest=$harness" >> "$GITHUB_OUTPUT"
           echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
 
   deploy:
@@ -129,6 +145,7 @@ jobs:
       daimon_digest: ${{ needs.validate.outputs.daimon_digest }}
       notebook_digest: ${{ needs.validate.outputs.notebook_digest }}
       report_digest: ${{ needs.validate.outputs.report_digest }}
+      harness_digest: ${{ needs.validate.outputs.harness_digest }}
       source_registry: ${{ needs.validate.outputs.registry }}
 
   # A real turn per backend right after the deploy; a failed canary turns the promote red.
@@ -138,6 +155,7 @@ jobs:
     needs: deploy
     if: vars.PRODUCTION_CANARY == 'true'
     permissions:
+      actions: read
       contents: read
       id-token: write
     uses: ./.github/workflows/canary.yml

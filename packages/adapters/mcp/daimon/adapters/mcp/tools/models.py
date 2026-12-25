@@ -1,33 +1,30 @@
 """``list_models``: the models an agent here can be set to, by name, with list prices.
 
 Read-only. It answers "what models can I use?" and "what does luna cost?" from
-the same priced, runnable catalog the model-name resolver uses, filtered to the
-providers the caller's tenant has turned on, so every name it lists resolves
-and can be chosen here.
+the shared model list (`list_model_choices`): the priced, runnable catalog filtered
+to the providers the caller's tenant has turned on, plus the self-hosted models
+its harness offers, so every name it lists can be chosen here.
 """
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from fastmcp import Context, FastMCP
-from mux.contracts.ids import Provider
 from pydantic import JsonValue
 
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import ModelOffer
 
-def _list_models_impl(enabled: tuple[Provider, ...]) -> list[JsonValue]:
-    from daimon.core.agent_model_names import agent_catalog, model_name
-    from daimon.core.channel_backend import backend_is_enabled
+
+def _list_models_impl(offer: ModelOffer) -> list[JsonValue]:
+    from daimon.core.models_catalog import list_model_choices
 
     return [
-        {
-            "name": model_name(entry.model),
-            "id": entry.model.id,
-            "provider": entry.model.provider,
-            "price": entry.price,
-        }
-        for entry in agent_catalog()
-        if backend_is_enabled(entry.model.provider, enabled)
+        {"name": choice.label, "id": choice.id, "provider": choice.provider, "price": choice.price}
+        for choice in list_model_choices(offer=offer, default=None)
     ]
 
 
@@ -38,15 +35,17 @@ def register_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Use it to answer "what models can I use?" or "what does luna cost?", and
         to pick a name for an agent's model. Only providers this server has turned
-        on are listed, and every listed name (e.g. "Opus 5.5", "Astra", "Argon")
+        on are listed, and every listed name (e.g. "Opus 5.5", "Astra", "Carbon")
         is accepted wherever a model is named. Prices are list prices per million
-        tokens, before this server's markup.
+        tokens, before this server's markup; a model that can search says so.
         """
         from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
 
         auth = await _auth(ctx)
         service = make_backend_service(
-            runtime.session_factory, runtime.settings.turn, capture_source=NO_CAPTURE
+            runtime.session_factory,
+            runtime.settings.turn,
+            capture_source=NO_CAPTURE,
+            deployment=runtime.settings,
         )
-        policy = await service.tenant_policy(auth.tenant_id)
-        return _list_models_impl(tuple(policy.enabled_backends))
+        return _list_models_impl(await service.model_offer(auth.tenant_id))

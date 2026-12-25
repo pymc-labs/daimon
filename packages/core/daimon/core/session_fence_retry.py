@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import structlog
+from daimon.core.session_exit import ReleaseFailed
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +26,7 @@ _acquisitions: ContextVar[dict[str | int, float] | None] = ContextVar(
 
 #: Which acquisition failed: the advisory try-lock, a row taken NOWAIT (55P03), no
 #: pooled connection in time, or the acquisition deadline itself.
-FenceReason = Literal["advisory", "row_nowait", "pool_timeout", "deadline"]
+FenceReason = Literal["advisory", "row_nowait", "pool_timeout", "deadline", "query_timeout"]
 
 
 class FenceUnavailable(Exception):
@@ -37,6 +38,27 @@ class FenceUnavailable(Exception):
         self.reason: FenceReason = reason
 
 
+def _deadline(key: str | int, timeout_s: float | None) -> float:
+    from daimon.core.turn.ceiling import (
+        TURN_CEILING_S,
+        current_turn_deadline,
+        remaining_s,
+    )
+
+    if timeout_s is None:
+        timeout_s = TURN_CEILING_S
+        turn_deadline = current_turn_deadline.get()
+        if turn_deadline is not None:
+            timeout_s = max(
+                timeout_s,
+                remaining_s(turn_deadline, now=datetime.now(UTC)),
+            )
+
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    acquisitions = _acquisitions.get()
+    return deadline if acquisitions is None else acquisitions.setdefault(key, deadline)
+
+
 async def try_fence(
     db: AsyncSession,
     key: str | int,
@@ -45,40 +67,55 @@ async def try_fence(
     timeout_s: float | None = None,
     schema_scoped: bool = False,
 ) -> None:
-    # turn.__init__ imports preparation and mutation; keep this import lazy.
-    from daimon.core.turn.ceiling import TURN_CEILING_S, current_turn_deadline, remaining_s
+    await _try_until(db, key, shared, schema_scoped, _deadline(key, timeout_s))
 
-    acquisitions = _acquisitions.get()
-    if timeout_s is None:
-        # A holder is at most as long-lived as a turn: the standard ceiling, or the running
-        # turn's own deadline when its time limit allows longer.
-        timeout_s = TURN_CEILING_S
-        turn_deadline = current_turn_deadline.get()
-        if turn_deadline is not None:
-            timeout_s = max(timeout_s, remaining_s(turn_deadline, now=datetime.now(UTC)))
-    deadline = asyncio.get_running_loop().time() + timeout_s
-    if acquisitions is not None:
-        deadline = acquisitions.setdefault(key, deadline)
+
+async def try_fence_or_busy(
+    db: AsyncSession,
+    key: str | int,
+    *,
+    shared: bool = False,
+    timeout_s: float | None = None,
+    schema_scoped: bool = False,
+) -> None:
+    """For callers whose acquisition policy permits retrying a query timeout."""
+    deadline = _deadline(key, timeout_s)
     try:
-        async with asyncio.timeout_at(deadline):
+        await _try_until(db, key, shared, schema_scoped, deadline)
+    except TimeoutError as error:
+        raise FenceUnavailable(deadline, "query_timeout") from error
+
+
+async def _try_until(
+    db: AsyncSession,
+    key: str | int,
+    shared: bool,
+    schema_scoped: bool,
+    deadline: float,
+) -> None:
+    timer = asyncio.timeout_at(deadline)
+    try:
+        async with timer:
             function = "pg_try_advisory_xact_lock_shared" if shared else "pg_try_advisory_xact_lock"
             if isinstance(key, int):
                 argument = ":key"
             elif schema_scoped:
-                # Advisory locks are database-wide; one schema's tenants never
-                # contend with another's (test workers each own a schema).
                 argument = "hashtextextended(current_schema() || ':' || :key, 0)"
             else:
                 argument = "hashtextextended(:key, 0)"
+
             acquired = (
                 await db.execute(text(f"SELECT {function}({argument})"), {"key": key})
             ).scalar_one()
     except TimeoutError as error:
+        if not timer.expired():
+            raise
         raise FenceUnavailable(deadline, "deadline") from error
+
     if not acquired:
         raise FenceUnavailable(deadline, "advisory")
+    acquisitions = _acquisitions.get()
     if acquisitions is not None:
-        # Protected MA work and later acquisitions get no part of this budget.
         acquisitions.pop(key, None)
 
 
@@ -109,6 +146,8 @@ async def retry_fences[T](
             try:
                 return await operation()
             except FenceUnavailable as error:
+                if isinstance(error.__cause__, ReleaseFailed):
+                    raise
                 seen.add(error.reason)
                 remaining = error.deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:

@@ -14,15 +14,19 @@ from typing import Any, Final, cast
 
 import structlog
 from daimon.adapters.slack.admin import resolve_is_admin
+from daimon.adapters.slack.agent_setup.panel_views import SLACK_SELECT_LIMIT
 from daimon.adapters.slack.blockkit import notice_attachments, notice_fields
 from daimon.adapters.slack.interactions import resolve_web_client
+from daimon.adapters.slack.model_search import external_model_select, option_groups
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.models_catalog import option_value
 from daimon.core.thread_model_flow import (
     NOTHING_CHANGED,
     ThreadOption,
+    ThreadOptions,
     build_thread_pick,
     confirm_thread_pick,
     pick_thread_model,
@@ -56,16 +60,25 @@ def _text(text: str) -> dict[str, Any]:
     return {"type": "section", "text": {"type": "mrkdwn", "text": text[:3000]}}
 
 
-def _select_blocks(options: tuple[ThreadOption, ...], conversation_id: str) -> list[dict[str, Any]]:
-    select: dict[str, Any] = {
-        "type": "static_select",
-        "action_id": PICK_ACTION_ID,
-        "placeholder": {"type": "plain_text", "text": _PICK_PLACEHOLDER},
-        "options": [
-            {"text": {"type": "plain_text", "text": o.label[:75]}, "value": o.value[:75]}
-            for o in options
-        ],
+def _option(option: ThreadOption) -> dict[str, Any]:
+    return {
+        "text": {"type": "plain_text", "text": option.label[:75]},
+        "value": option_value(option.value),
     }
+
+
+def _select_blocks(options: ThreadOptions, conversation_id: str) -> list[dict[str, Any]]:
+    """A select of the options; past Slack's limit, one that searches the catalog."""
+    select: dict[str, Any]
+    if options.more:
+        select = external_model_select(action_id=PICK_ACTION_ID, placeholder=_PICK_PLACEHOLDER)
+    else:
+        select = {
+            "type": "static_select",
+            "action_id": PICK_ACTION_ID,
+            "placeholder": {"type": "plain_text", "text": _PICK_PLACEHOLDER},
+            "options": [_option(o) for o in options.options],
+        }
     return [
         _text(f"*{_TITLE}*\n{_PICK_PROMPT}"),
         {
@@ -74,6 +87,46 @@ def _select_blocks(options: tuple[ThreadOption, ...], conversation_id: str) -> l
             "elements": [select],
         },
     ]
+
+
+async def thread_model_suggestions(
+    runtime: SlackRuntime, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """The options for a thread's model search: the first matches of what was typed, in
+    groups by provider. The workspace is the signed payload's; the catalog is its offer."""
+    team_id, user_id, channel_id = _ids(payload)
+    container = cast("dict[str, Any]", payload.get("container") or {})
+    channel_id = channel_id or str(container.get("channel_id") or "")
+    block_id = str(payload.get("block_id") or "")
+    conversation_id = (
+        block_id.removeprefix(_BLOCK_PREFIX) if block_id.startswith(_BLOCK_PREFIX) else ""
+    )
+    if not (team_id and user_id and channel_id and conversation_id):
+        return option_groups(())
+    try:
+        pick = await build_thread_pick(
+            turn_deps=runtime.turn_deps,
+            sessionmaker=runtime.sessionmaker,
+            anthropic=runtime.anthropic,
+            settings=runtime.settings,
+            default=runtime.deployment_default,
+            tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            platform="slack",
+            user_id=user_id,
+            admin=False,
+            channel_id=channel_id,
+            conversation_id=conversation_id,
+        )
+        found = await thread_options(
+            runtime.settings,
+            pick,
+            limit=SLACK_SELECT_LIMIT,
+            query=str(payload.get("value") or ""),
+        )
+    except (DaimonError, SQLAlchemyError) as exc:
+        log.warning("slack.thread_model.search_failed", team_id=team_id, exc_info=exc)
+        return option_groups(())
+    return option_groups((o.group, _option(o)) for o in found.options)
 
 
 def _read_confirm(raw: str) -> tuple[str, str] | None:
@@ -163,7 +216,7 @@ async def handle_thread_model_shortcut(runtime: SlackRuntime, payload: dict[str,
                 channel_id=channel_id,
                 conversation_id=thread_ts,
             )
-            options = await thread_options(runtime.settings, pick)
+            options = await thread_options(runtime.settings, pick, limit=SLACK_SELECT_LIMIT)
             fields = {"text": _TITLE, "blocks": _select_blocks(options, thread_ts)}
         await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
             channel=channel_id, user=user_id, thread_ts=thread_ts, parse="none", **fields

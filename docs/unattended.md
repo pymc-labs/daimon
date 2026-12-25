@@ -149,9 +149,15 @@ Agent chat and the hub drive only sessions that agent chat created. They
 cannot continue, cancel or archive a platform conversation, even for the same
 account and agent.
 
+In a [coding-tool conversation that can read company data](plugin.md#what-a-login-gets-you),
+the agent's shared memory is read-only. Once the agent reads company data, it can only
+use Daimon's read tools for the rest of that conversation. Start a new conversation for
+other work, or ask in a Daimon chat.
+
 To wait for a turn, call `await_turn`. It returns when the agent says something,
-when the turn ends, or after about four minutes, so the caller polls nothing.
-One call per return carries a long job to its end.
+when the turn ends, or after a time limit, so the caller polls nothing.
+The limit is about 45 seconds for someone signed in from a coding tool, and
+about four minutes with an agent key. One call per return carries a long job to its end.
 
 Reading a session with `get_session` or `list_events` never answers a tool
 call. If the service restarts while an agent-chat turn waits on one,
@@ -173,15 +179,16 @@ feature on, an OpenAI or Gemini turn nobody watches keeps its Daimon tools:
 each call gets the unattended verdict above. DM routines and DM timers run
 there too, as their owner's private turn, and channel timers as unattended
 replies. Before each send Daimon rechecks the source's seal and the owner's
-roles. Watch reports run only on Anthropic. Automatic custom tools are always
-refused before the first message.
+roles. Watch reports run only on Anthropic and self-hosted harnesses.
+Automatic custom tools are always refused before the first message.
 
 OpenAI's persistent workspace always has a shell, so its unattended turns run
 only where sandbox tools are allowed, such as a long job. A timer has no
 sandbox opt-in, so an OpenAI timer is refused. With the feature off,
 native turns that need MCP, sandbox, bash or custom tools are refused before
-the first message. A self-hosted harness inspects every tool at the host, so
-allowed reads continue while sandbox calls and unapproved writes are refused.
+the first message. A self-hosted harness runs DM routines and timers the same
+way and checks every tool at the host: unattended, built-ins run only where
+sandbox tools are allowed, and each server tool call waits for the verdict.
 
 ## Reads from a signed server
 

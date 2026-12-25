@@ -14,6 +14,8 @@ no successor are facts of one deployment, so they come from a JSON file (`load_t
   on its own is an old name too.
 - `renames`: a pure rename, old name to new. The step applies it in place.
 - `gone`: a name with no successor, with what to use instead. It is listed for a person.
+- `off_to`: optional. Maps a name from `gone` to a tool on the new server. An agent that had
+  the old tool switched off by name gets a deny on its replacement.
 - `after_server`: names from `renames` or `gone` that count only after a server's name,
   because on their own they are ordinary words or another tool's name. A name without `_`
   or `-` is an ordinary word: the file must list it here, or it is refused.
@@ -21,19 +23,18 @@ no successor are facts of one deployment, so they come from a JSON file (`load_t
 What counts as a tool reference: the whole name, standing on its own, or after a server's
 name as `old-tools/acme_send`, `old-tools.acme_send`, `old-tools:acme_send`,
 `old-tools__acme_send` or `mcp__old-tools__acme_send`. A server-prefixed rename becomes the
-new name alone, since the server goes away. A name inside a web address, or qualified by
+new name alone, since the server goes away. A name inside a web or email address, or qualified by
 anything other than a server's name (`other.acme_send`, `my-acme_send`, `acme_send.v2`),
 is someone else's and stays as it is.
 
 A replacement may not hold an old name or a server's name, so a second run changes nothing.
-Every key must be present, and nothing else may be. A bad entry fails with a message that
-names it. A run records the table it was planned with (`Table.document`), so carrying a run
-on or undoing it never reads the file again.
+Every key but `off_to` must be present, and nothing else may be. A bad entry fails with a
+message that names it. A run records its names table (`Table.document`) so it can resume without
+rereading the file.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -59,13 +60,17 @@ def tool_name(value: object) -> bool:
 
 
 KEYS: Final = ("servers", "renames", "gone", "after_server")
+OPTIONAL: Final = ("off_to",)
 
 _BEFORE: Final = r"(?<![\w./:@#?=&%~+\-])"
 """Not part of a longer name, a qualified name or a web address."""
 _AFTER: Final = r"(?![\w\-]|[./:@]\w)"
 """Not followed by more of a name (`acme_send.v2`, `acme_send-x`)."""
 _SEPARATOR: Final = r"(?:/|\.|:|__)"
-_URL: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s<>\"'`]*")
+_URL: Final = re.compile(r"""[A-Za-z][A-Za-z0-9+.\-]*://(?:[^\s<>"'`|]|(?<=\w)'(?=\w))*""")
+"""A pipe ends the URL at a table cell. An apostrophe belongs to it only inside a word."""
+_EMAIL_LOCAL: Final = r"[\w.%+\-]"
+_EMAIL: Final = re.compile(rf"(?<!{_EMAIL_LOCAL}){_EMAIL_LOCAL}+@[\w-]+(?:\.[\w-]+)+")
 
 
 def ordinary(name: str) -> bool:
@@ -108,21 +113,32 @@ class Table:
         renames: Mapping[str, str],
         gone: Mapping[str, str],
         after_server: frozenset[str] = frozenset(),
+        off_to: Mapping[str, str] | None = None,
+        qualifiers: Iterable[str] = (),
+        qualified_tools: Iterable[str] | None = None,
     ) -> None:
         self.servers = dict(servers)
         self.renames = dict(renames)
         self.gone = dict(gone)
         self.after_server = frozenset(after_server)
+        self.off_to = dict(off_to or {})
         self._tools: dict[str, Name] = {
             **{old: Name(new) for old, new in self.renames.items()},
             **{old: Name(None, say) for old, say in self.gone.items()},
         }
         alone = {n for n in self._tools if n not in self.after_server and not ordinary(n)}
-        servers_alt, tools_alt = _alternatives(self.servers), _alternatives(self._tools)
+        servers_alt = _alternatives(self.servers)
+        self._qualified_tools = frozenset(qualified_tools or ())
+        tools_alt = _alternatives(self._tools)
+        if qualified_tools is not None:
+            declared = _alternatives((*self._tools, *self._qualified_tools))
+            # A sentence may end after a known name. Never rewrite a dotted prefix.
+            tools_alt = rf"(?:(?:{declared})(?!\.+[\w-])|[A-Za-z0-9_.-]+)"
+        qualified = _alternatives((*self.servers, *qualifiers))
         self._pattern = re.compile(
             _BEFORE
             + "(?:"
-            + rf"(?:mcp__)?(?P<server>{servers_alt}){_SEPARATOR}(?P<tool>{tools_alt}){_AFTER}"
+            + rf"(?:mcp__)?(?P<server>{qualified}){_SEPARATOR}(?P<tool>{tools_alt}){_AFTER}"
             + rf"|(?:mcp__)?(?P<mention>{servers_alt})(?![A-Za-z0-9\-]|_(?!_))"
             + rf"|(?P<alone>{_alternatives(alone)}){_AFTER}"
             + ")"
@@ -135,12 +151,8 @@ class Table:
             "renames": dict(sorted(self.renames.items())),
             "gone": dict(sorted(self.gone.items())),
             "after_server": sorted(self.after_server),
+            **({"off_to": dict(sorted(self.off_to.items()))} if self.off_to else {}),
         }
-
-    def digest(self) -> str:
-        """The table's fingerprint: equal for two files that say the same thing."""
-        text = json.dumps(self.document(), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(text.encode()).hexdigest()
 
     def renamed(self, tool: str) -> Name:
         """What one tool becomes under this table: itself when the table does not name it."""
@@ -151,15 +163,23 @@ class Table:
         return Name(tool)
 
     def _references(self, text: str) -> list[tuple[re.Match[str], Hit]]:
-        urls = [m.span() for m in _URL.finditer(text)]
+        addresses = [m.span() for pattern in (_URL, _EMAIL) for m in pattern.finditer(text)]
         found: list[tuple[re.Match[str], Hit]] = []
         for m in self._pattern.finditer(text):
-            if any(start <= m.start() < end for start, end in urls):
+            if any(start <= m.start() < end for start, end in addresses):
                 continue
             if m.group("mention") is not None:
                 hit = Hit("", m.group(0), None, self.servers[m.group("mention")])
             else:
-                name = self._tools[m.group("tool") or m.group("alone")]
+                tool = m.group("tool") or m.group("alone")
+                name = self._tools.get(tool)
+                if name is None:
+                    if tool in self._qualified_tools:
+                        name = Name(tool)
+                    else:
+                        old = m.group(0) if tool_name(tool) else "[unrecognized reference]"
+                        found.append((m, Hit("", old, None, "Undeclared tool.")))
+                        continue
                 hit = Hit("", m.group(0), name.new, name.say)
             found.append((m, hit))
         return found
@@ -212,8 +232,9 @@ def parse_table(doc: object) -> Table:
         raise NamesFileError(f"give a JSON object with the keys {', '.join(KEYS)}.")
     fields = cast(dict[object, object], doc)
     for i, key in enumerate(fields):
-        if key not in KEYS:
-            raise NamesFileError(f"key {i + 1}: not a key of the names file ({', '.join(KEYS)}).")
+        if key not in (*KEYS, *OPTIONAL):
+            known = ", ".join((*KEYS, *OPTIONAL))
+            raise NamesFileError(f"key {i + 1}: not a key of the names file ({known}).")
     for key in KEYS:
         if key not in fields:
             raise NamesFileError(f"{key}: missing.")
@@ -229,6 +250,12 @@ def parse_table(doc: object) -> Table:
                     f"{_at(key, names, name)}: also in {seen[name]}; list it once."
                 )
             seen[name] = key
+    off_to = _texts("off_to", fields.get("off_to", {}), values_are_names=True)
+    for old, new in off_to.items():
+        if old not in gone:
+            raise NamesFileError(f"{_at('off_to', off_to, old)}: not a name in gone.")
+        if new in seen:
+            raise NamesFileError(f"{_at('off_to', off_to, old)}: the new name is an old name.")
     after = fields["after_server"]
     if not isinstance(after, list):
         raise NamesFileError("after_server: give a JSON list of names from renames or gone.")
@@ -255,7 +282,9 @@ def parse_table(doc: object) -> Table:
                 f"{_at('renames', renames, old)}: the new name holds an old name or a server's "
                 "name, so a second run would change it again."
             )
-    return Table(servers=servers, renames=renames, gone=gone, after_server=after_server)
+    return Table(
+        servers=servers, renames=renames, gone=gone, after_server=after_server, off_to=off_to
+    )
 
 
 def load_table(path: Path) -> Table:

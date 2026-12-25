@@ -19,7 +19,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.stores.agent_avatars import get_agent_avatar
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 # A user's agent: not managed, and not the deployment default.
@@ -92,9 +92,10 @@ def test_queue_agent_face_never_raises() -> None:
     assert task is None
 
 
+@pytest.mark.parametrize("face_fails", [False, True], ids=["renders", "render-fails"])
 @pytest.mark.asyncio
 async def test_copy_agent_stores_the_copys_face(
-    db_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+    db_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch, face_fails: bool
 ) -> None:
     del db_clean
     queued: list[str] = []
@@ -121,19 +122,38 @@ async def test_copy_agent_stores_the_copys_face(
     async with factory.begin() as session:
         tenant = await make_tenant(session)
     source = ma_agent(id="ag_src", name="source", tenant_id=tenant.id)
+    agents = [source]
+    archived: list[str] = []
+    if face_fails:
+
+        async def fail_render(*args: object, **kwargs: object) -> None:
+            raise OSError("the avatar couldn't render")
+
+        monkeypatch.setattr(agent_identity, "get_or_create_avatar", fail_render)
 
     def on_create(_req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         body = ma_agent(id="ag_new", name="Atlas Birch", tenant_id=tenant.id)
+        agents.append(body)
         return httpx.Response(200, json=body.model_dump(mode="json"))
 
+    def on_archive(_req: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        archived.append(match[1])
+        return httpx.Response(200, json=agents.pop().model_dump(mode="json"))
+
     router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda _req, _m: list_response([agent.model_dump(mode="json") for agent in agents]),
+    )
     router.add(
         "GET",
         r"/v1/agents/([^/]+)",
         lambda _req, _m: httpx.Response(200, json=source.model_dump(mode="json")),
     )
     router.add("POST", r"/v1/agents", on_create)
-    await copy_agent(
+    router.add("POST", r"/v1/agents/([^/]+)/archive", on_archive)
+    made = await copy_agent(
         build_fake_anthropic(router.dispatch),
         factory,
         tenant_id=tenant.id,
@@ -145,12 +165,15 @@ async def test_copy_agent_stores_the_copys_face(
     )
     assert queued == ["Atlas Birch"]
     # copy_agent returns before the render finishes; the CLI awaits it like this.
-    assert await ensure_agent_face(
+    rendered = await ensure_agent_face(
         factory, tenant_id=tenant.id, agent_name="Atlas Birch", timeout_s=30, **_PLAIN
     )
     async with factory() as session:
         avatar = await get_agent_avatar(session, tenant_id=tenant.id, agent_name="Atlas Birch")
-    assert avatar is not None and avatar.has_face_assignment
+    assert rendered is not face_fails
+    assert (avatar is not None and avatar.has_face_assignment) is rendered
+    assert made.agent.id == agents[-1].id == "ag_new"
+    assert not archived
 
 
 @pytest.mark.parametrize(

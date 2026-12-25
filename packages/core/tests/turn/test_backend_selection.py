@@ -320,6 +320,20 @@ async def test_authorized_existing_binding_retains_revision_and_new_thread_uses_
     assert all(req.url.host == "anthropic.invalid" for req in host.calls)
 
 
+async def test_a_conversation_that_recorded_no_values_is_admitted_as_started_all_on(
+    selector_host,
+):
+    """A provider conversation that recorded no identity values (each made before them, or
+    with each at its default) is prepared as started with every value On, so switching its
+    channel to Dynamic or Off keeps it until /new."""
+    host = selector_host
+    await host.prepare("thread")
+    binding = await host.store.get_binding(host.slot)
+    assert binding is not None and "identity_features" not in binding.native_refs
+    recorded = (await host.prepare("thread")).admission.recorded_identity
+    assert recorded is not None and not recorded.values, "read as every value On"
+
+
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
 async def test_preparation_pins_the_default_before_any_turn_or_backend_change(selector_host):
     host = selector_host

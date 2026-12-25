@@ -46,15 +46,18 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
 from daimon.core.mcp_auth import (
     CHAT_TOKEN_TTL,
     chat_token_label,
+    door_token_label,
     is_held_provider_row,
     provider_hold_refusal,
+    receiver_session_token_label,
     registered_agent_claims_match,
 )
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
+from daimon.core.mcp_identity import DOOR_CLAIM, RECEIVER_SESSION_CLAIM, parse_session_receiver
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores.accounts import get_account_with_tenant
-from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role
+from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role, is_personal_read_row
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.workspace_move import matches_workspace_move
@@ -154,6 +157,7 @@ def token_row_refusal(
     now: datetime,
     hold_claim: object = None,
     coding_key_standing: bool = False,
+    receiver: str | None = None,
 ) -> str | None:
     """Why a registry row does not admit this token, or None when it does.
 
@@ -169,16 +173,34 @@ def token_row_refusal(
     pin check keys on (a token without one would read as the deployment's
     own unbilled operator path).
     """
+    if is_personal_read_row(row) or claims.get("kind") == "personal_read":
+        return "personal_read_credential"
+    if row.label == door_token_label(row.jti) or DOOR_CLAIM in claims:
+        return "receiver_credential"
     if row.revoked_at is not None:
         return "revoked"
     if row.expires_at is not None and row.expires_at <= now:
         return "expired"
     if row.platform is not None and row.platform != identity.platform:
         return "platform_mismatch"  # a channel binding this deployment never minted
-    held_label = row.kind == "agent" and row.label == chat_token_label(row.jti, held=True)
+    held_receiver = row.label == receiver_session_token_label(row.jti, held=True)
+    restricted = held_receiver or row.label == receiver_session_token_label(row.jti)
+    if (restricted or RECEIVER_SESSION_CLAIM in claims) and (
+        not restricted
+        or row.kind != "agent"
+        or row.purpose != "internal"
+        or receiver is None
+        or parse_session_receiver(claims.get(RECEIVER_SESSION_CLAIM)) != receiver
+        or not isinstance(grant := claims.get("chat_session_id"), str)
+        or not grant
+    ):
+        return "receiver_session_scope"
+    held_label = row.kind == "agent" and (
+        held_receiver or row.label == chat_token_label(row.jti, held=True)
+    )
     provider_held = is_held_provider_row(row)
     vault_chat = not provider_held and (
-        held_label or (row.kind == "agent" and row.label == chat_token_label(row.jti))
+        restricted or held_label or (row.kind == "agent" and row.label == chat_token_label(row.jti))
     )
     hold_refusal = _hold_refusal(
         row, hold_claim=hold_claim, vault_chat=vault_chat, held_label=held_label
@@ -295,10 +317,9 @@ def _token_diagnostics(claims: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-def _reject_token(reason: str, claims: Mapping[str, object]) -> None:
-    structlog.get_logger(__name__).warning(
-        "mcp.token_rejected", reason=reason, **_token_diagnostics(claims)
-    )
+def _reject_token(reason: str, claims: Mapping[str, object] | None) -> None:
+    diagnostics = {} if claims is None else _token_diagnostics(claims)
+    structlog.get_logger(__name__).warning("mcp.token_rejected", reason=reason, **diagnostics)
     return None
 
 
@@ -342,9 +363,29 @@ class DaimonJWTVerifier(JWTVerifier):
         self._sessionmaker = sessionmaker
 
     async def verify_token(self, token: str) -> AccessToken | None:
+        return await self._verify(token, receiver=None)
+
+    async def verify_receiver_token(self, token: str, *, receiver: str) -> AccessToken | None:
+        """Only the connector endpoint may supply a verified route name."""
+        return await self._verify(token, receiver=receiver)
+
+    async def _verify(self, token: str, *, receiver: str | None) -> AccessToken | None:
+        def reject(reason: str, claims: Mapping[str, object]) -> None:
+            # Receiver discovery can retry a revoked bearer. One short line per
+            # rejection is enough to identify the failed check.
+            return _reject_token(reason, claims if receiver is None else None)
+
         access = await super().verify_token(token)
         if access is None:
-            return _reject_token("signature_or_expiry", {})
+            return reject("signature_or_expiry", {})
+        if RECEIVER_SESSION_CLAIM in access.claims and (
+            receiver is None
+            or parse_session_receiver(access.claims[RECEIVER_SESSION_CLAIM]) != receiver
+            or not isinstance(access.claims.get("jti"), str)
+        ):
+            return reject("receiver_session_scope", access.claims)
+        if access.claims.get("kind") == "personal_read":
+            return reject("personal_read_credential", access.claims)
         # The hold claim is read once, then dropped with the other reserved keys:
         # it reaches the identity only through the row-checked copy set below.
         hold_claim = access.claims.pop(HOLD_CLAIM, None)
@@ -363,15 +404,15 @@ class DaimonJWTVerifier(JWTVerifier):
             access.claims.pop(key, None)
         sub = access.claims.get("sub")
         if not isinstance(sub, str):
-            return _reject_token("missing_subject", access.claims)
+            return reject("missing_subject", access.claims)
         try:
             account_id = uuid.UUID(sub)
         except ValueError:
-            return _reject_token("malformed_subject", access.claims)
+            return reject("malformed_subject", access.claims)
         async with self._sessionmaker() as session:
             identity_row = await get_account_with_tenant(session, account_id=account_id)
             if identity_row is None:
-                return _reject_token("unknown_account", access.claims)
+                return reject("unknown_account", access.claims)
             row: McpTokenRow | None = None
             coding_key_standing = False
             jti = access.claims.get("jti")
@@ -384,23 +425,25 @@ class DaimonJWTVerifier(JWTVerifier):
                     access.claims.get("chat_agent_id") is not None
                     and type(access.claims.get("exp")) is not int
                 ):
-                    return _reject_token("chat_expiry_shape", access.claims)
+                    return reject("chat_expiry_shape", access.claims)
                 try:
                     jti_uuid = uuid.UUID(jti)
                 except ValueError:
-                    return _reject_token("malformed_jti", access.claims)
+                    return reject("malformed_jti", access.claims)
                 row = await get_mcp_token(session, jti=jti_uuid)
                 if row is None:
-                    return _reject_token("unknown_jti", access.claims)
+                    return reject("unknown_jti", access.claims)
                 coding_key_standing = await would_coding_key_pass(
                     session, row, identity=identity_row
                 )
+            elif DOOR_CLAIM in access.claims:
+                return reject("receiver_credential", access.claims)
             elif "jti" in access.claims or access.claims.get("kind") is not None:
-                return _reject_token(
+                return reject(
                     "malformed_registry_claims", access.claims
                 )  # malformed registry ids never fall back to legacy auth
             elif "internal" in access.claims:
-                return _reject_token("unregistered_internal", access.claims)
+                return reject("unregistered_internal", access.claims)
             else:
                 issued = access.claims.get("iat")
                 if (
@@ -408,14 +451,15 @@ class DaimonJWTVerifier(JWTVerifier):
                     or type(issued) is not int
                     or issued >= self._legacy_token_cutoff
                 ):
-                    return _reject_token("unregistered_token", access.claims)
-                structlog.get_logger(__name__).warning(
-                    "mcp.legacy_token_admitted",
-                    reason="bounded_non_internal_rollout",
-                    **_token_diagnostics(access.claims),
-                )
-        if row is None and hold_claim is not None:
-            return _reject_token("hold_claim_unexpected", access.claims)
+                    return reject("unregistered_token", access.claims)
+        if row is None:
+            if hold_claim is not None:
+                return reject("hold_claim_unexpected", access.claims)
+            structlog.get_logger(__name__).warning(
+                "mcp.legacy_token_admitted",
+                reason="bounded_non_internal_rollout",
+                **_token_diagnostics(access.claims),
+            )
         if row is not None:
             refusal = token_row_refusal(
                 row,
@@ -424,6 +468,7 @@ class DaimonJWTVerifier(JWTVerifier):
                 now=datetime.now(UTC),
                 hold_claim=hold_claim,
                 coding_key_standing=coding_key_standing,
+                receiver=receiver,
             )
             if refusal == "agent_mismatch" and await self._previous_agent_id(row, access.claims):
                 # One hop only: a token from two conversions back stays refused.
@@ -435,10 +480,13 @@ class DaimonJWTVerifier(JWTVerifier):
                     now=datetime.now(UTC),
                     hold_claim=hold_claim,
                     coding_key_standing=coding_key_standing,
+                    receiver=receiver,
                 )
             if refusal is not None:
-                await self._audit_refusal(row, identity=identity_row, reason=refusal)
-                return _reject_token(refusal, access.claims)
+                recorded = await self._audit_refusal(row, identity=identity_row, reason=refusal)
+                if receiver is not None and not recorded:
+                    return None  # The audit failure already logged this rejection.
+                return reject(refusal, access.claims)
         if row is not None and row.kind == "agent" and "agent_id" in access.claims:
             # A registered external agent key never carries its own authority: admin
             # comes from the stored role only, whatever the signed claims say.
@@ -498,7 +546,7 @@ class DaimonJWTVerifier(JWTVerifier):
 
     async def _audit_refusal(
         self, row: McpTokenRow, *, identity: AccountIdentityRow, reason: str
-    ) -> None:
+    ) -> bool:
         """Record a refused registry row under its own tenant, never the token itself."""
         log = structlog.get_logger(__name__)
         same_account = identity.account_id == row.account_id
@@ -519,7 +567,6 @@ class DaimonJWTVerifier(JWTVerifier):
                     token_jti=row.jti,
                 )
         except Exception as exc:  # boundary: a lost audit row must not turn the 401 into a 500
-            log.warning(
-                "security_audit.write_failed",
-                error_type=type(exc).__name__,
-            )
+            log.warning("security_audit.write_failed", error_type=type(exc).__name__)
+            return False
+        return True

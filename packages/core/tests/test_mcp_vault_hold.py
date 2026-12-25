@@ -222,8 +222,16 @@ def _warm_handler(name: str, metadata: dict[str, str], posts: list[dict[str, Any
                 200, json={"data": [_credential("vlt_w", metadata)], "has_more": False}
             )
         if req.method == "POST" and req.url.path == "/v1/vaults/vlt_w/credentials/vcrd_1":
-            posts.append(json.loads(req.content))
-            return httpx.Response(200, json=_credential("vlt_w", {}))
+            body = json.loads(req.content)
+            posts.append(body)
+            merged = {
+                key: value
+                for key, value in {**metadata, **body.get("metadata", {})}.items()
+                if value is not None
+            }
+            metadata.clear()
+            metadata.update(merged)
+            return httpx.Response(200, json=_credential("vlt_w", metadata))
         raise AssertionError(f"unexpected call: {req.method} {req.url}")
 
     return handler
@@ -297,7 +305,10 @@ async def test_unheld_vault_holding_a_hold_is_reminted_unheld(
     )
 
     assert len(posts) == 1
-    assert HOLD_METADATA_KEY not in posts[0]["metadata"]
+    assert {key for key, value in posts[0]["metadata"].items() if value is None} == {
+        HOLD_METADATA_KEY
+    }
+    assert HOLD_METADATA_KEY not in metadata
 
 
 async def test_refreshing_a_mounted_held_vault_keeps_its_hold(

@@ -16,6 +16,7 @@ from daimon.core.turn.runtime_manifest import (
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ModelRef, ResourceRef, Revision
 from mux.contracts.resources import Agent, AgentSpec
+from mux.state.memory import MemoryStateStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conformance_support import patch_hosted
@@ -83,6 +84,7 @@ def request_for(row: AgentRevision, runtime: TurnRuntime) -> ProviderPreparation
     )
     deps = replace(
         deps_for_pinned_mux(None, async_sessionmaker[AsyncSession]()),
+        state_store=MemoryStateStore(),
         channel_backends=True,
         agent_backends=True,
         turn_runtimes={config.profile: runtime},
@@ -297,28 +299,35 @@ async def test_public_bind_refuses_before_native_preparer_or_transport(
     assert calls == [], "no component callback can bypass source-preservation refusal"
 
 
-async def test_source_projection_timeout_refuses_and_cancels_capture_without_preparation(
-    monkeypatch, counterpart
-):
+async def _check_pending_projection(monkeypatch, counterpart, *, expire: bool) -> None:
     import asyncio
-
-    cancelled = asyncio.Event()
-
-    async def read(request):
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
-
-    async def prepare(request):
-        raise AssertionError("expired proof reached native preparation")
 
     from daimon.core import sessions
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mux_compat import source_agent_record
     from daimon.core.stores.domain import BackendAgent
 
-    runtime = TurnRuntime(no_transport, object(), object(), read_agent_counterpart=read)
+    loop = asyncio.get_running_loop()
+    entered = loop.create_future()
+    cancelled = asyncio.Event()
+    late_answer = asyncio.Event()
+
+    async def project(*args, **kwargs):
+        entered.set_result(None)
+        try:
+            await late_answer.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        pytest.fail("projection returned after its deadline")
+
+    async def unexpected_read(request):
+        pytest.fail("source capture reached counterpart readback")
+
+    async def unexpected_prepare(request):
+        pytest.fail("source capture reached native preparation")
+
+    runtime = TurnRuntime(no_transport, object(), object(), read_agent_counterpart=unexpected_read)
     request = request_for(counterpart, runtime)
     source = BackendAgent(
         tenant_id=TENANT,
@@ -328,55 +337,47 @@ async def test_source_projection_timeout_refuses_and_cancels_capture_without_pre
         source=source_agent_record(request.admission.agent, SCOPE),
     )
     request = replace(request, source=source, deadline=NOW + timedelta(milliseconds=20))
-    monkeypatch.setattr(
-        sessions, "project_session_resources", lambda *args, **kwargs: read(request)
+    monkeypatch.setattr(sessions, "project_session_resources", project)
+    patch_hosted(
+        monkeypatch, request.admission.backend_revision.profile, prepare=unexpected_prepare
     )
-    patch_hosted(monkeypatch, request.admission.backend_revision.profile, prepare=prepare)
-    with pytest.raises(AdmissionDenied) as refused:
-        await read_preparation_counterpart(request)
-    assert refused.value.reason == "backend_unsupported"
-    assert cancelled.is_set()
+
+    tick = loop.time()
+    with monkeypatch.context() as clock:
+        clock.setattr(loop, "time", lambda: tick)
+        task = asyncio.create_task(read_preparation_counterpart(request))
+        try:
+            await asyncio.wait((entered, task), return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                await task
+                pytest.fail("preparation finished before projection blocked")
+
+            if expire:
+                tick += 0.021
+                loop.call_at(tick, late_answer.set)
+                with pytest.raises(AdmissionDenied) as refused:
+                    await task
+                assert refused.value.reason == "backend_unsupported"
+                assert refused.value.cause == "preparation_busy"
+                assert isinstance(refused.value.__cause__, TimeoutError)
+            else:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert cancelled.is_set()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_source_projection_timeout_refuses_and_cancels_capture_without_preparation(
+    monkeypatch, counterpart
+):
+    await _check_pending_projection(monkeypatch, counterpart, expire=True)
 
 
 async def test_cancellation_drains_pending_source_capture_without_preparation(
     monkeypatch, counterpart
 ):
-    import asyncio
-
-    entered, closed = asyncio.Event(), asyncio.Event()
-
-    async def read(request):
-        entered.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            closed.set()
-
-    async def prepare(request):
-        raise AssertionError("cancelled proof reached native preparation")
-
-    runtime = TurnRuntime(no_transport, object(), object(), read_agent_counterpart=read)
-    request = request_for(counterpart, runtime)
-    patch_hosted(monkeypatch, request.admission.backend_revision.profile, prepare=prepare)
-    from daimon.core import sessions
-    from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.mux_compat import source_agent_record
-    from daimon.core.stores.domain import BackendAgent
-
-    source = BackendAgent(
-        tenant_id=TENANT,
-        agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=request.admission.agent.id),
-        name="source",
-        configuration_digest="source-snapshot",
-        source=source_agent_record(request.admission.agent, SCOPE),
-    )
-    request = replace(request, source=source)
-    monkeypatch.setattr(
-        sessions, "project_session_resources", lambda *args, **kwargs: read(request)
-    )
-    task = asyncio.create_task(read_preparation_counterpart(request))
-    await asyncio.wait_for(entered.wait(), timeout=1)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert closed.is_set()
+    await _check_pending_projection(monkeypatch, counterpart, expire=False)

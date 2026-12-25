@@ -1,13 +1,13 @@
 [project]
 name = "daimon-door"
-version = "0.5.0"
+version = "0.7.0"
 description = "The receiving side of Daimon's door: the checks every server Daimon calls with a signed identity makes"
 requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "PyMC Labs" }]
 # The token library with the Ed25519 support it needs, and nothing else: a company's own server
-# installs this. 2.10.1 compares the issuer whole (2.10.0 accepted a substring, CVE-2024-53861).
-dependencies = ["pyjwt[crypto]>=2.10.1"]
+# installs this. 2.15.0 includes fixes for JWT parsing and verification.
+dependencies = ["pyjwt[crypto]>=2.15.0"]
 
 [project.urls]
 Repository = "https://github.com/pymc-labs/daimon"

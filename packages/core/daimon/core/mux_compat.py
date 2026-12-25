@@ -6,7 +6,14 @@ consumer uses the neutral resource records (tracked in sprint FOLLOWUPS.md).
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Mapping,
+    Sequence,
+)
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -684,7 +691,7 @@ async def publish_skill_version(
 
 async def list_skill_versions(
     client: AsyncAnthropic, skill_id: str, *, limit: int | None = None, scope: Scope
-) -> AsyncIterator[VersionListResponse]:
+) -> AsyncGenerator[VersionListResponse, None]:
     backend = managed_agents(client, scope=scope, resources=frozenset({("skill", skill_id)}))
     port = backend.extension(ResourceWalk, namespace=RESOURCE_WALK_NAMESPACE, version=1)
     async for record in legacy_iter(port.skill_versions(scope, skill_id, limit=limit)):
@@ -847,7 +854,7 @@ async def delete_vault(client: AsyncAnthropic, vault_id: str, *, scope: Scope) -
 
 
 async def list_credentials(
-    client: AsyncAnthropic, vault_id: str, *, scope: Scope
+    client: AsyncAnthropic, vault_id: str, *, scope: Scope, require_complete: bool = False
 ) -> AsyncIterator[BetaManagedAgentsCredential]:
     from anthropic.types.beta.vaults.beta_managed_agents_credential import (
         BetaManagedAgentsCredential,
@@ -855,7 +862,11 @@ async def list_credentials(
 
     backend, port = _vault_port(client, scope=scope, vault_id=vault_id)
     async for record in legacy_iter(
-        port.credential_walk(scope, resource_ref(backend, "vault", vault_id, scope=scope))
+        port.credential_walk(
+            scope,
+            resource_ref(backend, "vault", vault_id, scope=scope),
+            require_complete=require_complete,
+        )
     ):
         yield BetaManagedAgentsCredential.model_construct(
             _fields_set=None, **_mapping(record.native)

@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from cryptography.fernet import MultiFernet
-from daimon.core._models import Account, AccountGitHubLink, GitHubUserLink, PlatformPrincipal
+from daimon.core._models import (
+    Account,
+    AccountGitHubLink,
+    GitHubPersonalLinkIntent,
+    GitHubUserLink,
+    PlatformPrincipal,
+)
 from daimon.core.stores.external_ids import GITHUB, remove_github_ties
 from daimon.core.stores.external_ids import unlink as unlink_tie
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import BigInteger, any_, delete, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -114,7 +122,7 @@ async def save_verified_link(
                 PlatformPrincipal.external_id == platform_user_id,
             )
         )
-        account_ids = list({p.account_id for p in principals})
+        account_ids = sorted({p.account_id for p in principals})
     now = datetime.now(UTC)
     user = await session.get(GitHubUserLink, github_user_id, with_for_update=True)
     if user is None:
@@ -279,7 +287,7 @@ async def unlink_verified_identity(
     )
     if platform == "slack":
         query = query.where(PlatformPrincipal.tenant_id == tenant_id)
-    ids = set(await session.scalars(query))
+    ids = sorted(set(await session.scalars(query)))
     unlinked = 0
     for linked_id in ids:
         if await unlink_account(session, account_id=linked_id) is not None:
@@ -306,6 +314,60 @@ async def count_users_orphaned_by_account_delete(
         {"account_id": account_id},
     )
     return int(result or 0)
+
+
+async def lock_departing_github_links(
+    session: AsyncSession,
+    *,
+    account_ids: Collection[uuid.UUID],
+    tenant_id: uuid.UUID | None = None,
+) -> tuple[int, ...]:
+    from daimon.core.erasure import ErasureMembershipChanged
+    from daimon.core.stores.erasure_capture import uuid_array
+
+    if not account_ids and tenant_id is None:
+        return ()
+    accounts = uuid_array(account_ids)
+    intent = GitHubPersonalLinkIntent
+    account_intents = intent.account_id == any_(accounts)
+    await session.execute(
+        select(intent.token_hash)
+        .where(
+            account_intents
+            if tenant_id is None
+            else or_(intent.tenant_id == tenant_id, account_intents)
+        )
+        .order_by(intent.token_hash)
+        .with_for_update(nowait=True)
+    )
+    if not account_ids:
+        return ()
+    links = (
+        select(AccountGitHubLink.account_id, AccountGitHubLink.github_user_id)
+        .where(AccountGitHubLink.account_id == any_(accounts))
+        .order_by(AccountGitHubLink.account_id)
+    )
+    expected = tuple((await session.execute(links)).tuples())
+    user_ids = tuple(sorted({user_id for _, user_id in expected}))
+    if user_ids:
+        locked_users = tuple(
+            await session.scalars(
+                select(GitHubUserLink.github_user_id)
+                .where(
+                    GitHubUserLink.github_user_id
+                    == any_(literal(list(user_ids), type_=ARRAY(BigInteger())))
+                )
+                .order_by(GitHubUserLink.github_user_id)
+                .with_for_update(nowait=True)
+            )
+        )
+        if locked_users != user_ids:
+            raise ErasureMembershipChanged
+    locked = tuple((await session.execute(links.with_for_update(nowait=True))).tuples())
+    refreshed = tuple((await session.execute(links)).tuples())
+    if locked != expected or refreshed != expected:
+        raise ErasureMembershipChanged
+    return user_ids
 
 
 async def delete_unlinked_user(session: AsyncSession, *, github_user_id: int) -> int:

@@ -1,15 +1,15 @@
 """Small side calls on whichever provider the install can reach.
 
 Anthropic whenever a key exists, so production behaves as before. Otherwise the
-admitted provider, through a registered completions driver. A self-hosted turn
-makes no call.
+admitted provider, through a registered completions driver. A self-hosted thread's
+call runs on its tenant's own harness, never on Anthropic.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from anthropic import AsyncAnthropic
 from daimon.core.anthropic_guard import anthropic_configured, require_anthropic_allowed
@@ -18,9 +18,13 @@ from daimon.core.errors import DaimonError
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from mux.contracts.completions import CompletionEffort, Completions, CompletionUsage
 from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.errors import UnsupportedCapability
 from mux.contracts.ids import Provider, Scope
 from mux.drivers.anthropic import AnthropicCompletions
 from mux.profiles import PERSISTENT_WORKSPACE
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import SelfhostedSideCalls
 
 type AuxiliaryPurpose = Literal[
     "thread_naming",
@@ -81,18 +85,31 @@ async def auxiliary_complete(
     effort: CompletionEffort | None = None,
     anthropic_model: str | None = None,
     openai_project: str | None = None,
+    selfhosted: SelfhostedSideCalls | None = None,
 ) -> AuxiliaryCompletion:
     """One side call. Metering is the caller's (`usage_recording.record_auxiliary_usage`).
 
     `openai_project` is the deployment's (`TurnDeps.openai_project`): an OpenAI side
-    call names it, as every other call on that key does.
+    call names it, as every other call on that key does. A `selfhosted` provider runs on
+    `selfhosted` (`selfhosted_models.open_side_calls`) or not at all; it sends no effort
+    (per-model effort is the turn's), and an answer with no text counts as refused.
     """
+    scope = Scope.legacy_host_authorized(call_site=f"auxiliary_calls:{purpose}")
+    if provider == "selfhosted":
+        if selfhosted is None:
+            raise AuxiliaryUnavailable("This self-hosted agent has no side-call model.")
+        model = selfhosted.price.model
+        try:
+            done = await selfhosted.completions.complete(scope, model, system, prompt, max_tokens)
+        except UnsupportedCapability:
+            raise AuxiliaryUnavailable("This harness serves no side calls.") from None
+        refused = done.refused or not done.text.strip()
+        return AuxiliaryCompletion(done.text, done.usage, refused, provider, model)
     require_anthropic_allowed()
     chosen = auxiliary_provider(anthropic, provider)
     model = (anthropic_model if chosen == DEFAULT_BACKEND else None) or AUXILIARY_MODELS[chosen]
     factory = _completions(chosen) if chosen != DEFAULT_BACKEND else None
     project = openai_project if chosen == PERSISTENT_WORKSPACE.provider else None
     driver = factory(project) if factory is not None else AnthropicCompletions(anthropic)
-    scope = Scope.legacy_host_authorized(call_site=f"auxiliary_calls:{purpose}")
     result = await driver.complete(scope, model, system, prompt, max_tokens, effort)
     return AuxiliaryCompletion(result.text, result.usage, result.refused, chosen, model)

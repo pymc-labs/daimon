@@ -129,9 +129,23 @@ and the accounts connected to you (Microsoft 365 and tool servers), each with a 
 deletes what Daimon holds; it does not revoke the grant at the other service.
 It also lists your coding keys, which you can revoke.
 
-**Delete my data** shows what is deleted and what stays, the same list as
-`/privacy`. Type your name to confirm. An admin can pause deletion with
-`DAIMON_PRIVACY__DELETE_ENABLED=false`.
+**Delete my data** shows what will be deleted and what will stay, as in `/privacy`. Check the place before you confirm. If a place has no name, or two places available through your sign-in have the same service label and names that look alike, the preview adds a short reference to help you tell them apart. If you are unsure which place you are in, cancel and check your workspace.
+
+Type the name shown to confirm. An admin can pause deletion with `DAIMON_PRIVACY__DELETE_ENABLED=false`.
+
+If the account you confirm differs from the current account when the server receives your confirmation, nothing is deleted and you stay signed in. Open **Delete my data** again to review the current account.
+
+The preview explains connected-server deletion when it applies. After deletion,
+**Signed out** confirms that your account was deleted from this workspace. If
+connected-server requests were saved, the receipt says they were saved and
+confirms local deletion.
+
+A successful deletion response includes `receiver_cleanup_queued`. It is true
+when the deletion has saved requests, including requests preserved earlier.
+It is false when there are no saved requests. Connected servers work separately.
+
+Upgrade the web app and server together. A page left open during the
+upgrade may ask you to reload before deleting.
 
 ## Pages
 

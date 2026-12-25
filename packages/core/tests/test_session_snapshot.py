@@ -70,6 +70,7 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
+from pydantic import ValidationError
 
 _snapshot_from_created_session = partial(
     snapshot_from_created_session, env_sha256=None, env_file_id=None
@@ -114,6 +115,95 @@ def _agent(
         updated_at=_NOW,
         version=3,
     )
+
+
+def test_receiver_offers_round_trip_without_changing_fingerprints() -> None:
+    snapshot = _desired_snapshot(
+        agent=_agent(),
+        hidden_mcp_server_names=frozenset(),
+        env_sha256=None,
+        memory_store_id=None,
+        vault_id=None,
+    )
+    old_json = snapshot.model_dump(mode="json")
+    assert "receiver_offered" not in old_json
+    old = SessionSnapshot.model_validate(old_json)
+    assert old.receiver_offered == ()
+
+    offered = (("tools", "declaration-digest", old.mcp_servers_sha256),)
+    new = SessionSnapshot.model_validate(old_json | {"receiver_offered": offered})
+    assert SessionSnapshot.model_validate_json(new.model_dump_json()).receiver_offered == offered
+    assert fingerprint_identity(new) == fingerprint_identity(old)
+    assert fingerprint_mutable(new) == fingerprint_mutable(old)
+
+
+def test_receiver_retry_markers_survive_previous_release_pruning() -> None:
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys
+    from daimon_door import digest, validate_tools
+
+    servers_hash = hash_mcp_servers(_agent().mcp_servers)
+    keys = ReceiverOfferKeys(servers_hash)
+    history = {("reports", "first-digest", f"{servers_hash}:summary")}
+    original = history.copy()
+    for _ in range(2):
+        marker = keys.next_retry("reports", "first-digest", history)
+        assert marker is not None
+        history.add(marker)
+
+    legacy = {servers_hash, f"writes:{servers_hash}", digest(f"{servers_hash}\ngoogle_mail_draft")}
+    pruned = {
+        offer for offer in history if offer[2] in legacy or offer[2].startswith(f"{servers_hash}:")
+    }
+    assert pruned == history
+    assert keys.next_retry("reports", "first-digest", pruned) is None
+    for _, _, marker_key in history - original:
+        with pytest.raises(ValueError, match="control characters"):
+            validate_tools(((marker_key.removeprefix(f"{servers_hash}:"), "read"),))
+
+
+def test_receiver_offered_keeps_only_current_markers_in_all_supported_formats() -> None:
+    from daimon.core.receiver_offer_history import ReceiverOfferKeys, record_receiver_offers
+    from daimon_door import digest
+
+    agent = _agent()
+    snapshot = _desired_snapshot(
+        agent=agent,
+        hidden_mcp_server_names=frozenset(),
+        env_sha256=None,
+        memory_store_id=None,
+        vault_id=None,
+    )
+    key = ("reports", "first-digest")
+    current_hash = hash_mcp_servers(agent.mcp_servers)
+    stale_hash = hash_mcp_servers(
+        [
+            BetaManagedAgentsMCPServerURLDefinition(
+                name="old", type="url", url="https://old.example/mcp"
+            )
+        ]
+    )
+
+    def markers(servers_hash: str) -> tuple[tuple[str, str, str], ...]:
+        return (
+            (*key, servers_hash),
+            (*key, f"writes:{servers_hash}"),
+            (*key, digest(f"{servers_hash}\ngoogle_mail_draft")),
+            (*key, f"{servers_hash}:summary"),
+            (*key, f"{ReceiverOfferKeys(servers_hash).retry_prefix}2"),
+        )
+
+    current = markers(current_hash)
+    other_declaration = ("reports", "other-digest", f"{current_hash}:summary")
+    invalidated = ("reports", "trimmed-digest", f"{ReceiverOfferKeys(current_hash).retry_prefix}2")
+    snapshot = snapshot.model_copy(
+        update={
+            "receiver_offered": (*markers(stale_hash), other_declaration, invalidated, *current[:2])
+        }
+    )
+    result = record_receiver_offers(
+        snapshot, agent=agent, markers=current, invalidated={invalidated[:2]}
+    )
+    assert result.receiver_offered == (other_declaration, *current)
 
 
 def test_fingerprints_are_identical_when_the_same_configuration_is_rebuilt() -> None:
@@ -348,7 +438,8 @@ def test_snapshot_from_created_session_captures_every_resource_handle() -> None:
     assert "github_mode" not in identity_change_reasons(backfilled, snapshot)
 
 
-def test_snapshot_survives_a_json_round_trip() -> None:
+@pytest.mark.parametrize("has_declared_receiver", [False, True])
+def test_snapshot_survives_a_json_round_trip(has_declared_receiver: bool) -> None:
     snapshot = _desired_snapshot(
         _agent(),
         hidden_mcp_server_names=frozenset(),
@@ -362,13 +453,87 @@ def test_snapshot_survives_a_json_round_trip() -> None:
         repo_token_issued_at=1789000000,
     )
 
-    restored = SessionSnapshot.model_validate_json(snapshot.model_dump_json())
+    snapshot = SessionSnapshot.model_validate(
+        {**snapshot.model_dump(), "has_declared_receiver": has_declared_receiver}
+    )
+    stored = snapshot.model_dump_json()
+    assert ("has_declared_receiver" in json.loads(stored)) == has_declared_receiver
+    restored = SessionSnapshot.model_validate_json(stored)
+    assert restored.has_declared_receiver is has_declared_receiver
 
     assert restored == snapshot, "a snapshot must survive the JSONB round trip unchanged"
     assert restored.schema_version == 1, "the schema version must round-trip for future migrations"
     assert fingerprint_identity(restored) == fingerprint_identity(snapshot), (
         "fingerprints computed after a round trip must match, or reload looks like a change"
     )
+
+
+@pytest.fixture
+def door_slot() -> dict[str, object]:
+    return {
+        "name": "item-a",
+        "digest": "digest-1",
+        "local_url": "https://example.org/item-a",
+        "channel_scoped": False,
+        "credential_id": "cred-1",
+        "first_jti": str(uuid.UUID(int=1)),
+    }
+
+
+@pytest.fixture
+def door_slots(door_slot: dict[str, object]) -> list[dict[str, object]]:
+    return [
+        door_slot,
+        {
+            **door_slot,
+            "name": "item b",
+            "local_url": "https://example.org/item-b",
+            "channel_scoped": True,
+            "credential_id": "cred-2",
+            "first_jti": str(uuid.UUID(int=2)),
+        },
+    ]
+
+
+def _receiver_snapshot_fields() -> dict[str, object]:
+    return {
+        **_STORED_BEFORE_ROUTING,
+        "vault_id": "vault-1",
+        "chat_session_id": str(uuid.UUID(int=3)),
+    }
+
+
+def test_door_mount_round_trips_as_creation_facts_only(door_slots: list[dict[str, object]]) -> None:
+    mount = {"relay_vault_id": "vault-2", "slots": door_slots}
+    ordinary = _receiver_snapshot_fields()
+    legacy_names = [door_slots[0]["name"]]
+    snapshot = SessionSnapshot.model_validate(
+        {
+            **ordinary,
+            "door_mount": {**mount, "execution_vault_id": None},
+            "legacy_receiver_names": legacy_names,
+        }
+    )
+    serialized = snapshot.model_dump_json()
+    assert json.loads(serialized) == {
+        **ordinary,
+        "door_mount": mount,
+        "legacy_receiver_names": legacy_names,
+    }
+    restored = SessionSnapshot.model_validate_json(serialized)
+    assert restored.door_mount is not None, "the reader must retain the mount"
+    assert restored.door_mount.receiver_urls == (
+        "https://example.org/item-a",
+        "https://example.org/item-b",
+    ), "the receiver addresses retain their installation order"
+    with pytest.raises(ValidationError, match="frozen_instance"):
+        restored.door_mount.relay_vault_id = "vault-4"
+    with pytest.raises(ValidationError, match="frozen_instance"):
+        restored.door_mount.slots[0].local_url = "https://example.org/item-c"
+    assert restored.receiver_bindings == ()
+    unmounted = SessionSnapshot.model_validate(ordinary)
+    assert fingerprint_identity(restored) == fingerprint_identity(unmounted), "same identity"
+    assert fingerprint_mutable(restored) == fingerprint_mutable(unmounted), "same mutable state"
 
 
 def test_identity_fingerprint_ignores_handles_and_diagnostics() -> None:
@@ -658,7 +823,19 @@ def test_multi_repo_helper_mounts_and_map_enter_snapshot() -> None:
     assert snapshot.github_repo_script_resource_id == "res_script"
 
 
-def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order() -> None:
+@pytest.mark.parametrize(
+    ("metadata", "shared_read_only"),
+    [
+        ({}, False),
+        ({"daimon_private_dm": "routine:r1"}, False),
+        ({"daimon_private_dm": "dm:owner"}, True),
+        ({"daimon_channel": "web:person"}, True),
+    ],
+    ids=["room", "routine-transcript", "private-chat", "web-chat"],
+)
+def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order(
+    metadata: dict[str, str], shared_read_only: bool
+) -> None:
     personal = BetaManagedAgentsMemoryStoreResource(
         memory_store_id="memstore_alice", type="memory_store", access="read_write"
     )
@@ -667,8 +844,10 @@ def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order() -> No
     )
 
     for order in ((shared, personal), (personal, shared)):
+        session = _session_with_memory(*order)
+        session.metadata.update(metadata)
         snapshot = _snapshot_from_created_session(
-            _session_with_memory(*order),
+            session,
             repo_token_issued_at=None,
             vault_id=None,
             sent_skills=[],
@@ -677,6 +856,29 @@ def test_the_personal_store_is_told_apart_by_id_whatever_the_mount_order() -> No
         assert snapshot.memory_store_id == "memstore_shared"
         assert snapshot.personal_memory_store_id == "memstore_alice"
         assert not snapshot.memory_read_only, "one writable mount is writable memory"
+        assert snapshot.shared_memory_read_only is shared_read_only
+        retrieved = snapshot_from_retrieved_session(
+            session, personal_memory_store_ids=("memstore_alice",)
+        )
+        assert fingerprint_identity(snapshot) == fingerprint_identity(retrieved)
+        assert retrieved.shared_memory_read_only is shared_read_only
+
+
+def test_a_read_only_held_web_session_records_channel_memory_only() -> None:
+    session = _session_with_memory(
+        BetaManagedAgentsMemoryStoreResource(
+            memory_store_id="memstore_held", type="memory_store", access="read_only"
+        )
+    )
+    session.metadata["daimon_channel"] = "web:visitor"
+    snapshot = _snapshot_from_created_session(
+        session,
+        repo_token_issued_at=None,
+        vault_id=None,
+        sent_skills=(),
+        memory_scope="channel:web:web:visitor",
+    )
+    assert snapshot.memory_read_only and not snapshot.shared_memory_read_only
 
 
 @pytest.mark.parametrize(
@@ -758,6 +960,88 @@ def test_a_snapshot_without_a_personal_store_keeps_its_recorded_fingerprint() ->
 
     assert fingerprint_identity(legacy) == fingerprint_identity(snapshot)
     assert fingerprint_identity(with_personal) != fingerprint_identity(snapshot)
+
+
+def test_a_snapshot_recorded_before_dynamic_skills_keeps_its_fingerprint() -> None:
+    """A row with nothing to load stores no `loadable_skills` and reads back with the same
+    identity fingerprint; a loadable set is part of that identity."""
+    snapshot = _desired_snapshot(
+        _agent(),
+        hidden_mcp_server_names=frozenset(),
+        env_sha256=None,
+        memory_store_id=None,
+        vault_id=None,
+    )
+    stored = json.loads(snapshot.model_dump_json())
+    assert "loadable_skills" not in stored, "an older row has no such field"
+    parsed = SessionSnapshot.model_validate_json(json.dumps(stored))
+    assert parsed == snapshot, "it round-trips"
+    assert fingerprint_identity(parsed) == fingerprint_identity(snapshot), "same fingerprint"
+    loads = snapshot.model_copy(update={"loadable_skills": (("skill_a", "1"),)})
+    assert fingerprint_identity(loads) != fingerprint_identity(snapshot), "a loadable set counts"
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        (target, field, value)
+        for target, fields in (
+            ("slot", ("name", "digest", "local_url", "credential_id", "first_jti")),
+            ("mount", ("relay_vault_id", "execution_vault_id")),
+            ("snapshot", ("vault_id",)),
+        )
+        for field in fields
+        for value in ("", " ", " x", "x ", 1)
+    ]
+    + [
+        ("slot", field, value)
+        for field, values in (
+            ("first_jti", (..., "bad-id", "00000000-0000-0000-0000-00000000000A")),
+            ("channel_scoped", (..., 0, 1, "false")),
+            ("expires_at", (100,)),
+        )
+        for value in values
+    ]
+    + [("duplicate", key, ...) for key in ("name", "local_url", "credential_id", "first_jti")]
+    + [
+        ("mount", "slots", []),
+        ("mount", "relay_vault_id", ...),
+        ("mount", "execution_vault_id", "vault-2"),
+        ("mount", "expiry", 100),
+        ("snapshot", "vault_id", None),
+        pytest.param("snapshot", "vault_id", "vault-2", id="ordinary-relay-collision"),
+        ("snapshot", "vault_id", "vault-3"),
+        ("snapshot", "chat_session_id", ...),
+        ("snapshot", "chat_session_id", "bad-id"),
+        ("snapshot", "chat_session_id", "00000000-0000-0000-0000-00000000000A"),
+        ("copied-slot", "credential_id", " "),
+        ("copied-mount", "relay_vault_id", " "),
+    ],
+)
+def test_invalid_door_mount_is_refused(
+    door_slots: list[dict[str, object]], target: str, field: str, value: object
+) -> None:
+    mount = {"relay_vault_id": "vault-2", "execution_vault_id": "vault-3", "slots": door_slots}
+    snapshot = {**_receiver_snapshot_fields(), "door_mount": mount}
+    first, second = door_slots
+    if target.startswith("copied-"):
+        valid = SessionSnapshot.model_validate(snapshot).door_mount
+        assert valid is not None, "validation must retain the mount before copying it"
+        if target == "copied-slot":
+            slot = valid.slots[0].model_copy(update={field: value})
+            mount["slots"] = [slot, valid.slots[1]]
+        else:
+            snapshot["door_mount"] = valid.model_copy(update={field: value})
+    elif target == "duplicate":
+        second[field] = first[field]
+    else:
+        edited = {"slot": first, "mount": mount, "snapshot": snapshot}[target]
+        if value is ...:
+            edited.pop(field)
+        else:
+            edited[field] = value
+    with pytest.raises(ValidationError):
+        SessionSnapshot.model_validate(snapshot)
 
 
 def test_a_snapshot_recorded_with_the_external_flag_still_parses() -> None:
@@ -980,6 +1264,54 @@ def _desired(system_override: str | None) -> SessionSnapshot:
     )
 
 
+@pytest.mark.parametrize(
+    ("sealed", "identity"),
+    [
+        (False, "1695627b8dea1cd8a7c2b5cdaf4a81c8885d974ac9ae098f576e1cff8ef1d088"),
+        (True, "6150a06a324ed12163fe3605ec31c9b4fbd52be62da8adefea619450acfe7552"),
+    ],
+    ids=["unsealed", "sealed"],
+)
+def test_room_memory_keeps_its_predeployment_snapshot_and_fingerprints(
+    sealed: bool, identity: str
+) -> None:
+    # Captured with the desired snapshot builder before private memory access was added.
+    snapshot = _desired_snapshot(
+        _agent(),
+        hidden_mcp_server_names=frozenset(),
+        env_sha256="abc",
+        memory_store_id="memstore_1",
+        personal_memory_store_id="memstore_personal",
+        memory_read_only=sealed,
+        vault_id="vault_1",
+    )
+    fields = snapshot.model_dump(mode="json", exclude_defaults=True)
+    assert fields == {
+        "ma_agent_id": "agent_research",
+        "model_id": "claude-sonnet-5",
+        "system_sha256": "00cfaff22b91d98da477bb5205abd4f50dc6ca0c227019522f004561496ed259",
+        "skills_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "environment_id": "env_science",
+        "github_mode": "app",
+        "repo_url": None,
+        "repo_branch": None,
+        "memory_store_id": "memstore_1",
+        "personal_memory_store_id": "memstore_personal",
+        "vault_id": "vault_1",
+        "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "mcp_servers_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "env_sha256": "abc",
+        "agent_version": 3,
+        "agent_name": "research-bot",
+        **({"memory_read_only": True} if sealed else {}),
+    }
+    assert fingerprint_identity(snapshot) == identity
+    assert fingerprint_mutable(snapshot) == (
+        "3f92c9f6425be1ff76e2221345298a22700be07fc5a3aae122d0d10515d26ae3"
+    )
+    assert identity_change_reasons(SessionSnapshot.model_validate(fields), snapshot) == ()
+
+
 def test_a_system_override_is_what_the_desired_session_hashes() -> None:
     plain = _desired(None)
     variant = _desired("be useful, on Teams")
@@ -1089,7 +1421,10 @@ def test_a_snapshot_stored_before_github_routing_hashes_as_it_did() -> None:
         "a direct snapshot is stored exactly as before: no new key"
     )
     assert json.loads(desired.model_dump_json()) == _STORED_BEFORE_ROUTING
-    for snapshot in (stored, desired):
+    explicit_null = SessionSnapshot.model_validate({**_STORED_BEFORE_ROUTING, "door_mount": None})
+    assert json.loads(explicit_null.model_dump_json()) == _STORED_BEFORE_ROUTING, "omit null mounts"
+    for snapshot in (stored, desired, explicit_null):
+        assert snapshot.door_mount is None, "old and explicitly null mounts read as absent"
         assert fingerprint_identity(snapshot) == _IDENTITY_BEFORE_ROUTING
         assert fingerprint_mutable(snapshot) == _MUTABLE_BEFORE_ROUTING
 

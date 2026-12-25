@@ -56,8 +56,8 @@ def model_losses(switched) -> tuple[str, ...]:
     return ("fast_mode",) if switched[4].backend == "openai" else ("effort_setting", "fast_mode")
 
 
-async def _as_record(native, sessions, tenant_id):
-    """`native` converted to a Daimon record born on Gemini, as `convert_agent_to_daimon` does."""
+async def _as_record(native, sessions, tenant_id, provider="gemini"):
+    """`native` converted to a Daimon record, as `convert_agent_to_daimon` does."""
     from daimon.core.defaults.owned import create_owned_record, owned_scope
     from daimon.core.mux_backend import resource_scope
     from daimon.core.mux_compat import source_agent_record
@@ -66,7 +66,7 @@ async def _as_record(native, sessions, tenant_id):
     spec = source_agent_record(native, resource_scope(tenant_id=str(tenant_id))).spec
     record = spec.model_copy(
         update={
-            "model": ModelRef(provider="gemini", id=selectable_models("gemini")[0]),
+            "model": ModelRef(provider=provider, id=selectable_models(provider)[0]),
             "tools": None,
             "skills": None,
             "extensions": None,
@@ -81,7 +81,22 @@ async def _as_record(native, sessions, tenant_id):
 async def switched_request(owned, request):
     params = getattr(request, "param", {})
     backend = params.get("backend", "openai")
+    platform = params.get("platform", "slack")
     _, identity, actor, sessions = owned
+    channel_id, thread_id, caller = "channel", "thread", "caller"
+    if params.get("receiver_room"):
+        from ..test_signed_evidence import ASKER, GENERAL, THREAD
+
+        room = request.getfixturevalue("certified_room")
+        identity = identity.model_copy(update={"tenant_id": room.tenant_id})
+        actor = replace(actor, tenant_id=room.tenant_id, account_id=room.caller.person)
+        sessions = room.sessions
+        caller = ASKER
+        if params.get("private"):
+            channel_id = "740000000000000021"
+            thread_id = f"dm:{channel_id}"
+        else:
+            channel_id, thread_id = GENERAL, THREAD
     now = datetime(2026, 10, 14, tzinfo=UTC)
     native = ma_agent(
         tenant_id=identity.tenant_id,
@@ -94,7 +109,9 @@ async def switched_request(owned, request):
         skills=params.get("skills", ()),
     )
     if params.get("record"):
-        native = await _as_record(native, sessions, identity.tenant_id)
+        native = await _as_record(
+            native, sessions, identity.tenant_id, provider=params.get("record_provider", "gemini")
+        )
     environment = ma_environment(tenant_id=identity.tenant_id)
     if "execution_identity" in params:
         from mux.testing.drivers.anthropic.ma_models import ma_model_config
@@ -131,7 +148,7 @@ async def switched_request(owned, request):
         if "backend_model" in params:  # a picked model, e.g. Argon
             selection = selection.model_copy(update={"model": params["backend_model"]})
         revision = ConfigRevision.create(
-            ChannelRef(tenant_id=str(identity.tenant_id), platform="slack", channel_id="channel"),
+            ChannelRef(tenant_id=str(identity.tenant_id), platform=platform, channel_id=channel_id),
             1,
             selection,
         )
@@ -151,7 +168,7 @@ async def switched_request(owned, request):
                 mcp=McpSettings.model_validate(
                     {
                         "public_url": "https://mcp.invalid/mcp",
-                        "jwt_secret": "offline-caller-presence",
+                        "jwt_secret": "offline-caller-presence-for-tests",
                     }
                 )
                 if params.get("caller_mcp")
@@ -165,9 +182,9 @@ async def switched_request(owned, request):
                 authorization_id="admitted",
             ),
             tenant_id=identity.tenant_id,
-            platform="slack",
-            external_user_id="caller",
-            thread_id="thread",
+            platform=platform,
+            external_user_id=caller,
+            thread_id=thread_id,
             session_account_id=actor.account_id,
             reuse_existing=True,
             capabilities=DEFAULT_MA_CAPABILITIES,
@@ -257,6 +274,60 @@ async def switched_request(owned, request):
             counterpart_reads,
             lookup,
         )
+
+
+@pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)
+async def test_local_agent_pool_timeout_reports_preparation_busy(switched_request, monkeypatch):
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    request, _, _, _, _, _, _, constructions, targets, _ = switched_request
+    error = PoolTimeoutError()
+    checkouts = fail_agent_checkout(monkeypatch, "retrieve", error)
+
+    with pytest.raises(AdmissionDenied) as refused:
+        await read_preparation_counterpart(request)
+
+    assert checkouts == ["retrieve"]
+    assert refused.value.cause == "preparation_busy"
+    assert refused.value.__cause__ is error
+    assert not constructions and not targets
+
+
+@pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)
+async def test_local_agent_driver_timeout_refuses_source_preview(switched_request, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from daimon.core.defaults import ma_index
+    from daimon.core.scope import DeploymentDefault
+    from daimon.core.turn.admission import capture_agent_source
+    from daimon.testing.db import fail_agent_checkout
+
+    request, _, source, actor, *_ = switched_request
+    deps = replace(
+        request.deps,
+        deployment_default=DeploymentDefault(agent_name=source.name, environment_name="test-env"),
+    )
+    monkeypatch.setattr(
+        ma_index,
+        "find_environment_by_daimon_tag",
+        AsyncMock(return_value=request.admission.environment),
+    )
+    error = TimeoutError()
+    checkouts = fail_agent_checkout(monkeypatch, "retrieve", error)
+
+    with pytest.raises(AgentBackendRefused) as refused:
+        await capture_agent_source(
+            deps,
+            source,
+            account_id=request.admission.account_id,
+            subject=actor.subject,
+            external_user_id=request.external_user_id,
+        )
+
+    assert checkouts == ["retrieve"]
+    assert (refused.value.reason, refused.value.detail) == ("source_unavailable", None)
+    assert refused.value.__cause__ is error
 
 
 async def test_real_preparation_uses_its_channel_revision_after_latest_setting_changes(
@@ -1193,6 +1264,43 @@ async def test_chat_enabled_agent_switches_without_daimon_mcp_and_runs_without_i
     assert len(constructions) == len(targets) == 1
     assert constructions[0].target_spec == selected.target_spec
     assert reads and all(call.method == "GET" for call in reads)
+
+
+DOCS_SERVER = {"type": "url", "name": "docs", "url": "https://mcp.example.com/docs"}
+DOCS_TOOLSET = {
+    "type": "mcp_toolset",
+    "mcp_server_name": "docs",
+    "configs": [],
+    "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+}
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [{"backend": "gemini", "tools": [DOCS_TOOLSET], "mcp_servers": [DOCS_SERVER]}],
+    indirect=True,
+)
+@pytest.mark.parametrize("kind", ["plain", "isolated agent", "bundle"])
+async def test_a_bundle_conversations_turn_runs_its_own_definition_with_no_mcp(
+    switched_request, kind
+):
+    """As `create_isolated_session`: no connector, no Daimon MCP (so no memory) and no
+    skill of the platform, the place or a feature, declared so no provider adds one. An
+    isolated agent's conversation started without a bundle runs as a plain one."""
+    from .test_selfhosted_host import agent_chat_request
+
+    request, *_ = switched_request
+    asked, metadata = agent_chat_request(kind)
+    isolated = kind == "bundle"
+    agent = request.admission.agent
+    marked = agent.model_copy(update={"metadata": {**(agent.metadata or {}), **metadata}})
+    request = replace(request, admission=replace(request.admission, request=asked, agent=marked))
+    target = (await prepare_source(request)).target_spec
+    assert target.mcp_servers == ()
+    assert not any(tool.kind == "mcp_toolset" for tool in target.tools or ())
+    left_out = {"mcp", "memory", "skills"} if isolated else {"mcp", "memory"}
+    assert left_out <= set(target.declared_drops)
+    assert ("skills" in target.declared_drops) is isolated, "no skill but its own"
 
 
 @pytest.mark.parametrize("unknown", ["toolset_field", "config_field", "policy_value", "server"])

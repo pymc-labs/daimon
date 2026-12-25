@@ -4,13 +4,17 @@ Every Anthropic HTTP request fails the test: the client carries the keyless
 placeholder and a transport that records and refuses each call.
 """
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core import agent_fork, agent_lifecycle, channel_backend, channel_rules
+from daimon.core._models import SelfHostedAgentRecord
 from daimon.core.access_policy import OPEN_ACCESS_POLICY, TenantAccessPolicy
 from daimon.core.agent_admin import archive as archive_agent_as_admin
 from daimon.core.agent_editing import (
@@ -57,6 +61,7 @@ from mux.contracts.ids import Provider, ResourceRef, Revision
 from mux.contracts.resources import Agent
 from mux.errors import ProviderError
 from mux.profiles import backend_selection, selectable_models
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 DEFAULTS_ROOT = Path(__file__).resolve().parents[3] / "defaults"
@@ -103,7 +108,11 @@ async def test_defaults_create_and_edit_without_anthropic(db_session, db_session
     scope = resource_scope(tenant_id=str(tenant.id))
 
     report = await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id
+        client,
+        db_session_factory,
+        DEFAULTS_ROOT,
+        tenant_id=tenant.id,
+        door_names=frozenset(),
     )
     actions = {(o.kind, o.name): o.action for o in [*report.environments, *report.agents]}
     assert actions == {
@@ -128,13 +137,19 @@ async def test_defaults_create_and_edit_without_anthropic(db_session, db_session
     )
 
     again = await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id
+        client,
+        db_session_factory,
+        DEFAULTS_ROOT,
+        tenant_id=tenant.id,
+        door_names=frozenset(),
     )
     assert {o.action for o in [*again.environments, *again.agents]} == {Action.SKIPPED}, (
         "a rerun changes nothing"
     )
 
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     actor = AgentActor(
         tenant_id=tenant.id,
         account_id=editor.id,
@@ -178,7 +193,9 @@ async def test_fork_archive_and_purge_without_anthropic(
     member = await make_account(db_session, tenant=tenant)
     await db_session.commit()
     scope = resource_scope(tenant_id=str(tenant.id))
-    await reconcile_tenant_defaults(client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id)
+    await reconcile_tenant_defaults(
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
 
     copy = await fork_agent(
         client,
@@ -194,7 +211,9 @@ async def test_fork_archive_and_purge_without_anthropic(
     forked = await SelfHostedAgents(db_session_factory).resolve(scope, "helper")
     assert forked.spec.model.provider == only_key, "the fork stays on the keyed provider"
 
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     actor = AgentActor(
         tenant_id=tenant.id,
         account_id=member.id,
@@ -206,9 +225,145 @@ async def test_fork_archive_and_purge_without_anthropic(
     with pytest.raises(ProviderError):
         await SelfHostedAgents(db_session_factory).resolve(scope, "helper")
 
-    result = await purge_account(sm=db_session_factory, account_id=member.id, anthropic=client)
+    result = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=member.id, anthropic=client
+    )
     assert result.db.accounts == 1, f"the account purge finishes with no Anthropic key: {result}"
     assert calls.requests == [], f"no Anthropic request on a keyless install: {calls.requests}"
+
+
+@pytest.mark.parametrize("only_key", ["openai"], indirect=True)
+async def test_owned_copy_rolls_back_its_record_when_the_first_backend_write_fails(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    only_key: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = await _keyless_tenant(db_session, only_key)
+    calls = AnthropicCalls()
+    client = calls.client()
+    await reconcile_tenant_defaults(
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
+    backend_ids: list[str] = []
+    record_born_backend = channel_backend.record_born_backend
+
+    async def write_then_fail(session: AsyncSession, **kwargs) -> None:
+        await record_born_backend(session, **kwargs)
+        backend_ids.append(kwargs["record_id"])
+        raise OSError("first backend write failed")
+
+    monkeypatch.setattr(channel_backend, "record_born_backend", write_then_fail)
+    with pytest.raises(OSError, match="first backend write failed"):
+        await fork_agent(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            source_name="default",
+            new_name="helper",
+            public_url=None,
+            subject=Subject(is_admin=True),
+            default_agent_name="default",
+        )
+    assert len(backend_ids) == 1
+    async with db_session_factory() as session:
+        assert (
+            await session.scalar(
+                select(SelfHostedAgentRecord.id).where(SelfHostedAgentRecord.id == backend_ids[0])
+            )
+            is None
+        )
+        assert (
+            await agent_backends.current(
+                session,
+                tenant.id,
+                derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=backend_ids[0]),
+            )
+            is None
+        )
+    assert not calls.requests
+
+
+@pytest.mark.parametrize("only_key", ["openai"], indirect=True)
+@pytest.mark.parametrize("path", ["fork", "channel"])
+async def test_committed_owned_copy_is_archived_using_its_creation_scope(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    only_key: Provider,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    tenant = await _keyless_tenant(db_session, only_key)
+    calls = AnthropicCalls()
+    client = calls.client()
+    sessions = committing_sessionmaker
+    await reconcile_tenant_defaults(
+        client, sessions, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
+    name = "helper" if path == "fork" else "channel-c1"
+    copy_record = select(SelfHostedAgentRecord).where(
+        SelfHostedAgentRecord.tenant_id == tenant.id, SelfHostedAgentRecord.name == name
+    )
+    failure = OSError("copy failed after commit")
+    create = AsyncMock(wraps=agent_fork.create_owned_record)
+    archive = AsyncMock(wraps=agent_lifecycle.archive_agent)
+    monkeypatch.setattr(agent_fork, "create_owned_record", create)
+    monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+
+    async def fail_after_commit(session: AsyncSession, **kwargs: object) -> None:
+        assert (await session.scalars(copy_record)).one().archived_at is None
+        raise failure
+
+    if path == "fork":
+        real_lock = agent_lifecycle.agent_name_lock
+        commit_reply_lost = False
+
+        @asynccontextmanager
+        async def lose_first_commit_reply(factory, **kwargs):
+            nonlocal commit_reply_lost
+            async with real_lock(factory, **kwargs) as locked:
+                yield locked
+            if not commit_reply_lost:
+                commit_reply_lost = True
+                async with sessions() as reader:
+                    await fail_after_commit(reader)
+
+        monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lose_first_commit_reply)
+        with pytest.raises(OSError, match=str(failure)) as caught:
+            await fork_agent(
+                client,
+                sessions,
+                tenant_id=tenant.id,
+                source_name="default",
+                new_name=name,
+                public_url=None,
+                subject=Subject(is_admin=True),
+                default_agent_name="default",
+            )
+    else:
+        monkeypatch.setattr(channel_rules, "write_channel_default", fail_after_commit)
+
+        async def start_copy(*args: object) -> None:
+            pass
+
+        with pytest.raises(OSError, match=str(failure)) as caught:
+            await channel_rules.set_channel_rule(
+                client,
+                sessions,
+                tenant_id=tenant.id,
+                platform="discord",
+                channel_id="c1",
+                readers="own",
+                subject=Subject(is_admin=True, operator=True),
+                default=DeploymentDefault(agent_name="default"),
+                copy=True,
+                start_copy=start_copy,
+            )
+    assert caught.value is failure
+    assert archive.await_args.kwargs["scope"] == create.await_args.kwargs["scope"]
+    async with sessions() as reader:
+        assert (await reader.scalars(copy_record)).one().archived_at is not None
+    assert not calls.requests
 
 
 async def _keyless_tenant(db_session, provider: str, agent_name: str = "default"):
@@ -320,7 +475,9 @@ async def test_routine_rule_and_roster_on_an_owned_agent(
     tenant = await make_tenant(db_session)
     await make_account(db_session, tenant=tenant, id=derive_guild_account_uuid(tenant.id))
     await db_session.commit()
-    await reconcile_tenant_defaults(client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id)
+    await reconcile_tenant_defaults(
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+    )
     default = DeploymentDefault(agent_name="default")
 
     async def view() -> CallView:

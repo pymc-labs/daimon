@@ -24,15 +24,18 @@ the agent calls `fork_agent` with `as_helper` set. Switching that copy's model n
 moves the conversation to it.
 
 A helper runs for the same person, in the same channel and thread, as if that person
-had asked it there. Its tools, keys, rules, budget and approval cards all apply. It
-keeps its own conversation per thread and posts nothing: its last message is the
+had asked it there. Its tools, keys, rules, budget and approval cards all apply, and
+it runs on its own model provider, which may differ from its asker's. An agent on a
+self-hosted model may ask a Claude agent too, unless this install has no Anthropic key.
+It keeps its own conversation per thread and posts nothing: its last message is the
 reply to the asking agent, and the person never sees it.
 
 ## Run helpers in parallel
 
 Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. An
-agent set up to ask copies of itself also has the helper `self`: a fresh
-copy of it for each ask, so one agent can fan out. Copies share no files with it. Files go both ways by link: the agent
+agent set up to ask copies of itself also has the helper `self`: a fresh copy of it for
+each ask, so one agent can fan out. Copies share no files with it, except as self-hosted
+workers. Files go both ways by link: the agent
 uploads with `create_file_upload_url`, and a helper's files return as download links
 that expire after an hour.
 
@@ -42,11 +45,13 @@ Limits keep a turn bounded:
 - A helper other than `self` runs one ask at a time; more asks to it wait their turn.
 - Helpers stop when the asking turn ends, so the agent waits before it answers.
 - A helper asks no helpers of its own.
-- Copies of self share a $10 budget per turn.
+- Copies of self share a $10 budget per turn. A self-hosted agent's copies run as
+  workers of its reply instead: they count toward the reply's spend limit, and their
+  approval cards show on the reply.
 
-Only a person's own message or a handoff starts a turn that may serve helpers. A
-routine, a watch or a relay turn asks none. A helper's write skips its approval card
-only when both the asking agent's and the helper's Approvals settings allow writes
+Only a person's own message or a handoff starts a turn that may serve helpers or
+workers. A routine, a watch or a relay turn asks none. A helper's write skips its
+approval card only when both the asking agent's and the helper's Approvals settings allow writes
 ([Approvals](approvals.md#approvals-per-agent)).
 
 ## Agent-to-agent requests

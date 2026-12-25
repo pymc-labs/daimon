@@ -66,8 +66,31 @@ matches. Skills come from the seeded defaults, a library, a GitHub repo an agent
 follows, a connected server or a channel. Admins and owners attach them to an agent;
 a channel can add its own.
 
+Each skill feature (platform, agent and channel skills) is On, Dynamic or Off, as are
+artifacts, notebooks, Microsoft 365 and workflows. With Dynamic, an agent in a chat is told
+the skills' names and loads one only when a task needs it. Built-in skills stay attached,
+and a capability keeps its tools. Moving a capability between On and Dynamic reaches
+running conversations; the skill features wait for a new one.
+
+Loading a skill with other files gives a command that saves them to disk. A Gemini or
+OpenAI agent gets it only in a sandbox Daimon set up whose network reaches Daimon. If the
+command fails, the agent works from the skill's text and loads its other files one at a
+time. Binary files and files over 200,000 bytes load only through the command.
+
+Claude, Gemini and OpenAI agents load every kind. A conversation that can't load skills
+runs Dynamic as On: a routine, a workflow step, a shared thread or a self-hosted agent.
+So does an agent whose Daimon tools are picked one by one, or ruled out. A pinned Gemini
+or OpenAI agent, a channel's own deployment, or a template without Daimon's tools runs it
+as On too. These carry no platform or capability skills, and Off leaves the agent's own in
+place.
+
+A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel whose
+conversations load them can add up to 200. A conversation that can't load skills attaches
+the first 50, and a Claude, Gemini or OpenAI agent is told which it left out. An agent's
+own skills stay at 50.
+
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
-[MCP servers](mcp-servers.md#add-a-skill-a-server-serves).
+[MCP skills](mcp-skills.md#add-a-skill-a-server-serves).
 
 ## Memory
 

@@ -43,10 +43,7 @@ from daimon.core.agent_identity import (
     is_builtin_agent,
     resolve_agent_identity,
 )
-from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
-from daimon.core.mux_backend import resource_scope
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -174,44 +171,32 @@ async def _send_message_impl(  # pyright: ignore[reportUnusedFunction]
         identity = None
         if actor_id is not None and identity_enabled_for(runtime.settings, "discord", guild_id):
             try:
-                if auth.anthropic_disabled or anthropic_disabled():
-                    local_actor = await SelfHostedAgents(
-                        runtime.session_factory
-                    ).find_by_derived_uuid(resource_scope(tenant_id=str(auth.tenant_id)), actor_id)
-                    actor_name = local_actor.spec.name if local_actor is not None else None
-                    actor_ma_id = local_actor.ref.id if local_actor is not None else None
-                    builtin = local_actor is not None and is_builtin_agent(
-                        name=local_actor.spec.name,
-                        metadata=local_actor.spec.metadata,
+                key = (auth.tenant_id, actor_id)
+                cached = _actor_names.get(key)
+                if cached is not None and cached[3] > time.monotonic():
+                    actor_name, builtin, actor_ma_id = cached[0], cached[1], cached[2]
+                else:
+                    actor = await find_agent_by_derived_uuid_cached(
+                        runtime.client,
+                        runtime.resolver_cache,
+                        tenant_id=auth.tenant_id,
+                        agent_id=actor_id,
+                        records=runtime.session_factory,
+                    )
+                    actor_name = actor.name if actor is not None else None
+                    actor_ma_id = actor.id if actor is not None else None
+                    builtin = actor is not None and is_builtin_agent(
+                        name=actor.name,
+                        metadata=actor.metadata,
                         default_agent_name=runtime.deployment_default.agent_name,
                     )
-                else:
-                    key = (auth.tenant_id, actor_id)
-                    cached = _actor_names.get(key)
-                    if cached is not None and cached[3] > time.monotonic():
-                        actor_name, builtin, actor_ma_id = cached[0], cached[1], cached[2]
-                    else:
-                        actor = await find_agent_by_derived_uuid_cached(
-                            runtime.client,
-                            runtime.resolver_cache,
-                            tenant_id=auth.tenant_id,
-                            agent_id=actor_id,
-                            records=runtime.session_factory,
+                    if actor_name is not None:
+                        _actor_names[key] = (
+                            actor_name,
+                            builtin,
+                            actor_ma_id,
+                            time.monotonic() + _ACTOR_NAME_TTL_SECONDS,
                         )
-                        actor_name = actor.name if actor is not None else None
-                        actor_ma_id = actor.id if actor is not None else None
-                        builtin = actor is not None and is_builtin_agent(
-                            name=actor.name,
-                            metadata=actor.metadata,
-                            default_agent_name=runtime.deployment_default.agent_name,
-                        )
-                        if actor_name is not None:
-                            _actor_names[key] = (
-                                actor_name,
-                                builtin,
-                                actor_ma_id,
-                                time.monotonic() + _ACTOR_NAME_TTL_SECONDS,
-                            )
                 if actor_name is not None:
                     async with runtime.session_factory.begin() as identity_session:
                         identity = await resolve_agent_identity(

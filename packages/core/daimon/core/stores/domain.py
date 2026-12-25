@@ -7,13 +7,17 @@ these models before returning (`Row.model_validate(orm, from_attributes=True)`).
 from __future__ import annotations
 
 import enum
+import json
+import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Final, Literal, cast
 
 from anthropic.types.beta import BetaManagedAgentsSystemContentBlockParam
+from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
+from daimon.core.mcp_server_url import valid_door_url
 from daimon.core.ops_catalog import OpsArea, OpsCode, OpsSeverity
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.support_rows import SupportEscalationRow as SupportEscalationRow
@@ -29,7 +33,15 @@ from mux.contracts.resources import (
     ResourceBinding,
     WorkspaceSource,
 )
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 # NOTE: Adding a platform requires updating this Literal AND the DB column
 # (currently untyped Text). If mismatched, Pydantic model_validate raises
@@ -688,6 +700,7 @@ class UsageEventRow(BaseModel):
     observation_revision: int | None = None
     channel_id: str | None = None
     agent_id: str | None = None
+    settled_usd: Decimal | None = None
 
 
 BudgetOnLimit = Literal["stop", "alert"]
@@ -1211,9 +1224,7 @@ class WizardSessionRow(BaseModel):
 McpTokenKind = Literal["agent", "operator", "cli"]
 #: What a registered credential runs on, when not an ordinary chat/CLI/operator token.
 McpTokenSurface = Literal["provider_turn"]
-#: What an agent-kind credential was made for: a key a person made from an agent's
-#: "coding tools" button, a published report's seam token, or a short-lived internal
-#: credential (an in-session chat credential, a provider turn's).
+#: Distinguishes coding and report keys, internal agent credentials, and personal CLI keys.
 McpTokenPurpose = Literal["coding", "report", "internal"]
 """An agent-scoped key, a scoped operator token, or a CLI token."""
 
@@ -1245,7 +1256,7 @@ class McpTokenRow(BaseModel):
     channel_id: str | None = None
     # `provider_turn`: minted for an OpenAI/Gemini turn, which has no confirmation card.
     surface: McpTokenSurface | None = None
-    # What the credential was made for (see `McpToken.purpose`); None for operator and CLI tokens.
+    # Personal CLI keys use "internal". Ordinary CLI and operator credentials have no purpose.
     purpose: McpTokenPurpose | None = None
     # The coding tool a coding key was made for, when it was made for one.
     client: str | None = None
@@ -1253,6 +1264,13 @@ class McpTokenRow(BaseModel):
     renewal_root: uuid.UUID | None = None
     # The eval item the credential answers for; None outside evals.
     eval_item_id: uuid.UUID | None = None
+
+
+def is_personal_read_row(row: McpTokenRow) -> bool:
+    return row.kind == "cli" and row.purpose == "internal"
+
+
+PersonalKeyOwnerFailure = Literal["link", "membership", "suspended", "missing_tenant"]
 
 
 class CodingKeyClaimRow(BaseModel):
@@ -1376,6 +1394,17 @@ def helper_thread_key(thread_id: str, helper_agent_id: str) -> str:
     return f"{thread_id}~helper~{helper_agent_id}"
 
 
+@dataclass(frozen=True)
+class ReadStamp:
+    origin_id: uuid.UUID
+    message_id: str
+    author_id: str
+    principal_id: uuid.UUID
+    grant: str
+    holder: str
+    fence: int
+
+
 class TurnOriginRow(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -1383,6 +1412,9 @@ class TurnOriginRow(BaseModel):
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     chat_session_id: str | None = None
+    lease_holder: str | None = None
+    lease_fence: int | None = None
+    door_release_revision: int | None = None
     human_invocation: bool | None = None
     memory_read_only: bool | None = None
     attended: bool = False
@@ -1401,6 +1433,7 @@ class TurnOriginRow(BaseModel):
     shared_channel: bool = False
     platform_channel_id: str | None = None
     platform_message_id: str | None = None
+    direct_mention_message_id: str | None = None
     helper_of: uuid.UUID | None = None
     serves_helpers: bool = False
     self_helpers: bool = False
@@ -1415,6 +1448,12 @@ class TurnOriginRow(BaseModel):
         if self.helper_of is None:
             return self.thread_id
         return self.helper_key or helper_thread_key(self.thread_id, self.responder_ma_agent_id)
+
+
+class HostedReceiverOriginRow(TurnOriginRow):
+    """Origin with the receiver names needed when a hosted route is undeclared."""
+
+    hosted_receivers: tuple[str, ...] | None
 
 
 HelperAskStatus = Literal["queued", "running", "done", "failed", "stopped"]
@@ -1524,6 +1563,53 @@ class TenantBackendPolicy(_Facts):
     # False: the tenant follows the deployment default (`default_enabled_backends`). A snapshot from
     # before this field reads as an admin's choice, as it was then.
     explicit: bool = True
+    # The self-hosted model globs an admin allows, in order; None allows every offered model.
+    selfhosted_models: tuple[str, ...] | None = None
+
+
+PriceSource = Literal["reported", "table", "free"]
+
+
+class SelfHostedSetupRow(_Facts):
+    """A tenant's harness (`selfhosted_setups`)."""
+
+    tenant_id: uuid.UUID
+    environment_id: str
+    agent_id: str
+    harness_origin: str
+    auth_ref: str
+    default_model: str
+    side_call_model: str | None = None
+    infrastructure_usd: Decimal = Decimal(0)
+    reply_limit_cents: int = 50
+    max_tool_calls: int = 100
+    deadline_s: float = 300
+
+
+class SelfHostedModelRow(_Facts):
+    """One model a tenant's harness offers (`selfhosted_models`); rates as stored there."""
+
+    tenant_id: uuid.UUID
+    environment_id: str
+    model_id: str
+    name: str
+    provider: str
+    context_window: int | None
+    max_output_tokens: int | None
+    input: tuple[str, ...]
+    supports: tuple[str, ...]
+    price_input: Decimal
+    price_output: Decimal
+    price_cache_read: Decimal
+    price_cache_write: Decimal | None
+    price_web_search: Decimal | None
+    price_request: Decimal
+    long_context_above_tokens: int | None
+    long_context_input_multiplier: Decimal | None
+    long_context_output_multiplier: Decimal | None
+    price_source: PriceSource
+    price_as_of: date
+    fetched_at: datetime
 
 
 class AgentBackendRevision(_Facts):
@@ -1737,6 +1823,7 @@ class ChatStandingRow(BaseModel):
     synced: bool
     member: bool
     is_admin: bool
+    foreign_home_id: str | None = None
 
     @property
     def admitted(self) -> bool:
@@ -2172,6 +2259,9 @@ class WebMessageRow(BaseModel):
     feedback: Literal["up", "down"] | None
     seq: int
     created_at: datetime
+    usage_refs: list[dict[str, str]] = []
+    #: Whether `cost_usd` holds a request billed at an estimate; set by `web_chat.priced`.
+    cost_estimated: bool = False
 
 
 MonitoredPlatform = Literal["discord", "slack", "teams", "web", "mcp"]
@@ -2282,3 +2372,158 @@ class OpsIssueGroupRow(BaseModel):
     last_seen: datetime
     latest: OpsEventRow
     state: OpsIssueStateRow | None
+
+
+type WriteProofStatus = Literal[
+    "pending",
+    "approved",
+    "denied",
+    "expired",
+    "retired",
+    "claimed",
+    "done",
+    "failed",
+    "unconfirmed",
+]
+type CanonicalUUID = Annotated[str, Field(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
+type ProofIdentifier = Annotated[str, Field(pattern=r"^[^\x00-\x20\x7f-\x9f]+$")]
+# An unpadded SHA-256 base64url digest has two zero padding bits in its last character.
+type ProofDigest = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")]
+
+# Reserved in destination_key; a repeat check must use server and tool when this is stored.
+INDISTINGUISHABLE_DESTINATION: Final = "indistinguishable"
+
+
+class _ProofValue(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True, strict=True)
+
+
+class ProofSource(_ProofValue):
+    guild_id: ProofIdentifier
+    parent_channel_id: ProofIdentifier
+    thread_id: ProofIdentifier
+    message_id: ProofIdentifier
+    provider_session_id: ProofIdentifier
+    principal_id: CanonicalUUID
+
+    @property
+    def private(self) -> bool:
+        """A private chat's row keeps its `dm:` scope as its thread, which no room can have.
+
+        `guild_id` is then the workspace the request was made for, not where the chat is.
+        """
+        return self.thread_id.startswith("dm:")
+
+
+class ProofExecution(_ProofValue):
+    origin_id: CanonicalUUID
+    mapping_id: CanonicalUUID
+    token_id: CanonicalUUID
+    recovery_deadline: datetime
+    attempt_digest: ProofDigest
+
+    @field_validator("recovery_deadline", mode="before")
+    @classmethod
+    def _utc_deadline(cls, value: object) -> datetime:
+        if isinstance(value, datetime) and value.utcoffset() == timedelta(0):
+            return value
+        if isinstance(value, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{6})?Z", value
+        ):
+            return datetime.fromisoformat(value)
+        raise ValueError("proof deadline must be a UTC timestamp")
+
+
+class ProofAttachment(_ProofValue):
+    upstream_url: str
+    relay_url: str
+    registration_digest: ProofDigest
+
+    @field_validator("upstream_url", "relay_url")
+    @classmethod
+    def _safe_url(cls, value: str) -> str:
+        if not valid_door_url(value):
+            raise ValueError("proof URL must be a secure endpoint without credentials")
+        return value
+
+
+class ProofAuthority(_ProofValue):
+    destination_key: ProofIdentifier
+    authority_digest: ProofDigest
+
+
+class ProofDeclaration(_ProofValue):
+    kind: Literal["write", "needs_a_person"]
+    cannot_undo: bool
+
+
+class ProofEvidence(_ProofValue):
+    source: ProofSource
+    execution: ProofExecution
+    attachment: ProofAttachment
+    authority: ProofAuthority
+    declaration: ProofDeclaration
+
+
+class ProofCard(_ProofValue):
+    message_ids: tuple[ProofIdentifier, ...]
+    posted: bool
+
+    @field_validator("message_ids", mode="before")
+    @classmethod
+    def _ordered_ids(cls, value: object) -> object:
+        return tuple(cast("list[object]", value)) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def _posted_locator(self) -> ProofCard:
+        if self.posted and not self.message_ids:
+            raise ValueError("a posted proof must have a confirmed message")
+        return self
+
+
+class ProofReceipt(_ProofValue):
+    text: Annotated[str, Field(max_length=MAX_RESPONSE_BYTES)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reason: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @field_validator("text", "reason")
+    @classmethod
+    def _stored_string(cls, value: str | None) -> str:
+        if value is None or "\0" in value:
+            raise ValueError("invalid proof receipt field")
+        return value
+
+    @model_validator(mode="after")
+    def _bounded(self) -> ProofReceipt:
+        # Match the byte count of PostgreSQL's JSONB text, including keys and escapes.
+        if len(json.dumps(self.model_dump(), ensure_ascii=False).encode()) > MAX_RESPONSE_BYTES:
+            raise ValueError("proof receipt is too large")
+        return self
+
+
+class WriteProofRow(_ProofValue):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    platform_user_id: str
+    agent_id: uuid.UUID
+    run_id: uuid.UUID
+    decision_id: str
+    server: str
+    tool: str
+    arguments: str
+    evidence: ProofEvidence
+    card: ProofCard
+    status: WriteProofStatus
+    created_at: datetime
+    expires_at: datetime
+    answered_at: datetime | None
+    claimed_at: datetime | None
+    finished_at: datetime | None
+    unconfirmed_at: datetime | None
+    receipt: ProofReceipt | None

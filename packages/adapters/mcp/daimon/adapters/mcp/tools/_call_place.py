@@ -7,6 +7,7 @@ is `CallPlace.unknown`, which opens nothing.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
@@ -21,15 +22,20 @@ from daimon.core.stores.lead_intake import fire_revision
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import get_session_origin
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
-async def call_place(runtime: McpRuntime, auth: AuthIdentity) -> CallPlace:
-    """Where this call is and whom it is for, or `unknown`."""
+async def call_place(
+    runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None = None
+) -> CallPlace:
+    """Where this call is and whom it is for, using the caller's session when supplied."""
     held = auth.hold.channel_id if auth.hold is not None else None
     unknown = CallPlace.unknown(auth.tenant_id, auth.platform or "", held=held)
     if auth.routine_id is not None:
-        return await _routine_place(runtime, auth, unknown)
-    origin = await get_session_turn_origin(runtime, auth) or await _web_origin(runtime, auth)
+        return await _routine_place(runtime, auth, unknown, session=session)
+    origin = await get_session_turn_origin(runtime, auth, session=session) or await _web_origin(
+        runtime, auth, session=session
+    )
     if origin is not None:
         return of_turn(
             origin,
@@ -58,26 +64,32 @@ def _personal(auth: AuthIdentity) -> bool:
     return auth.is_personal_user or hub
 
 
-async def _routine_place(runtime: McpRuntime, auth: AuthIdentity, unknown: CallPlace) -> CallPlace:
+async def _routine_place(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    unknown: CallPlace,
+    *,
+    session: AsyncSession | None,
+) -> CallPlace:
     """A routine's fire, for the owner and destination it started with while it is live.
     An edit since it began (another owner, room, prompt or agent) places it nowhere."""
     assert auth.routine_id is not None
     if auth.execution_id is None:
         return unknown
-    async with runtime.session_factory() as session:
-        started = await fire_revision(session, auth.tenant_id, auth.routine_id, auth.execution_id)
-        row = await get_routine(session, auth.routine_id, tenant_id=auth.tenant_id)
-        if started is None or row is None or await revision_now(session, row) != started:
+    async with nullcontext(session) if session is not None else runtime.session_factory() as db:
+        started = await fire_revision(db, auth.tenant_id, auth.routine_id, auth.execution_id)
+        row = await get_routine(db, auth.routine_id, tenant_id=auth.tenant_id)
+        if started is None or row is None or await revision_now(db, row) != started:
             return unknown
         platform = auth.platform
         if platform is None:
-            tenant = await get_tenant(session, auth.tenant_id)
+            tenant = await get_tenant(db, auth.tenant_id)
             platform = tenant.platform if tenant is not None else None
         if platform is None:
             return unknown
         owner = (
             await find_platform_principal(
-                session,
+                db,
                 tenant_id=auth.tenant_id,
                 platform=platform,
                 external_id=row.created_by_user_id,
@@ -90,13 +102,15 @@ async def _routine_place(runtime: McpRuntime, auth: AuthIdentity, unknown: CallP
     )
 
 
-async def _web_origin(runtime: McpRuntime, auth: AuthIdentity) -> TurnOriginRow | None:
+async def _web_origin(
+    runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None
+) -> TurnOriginRow | None:
     """A web app turn: its record says `web`, the credential its person's chat app."""
     if auth.chat_agent_id is None or auth.chat_session_id is None:
         return None
-    async with runtime.session_factory() as session:
+    async with nullcontext(session) if session is not None else runtime.session_factory() as db:
         origin = await get_session_origin(
-            session,
+            db,
             tenant_id=auth.tenant_id,
             account_id=auth.requester_account_id or auth.account_id,
             platform="web",

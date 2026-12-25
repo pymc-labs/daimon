@@ -90,7 +90,7 @@ async def test_an_approval_holds_at_its_revision_only_and_a_new_one_supersedes_i
     assert await _live(db_session, t, r, "rev-2") is None
 
 
-async def test_the_rewording_step_carries_approvals_to_the_new_revision_and_back(
+async def test_the_rewording_step_carries_approvals_to_the_new_revision(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -98,46 +98,27 @@ async def test_the_rewording_step_carries_approvals_to_the_new_revision_and_back
     routine = await make_routine(db_session, tenant=tenant)
     t, r = tenant.id, routine.id
     tools = (TOOL, "notion_create_page")
-    for tool in tools:
-        await _approve(db_session, t, r, "old", tool=tool, by=admin.id)
-
-    async def move(old: str, new: str, ids: list[uuid.UUID] | None = None) -> list[uuid.UUID]:
-        return await store.move_revision(
-            db_session, tenant_id=t, routine_id=r, old_revision=old, new_revision=new, ids=ids
-        )
-
-    moved = await move("old", "new")
-    assert len(moved) == 2
-    for tool in tools:
-        assert await _live(db_session, t, r, "new", tool=tool)
-        assert not await _live(db_session, t, r, "old", tool=tool)
-    assert await move("new", "old") == moved
-    for tool in tools:
-        assert await _live(db_session, t, r, "old", tool=tool)
-
-    # With ids, only those still live at the revision move: not a later approval of another
-    # tool, and not one withdrawn since.
-    first = await move("old", "new")
-    later = await _approve(db_session, t, r, "new", tool="hubspot_update", by=admin.id)
-    assert later is not None
-    await store.remove(
-        db_session, tenant_id=t, routine_id=r, tool=tools[1], removed_by_account_id=admin.id
-    )
-    kept = await _live(db_session, t, r, "new", tool=TOOL)
-    assert kept is not None
-    still = await store.live_at(db_session, tenant_id=t, routine_id=r, revision="new", ids=first)
-    assert still == [kept.id]
+    first = await _approve(db_session, t, r, "old", tool=tools[0], by=admin.id)
+    second = await _approve(db_session, t, r, "old", tool=tools[1], by=admin.id)
+    assert first is not None and second is not None
     assert await store.pin_vendor_account(
-        db_session, tenant_id=t, approval_id=kept.id, vendor_account="team@example.com"
+        db_session, tenant_id=t, approval_id=first.id, vendor_account="team@example.com"
     )
-    assert await move("new", "old", first) == still
-    back = await _live(db_session, t, r, "old", tool=TOOL)
-    assert back is not None
-    assert (back.id, back.vendor_account, back.approved_by_account_id) == (
-        kept.id, "team@example.com", admin.id,
-    ), "the same approval, its vendor account and approver kept"  # fmt: skip
-    assert await _live(db_session, t, r, "new", tool="hubspot_update"), "not moved: not ours"
-    assert not await _live(db_session, t, r, "old", tool=tools[1]), "withdrawn stays withdrawn"
+
+    moved = await store.move_revision(
+        db_session, tenant_id=t, routine_id=r, old_revision="old", new_revision="new"
+    )
+    assert set(moved) == {first.id, second.id}
+    moved_first = await _live(db_session, t, r, "new", tool=tools[0])
+    assert moved_first is not None
+    assert (moved_first.id, moved_first.vendor_account, moved_first.approved_by_account_id) == (
+        first.id,
+        "team@example.com",
+        admin.id,
+    )
+    assert await _live(db_session, t, r, "new", tool=tools[1])
+    for tool in tools:
+        assert not await _live(db_session, t, r, "old", tool=tool)
 
 
 async def test_an_approval_acts_as_the_first_vendor_account_only(db_session: AsyncSession) -> None:
@@ -239,7 +220,9 @@ async def test_purging_an_account_counts_and_clears_its_approval_marks_and_own_b
     await db_session.flush()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
-    report = (await purge_account(sm=db_session_factory, account_id=ana.id)).db
+    report = (
+        await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=ana.id)
+    ).db
     assert (preview.routine_tool_approvals.count, preview.prompt_rewrite_backups.count) == (2, 1)
     assert (report.routine_tool_approvals, report.prompt_rewrite_backups) == (2, 1)
     assert await store.count_for_account(db_session, account_id=ana.id) == 0

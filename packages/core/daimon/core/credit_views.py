@@ -16,7 +16,7 @@ from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from daimon.core.billing import month_start
 from daimon.core.permissions import WEB_PLACE_PREFIX
@@ -115,6 +115,8 @@ class AgentSpend:
     agent_id: str | None
     usd: Decimal
     turns: int
+    estimated: bool = False
+    """Whether the amount holds an estimate (a request priced before its usage was read)."""
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,8 @@ class PersonSpend:
     """The platform user id the spend was recorded under; None is spend with no person."""
     usd: Decimal
     turns: int
+    estimated: bool = False
+    """Whether the amount holds an estimate (a request priced before its usage was read)."""
 
 
 @dataclass(frozen=True)
@@ -132,6 +136,8 @@ class ChannelSpend:
     origin: str
     usd: Decimal
     turns: int
+    estimated: bool = False
+    """Whether the amount holds an estimate (a request priced before its usage was read)."""
 
 
 @dataclass(frozen=True)
@@ -145,12 +151,16 @@ class TurnCharge:
     title: str | None
     """The web chat's title or the channel's name; None when neither is known."""
     usd: Decimal
+    estimated: bool = False
+    """Whether the amount holds an estimate (a request priced before its usage was read)."""
 
 
 @dataclass(frozen=True)
 class DailySpend:
     day: datetime
     usd: Decimal
+    estimated: bool = False
+    """Whether the amount holds an estimate (a request priced before its usage was read)."""
 
 
 @dataclass(frozen=True)
@@ -164,6 +174,9 @@ class SpendOverview:
     """This calendar month so far."""
     daily: list[DailySpend]
     """One entry per day of the last 30 days, days without use at zero."""
+    spent_estimated: bool = False
+    month_estimated: bool = False
+    """Whether `spent_usd` and `month_usd` hold an estimate."""
 
 
 @dataclass(frozen=True)
@@ -189,10 +202,13 @@ class PersonLabel:
 
 
 def _agent_spend(
-    costs: dict[str | None, float], turns: dict[str | None, int], markup: Decimal
+    costs: dict[str | None, float],
+    turns: dict[str | None, int],
+    markup: Decimal,
+    estimated: set[str | None],
 ) -> list[AgentSpend]:
     rows = [
-        AgentSpend(agent, billed(costs.get(agent), markup), turns.get(agent, 0))
+        AgentSpend(agent, billed(costs.get(agent), markup), turns.get(agent, 0), agent in estimated)
         for agent in costs.keys() | turns.keys()
     ]
     return sorted(rows, key=lambda r: (-r.usd, r.agent_id or ""))
@@ -208,13 +224,19 @@ async def spend_by_agent_for_user(
     until: datetime | None = None,
 ) -> list[AgentSpend]:
     """One person's billed spend by agent, biggest first."""
+    estimated: set[str | None] = set()
     costs = await usage_events.costs_by_agent_for_user_since(
-        session, tenant_id=tenant_id, platform_user_id=platform_user_id, since=since, until=until
+        session,
+        tenant_id=tenant_id,
+        platform_user_id=platform_user_id,
+        since=since,
+        until=until,
+        estimated=estimated,
     )
     turns = await usage_events.turns_by_agent_for_user_since(
         session, tenant_id=tenant_id, platform_user_id=platform_user_id, since=since, until=until
     )
-    return _agent_spend(costs, turns, markup)
+    return _agent_spend(costs, turns, markup, estimated)
 
 
 async def spend_by_agent_in_tenant(
@@ -226,13 +248,14 @@ async def spend_by_agent_in_tenant(
     until: datetime | None = None,
 ) -> list[AgentSpend]:
     """The workspace's billed spend by agent, biggest first."""
+    estimated: set[str | None] = set()
     costs = await usage_events.costs_by_agent_in_tenant_since(
-        session, tenant_id=tenant_id, since=since, until=until
+        session, tenant_id=tenant_id, since=since, until=until, estimated=estimated
     )
     turns = await usage_events.turns_by_agent_in_tenant_since(
         session, tenant_id=tenant_id, since=since, until=until
     )
-    return _agent_spend(costs, turns, markup)
+    return _agent_spend(costs, turns, markup, estimated)
 
 
 async def spend_by_person(
@@ -247,14 +270,15 @@ async def spend_by_person(
 
     Spend recorded with no person is its own row, so the people add up to the tenant total.
     """
+    estimated: set[str | None] = set()
     costs = await usage_events.costs_by_user_with_unrecorded_in_tenant_since(
-        session, tenant_id=tenant_id, since=since, until=until
+        session, tenant_id=tenant_id, since=since, until=until, estimated=estimated
     )
     turns = await usage_events.turns_by_user_with_unrecorded_in_tenant_since(
         session, tenant_id=tenant_id, since=since, until=until
     )
     rows = [
-        PersonSpend(user, billed(costs.get(user), markup), turns.get(user, 0))
+        PersonSpend(user, billed(costs.get(user), markup), turns.get(user, 0), user in estimated)
         for user in costs.keys() | turns.keys()
     ]
     return sorted(rows, key=lambda r: (-r.usd, r.user_id or ""))
@@ -277,8 +301,9 @@ async def spend_by_channel(
     """
     tenant = await tenants.get_tenant(session, tenant_id)
     platform = tenant.platform if tenant is not None else "discord"
+    estimated: set[tuple[Any, ...]] = set()
     costs = await usage_events.costs_by_channel_in_tenant_since(
-        session, tenant_id=tenant_id, since=since, until=until
+        session, tenant_id=tenant_id, since=since, until=until, estimated=estimated
     )
     turns = await usage_events.turns_by_channel_in_tenant_since(
         session, tenant_id=tenant_id, since=since, until=until
@@ -290,6 +315,7 @@ async def spend_by_channel(
             origin,
             billed(costs.get((channel_id, origin)), markup),
             turns.get((channel_id, origin), 0),
+            (channel_id, origin) in estimated,
         )
         for channel_id, origin in costs.keys() | turns.keys()
     ]
@@ -366,6 +392,7 @@ async def recent_turns(
                 platform=row.platform,
                 title=title,
                 usd=billed(row.cost_usd, markup),
+                estimated=row.estimated_calls > 0,
             )
         )
     return charges
@@ -391,8 +418,9 @@ async def spend_overview(
     month = await usage_events.cost_for_tenant_since(
         session, tenant_id=tenant_id, since=month_start(now)
     )
+    estimated_days: set[tuple[Any, ...]] = set()
     per_day = await usage_events.costs_by_day_in_tenant_since(
-        session, tenant_id=tenant_id, since=since
+        session, tenant_id=tenant_id, since=since, estimated=estimated_days
     )
     days = [d.date() for d in day_bounds(now)[:-1]]
     return SpendOverview(
@@ -401,9 +429,17 @@ async def spend_overview(
         turns=turns,
         month_usd=billed(month, markup),
         daily=[
-            DailySpend(datetime(d.year, d.month, d.day, tzinfo=UTC), billed(per_day.get(d), markup))
+            DailySpend(
+                datetime(d.year, d.month, d.day, tzinfo=UTC),
+                billed(per_day.get(d), markup),
+                (d,) in estimated_days,
+            )
             for d in days
         ],
+        spent_estimated=bool(estimated_days),
+        month_estimated=await usage_events.estimated_in_tenant_since(
+            session, tenant_id=tenant_id, since=month_start(now)
+        ),
     )
 
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -107,8 +109,35 @@ async def _stored(session: AsyncSession, tenant_id: object) -> dict[str, object]
     ).scalar_one()
 
 
+@pytest.mark.parametrize(
+    "attachments",
+    [
+        [],
+        {"records": {}},
+        {
+            "records": {
+                "v": [
+                    None,
+                    False,
+                    True,
+                    0,
+                    -1,
+                    100000000000000000000,
+                    "1e20",
+                    "é",
+                    "😀",
+                    "\u0001",
+                    "\\u0000",
+                    {},
+                    [],
+                ]
+            }
+        },
+    ],
+    ids=["list", "empty-block", "mapping"],
+)
 async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty(
-    db_session: AsyncSession,
+    db_session: AsyncSession, attachments: object
 ) -> None:
     """A build from before Spaces forbids unknown keys, so a row that sets none stays readable."""
     tenant = await make_tenant(db_session, platform="discord", workspace_id="900")
@@ -117,32 +146,160 @@ async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty
     )
     assert not {"spaces", "excluded_room_ids"} & (await _stored(db_session, tenant.id)).keys()
     compiled = from_yaml_spaces(
-        {"team": {"member_roles": ["301"], "agent": "a-1"}}, excluded_rooms=["401"]
+        {"team": {"member_roles": ["301"], "agent": "a-1", "mcp_servers": attachments}},
+        excluded_rooms=["401"],
     )
-    policy = TenantAccessPolicy(**compiled)
+    policy = TenantAccessPolicy(
+        **{
+            **compiled,
+            "spaces": {"team": {**compiled["spaces"]["team"], "mcp_servers": attachments}},
+        }
+    )
+    expected = ["records"] if attachments == {"records": {}} else attachments
     await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     db_session.expire_all()
+    stored = await _stored(db_session, tenant.id)
+    assert json.dumps(stored["spaces"]["team"]["mcp_servers"], sort_keys=True) == json.dumps(
+        expected, sort_keys=True
+    )
     loaded = await load_access_policy(db_session, tenant_id=tenant.id)
     assert (loaded.spaces, loaded.excluded_room_ids) == (compiled["spaces"], ("401",))
+    assert json.dumps(loaded.spaces["team"]["mcp_servers"], sort_keys=True) == json.dumps(
+        expected, sort_keys=True
+    )
 
 
+@pytest.mark.parametrize(
+    ("attachments", "problem", "insert_unreadable"),
+    [
+        pytest.param(
+            None, " names no member_roles or guest_roles: nobody could use it", True, id="no-roles"
+        ),
+        pytest.param(
+            {"archive": {}, "records": []},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            True,
+            id="malformed-block",
+        ),
+        pytest.param(
+            {"records": {"v": 1.5}},
+            " mcp_servers['records'] must use integers for numbers",
+            True,
+            id="stored-float",
+        ),
+        pytest.param(
+            {"records": {"v": [1.0]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="one-float",
+        ),
+        pytest.param(
+            {"records": {"v": [0.25]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="fraction",
+        ),
+        pytest.param(
+            {"records": {"v": [0.0]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="zero-float",
+        ),
+        pytest.param(
+            {"records": {"v": [-0.0]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="negative-zero",
+        ),
+        pytest.param(
+            {"records": {"v": [1e20]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="large-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": [1e-20]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="small-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": ["a\u0000b"]}},
+            " mcp_servers['records'] must not contain U+0000",
+            False,
+            id="nul-value",
+        ),
+        pytest.param(
+            {"records": {"v": [{"a\u0000b": "value"}]}},
+            " mcp_servers['records'] must not contain U+0000",
+            False,
+            id="nul-key",
+        ),
+        pytest.param(
+            {"records": {"v": ["\ud800"]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="unpaired-surrogate",
+        ),
+        pytest.param(
+            {"records": {"v": [{1: "bad"}]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="non-text-key",
+        ),
+        pytest.param(
+            {"records": {"v": [date(2026, 12, 19)]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="date",
+        ),
+        pytest.param(
+            {"records": {"v": [float("inf")]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="infinite",
+        ),
+        pytest.param(
+            {"records": {"v": [10 ** min(sys.get_int_max_str_digits() or 131072, 131072)]}},
+            " mcp_servers['records'] contains an integer too large to store",
+            False,
+            id="over-integer-limit",
+        ),
+    ],
+)
 async def test_spaces_that_fail_their_checks_are_refused_and_a_stored_one_fails_closed(
-    db_session: AsyncSession,
+    db_session: AsyncSession, attachments: object, problem: str, insert_unreadable: bool
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="900")
-    no_roles = TenantAccessPolicy(spaces={"team": {"agent": "a-1"}})
-    with pytest.raises(ValueError, match="role"):
-        await set_access_policy(db_session, tenant_id=tenant.id, policy=no_roles)
+    space = (
+        {"agent": "a-1"}
+        if attachments is None
+        else {
+            "member_roles": ["301"],
+            "mcp_servers": attachments,
+        }
+    )
+    policy = TenantAccessPolicy(spaces={"north": space})
+    assert await set_access_policy(db_session, tenant_id=tenant.id, policy=OPEN_ACCESS_POLICY) == 1
+    before = await _stored(db_session, tenant.id)
+    with pytest.raises(ValueError) as err:
+        await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    assert str(err.value) == "space 'north'" + problem
+    assert await _stored(db_session, tenant.id) == before
+    assert await policy_revision(db_session, tenant_id=tenant.id) == 1
+
+    if insert_unreadable:
+        unreadable = await make_tenant(db_session, platform="discord", workspace_id="901")
+        await db_session.execute(
+            text(
+                "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
+            ),
+            {"t": unreadable.id, "p": json.dumps({"spaces": {"north": space}})},
+        )
+        with pytest.raises(AccessPolicyUnreadable):
+            await load_access_policy(db_session, tenant_id=unreadable.id)
     with pytest.raises(ValueError, match="numeric"):
         TenantAccessPolicy(excluded_room_ids=("general",))
-    await db_session.execute(
-        text(
-            "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
-        ),
-        {"t": tenant.id, "p": '{"spaces": {"team": {"agent": "a-1"}}}'},
-    )
-    with pytest.raises(AccessPolicyUnreadable):
-        await load_access_policy(db_session, tenant_id=tenant.id)
 
 
 async def test_each_write_is_a_numbered_revision_and_an_edit_on_an_old_one_is_refused(
@@ -190,7 +347,7 @@ async def test_each_write_is_a_numbered_revision_and_an_edit_on_an_old_one_is_re
 
 async def _committed_state(
     sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
-) -> object:
+) -> tuple[str, tuple[bool, int], int]:
     """The stored row, the server's facts state and the revisions, as committed."""
     async with sessions() as s:
         row = (
@@ -206,10 +363,14 @@ async def _committed_state(
                 )
             )
         ).one()
-        return row, tuple(facts), await policy_revision(s, tenant_id=tenant_id)
+        return (
+            json.dumps(row, sort_keys=True),
+            (facts[0], facts[1]),
+            await policy_revision(s, tenant_id=tenant_id),
+        )
 
 
-@pytest.mark.parametrize("change", ["update", "clear"])
+@pytest.mark.parametrize("change", ["update", "clear", "nested-setting"])
 async def test_an_edit_on_a_row_changed_without_a_revision_is_refused_before_any_write(
     db_committing_engine: AsyncEngine, change: str
 ) -> None:
@@ -217,12 +378,20 @@ async def test_an_edit_on_a_row_changed_without_a_revision_is_refused_before_any
     leaves the policy, the room facts and the revisions as they were even when its caller
     commits."""
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    initial = TenantAccessPolicy(invoker_user_ids=("u1",))
+    if change == "nested-setting":
+        initial = TenantAccessPolicy(
+            spaces={
+                "north": {
+                    "member_roles": ["301"],
+                    "mcp_servers": {"records": {"drive": {"folders": [{"shared": False}]}}},
+                }
+            }
+        )
     async with sessions.begin() as s:
         tenant_id = (await make_tenant(s)).id
         s.add(DiscordAudienceState(tenant_id=tenant_id, complete=True, generation=4))
-        await set_access_policy(
-            s, tenant_id=tenant_id, policy=TenantAccessPolicy(invoker_user_ids=("u1",))
-        )
+        await set_access_policy(s, tenant_id=tenant_id, policy=initial)
     async with sessions() as s:
         _, base = await load_access_policy_and_revision(s, tenant_id=tenant_id)
     async with sessions.begin() as s:
@@ -235,11 +404,21 @@ async def test_an_edit_on_a_row_changed_without_a_revision_is_refused_before_any
                 ),
                 {"t": tenant_id, "p": '{"invoker_user_ids": ["u9"]}'},
             )
+        elif change == "nested-setting":
+            await s.execute(
+                text(
+                    "UPDATE tenant_access_policies SET policy = jsonb_set("
+                    "policy, '{spaces,north,mcp_servers,records,drive,folders,0,shared}', '0')"
+                    " WHERE tenant_id = :t"
+                ),
+                {"t": tenant_id},
+            )
         else:
             await s.execute(
                 text("DELETE FROM tenant_access_policies WHERE tenant_id = :t"), {"t": tenant_id}
             )
     before = await _committed_state(sessions, tenant_id)
+    assert before[2] == base.rev
     edits: list[Callable[[AsyncSession], Awaitable[object]]] = [
         lambda s: set_access_policy(
             s,
@@ -278,7 +457,9 @@ async def test_erasing_an_account_clears_the_notes_it_typed_and_keeps_others(
         )
     await db_session.flush()
     preview = await collect_purge_preview(sm=db_session_factory, account_id=ana.id)
-    report = (await purge_account(sm=db_session_factory, account_id=ana.id)).db
+    report = (
+        await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=ana.id)
+    ).db
     assert (preview.access_policy_notes.count, report.access_policy_notes) == (1, 1)
     rows = (
         await db_session.execute(
@@ -477,15 +658,28 @@ OLD_SPACES = {
     },
 }
 OLD_POLICY = {"spaces": OLD_SPACES, "excluded_room_ids": [], "space_order": ["team", "quiet"]}
+POPULATED_POLICY = {
+    **OLD_POLICY,
+    "spaces": {
+        **OLD_SPACES,
+        "team": {
+            **OLD_SPACES["team"],
+            "mcp_servers": {
+                "notes": {},
+                "records": {"drive": {"folders": ["f1"], "personal_access": False}, "n": None},
+            },
+        },
+    },
+}
 
 
-async def _old_row(session: AsyncSession) -> uuid.UUID:
+async def _old_row(session: AsyncSession, policy: dict[str, object]) -> uuid.UUID:
     tenant = await make_tenant(session, platform="discord", workspace_id="700000000000000001")
     await session.execute(
         text(
             "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
         ),
-        {"t": tenant.id, "p": json.dumps(OLD_POLICY)},
+        {"t": tenant.id, "p": json.dumps(policy)},
     )
     await session.commit()
     return tenant.id
@@ -494,7 +688,7 @@ async def _old_row(session: AsyncSession) -> uuid.UUID:
 async def test_a_saved_policy_with_old_spaces_settings_reads_and_saves_back_unchanged(
     db_session: AsyncSession,
 ) -> None:
-    tenant_id = await _old_row(db_session)
+    tenant_id = await _old_row(db_session, OLD_POLICY)
     loaded = await load_access_policy(db_session, tenant_id=tenant_id)
     assert loaded.spaces == OLD_SPACES, "read as stored: the old settings are not refused"
     await set_access_policy(
@@ -625,20 +819,27 @@ EDITS: dict[str, Edit] = {
 
 
 @pytest.mark.parametrize("edit", list(EDITS))
+@pytest.mark.parametrize("policy", [OLD_POLICY, POPULATED_POLICY], ids=["list", "mapping"])
 async def test_an_ordinary_edit_keeps_the_stored_spaces_exactly(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], edit: str
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    edit: str,
+    policy: dict[str, object],
 ) -> None:
-    tenant_id = await _old_row(db_session)
+    tenant_id = await _old_row(db_session, policy)
     await _with_rules(db_session_factory, tenant_id)
     db_session.expire_all()
     before = await policy_revision(db_session, tenant_id=tenant_id)
-    assert (await _stored(db_session, tenant_id))["spaces"] == OLD_SPACES
+    expected = json.dumps(policy["spaces"], sort_keys=True)
+    assert json.dumps((await _stored(db_session, tenant_id))["spaces"], sort_keys=True) == expected
 
     await EDITS[edit](db_session_factory, tenant_id)
 
     db_session.expire_all()
     assert await policy_revision(db_session, tenant_id=tenant_id) > before, "it wrote"
-    assert (await _stored(db_session, tenant_id))["spaces"] == OLD_SPACES
+    stored = await _stored(db_session, tenant_id)
+    assert json.dumps(stored["spaces"], sort_keys=True) == expected
+    assert stored["space_order"] == ["team", "quiet"]
 
 
 _ROOT = Path(__file__).resolve().parents[4]

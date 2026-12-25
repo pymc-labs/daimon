@@ -9,7 +9,6 @@ settle all go through it.
 from __future__ import annotations
 
 import asyncio
-import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -55,6 +54,7 @@ from daimon.core.usage_sweep import (
 )
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.stopped_clock import stopped_clock
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, not_found_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session, ma_session_agent
 from sqlalchemy import select, text
@@ -147,11 +147,13 @@ class _MA:
     (`order=desc` reverses it), `types[]` and `created_at[gte|lt]` filters on
     `processed_at`, cursor pages. Records every events listing."""
 
-    def __init__(self, *sessions: BetaManagedAgentsSession, stall_s: float = 0.0) -> None:
+    def __init__(
+        self, *sessions: BetaManagedAgentsSession, stall: asyncio.Event | None = None
+    ) -> None:
         self.sessions = {s.id: s for s in sessions}
         self.events: dict[str, list[dict[str, Any]]] = {s.id: [] for s in sessions}
         self.listings: list[httpx.QueryParams] = []
-        self.stall_s = stall_s
+        self.stall = stall
         router = MARouter()
         router.add("GET", r"/v1/sessions/(?P<sid>[^/]+)/events", cast(Any, self._list))
         router.add("GET", r"/v1/sessions/(?P<sid>[^/]+)", cast(Any, self._retrieve))
@@ -164,8 +166,9 @@ class _MA:
         return httpx.Response(200, json=session.model_dump(mode="json"))
 
     async def _list(self, request: httpx.Request, match: Any) -> httpx.Response:
-        if self.stall_s:
-            await asyncio.sleep(self.stall_s)
+        if self.stall is not None:
+            self.stall.set()
+            await asyncio.Future()
         params = request.url.params
         self.listings.append(params)
         types = set(params.get_list("types[]"))
@@ -324,19 +327,24 @@ async def test_the_deadline_bounds_a_slow_upstream(
 ) -> None:
     tenant = await make_tenant(db_session)
     await db_session.commit()
-    ma = _MA(_session(tenant.id), stall_s=30.0)
+    stalled = asyncio.Event()
+    ma = _MA(_session(tenant.id), stall=stalled)
     record = _chat_recorder(db_session_factory, tenant.id, ma)
 
-    started = time.monotonic()
-    result = await settle_session(
-        ma.client,
-        db_session_factory,
-        SESSION,
-        record=record,
-        deadline=time.monotonic() + 0.2,
-    )
-
-    assert time.monotonic() - started < 2.0
+    with stopped_clock("time.monotonic") as clock:
+        async with asyncio.TaskGroup() as tasks:
+            settling = tasks.create_task(
+                settle_session(
+                    ma.client,
+                    db_session_factory,
+                    SESSION,
+                    record=record,
+                    deadline=clock.now() + 0.2,
+                )
+            )
+            await clock.finish(stalled.wait())
+            await clock.advance(0.201)
+            result = await clock.finish(settling)
     assert result.complete is False
 
 
@@ -1054,17 +1062,23 @@ async def test_the_read_budget_covers_the_database_work(
     await _request(db_session_factory)
     real = usage_sweep.session_billing
 
+    reading = asyncio.Event()
+
     async def slow(*args: Any, **kwargs: Any) -> Any:
-        await asyncio.sleep(0.25)
+        reading.set()
+        await asyncio.Event().wait()
         return await real(*args, **kwargs)
 
     monkeypatch.setattr(usage_sweep, "session_billing", slow)
-    started = time.monotonic()
-    result = await settle_finished_turn(
-        ma.client, db_session_factory, session, markup=MARKUP, budget_s=0.05
-    )
-
-    assert time.monotonic() - started < 0.2
+    with stopped_clock() as clock:
+        settling = asyncio.create_task(
+            settle_finished_turn(
+                ma.client, db_session_factory, session, markup=MARKUP, budget_s=0.05
+            )
+        )
+        await reading.wait()
+        await clock.advance(0.051)
+        result = await clock.finish(settling)  # the read budget ran out: nothing more to wait for
     assert result is None and await _pending(db_session_factory) == BOUNDARY
 
 

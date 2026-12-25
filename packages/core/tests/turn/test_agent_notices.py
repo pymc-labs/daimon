@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from daimon.core.turn.agent_notices import mcp_failure_notices, render_agent_notices
+from daimon.core.turn.agent_notices import (
+    SKILLS_NOTICE_BYTES,
+    loadable_skills_notice,
+    mcp_failure_notices,
+    render_agent_notices,
+    without_skill_notice,
+)
 from daimon.core.turn.state import McpServerFailure
 
 
@@ -54,3 +60,19 @@ def test_render_agent_notices_lists_each_notice_in_one_block() -> None:
     )
     assert "- first\n- second" in block, "each notice on its own line, in order"
     assert "not the person" in block, "the agent is told who is speaking"
+
+
+def test_the_skills_block_stays_bounded_and_degrades_one_entry_at_a_time() -> None:
+    """Descriptions are cut short, then dropped from the last; past that, only a count.
+    The block is its own, so a replaced conversation's is stripped, and only it."""
+    skills = [(f"skill-{i}", "word " * 60) for i in range(60)]
+    block = loadable_skills_notice(skills)
+    lines = block.splitlines()[2:-1]
+    assert len(block.encode()) <= SKILLS_NOTICE_BYTES < len(loadable_skills_notice(skills[:1])) * 60
+    assert all(len(line) < 140 for line in lines), "descriptions are cut short"
+    described = [": " in line for line in lines]
+    assert described == sorted(described, reverse=True) and any(described) and not all(described)
+    many = loadable_skills_notice([(f"a-long-skill-name-{i}", "") for i in range(400)])
+    assert "400 skills" in many and len(many.encode()) <= SKILLS_NOTICE_BYTES
+    prefix = "\n\n".join(("<daimon_notices>\nother\n</daimon_notices>", block, "Hi"))
+    assert without_skill_notice(prefix) == "<daimon_notices>\nother\n</daimon_notices>\n\nHi"

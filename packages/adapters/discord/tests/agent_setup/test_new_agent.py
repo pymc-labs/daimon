@@ -7,9 +7,8 @@ lands the reader on the created agent's Details carrying the honest next step.
 
 from __future__ import annotations
 
-import contextlib
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -400,6 +399,7 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         _client: Any,
         spec: AgentSpec,
         *,
+        door_names: frozenset[str],
         tenant_id: uuid.UUID,
         dry_run: bool,
         account_id: uuid.UUID | None = None,
@@ -408,6 +408,7 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         references: object = None,
         sessions: object = None,
         create_only: bool = False,
+        on_provider_create: Callable[[str], None] | None = None,
     ) -> ResourceOutcome:
         captured["spec"] = spec
         captured["account_id"] = account_id
@@ -415,6 +416,8 @@ async def test_submit_stamps_the_guild_account_not_the_personal_one(
         assert dry_run is False, "creation is not a dry run"
         assert public_url is None, "this deployment has no public MCP url configured"
         assert tenant_id is not None
+        if on_provider_create is not None:
+            on_provider_create(_CREATED_ID)
         return ResourceOutcome(
             kind="agent", name=spec.name, action=Action.CREATED, anthropic_id=_CREATED_ID
         )
@@ -488,17 +491,12 @@ async def test_unexpected_failure_captures_sentry_with_tenant_context(
 
 
 async def test_real_discord_name_collision_is_rendered_without_a_sentry_capture(
-    monkeypatch: pytest.MonkeyPatch, account_id: uuid.UUID
+    monkeypatch: pytest.MonkeyPatch,
+    account_id: uuid.UUID,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """A name collision is an expected outcome, not a defect to page someone about."""
     captured: list[BaseException] = []
-
-    @contextlib.asynccontextmanager
-    async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
-        yield
-
-    # No database here: the name lock is the core's, tested there.
-    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", _no_lock)
 
     monkeypatch.setattr(
         new_agent_mod, "capture_exception_with_scope", lambda err: captured.append(err)
@@ -512,7 +510,10 @@ async def test_real_discord_name_collision_is_rendered_without_a_sentry_capture(
         new_agent_mod, "resolve_tenant_for_panel", AsyncMock(return_value=_TENANT_ID)
     )
 
-    modal = _modal(_state(account_id), runtime=_runtime(build_stub_anthropic()))
+    modal = _modal(
+        _state(account_id),
+        runtime=_runtime(build_stub_anthropic(), sessionmaker=db_session_factory),
+    )
     _fill(modal)
     interaction = _interaction()
 

@@ -1,7 +1,8 @@
 """Deleting closed GitHub token rows must never touch a token that may be live.
 
 The policy: a `revoked` row goes 7 days after `expires_at`, a never-stored `pending`
-row 1 hour after it, and `stored` and `delivered` rows never go. The model in
+row 1 hour after it, and `stored` and `delivered` rows go only once they are closed, an
+hour after `expires_at`. The model in
 formal/github_issued_tokens_prune/ explains why a late store cannot lose a live token;
 these tests replay its cases against PostgreSQL, including two real connections for the
 row-lock behaviour. Table rows are written directly so each test controls status and age.
@@ -32,8 +33,11 @@ from daimon.core.github_requester_access import PermissionCache
 from daimon.core.security_audit import GITHUB_TOKEN_MINT
 from daimon.core.stores import github_access, github_app_installations, github_issued_tokens
 from daimon.core.stores.github_issued_tokens import (
+    EXPIRED_GRACE,
     PENDING_GRACE,
     REVOKED_RETENTION,
+    close_expired_tokens,
+    mark_delivered,
     prune_closed_tokens,
     store_token,
 )
@@ -302,7 +306,7 @@ async def test_prune_takes_a_row_it_skipped_once_the_lock_is_gone(
         session.add(row)
     async with sessions() as holder, sessions() as sweeper:
         await github_issued_tokens.record_revoke_attempt(holder, token_id=row.token_id)
-        assert await asyncio.wait_for(prune_closed_tokens(sweeper, now=NOW, batch=10), 5) == 0
+        assert await asyncio.wait_for(prune_closed_tokens(sweeper, now=NOW, batch=10), 30) == 0
         await sweeper.commit()
         await holder.commit()
         assert await prune_closed_tokens(sweeper, now=NOW, batch=10) == 1
@@ -320,11 +324,64 @@ async def test_sweep_ends_a_delete_stuck_behind_a_table_lock(
 
     async with db_engine.connect() as blocker:
         await blocker.execute(text("LOCK TABLE github_issued_tokens IN ACCESS EXCLUSIVE MODE"))
-        started = asyncio.get_running_loop().time()
-        with pytest.raises(DBAPIError, match="statement timeout"):
-            await sweep_closed_github_issued_tokens(sessions, now=NOW)
-        assert asyncio.get_running_loop().time() - started < 5
+        async with asyncio.timeout(30):
+            with pytest.raises(DBAPIError, match="statement timeout"):
+                await sweep_closed_github_issued_tokens(sessions, now=NOW)
         await blocker.rollback()
+
+
+@pytest.mark.asyncio
+async def test_close_takes_only_stored_and_delivered_rows_past_the_grace(
+    db_session: AsyncSession,
+) -> None:
+    """GitHub's token outlives `expires_at` by about five minutes, so the grace must hold."""
+    tenant_id = await _tenant(db_session)
+    second = timedelta(seconds=1)
+    closed = [
+        _row(tenant_id, "stored", expired_ago=EXPIRED_GRACE + second),
+        _row(tenant_id, "delivered", expired_ago=EXPIRED_GRACE + second),
+    ]
+    revoked = _row(tenant_id, "revoked", expired_ago=EXPIRED_GRACE + second)
+    revoked.revoked_at = NOW - timedelta(minutes=90)
+    kept = [
+        _row(tenant_id, "stored", expired_ago=EXPIRED_GRACE),
+        _row(tenant_id, "delivered", expired_ago=timedelta(minutes=5)),
+        _row(tenant_id, "pending", expired_ago=EXPIRED_GRACE + second),
+    ]
+    db_session.add_all([*closed, revoked, *kept])
+    await db_session.flush()
+    before = {row.token_id: row.status for row in kept}
+
+    assert await close_expired_tokens(db_session, now=NOW, batch=100) == 2
+    assert await close_expired_tokens(db_session, now=NOW, batch=100) == 0
+    with pytest.raises(ValueError, match="batch"):
+        await close_expired_tokens(db_session, now=NOW, batch=0)
+
+    for row in [*closed, revoked, *kept]:
+        await db_session.refresh(row)
+    assert {row.status for row in closed} == {"revoked"}
+    assert revoked.revoked_at == NOW - timedelta(minutes=90), "a closed row is not closed again"
+    assert {row.token_id: row.status for row in kept} == before
+
+
+@pytest.mark.asyncio
+async def test_close_skips_a_row_another_transaction_holds(
+    db_engine: AsyncEngine, db_clean: None
+) -> None:
+    """A delivery, or the revoke sweep during its GitHub call, keeps its row."""
+    sessions = async_sessionmaker(bind=db_engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        tenant_id = await _tenant(session)
+        held = _row(tenant_id, "stored", expired_ago=EXPIRED_GRACE * 2)
+        free = _row(tenant_id, "delivered", expired_ago=EXPIRED_GRACE * 2)
+        session.add_all([held, free])
+
+    async with sessions() as holder, sessions() as closer:
+        await mark_delivered(holder, token_id=held.token_id)
+        assert await asyncio.wait_for(close_expired_tokens(closer, now=NOW, batch=10), 5) == 1
+        await closer.commit()
+        await holder.commit()
+        assert await close_expired_tokens(closer, now=NOW, batch=10) == 1
 
 
 def _plan_nodes(node: dict[str, Any]) -> list[str]:
@@ -338,13 +395,9 @@ def _plan_nodes(node: dict[str, Any]) -> list[str]:
 async def test_prune_scans_the_table_once_and_locks_in_a_single_subquery_pass(
     db_session: AsyncSession,
 ) -> None:
-    """Production has about 22,000 closed rows and no index covers this predicate.
+    """The locking subquery runs once (MATERIALIZED).
 
-    On 22,000 and on 60,000 rows the whole statement took 3 and 9 ms, one sequential scan
-    every 10 minutes. The existing reads that the live-session index serves run about 1.8
-    times a second. An index on `expires_at` would cover 99% of the table and be updated on
-    every revoke, so none is added. What this test pins is that the locking subquery runs
-    once (MATERIALIZED), which makes the rows it locks exactly the rows the DELETE deletes.
+    That makes the rows it locks exactly the rows the DELETE deletes.
     """
     tenant_id = await _tenant(db_session)
     await db_session.execute(

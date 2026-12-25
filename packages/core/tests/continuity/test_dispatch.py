@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.anthropic_guard import AnthropicDisabled, anthropic_disabled
 from daimon.core.continuity.continuation import (
     ContinuationRequest,
     ResponderChanged,
     record_continuation,
 )
-from daimon.core.continuity.dispatch import dispatch_pending_continuations
-from daimon.core.continuity.wakes import WAKE_RETRY_DELAY, enqueue_wake
+from daimon.core.continuity.dispatch import PROVIDER_REFUSED, dispatch_pending_continuations
+from daimon.core.continuity.wakes import WAKE_MAX_ATTEMPTS, WAKE_RETRY_DELAY, enqueue_wake
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import ContinuationReason, TaskContinuationRow
 from daimon.core.stores.task_continuations import get_continuation
@@ -95,6 +100,7 @@ async def _dispatch(
     run: Exception | None = None,
     latest: datetime | None = None,
     target_tenant: uuid.UUID | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> tuple[list[str], list[str]]:
     """`target_tenant` owns the target agent: another tenant's means it is gone."""
     seeds: list[str] = []
@@ -121,6 +127,7 @@ async def _dispatch(
         post_notice=post_notice,
         latest_user_message_at=latest_user_message_at,
         dispatch_errors=(RuntimeError,),
+        now=now,
     )
     return seeds, notices
 
@@ -231,6 +238,41 @@ async def test_a_wake_refused_by_a_cooling_provider_is_offered_again(
     await _dispatch(db_session_factory, caller, run=cooling)
     row = await _row(db_session_factory, key)
     assert (row.status, row.attempts) == ("pending", 0), "a cooling provider must not drop the wake"
+
+
+async def test_a_handoff_notifies_once_when_membership_attempts_are_exhausted(
+    db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    key = await _queue(db_session_factory, caller, "w")
+    denial = AdmissionDenied(reason="membership_unavailable")
+    for attempt in range(1, WAKE_MAX_ATTEMPTS + 1):
+        seeds, notices = await _dispatch(db_session_factory, caller, run=denial)
+        assert seeds == ["w"]
+        row = await _row(db_session_factory, key)
+        assert row.attempts == attempt
+        if attempt < WAKE_MAX_ATTEMPTS:
+            assert notices == []
+            assert (row.status, row.available_at) == ("pending", None)
+        else:
+            assert notices == [
+                "Server membership is temporarily unavailable.\n\nTry again in a minute."
+            ]
+    assert (row.status, row.skip_reason) == ("skipped", "admission_denied:membership_unavailable")
+    assert await _dispatch(db_session_factory, caller, run=denial) == ([], [])
+
+
+async def test_a_handoff_refused_after_sending_is_settled_without_another_turn_or_notice(
+    db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    key = await _queue(db_session_factory, caller, "w")
+    denial = AdmissionDenied(reason="membership_unavailable")
+    denial.send_attempted = True
+    assert await _dispatch(db_session_factory, caller, run=denial) == (["w"], [])
+    assert await _status(db_session_factory, key) == (
+        "skipped",
+        "admission_denied:membership_unavailable",
+    )
+    assert await _dispatch(db_session_factory, caller, run=denial) == ([], [])
 
 
 async def test_a_busy_handoff_is_released_for_the_next_turn_tail(
@@ -346,3 +388,48 @@ async def test_job_target_change_settles_silently_without_notice(db_session_fact
     assert seeds == [] and notices == []
     status, _ = await _status(db_session_factory, key)
     assert status in {"cancelled", "skipped"}
+
+
+async def test_a_wake_anthropic_refuses_settles_and_says_so(
+    db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    key = await _queue(db_session_factory, caller, "w")
+    _, notices = await _dispatch(db_session_factory, caller, run=AnthropicDisabled("off"))
+    assert await _status(db_session_factory, key) == ("skipped", "provider_guard_denied")
+    assert notices == [PROVIDER_REFUSED], "the person is told, and the wake is never retried"
+
+
+async def test_a_claude_agent_on_a_self_hosted_model_gets_its_follow_up(
+    db_session_factory: async_sessionmaker[AsyncSession], caller: tuple[uuid.UUID, uuid.UUID]
+) -> None:
+    """Its record is read on Anthropic, where it lives; its reply runs under the guard."""
+    async with db_session_factory.begin() as session:
+        await agent_backends.put_revision(
+            session,
+            tenant_id=caller[0],
+            agent_id=derive_agent_uuid(tenant_id=caller[0], ma_agent_id=_TARGET),
+            local=1,
+            backend="selfhosted",
+            digest="d",
+            previous_local=None,
+            agent_name="stats-bot",
+            preview_digest="d",
+        )
+    key = await _queue(db_session_factory, caller, "w")
+    guarded: list[bool] = []
+
+    async def run_follow_up(_row: TaskContinuationRow, _seed: str) -> None:
+        guarded.append(anthropic_disabled())
+
+    await dispatch_pending_continuations(
+        db_session_factory,
+        _anthropic(caller[0]),
+        tenant_id=caller[0],
+        platform="teams",
+        thread_id=_THREAD,
+        run_follow_up=run_follow_up,
+        post_notice=AsyncMock(),
+        latest_user_message_at=AsyncMock(return_value=None),
+    )
+    assert await _status(db_session_factory, key) == ("delivered", None)
+    assert guarded == [True], "no side call of a self-hosted reply reaches Anthropic"

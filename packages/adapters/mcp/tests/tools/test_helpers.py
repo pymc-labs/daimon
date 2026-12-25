@@ -3,13 +3,14 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-from daimon.core.anthropic_guard import without_anthropic
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, without_anthropic
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.features.service import set_workspace_feature
@@ -39,13 +40,21 @@ class _World:
     def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
         self.sessionmaker = sessionmaker
         self.agents: list[dict[str, object]] = []
+        self.listings = 0
 
-    def runtime(self, public_url: str | None = None) -> McpRuntime:
+    def _list(self) -> httpx.Response:
+        self.listings += 1
+        return list_response(self.agents)
+
+    def runtime(self, public_url: str | None = None, *, keyed: bool = True) -> McpRuntime:
         router = MARouter()
-        router.add("GET", r"/v1/agents", lambda _r, _m: list_response(self.agents))
+        router.add("GET", r"/v1/agents", lambda _r, _m: self._list())
+        client = build_fake_anthropic(router.dispatch)
         return McpRuntime(
             session_factory=self.sessionmaker,
-            client=build_fake_anthropic(router.dispatch),
+            client=client
+            if keyed
+            else client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER),
             settings=Settings(
                 database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://test/test")),
                 anthropic=AnthropicSettings(api_key=SecretStr("test")),
@@ -225,8 +234,21 @@ async def test_with_ask_agents_off_only_copies_of_self_may_be_asked(
     assert copy.helper == tool.COPY_NAME, "a copy of itself is still asked"
 
 
-async def test_a_self_hosted_agent_lists_the_other_self_hosted_agents(
-    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+@pytest.mark.parametrize(
+    ("asker", "keyed", "names"),
+    [
+        ("lead-sh", True, ["argon", "other", "argon-sh"]),
+        ("lead", True, ["argon", "other", "argon-sh"]),
+        ("lead-sh", False, ["argon-sh"]),
+    ],
+    ids=["self-hosted-asker", "claude-asker", "no-anthropic-key"],
+)
+async def test_a_self_hosted_turn_asks_claude_agents_where_claude_is_available(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    asker: str,
+    keyed: bool,
+    names: list[str],
 ) -> None:
     world, auth, origin = await _setup(db_session, committing_sessionmaker)
     scope = Scope(
@@ -236,8 +258,8 @@ async def test_a_self_hosted_agent_lists_the_other_self_hosted_agents(
         authorization_id="test",
     )
     agents = SelfHostedAgents(committing_sessionmaker)
-    ids = [
-        (
+    ids = {
+        name: (
             await agents.create(
                 scope,
                 AgentSpec(name=name, model=ModelRef(provider=LOOP.provider, id="gpt-6-luna")),
@@ -245,23 +267,25 @@ async def test_a_self_hosted_agent_lists_the_other_self_hosted_agents(
             )
         ).ref.id
         for name in ("lead-sh", "argon-sh")
-    ]
+    }
     async with committing_sessionmaker.begin() as session:
         await agent_owners.set_owner(
             session,
             tenant_id=auth.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ids[1]),
+            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ids["argon-sh"]),
             owner_account_id=auth.account_id,
             source="created",
         )
-    origin = origin.model_copy(update={"responder_ma_agent_id": ids[0], "serves_helpers": True})
+    responder = ids.get(asker, "ag_lead")
+    origin = origin.model_copy(update={"responder_ma_agent_id": responder, "serves_helpers": True})
 
     with without_anthropic():
-        roster = await tool.askable_agents(world.runtime(), auth, origin)
+        roster = await tool.askable_agents(world.runtime(keyed=keyed), auth, origin)
 
-    assert [(h.agent_id, h.name) for h in roster] == [(ids[1], "argon-sh")], (
-        "a self-hosted conversation reads the tenant's own agents, never Anthropic"
+    assert [h.name for h in roster] == names, (
+        "a self-hosted turn lists Claude agents too where this install holds an Anthropic key"
     )
+    assert world.listings == (1 if keyed else 0), "with no key, Anthropic is never called"
 
 
 async def test_an_ask_waits_for_the_helpers_reply(

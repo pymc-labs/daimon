@@ -59,13 +59,29 @@ async def db_engine(db_preflight):
         await admin.dispose()
 
 
-@pytest.fixture
-async def db_session_factory(db_engine):
+@pytest.fixture(scope="module")
+async def audit_schema_session(db_engine):
+    """One private schema for the module: building it took about 4 s of each test."""
     from daimon.testing.db import _fresh_schema_session
 
     url = db_engine.url.render_as_string(hide_password=False)
     async with _fresh_schema_session(url) as session:
-        yield async_sessionmaker(bind=session.bind, expire_on_commit=False)
+        yield session
+
+
+@pytest.fixture
+async def db_session_factory(audit_schema_session):
+    """The module's schema with its rows emptied, so each test starts as a fresh one did."""
+    factory = async_sessionmaker(bind=audit_schema_session.bind, expire_on_commit=False)
+    async with factory() as db, db.begin():
+        names = await db.scalars(
+            text(
+                "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables"
+                " WHERE schemaname = current_schema() AND tablename <> 'alembic_version'"
+            )
+        )
+        await db.execute(text(f"TRUNCATE {', '.join(names)} RESTART IDENTITY CASCADE"))
+    return factory
 
 
 @pytest.mark.parametrize(

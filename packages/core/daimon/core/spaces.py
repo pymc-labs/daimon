@@ -60,9 +60,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import cached_property, partial
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
 from daimon.core.access_policy import (
@@ -85,6 +86,8 @@ from daimon.core.channel_visibility import (
     discord_channel_permissions,
 )
 from daimon.core.permissions import home_of, limited_ids, readable_from
+from daimon_door import JsonValue
+from daimon_door._json import json_value
 from pydantic import ValidationError
 
 #: The one open Space of a workspace that names none.
@@ -187,6 +190,11 @@ class SpaceSpec:
     carried_settings: Mapping[str, object] = field(default_factory=dict[str, object], hash=False)
     """The `CARRIED_KEYS` the Space holds, as stored, empty or not: Daimon reads none of them
     and they open nothing. Kept so that saving the Spaces again writes them back unchanged."""
+    server_settings: Mapping[str, Mapping[str, JsonValue]] = field(
+        default_factory=dict[str, Mapping[str, JsonValue]],
+        hash=False,
+        repr=False,
+    )
 
     @property
     def pinned(self) -> bool:
@@ -203,11 +211,18 @@ class SpaceSpec:
 
     def to_json(self) -> dict[str, Any]:
         """The stored form: the YAML's own keys, so reading it back is the same check."""
+        blocks = {
+            name: _server_block(
+                self.server_settings.get(name, {}),
+                where=f"space {self.name!r} mcp_servers[{name!r}]",
+            )
+            for name in self.mcp_servers
+        }
         return {
             "rooms": list(self.rooms),
             "member_roles": list(self.member_roles),
             "guest_roles": list(self.guest_roles),
-            "mcp_servers": list(self.mcp_servers),
+            "mcp_servers": blocks if any(blocks.values()) else list(self.mcp_servers),
             "repos_read": list(self.repos_read),
             "repos_write": list(self.repos_write),
             "agent": self.agent,
@@ -264,6 +279,8 @@ def _json(value: object) -> Mapping[str, Any]:
 
 
 def _text(value: object, *, where: str) -> str:
+    if isinstance(value, Mapping | list | tuple | set | frozenset):
+        raise ValueError(f"{where} holds an entry that is not an id or a name")
     if isinstance(value, bool) or not isinstance(value, str | int):
         raise ValueError(f"{where} holds {value!r}, which is not an id or a name")
     text = str(value).strip()
@@ -282,8 +299,74 @@ def _discord_ids(value: object, *, where: str, strict: bool) -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))
 
 
-def _names(value: object, *, where: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(_text(entry, where=where) for entry in _entries(value, where=where)))
+def _server_block(raw: object, *, where: str) -> dict[str, JsonValue]:
+    invalid = f"{where} must be a JSON object of finite values"
+    try:
+        block = json_value(raw)
+    except ValueError:
+        # The copier can hit the interpreter's integer limit before making a copy.
+        block = None
+    else:
+        if not isinstance(block, dict):
+            raise ValueError(invalid) from None
+    if not isinstance(raw, Mapping):
+        raise ValueError(invalid) from None
+
+    pending: list[object] = [raw if block is None else block]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping | list):
+            # The original input can contain cycles when the copier refused it.
+            container = cast("Mapping[object, object] | list[object]", item)
+            identity = id(container)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if isinstance(container, Mapping):
+                pending.extend(container)
+                pending.extend(container.values())
+            else:
+                pending.extend(container)
+        elif isinstance(item, bool):
+            continue
+        elif isinstance(item, int):
+            try:
+                too_large = len(str(abs(item))) > 131072
+            except ValueError:
+                too_large = True
+            if too_large:
+                raise ValueError(f"{where} contains an integer too large to store") from None
+        elif block is not None:
+            if isinstance(item, float):
+                raise ValueError(f"{where} must use integers for numbers") from None
+            if isinstance(item, str) and "\x00" in item:
+                raise ValueError(f"{where} must not contain U+0000") from None
+
+    if block is None:
+        raise ValueError(invalid) from None
+    return block
+
+
+def _server_settings(value: object, *, where: str) -> dict[str, dict[str, JsonValue]]:
+    if value is None:
+        return {}
+    if isinstance(value, list | tuple):
+        entries = _entries(cast("list[object] | tuple[object, ...]", value), where=where)
+        names = dict.fromkeys(_text(entry, where=where) for entry in entries)
+        return {name: {} for name in names}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{where} must be a list or a mapping")
+
+    blocks: dict[str, dict[str, JsonValue]] = {}
+    for key, raw_block in cast("Mapping[object, object]", value).items():
+        if not isinstance(key, str):
+            raise ValueError(f"{where} must use text server names")
+        name = _text(key, where=where)
+        if name in blocks:
+            raise ValueError(f"{where} names {name!r} twice")
+        blocks[name] = _server_block(raw_block, where=f"{where}[{name!r}]")
+    return blocks
 
 
 def _repo_id_map(repo_ids: Mapping[str, object] | None) -> dict[str, str]:
@@ -398,12 +481,13 @@ def _space(
     if not members and not guests:
         raise ValueError(f"{at} names no member_roles or guest_roles: nobody could use it")
     agent = raw.get("agent")
+    blocks = _server_settings(raw.get("mcp_servers"), where=f"{at} mcp_servers")
     return SpaceSpec(
         name=name,
         rooms=_discord_ids(raw.get("rooms"), where=f"{at} rooms", strict=strict_ids),
         member_roles=members,
         guest_roles=guests,
-        mcp_servers=_names(raw.get("mcp_servers"), where=f"{at} mcp_servers"),
+        mcp_servers=tuple(blocks),
         repos_read=_repos(
             raw.get("repos_read"),
             where=f"{at} repos_read",
@@ -418,6 +502,7 @@ def _space(
         ),
         agent=None if agent is None else _text(agent, where=f"{at} agent"),
         carried_settings={key: raw[key] for key in CARRIED_KEYS if key in raw},
+        server_settings=blocks,
     )
 
 
@@ -601,6 +686,12 @@ class Audience:
     Space's members cannot view while every viewer is a member. Judged on the room the call
     was placed in (`signed_room_of`)."""
 
+    standing: Literal["member", "guest"] | None = field(default=None, compare=False)
+    all_readers_internal: bool = field(default=False, compare=False)
+    fits: bool = field(default=False, compare=False)
+    """Without the stored room assignments, this is a preview of the proposed fit."""
+    thread_confirmed: bool = field(default=False, compare=False)
+
     @property
     def own(self) -> bool:
         """A person's own narrower things (one shared with them) may show."""
@@ -610,6 +701,14 @@ class Audience:
 # ---- Discord's facts and its read rule ------------------------------------------------------
 
 _Group = tuple[frozenset[str], bool, bool]
+
+
+@dataclass(frozen=True)
+class _RoomReaders:
+    viewers: tuple[str, ...]
+    viewer_ids: frozenset[str]
+    roles: frozenset[frozenset[str]]
+    readers: frozenset[str]
 
 
 @dataclass
@@ -622,8 +721,12 @@ class _Facts:
     people: dict[str, DiscordMember]
     groups: dict[_Group, list[str]] = field(default_factory=dict[_Group, list[str]])
     named: dict[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
-    _bits: dict[tuple[_Group, str], int] = field(default_factory=dict[tuple[_Group, str], int])
+    _bits: dict[tuple[_Group | str, str], int] = field(
+        default_factory=dict[tuple[_Group | str, str], int]
+    )
     _base: dict[_Group, int] = field(default_factory=dict[_Group, int])
+    _room_readers: dict[str, _RoomReaders] = field(default_factory=dict[str, _RoomReaders])
+    _readable_rooms: dict[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]])
 
     def __post_init__(self) -> None:
         for p in self.people.values():
@@ -633,18 +736,13 @@ class _Facts:
         }
 
     def bits(self, person: DiscordMember, channel: str) -> int:
-        """View and read-history bits the person holds in the channel; people with the same
-        roles share one answer unless an overwrite names them."""
-        if person.user_id in self.named[channel]:
-            return self._compute(person, channel)
-        key = (_key(person), channel)
-        found = self._bits.get(key)
-        if found is None:
-            found = self._bits[key] = self._compute(person, channel)
-        return found
-
-    def _compute(self, person: DiscordMember, channel: str) -> int:
+        """View and read history. People with the same roles, ownership and timeout
+        share one answer unless an overwrite names them."""
         group = _key(person)
+        key = (person.user_id if person.user_id in self.named[channel] else group, channel)
+        found = self._bits.get(key)
+        if found is not None:
+            return found
         base = self._base.get(group)
         if base is None:
             base = self._base[group] = discord_base_permissions(
@@ -653,23 +751,50 @@ class _Facts:
         held = discord_channel_permissions(
             person, guild_id=self.guild_id, base_permissions=base, overwrites=self.rooms[channel]
         )
-        return _READ if held & DISCORD_ADMINISTRATOR else held & _READ
+        self._bits[key] = found = _READ if held & DISCORD_ADMINISTRATOR else held & _READ
+        return found
 
-    def open(self, channel: str) -> bool:
-        """Whether every member reads the channel whole."""
-        if not self.people:
-            return False
+    def audience(self, channel: str) -> _RoomReaders:
+        found = self._room_readers.get(channel)
+        if found is not None:
+            return found
+
+        viewers: set[str] = set()
+        readers: set[str] = set()
+
+        def add(members: Collection[str], bits: int) -> None:
+            if bits & _VIEW:
+                viewers.update(members)
+            if bits == _READ:
+                readers.update(members)
+
         named = self.named[channel]
-        for members in self.groups.values():
-            for uid in members:
-                if uid not in named:
-                    if self.bits(self.people[uid], channel) != _READ:
-                        return False
-                    break
-        return all(self.bits(self.people[u], channel) == _READ for u in named if u in self.people)
+        for group in self.groups.values():
+            members = [u for u in group if u not in named] if named else group
+            if members:
+                add(members, self.bits(self.people[members[0]], channel))
+        for u in named & self.people.keys():
+            add((u,), self.bits(self.people[u], channel))
+        found = self._room_readers[channel] = _RoomReaders(
+            tuple(sorted(viewers)),
+            frozenset(viewers),
+            frozenset(self.people[u].role_ids for u in viewers),
+            frozenset(readers),
+        )
+        return found
 
     def viewers(self, channel: str) -> tuple[str, ...]:
-        return tuple(sorted(u for u, p in self.people.items() if self.bits(p, channel) & _VIEW))
+        return self.audience(channel).viewers
+
+    def readable_rooms(self, person: DiscordMember) -> tuple[str, ...]:
+        found = self._readable_rooms.get(person.user_id)
+        if found is None:
+            found = self._readable_rooms[person.user_id] = tuple(
+                c
+                for c in self.rooms
+                if self.meta[c][0] not in _THREADS and self.bits(person, c) == _READ
+            )
+        return found
 
     def here(self, channel: str) -> str:
         """The room a channel belongs to: a thread's parent, or the channel itself."""
@@ -736,15 +861,6 @@ def _fresh(facts: Mapping[str, Any]) -> _Facts | None:
     return _parse(facts) if _usable(facts) else None
 
 
-def _all_read(f: _Facts, by_group: dict[_Group, list[str]], listed: frozenset[str], c: str) -> bool:
-    named = f.named[c]
-    for uids in by_group.values():
-        rep = next((u for u in uids if u not in named), None)
-        if rep is not None and f.bits(f.people[rep], c) != _READ:
-            return False
-    return all(f.bits(f.people[u], c) == _READ for u in named & listed)
-
-
 def _chat_rooms(f: _Facts, asker: str | None, channel: str | None) -> tuple[str, ...]:
     """Discord's read rule. In a room: the rooms the asker reads whole that every viewer of
     the room reads whole. In a person's own place: the rooms the asker reads whole."""
@@ -752,17 +868,11 @@ def _chat_rooms(f: _Facts, asker: str | None, channel: str | None) -> tuple[str,
     if me is None:
         return ()
     prefix = f"discord:{f.guild_id}:"
-    mine = [c for c in f.rooms if f.meta[c][0] not in _THREADS and f.bits(me, c) == _READ]
+    mine = f.readable_rooms(me)
     if channel is None:
         return tuple(prefix + c for c in mine)
-    here = f.here(channel)
-    if f.open(here):
-        return tuple(prefix + c for c in mine if c == here or f.open(c))
-    listed = f.viewers(here)
-    by_group: dict[_Group, list[str]] = {}
-    for u in listed:
-        by_group.setdefault(_key(f.people[u]), []).append(u)
-    return tuple(prefix + c for c in mine if _all_read(f, by_group, frozenset(listed), c))
+    viewers = f.audience(f.here(channel)).viewer_ids
+    return tuple(prefix + c for c in mine if viewers <= f.audience(c).readers)
 
 
 def _room_of(key: str) -> str:
@@ -778,15 +888,29 @@ class _Policy:
     """The stored policy with the automatic room rule attached when the hold is on."""
     spaces: dict[str, SpaceSpec]
     excluded: frozenset[str]
+    _thread_rules: dict[tuple[str, str], TenantAccessPolicy] = field(
+        default_factory=dict[tuple[str, str], TenantAccessPolicy], compare=False, repr=False
+    )
 
-    @property
+    def rules_at(self, channel: str, parent: str | None) -> TenantAccessPolicy:
+        if parent is None:
+            return self.rules
+        key = (channel, parent)
+        found = self._thread_rules.get(key)
+        if found is None:
+            found = self._thread_rules[key] = with_public_thread_room(
+                self.rules, channel_id=parent, thread_id=channel
+            )
+        return found
+
+    @cached_property
     def pinned_rooms(self) -> frozenset[str]:
         return frozenset(r for sp in self.spaces.values() for r in sp.rooms)
 
     def pinned_at(self, room: str) -> SpaceSpec | None:
         return next((sp for sp in self.spaces.values() if room in sp.rooms), None)
 
-    @property
+    @cached_property
     def member_roles(self) -> frozenset[str]:
         return frozenset(r for sp in self.spaces.values() for r in sp.member_roles)
 
@@ -882,11 +1006,7 @@ def _ruled(
 
     def ok(c: str, p: str | None) -> bool:
         """A room (`p` None), or a public thread under the room `p` that is read here."""
-        judged = (
-            pol.rules
-            if p is None
-            else with_public_thread_room(pol.rules, channel_id=p, thread_id=c)
-        )
+        judged = pol.rules_at(c, p)
         public = p is not None
         return _policy_reads(judged, origin, c, p, public=public, asker=asker, reach=reach) and (
             reads is None or reads(c, p, caller_checked=True, public_thread=public)
@@ -934,8 +1054,33 @@ def _holds(f: _Facts, person: str | None, roles: frozenset[str]) -> bool:
     return me is not None and bool(me.role_ids & roles)
 
 
-def _all_viewers_in(f: _Facts, viewers: Iterable[str], roles: frozenset[str]) -> bool:
-    return all(f.people[u].role_ids & roles for u in viewers)
+def _all_viewers_in(viewer_roles: Iterable[frozenset[str]], roles: frozenset[str]) -> bool:
+    return all(held & roles for held in viewer_roles)
+
+
+def space_fits(
+    sp: SpaceSpec,
+    room: str,
+    viewer_roles: Collection[frozenset[str]],
+    internal_roles: frozenset[str],
+    pinned_rooms: Collection[str],
+    *,
+    stored_named_pins: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether a named Space can serve this room's viewers. Previews use the proposed pins."""
+    if not viewer_roles:
+        return False
+    if sp.pinned:
+        return (
+            room in sp.rooms
+            and (stored_named_pins is None or stored_named_pins.get(room) == sp.name)
+            and all(roles & sp.viewers for roles in viewer_roles)
+        )
+    return (
+        room not in pinned_rooms
+        and (stored_named_pins is None or room not in stored_named_pins)
+        and all(roles & sp.members and roles & internal_roles for roles in viewer_roles)
+    )
 
 
 def _may_use(pol: _Policy, f: _Facts, asker: str | None, sp: SpaceSpec) -> bool:
@@ -945,12 +1090,11 @@ def _may_use(pol: _Policy, f: _Facts, asker: str | None, sp: SpaceSpec) -> bool:
     return _holds(f, asker, allowed)
 
 
-def _matched_unpinned(pol: _Policy, f: _Facts, viewers: Iterable[str]) -> list[SpaceSpec]:
-    viewers = tuple(viewers)
+def _matched_unpinned(pol: _Policy, viewer_roles: Collection[frozenset[str]]) -> list[SpaceSpec]:
     return [
         sp
         for sp in pol.spaces.values()
-        if not sp.pinned and _all_viewers_in(f, viewers, sp.viewers)
+        if not sp.pinned and _all_viewers_in(viewer_roles, sp.viewers)
     ]
 
 
@@ -958,18 +1102,63 @@ def _nothing(place: PlaceKind, reason: str) -> Audience:
     return Audience(place, (), (), (), reason)
 
 
-def decide(facts: Mapping[str, Any], call: Call) -> Audience:
-    """The one decision: what may be used and read for `call`. Fails closed."""
-    pol = _policy(facts)
+class SpacesSnapshot:
+    """One snapshot of server facts. Policy previews share its Discord permission answers.
+
+    Omit the per-caller `asker` entry when sharing the snapshot across people.
+    """
+
+    def __init__(self, facts: Mapping[str, Any]) -> None:
+        self._raw = facts
+
+    @cached_property
+    def parsed(self) -> _Facts | None:
+        return _fresh(self._raw)
+
+    @cached_property
+    def account(self) -> object:
+        return _json(self._raw.get("asker")).get("account")
+
+    def with_policy(self, policy: Mapping[str, Any]) -> Callable[[Call], Audience]:
+        """Prepare one policy for repeated decisions against these same facts."""
+        pol = _policy({**self._raw, "policy": policy})
+        return partial(_answer, self, pol)
+
+
+def _answer(
+    snapshot: SpacesSnapshot,
+    pol: _Policy | None,
+    call: Call,
+    *,
+    stored_named_pins: Mapping[str, str] | None = None,
+) -> Audience:
     if pol is None:
         return _nothing("unknown", UNREADABLE)
-    found = _decide(facts, pol, call)
-    if pol.spaces:
-        return found
-    return replace(found, spaces=(WORKSPACE,), shares=())
+    found = _decide(snapshot, pol, call, stored_named_pins)
+    if not pol.spaces:
+        found = replace(found, spaces=(WORKSPACE,), shares=())
+    return found
 
 
-def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
+def decide(facts: Mapping[str, Any], call: Call) -> Audience:
+    """The one decision: what may be used and read for `call`. Fails closed."""
+    return decide_with_rules(facts, call)[0]
+
+
+def decide_with_rules(
+    facts: Mapping[str, Any],
+    call: Call,
+    *,
+    stored_named_pins: Mapping[str, str] | None = None,
+) -> tuple[Audience, TenantAccessPolicy | None]:
+    pol = _policy(facts)
+    found = _answer(SpacesSnapshot(facts), pol, call, stored_named_pins=stored_named_pins)
+    return found, pol.rules if pol is not None else None
+
+
+def _decide(
+    facts: SpacesSnapshot, pol: _Policy, call: Call, stored_named_pins: Mapping[str, str] | None
+) -> Audience:
     row = PATHS.get(call.path)
     if row is None:
         return _nothing("unknown", NO_PATH)
@@ -982,6 +1171,7 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
             replace(
                 call, path=HELD_PATH, channel=call.held, parent=None, public_thread=False, held=None
             ),
+            stored_named_pins,
         )
         if row.kind != "private":
             return _nothing("unknown", HELD_ELSEWHERE)
@@ -994,16 +1184,15 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         return _private(facts, pol, call)
     if row.kind != _FACTS:
         return _nothing("unknown" if row.kind == "unknown" else "outside", row.why)
-    return _room(facts, pol, call)
+    return _room(facts, pol, call, stored_named_pins)
 
 
-def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
-    account = _json(facts.get("asker")).get("account")
+def _private(facts: SpacesSnapshot, pol: _Policy, call: Call) -> Audience:
     if call.asker_discord is None:
-        if account is None:
+        if facts.account is None:
             return _nothing("unknown", NO_PERSON)
         return _nothing("private", NO_DISCORD)
-    f = _fresh(facts)
+    f = facts.parsed
     if f is None:
         return _nothing("private", STALE)
     reads_chat = call.path[1] in ("discord", "web", "mcp")
@@ -1029,8 +1218,10 @@ def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
     )
 
 
-def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
-    f = _fresh(facts)
+def _room(
+    facts: SpacesSnapshot, pol: _Policy, call: Call, stored_named_pins: Mapping[str, str] | None
+) -> Audience:
+    f = facts.parsed
     if f is None:
         return _nothing("unknown", STALE)
     channel = call.channel
@@ -1040,13 +1231,14 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         return _nothing("unknown", UNKNOWN_ROOM)
     here = f.here(channel)
     readers = f.viewers(here)
+    viewer_roles = f.audience(here).roles
     origin = {i for i in (call.channel, channel, here) if i}
     asker = call.asker_discord
     pinned = pol.pinned_rooms
-    everyone_reads = [r for r in _chat_rooms(f, asker, channel) if _room_of(r) not in pinned]
+    chat_rooms = _chat_rooms(f, asker, channel)
 
     def no_space(reason: str) -> Audience:
-        own = [r for r in _chat_rooms(f, asker, channel) if _room_of(r) == here]
+        own = [r for r in chat_rooms if _room_of(r) == here]
         chat, closed, through = _ruled(pol, f, own, origin, call.reads)
         return Audience("outside", (), chat, readers, reason, (), closed, through)
 
@@ -1055,23 +1247,55 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         narrow = f.meta[channel][0] == _PRIVATE_THREAD or _narrow(f, readers, sp)
         if sp is None:
             return Audience("space", (), chat, readers, OPEN_WORKSPACE, (), closed, through, narrow)
+        internal_roles = frozenset(pol.rules.internal_role_ids)
+        thread_confirmed = (
+            call.public_thread
+            and channel == call.channel
+            and f.meta[channel][0] in PUBLIC_THREAD_TYPES
+            and f.meta[channel][1] == call.parent == here
+        )
         return Audience(
-            "space", (sp.name,), chat, readers, IN_SPACE, _shares(sp), closed, through, narrow
+            "space",
+            (sp.name,),
+            chat,
+            readers,
+            IN_SPACE,
+            _shares(sp),
+            closed,
+            through,
+            narrow,
+            standing="member" if _holds(f, asker, sp.members) else "guest",
+            all_readers_internal=thread_confirmed
+            and bool(readers)
+            and _all_viewers_in(viewer_roles, internal_roles),
+            fits=asker in readers
+            and _holds(f, asker, sp.members)
+            and _holds(f, asker, internal_roles)
+            and space_fits(
+                sp,
+                here,
+                viewer_roles,
+                internal_roles,
+                pinned,
+                stored_named_pins=stored_named_pins,
+            ),
+            thread_confirmed=thread_confirmed,
         )
 
     sp = pol.pinned_at(here)
     if sp is not None:
-        if not _all_viewers_in(f, readers, sp.viewers):
+        if not _all_viewers_in(viewer_roles, sp.viewers):
             return no_space(OUTSIDE_SPACE)
         if not _may_use(pol, f, asker, sp):
             return no_space(GUEST_ONLY)
         rooms = set(sp.rooms)
-        return in_space(sp, [r for r in _chat_rooms(f, asker, channel) if _room_of(r) in rooms])
+        return in_space(sp, [r for r in chat_rooms if _room_of(r) in rooms])
     if home_of(pol.rules, channel, here if here != channel else None) is not None:
         return no_space(KEPT_APART)
+    everyone_reads = [r for r in chat_rooms if _room_of(r) not in pinned]
     if not pol.spaces:
         return in_space(None, everyone_reads)
-    matched = _matched_unpinned(pol, f, readers)
+    matched = _matched_unpinned(pol, viewer_roles)
     if not matched:
         return no_space(OUTSIDE)
     if len(matched) > 1:

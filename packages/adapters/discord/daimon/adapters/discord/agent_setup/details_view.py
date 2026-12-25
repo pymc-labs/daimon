@@ -41,6 +41,7 @@ from daimon.adapters.discord.card import card_container, notice_card
 from daimon.adapters.discord.checks import is_guild_admin
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.layout import hairline, static_view
+from daimon.adapters.discord.model_search import search_button
 from daimon.adapters.discord.origin import interaction_origin
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import backend_capture, channel_backend
@@ -61,6 +62,7 @@ from daimon.core.github_repo_auth import RepoAccess, normalize_owner_repo
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.model_switch import (
     CANCEL_LABEL,
+    SELECT_LIMIT,
     SWITCH_BACK_LABEL,
     TRY_AGAIN_LABEL,
     SwitchRefusal,
@@ -70,6 +72,7 @@ from daimon.core.model_switch import (
     pick_or_refusal,
     set_effort,
 )
+from daimon.core.models_catalog import option_value
 from daimon.core.panel_audit import PanelOutcome, record_panel_write
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import AnsweringPlace
@@ -466,25 +469,35 @@ class DetailsView(PanelViewBase):
 
         if state.model_picker is not None and state.model_picker.choices:
             picker = state.model_picker
-            model_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
-            select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
-                placeholder="Model",
-                options=[
-                    discord.SelectOption(
-                        label=choice.label[:100],
-                        value=choice.value,
-                        description=(choice.description or None) and choice.description[:100],
-                        default=choice.model == picker.current,
-                    )
-                    for choice in picker.limited()
-                ],
-            )
-            select.callback = functools.partial(  # type: ignore[method-assign]
-                self._on_model_select, select=select
-            )
-            model_row.add_item(select)
+            matches = picker.limited(SELECT_LIMIT, state.model_query)
             container.add_item(discord.ui.TextDisplay("**Model**"))
-            container.add_item(model_row)
+            if matches:
+                model_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
+                select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
+                    placeholder="Model",
+                    options=[
+                        discord.SelectOption(
+                            label=choice.label[:100],
+                            value=option_value(choice.value),
+                            description=(choice.description or None) and choice.description[:100],
+                            default=choice.model == picker.current,
+                        )
+                        for choice in matches
+                    ],
+                )
+                select.callback = functools.partial(  # type: ignore[method-assign]
+                    self._on_model_select, select=select
+                )
+                model_row.add_item(select)
+                container.add_item(model_row)
+            else:
+                container.add_item(
+                    discord.ui.TextDisplay(f'No model matches "{state.model_query}".')
+                )
+            if len(picker.choices) > SELECT_LIMIT:
+                search_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
+                search_row.add_item(search_button(state.model_query, self._on_model_search))
+                container.add_item(search_row)
             if picker.efforts:
                 effort_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()
                 effort_select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
@@ -566,7 +579,10 @@ class DetailsView(PanelViewBase):
             self.runtime.turn_deps, account_id=self.state.account_id, subject=subject
         )
         service = channel_backend.make_backend_service(
-            self.runtime.sessionmaker, self.runtime.settings.turn, capture_source=capture
+            self.runtime.sessionmaker,
+            self.runtime.settings.turn,
+            capture_source=capture,
+            deployment=self.runtime.settings,
         )
         edit = panel_edit_deps(
             self.runtime.settings,
@@ -634,6 +650,13 @@ class DetailsView(PanelViewBase):
             return
         await interaction.response.defer()
         await self._preview_pick(interaction, select.values[0])
+
+    async def _on_model_search(self, interaction: discord.Interaction, query: str) -> None:
+        """List the first models matching `query` in the select."""
+        if not await self._model_allowed(interaction):
+            return
+        self.state.model_query = query
+        await self.swap_to(interaction, self._details_view())
 
     async def _on_effort_select(
         self,

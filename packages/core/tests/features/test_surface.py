@@ -5,20 +5,28 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from daimon.core.features.registry import DEFAULT, FEATURES, TIERS
+from daimon.core.features.registry import DEFAULT, DYNAMIC, FEATURES, TIERS
 from daimon.core.features.resolver import ResolvedFeature
-from daimon.core.features.service import FeatureView, TierSetting, tier_word, where
+from daimon.core.features.service import (
+    FeatureChange,
+    FeatureView,
+    TierSetting,
+    tier_word,
+    where,
+)
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.surface import (
     CATEGORIES,
     Choice,
     agent_listed,
     ask_to_turn_on,
+    change_note,
     choice,
     feature_schema,
     parse_choice,
     source_text,
     tier_options,
+    view_json,
 )
 
 TENANT = uuid.UUID(int=1)
@@ -111,6 +119,25 @@ def test_source_text_says_where_the_value_comes_from() -> None:
     assert source_text(spec, locked, "discord").endswith("locked by the server")
     gone = ResolvedFeature(spec.key, on, "default", False, "platform")
     assert source_text(spec, gone, "discord") == "Not available here"
+
+
+def test_dynamic_run_as_on_says_why_on_every_surface() -> None:
+    """A backend that cannot load skills runs Dynamic as On: the summary, the reply to a
+    change and the web's document all say so; any other feature's document is unchanged."""
+    spec = FEATURES["channel_skills"]
+    resolved = ResolvedFeature(spec.key, "on", "channel", fallback="backend")
+    summary = source_text(spec, resolved, "discord")
+    assert summary == (
+        "Dynamic, set for this channel; runs as On, since this agent's model provider can't "
+        "load skills on demand"
+    ), summary
+    view = FeatureView(spec, (TierSetting("channel", DYNAMIC),), resolved)
+    doc = view_json(view, "discord")
+    assert (doc["value"], doc["fallback"], doc["summary"]) == ("on", "backend", summary), doc
+    change = FeatureChange(spec.key, "channel", TierSetting("channel"), view.tiers[0], view)
+    assert change_note(change, "discord").endswith(f"In effect: {summary}."), "the reply too"
+    plain = FeatureView(spec, (), ResolvedFeature(spec.key, "on", "default"))
+    assert "fallback" not in view_json(plain, "discord"), "absent when Dynamic holds"
 
 
 @pytest.mark.parametrize("web", ["on", "off"])

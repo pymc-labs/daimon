@@ -1,22 +1,4 @@
-"""Scheduler process entrypoint.
-
-Imperative shell that:
-
-1. Loads settings, builds engine + sessionmaker + AsyncAnthropic.
-2. Acquires ``pg_try_advisory_lock`` on a DEDICATED connection. The lock is
-   session-scoped — if the connection were ever returned to the pool and
-   reused, the lock would die. The connection is therefore held open for
-   the full process lifetime (created via ``engine.connect()``, never via
-   ``async_sessionmaker``).
-3. Installs SIGINT/SIGTERM signal handlers via the running event loop.
-4. Loops: every ``tick_interval_s``, awaits ``run_one_tick``; the usage sweep,
-   compute cleanup and compute task polling repeat on their own loops at the
-   same interval.
-5. On stop: releases the lock, disposes the engine, exits.
-
-The ``--once`` flag runs a single tick and exits 0. The tick uses
-``asyncio.gather`` internally so all fires settle before exit.
-"""
+"""Run routine dispatch and background work under a PostgreSQL session lock."""
 
 from __future__ import annotations
 
@@ -24,16 +6,18 @@ import argparse
 import asyncio
 import contextlib
 import functools
+import os
 import signal
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import anthropic
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
@@ -42,7 +26,8 @@ from daimon.adapters.scheduler import staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
-from daimon.core import tenant_retirement
+from daimon.core import selfhosted_models, tenant_retirement
+from daimon.core.agent_chat_turns import AgentChats
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
 from daimon.core.channel_backend import (
@@ -57,6 +42,7 @@ from daimon.core.config import (
 )
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db_transient import database_failure_fields, is_database_io_failure
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.direct_messages import run_dm_routine
@@ -66,6 +52,8 @@ from daimon.core.discord_membership import (
     send_discord_error_dm,
 )
 from daimon.core.dm_access import roles_by_membership, sender_admits
+from daimon.core.door_registration import door_declaration_digests
+from daimon.core.erasure_queue import sweep_erasure
 from daimon.core.fire.run import FireDeps, fire_turn
 from daimon.core.fire.subject import routine_subject
 from daimon.core.github_app_session import (
@@ -86,6 +74,7 @@ from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.long_jobs import LongJobExecutor
 from daimon.core.long_jobs_ma import ManagedLongJobPort
+from daimon.core.long_jobs_selfhosted import RoutedLongJobPort, SelfHostedLongJobPort
 from daimon.core.ma_resolver import (
     ResolverCache,
     new_resolver_cache,
@@ -93,6 +82,7 @@ from daimon.core.ma_resolver import (
     resolve_environment,
     retrieve_agent_cached,
 )
+from daimon.core.mcp_identity import identity_signer
 from daimon.core.mcp_vault_janitor import archive_idle_relay_vaults
 from daimon.core.membership import MembershipResolver
 from daimon.core.mux_compat import archive_session, retrieve_agent
@@ -127,16 +117,25 @@ from daimon.core.session_ports_compat import retrieve_session_record, session_sc
 from daimon.core.skill_sync.resync_queue import drain_github_push_resync_queue
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_event_dedup_sweep import sweep_expired_slack_event_dedup
+from daimon.core.stores import (
+    company_data_calls,
+    company_data_changes,
+    erasure_work,
+    file_grants,
+    write_proofs,
+)
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import RoutineRow, TenantRow, ThreadSessionRow
 from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, delete_uploads
 from daimon.core.stores.github_connect import delete_expired_flows
 from daimon.core.stores.github_issued_tokens import (
     LiveMcpAppSession,
+    close_expired_tokens,
     closed_app_session_for_id,
     decrypt_issued_token,
     finish_headless_app_session,
     list_closed_app_sessions,
+    list_live_app_session_ids,
     list_live_app_sessions,
     list_live_mcp_app_sessions,
     list_session_tokens,
@@ -152,6 +151,7 @@ from daimon.core.stores.github_issued_tokens import (
 )
 from daimon.core.stores.github_router_sessions import close_for_ma_session
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import (
     record_result,
     update_routine_agent_id,
@@ -159,6 +159,12 @@ from daimon.core.stores.routines import (
 from daimon.core.stores.secret_shares import clear_lapsed_shares
 from daimon.core.stores.security_audit import append_github_token_event
 from daimon.core.stores.thread_sessions import mark_dead, record_app_token_refresh
+from daimon.core.stores.worker_ownership import (
+    OWNER_HARD_EXIT_S,
+    OWNER_PROBE_INTERVAL_S,
+    OWNER_PROBE_TIMEOUT_S,
+    OWNER_RETRY_BUDGET_S,
+)
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_card_intent_sweep import sweep_retired_turn_card_intents
@@ -235,17 +241,7 @@ async def _poll_compute_tasks(compute: ComputeSessions) -> None:
 
 
 async def _acquire_advisory_lock(engine: AsyncEngine, key: int) -> AsyncConnection | None:
-    """Try ``pg_try_advisory_lock(key)`` on a dedicated connection.
-
-    Returns the held connection on success (caller MUST keep it open and
-    eventually call ``pg_advisory_unlock`` + ``conn.close()``), or
-    ``None`` if the key is held by another session.
-
-    Pitfall: the connection is created via ``engine.connect()``, which
-    bypasses the pool's normal checkin/checkout cycle. Returning it to
-    the pool would release the lock; holding it keeps the lock alive for
-    the process lifetime.
-    """
+    """Return the checked-out lock holder. Pool check-in can leave the lock held."""
     conn = await engine.connect()
     try:
         result = await conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key": key})
@@ -254,13 +250,203 @@ async def _acquire_advisory_lock(engine: AsyncEngine, key: int) -> AsyncConnecti
         # autobegun transaction open would hold a snapshot for the process
         # lifetime and block every CREATE INDEX CONCURRENTLY in migrations.
         await conn.commit()
-    except Exception:
-        await conn.close()
+    except (Exception, asyncio.CancelledError):
+        # A failed statement or commit can leave a session lock in the pool.
+        try:
+            await conn.invalidate()
+        finally:
+            await conn.close()
         raise
     if not got:
         await conn.close()
         return None
     return conn
+
+
+async def _holds_scheduler_lock(
+    connection: AsyncConnection, key: int, *, require_live: Callable[[], object] | None = None
+) -> bool:
+    if connection.closed or connection.invalidated:
+        return False
+    held = await connection.scalar(
+        text("""
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_locks
+                WHERE locktype = 'advisory'
+                  AND granted
+                  AND mode = 'ExclusiveLock'
+                  AND pid = pg_backend_pid()
+                  AND database = (
+                      SELECT oid FROM pg_database
+                      WHERE datname = current_database()
+                  )
+                  AND classid = CAST(:upper AS oid)
+                  AND objid = CAST(:lower AS oid)
+                  AND objsubid = 1
+            )
+        """),
+        {"upper": (key >> 32) & 0xFFFFFFFF, "lower": key & 0xFFFFFFFF},
+    )
+    # A failed or cancelled command leaves a suspect socket. Its owner
+    # discards it instead of sending a rollback to the same socket.
+    if require_live is not None:
+        require_live()
+    await connection.rollback()
+    return held is True
+
+
+_SCHEDULER_LOCK_CHECK_BUDGET_S = OWNER_PROBE_TIMEOUT_S + OWNER_RETRY_BUDGET_S
+
+
+class _SchedulerLockLost(RuntimeError):
+    """The original scheduler session can no longer be trusted."""
+
+
+class _SchedulerLock:
+    """Watch one physical session and serialize its ownership checks."""
+
+    def __init__(
+        self,
+        connection: AsyncConnection,
+        key: int,
+        *,
+        on_lost: Callable[[], None] | None = None,
+    ) -> None:
+        self.connection = connection
+        self.key = key
+        self.raw: asyncpg.Connection | None = None
+        self.lost = asyncio.Event()
+        self._use_connection = asyncio.Lock()
+        self._discard = False
+        self._on_lost = on_lost
+
+    async def watch(self) -> None:
+        raw = (await self.connection.get_raw_connection()).driver_connection
+        if not isinstance(raw, asyncpg.Connection):
+            raise self._lose("missing_driver")
+        self.raw = raw
+        raw.add_termination_listener(self.on_disconnect)  # pyright: ignore[reportUnknownMemberType]
+        self.require_live()
+
+    def on_disconnect(self, _raw: object) -> None:
+        self._lose("session_terminated")
+
+    def _lose(self, reason: str, error: Exception | None = None) -> _SchedulerLockLost:
+        if not self.lost.is_set():
+            self.lost.set()
+            log.error(
+                "scheduler.lock.lost",
+                reason=reason,
+                error_type=type(error).__name__ if error is not None else None,
+            )
+            if self._on_lost is not None:
+                self._on_lost()
+        return _SchedulerLockLost(reason)
+
+    def require_live(self) -> asyncpg.Connection:
+        if self.lost.is_set():
+            raise _SchedulerLockLost("session_lost")
+        if (
+            self._discard
+            or self.raw is None
+            or self.raw.is_closed()
+            or self.connection.closed
+            or self.connection.invalidated
+        ):
+            raise self._lose("session_closed")
+        return self.raw
+
+    @contextlib.asynccontextmanager
+    async def _checked_connection(
+        self,
+    ) -> AsyncIterator[tuple[asyncpg.Connection, Callable[[], asyncpg.Connection]]]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _SCHEDULER_LOCK_CHECK_BUDGET_S
+
+        def check() -> asyncpg.Connection:
+            if loop.time() >= deadline:
+                raise TimeoutError
+            return self.require_live()
+
+        # Report expiry even if the driver stalls while handling cancellation.
+        timer = loop.call_at(deadline, self._lose, "probe_timeout", TimeoutError())
+        try:
+            async with asyncio.timeout_at(deadline), self._use_connection:
+                raw = check()
+                try:
+                    yield raw, check
+                except asyncio.CancelledError:
+                    # Cancellation while waiting for the lock has no effect on
+                    # the owner. Cancellation inside a command does.
+                    self._discard = True
+                    raise
+                check()
+        except TimeoutError as error:
+            raise self._lose("probe_timeout", error) from None
+        except _SchedulerLockLost:
+            raise
+        except Exception as error:
+            raise self._lose("probe_failed", error) from None
+        finally:
+            timer.cancel()
+
+    async def probe(self) -> None:
+        async with self._checked_connection() as (raw, _):
+            # One command gets the full budget. At five seconds it can still
+            # complete on the original connection.
+            await raw.fetchval("SELECT 1")  # pyright: ignore[reportUnknownMemberType]
+
+    async def verify_holder(self) -> None:
+        async with self._checked_connection() as (_, check):
+            if not await _holds_scheduler_lock(self.connection, self.key, require_live=check):
+                raise self._lose("lock_missing")
+
+    async def release(self) -> None:
+        raw, connection = self.raw, self.connection
+        if raw is not None:
+            raw.remove_termination_listener(self.on_disconnect)  # pyright: ignore[reportUnknownMemberType]
+
+        try:
+            if (
+                raw is not None
+                and not self.lost.is_set()
+                and not self._discard
+                and not raw.is_closed()
+                and not connection.invalidated
+                and not connection.closed
+            ):
+                async with asyncio.timeout(OWNER_PROBE_TIMEOUT_S):
+                    unlocked = await connection.scalar(
+                        text("SELECT pg_advisory_unlock(:key)"), {"key": self.key}
+                    )
+                    if unlocked is True:
+                        await connection.close()
+                        return
+                log.error("scheduler.erasure_cleanup_failed")
+        except Exception:
+            log.error("scheduler.erasure_cleanup_failed")
+        finally:
+            # Break the physical session before handing a suspect connection
+            # back. Invalidation clears the pool entry and SQLAlchemy state.
+            if not connection.closed:
+                try:
+                    if raw is not None and not raw.is_closed():
+                        raw.terminate()
+                except Exception:
+                    log.error("scheduler.erasure_cleanup_failed")
+                deadline = asyncio.get_running_loop().time() + OWNER_PROBE_TIMEOUT_S
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await connection.invalidate()
+                except Exception:
+                    log.error("scheduler.erasure_cleanup_failed")
+                if connection.invalidated or (raw is not None and raw.is_closed()):
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await connection.close()
+                    except Exception:
+                        log.error("scheduler.erasure_cleanup_failed")
 
 
 async def _dm_open(
@@ -409,13 +595,24 @@ async def _build_fire(
 
 
 @scheduler_step
+async def _reattach_agent_chats(chats: AgentChats, *, wait: bool = False) -> None:
+    """Go on with the agent chat turns whose process stopped, and the follow-ups queued
+    behind them, which otherwise wait for someone to read their conversation; with `wait`
+    (`--once`), until they end."""
+    await chats.reattach_stale()
+    if wait:
+        await chats.wait()
+
+
+@scheduler_step
 async def _drain_pending_usage(
     sm: async_sessionmaker[AsyncSession], *, markup: Decimal, openai_project: str | None
 ) -> None:
-    """Re-read late OpenAI usage, then settle pending usage of profiles with no
-    infrastructure charge; failures retry on the next scheduler tick (an applied row
-    is never applied twice)."""
+    """Re-read late OpenAI and self-hosted usage, then settle pending usage of profiles
+    with no infrastructure charge; failures retry on the next scheduler tick (an applied
+    row is never applied twice)."""
     from daimon.core.turn.openai_late_usage import DURABLE_REREADS
+    from daimon.core.turn.selfhosted_late_usage import SELFHOSTED_REREADS
     from daimon.core.usage_outbox_drain import drain_pending_usage
 
     try:
@@ -424,6 +621,10 @@ async def _drain_pending_usage(
         )
     except Exception:
         log.exception("scheduler.late_usage_reread.failed")
+    try:
+        await SELFHOSTED_REREADS.run(sm, markup=markup, now=datetime.now(UTC))
+    except Exception:
+        log.exception("scheduler.selfhosted_usage_reread.failed")
     try:
         await drain_pending_usage(sm, markup=markup)
     except Exception:
@@ -557,6 +758,39 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
 
 
 @scheduler_step
+async def _sweep_company_data_changes(
+    sm: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    """Count changes that ended as calls, then drop their values; errors retry on the next tick."""
+    try:
+        async with sm.begin() as session:
+            await company_data_calls.add_confirmed_changes(
+                session, keep_days=settings.retention.company_data_calls_days
+            )
+            await company_data_changes.sweep(session)
+    except SQLAlchemyError:
+        log.exception("scheduler.company_data_change_sweep.failed")
+
+
+@scheduler_step
+async def _sweep_file_grants(sm: async_sessionmaker[AsyncSession]) -> None:
+    """End permissions to edit a file that ran out; database errors retry on the next tick."""
+    try:
+        async with sm.begin() as session:
+            await file_grants.sweep(session)
+    except SQLAlchemyError:
+        log.exception("scheduler.file_grant_sweep.failed")
+
+
+async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> bool:
+    """Report whether recovery finished so a single-pass run can signal skips."""
+    skipped = await write_proofs.sweep(sm, clock=database_clock)
+    if skipped:
+        log.warning("scheduler.write_proof_sweep_incomplete", skipped=skipped)
+    return skipped == 0
+
+
+@scheduler_step
 async def _sweep_retired_turn_card_intents(
     sm: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -596,9 +830,12 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
     from daimon.core.admin_actions import BILLING_PANEL_TOKEN_LABEL
     from daimon.core.mcp_auth import (
         CHAT_TOKEN_LABEL_PREFIX,
+        DOOR_TOKEN_LABEL_PREFIX,
         EPHEMERAL_TOKEN_RETENTION,
         HELD_CHAT_TOKEN_LABEL_PREFIX,
+        HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
         INTERNAL_TOKEN_LABEL_PREFIX,
+        RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
     )
     from daimon.core.stores.mcp_tokens import prune_expired_ephemeral_tokens
 
@@ -609,8 +846,11 @@ async def _sweep_mcp_tokens(sm: async_sessionmaker[AsyncSession]) -> None:
                 expires_before=datetime.now(UTC) - EPHEMERAL_TOKEN_RETENTION,
                 chat_label_prefixes=(
                     CHAT_TOKEN_LABEL_PREFIX,
+                    DOOR_TOKEN_LABEL_PREFIX,
                     HELD_CHAT_TOKEN_LABEL_PREFIX,
+                    HELD_RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
                     INTERNAL_TOKEN_LABEL_PREFIX,
+                    RECEIVER_SESSION_TOKEN_LABEL_PREFIX,
                 ),
                 panel_label=BILLING_PANEL_TOKEN_LABEL,
             )
@@ -681,6 +921,18 @@ _RETENTION_POLL = timedelta(minutes=10)
 _last_retention_poll: dict[str, datetime] = {}
 
 
+_SELFHOSTED_CATALOG_SWEEP_S = 60.0
+
+
+@scheduler_step
+async def _sweep_selfhosted_catalogs(sm: async_sessionmaker[AsyncSession]) -> None:
+    """Refresh the self-hosted model catalogs that are due; a tenant's failure is logged there."""
+    async with httpx.AsyncClient(timeout=30) as http:
+        await selfhosted_models.refresh_due_catalogs(
+            sm, http=http, environ=os.environ, now=datetime.now(UTC)
+        )
+
+
 @scheduler_step
 async def _sweep_retention(
     sm: async_sessionmaker[AsyncSession], settings: Settings, *, now: datetime | None = None
@@ -726,6 +978,10 @@ def _never_stopping() -> bool:
     return False
 
 
+#: One statement a tick; a backlog drains over the next ticks.
+_EXPIRED_TOKEN_BATCH = 2000
+
+
 # The three GitHub session steps end between two sessions once `stopping` is true:
 # a token swap cut in the middle can leave a session without its GitHub access.
 @scheduler_step
@@ -737,6 +993,12 @@ async def _sweep_github_app_tokens(
 ) -> None:
     if fernet is None:
         return
+    async with sm.begin() as session:
+        closed = await close_expired_tokens(
+            session, now=datetime.now(UTC), batch=_EXPIRED_TOKEN_BATCH
+        )
+    if closed:
+        log.info("scheduler.github_tokens_expired.closed", count=closed)
     async with sm() as session:
         stale = await select_stale_tokens(session)
         stale.extend(await select_abandoned_pending_tokens(session))
@@ -963,7 +1225,7 @@ async def _refresh_github_app_sessions(
     if fernet is None:
         return
     async with sm() as session:
-        live = await list_live_app_sessions(session)
+        live = await list_live_app_sessions(session, refresh_at=datetime.now(UTC))
     for candidate in live:
         if stopping():
             return
@@ -1241,7 +1503,7 @@ async def _refresh_github_app_sessions(
             )
     # Drop state for sessions that died or closed since the last sweep.
     async with sm() as session:
-        tracked = {item.mapping.ma_session_id for item in await list_live_app_sessions(session)}
+        tracked = await list_live_app_session_ids(session)
         tracked.update(
             item.session_id
             for item in await list_live_mcp_app_sessions(
@@ -1339,20 +1601,22 @@ async def _settle_promo_credit(sm: async_sessionmaker[AsyncSession]) -> None:
         log.exception("scheduler.promo_credit_settle.failed")
 
 
+_MISSING_JWT = (
+    "DAIMON_MCP__JWT_SECRET is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account using this secret."
+)
+_MISSING_URL = (
+    "DAIMON_MCP__PUBLIC_URL is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account"
+)
+
+
 def _validate_mcp_settings(settings: Settings) -> None:
-    """Single-tenant deployments require both ``settings.mcp.jwt_secret`` and
-    ``settings.mcp.public_url`` so each routine fire can bind the daimon-mcp
-    vault per-account. Surface a clear error at boot rather than failing per fire."""
+    """Routine fires require the signing secret and public MCP URL."""
     if settings.mcp.jwt_secret is None:
-        raise RuntimeError(
-            "DAIMON_MCP__JWT_SECRET is required for the scheduler — "
-            "routine fires bind the daimon-mcp vault per-account using this secret."
-        )
+        raise RuntimeError(_MISSING_JWT)
     if settings.mcp.public_url is None:
-        raise RuntimeError(
-            "DAIMON_MCP__PUBLIC_URL is required for the scheduler — "
-            "routine fires bind the daimon-mcp vault per-account"
-        )
+        raise RuntimeError(_MISSING_URL)
 
 
 async def _repeat_until_stopped(
@@ -1422,6 +1686,75 @@ async def _workflows_once(engine: workflows.WorkflowEngine) -> None:
     await workflows.run_once(engine)
 
 
+async def _wait_for_lock_loss(lost: asyncio.Event) -> None:
+    await lost.wait()
+    raise _SchedulerLockLost("session_lost")
+
+
+async def _probe_before_stop(
+    probe: Callable[[], Awaitable[None]], stop_event: asyncio.Event
+) -> None:
+    if stop_event.is_set():
+        return
+    checking = asyncio.ensure_future(probe())
+    stopping = asyncio.create_task(stop_event.wait())
+    try:
+        done, _ = await asyncio.wait((checking, stopping), return_when=asyncio.FIRST_COMPLETED)
+        if checking in done:
+            checking.result()
+    finally:
+        checking.cancel()
+        stopping.cancel()
+        await asyncio.gather(checking, stopping, return_exceptions=True)
+
+
+async def _probe_lock_until_stopped(
+    probe: Callable[[], Awaitable[None]], stop_event: asyncio.Event
+) -> None:
+    while not stop_event.is_set():
+        try:
+            async with asyncio.timeout(OWNER_PROBE_INTERVAL_S):
+                await stop_event.wait()
+        except TimeoutError:
+            await _probe_before_stop(probe, stop_event)
+
+
+@contextlib.asynccontextmanager
+async def _watch_lock_loss(
+    lost: asyncio.Event | None,
+    stop_event: asyncio.Event,
+    probe: Callable[[], Awaitable[None]] | None,
+) -> AsyncIterator[None]:
+    if lost is None:
+        yield
+        return
+    if lost.is_set():
+        raise _SchedulerLockLost("session_lost")
+
+    try:
+        async with asyncio.TaskGroup() as watchers:
+            waiter = watchers.create_task(_wait_for_lock_loss(lost))
+            monitor = (
+                watchers.create_task(_probe_lock_until_stopped(probe, stop_event))
+                if probe is not None
+                else None
+            )
+            yield
+            if lost.is_set():
+                raise _SchedulerLockLost("session_lost")
+            waiter.cancel()
+            if monitor is not None:
+                monitor.cancel()
+    except BaseExceptionGroup as error:
+        _, remaining = error.split(_SchedulerLockLost)
+        if remaining is None:
+            raise _SchedulerLockLost("session_lost") from None
+        # Keep the error that the watched pass would have raised on its own.
+        if len(error.exceptions) == 1:
+            raise error.exceptions[0] from None
+        raise
+
+
 async def _run_loops(
     *,
     tick: Callable[[], Awaitable[None]],
@@ -1435,7 +1768,11 @@ async def _run_loops(
     stop_event: asyncio.Event,
     workflow_loops: Callable[[], Awaitable[None]] | None = None,
     retention_sweep: Callable[[], Awaitable[None]] | None = None,
+    erasure_sweep: Callable[[], Awaitable[None]] | None = None,
+    catalog_sweep: Callable[[], Awaitable[None]] | None = None,
     staged_loops: Sequence[Callable[[], Awaitable[None]]] = (),
+    lock_loss_event: asyncio.Event | None = None,
+    probe_lock: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Run routine dispatch, housekeeping and upstream sweeps on separate loops until stopped.
 
@@ -1460,10 +1797,15 @@ async def _run_loops(
     unfinished session keeps its settle request. Dispatch, housekeeping and GitHub
     sessions finish their pass, and a GitHub pass ends at the next session. An
     uncaught error in any loop ends all loops.
+    `catalog_sweep` refreshes self-hosted model catalogs every minute; a slow harness
+    delays nothing else.
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
     (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
     """
-    async with asyncio.TaskGroup() as loops:
+    async with (
+        _watch_lock_loss(lock_loss_event, stop_event, probe_lock),
+        asyncio.TaskGroup() as loops,
+    ):
         # Not cancelled on stop: each ends after the pass in flight.
         for step, event in (
             (housekeeping, "scheduler.housekeeping_completed"),
@@ -1499,6 +1841,24 @@ async def _run_loops(
                 loops.create_task(
                     _repeat_until_stopped(
                         retention_sweep, interval_s=interval_s, stop_event=stop_event
+                    )
+                )
+            )
+        if erasure_sweep is not None:
+            background.append(
+                loops.create_task(
+                    _repeat_until_stopped(
+                        erasure_sweep, interval_s=interval_s, stop_event=stop_event
+                    )
+                )
+            )
+        if catalog_sweep is not None:
+            background.append(
+                loops.create_task(
+                    _repeat_until_stopped(
+                        catalog_sweep,
+                        interval_s=_SELFHOSTED_CATALOG_SWEEP_S,
+                        stop_event=stop_event,
                     )
                 )
             )
@@ -1549,6 +1909,7 @@ async def run(
     # takes effect for the whole process (OB-1; this entrypoint owns the call site
     # since 61 is unexecuted).
     configure_logging(settings.log.level)
+    log.info("door.declaration", receivers=door_declaration_digests(settings.mcp_identity))
     init_sentry(
         dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,
         environment=settings.sentry.environment,
@@ -1558,227 +1919,411 @@ async def run(
         integrations=[AsyncioIntegration()],
     )
     scheduler_settings = SchedulerSettings()
-    _validate_mcp_settings(settings)
-
-    engine = _engine_override or build_engine(
-        str(settings.database.url),
-        pool_size=settings.database.pool_size,
-        max_overflow=settings.database.max_overflow,
-        pool_timeout=settings.database.pool_timeout,
-    )
-    sm = build_session_factory(
-        engine,
-        crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
-        allow_plaintext=settings.crypto.allow_plaintext,
-    )
-
-    client = (
-        await _anthropic_factory(settings)
-        if _anthropic_factory is not None
-        else AsyncAnthropic(
-            api_key=settings.anthropic.resolved_api_key(),
-            base_url=str(settings.anthropic.base_url),
-            max_retries=MA_MAX_RETRIES,
-            http_client=DefaultAsyncHttpxClient(
-                transport=SkillsRateLimitedTransport(settings.anthropic.skills_requests_per_minute)
-            ),
-        )
-    )
-    crypto_keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
-    push_resync_fernet = build_multifernet(crypto_keys) if crypto_keys else None
-
-    lock_conn = await _acquire_advisory_lock(engine, scheduler_settings.advisory_lock_key)
-    if lock_conn is None:
-        log.warning(
-            "scheduler.lock.not_acquired",
-            key=scheduler_settings.advisory_lock_key,
-        )
-        await client.close()
-        await drain_outcomes()
-        await drain_ops_events()
-        await engine.dispose()
-        return 1
-
-    # Liveness responder on THIS loop (OB-3): a hung loop stops answering → the
-    # platform's health check restarts the process. Started after the lock so
-    # only the active scheduler serves the check; closed in the finally below.
-    health_server = await start_liveness_responder(scheduler_settings.health_port)
-    # Sessions left in the previous Anthropic workspace: read, settled and deleted there.
-    legacy_clients = contextlib.AsyncExitStack()
-    legacy_anthropic = await legacy_clients.enter_async_context(
-        open_legacy_client(settings.anthropic)
-    )
-
-    deployment_default = parse_deployment_default(settings.defaults_root)
-    resolver_cache = new_resolver_cache()
-    billing_config = load_billing_config()
-    dm_turn_deps = build_turn_deps(
-        settings,
-        client,
-        sm,
-        deployment_default=deployment_default,
-        resolver_cache=resolver_cache,
-        billing_config=billing_config,
-        legacy_anthropic=legacy_anthropic,
-    )
-    discord_dm = (
-        discord_owner_dm(settings.discord.bot_token.get_secret_value())
-        if settings.discord is not None
-        else None
-    )
-    notify_owner = build_owner_notifier(
-        sm=sm,
-        settings=settings,
-        anthropic=client,
-        discord_dm=discord_dm,
-        membership=DiscordRestMembershipResolver(settings.discord.bot_token.get_secret_value())
-        if settings.discord is not None
-        else None,
-    )
-    held_dm = held_discord_dm(sm, settings, discord_dm) if discord_dm is not None else None
-    fire = await _build_fire(
-        client=client,
-        sm=sm,
-        settings=settings,
-        deployment_default=deployment_default,
-        resolver_cache=resolver_cache,
-        billing_config=billing_config,
-        dm_turn_deps=dm_turn_deps,
-        notify_owner=notify_owner,
-    )
-    dispatcher = RoutineDispatcher(scheduler_settings.max_concurrent_fires)
-    compute = ComputeSessions(sm, settings.compute, compute_provider_for(settings.compute))
-    long_jobs = LongJobExecutor(
-        sm,
-        ManagedLongJobPort(client, sm, settings),
-        settings.long_jobs,
-        settings=settings,
-        markup=settings.billing.markup,
-    )
-    stop_event = asyncio.Event()
-    lane_turn = workflows.HeadlessLaneTurn(
-        client,
-        sm,
-        settings,
-        deployment_default,
-        resolver_cache,
-        DiscordRestMembershipResolver(settings.discord.bot_token.get_secret_value())
-        if settings.discord is not None
-        else None,
-        workflows.ProviderLaneTurn(dm_turn_deps),
-    )
-    tool_client = McpToolClient(client, sm, settings, lane_turn.targets)
-    workflow_engine = workflows.WorkflowEngine(
-        sm,
-        settings,
-        {
-            "agent": AgentStepExecutor(
-                sm,
-                settings,
-                lane_turn,
-                tool_client,
-                collect_files=functools.partial(session_files, client),
-                skill_text=functools.partial(skill_text, client),
-            ),
-            "action": ActionStepExecutor(
-                sm,
-                settings,
-                DaimonActionsClient(
-                    tool_client,
-                    # Lead intake's actions need the deployment's keys; without them none runs.
-                    daimon_action_handlers(sm, settings, push_resync_fernet, client, resolver_cache)
-                    if push_resync_fernet is not None
-                    else {},
-                ),
-            ),
-            "workflow": WorkflowStepExecutor(sm, settings),
-            "post": PostStepExecutor(sm),
-            "code": CodeStepExecutor(
-                sm,
-                ManagedCodeWorker(client, sm, settings, lane_turn.targets),
-                limit=settings.workflows.code_io_max_bytes,
-            ),
-            **workflow_waits.executors(sm),
-        },
-        poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id),
-        max_age=timedelta(seconds=scheduler_settings.max_age_s),
-    )
-    loop = asyncio.get_running_loop()
-
-    def on_signal() -> None:
-        mark_shutting_down()
-        stop_event.set()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, on_signal)
-        except NotImplementedError:
-            # Signal handlers aren't available on every platform (e.g. Windows
-            # ProactorEventLoop). Tests / non-Unix runs proceed without them.
-            log.debug("scheduler.signal_handler_unavailable", signal=sig.name)
-
+    routine_error: RuntimeError | None = None
     try:
-        if not args.once:
-            dm_turn_deps.start_context_providers()
-        if args.once:
-            await _run_one_tick_step(
-                now=datetime.now(UTC),
-                sm=sm,
-                fire=fire,
-                max_age=timedelta(seconds=scheduler_settings.max_age_s),
-                max_concurrent_fires=scheduler_settings.max_concurrent_fires,
-                dispatch_timeout_s=scheduler_settings.dispatch_timeout_s,
-                wait_for_completion=True,
-                notify_owner=notify_owner,
+        _validate_mcp_settings(settings)
+    except RuntimeError as error:
+        routine_error = error
+
+    hard_exit: asyncio.TimerHandle | None = None
+
+    def cancel_hard_exit() -> None:
+        if hard_exit is not None:
+            hard_exit.cancel()
+
+    async with contextlib.AsyncExitStack() as stack:
+        # Runs last, so the timer covers every other shutdown step.
+        stack.callback(cancel_hard_exit)
+        engine = _engine_override or build_engine(
+            str(settings.database.url),
+            pool_size=settings.database.pool_size,
+            max_overflow=settings.database.max_overflow,
+            pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
+        if _engine_override is None:
+            stack.push_async_callback(engine.dispose)
+        sm = build_session_factory(
+            engine,
+            crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
+            allow_plaintext=settings.crypto.allow_plaintext,
+        )
+
+        # Signal handlers and normal clients outlive the lock during shutdown.
+        signal_handlers = stack.enter_context(contextlib.ExitStack())
+        normal_clients = await stack.enter_async_context(contextlib.AsyncExitStack())
+        key = scheduler_settings.advisory_lock_key
+        enrolled = routine_error is not None and any(
+            door.door.erasure is True for door in settings.mcp_identity.doors
+        )
+        try:
+            if routine_error is not None and not enrolled:
+                async with sm() as session:
+                    outstanding = await erasure_work.pending_ids(session)
+                if not outstanding:
+                    raise routine_error
+            lock_engine = _engine_override or build_engine(
+                str(settings.database.url),
+                pool_size=1,
+                max_overflow=3,
+                pool_timeout=settings.database.pool_timeout,
+                role="advisory_lock",
+                apply_role_timeouts=settings.database.apply_role_timeouts,
             )
-            await _send_held_owner_notices(sm, held_dm)
-            await _sweep_long_jobs(long_jobs)
-            await _sweep_compute(compute)
-            await _poll_compute_tasks(compute)
-            await _drain_pending_usage(
+            if lock_engine is not engine:
+                stack.push_async_callback(lock_engine.dispose)
+            lock_conn = await _acquire_advisory_lock(lock_engine, key)
+        except Exception as error:
+            if error is routine_error or not is_database_io_failure(error):
+                raise
+            fields = database_failure_fields(error)
+            fields["reason"] = "store_failed"
+            if routine_error is not None:
+                fields["detail"] = _MISSING_JWT if settings.mcp.jwt_secret is None else _MISSING_URL
+            log.error("scheduler.erasure_start_failed", **fields)
+            return 1
+        if lock_conn is None:
+            log.warning("scheduler.lock.not_acquired", key=key)
+            return 1
+        stop_event = asyncio.Event()
+        stop_routines: Callable[[], None] | None = None
+        event_loop = asyncio.get_running_loop()
+
+        def on_signal() -> None:
+            mark_shutting_down()
+            stop_event.set()
+
+        def on_lock_loss() -> None:
+            nonlocal hard_exit
+            hard_exit = event_loop.call_later(OWNER_HARD_EXIT_S, os._exit, 1)
+            if args.once or routine_error is not None:
+                log.error("scheduler.erasure_lock_lost")
+            on_signal()
+            if stop_routines is not None:
+                stop_routines()
+
+        lock_session = _SchedulerLock(lock_conn, key, on_lost=on_lock_loss)
+        stack.push_async_callback(lock_session.release)
+        try:
+            await lock_session.watch()
+        except _SchedulerLockLost:
+            return 1
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                event_loop.add_signal_handler(sig, on_signal)
+            except NotImplementedError:
+                # Signal handlers aren't available on every platform (e.g. Windows
+                # ProactorEventLoop). Tests / non-Unix runs proceed without them.
+                log.debug("scheduler.signal_handler_unavailable", signal=sig.name)
+            else:
+                signal_handlers.callback(event_loop.remove_signal_handler, sig)
+
+        health_server = await start_liveness_responder(scheduler_settings.health_port)
+        stack.push_async_callback(health_server.wait_closed)
+        stack.callback(health_server.close)
+        signer = identity_signer(settings.mcp_identity)
+
+        async def may_dispatch() -> bool:
+            if stop_event.is_set():
+                return False
+            try:
+                await lock_session.verify_holder()
+            except _SchedulerLockLost:
+                if not args.once and routine_error is None:
+                    log.error("scheduler.erasure_lock_lost")
+                    raise
+                return False
+            return not stop_event.is_set()
+
+        async def _sweep_erasure() -> bool:
+            return await sweep_erasure(
                 sm,
-                markup=settings.billing.markup,
-                openai_project=settings.channel_openai_project,
+                settings=settings,
+                signer=signer,
+                clock=lambda: datetime.now(UTC),
+                stopping=stop_event.is_set,
+                may_dispatch=may_dispatch,
             )
-            await _sweep_pending_files(client, sm, legacy_anthropic)
-            await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
-            await _usage_sweep_once(
-                enabled=scheduler_settings.usage_sweep_enabled,
-                sweep=lambda: _sweep_headless_usage(
-                    client, sm, markup=settings.billing.markup, legacy_anthropic=legacy_anthropic
+
+        async def erasure_sweep() -> None:
+            await _sweep_erasure()
+
+        if routine_error is not None:
+            log.warning(
+                "scheduler.erasure_only",
+                message=(
+                    "Routine dispatch is unavailable because its MCP configuration "
+                    "is incomplete. Receiver erasure cleanup is still running."
+                ),
+                detail=str(routine_error),
+            )
+            try:
+                async with _watch_lock_loss(lock_session.lost, stop_event, lock_session.probe):
+                    if args.once:
+                        erasure_complete = await _sweep_erasure()
+                        return 0 if erasure_complete else 1
+
+                    await _repeat_until_stopped(
+                        erasure_sweep,
+                        interval_s=scheduler_settings.tick_interval_s,
+                        stop_event=stop_event,
+                    )
+            except _SchedulerLockLost:
+                return 1
+            return int(lock_session.lost.is_set())
+
+        client = (
+            await _anthropic_factory(settings)
+            if _anthropic_factory is not None
+            else AsyncAnthropic(
+                api_key=settings.anthropic.resolved_api_key(),
+                base_url=str(settings.anthropic.base_url),
+                max_retries=MA_MAX_RETRIES,
+                http_client=DefaultAsyncHttpxClient(
+                    transport=SkillsRateLimitedTransport(
+                        settings.anthropic.skills_requests_per_minute
+                    )
                 ),
             )
-            await _sweep_wizard_sessions(sm)
-            await _sweep_secret_shares(sm)
-            await _sweep_slack_event_dedup(sm)
-            await _sweep_retired_turn_card_intents(sm)
-            await _sweep_pending_carry_overs(sm)
-            await _sweep_hub_oauth_kv(sm)
-            await _sweep_mcp_tokens(sm)
-            await _sweep_lead_intake(sm)
-            await _sweep_github_connect_flows(sm)
-            await _sweep_routine_outputs(sm)
-            await _sweep_github_issued_tokens(sm)
-            await _sweep_retention(sm, settings)
-            await _archive_idle_relay_vaults(client, sm)
-            await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)
-            await _refresh_github_app_sessions(
-                client, sm, settings=settings, fernet=push_resync_fernet
-            )
-            await _close_github_app_sessions(client, sm, fernet=push_resync_fernet)
-            await _settle_promo_credit(sm)
-            await _drain_github_push_resync(
-                engine=engine,
-                sm=sm,
-                client=client,
-                settings=settings,
-                fernet=push_resync_fernet,
-            )
-            await _drain_github_installation_reconciliations(sm=sm, settings=settings)
-            await _workflows_once(workflow_engine)
-            return 0
+        )
+        normal_clients.push_async_callback(drain_ops_events)
+        normal_clients.push_async_callback(drain_outcomes)
+        normal_clients.push_async_callback(client.close)
+        crypto_keys = tuple(secret.get_secret_value() for secret in settings.crypto.keys)
+        push_resync_fernet = build_multifernet(crypto_keys) if crypto_keys else None
+
+        # Sessions left in the previous Anthropic workspace: read, settled and deleted there.
+        legacy_anthropic = await normal_clients.enter_async_context(
+            open_legacy_client(settings.anthropic)
+        )
+
+        deployment_default = parse_deployment_default(settings.defaults_root)
+        resolver_cache = new_resolver_cache()
+        billing_config = load_billing_config()
+        dm_turn_deps = build_turn_deps(
+            settings,
+            client,
+            sm,
+            deployment_default=deployment_default,
+            resolver_cache=resolver_cache,
+            billing_config=billing_config,
+            legacy_anthropic=legacy_anthropic,
+        )
+        stack.push_async_callback(dm_turn_deps.provider_clients.aclose)
+        stack.push_async_callback(dm_turn_deps.context_providers.aclose)
+        stack.push_async_callback(drain_owner_notices, timeout_s=30)
+        dispatch_resources = await stack.enter_async_context(contextlib.AsyncExitStack())
+        stack.callback(dm_turn_deps.running_turns.begin_shutdown)
+        agent_chats = AgentChats(dm_turn_deps)
+
+        async def wait_for_agent_chats() -> None:
+            with contextlib.suppress(TimeoutError):  # one left running is claimed again later
+                await asyncio.wait_for(agent_chats.wait(), timeout=60)
+
+        async def wait_for_direct_messages() -> None:
+            # Match live-DM shutdown: give accepted turns time before interrupting them.
+            dm_tasks = dm_turn_deps.running_turns.tasks()
+            if dm_tasks:
+                await asyncio.wait(dm_tasks, timeout=60)
+
+        stack.push_async_callback(wait_for_agent_chats)
+        stack.push_async_callback(wait_for_direct_messages)
+        discord_dm = (
+            discord_owner_dm(settings.discord.bot_token.get_secret_value())
+            if settings.discord is not None
+            else None
+        )
+        notify_owner = build_owner_notifier(
+            sm=sm,
+            settings=settings,
+            anthropic=client,
+            discord_dm=discord_dm,
+            membership=DiscordRestMembershipResolver(settings.discord.bot_token.get_secret_value())
+            if settings.discord is not None
+            else None,
+        )
+        held_dm = held_discord_dm(sm, settings, discord_dm) if discord_dm is not None else None
+        fire = await _build_fire(
+            client=client,
+            sm=sm,
+            settings=settings,
+            deployment_default=deployment_default,
+            resolver_cache=resolver_cache,
+            billing_config=billing_config,
+            dm_turn_deps=dm_turn_deps,
+            notify_owner=notify_owner,
+        )
+        dispatcher = RoutineDispatcher(scheduler_settings.max_concurrent_fires)
+        dispatch_resources.push_async_callback(dispatcher.close)
+
+        def stop_routine_dispatch() -> None:
+            dm_turn_deps.running_turns.begin_shutdown()
+            dispatcher.begin_shutdown()
+
+        stop_routines = stop_routine_dispatch
+        compute = ComputeSessions(sm, settings.compute, compute_provider_for(settings.compute))
+        long_jobs = LongJobExecutor(
+            sm,
+            RoutedLongJobPort(
+                ManagedLongJobPort(client, sm, settings), SelfHostedLongJobPort(sm, settings)
+            ),
+            settings.long_jobs,
+            settings=settings,
+            markup=settings.billing.markup,
+        )
+        dispatch_resources.push_async_callback(long_jobs.close)
+        lane_turn = workflows.HeadlessLaneTurn(
+            client,
+            sm,
+            settings,
+            deployment_default,
+            resolver_cache,
+            DiscordRestMembershipResolver(settings.discord.bot_token.get_secret_value())
+            if settings.discord is not None
+            else None,
+            workflows.ProviderLaneTurn(dm_turn_deps),
+        )
+        tool_client = McpToolClient(client, sm, settings, lane_turn.targets)
+        workflow_engine = workflows.WorkflowEngine(
+            sm,
+            settings,
+            {
+                "agent": AgentStepExecutor(
+                    sm,
+                    settings,
+                    lane_turn,
+                    tool_client,
+                    collect_files=functools.partial(session_files, client),
+                    skill_text=functools.partial(skill_text, client),
+                ),
+                "action": ActionStepExecutor(
+                    sm,
+                    settings,
+                    DaimonActionsClient(
+                        tool_client,
+                        # Lead intake's actions need the deployment's keys; without them none runs.
+                        daimon_action_handlers(
+                            sm, settings, push_resync_fernet, client, resolver_cache
+                        )
+                        if push_resync_fernet is not None
+                        else {},
+                    ),
+                ),
+                "workflow": WorkflowStepExecutor(sm, settings),
+                "post": PostStepExecutor(sm),
+                "code": CodeStepExecutor(
+                    sm,
+                    ManagedCodeWorker(client, sm, settings, lane_turn.targets),
+                    limit=settings.workflows.code_io_max_bytes,
+                ),
+                **workflow_waits.executors(sm),
+            },
+            poll_client=McpPollClient(client, sm, settings, lane_turn.agent_id),
+            max_age=timedelta(seconds=scheduler_settings.max_age_s),
+        )
+
+        dm_turn_deps.start_context_providers()
+        first_tick = True
+
+        async def _check_lock_session() -> None:
+            nonlocal first_tick
+            if first_tick:
+                lock_session.require_live()
+                first_tick = False
+            else:
+                await _probe_before_stop(lock_session.probe, stop_event)
+
+        if args.once:
+            try:
+                async with _watch_lock_loss(lock_session.lost, stop_event, lock_session.probe):
+                    await _check_lock_session()
+                    if stop_event.is_set():
+                        return int(lock_session.lost.is_set())
+                    await _run_one_tick_step(
+                        now=datetime.now(UTC),
+                        sm=sm,
+                        fire=fire,
+                        max_age=timedelta(seconds=scheduler_settings.max_age_s),
+                        max_concurrent_fires=scheduler_settings.max_concurrent_fires,
+                        dispatch_timeout_s=scheduler_settings.dispatch_timeout_s,
+                        dispatcher=dispatcher,
+                        wait_for_completion=True,
+                        notify_owner=notify_owner,
+                    )
+                    await _send_held_owner_notices(sm, held_dm)
+                    await _sweep_long_jobs(long_jobs)
+                    await _sweep_compute(compute)
+                    await _poll_compute_tasks(compute)
+                    await _drain_pending_usage(
+                        sm,
+                        markup=settings.billing.markup,
+                        openai_project=settings.channel_openai_project,
+                    )
+                    await _sweep_pending_files(client, sm, legacy_anthropic)
+                    await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
+                    await _usage_sweep_once(
+                        enabled=scheduler_settings.usage_sweep_enabled,
+                        sweep=lambda: _sweep_headless_usage(
+                            client,
+                            sm,
+                            markup=settings.billing.markup,
+                            legacy_anthropic=legacy_anthropic,
+                        ),
+                    )
+                    await _sweep_wizard_sessions(sm)
+                    await _sweep_secret_shares(sm)
+                    await _sweep_slack_event_dedup(sm)
+                    await _sweep_retired_turn_card_intents(sm)
+                    approval_recovery_complete = await _sweep_write_proofs(sm)
+                    await _sweep_pending_carry_overs(sm)
+                    await _sweep_company_data_changes(sm, settings)
+                    await _sweep_file_grants(sm)
+                    await _sweep_hub_oauth_kv(sm)
+                    await _sweep_mcp_tokens(sm)
+                    await _sweep_lead_intake(sm)
+                    await _sweep_github_connect_flows(sm)
+                    await _sweep_routine_outputs(sm)
+                    await _sweep_github_issued_tokens(sm)
+                    await _sweep_retention(sm, settings)
+                    await _sweep_selfhosted_catalogs(sm)
+                    for loop in staged.LOOPS:
+                        await staged.run_staged_loop(loop, sm, settings)
+                    await _archive_idle_relay_vaults(client, sm)
+                    await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)
+                    await _refresh_github_app_sessions(
+                        client, sm, settings=settings, fernet=push_resync_fernet
+                    )
+                    await _close_github_app_sessions(client, sm, fernet=push_resync_fernet)
+                    await _settle_promo_credit(sm)
+                    await _drain_github_push_resync(
+                        engine=lock_engine,
+                        sm=sm,
+                        client=client,
+                        settings=settings,
+                        fernet=push_resync_fernet,
+                    )
+                    await _drain_github_installation_reconciliations(sm=sm, settings=settings)
+                    await _workflows_once(workflow_engine)
+                    erasure_complete = await _sweep_erasure()
+                    # Last: a long turn must not hold back a sweep, and the providers are started.
+                    if not stop_event.is_set():
+                        await _reattach_agent_chats(agent_chats, wait=True)
+                    return (
+                        0
+                        if approval_recovery_complete
+                        and erasure_complete
+                        and not lock_session.lost.is_set()
+                        else 1
+                    )
+            except _SchedulerLockLost:
+                return 1
 
         async def tick() -> None:
+            await _check_lock_session()
+            if stop_event.is_set():
+                return
             await _run_one_tick_step(
                 now=datetime.now(UTC),
                 sm=sm,
@@ -1792,6 +2337,7 @@ async def run(
 
         async def housekeeping() -> None:
             await _send_held_owner_notices(sm, held_dm)
+            await _reattach_agent_chats(agent_chats)
             await _sweep_long_jobs(long_jobs)
             await _drain_pending_usage(
                 sm,
@@ -1803,7 +2349,10 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
+            await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
+            await _sweep_company_data_changes(sm, settings)
+            await _sweep_file_grants(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
             await _sweep_lead_intake(sm)
@@ -1813,7 +2362,7 @@ async def run(
             await _archive_idle_relay_vaults(client, sm)
             await _settle_promo_credit(sm)
             await _drain_github_push_resync(
-                engine=engine,
+                engine=lock_engine,
                 sm=sm,
                 client=client,
                 settings=settings,
@@ -1852,55 +2401,37 @@ async def run(
         ):
             if not scheduler_settings.usage_sweep_enabled:
                 log.warning("scheduler.usage_sweep.disabled")
-            await _run_loops(
-                tick=tick,
-                housekeeping=housekeeping,
-                github_sessions=github_sessions,
-                usage_sweep=usage_sweep if scheduler_settings.usage_sweep_enabled else None,
-                privacy_sweep=privacy_sweep,
-                retention_sweep=retention_sweep_loop,
-                compute_sweep=lambda: _sweep_compute(compute),
-                compute_task_poll=lambda: _poll_compute_tasks(compute),
-                interval_s=scheduler_settings.tick_interval_s,
-                stop_event=stop_event,
-                workflow_loops=lambda: _workflow_loops(
-                    workflow_engine, stop_event=stop_event, db=engine
-                ),
-                staged_loops=[
-                    functools.partial(staged.run_staged_loop, loop, sm, settings)
-                    for loop in staged.LOOPS
-                ],
-            )
+            try:
+                await _run_loops(
+                    tick=tick,
+                    housekeeping=housekeeping,
+                    github_sessions=github_sessions,
+                    usage_sweep=usage_sweep if scheduler_settings.usage_sweep_enabled else None,
+                    privacy_sweep=privacy_sweep,
+                    retention_sweep=retention_sweep_loop,
+                    erasure_sweep=erasure_sweep,
+                    catalog_sweep=lambda: _sweep_selfhosted_catalogs(sm),
+                    compute_sweep=lambda: _sweep_compute(compute),
+                    compute_task_poll=lambda: _poll_compute_tasks(compute),
+                    interval_s=scheduler_settings.tick_interval_s,
+                    stop_event=stop_event,
+                    lock_loss_event=lock_session.lost,
+                    probe_lock=lock_session.probe,
+                    workflow_loops=lambda: _workflow_loops(
+                        workflow_engine, stop_event=stop_event, db=engine
+                    ),
+                    staged_loops=[
+                        functools.partial(staged.run_staged_loop, loop, sm, settings)
+                        for loop in staged.LOOPS
+                    ],
+                )
+            except _SchedulerLockLost:
+                return 1
+            finally:
+                if lock_session.lost.is_set():
+                    await dispatcher.close()
 
-        return 0
-    finally:
-        # Match live-DM shutdown: grace for accepted turns, then the normal
-        # best-effort current-mapping interrupt. No durable stop obligation.
-        dm_tasks = dm_turn_deps.running_turns.tasks()
-        if dm_tasks:
-            await asyncio.wait(dm_tasks, timeout=60)
-        dm_turn_deps.running_turns.begin_shutdown()
-        await long_jobs.close()
-        await dispatcher.close()
-        await drain_owner_notices(timeout_s=30)
-        await dm_turn_deps.context_providers.aclose()
-        await dm_turn_deps.provider_clients.aclose()
-        health_server.close()
-        await health_server.wait_closed()
-        try:
-            await lock_conn.execute(
-                text("SELECT pg_advisory_unlock(:key)"),
-                {"key": scheduler_settings.advisory_lock_key},
-            )
-        except Exception:
-            log.exception("advisory unlock failed")
-        await lock_conn.close()
-        await legacy_clients.aclose()
-        await client.close()
-        await drain_outcomes()
-        await drain_ops_events()
-        if _engine_override is None:
-            await engine.dispose()
+    return int(lock_session.lost.is_set())
 
 
 @scheduler_step

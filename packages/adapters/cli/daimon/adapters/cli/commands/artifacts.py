@@ -90,7 +90,7 @@ def import_command(
     guilds = {b.guild_id for b in bundles.values()}
 
     async def run() -> int:
-        async with build_runtime(load_settings()) as runtime:
+        async with build_runtime(load_settings(), role="migrate") as runtime:
             target = await _target(runtime, tenant, agent, guilds, slugs)
             now = datetime.now(UTC)
             reports: list[PageReport] = []
@@ -167,7 +167,9 @@ def lock_command(
             row = await get_tenant(db, tenant)
             if row is None or row.platform != "discord":
                 raise typer.BadParameter(f"{tenant} is not a Discord server")
-            page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug=slug)
+            page = await artifact_pages.get_by_slug(
+                db, tenant_id=tenant, slug=slug, for_update=True
+            )
             if page is None:
                 raise typer.BadParameter(f"No page {slug!r} in {tenant}")
             pinned = page.lock.writer if writer is None and page.lock else _writer(writer)
@@ -228,7 +230,9 @@ def unlock_command(
 
     async def run() -> None:
         async with build_runtime(load_settings()) as runtime, runtime.sessionmaker.begin() as db:
-            page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug=slug)
+            page = await artifact_pages.get_by_slug(
+                db, tenant_id=tenant, slug=slug, for_update=True
+            )
             if page is None or page.lock is None:
                 raise typer.BadParameter(f"No locked page {slug!r} in {tenant}")
             await artifact_pages.set_lock(db, page, None, now=datetime.now(UTC))

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_ownership
@@ -17,18 +17,18 @@ from daimon.core.agent_editing import (
     system_agent_rejection,
 )
 from daimon.core.agent_fork import AgentCopy, copy_agent
+from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_lifecycle import (
-    archive_memory_store_best_effort,
+    AgentArchiveChanged,
+    AgentDiscardFailedError,
+    agent_creation,
+    archive_agent_and_cleanup,
     archive_sealed_refusal,
-    forget_archived_agent,
 )
-from daimon.core.agent_ownership import agent_name_lock
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
 from daimon.core.authz import Action, authorize
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.errors import DaimonError
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_backends, web_people
@@ -153,17 +153,17 @@ async def archive(
         )
     if refusal is not None:
         raise AgentEditError(refusal, kind="forbidden")
-    await archive_agent(deps.client, agent.id, scope=actor.scope(), records=deps.session_factory)
-    await archive_memory_store_best_effort(
-        anthropic=deps.client,
-        sessionmaker=deps.session_factory,
-        tenant_id=actor.tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=agent.id),
-        log_context={"tenant_id": str(actor.tenant_id), "agent_name": name},
-    )
-    await forget_archived_agent(
-        deps.session_factory, tenant_id=actor.tenant_id, name=name, agent=agent
-    )
+    try:
+        await archive_agent_and_cleanup(
+            deps.client,
+            deps.session_factory,
+            tenant_id=actor.tenant_id,
+            name=name,
+            agent=agent,
+            scope=actor.scope(),
+        )
+    except AgentArchiveChanged as exc:
+        raise AgentEditError(str(exc), kind="conflict") from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():
             await audited(session, name)
@@ -192,30 +192,48 @@ async def copy(
         raise AgentEditError(
             f"{target.agent.name} runs on another provider. Copy it from a chat.", kind="invalid"
         )
-    async with contextlib.AsyncExitStack() as stack:
-        await stack.enter_async_context(
-            agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name)
-        )
-        await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
-        try:
-            made = await copy_agent(
-                deps.client,
-                deps.session_factory,
-                tenant_id=actor.tenant_id,
-                source=target.agent,
-                new_name=spec.name,
-                public_url=deps.public_url,
-                subject=actor.subject,
-                default_agent_name=deps.deployment_default.agent_name,
-                owner=actor.account_id,
-            )
-        except AgentEditError:
-            raise
-        except DaimonError as exc:
-            raise AgentEditError(str(exc), kind="invalid") from exc
-    if audited is not None:
-        async with deps.session_factory() as session, session.begin():
-            await audited(session, spec.name)
+    try:
+        async with agent_creation(
+            deps.client,
+            deps.session_factory,
+            tenant_id=actor.tenant_id,
+            name=spec.name,
+            scope=actor.scope(),
+            discard_error=lambda: AgentDiscardFailedError(spec.name),
+        ) as (creation, records):
+            assert records is not None
+            locked = replace(deps, session_factory=records)
+            await reject_name_taken(locked, tenant_id=actor.tenant_id, name=spec.name)
+            try:
+                made = await copy_agent(
+                    deps.client,
+                    records,
+                    tenant_id=actor.tenant_id,
+                    source=target.agent,
+                    new_name=spec.name,
+                    public_url=deps.public_url,
+                    subject=actor.subject,
+                    default_agent_name=deps.deployment_default.agent_name,
+                    owner=actor.account_id,
+                    queue_face=False,
+                    on_provider_create=creation.remember,
+                )
+            except AgentEditError:
+                raise
+            except DaimonError as exc:
+                raise AgentEditError(str(exc), kind="invalid") from exc
+            if audited is not None:
+                async with records.begin() as session:
+                    await audited(session, spec.name)
+    except AgentDiscardFailedError as exc:
+        raise AgentEditError(str(exc), kind="unavailable") from exc
+    queue_agent_face(
+        deps.session_factory,
+        tenant_id=actor.tenant_id,
+        agent_name=spec.name,
+        metadata=made.agent.metadata,
+        default_agent_name=deps.deployment_default.agent_name,
+    )
     return made
 
 

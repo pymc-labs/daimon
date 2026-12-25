@@ -21,6 +21,7 @@ from daimon_door import (
     AgentCaller,
     CardWrite,
     Document,
+    FileGrantWrite,
     GateOff,
     History,
     LiveCaller,
@@ -304,6 +305,14 @@ def test_each_kind_of_document_is_read_whole() -> None:
         assert read_document(text_of(wire)) == Document(NAME, person, operation, place), wire
 
 
+def test_printing_a_document_shows_neither_the_address_nor_a_spaces_settings() -> None:
+    person = Person(ACCOUNT, "reader@example.com", "imported")
+    place = Placed("space", "room-1", None, 1, (Space("north", "member", {"folder": "f-1"}),))
+    printed = repr(Document("tools", LiveCaller(person), Read(), place))
+    assert ACCOUNT in printed and "north" in printed
+    assert "reader@example.com" not in printed and "f-1" not in printed
+
+
 @pytest.mark.parametrize(
     ("email", "how"),
     [(None, None), ("ana@example.test", "imported")],
@@ -380,6 +389,9 @@ def _typed(wire: dict[str, Any]) -> Document:
         "read": lambda: Read(),
         "card_write": lambda: CardWrite(operation["id"], operation["op"]),
         "gate_off": lambda: GateOff(operation["by"], operation["op"]),
+        "file_grant": lambda: FileGrantWrite(
+            operation["id"], operation["op"], operation["file"], operation["until"]
+        ),
     }[operation["kind"]]()
     return Document(wire["server"], typed_caller, typed_operation, _typed_place(wire["place"]))
 
@@ -569,6 +581,7 @@ MATRIX_OPERATIONS: dict[str, dict[str, Any]] = {
     "card": {"kind": "card_write", "id": "card-1", "op": DIGEST},
     **{by: {"kind": "gate_off", "by": by, "op": DIGEST} for by in ("operator", "rule", "admin")},
     "routine": {"kind": "gate_off", "by": "routine", "op": DIGEST},
+    "file": {"kind": "file_grant", "id": "grant-1", "op": DIGEST, "file": "1AbC", "until": 9},
 }
 MATRIX_PLACES: dict[str, dict[str, Any]] = {
     "off": {"outcome": "off"},
@@ -583,7 +596,9 @@ EMPTY_OWN = {"spaces": [], "history": {**ROOM_HISTORY, "rooms": []}}
 
 def contract_allows(caller: str, operation: str, place: str, own: bool, coverage: bool) -> bool:
     """Section 3, "The caller", in its words: a live person may have any proof but a routine's;
-    a person's own client only reads, placed only in their private place; an unattended run
+    a person's own client reads, placed only in their private place, or makes one approved change
+    or an edit of an allowed file there; a live person edits an allowed file there too; an
+    unattended run
     reads, or writes as a routine in a decided place; an observer only reads; an unverified
     agent only reads, never placed. A run names a person exactly on a read in their private
     place. Every private read says its coverage, and nothing else does; only a live person's
@@ -594,8 +609,9 @@ def contract_allows(caller: str, operation: str, place: str, own: bool, coverage
     placed = place in ("private", "space", "outside")
     private_read = read and place == "private"
     allowed = {
-        "live": operation != "routine",
-        "personal": read and place in ("off", "unreadable", "unplaced", "private"),
+        "live": operation != "routine" and (operation != "file" or place == "private"),
+        "personal": (read and place in ("off", "unreadable", "unplaced", "private"))
+        or (operation in ("card", "file") and place == "private"),
         "unattended": (read or (operation == "routine" and placed)) and named == private_read,
         "observer": read
         and named == private_read

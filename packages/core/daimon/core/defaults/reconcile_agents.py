@@ -8,6 +8,7 @@ whether the resource exists.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -48,9 +49,11 @@ from daimon.core.defaults.spec_merge import (
     merge_skills_with_ma,
     merge_tools_with_ma,
 )
+from daimon.core.errors import SpecError
 from daimon.core.features.model_input import guidance_applies
 from daimon.core.features.snapshot import Sessions, resolve_agent_features
 from daimon.core.ma import update_agent_with_version_retry
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, create_agent, update_agent
 from daimon.core.specs import AgentSpec, dump_agent_spec
@@ -65,6 +68,7 @@ async def reconcile_agent(
     *,
     tenant_id: uuid.UUID,
     dry_run: bool,
+    door_names: frozenset[str],
     account_id: uuid.UUID | None = None,
     public_url: str | None = None,
     managed: bool = True,
@@ -74,6 +78,7 @@ async def reconcile_agent(
     sessions: Sessions | None = None,
     settings: Settings | None = None,
     agents: list[BetaManagedAgentsAgent] | None = None,
+    on_provider_create: Callable[[str], None] | None = None,
 ) -> ResourceOutcome:
     """Reconcile a single agent against MA.
 
@@ -88,6 +93,9 @@ async def reconcile_agent(
     else's (a concurrent create of the same name).
 
     `references` is ignored; it is still accepted because some callers pass it.
+
+    `on_provider_create` receives the remote ID before feature writes, so a caller
+    with a database transaction can clean up the provider record if that write fails.
 
     `managed=True` (default) stamps `daimon_managed=true` in the agent's
     metadata so the sweep (defaults apply) can find and archive resources
@@ -130,6 +138,7 @@ async def reconcile_agent(
             create_only=create_only,
             sessions=sessions,
             settings=settings,
+            door_names=door_names,
         )
 
     # A seeded agent's platform-limited skill stays off it: admission adds it
@@ -189,6 +198,18 @@ async def reconcile_agent(
         if len(seeded) < len(matches):
             _log.warning("reconcile.unmanaged_builtin_skipped", tenant_id=str(tenant_id))
         matches, ma_match = seeded, seeded[0]
+    if door_names:
+        proposed_servers = (
+            merge_mcp_servers_with_ma(spec.mcp_servers, ma_match)
+            if ma_match is not None
+            else spec.mcp_servers or []
+        )
+        if adds_or_repoints_door(
+            ((server.name, server.url) for server in ma_match.mcp_servers) if ma_match else (),
+            ((str(server["name"]), str(server["url"])) for server in proposed_servers or ()),
+            door_names,
+        ):
+            raise SpecError(DOOR_CONNECTION_REFUSAL)
     # Dedup: when MA holds multiple agents with the same daimon_name (the
     # multi_match condition), keep the canonical one (max
     # created_at, returned first by find_agents_by_daimon_tag) and archive
@@ -236,7 +257,14 @@ async def reconcile_agent(
         public_url=public_url,
         managed=managed,
         resolved_skills=resolved_skills,
+        door_names=door_names,
     )
+    if (
+        on_provider_create is not None
+        and outcome.action == Action.CREATED
+        and outcome.anthropic_id is not None
+    ):
+        on_provider_create(outcome.anthropic_id)
     await _sync_features(sessions, spec, tenant_id=tenant_id, dry_run=dry_run, outcome=outcome)
     return outcome
 
@@ -251,6 +279,7 @@ async def _reconcile_owned(
     create_only: bool,
     sessions: Sessions | None,
     settings: Settings | None,
+    door_names: frozenset[str],
 ) -> ResourceOutcome:
     """No Anthropic key: the agent is a Daimon record on the keyed provider."""
     if sessions is None:
@@ -264,6 +293,7 @@ async def _reconcile_owned(
         account_id=account_id,
         managed=managed,
         create_only=create_only,
+        door_names=door_names,
     )
     await _sync_features(sessions, spec, tenant_id=tenant_id, dry_run=dry_run, outcome=outcome)
     return outcome
@@ -324,6 +354,7 @@ async def _write_agent(
     public_url: str | None,
     managed: bool,
     resolved_skills: list[BetaManagedAgentsSkillParams],
+    door_names: frozenset[str],
 ) -> ResourceOutcome:
     spec_dump = dump_agent_spec(spec, mode="json")
     spec_hash = compute_spec_fingerprint(
@@ -375,6 +406,12 @@ async def _write_agent(
         async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
             local_spec = spec
             merged_servers = merge_mcp_servers_with_ma(local_spec.mcp_servers, fresh)
+            if door_names and adds_or_repoints_door(
+                ((server.name, server.url) for server in fresh.mcp_servers),
+                ((str(server["name"]), str(server["url"])) for server in merged_servers or ()),
+                door_names,
+            ):
+                raise SpecError(DOOR_CONNECTION_REFUSAL)
             spec_mcp_names = {s.get("name") for s in (local_spec.mcp_servers or [])}
             preserved_mcp_names = {
                 entry.name for entry in fresh.mcp_servers if entry.name not in spec_mcp_names

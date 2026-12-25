@@ -8,7 +8,6 @@ import dataclasses
 import datetime as dt
 import json
 import pickle
-import time
 import uuid
 from types import SimpleNamespace
 from typing import Any, cast
@@ -341,9 +340,13 @@ async def test_a_routine_into_a_team_room_signs_the_mark_only_for_an_internal_ow
 )
 async def test_a_room_with_no_fact_or_a_lapsed_one_is_contained(
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
     rooms: dict[str, RoomFacts | StoredRoom],
     fresh: dt.timedelta,
 ) -> None:
+    # A lapsed fact is waited on for FACTS_WAIT_S (20 s) before the room reads as contained.
+    monkeypatch.setattr(audience_facts_store, "FACTS_WAIT_S", 0.2)
+    monkeypatch.setattr(audience_facts_store, "FACTS_WAIT_POLL_S", 0.02)
     person = await _person(db_session_factory)
     token, _ = await _chat_session(db_session_factory, person, "chan-1")
     await _facts(db_session_factory, person, rooms, fresh=fresh)
@@ -1030,13 +1033,14 @@ async def test_a_live_dm_routine_fire_names_its_routine_owner_and_dm(
     )
     upstream, key = _Upstream(), generate_signing_key()
     async with _relay(db_session_factory, upstream, key, SERVER, turn_wait=SLOW) as client:
-        started = time.monotonic()
-        await _post(client, token, _LIST)
-        elapsed = time.monotonic() - started
+        with structlog.testing.capture_logs() as logs:
+            await _post(client, token, _LIST)
     (sent,) = upstream.requests
     listed = {k: v for k, v in _identity(sent, key).items() if k not in _PER_TOKEN}
     assert listed == on, "its tool listing signs the same routine claims"
-    assert elapsed < 1.0, f"at once, the fire's turn already holding the grant: {elapsed:.2f}s"
+    assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"], (
+        "at once, the fire's turn already holding the grant"
+    )
 
 
 _CHECKS = {

@@ -12,8 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from daimon.core._models import Tenant
-from daimon.core.cron import next_slot_at_or_after
+from daimon.core._models import Routine, Tenant
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.stores.routines import (
     advance_stale,
@@ -33,8 +32,9 @@ from daimon.core.stores.routines import (
 )
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 
 @pytest_asyncio.fixture
@@ -230,6 +230,87 @@ async def test_a_pending_result_stores_its_fires_hold_and_a_newer_one_replaces_i
     assert stored is not None and stored.delivery_hold == held
 
 
+@pytest.mark.parametrize(
+    "change", ["run_now", "edited", "paused", "returned", "replaced", "future", "null", "bad_zone"]
+)
+async def test_success_only_advances_elapsed_slots_for_its_current_claim(
+    db_session: AsyncSession, tenant_id: uuid.UUID, change: str
+) -> None:
+    now = datetime(2026, 5, 8, 12, 0, tzinfo=UTC)
+    finish = now + timedelta(minutes=2)
+    row = await new_routine(
+        db_session, tenant_id, next_fire_at=now, destination_kind="channel", destination_id="c1"
+    )
+    [claimed] = await claim_due_fireable(db_session, now=now)
+    assert claimed.next_fire_at is None
+    if change == "run_now":
+        await mark_due(db_session, row.id, tenant_id=tenant_id, now=now + timedelta(seconds=10))
+    elif change == "edited":
+        await update_routine(
+            db_session, row.id, tenant_id=tenant_id, cron_expr="0 9 * * *", next_fire_at=finish
+        )
+    elif change == "paused":
+        await pause_routine(db_session, row.id, tenant_id=tenant_id)
+    elif change == "returned":
+        assert await release_claimed_slot(db_session, claimed)
+    elif change == "replaced":
+        await claim_due_fireable(db_session, now=now + timedelta(minutes=1))
+    elif change == "future":
+        finish = now + timedelta(seconds=59)
+    elif change in {"null", "bad_zone"}:
+        values = {"next_fire_at": None} if change == "null" else {"timezone": "missing/zone"}
+        await db_session.execute(update(Routine).where(Routine.id == row.id).values(**values))
+
+    before = await get_routine(db_session, row.id, tenant_id=tenant_id)
+    assert before is not None
+    with capture_logs() as logs:
+        first_problem = await record_result(
+            db_session,
+            row.id,
+            tail="ready",
+            error=None,
+            problem="missing_input",
+            delivery="pending",
+            expected_row=claimed,
+            finished_at=finish,
+        )
+    saved = await get_routine(db_session, row.id, tenant_id=tenant_id)
+    assert saved is not None
+    assert saved.updated_at == before.updated_at
+    assert saved.cron_expr == before.cron_expr
+    assert saved.enabled is before.enabled
+    accepted = change in {"run_now", "future", "null", "bad_zone"}
+    assert first_problem is accepted
+    if accepted:
+        assert saved.last_result_tail == "ready"
+        assert saved.delivery_status == "pending"
+        assert saved.last_problem == "missing_input"
+        problem_claim = await db_session.scalar(
+            select(Routine.last_problem_claim_at).where(Routine.id == row.id)
+        )
+        assert problem_claim == now
+        assert saved.last_finished_at == finish
+        assert saved.last_finished_claim_at == now
+    else:
+        assert saved.last_result_tail is None
+        assert saved.delivery_status is None
+        assert saved.last_problem is None
+        expected_completion = now if change in {"edited", "paused"} else None
+        assert saved.last_finished_claim_at == expected_completion
+    if change == "run_now":
+        assert saved.next_fire_at == finish + timedelta(minutes=1)
+        assert saved.last_skipped_from == now + timedelta(seconds=10)
+        assert saved.last_skipped_until == finish
+        assert saved.last_skip_reason == "in_flight"
+    else:
+        assert saved.next_fire_at == before.next_fire_at
+        assert saved.last_skipped_from is None
+    assert [entry["event"] for entry in logs] == {
+        "bad_zone": ["scheduler.completion_schedule_failed"],
+        "run_now": ["scheduler.slots_skipped"],
+    }.get(change, [])
+
+
 async def test_routine_persists_across_session_reopen(
     db_session: AsyncSession, tenant_id: uuid.UUID
 ) -> None:
@@ -257,10 +338,9 @@ async def test_routine_persists_across_session_reopen(
 async def test_claim_due_fireable_picks_routine_in_window(
     db_session: AsyncSession, tenant_id: uuid.UUID
 ) -> None:
-    now = datetime(2026, 5, 8, 12, 0, 0, tzinfo=UTC)
-    row = await new_routine(
-        db_session, tenant_id, trigger_message="m", next_fire_at=now - timedelta(minutes=1)
-    )
+    now = datetime(2026, 5, 8, 11, 59, 59, 500_000, tzinfo=UTC)
+    due = datetime(2026, 5, 8, 11, 59, tzinfo=UTC)
+    row = await new_routine(db_session, tenant_id, trigger_message="m", next_fire_at=due)
     claimed = await claim_due_fireable(db_session, now=now, max_age=timedelta(minutes=15), limit=20)
     assert len(claimed) == 1, "routine due within window must be claimed"
     assert claimed[0].id == row.id, "claimed routine id must match"
@@ -268,11 +348,10 @@ async def test_claim_due_fireable_picks_routine_in_window(
     # After claim, step 2 must have recomputed next_fire_at to a future slot.
     after_claim = await get_routine(db_session, row.id, tenant_id=tenant_id)
     assert after_claim is not None
-    assert after_claim.next_fire_at is not None, "step 2 recompute must repopulate next_fire_at"
-    assert after_claim.next_fire_at > now, "recomputed next_fire_at must be in the future"
+    assert after_claim.next_fire_at == datetime(2026, 5, 8, 12, tzinfo=UTC)
     assert after_claim.last_fired_at == now, "claim must stamp last_fired_at"
-    assert claimed[0].last_fired_slot == now - timedelta(minutes=1)
-    assert after_claim.last_fired_slot == now - timedelta(minutes=1)
+    assert claimed[0].last_fired_slot == due
+    assert after_claim.last_fired_slot == due
 
 
 @pytest.mark.fresh_schema
@@ -355,15 +434,14 @@ async def test_claim_excludes_too_old_or_future(
 async def test_advance_stale_recovers_orphans(
     db_session: AsyncSession, tenant_id: uuid.UUID
 ) -> None:
-    now = datetime(2026, 5, 8, 12, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 5, 8, 11, 59, 59, 500_000, tzinfo=UTC)
     orphan = await new_routine(db_session, tenant_id, trigger_message="orphan", next_fire_at=None)
     touched = await advance_stale(db_session, now=now, max_age=timedelta(minutes=15), limit=200)
     assert touched == 1, "advance_stale must touch the one orphan"
 
     after = await get_routine(db_session, orphan.id, tenant_id=tenant_id)
     assert after is not None
-    assert after.next_fire_at is not None, "orphan recovery must populate next_fire_at"
-    assert after.next_fire_at > now, "recovered next_fire_at must be in the future"
+    assert after.next_fire_at == datetime(2026, 5, 8, 12, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -508,8 +586,16 @@ async def test_pause_routine_idempotent_on_already_paused(
     assert paused.next_fire_at is None, "no-op must keep next_fire_at NULL"
 
 
+@pytest.mark.parametrize(
+    ("time", "next_minute"),
+    [("11:59:59.500000", 0), ("12:00:00", 5), ("12:00:00.500000", 5)],
+    ids=["before", "on", "after"],
+)
 async def test_resume_routine_recomputes_next_fire_at(
-    db_session: AsyncSession, tenant_id: uuid.UUID
+    db_session: AsyncSession,
+    tenant_id: uuid.UUID,
+    time: str,
+    next_minute: int,
 ) -> None:
     row = await new_routine(
         db_session,
@@ -519,14 +605,11 @@ async def test_resume_routine_recomputes_next_fire_at(
         enabled=False,
         next_fire_at=None,
     )
-    now = datetime(2026, 5, 14, 12, 0, 0, tzinfo=UTC)
+    now = datetime.fromisoformat(f"2026-05-14T{time}+00:00")
     resumed = await resume_routine(db_session, row.id, tenant_id=tenant_id, now=now)
     assert resumed is not None, "resume_routine must return the updated row"
     assert resumed.enabled is True, "resume_routine must set enabled=True"
-    expected_next = next_slot_at_or_after("*/5 * * * *", "UTC", now)
-    assert resumed.next_fire_at == expected_next, (
-        "resume_routine must stamp next_fire_at to the recomputed cron slot"
-    )
+    assert resumed.next_fire_at == datetime(2026, 5, 14, 12, next_minute, tzinfo=UTC)
 
 
 async def test_resume_routine_unknown_id_returns_none(

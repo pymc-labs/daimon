@@ -27,7 +27,8 @@ package refuses them.
 first supported release, whichever comes first. Before that, it may be revised in place, and
 only with a written change to this file and its examples in the same change as the code, with
 both builds (Daimon's and the receiver's) checked against the revision. After that, any change
-is a new version.
+is a new version, except a new operation: it keeps `v`, because an older reader refuses an
+operation it does not know (`document_unreadable`) and runs nothing.
 
 Where this text and the package differ on a check the package makes, that is a bug in one of
 them.
@@ -37,8 +38,12 @@ them.
 A server has one registered name (Daimon's entry for it, the token's `aud` and the document's
 `server`), serves one chat workspace (`<platform>:<id>`, the token's `ws`), holds Daimon's
 public keys, and declares each tool once as `read` (it changes nothing), `write`, or
-`needs_a_person` (a write only a person asking in chat may approve, on a card). With the
-package:
+`needs_a_person` (a write that needs approval of the exact call), or `file_edit` (a
+change inside one file, under a permission the person gave for that file). `personal_writes` names
+the changes a person's own client may make here. It is empty unless the server says otherwise.
+A `file_edit` tool may access only the file named in the signed `file` argument. No other
+argument may let it reach another file.
+With the package:
 
 ```python
 door = Door("acme-records", public_keys, workspace="discord:<guild id>",
@@ -62,8 +67,8 @@ request or reuse one from another request. On the erasure route, call `Door.eras
 
 The server name must be a nonempty Unicode 16.0.0 identifier. `tools` is a required plain tuple
 of plain two-member tuples. Each pair has a nonempty plain string name without control
-characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`) and one plain string kind: `read`, `write`, or
-`needs_a_person`. Empty registration is allowed. Duplicate names and other shapes raise
+characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`) and one plain string kind: `read`, `write`,
+`needs_a_person`, or `file_edit`. Empty registration is allowed. Duplicate names and other shapes raise
 `ValueError` before serving. The door reads the declarations once into its own immutable table,
 so later changes to the caller's objects
 do not change it. The server owns its policy and must declare the right kind for each tool.
@@ -166,6 +171,7 @@ Person    = {"account": <canonical lowercase UUID>, "email": Email | null,
 Operation = {"kind": "read"}
           | {"kind": "card_write", "id": Identifier, "op": Digest}
           | {"kind": "gate_off", "by": "operator" | "rule" | "admin" | "routine", "op": Digest}
+          | {"kind": "file_grant", "id": Identifier, "op": Digest, "file": FileId, "until": Time}
 Place     = {"outcome": "off"}
           | {"outcome": "unreadable", "retryable": true | false}
           | {"outcome": "unplaced", "evidence": "established" | "missing"}
@@ -182,6 +188,8 @@ Key        = "<platform>:<workspace>:<id>", three nonempty Identifier parts sepa
              exactly two ASCII colons
 Identifier = a nonempty string of code points outside Unicode 16.0.0 categories Z and C
 Digest     = 43 base64url characters at document reading; the exact computed digest at approval
+FileId     = 1 to 128 of A to Z, a to z, 0 to 9, `_` and `-`
+Time       = a JSON integer from 1, Unix seconds, never a boolean, a float or a string
 Revision   = a JSON integer from 0, never a boolean, a float or a string
 GitHubId   = ASCII decimal digits of an integer from 1 to 9223372036854775807, no sign,
              leading zero or whitespace, as a string
@@ -251,8 +259,8 @@ records have both).
 
 | `kind` | Who | `entry` | Person | Operations | Place |
 |---|---|---|---|---|---|
-| `live` | A verified person asking now, in a chat, direct message or the web app, who can answer a card. | `turn`, derived; attended | required | `read`, `card_write`, `gate_off` by `operator`, `rule` or `admin` | any |
-| `personal` | The person's own client, with their own key or sign-in. A credential held to a room is an `observer` instead. | `handle`, derived | required | `read` | `off`, `unplaced`, `unreadable`, or a `private` place |
+| `live` | A verified person asking now, in a chat, direct message or the web app, who can answer a card. | `turn`, derived; attended | required | `read`, `card_write`, `gate_off` by `operator`, `rule` or `admin`, `file_grant` | any; a `file_grant` only in a `private` place |
+| `personal` | The person's own client, with their own key or sign-in. A credential held to a room is an `observer` instead. | `handle`, derived | required | `read`, `card_write`, `file_grant` | `off`, `unplaced`, `unreadable`, or a `private` place; a write only in a `private` place |
 | `unattended` | A run that may act with nobody there: a `routine` (an acting watch starts one), a timer, scheduled wake or continuation (`turn`), a workflow action, agent step or approved proposal (`run`). | sent | see below | `read`, `gate_off` by `routine` | any; a `gate_off` only in a `placed` place |
 | `observer` | A caller that only reads: a reporting watch (`turn`), a verified credential held to a room (`handle`), a workflow poll or test (`run`). | sent | see below; `handle` names nobody | `read` | `handle` is never private; other entries may use any place |
 | `agent` | An origin Daimon cannot verify. Which agent it is changes nothing. | `unknown`, derived | none: the caller has no `person` key | `read` | `off`, `unplaced` or `unreadable`; never placed |
@@ -277,13 +285,24 @@ authorized to receive it. The first private-service signer sends null. It grants
 server already authorized to receive it may use an active, unambiguous account tie.
 
 **The operation.** `read` authorizes a tool the server lists as a read. A write is authorized in
-one of two ways, both bound to exactly this call by `op` (section 5):
+one of three ways, each bound to exactly this call by `op` (section 5):
 
-- `card_write`: a person asking now approved it on a card, `id` naming the card. Only a `live`
-  caller carries one.
+- `card_write`: the caller was authorized for exactly this write, `id` naming the approval. From
+  a `live` caller: the person pressed a card Daimon showed. From a `personal` caller: the
+  person's signed-in app sent back exactly this change. Daimon did not see a person approve it,
+  and `attended` is false. A server refuses these unless it lists the tool in `personal_writes`.
+  Personal keys and sign-ins are one caller here, so a server can't tell them apart: Daimon signs
+  a `personal` write only where the person's app confirmed that change or allowed that file.
+- `file_grant`: the person let Daimon edit one file, `file`, until `until`, at most 1,800 seconds
+  ahead. `id` names that permission and comes with every edit under it. Never treat it as used up.
+  No person read these exact arguments. Only a `live` or `personal` caller in the person's own
+  `private` place carries one.
 - `gate_off`: Daimon let it run without asking anyone, and `by` says why: the operator's bypass
   (`operator`), a saved allow (`rule`) or the administrators' approvals switch (`admin`) for a
   `live` caller, or a routine's automatic approval (`routine`) for an `unattended` one.
+  A saved allow includes Daimon's own built-in allow for `google_mail_draft` in the asker's
+  private chat: the result is an unsent draft in the asker's own mailbox, and sending it is
+  the person's approval.
 
 A write declared with kind `needs_a_person` runs only on a card (section 4).
 
@@ -389,14 +408,20 @@ fails decides the refusal. The server must answer each refusal as the table belo
 5. The place is not `unreadable` (`place_unreadable`).
 6. The tool is listed as a read or a write (`unknown_tool`).
 7. The operation fits the tool: a `read` runs only a read (on a write: `needs_a_card`), and a
-   `card_write` or `gate_off` only a write (`wrong_operation`).
+   `card_write` or `gate_off` only a write (`wrong_operation`). A `file_edit` runs only a
+   `file_grant` (anything else: `needs_a_card`), and a `file_grant` runs only a `file_edit`
+   (`wrong_operation`). A `personal` caller's change runs only when `personal_writes` lists the
+   tool (`needs_a_card`).
 8. A `gate_off` on a write declared as `needs_a_person` is refused (`needs_a_card`), before its
    arguments string is read: missing or wrong, the refusal is the same.
-9. A read runs on its own arguments. Omitted or null arguments mean `{}`. The Python package
+9. A `file_grant`'s arguments are checked against `op` first (section 5). Their `file` must be a
+   string equal to the operation's `file` (`other_file`). Then `until` must not have passed, nor
+   be more than 1,800 seconds ahead, each with 5 seconds of leeway (`grant_ended`).
+10. A read runs on its own arguments. Omitted or null arguments mean `{}`. The Python package
    accepts a mapping and returns an independent copy made of plain JSON values. Other arguments
    are refused (`bad_call`). A write runs on its approved arguments alone (section 5).
 
-Steps 4 to 8 after the document is read are one check of the operation. `Door.recheck(call,
+Steps 4 to 9 after the document is read are one check of the operation. `Door.recheck(call,
 tool)` makes it again on a verified call, for a server whose tool runs apart from where it called
 `Door.call`: `tool` must be the tool the call named (`different_call` otherwise), and the call's
 signed arguments string must still be the one its `op` signs. It returns the checked `Call` to
@@ -406,7 +431,7 @@ execute, with freshly parsed signed arguments for a write.
 |---|---|---|
 | `door` | `unknown_key`, `bad_token`, `expired`, `lives_too_long`, `other_route`, `other_workspace`, `already_used`, `erasure_body_differs`, `erasure_malformed` | HTTP 401, no data |
 | `document` | `bad_call`, `no_document`, `document_not_string`, `document_not_signed`, `unknown_version`, `document_unreadable`, `other_server`, `place_unreadable`, `unknown_tool`, `wrong_operation` | an error result, no data; the tool does not run |
-| `approval` | `needs_a_card`, `different_call` | an error result that says nothing changed |
+| `approval` | `needs_a_card`, `different_call`, `other_file`, `grant_ended` | an error result that says nothing changed |
 
 The codes are stable. A refusal's `reason` is for logs and may change. Daimon explains a
 `needs_a_card` on an unattended write as a change that needs a person to ask for it in chat.
@@ -415,8 +440,8 @@ The codes are stable. A refusal's `reason` is for logs and may change. Daimon ex
 
 For a write, Daimon sends the approved arguments as ONE exact string in
 `params._meta["daimon/arguments"]`: compact JSON in member order, no spaces, UTF-8, `{}` when
-there are none. The document's `op`, in a `card_write` and in a `gate_off` alike, binds the
-approval to this server, this tool and this string:
+there are none. The document's `op`, in a `card_write`, a `gate_off` and a `file_grant` alike,
+binds the approval to this server, this tool and this string:
 
 ```
 op = base64url_no_padding( SHA-256( UTF-8 of "<server>\n<tool>\n<arguments string>" ) )
@@ -450,6 +475,22 @@ arguments), never data read from storage. The package does not check it;
 - `unconfirmed`, when the write was sent and its outcome is not known: `isError: true` with
   `_meta: {"daimon/outcome": "unconfirmed"}`. Daimon is meant to show this as "Couldn't
   confirm" and never send the same write again by itself (section 10).
+
+A done or failed answer should also carry `_meta: {"daimon/effect": ...}`, what the tool did:
+`changed` (everything asked was done), `unchanged` (nothing was), `needs_input` (the tool needs
+another value first, and nothing was done) or `partial` (a part was done). The tool sets it from
+the service's own answer. Nothing works it out from text. Without it Daimon tells a person who
+confirmed in their own app that it does not know whether the change happened.
+
+A `file_edit` tool must mark every answer, including refusals. Use `daimon/effect` for a known
+outcome or `daimon/outcome: unconfirmed` when the outcome is uncertain.
+
+A read or a `file_edit` that concerns one file may carry
+`_meta["daimon/file"] = {"v": 1, "id": FileId, "kind": "document" | "spreadsheet" |
+"presentation", "title": <at most 1,000 characters>, "can_edit": true | false, "owner": <at most
+320 characters> | null}`, exactly these members (`FileFacts.meta()`). Daimon uses it to name the
+file when it asks the person, and never shows it to an agent. A field of another shape is ignored;
+the answer still stands.
 
 The server must make a write safe to run once and must not repeat it by a retry of its own;
 the package does not see retries.
@@ -534,7 +575,9 @@ They are for a made-up server `acme-records`, whose read is `records_search` and
 are `records_add` and `records_share`, which needs a person. Each file gives the public key,
 issuer, server name, the time to verify at (`verify_at`), the token, the path, the request body
 and `expected`; a tool call's file also gives the workspace (`chat:workspace-1`), `reads`,
-`writes` and `needs_a_person`:
+`writes` and `needs_a_person`. When present, `file_edits` lists the tools of kind `file_edit`,
+and `personal_writes` lists the write tools a person's own client may call. The `expected`
+field describes the outcome:
 
 - a call that runs: `"outcome": "ran"`, the `tool`, the `arguments` it runs on,
   `signed_arguments` (a write's arguments string as received, null for a read), and the
@@ -551,7 +594,8 @@ What they show:
   destination, unplaced (`routine-without-a-destination`), and in its owner's private place
   (`routine-private-read`); a workflow poll (`observer-read`); an unverified agent
   (`agent-closed`). Refused: a routine that names its owner in a room (`room-routine-owner`), a
-  personal client's or an observer's write (`personal-write`, `observer-write`).
+  personal client's change on a server that lists none (`personal-write`), or with no place
+  (`personal-write-unplaced`), an observer's write (`observer-write`).
 - **Writes.** On a card (`write-card`), without one by the operator, a saved allow or the
   approvals switch (`write-by-operator`, `write-by-rule`, `write-by-admin`), and by a routine, a
   workflow and a continuation (`routine-write`, `workflow-write`, `continuation-write`), each run
@@ -561,7 +605,13 @@ What they show:
   (`card-on-a-read`, `automatic-on-read`), other or missing arguments
   (`write-card-other-arguments`, `automatic-other-arguments`, `automatic-missing-arguments`), a
   routine's card, a person approved as a routine and a routine's write with no place
-  (`routine-card`, `live-by-routine`, `unplaced-routine-write`).
+  (`routine-card`, `live-by-routine`, `unplaced-routine-write`). A person's own client makes a
+  change the server lists (`personal-write-allowed`).
+- **One file.** These servers also declare `file_edits`. An edit from a private chat (`file-edit`)
+  and from the person's own client (`file-edit-personal`). Refused: another file
+  (`file-edit-other-file`), a permission that ended or lasts too long (`file-edit-ended`,
+  `file-edit-too-long`), one from a room (`file-edit-in-a-room`), a card on an edit
+  (`file-edit-on-a-card`), a file permission on another write (`file-permission-on-a-write`).
 - **History.** Opened and closed threads with `public_only` (`thread-search`), `public_only`
   and `closed` alone (`history-public-only`, `history-closed`); the old open mode is refused
   (`history-open-invalid`).

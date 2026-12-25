@@ -344,6 +344,21 @@ def test_dm_refusal_keeps_the_pinned_agent_separate_from_the_bot_name() -> None:
             'Ask an admin to turn those tools back on, or to say "switch churn-explorer to'
             ' Anthropic".',
         ),
+        (
+            "network_limits",
+            "selfhosted",
+            "This server limits internet access, and a self-hosted model runs on its host's"
+            " network.",
+            "Ask an admin to pick an environment with open internet access for this server, or to"
+            ' say "switch churn-explorer to Anthropic".',
+        ),
+        (
+            "record_on_claude",
+            "anthropic",
+            "churn-explorer is one of Daimon's own agents, which Claude can't run.",
+            "Ask an admin to switch churn-explorer to another provider, or to clear any Claude"
+            " pin here.",
+        ),
     ],
 )
 def test_a_provider_refusal_names_its_real_cause_and_the_chat_fix(cause, provider, title, fix):
@@ -477,6 +492,48 @@ def test_a_refused_submit_to_a_sealed_conversation_shows_the_same_words() -> Non
     error = TurnError(kind="upstream", message=str(caught.value), cause=caught.value)
     notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
     assert notice is not None and notice.next_step == "Start a new conversation to carry on."
+
+
+@pytest.mark.parametrize("failed_root", [True, False])
+def test_a_selfhosted_reply_that_lost_its_working_files_says_the_next_message_starts_fresh(
+    failed_root: bool,
+) -> None:
+    """A parked reply whose volume is gone ends as an errored root (a checkpoint survived) or
+    as a refused decision (none did). Both name the files and what the next message does."""
+    from daimon.core.errors import TurnError
+    from daimon.core.turn.hosted_io import root_failed
+    from daimon.core.turn.termination import termination_reason
+    from mux.errors import ProviderError
+
+    cause = (
+        root_failed("sandbox_lost")
+        if failed_root
+        else ProviderError("upstream", retryable=False, native_code="sandbox_lost")
+    )
+    assert cause.native_code == "sandbox_lost"
+    error = TurnError(kind="upstream", message=str(cause), cause=cause)
+    notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
+    assert notice is not None
+    assert (notice.title, notice.next_step) == (
+        "This reply couldn't continue: its working files are gone.",
+        "Your next message starts a fresh reply.",
+    )
+
+
+def test_a_selfhosted_decision_nothing_waits_for_reads_as_a_stale_approval() -> None:
+    """A stale or old card's decision keeps the working files: it never reads as lost files."""
+    from daimon.core.errors import TurnError
+    from daimon.core.turn.termination import termination_reason
+    from mux.errors import ProviderError
+
+    cause = ProviderError("conflict", retryable=False, native_code="action_not_pending")
+    error = TurnError(kind="upstream", message=str(cause), cause=cause)
+    notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
+    assert notice is not None
+    assert (notice.title, notice.next_step) == (
+        "This approval is no longer waiting.",
+        "Send your request again to carry on.",
+    )
 
 
 def test_a_failed_preparation_names_an_unnamed_agent_in_lower_case():

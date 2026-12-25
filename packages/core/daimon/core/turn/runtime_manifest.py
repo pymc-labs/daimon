@@ -7,8 +7,9 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cache, partial
 from pathlib import Path
 from types import CodeType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, cast, get_type_hints
@@ -25,6 +26,7 @@ from daimon.core.config import get_repo_memory_settings
 from daimon.core.connector_relay import relay_key
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.errors import DaimonError
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
@@ -35,6 +37,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.ceiling import remaining_s, turn_deadline
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.isolated_chat import isolated_chat, isolated_target
 from daimon.core.turn.provider_env import carries_keys
 from daimon.core.turn.stage_timing import stage_timer
 from mux.contracts.config import CapabilityRequirement, ConfigRevision, ThreadMode
@@ -52,7 +55,7 @@ from mux.errors import InvalidConfig, MuxError, UnsupportedCapability
 from mux.profiles import (
     DAIMON_RECORD_PROVIDERS,
     PROFILES,
-    backend_selection,
+    backend_profile,
     get_profile,
     native_agent_tools,
 )
@@ -65,6 +68,7 @@ from mux.profiles.anthropic import (
 )
 from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 from mux.state.operations import request_digest
 from pydantic import (
     AfterValidator,
@@ -78,6 +82,8 @@ from pydantic import (
 )
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
+    from daimon.core.config import Settings
     from daimon.core.neutral_resources import NeutralResourceHost
     from daimon.core.stores.domain import (
         BackendAgent,
@@ -192,6 +198,16 @@ def tenant_deployments[Row: BaseModel](
         return ()
 
 
+@cache
+def _warn_selfhosted_rows() -> None:
+    """Once per process: self-hosted turns run from each tenant's setup now."""
+    log.warning(
+        "settings.selfhosted_runtime_rows_ignored",
+        hint="Self-hosted rows in the runtime file are ignored. Run `daimon selfhosted init` "
+        "for each team, then delete them.",
+    )
+
+
 def validate_configured_runtime_manifest() -> None:
     """Check an explicitly configured manifest's references, without constructing plans.
 
@@ -203,6 +219,8 @@ def validate_configured_runtime_manifest() -> None:
         rows = manifest_rows()
     except ManifestUnreadable:
         raise ProviderRuntimeConfigurationError("invalid_manifest") from None
+    if any(row.get("profile") == LOOP.profile_id for row in rows):
+        _warn_selfhosted_rows()
     for row in rows:
         reference = row.get("api_key_env")
         if isinstance(reference, str):
@@ -253,7 +271,7 @@ class SourceCapabilities(BaseModel):
 
     @model_validator(mode="after")
     def _unique(self) -> Self:
-        profile = get_profile(backend_selection(self.model.provider).profile)
+        profile = get_profile(backend_profile(self.model.provider))
         if (
             len({item.source.id for item in self.skills}) != len(self.skills)
             or len({item.target.id for item in self.skills}) != len(self.skills)
@@ -315,6 +333,18 @@ def fixed_plan_origin_allowed(origin: str | None) -> bool:
     return origin == "channel"
 
 
+def serves_source(admission: Admission) -> bool:
+    """Whether the turn runs its agent's source: the agent's own backend choice, or a
+    channel's self-hosted pin answered by any agent but the team's harness agent."""
+    revision = admission.backend_revision
+    return admission.backend_revision_origin == "agent" or (
+        admission.backend_revision_origin == "channel"
+        and revision is not None
+        and revision.backend == LOOP.provider
+        and admission.agent.id != admission.selfhosted_harness_id
+    )
+
+
 def preparation_account(request: ProviderPreparationRequest) -> str:
     """The account a preparation runs as: a shared thread's owner, else the asker."""
     shared = request.admission.shared_owner
@@ -364,6 +394,7 @@ async def capture_preparation_source(
     from daimon.core.channel_backend import load_backend_agent
     from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
     from daimon.core.sessions import project_session_resources
+    from daimon.core.turn.session_skills import session_channel_skills
 
     mark = stage_timer(stage_ms)
     if fresh:
@@ -404,6 +435,7 @@ async def capture_preparation_source(
             actual_agent=request.admission.agent,
         )
         mark("load_backend_agent")
+    split = session_channel_skills(request)
     captured = await project_session_resources(
         source,
         agent=request.admission.agent,
@@ -416,7 +448,8 @@ async def capture_preparation_source(
         resource_scope=request.scope,
         memory_read_only=request.admission.memory_read_only,
         fernet=request.deps.fernet,
-        channel_skills=request.admission.channel_skills,
+        channel_skills=split.attached,
+        skill_identity=split.identity,
         tool_safety=request.deps.tool_safety,
         legacy_memory_servers=request.admission.toolset.legacy_memory_servers(
             get_repo_memory_settings(request.deps).legacy_servers
@@ -440,6 +473,24 @@ async def capture_preparation_source(
     return captured
 
 
+def asks_before_gated_calls(
+    provider: str, settings: Settings | None, request: ProviderPreparationRequest
+) -> bool:
+    """Whether a gated Daimon tool call gets an Approve card on this turn.
+
+    The self-hosted loop asks itself, as on Claude, whatever `host_call_gate` says. On OpenAI
+    and Gemini the card needs the switch on for every platform the agent answers on.
+    """
+    from daimon.core.features.snapshot import deployment_on_everywhere
+
+    return provider == LOOP.provider or (
+        settings is not None
+        and deployment_on_everywhere(
+            settings, "host_call_gate", request.answers_on or (request.platform,)
+        )
+    )
+
+
 def carries_caller_resources(request: ProviderPreparationRequest, preview: bool) -> bool:
     """Whether the target host signs the caller's seals and contexts on its turn
     credential. A preview captures for a provider target, so it matches that turn."""
@@ -459,8 +510,13 @@ def relayed_connectors(
     provider: str,
     relay_on: bool,
     public_url: str,
+    receivers: tuple[str, ...] = (),
+    on_name_conflict: Callable[[str], None] | None = None,
 ) -> tuple[MCPConnection, ...]:
-    """The source's connectors this target mounts through Daimon's relay.
+    """The target's declared receivers and source connectors, in mount order.
+
+    The caller selects eligible receivers. They use the budget before the source's
+    connectors and yield their name to any connector the agent already has.
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
@@ -473,7 +529,25 @@ def relayed_connectors(
     if not relay_on:
         return ()
     names = sorted(n for n in connectors_of(source) if _CONNECTOR_NAME.fullmatch(n))
-    if provider == INLINE_REUSE.provider:
+    gemini = provider == INLINE_REUSE.provider
+    if receivers:
+        receivers = tuple(dict.fromkeys(receivers))
+        # A server the agent declares keeps its name even while no toolset lists it.
+        declared = (server.name for server in source.mcp_servers or ())
+        taken = {DAIMON_SERVER_NAME, daimon.name, *names, *declared}
+        if gemini:
+            natives = [native_server_name(name) for name in receivers]
+            taken = {native_server_name(name) for name in taken}
+            taken |= {native for native in natives if natives.count(native) > 1}
+        receiver_names: list[str] = []
+        for name in receivers:
+            if (native_server_name(name) if gemini else name) in taken:
+                if on_name_conflict is not None:
+                    on_name_conflict(name)
+            else:
+                receiver_names.append(name)
+        names = receiver_names + names
+    if gemini:
         natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *names)]
         names = [n for n in names if natives.count(native_server_name(n)) == 1]
     relayed: list[MCPConnection] = []
@@ -487,6 +561,156 @@ def relayed_connectors(
             break
         relayed.append(connection)
     return tuple(relayed)
+
+
+def _hosted_receiver_place(request: ProviderPreparationRequest) -> bool:
+    from daimon.core.provider_routine import routine_of_scope
+
+    admission = request.admission
+    return (
+        request.platform == "discord"
+        and admission.hold is None
+        and admission.shared_owner is None
+        and not admission.shared_channel
+        and not admission.source_shared
+        and not admission.source_sealed
+        and not admission.origin_seal_ids
+        and not admission.relay_scoped
+        and routine_of_scope(request.thread_id) is None
+    )
+
+
+async def _hosted_receiver_names(
+    request: ProviderPreparationRequest,
+    source: BackendAgent,
+    *,
+    provider: str,
+    on_name_conflict: Callable[[str], None] | None,
+) -> tuple[str, ...]:
+    from daimon.core.door_selection import (
+        door_conflicts,
+        door_connections,
+        eligible_agent_doors,
+        saved_agent_matches,
+    )
+    from daimon.core.ma_identity import derive_tenant_uuid
+    from mux.drivers.gemini import native_server_name
+
+    settings, saved = request.deps.settings, request.admission.agent
+    if (
+        settings is None
+        or settings.mcp.public_url is None
+        or not settings.mcp_identity.doors
+        or not _hosted_receiver_place(request)
+        or source.source is None
+        or not saved_agent_matches(
+            saved,
+            tenant_id=request.tenant_id,
+            ma_agent_id=source.source.ref.id,
+            agent_name=source.source.spec.name,
+            provider=provider,
+        )
+    ):
+        return ()
+
+    def serves_workspace(workspaces: Collection[str] | None) -> bool:
+        if not workspaces or len(workspaces) != 1:
+            return False
+        platform, _, external_id = next(iter(workspaces)).partition(":")
+        return (
+            platform == "discord"
+            and derive_tenant_uuid(platform=platform, workspace_id=external_id) == request.tenant_id
+        )
+
+    candidates = [
+        pair
+        for pair in eligible_agent_doors(settings, saved, provider=provider)
+        if serves_workspace(pair[1].workspaces)
+    ]
+    if not candidates:
+        return ()
+    async with request.deps.sessionmaker() as db:
+        connections = await door_connections(
+            db,
+            tenant_id=request.tenant_id,
+            agent_id=source.agent_id,
+            account_id=request.admission.account_id,
+        )
+    return tuple(
+        sorted(
+            door.name
+            for registration, door in candidates
+            if not door_conflicts(
+                registration,
+                saved=saved,
+                servers=(),
+                tools=(),
+                connections=connections,
+                normalize_name=native_server_name if provider == INLINE_REUSE.provider else str,
+                other_receiver_urls=(
+                    registration.for_session(str(settings.mcp.public_url)).local_url,
+                ),
+                on_name_conflict=on_name_conflict,
+            )
+        )
+    )
+
+
+def hosted_receiver_names(
+    settings: Settings | None, request: ProviderPreparationRequest
+) -> tuple[str, ...]:
+    """The receiver names on the verified target after collisions and provider limits."""
+    from daimon.core.connector_relay import relay_url
+    from daimon.core.door_selection import eligible_agent_doors
+    from mux.drivers.gemini import native_server_name
+
+    target = (
+        request.verified_counterpart.agent.spec
+        if request.verified_counterpart is not None
+        else request.target_spec
+    )
+    if (
+        settings is None
+        or settings.mcp.public_url is None
+        or not settings.mcp_identity.doors
+        or target is None
+        or target.model.provider not in DAIMON_RECORD_PROVIDERS
+    ):
+        return ()
+    saved = request.admission.agent
+    normalize = native_server_name if target.model.provider == INLINE_REUSE.provider else str
+    own = {normalize(server.name) for server in saved.mcp_servers}
+    declared = {
+        (door.name, relay_url(str(settings.mcp.public_url), door.name))
+        for _, door in eligible_agent_doors(settings, saved, provider=target.model.provider)
+        if normalize(door.name) not in own
+    }
+    return tuple(
+        server.name for server in target.mcp_servers or () if (server.name, server.url) in declared
+    )
+
+
+def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationRequest) -> bool:
+    return bool(hosted_receiver_names(settings, request))
+
+
+async def _selfhosted_template_models(
+    request: ProviderPreparationRequest, capability_preview: bool
+) -> tuple[str, ...]:
+    """The self-hosted models a capture represents: the turn's own, or every offered one for
+    a preview."""
+    from daimon.core.selfhosted_models import load_model_offer, pickable_models
+
+    revision = request.admission.backend_revision
+    if not capability_preview:
+        if revision is None or revision.profile != LOOP.profile_id or revision.model is None:
+            return ()
+        return (revision.model,)
+    async with request.deps.sessionmaker() as session:
+        offer = await load_model_offer(
+            session, request.tenant_id, settings=request.deps.settings, now=request.now()
+        )
+    return pickable_models(offer, LOOP.provider)
 
 
 async def _capture_source_capabilities(
@@ -544,15 +768,19 @@ async def _capture_source_capabilities(
     # row for this tenant's profile at all, matching selection's last resort.
     tenant = str(source.tenant_id)
     operator_profiles = {str(row.get("profile")) for row in rows if row.get("tenant_id") == tenant}
+    revision = request.admission.backend_revision
     rows = [
         *rows,
         *(
             row
-            for row in capture_template_rows(tenant, openai_project=request.deps.openai_project)
+            for row in capture_template_rows(
+                tenant,
+                openai_project=request.deps.openai_project,
+                selfhosted_models=await _selfhosted_template_models(request, capability_preview),
+            )
             if str(row.get("profile")) not in operator_profiles
         ),
     ]
-    revision = request.admission.backend_revision
     private = (
         request.admission.private_dm_id is not None
         or request.admission.slack_turn_context_id is not None
@@ -564,7 +792,7 @@ async def _capture_source_capabilities(
         or origin is None
         and not capability_preview
         or not capability_preview
-        and (revision is None or request.admission.backend_revision_origin != "agent")
+        and (revision is None or not serves_source(request.admission))
     ):
         return source
     try:
@@ -661,7 +889,9 @@ async def _capture_source_capabilities(
             if (
                 not source_pin_matches(source, inputs.source_pin)
                 or profile.provider != inputs.model.provider
-                or profile.skill_digest not in ("version", "content")
+                # A template carries no pinned skill of the operator's to digest.
+                or not template
+                and profile.skill_digest not in ("version", "content")
                 or not template
                 and row.get("platform") != request.platform
                 or not template
@@ -768,7 +998,9 @@ async def _capture_source_capabilities(
                 for tool in spec.tools or ()
                 if not (tool.kind == "mcp_toolset" and tool.name in connectors)
             )
-            permissions = {name: "auto" for name in catalogue}
+            permissions: dict[str, Literal["auto", "ask", "disabled"]] = {
+                name: "auto" for name in catalogue
+            }
             for extension in spec.extensions or ():
                 if extension.namespace == AGENT_TOOLS_NAMESPACE:
                     native = agent_tools(extension)
@@ -828,14 +1060,19 @@ async def _capture_source_capabilities(
             off = {name for name, on in request.admission.toolset.builtins.items() if not on}
             if off & _EXECUTION_TOOLS:
                 off |= _EXECUTION_TOOLS
+            toolset = request.admission.toolset
             hidden = (
-                request.admission.toolset.hidden_daimon_tools | (off & {WEB_FETCH_TOOL})
+                toolset.hidden_daimon_tools | (off & {WEB_FETCH_TOOL})
                 if template
                 else frozenset[str]()
             )
-            if settings is not None and deployment_on_everywhere(
-                settings, "host_call_gate", request.answers_on or (request.platform,)
-            ):
+            if not toolset.daimon_tools:
+                from daimon.core.host_memory import HOST_MEMORY_TOOLS
+
+                # An agent marked isolated has no Daimon tools, as Claude hides its server;
+                # its own memory stays, as Claude mounts the store (`SessionToolset`).
+                hidden = hidden | (catalogue - set(HOST_MEMORY_TOOLS))
+            if asks_before_gated_calls(profile.provider, settings, request):
                 carded |= gated
             permissions = {
                 # A carded tool runs (Daimon posts its card) unless the agent
@@ -851,7 +1088,9 @@ async def _capture_source_capabilities(
                 )
                 for name, permission in permissions.items()
             }
-            if not any(permission == "auto" for permission in permissions.values()):
+            # With nothing left to run, an isolated agent's reply mounts no Daimon server.
+            serves = any(permission == "auto" for permission in permissions.values())
+            if not serves and toolset.daimon_tools:
                 raise ValueError("source has no automatically executable MCP tools")
             # URL fetching has no native hosted-Agents tool. Keep the exact
             # source capability visible as a declared loss instead of silently
@@ -995,15 +1234,43 @@ async def _capture_source_capabilities(
                     },
                 }
             )
+            from daimon.core.door_selection import report_receiver_name_conflict
+
+            relay_on = (
+                serves
+                and settings is not None
+                and deployment_on_everywhere(
+                    settings, "mcp_connector_relay", request.answers_on or (request.platform,)
+                )
+            )
+            # A preview reads only: it must not record anything.
+            name_conflict = (
+                None
+                if capability_preview
+                else partial(
+                    report_receiver_name_conflict,
+                    request.deps.sessionmaker,
+                    source.tenant_id,
+                    request.admission.agent.id,
+                )
+            )
             relayed = relayed_connectors(
                 spec,
                 connection,
                 provider=profile.provider,
-                relay_on=settings is not None
-                and deployment_on_everywhere(
-                    settings, "mcp_connector_relay", request.answers_on or (request.platform,)
-                ),
+                relay_on=relay_on,
                 public_url=str(request.deps.mcp.public_url),
+                receivers=await _hosted_receiver_names(
+                    request, source, provider=profile.provider, on_name_conflict=name_conflict
+                )
+                if relay_on
+                and (
+                    profile.provider == INLINE_REUSE.provider
+                    or profile.provider == PERSISTENT_WORKSPACE.provider
+                    and template
+                )
+                else (),
+                on_name_conflict=name_conflict,
             )
             mounted = {f"mcp_server:{server.name}" for server in relayed}
             connector_losses = tuple(c for c in connector_losses if c not in mounted)
@@ -1130,7 +1397,7 @@ async def _capture_source_capabilities(
                 metadata=spec.metadata,
                 tools=mapped_tools,
                 skills=tuple(item.target for item in inputs.skills),
-                mcp_servers=(connection, *relayed),
+                mcp_servers=(connection, *relayed) if serves else (),
             )
             # The agent's keys go as a file in the provider's sandbox (`provider_env`).
             keys = (
@@ -1274,7 +1541,7 @@ def _source_extension_obligation(
             model_id = native.model if isinstance(native.model, str) else native.model.id
             if model_id != native_target.model.id:
                 return ("source_definition",)
-            profile = get_profile(backend_selection(native_target.model.provider).profile)
+            profile = get_profile(backend_profile(native_target.model.provider))
             if any(
                 offered.namespace == extension.namespace and offered.version == extension.version
                 for offered in profile.extensions
@@ -1322,7 +1589,7 @@ def source_translations(source: BackendAgent, profile_id: str) -> tuple[Capabili
     if (
         spec is None
         or source.source is None
-        or profile_id == backend_selection(spec.model.provider).profile
+        or profile_id == backend_profile(spec.model.provider)
         or not translates_self_roster(profile_id)
     ):
         return ()
@@ -1397,12 +1664,12 @@ def memory_mount_retained(source: BackendAgent, resources: tuple[ResourceBinding
 
 
 def host_memory_represented(target: AgentSpec | None) -> bool:
-    """Whether an OpenAI or Gemini target reaches the agent's memory stores through
-    Daimon's own memory tools (`daimon.core.host_memory`), all executable. Self-hosted
-    turns never call Anthropic, so their memory stays a declared drop."""
+    """Whether an OpenAI, Gemini or self-hosted target reaches memory through Daimon's own
+    memory tools (`daimon.core.host_memory`), all executable. A self-hosted turn's stores
+    are Daimon's own, apart from the source's (`tests/parity`)."""
     from daimon.core.host_memory import HOST_MEMORY_TOOLS
 
-    if target is None or target.model.provider not in DAIMON_RECORD_PROVIDERS:
+    if target is None or target.model.provider not in (*DAIMON_RECORD_PROVIDERS, LOOP.provider):
         return False
     allowed = next(
         (
@@ -1464,7 +1731,7 @@ def classify_source_obligations(
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, agent_tools
 
     translated = (
-        source_translations(source, backend_selection(target.model.provider).profile)
+        source_translations(source, backend_profile(target.model.provider))
         if target is not None
         else ()
     )
@@ -1502,7 +1769,7 @@ def classify_source_obligations(
                     and (obligation in drops or FINER_DROPS[obligation] in drops)
                 ):
                     missing.add(obligation)
-    profile = get_profile(backend_selection(spec.model.provider).profile)
+    profile = get_profile(backend_profile(spec.model.provider))
     tools_required = bool(
         spec.tools or any(item.value.get("tools") for item in spec.extensions or ())
     )
@@ -1709,7 +1976,7 @@ def preview_source_drops(
     from daimon.core.channel_backend import loss_names
 
     spec = source.effective_spec
-    profile = backend_selection(model.provider).profile
+    profile = backend_profile(model.provider)
     if (
         spec is None
         or source.source is None
@@ -1721,9 +1988,7 @@ def preview_source_drops(
         or model.options
     ):
         raise UnsupportedCapability(("source_context",), profile)
-    if profile == backend_selection(spec.model.provider).profile and not _host_supplies_tools(
-        source
-    ):
+    if profile == backend_profile(spec.model.provider) and not _host_supplies_tools(source):
         target = spec.model_copy(
             update={"model": model, "description": kept_description(spec, model)}
         )
@@ -1931,10 +2196,11 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     """Prepare scoped source intent; native output verification remains mandatory."""
     from daimon.core.channel_backend import AgentBackendRefused
     from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn.prepare import with_recorded
 
     revision = request.admission.backend_revision
     if (
-        request.admission.backend_revision_origin != "agent"
+        not serves_source(request.admission)
         or not request.deps.agent_backends
         or not request.deps.channel_backends
         or revision is None
@@ -1996,11 +2262,21 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
                     if setting != provisional:
                         # Changed since admission read it; the next message runs the new one.
                         raise AgentBackendRefused("revision_busy")
+        # What the conversation continued recorded; its skills shape the source captured below.
+        request = await with_recorded(request)
     timeout = remaining_s(request.deadline, now=request.now(), refuse_expired=True)
     owned = request.admission.agent.id.startswith("dm_agent_")
+    # A Daimon record on the self-hosted loop with no setting of its own (born there, or
+    # behind a channel's pin) runs its admitted version on the loop's model, its skills
+    # loading from its own pins: nothing is translated, so there is nothing to prove.
+    runs_itself = (
+        setting is None
+        and request.admission.agent.id.startswith(("sh_agent_", "dm_agent_"))
+        and revision.backend == LOOP.provider
+    )
     source = await asyncio.wait_for(
         capture_preparation_source(request, fresh=True)
-        if setting is not None or owned
+        if setting is not None or owned or runs_itself
         else capture_preparation_source(request),
         timeout=timeout,
     )
@@ -2024,10 +2300,24 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     if spec is None:
         raise UnsupportedCapability(("source_definition",), revision.profile)
     target = None
-    native = revision.profile == backend_selection(spec.model.provider).profile
-    # A Daimon record born on this profile runs there with no switch.
-    born_native = setting is None and owned and native
-    if born_native:
+    native = revision.profile == backend_profile(spec.model.provider)
+    # A Daimon record born on this profile runs there with no switch, and a channel's
+    # self-hosted pin runs a Claude agent there as the channel's admin set it.
+    born_native = setting is None and (
+        owned and native or request.admission.backend_revision_origin == "channel"
+    )
+    if runs_itself:
+        from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
+        records = SelfHostedAgents(request.deps.sessionmaker)
+        own = await records.retrieve_version(
+            request.scope,
+            records.record_ref(request.scope, request.admission.agent.id),
+            request.admission.agent.version,
+        )
+        model = ModelRef(provider=LOOP.provider, id=revision.model or own.spec.model.id)
+        target = own.spec.model_copy(update={"model": model})
+    elif born_native:
         target = preview_source_drops(
             source,
             ModelRef(provider=revision.backend, id=revision.model or spec.model.id),
@@ -2049,6 +2339,10 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             ModelRef(provider=revision.backend, id=model or spec.model.id),
             effort=revision.effort,
         )
+    if isolated_chat(request.admission):
+        if target is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        target = isolated_target(target)
     # A record runs a counterpart built from its representation, as a switched source does.
     retain_native = (
         not owned
@@ -2057,18 +2351,22 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         and not target.declared_drops
         and native
     )
-    missing = classify_source_obligations(
-        source,
-        target,
-        retained_agent=source.source.ref if retain_native else None,
-        environment=source.environment.spec
-        if retain_native and source.environment
-        else represented.environment
-        if (represented := represented_source(source, target)) is not None
-        else None,
-        resources=source.resource_requirements if retain_native else (),
-        asks_before_publishing=request.admission.asks_before_publishing,
-        target_effort=revision.effort,
+    missing = (
+        frozenset[str]()
+        if runs_itself
+        else classify_source_obligations(
+            source,
+            target,
+            retained_agent=source.source.ref if retain_native else None,
+            environment=source.environment.spec
+            if retain_native and source.environment
+            else represented.environment
+            if (represented := represented_source(source, target)) is not None
+            else None,
+            resources=source.resource_requirements if retain_native else (),
+            asks_before_publishing=request.admission.asks_before_publishing,
+            target_effort=revision.effort,
+        )
     )
     if missing:
         raise UnsupportedCapability(tuple(sorted(missing)), revision.profile)
@@ -2084,7 +2382,8 @@ async def read_preparation_counterpart(
 
     try:
         selected = await prepare_source(request)
-        request = replace(request, deadline=selected.deadline)
+        # The source is captured again below with what the conversation recorded.
+        request = replace(request, admission=selected.admission, deadline=selected.deadline)
         source, revision = selected.source, selected.admission.backend_revision
         if source is None or revision is None:
             raise AdmissionDenied(reason="backend_unsupported")
@@ -2126,10 +2425,11 @@ async def read_preparation_counterpart(
         return replace(selected, counterpart=counterpart, verified_counterpart=counterpart)
     except AdmissionDenied as error:
         # A refusal that names its own cause (e.g. GPT still being set up for this
-        # tenant) reaches the person as itself; anything else stays "unsupported".
+        # tenant, or a self-hosted model the team no longer offers) reaches the
+        # person as itself; anything else stays "unsupported".
         if error.reason != "backend_unsupported":
             raise
-        if error.cause == "channel_row_missing":
+        if error.cause in ("channel_row_missing", "model_unavailable", "provider_not_configured"):
             raise
         log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported") from error
@@ -2232,32 +2532,22 @@ def validate_counterpart_pins(
 def _matching_rows(
     rows: list[dict[str, JsonValue]],
     revision: ConfigRevision,
-    request: ProviderPreparationRequest,
+    place: RuntimePlace,
     *,
     allow_wildcard: bool,
 ) -> list[dict[str, JsonValue]]:
     """`profile` and `tenant_id` are always exact. The other scope fields are
     exact-matched first; `allow_wildcard` additionally accepts `_WILDCARD` rows
     on those fields only — the caller tries exact-only before falling back."""
-    from daimon.core.ma_identity import derive_agent_uuid
-
-    if request.admission.backend_revision_origin != "agent":
-        kind: TurnKind = "channel"
-        source_agent_id, source_agent_version = None, None
-    else:
-        agent = request.admission.agent
-        kind = "root"
-        source_agent_id = str(derive_agent_uuid(tenant_id=request.tenant_id, ma_agent_id=agent.id))
-        source_agent_version = agent.version
     return _rows_for(
         rows,
         revision,
-        tenant_id=request.scope.tenant_id,
-        account_id=request.scope.account_id,
+        tenant_id=place.tenant_id,
+        account_id=place.account_id,
         allow_wildcard=allow_wildcard,
-        kind=kind,
-        source_agent_id=source_agent_id,
-        source_agent_version=source_agent_version,
+        kind="channel" if place.source is None else "root",
+        source_agent_id=None if place.source is None else str(place.source[0]),
+        source_agent_version=None if place.source is None else place.source[1],
     )
 
 
@@ -2281,7 +2571,7 @@ def _rows_for(
     revision: ConfigRevision,
     *,
     tenant_id: str,
-    account_id: str,
+    account_id: str | None,
     allow_wildcard: bool,
     kind: TurnKind,
     source_agent_id: str | None,
@@ -2365,9 +2655,66 @@ def _configured_rows() -> list[dict[str, JsonValue]]:
         raise AdmissionDenied(reason="backend_unsupported") from None
 
 
+@dataclass(frozen=True)
+class RuntimePlace:
+    """Who a runtime row is selected for, beside the channel its revision names."""
+
+    tenant_id: str
+    account_id: str | None
+    """The caller's; None for a person no row names by account."""
+    source: tuple[UUID, int] | None
+    """The agent's id (`derive_agent_uuid`) and version where its own choice selected the
+    backend (`Admission.backend_revision_origin` "agent"); None on a channel's pin."""
+
+    @classmethod
+    def of(cls, request: ProviderPreparationRequest) -> RuntimePlace:
+        admission = request.admission
+        own = admission.backend_revision_origin == "agent"
+        return cls(
+            request.scope.tenant_id,
+            request.scope.account_id,
+            _source(request.tenant_id, admission.agent) if own else None,
+        )
+
+    @classmethod
+    def agent_own(cls, tenant_id: UUID, agent: BetaManagedAgentsAgent) -> RuntimePlace:
+        """A person's conversation on the agent's own choice of backend."""
+        return cls(str(tenant_id), None, _source(tenant_id, agent))
+
+
+def _source(tenant_id: UUID, agent: BetaManagedAgentsAgent) -> tuple[UUID, int]:
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    return derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id), agent.version
+
+
 def select_runtime_manifest[Plan: CounterpartPlan](
     request: ProviderPreparationRequest, plan_type: type[Plan]
 ) -> Plan:
+    """The turn's plan: its `runtime_row`, as `plan_type`."""
+    from daimon.core.turn.runtime_defaults import default_rows
+
+    revision = request.admission.backend_revision
+    if revision is None:
+        raise AdmissionDenied(reason="backend_unsupported")
+    row = runtime_row(
+        revision,
+        RuntimePlace.of(request),
+        lambda: default_rows(request.scope.tenant_id, request),
+    )
+    try:
+        return plan_type.model_validate(row)
+    except ValidationError:
+        raise AdmissionDenied(reason="backend_unsupported") from None
+
+
+def runtime_row(
+    revision: ConfigRevision,
+    place: RuntimePlace,
+    defaults: Callable[[], list[dict[str, JsonValue]]],
+    *,
+    key_checked: bool = True,
+) -> dict[str, JsonValue]:
     """Select exactly one installed scope/configuration grant before credential discovery.
 
     A deployment-wide default is one row with `_WILDCARD` ("*") on `platform`,
@@ -2380,25 +2727,22 @@ def select_runtime_manifest[Plan: CounterpartPlan](
     or refuse" rule refuses them as ambiguous.
     The resolved plan always carries the request's real platform/channel_id/
     account_id — a wildcard row is a template, never a literal "*" identity.
+    `defaults` are the deployment's code-default rows (`runtime_defaults`). `key_checked`
+    False skips the deployment key check, for a caller outside the turn's process.
     """
-
     from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
-    from daimon.core.turn.runtime_defaults import default_rows
 
-    revision = request.admission.backend_revision
-    if revision is None:
-        raise AdmissionDenied(reason="backend_unsupported")
     try:
         rows = _configured_rows()
-        selected = _matching_rows(rows, revision, request, allow_wildcard=False)
+        selected = _matching_rows(rows, revision, place, allow_wildcard=False)
         if not selected:
-            selected = _most_specific(_matching_rows(rows, revision, request, allow_wildcard=True))
-        if not selected and not _operator_configured(rows, request.scope.tenant_id, revision):
+            selected = _most_specific(_matching_rows(rows, revision, place, allow_wildcard=True))
+        if not selected and not _operator_configured(rows, place.tenant_id, revision):
             # The operator configured nothing for this tenant's profile: the
             # deployment's code defaults serve it. Where the operator configured
             # the profile, its rows alone decide, so a narrower scope never widens.
             provider = get_profile(revision.profile).provider
-            if provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
+            if key_checked and provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
                 # The operator's step, named only in the log: set DEFAULT_KEY_ENV[provider].
                 log.warning(
                     "provider_runtime.not_configured",
@@ -2410,11 +2754,10 @@ def select_runtime_manifest[Plan: CounterpartPlan](
                     cause="provider_not_configured",
                     provider=provider,
                 )
-            defaults = default_rows(request.scope.tenant_id, request)
             selected = _most_specific(
-                _matching_rows(defaults, revision, request, allow_wildcard=True)
+                _matching_rows(defaults(), revision, place, allow_wildcard=True)
             )
-            if not selected and request.admission.backend_revision_origin != "agent":
+            if not selected and place.source is None:
                 # A channel pin the code defaults can't serve: name the fix.
                 raise AdmissionDenied(
                     reason="backend_unsupported", cause="channel_row_missing", provider=provider
@@ -2425,13 +2768,48 @@ def select_runtime_manifest[Plan: CounterpartPlan](
         for field, actual in (
             ("platform", revision.channel.platform),
             ("channel_id", revision.channel.channel_id),
-            ("account_id", request.scope.account_id),
+            ("account_id", place.account_id),
         ):
             if resolved.get(field) == _WILDCARD:
                 resolved[field] = actual
-        return plan_type.model_validate(resolved)
+        return resolved
     except (OSError, ValidationError):
         raise AdmissionDenied(reason="backend_unsupported") from None
+
+
+def template_reaches_loader(
+    revision: ConfigRevision,
+    place: RuntimePlace,
+    openai_project: str | None,
+    *,
+    key_checked: bool = True,
+) -> bool:
+    """Whether a conversation on `revision` for `place` can call the skill loader off Claude:
+    its backend serves one (`HostedBackend.reaches_loader`) and its row is the agent's own
+    template, which mounts Daimon's tools under the turn's credential. A row an operator
+    pinned to the agent attaches the exact skills its own native agent holds
+    (`SourceCapabilities.skills`), so none can be left off. A channel's pin or own
+    deployment runs the row's fixed agent, with no Daimon tools under a caller's
+    credential (`load_gemini_deployment`, `OpenAIDeployment`). A row its plan type refuses
+    refuses the turn itself (`select_runtime_manifest`). The code defaults are read as a
+    capture reads them (`capture_template_rows`), before the tenant's OpenAI environment is
+    known, so a capture, its turn and a skill add decide alike."""
+    from daimon.core.turn.runtime_defaults import capture_template_rows
+    from daimon.core.turn.runtimes import hosted_backend
+
+    backend = hosted_backend(revision.profile)
+    if place.source is None or backend is None or not backend.reaches_loader:
+        return False
+    try:
+        row = runtime_row(
+            revision,
+            place,
+            lambda: capture_template_rows(place.tenant_id, openai_project=openai_project),
+            key_checked=key_checked,
+        )
+    except AdmissionDenied:
+        return False
+    return row.get("root_materialization") is True and row.get("template_capabilities") == "mcp"
 
 
 def manifest_has_row(request: ProviderPreparationRequest) -> bool:
@@ -2580,6 +2958,7 @@ async def materialize_root_counterpart(
     body = json.dumps([request.scope.tenant_id, request.scope.account_id, plan.project, catalog_id])
     key = int.from_bytes(hashlib.sha256(body.encode()).digest()[:8], signed=True)
     async with request.deps.sessionmaker() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
         try:
             return await resources.entry(catalog_id)

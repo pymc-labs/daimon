@@ -37,7 +37,9 @@ from daimon.core.confirmation import (
 from daimon.core.features.service import FeatureActor, change_feature
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.host_calls import ConfirmedCallRunner, confirmed_call_prefix, run_confirmed_calls
+from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.outbound.reach import ReachPlan, ReachTally, turn_tally_key
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import agent_tool_rules
@@ -794,7 +796,7 @@ async def test_an_approved_card_does_not_run_after_the_operator_denied_the_tool(
     runtime = SimpleNamespace(session_factory=rig.sessions, settings=settings)
     rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
     identity = await _credential(rig, card_id)
-    refusal = "an admin does not allow daimon-mcp/delete_allowance"
+    refusal = 'an admin does not allow "Remove a spending allowance"'
 
     with pytest.raises(ToolError, match=refusal):
         await _call(rig, identity, "delete_allowance", _ARGS)
@@ -987,8 +989,9 @@ async def test_run_confirmed_calls_says_not_run_when_the_call_never_reaches_the_
     assert await _token_revoked(rig, jtis[0]), "the unused credential is revoked"
 
 
-async def test_a_confirmed_call_carries_its_turns_seal_and_slack_context(rig: Rig) -> None:
-    """The one-shot credential is as sealed and Slack-bound as the wake turn running it."""
+async def test_a_confirmed_call_carries_its_turns_flags(rig: Rig) -> None:
+    """The one-shot credential is as sealed and Slack-bound as the wake turn running it,
+    with its built-ins and workflow step."""
     await _approved(rig)
     seen: list[dict[str, Any]] = []
     slack = uuid.uuid4()
@@ -999,13 +1002,23 @@ async def test_a_confirmed_call_carries_its_turns_seal_and_slack_context(rig: Ri
         )
         raise ConnectionError("captured only")
 
-    flags = ExecutionFlags(slack_turn_context_id=slack, seal_ids=frozenset({"seal-1"}))
-    with execution_origin(await _origin_id(rig), flags):
-        await run_confirmed_calls(_runner(rig, call_tool=capture))
+    flags = ExecutionFlags(
+        slack_turn_context_id=slack, seal_ids=frozenset({"seal-1"}), host_builtins=True
+    )
+    step = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
+    token = current_intake_execution.set(step)
+    try:
+        with execution_origin(await _origin_id(rig), flags):
+            await run_confirmed_calls(_runner(rig, call_tool=capture))
+    finally:
+        current_intake_execution.reset(token)
 
     [claims] = seen
     assert claims.get(SEAL_CLAIM) == ["seal-1"], f"the turn's seal travels: {claims}"
     assert claims.get("slack_turn_context_id") == str(slack), f"and its Slack context: {claims}"
+    assert claims.get(HOST_BUILTINS_CLAIM) is True, f"and its built-ins: {claims}"
+    assert claims.get("workflow_run_id") == str(step.run_id), f"and its step: {claims}"
+    assert claims.get("execution_id") == str(step.execution_id), claims
 
 
 async def test_run_confirmed_calls_fails_closed_outside_a_live_turn(rig: Rig) -> None:

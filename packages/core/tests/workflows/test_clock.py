@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -117,6 +118,66 @@ def test_a_dense_cron_with_a_sparse_week_does_not_walk_every_slot() -> None:
     )
     assert slots[0] == datetime(2026, 7, 20, tzinfo=UTC), "the first minute of the anchor week"
     assert slots[1] == slots[0] + timedelta(minutes=1), "then every minute of that week"
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [
+        ("2026-07-20T03:59:59.500000+00:00", "2026-07-20T04:00:00+00:00"),
+        ("2026-07-20T04:00:00+00:00", "2026-08-03T04:00:00+00:00"),
+        ("2026-07-20T04:00:00.500000+00:00", "2026-08-03T04:00:00+00:00"),
+    ],
+)
+def test_every_other_week_preserves_the_local_monday_midnight(after: str, expected: str) -> None:
+    assert _slots(
+        1,
+        datetime.fromisoformat(after),
+        cron="0 0 * * 1",
+        timezone="America/New_York",
+        every_weeks=2,
+        anchor="2026-07-20",
+    ) == [datetime.fromisoformat(expected)]
+
+
+@pytest.mark.parametrize(
+    ("zone", "cron", "before", "expected"),
+    [
+        (
+            "America/New_York",
+            "30 2 * * *",
+            "2026-03-08T06:59:59.500000Z",
+            ["2026-03-08T07:00:00Z", "2026-03-09T06:30:00Z"],
+        ),
+        (
+            "Europe/Berlin",
+            "30 2 * * *",
+            "2026-03-29T00:59:59.500000Z",
+            ["2026-03-29T01:00:00Z", "2026-03-30T00:30:00Z"],
+        ),
+        (
+            "America/New_York",
+            "30 1 * * *",
+            "2026-11-01T05:29:59.500000Z",
+            ["2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z", "2026-11-02T06:30:00Z"],
+        ),
+        (
+            "Europe/Berlin",
+            "30 2 * * *",
+            "2026-10-25T00:29:59.500000Z",
+            ["2026-10-25T00:30:00Z", "2026-10-25T01:30:00Z", "2026-10-26T01:30:00Z"],
+        ),
+    ],
+    ids=["new-york-spring", "berlin-spring", "new-york-fall", "berlin-fall"],
+)
+def test_cron_preserves_slots_at_daylight_saving_boundaries(
+    zone: str, cron: str, before: str, expected: list[str]
+) -> None:
+    slots = [datetime.fromisoformat(stamp) for stamp in expected]
+    assert _slots(len(slots), datetime.fromisoformat(before), timezone=zone, cron=cron) == slots
+    for previous, upcoming in pairwise(slots):
+        assert _slots(1, previous + timedelta(milliseconds=500), timezone=zone, cron=cron) == [
+            upcoming
+        ]
 
 
 def test_a_one_time_schedule_has_one_slot_and_none_after_it() -> None:

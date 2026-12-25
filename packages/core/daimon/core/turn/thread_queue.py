@@ -7,6 +7,8 @@ process slots, durable dedupe and turn execution remain with their callers.
 from collections.abc import Awaitable, Callable, Hashable
 from time import monotonic
 
+from daimon.core.turn import steering
+
 QUEUE_NOTICE_AFTER_S = 3.0 * 60.0
 QUEUE_NOTICE = "Still working on the previous message — yours runs next."
 
@@ -24,11 +26,13 @@ class HeldThreads[Key: Hashable](set[Key]):
         self._started: dict[Key, float] = {}
         self._notified: set[Key] = set()
         self._generations: dict[Key, object] = {}
+        self._replies: dict[Key, steering.Reply] = {}
 
     def start_turn(self, key: Key) -> None:
         self._started[key] = self._clock()
         self._generations[key] = object()
         self._notified.discard(key)
+        self._replies[key] = steering.begin()
 
     def add(self, element: Key) -> None:
         if element not in self:
@@ -40,6 +44,22 @@ class HeldThreads[Key: Hashable](set[Key]):
         self._started.pop(element, None)
         self._generations.pop(element, None)
         self._notified.discard(element)
+        self._replies.pop(element, None)
+
+    async def offer(
+        self,
+        key: Key,
+        person: str,
+        text: str,
+        message_key: str,
+        load: steering.Load | None = None,
+    ) -> bool:
+        """Steer a queued message, and the files `load` reads, into the thread's running
+        reply (`steering`).
+
+        Call it right after queueing, with no await between; True shows it was taken.
+        """
+        return await steering.offer(self._replies.get(key), person, text, message_key, load)
 
     def generation(self, key: Key) -> object | None:
         return self._generations.get(key)
@@ -114,19 +134,36 @@ class ThreadQueue[Key: Hashable, Message]:
         compose: Callable[[list[Message]], list[Turn]],
         run: Callable[[Turn], Awaitable[None]],
         initial: list[Turn] | None = None,
+        steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]]
+        | None = None,
     ) -> None:
         """Finish each popped batch before inspecting arrivals during its turns.
 
         The run callback owns the platform's error boundary and turn tail. An
         escaping error or cancellation leaves only later batches in pending.
+        `steered` names each message's key, and finishes those a reply took.
         """
-        turns = initial if initial is not None else compose(self.pending.pop(key, []))
+        turns = initial if initial is not None else compose(await self._pop(key, steered))
         while turns:
             for turn in turns:
                 # Each author batch starts a new turn while ownership stays held.
                 self._start_turn(key)
                 await run(turn)
-            turns = compose(self.pending.pop(key, []))
+            turns = compose(await self._pop(key, steered))
+
+    async def _pop(
+        self,
+        key: Key,
+        steered: tuple[Callable[[Message], str], Callable[[list[Message]], Awaitable[None]]] | None,
+    ) -> list[Message]:
+        queued = self.pending.pop(key, [])
+        if steered is None:
+            return queued
+        key_of, finish = steered
+        taken = {id(message) for message in queued if await steering.took(key_of(message))}
+        if taken:
+            await finish([message for message in queued if id(message) in taken])
+        return [message for message in queued if id(message) not in taken]
 
 
 def claim_dispatch[Key: Hashable, DispatchKey: Hashable, Request](

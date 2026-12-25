@@ -8,6 +8,7 @@ If the model calls it anyway, the host answers once and the turn continues.
 from __future__ import annotations
 
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.stopped_clock import stopped_clock
 from mux.drivers.gemini.transport import NO_TOOLS_FUNCTION
 from structlog.testing import capture_logs
 
@@ -87,17 +88,13 @@ async def test_a_later_replay_never_shows_or_reanswers_the_sentinel(
 async def test_a_sentinel_answered_from_history_follows_the_continuation_at_once(
     native_host: NativeHost,
 ) -> None:
-    import asyncio
-    import time
-
     # The pause is only in history (the asking interaction's stream stays silent):
     # the replay answers it and the stream must move to the continuation, not wait
     # out the 120 s read timeout on the old interaction.
     native_host.wire.status = "requires_action"
     native_host.wire.function_name = NO_TOOLS_FUNCTION
     native_host.wire.silent_stream = True
-    started = time.monotonic()
-    outcome = await asyncio.wait_for(run(native_host), timeout=60)
+    with stopped_clock() as clock:
+        outcome = await clock.finish(run(native_host))
     assert outcome.state.termination == TerminationReason.COMPLETED
-    assert time.monotonic() - started < 20
     assert len(native_host.wire.results) == 1

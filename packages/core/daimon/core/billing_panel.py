@@ -35,6 +35,7 @@ from daimon.core.stores.usage_events import (
     cost_for_tenant_since,
     cost_for_user_in_tenant_since,
     costs_by_user_in_tenant_since,
+    estimated_in_tenant_since,
     turn_count_for_tenant_since,
     turn_count_for_user_in_tenant_since,
     turns_by_user_in_tenant_since,
@@ -83,6 +84,8 @@ class MemberRow:
     cost_usd: float
     turn_count: int
     is_caller: bool
+    estimated: bool = False
+    """Whether `cost_usd` holds an estimate: a request priced before its usage was read."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,6 +112,10 @@ class BillingPanelState:
     channel_budget: ChannelBudgetStatus | None = None
     # Every channel budget, by share of its limit spent (admin view only); empty for a member
     channel_budgets: tuple[ChannelBudgetStatus, ...] = ()
+    # Whether `caller_spend`, or `guild_spend`, holds an estimate: a request priced before its
+    # usage was read.
+    caller_estimated: bool = False
+    guild_estimated: bool = False
 
 
 async def _has_redeemable_promo_code_or_false(
@@ -129,6 +136,19 @@ async def _has_redeemable_promo_code_or_false(
         return False
 
 
+async def member_spend(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform_user_id: str, since: datetime
+) -> tuple[float, bool]:
+    """One person's spend since `since`, and whether it holds an estimate."""
+    spend = await cost_for_user_in_tenant_since(
+        session, tenant_id=tenant_id, platform_user_id=platform_user_id, since=since
+    )
+    estimated = await estimated_in_tenant_since(
+        session, tenant_id=tenant_id, platform_user_ids=[platform_user_id], since=since
+    )
+    return spend, estimated
+
+
 async def load_billing_snapshot(
     session: AsyncSession,
     *,
@@ -146,12 +166,14 @@ async def load_billing_snapshot(
     With ``platform`` and ``channel_id``, the state carries that channel's budget.
     An admin also gets every channel budget, most used first.
     """
+    caller_spend, caller_estimated = await member_spend(
+        session, tenant_id=tenant_id, platform_user_id=platform_user_id, since=since
+    )
     state = BillingPanelState(
         is_admin=False,
         caller_user_id=platform_user_id,
-        caller_spend=await cost_for_user_in_tenant_since(
-            session, platform_user_id=platform_user_id, tenant_id=tenant_id, since=since
-        ),
+        caller_spend=caller_spend,
+        caller_estimated=caller_estimated,
         caller_turns=await turn_count_for_user_in_tenant_since(
             session, platform_user_id=platform_user_id, tenant_id=tenant_id, since=since
         ),
@@ -180,7 +202,10 @@ async def load_billing_snapshot(
                 session, now=now, channel_codes_only=True
             ),
         )
-    costs = await costs_by_user_in_tenant_since(session, tenant_id=tenant_id, since=since)
+    estimated: set[str | None] = set()
+    costs = await costs_by_user_in_tenant_since(
+        session, tenant_id=tenant_id, since=since, estimated=estimated
+    )
     turns = await turns_by_user_in_tenant_since(session, tenant_id=tenant_id, since=since)
     user_ids = set(costs) | set(turns)
     rows = sorted(
@@ -191,6 +216,7 @@ async def load_billing_snapshot(
                 cost_usd=costs.get(user_id, 0.0),
                 turn_count=turns.get(user_id, 0),
                 is_caller=user_id == platform_user_id,
+                estimated=user_id in estimated,
             )
             for user_id in user_ids
         ),
@@ -210,6 +236,7 @@ async def load_billing_snapshot(
         state,
         is_admin=True,
         guild_spend=await cost_for_tenant_since(session, tenant_id=tenant_id, since=since),
+        guild_estimated=await estimated_in_tenant_since(session, tenant_id=tenant_id, since=since),
         guild_turns=await turn_count_for_tenant_since(session, tenant_id=tenant_id, since=since),
         guild_distinct_members=len(user_ids),
         member_rows=tuple(
@@ -238,13 +265,15 @@ async def stored_name_labels(
     return {user_id: label for user_id, name in known.items() if (label := name.label)}
 
 
-def fmt_usd(value: float | Decimal) -> str:
+def fmt_usd(value: float | Decimal, *, estimated: bool = False) -> str:
     """`$1,234.50`; a negative amount reads `-$12.00`, and one under half a cent `<$0.01`,
-    never `$0.00` (as the web app's `usd`)."""
+    never `$0.00` (as the web app's `usd`). An `estimated` amount ends in " (estimate)"."""
     if 0 < value < Decimal("0.005"):
-        return "<$0.01"
-    value = Decimal(str(value)).quantize(Decimal("0.01"), ROUND_HALF_UP)
-    return f"-${-value:,.2f}" if value < 0 else f"${value:,.2f}"
+        text = "<$0.01"
+    else:
+        value = Decimal(str(value)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        text = f"-${-value:,.2f}" if value < 0 else f"${value:,.2f}"
+    return text + " (estimate)" if estimated else text
 
 
 def redeemed_text(
@@ -388,7 +417,9 @@ def month_label(since: datetime) -> str:
     return since.strftime("%B %Y")
 
 
-def admin_summary(since: datetime, *, spend: float, people: int) -> tuple[str, str]:
+def admin_summary(
+    since: datetime, *, spend: float, people: int, estimated: bool = False
+) -> tuple[str, str]:
     """The admin view's two subtitle lines: `October 2026`, `$48.17 spent by 9 people`.
 
     With nothing spent the second line is `Nothing used yet`.
@@ -396,30 +427,41 @@ def admin_summary(since: datetime, *, spend: float, people: int) -> tuple[str, s
     if people == 0:
         return month_label(since), "Nothing used yet"
     who = "1 person" if people == 1 else f"{people} people"
-    return month_label(since), f"{fmt_usd(spend)} spent by {who}"
+    return month_label(since), f"{fmt_usd(spend, estimated=estimated)} spent by {who}"
 
 
 def spend_over_cap(spend: float, cap: Decimal | None) -> bool:
     return cap is not None and spend > float(cap)
 
 
-def caller_line(spend: float, cap: Decimal | None, turns: int) -> str:
+def caller_line(spend: float, cap: Decimal | None, turns: int, *, estimated: bool = False) -> str:
     """The member's own use: `$11.50 of your $25.00 this month`, `$11.50 used this month`."""
     if not spend and not turns:
         return NOTHING_USED
+    amount = fmt_usd(spend, estimated=estimated)
     if cap is None:
-        return f"{fmt_usd(spend)} used this month"
-    return f"{fmt_usd(spend)} of your {fmt_usd(cap)} this month"
+        return f"{amount} used this month"
+    return f"{amount} of your {fmt_usd(cap)} this month"
 
 
-def lookup_line(spend: float, turns: int) -> str:
+def lookup_line(spend: float, turns: int, *, estimated: bool = False) -> str:
     """One person's use in the admin member lookup: `$14.02 this month`."""
-    return NOTHING_USED if not spend and not turns else f"{fmt_usd(spend)} this month"
+    if not spend and not turns:
+        return NOTHING_USED
+    return f"{fmt_usd(spend, estimated=estimated)} this month"
 
 
-def spender_line(rank: int, name: str, *, cost: float, is_caller: bool, you: str = " (you)") -> str:
+def spender_line(
+    rank: int,
+    name: str,
+    *,
+    cost: float,
+    is_caller: bool,
+    you: str = " (you)",
+    estimated: bool = False,
+) -> str:
     """`1. Maya Chen  $14.02`; ``name`` is already in the platform's safe form."""
-    return f"{rank}. {name}{you if is_caller else ''}  {fmt_usd(cost)}"
+    return f"{rank}. {name}{you if is_caller else ''}  {fmt_usd(cost, estimated=estimated)}"
 
 
 def more_spenders(row_count: int, over_cap_count: int) -> int:
@@ -449,14 +491,24 @@ def billing_screen(
     """The billing panel: a member's own use, the credit, the channel's budget, and for
     an admin the top spenders and channel budgets. Pure."""
     subtitle = (
-        admin_summary(since, spend=state.guild_spend, people=state.guild_distinct_members)
+        admin_summary(
+            since,
+            spend=state.guild_spend,
+            people=state.guild_distinct_members,
+            estimated=state.guild_estimated,
+        )
         if state.is_admin
         else (month_label(since),)
     )
     sections: list[ui.Section] = []
     if not state.is_admin:
         over = spend_over_cap(state.caller_spend, state.caller_cap) and not marks.accent
-        own = caller_line(state.caller_spend, state.caller_cap, state.caller_turns)
+        own = caller_line(
+            state.caller_spend,
+            state.caller_cap,
+            state.caller_turns,
+            estimated=state.caller_estimated,
+        )
         flag = OVER_CAP if over else None
         sections.append(dataclasses.replace(ui.titled(YOU, own), flag=flag))
     figure, words = credit_headline(state.guild_balance_usd)
@@ -471,7 +523,12 @@ def billing_screen(
     if state.is_admin:
         rows = [
             spender_line(
-                rank, marks.person(row), cost=row.cost_usd, is_caller=row.is_caller, you=marks.you
+                rank,
+                marks.person(row),
+                cost=row.cost_usd,
+                is_caller=row.is_caller,
+                you=marks.you,
+                estimated=row.estimated,
             )
             for rank, row in enumerate(state.member_rows[:TOP_SPENDERS_SHOWN], start=1)
         ] or [NOTHING_USED]

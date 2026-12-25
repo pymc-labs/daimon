@@ -1,6 +1,6 @@
 """Integration tests for notebook_host.lifecycle.validate_notebook.
 
-These spawn a REAL `marimo export` subprocess (via `uv run --with marimo`), so
+These spawn a REAL `marimo export` subprocess from the installed environment, so
 they are opt-in — set ``DAIMON_NOTEBOOK_VALIDATION_IT=1`` to run them. They stay
 out of the default suite to keep CI fast and avoid a heavy subprocess on the
 constrained GH runner. The handler-level behaviour is covered by the stub-
@@ -11,7 +11,7 @@ flags a cell collision and that the output parser catches it.
 from __future__ import annotations
 
 import os
-import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,12 +19,12 @@ from notebook_host.jail import get_slug_paths
 from notebook_host.lifecycle import validate_notebook
 
 pytestmark = pytest.mark.skipif(
-    os.environ.get("DAIMON_NOTEBOOK_VALIDATION_IT") != "1" or shutil.which("uv") is None,
-    reason="set DAIMON_NOTEBOOK_VALIDATION_IT=1 (and have uv on PATH) to run validation IT",
+    os.environ.get("DAIMON_NOTEBOOK_VALIDATION_IT") != "1"
+    or not (Path(sys.executable).parent / "marimo").is_file(),
+    reason="set DAIMON_NOTEBOOK_VALIDATION_IT=1 with marimo installed beside Python",
 )
 
-# marimo-only notebooks (no pandas/numpy) so the isolated `uv run --with marimo`
-# env is enough — we're testing the dataflow check, not library availability.
+# These notebooks test the dataflow check rather than library availability.
 _CLEAN = """
 import marimo
 
@@ -63,6 +63,27 @@ def test_validate_notebook_passes_clean_notebook(tmp_path: Path) -> None:
     paths.notebook.write_text(_CLEAN)
     result = validate_notebook("clean", paths, timeout_s=120.0)
     assert result.ok, f"a clean notebook should validate; got errors: {result.errors}"
+
+
+def test_validate_notebook_completes_baked_data_stack(tmp_path: Path) -> None:
+    paths = get_slug_paths(tmp_path, "data_stack")
+    paths.notebook.parent.mkdir(parents=True, exist_ok=True)
+    paths.notebook.write_text(
+        "import marimo\n"
+        "app = marimo.App()\n"
+        "@app.cell\n"
+        "def _():\n"
+        "    import pandas as pd\n"
+        "    import pymc as pm\n"
+        "    assert pd.DataFrame({'a': [1]}).shape == (1, 1)\n"
+        "    assert pm.__version__\n"
+        "    return ()\n",
+        encoding="utf-8",
+    )
+    result = validate_notebook("data_stack", paths, timeout_s=120.0)
+    assert result.ok and not result.timed_out, (
+        f"the baked pandas and pymc cell must finish: {result.errors}"
+    )
 
 
 def test_validate_notebook_flags_loop_variable_collision(tmp_path: Path) -> None:

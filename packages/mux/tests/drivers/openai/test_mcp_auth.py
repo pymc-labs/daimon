@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from copy import deepcopy
+from pathlib import Path
 from typing import cast
 
 import httpx
@@ -134,10 +135,14 @@ class Wire:
                 tools[0].update(
                     mode="live", context_size="medium", allowed_domains=None, location=None
                 )
-                tools[-1].update(
-                    credential_id=None, request_metadata={}, connection_origin="service"
-                )
-                tools[-1]["transport"] = {**object_json(tools[-1]["transport"]), "headers": {}}
+                for tool in tools:
+                    if tool["type"] == "mcp":
+                        tool.setdefault("allowed_tools", None)
+                        tool.setdefault("required", False)
+                        tool.update(
+                            credential_id=None, request_metadata={}, connection_origin="service"
+                        )
+                        tool["transport"] = {**object_json(tool["transport"]), "headers": {}}
                 self.agent["tools"] = list(tools)
             return httpx.Response(200, json=self.agent)
         if request.url.path == "/v1/agents/a":
@@ -1056,6 +1061,8 @@ def _shared(names: tuple[str, ...] = ("drive", "notion")) -> tuple[MCPConnection
 
 async def test_shared_credential_servers_bind_one_vault_credential_per_destination() -> None:
     wire = Wire()
+    fixture = Path(__file__).with_name("fixtures") / "saved-agent-mcp-tool.json"
+    observed = object_json(json.loads(fixture.read_text())["tool"])
     resolved: list[str] = []
     puts: list[Object] = []
 
@@ -1074,9 +1081,16 @@ async def test_shared_credential_servers_bind_one_vault_credential_per_destinati
             }
             puts.append(raw)
             return httpx.Response(200, json=raw)
-        return wire.handle(request)
+        response = wire.handle(request)
+        if request.method == "POST" and request.url.path == "/v1/agents":
+            tools = objects(wire.agent["tools"])
+            receiver = next(tool for tool in tools if tool.get("server_label") == "receiver")
+            receiver.update(observed)
+            wire.agent["tools"] = list(tools)
+            return httpx.Response(200, json=wire.agent)
+        return response
 
-    connections = _shared()
+    connections = _shared(("drive", "receiver"))
     async with build_async_openai(
         transport=httpx.MockTransport(handle),
         api_key="offline-placeholder",
@@ -1102,7 +1116,7 @@ async def test_shared_credential_servers_bind_one_vault_credential_per_destinati
     intent = json.loads(str(object_json(wire.agent["metadata"])[KEY]))
     assert intent["servers"][1:] == [
         ["drive", "/connectors/drive"],
-        ["notion", "/connectors/notion"],
+        ["receiver", "/connectors/receiver"],
     ]
     assert resolved == [c.url for c in connections], "each destination is authorized"
     assert [object_json(p["auth"])["mcp_server_url"] for p in puts] == resolved, "one per URL"
@@ -1131,7 +1145,7 @@ def test_shared_credential_requires_one_ref_under_the_first_url(
     assert refused.value.missing == (missing,), "mixed refs or foreign URLs refuse"
 
 
-@pytest.mark.parametrize("edit", ["url", "policy", "digest"])
+@pytest.mark.parametrize("edit", ["url", "policy", "lifted", "digest"])
 def test_shared_credential_decode_refuses_a_changed_destination(edit: str) -> None:
     context = _offline_context()
     raw: Object = {
@@ -1145,6 +1159,9 @@ def test_shared_credential_decode_refuses_a_changed_destination(edit: str) -> No
         tools[-1]["transport"] = {"type": "http", "server_url": URL + "/connectors/other"}
     elif edit == "policy":
         tools[-1]["allowed_tools"] = ["delete_everything"]
+    elif edit == "lifted":
+        listed = next(t for t in tools if t.get("allowed_tools"))
+        listed["allowed_tools"] = None
     else:
         intent = json.loads(str(metadata[KEY]))
         metadata[KEY] = json.dumps({**intent, "digest": "0" * 32})

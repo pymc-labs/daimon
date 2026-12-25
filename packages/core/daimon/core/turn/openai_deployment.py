@@ -21,7 +21,7 @@ import structlog
 from daimon.core.channel_backend import load_backend_agent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.infrastructure_cost import known_infrastructure_usd
-from daimon.core.mcp_auth import resolve_agent_mcp_credential
+from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, resolve_agent_mcp_credential
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_key_gate import ProviderKey
@@ -232,11 +232,6 @@ class OpenAIDeployment(BaseModel):
             or (expected is not None and environment.spec != expected)
         ):
             raise AdmissionDenied(reason="backend_unsupported")
-
-
-#: Registry label of a per-turn credential minted for an OpenAI agent-template turn
-#: (readability only; what the server refuses follows the row's `provider_turn` surface).
-OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
 
 
 def template_mcp_matches(request: ProviderPreparationRequest, target: AgentSpec) -> bool:
@@ -625,6 +620,7 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
         else template_mcp.resolve
         if mcp_template
         else None,
+        origin_bound_mcp=mcp_template and deployment.source_capabilities is None,
         # Revokes whatever the turn minted; nothing when it ran on the pinned file.
         end_of_turn=None if shared else template_mcp.finalize,
         controls=SessionControls(
@@ -768,8 +764,8 @@ BACKEND = replace(
     HOST,
     runtime=build_openai_runtime,
     authorizations=partial(authorized_deployments, profile=PROFILE),
-    tariffs=partial(provider_prices, PROFILE),
     prepare_runtime=prepare_tenant_environment,
     shares_agent_threads=True,
     completions=_side_call_completions,
+    reaches_loader=True,
 )

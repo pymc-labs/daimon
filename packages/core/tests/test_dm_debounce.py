@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from time import monotonic
 
 import pytest
 from daimon.core import dm_debounce
@@ -12,6 +11,7 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
+from daimon.testing.stopped_clock import StoppedClock, stopped_clock
 
 
 def test_the_setting_defaults_to_three_seconds_with_presets() -> None:
@@ -70,71 +70,67 @@ class _Turns:
             await self._during(group)
 
 
-async def _later(delay: float, action) -> None:
-    await asyncio.sleep(delay)
-    await action()
+def _stopped():
+    """The wait is read off the module's `monotonic` and waited out on the loop."""
+    return stopped_clock("daimon.core.dm_debounce.monotonic")
 
 
 async def test_a_burst_is_answered_after_a_quiet_gap_in_one_turn() -> None:
-    burst = DmBurst("one", str)
     turns = _Turns()
-
-    async def second() -> None:
+    with _stopped() as clock:
+        burst = DmBurst("one", str)
+        answering = asyncio.create_task(burst.answer(0.3, turns.react, turns.answer))
+        await clock.advance(0.15)
         burst.add("two")
         await burst.mark("two", turns.react)
-
-    started = monotonic()
-    later = asyncio.create_task(_later(0.15, second))
-    await burst.answer(0.3, turns.react, turns.answer)
-    await later
-    assert turns.groups == [["one", "two"]], "one turn answers both"
+        await clock.advance(0.2)
+        assert turns.groups == [], "the gap restarts at the second message"
+        await clock.advance(0.11)
+        assert turns.groups == [["one", "two"]], "one turn answers both"
+        await clock.finish(answering)
     assert turns.marks == [("one", True), ("two", True), ("one", False), ("two", False)], (
         "each message is marked while it waits and unmarked when its turn ends"
     )
-    assert 0.4 <= monotonic() - started < 1.0, "the gap restarts at the second message"
     assert burst.closed and not burst.unanswered
 
 
-async def _first_turn_at(burst: DmBurst[str], started: float) -> float:
-    """When the first turn starts, while someone keeps typing every 0.05 s."""
+async def _first_turn_at(clock: StoppedClock, burst: DmBurst[str]) -> float:
+    """How long until the first turn starts, while someone keeps typing every 0.25 s."""
+    started = clock.now()
     first: list[float] = []
 
     async def during(group: list[str]) -> None:
-        first.append(monotonic() - started)
+        # The clock starts at the machine's uptime, so a difference is not exact.
+        first.append(round(clock.now() - started, 6))
         burst.stop()  # the rest is answered at once
 
-    async def keep_typing() -> None:
-        for number in range(1, 40):
-            burst.add(str(number))
-            await asyncio.sleep(0.05)
-
-    typing = asyncio.create_task(keep_typing())
-    await burst.answer(0.3, _Turns().react, _Turns(during).answer)
-    typing.cancel()
+    answering = asyncio.create_task(burst.answer(0.3, _Turns().react, _Turns(during).answer))
+    for number in range(1, 60):
+        if first:
+            break
+        burst.add(str(number))
+        await clock.advance(0.25)
+    await clock.finish(answering)
     return first[0]
 
 
-async def test_a_steady_stream_is_cut_off_at_the_cap(monkeypatch) -> None:
-    monkeypatch.setattr(dm_debounce, "MAX_WAIT_S", 0.5)
-    started = monotonic()
-    assert 0.45 <= await _first_turn_at(DmBurst("0", str), started) < 0.9, (
+async def test_a_steady_stream_is_cut_off_at_the_cap() -> None:
+    with _stopped() as clock:
+        at = await _first_turn_at(clock, DmBurst("0", str))
+    assert dm_debounce.MAX_WAIT_S <= at <= dm_debounce.MAX_WAIT_S + 0.25, (
         "the cap starts the turn though the quiet gap never came"
     )
 
 
 async def test_an_approval_reply_ends_the_wait_and_stands_alone() -> None:
-    burst = DmBurst("question", str)
     turns = _Turns()
-
-    async def approve() -> None:
+    with _stopped() as clock:
+        burst = DmBurst("question", str)
+        answering = asyncio.create_task(burst.answer(5.0, turns.react, turns.answer))
+        await clock.advance(0.05)
         burst.add("yes")
-
-    started = monotonic()
-    later = asyncio.create_task(_later(0.05, approve))
-    await burst.answer(5.0, turns.react, turns.answer)
-    await later
+        await clock.finish(answering)  # no wait once it arrives
     assert turns.groups == [["question"], ["yes"]], "the approval gets its own turn"
-    assert monotonic() - started < 1.0, "no wait once it arrives"
 
 
 async def test_an_approval_alone_is_answered_unmarked() -> None:
@@ -149,19 +145,19 @@ async def test_zero_seconds_answers_each_message_alone_and_unmarked() -> None:
     burst = bursts.open("k", "one")
     burst.add("two")  # joined during the lookups, before the wait was known
     turns = _Turns()
-    started = monotonic()
-    await burst.answer(0, turns.react, turns.answer)
+    with _stopped() as clock:
+        await clock.finish(burst.answer(0, turns.react, turns.answer))  # no wait
     assert turns.groups == [["one"], ["two"]], "one turn each"
-    assert monotonic() - started < 0.2, "no wait"
     assert bursts.join("k", "three") is None, "a turn that waits for none takes nothing more"
 
 
-async def test_the_cap_counts_from_the_first_message_not_the_wait(monkeypatch) -> None:
+async def test_the_cap_counts_from_the_first_message_not_the_wait() -> None:
     """Lookups between the first message and the wait do not extend the cap."""
-    monkeypatch.setattr(dm_debounce, "MAX_WAIT_S", 0.5)
-    burst = DmBurst("0", str)
-    await asyncio.sleep(0.3)
-    assert await _first_turn_at(burst, monotonic()) < 0.4, "the cap ends 0.5 s after it opened"
+    with _stopped() as clock:
+        burst = DmBurst("0", str)
+        await clock.advance(6.0)
+        at = await _first_turn_at(clock, burst)
+    assert at <= dm_debounce.MAX_WAIT_S - 6.0 + 0.25, "the cap ends 10 s after it opened"
 
 
 async def test_messages_sent_during_a_turn_are_answered_by_the_next() -> None:
@@ -209,12 +205,14 @@ async def test_a_failure_leaves_the_rest_unanswered_and_unmarked() -> None:
 
 
 async def test_stopping_ends_a_wait_now() -> None:
-    burst = DmBurst("one", str)
     turns = _Turns()
-    asyncio.get_running_loop().call_later(0.05, burst.stop)
-    started = monotonic()
-    await burst.answer(5.0, turns.react, turns.answer)
-    assert turns.groups == [["one"]] and monotonic() - started < 1.0, "answered as it is"
+    with _stopped() as clock:
+        burst = DmBurst("one", str)
+        answering = asyncio.create_task(burst.answer(5.0, turns.react, turns.answer))
+        await clock.advance(0.05)
+        burst.stop()
+        await clock.finish(answering)
+    assert turns.groups == [["one"]], "answered as it is"
 
 
 def test_a_message_joins_only_an_open_burst() -> None:
@@ -238,67 +236,72 @@ async def test_stopping_ends_every_wait_and_skips_later_ones() -> None:
     """A burst opened just after the stop does not wait either."""
     bursts: DmBursts[str, str] = DmBursts(str)
     turns = _Turns()
-    started = monotonic()
-    waiting = asyncio.create_task(bursts.open("a", "one").answer(5.0, turns.react, turns.answer))
-    await asyncio.sleep(0.05)
-    bursts.stop()
-    await waiting
-    await bursts.open("b", "two").answer(5.0, turns.react, turns.answer)
+    with _stopped() as clock:
+        waiting = asyncio.create_task(
+            bursts.open("a", "one").answer(5.0, turns.react, turns.answer)
+        )
+        await clock.advance(0.05)
+        bursts.stop()
+        await clock.finish(waiting)
+        await clock.finish(bursts.open("b", "two").answer(5.0, turns.react, turns.answer))
     assert turns.groups == [["one"], ["two"]], "both answered as they are"
-    assert monotonic() - started < 1.0, "neither waited"
     assert ("two", True) not in turns.marks, "a burst that never waits is never marked"
 
 
 async def test_a_pick_answers_everything_held_at_once_marked_once() -> None:
     bursts: DmBursts[str, str] = DmBursts(str)
-    burst = bursts.open("k", "one")
     turns = _Turns()
     pick: list[str] = []
 
-    async def click() -> None:
+    with _stopped() as clock:
+        burst = bursts.open("k", "one")
+        holding = asyncio.create_task(burst.hold(lambda: _found(pick), turns.react, 5.0))
+        await clock.advance(0.05)
         assert bursts.join("k", "two") is burst, "sent while the pick is open: held"
         pick.append("agent")
         bursts.wake("k")
-
-    later = asyncio.create_task(_later(0.05, click))
-    started = monotonic()
-    assert await burst.hold(lambda: _found(pick), turns.react, 5.0) == "agent"
-    await burst.answer(5.0, turns.react, turns.answer)
-    await later
-    assert monotonic() - started < 1.0, "woken at once, and no wait after the pick"
+        assert await clock.finish(holding) == "agent", "woken at once"
+        await clock.finish(burst.answer(5.0, turns.react, turns.answer))  # no wait after it
     assert turns.groups == [["one", "two"]], "one turn answers both"
     assert turns.marks == [("one", True), ("one", False)], "the first is marked once"
 
 
-async def test_a_pick_made_elsewhere_is_found_by_the_recheck(monkeypatch) -> None:
-    monkeypatch.setattr(dm_debounce, "RECHECK_S", 0.05)
-    burst = DmBurst("one", str)
+async def test_a_pick_made_elsewhere_is_found_by_the_recheck() -> None:
     pick: list[str] = []
-    asyncio.get_running_loop().call_later(0.1, pick.append, "agent")
-    started = monotonic()
-    assert await burst.hold(lambda: _found(pick), _Turns().react, 5.0) == "agent"
-    assert monotonic() - started < 1.0
+    with _stopped() as clock:
+        burst = DmBurst("one", str)
+        holding = asyncio.create_task(burst.hold(lambda: _found(pick), _Turns().react, 5.0))
+        await clock.advance(0.1)
+        pick.append("agent")  # no wake: only the recheck can find it
+        await clock.advance(dm_debounce.RECHECK_S)
+        assert await clock.finish(holding) == "agent"
 
 
 async def test_a_pick_not_made_in_time_or_cut_by_a_stop_holds_nothing() -> None:
-    burst = DmBurst("one", str)
     pick: list[str] = []
-    assert await burst.hold(lambda: _found(pick), _Turns().react, 0.05) is None
-    assert burst.unanswered == ["one"] and not burst.stopped, "the caller says it expired"
-    asyncio.get_running_loop().call_later(0.05, burst.stop)
-    started = monotonic()
-    assert await burst.hold(lambda: _found(pick), _Turns().react, 5.0) is None
-    assert burst.stopped and monotonic() - started < 1.0
+    with _stopped() as clock:
+        burst = DmBurst("one", str)
+        holding = asyncio.create_task(burst.hold(lambda: _found(pick), _Turns().react, 0.05))
+        await clock.advance(0.06)
+        assert await clock.finish(holding) is None
+        assert burst.unanswered == ["one"] and not burst.stopped, "the caller says it expired"
+        holding = asyncio.create_task(burst.hold(lambda: _found(pick), _Turns().react, 5.0))
+        await clock.advance(0.05)
+        burst.stop()
+        assert await clock.finish(holding) is None
+    assert burst.stopped
 
 
 async def test_a_refused_pick_ends_the_hold_at_once() -> None:
     """The refusal speaks for the burst, so the caller posts no expiry."""
     bursts: DmBursts[str, str] = DmBursts(str)
-    burst = bursts.open("k", "one")
-    asyncio.get_running_loop().call_later(0.05, bursts.refuse, "k")
-    started = monotonic()
-    assert await burst.hold(lambda: _found([]), _Turns().react, 5.0) is None
-    assert burst.refused and not burst.stopped and monotonic() - started < 1.0
+    with _stopped() as clock:
+        burst = bursts.open("k", "one")
+        holding = asyncio.create_task(burst.hold(lambda: _found([]), _Turns().react, 5.0))
+        await clock.advance(0.05)
+        bursts.refuse("k")
+        assert await clock.finish(holding) is None
+    assert burst.refused and not burst.stopped
 
 
 async def _found(pick: list[str]) -> str | None:

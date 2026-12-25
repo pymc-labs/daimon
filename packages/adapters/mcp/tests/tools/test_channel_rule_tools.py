@@ -6,17 +6,19 @@ import asyncio
 import re
 import uuid
 from collections.abc import Iterator
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import channel_rules
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.adapters.mcp.tools.channel_rules import (
     _set_agent_rule_impl,
     _set_channel_rule_impl,
 )
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
@@ -129,6 +131,25 @@ async def test_a_server_admin_limits_and_reopens_a_channel(
     )
     assert (opened.readers, opened.writers) == ("any", "any"), opened
     assert await _policy(committing_sessionmaker, tenant_id) == POLICY, "other rules are kept"
+
+
+async def test_channel_copy_error_names_the_surviving_copy(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, account_id, runtime = await _world(committing_sessionmaker)
+    failure = AgentDiscardFailedError("team-alpha")
+    monkeypatch.setattr(channel_rules, "_channel_label", AsyncMock(return_value="Team Alpha"))
+    monkeypatch.setattr(channel_rules, "set_channel_rule", AsyncMock(side_effect=failure))
+    with pytest.raises(ToolError, match="Ask an admin to archive team-alpha") as raised:
+        await _set_channel_rule_impl(
+            runtime,
+            _auth(tenant_id, account_id, admin=True),
+            channel_id=ROOM,
+            readers="own",
+            copy_from="shared",
+        )
+    assert str(raised.value) == f"{failure} Tell the caller."
 
 
 async def test_a_channel_kept_to_its_own_agents_keeps_them_until_its_readers_change(

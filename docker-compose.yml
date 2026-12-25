@@ -215,5 +215,46 @@ services:
       test: ["CMD", "python", "-c", *worker-probe, "DAIMON_SCHEDULER__HEALTH_PORT", "8082"]
     restart: unless-stopped
 
+  # Opt-in: `docker compose --profile harness up -d`. The pool manager of the
+  # self-hosted harness (docs/self-hosted-harness.md): it starts one container
+  # per conversation through the Docker socket, so it is root on this host. It
+  # holds the provider keys, publishes no port and takes no env_file. Add
+  # OPENROUTER_API_KEY and DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY to .env.
+  harness:
+    build:
+      context: .
+      dockerfile: apps/harness/Dockerfile
+    profiles: ["harness"]
+    command: ["python", "-m", "daimon_harness", "pool"]
+    environment:
+      HARNESS_TOKEN: ${DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+      HARNESS_DEFAULT_PROVIDER: ${HARNESS_DEFAULT_PROVIDER:-}
+      HARNESS_POOL_MAX_RUNNING: ${HARNESS_POOL_MAX_RUNNING:-4}
+      # Comma-separated host:port pairs a conversation may reach beyond public addresses.
+      HARNESS_POOL_EGRESS_ALLOW: ${HARNESS_POOL_EGRESS_ALLOW:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - harness_run:/run/daimon-pool
+      - harness_data:/home/harness
+      - harness_checkpoints:/var/lib/daimon/checkpoints
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/readiness')"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # Room for every container's egress tunnels and model streams.
+    ulimits:
+      nofile: 65536
+    # Running replies are interrupted when the manager stops.
+    stop_grace_period: 60s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
+  harness_run:
+  harness_data:
+  harness_checkpoints:

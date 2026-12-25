@@ -187,11 +187,11 @@ def _content(raw: JsonValue) -> tuple[ContentPart, ...]:
             source = block.get("source")
             if not isinstance(source, dict) or source.get("type") != "base64":
                 raise UnsupportedCapability(("artifact_input",), "daimon.turn")
-            media = ImagePart if block.get("type") == "image" else VideoPart
+            fields = {"media_type": source.get("media_type"), "data_base64": source.get("data")}
             parts.append(
-                media.model_validate(
-                    {"media_type": source.get("media_type"), "data_base64": source.get("data")}
-                )
+                ImagePart.model_validate(fields)
+                if block.get("type") == "image"
+                else VideoPart.model_validate({**fields, "filename": block.get("filename")})
             )
         else:
             raise UnsupportedCapability(("native_content_input",), "daimon.turn")

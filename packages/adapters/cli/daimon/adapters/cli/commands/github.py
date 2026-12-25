@@ -211,7 +211,11 @@ def retirement_preview() -> None:
     console = Console(highlight=False)
 
     async def _run() -> None:
-        engine = build_engine(str(settings.database.url))
+        engine = build_engine(
+            str(settings.database.url),
+            role="migrate",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
         try:
             sessionmaker = build_session_factory(engine)
             async with sessionmaker() as session:
@@ -236,7 +240,11 @@ def cleanup_legacy_vault(
     console = Console(highlight=False)
 
     async def _run() -> None:
-        engine = build_engine(str(settings.database.url))
+        engine = build_engine(
+            str(settings.database.url),
+            role="migrate",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
         try:
             sessionmaker = build_session_factory(engine)
             async with sessionmaker() as session:
@@ -344,7 +352,11 @@ def _run_grant_command(
     console = Console(highlight=False)
 
     async def _run() -> None:
-        engine = build_engine(str(settings.database.url))
+        engine = build_engine(
+            str(settings.database.url),
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
         try:
             sessionmaker = build_session_factory(engine)
             async with sessionmaker.begin() as session:
@@ -546,7 +558,11 @@ def connect_link(
     console = Console(highlight=False)
 
     async def _run() -> None:
-        engine = build_engine(str(settings.database.url))
+        engine = build_engine(
+            str(settings.database.url),
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
         try:
             sessionmaker = build_session_factory(engine)
             if (agent is None) != (agent_name is None):

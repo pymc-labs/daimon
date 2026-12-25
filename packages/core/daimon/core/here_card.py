@@ -16,7 +16,7 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.agent_details import AgentDetails, GitHubDeploymentFacts, load_agent_details
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.anthropic_guard import anthropic_configured, anthropic_disabled
 from daimon.core.approval_gate import resolve_approval_gate
 from daimon.core.authz import Action, AgentRef, Place, Subject, authorize
 from daimon.core.config import Settings
@@ -554,7 +554,7 @@ async def load_here_card(
                 for agent in await list_live_agent_facts(session, tenant_id=tenant_id)
                 if agent.id == roster.answering.ma_agent_id
             )
-            if anthropic_disabled()
+            if anthropic_disabled() and not anthropic_configured(anthropic)
             else await get_setup_agent(
                 anthropic,
                 tenant_id=tenant_id,

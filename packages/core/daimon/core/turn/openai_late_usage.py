@@ -181,7 +181,8 @@ class LateUsage:
     async def wait(self) -> None:
         """Until every scheduled re-read has finished."""
         while self._tasks:
-            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+            # Not gather: on finished tasks it never yields, so their removal never runs.
+            await asyncio.wait(self._tasks.values())
 
     async def _run(self, key: str, reread: Reread) -> None:
         for attempt, delay in enumerate(self._delays, 1):

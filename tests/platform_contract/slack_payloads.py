@@ -809,7 +809,7 @@ def turn_card_working_with_cancel() -> Any:
 
     state = _card_state(
         "TOOL_RUNNING",
-        plan_lines=("☑️ Load the data", "⏳ Fit the model", "\u2007\u2007\u2007Write it up"),
+        plan_lines=("☑️ Load the data", "⏳ Fit the model", "☐ Write it up"),
         tool_lines=("+3 earlier", "☑️ Read a file", "⏳ Running a command"),
         text_preview="Preview text.",
     )

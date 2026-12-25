@@ -311,3 +311,84 @@ async def test_set_token_scopes_refuses_a_revoked_token(
 
     with pytest.raises(StoreError, match="no live operator token"):
         await set_token_scopes(rt=rt, console=_console()[0], jti=jti, scopes=["tenant:read"])
+
+
+async def test_personal_key_is_listed_and_revocable_without_operator_scopes(schema_sessionmaker):
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row
+
+    tenant_id, account_id = await _seed(schema_sessionmaker)
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    jti = uuid.uuid4()
+    expired_jti = uuid.uuid4()
+    async with schema_sessionmaker.begin() as db:
+        await create_mcp_token_row(
+            db,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            jti=jti,
+            agent_id=None,
+            label="company-data-read",
+            kind="cli",
+            purpose="internal",
+            created_at=now,
+            expires_at=now + dt.timedelta(days=30),
+        )
+        await create_mcp_token_row(
+            db,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            jti=expired_jti,
+            agent_id=None,
+            label="company-data-read",
+            kind="cli",
+            purpose="internal",
+            created_at=now - dt.timedelta(days=31),
+            expires_at=now - dt.timedelta(days=1),
+        )
+    rt = _rt(schema_sessionmaker)
+    console, out = _console()
+    await list_tokens(
+        rt=rt,
+        console=console,
+        tenant=None,
+        kind="cli",
+        include_inactive=False,
+        as_json=True,
+    )
+    [row] = json.loads(out.getvalue())
+    assert (row["jti"], row["kind"], row["purpose"], row["label"], row["scopes"]) == (
+        str(jti),
+        "cli",
+        "internal",
+        "company-data-read",
+        [],
+    )
+    for include_inactive, expected in (
+        (False, {str(jti)}),
+        (True, {str(jti), str(expired_jti)}),
+    ):
+        console, out = _console()
+        await list_tokens(
+            rt=rt,
+            console=console,
+            tenant=None,
+            kind=None,
+            include_inactive=include_inactive,
+            as_json=True,
+        )
+        assert {row["jti"] for row in json.loads(out.getvalue())} == expected
+
+    with pytest.raises(StoreError, match=f"^no live operator token {jti}$"):
+        await set_token_scopes(rt=rt, console=_console()[0], jti=jti, scopes=["tenant:read"])
+    await revoke_token(rt=rt, console=_console()[0], jti=jti)
+    with pytest.raises(StoreError, match=f"^no live token {jti}$"):
+        await revoke_token(rt=rt, console=_console()[0], jti=jti)
+    async with schema_sessionmaker() as db:
+        [event] = [
+            row for row in await list_events(db, tenant_id=tenant_id) if row.token_jti == jti
+        ]
+    assert (event.reason, event.token_kind, event.account_id) == (
+        "token_revoked",
+        "cli",
+        account_id,
+    )

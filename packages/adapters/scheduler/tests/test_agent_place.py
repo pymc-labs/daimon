@@ -246,6 +246,37 @@ async def test_a_step_with_no_place_is_admitted_at_home(
     assert isinstance(got, engine.Failed) and got.reason == "run_as_unlinked", got
 
 
+@pytest.mark.parametrize("pool_timeout", [False, True])
+async def test_a_record_agent_step_that_would_answer_on_claude_is_refused_in_words(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, pool_timeout: bool
+) -> None:
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.core.workflows.step_errors import classify_step_error
+    from daimon.testing.db import fail_agent_checkout
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    world = await _world(db_session, policy=GATED if pool_timeout else None)
+    lane = _lane(world, monkeypatch, _member(("123",)) if pool_timeout else None)
+    monkeypatch.setattr(lane_turn, "resolve_agent", AsyncMock(return_value="sh_agent_helper"))
+    work = await _work(world)
+    if pool_timeout:
+        monkeypatch.setattr(SelfHostedAgents, "owns", AsyncMock(return_value=True))
+        error = PoolTimeoutError()
+        checkouts = fail_agent_checkout(monkeypatch, "retrieve", error)
+        with pytest.raises(Exception) as raised:
+            await lane.admit(work)
+        assert checkouts == ["retrieve"]
+        failed = classify_step_error(raised.value, site="workflow.runs.execute.agent")
+        assert (failed.error_class, failed.reason) == ("retryable", "transient")
+        assert engine.retry_delay_s(work.node, 1, failed) == 20
+        assert raised.value is error
+        return
+
+    got = await lane.admit(work)
+    assert isinstance(got, engine.Failed) and got.reason == "backend_unsupported", got
+    assert got.message.startswith("helper is one of Daimon's own agents"), got
+
+
 async def _allow(_call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(allow=True)
 
@@ -513,15 +544,25 @@ async def test_a_provider_step_is_billed_to_home_as_on_managed_agents(
     assert ran["admission"].budget_channel_id == "C0HOME", "billed to home"
 
 
-async def test_a_provider_step_with_its_own_model_is_refused_by_name(
+async def test_a_provider_step_runs_its_own_model_and_fails_only_where_it_is_not_offered(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Its model would be a second revision of its place's at the same number: refused."""
-    model = min(priced_claude_ids())  # one publish takes, as its home is on Anthropic
+    """The step's model is admitted with it (`step_revision`); a model its place's provider
+    doesn't offer is refused there, in plain words, before any turn."""
+    model = min(priced_claude_ids())  # one the run starts with, as its home is on Anthropic
     world = await _world(db_session, {"a": STEP["a"] | {"model": model}, "f": STEP["f"]})
-    reply, _, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
-    assert isinstance(reply, engine.Failed) and reply.reason == "step_model", reply
-    assert "OpenAI" in reply.message and not ran, reply
+    reply, admitted, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
+    assert admitted["model"] == model, "admission runs the step's own model"
+    assert not isinstance(reply, engine.Failed) and ran, reply
+
+    unoffered = AdmissionDenied(
+        reason="backend_unsupported", cause="model_unavailable", provider="openai"
+    )
+    reply, _, ran, _ = await _provider_step(
+        db_session, monkeypatch, "openai", world=world, refused=unoffered
+    )
+    assert isinstance(reply, engine.Failed) and reply.error_class == "gate", reply
+    assert "isn't offered here" in reply.message and not ran, reply
 
 
 async def test_a_provider_steps_first_turn_lists_its_lane_and_stages_none_of_what_it_held(

@@ -162,10 +162,13 @@ by `DAIMON_WORKFLOWS__RUN_OUTPUT_MAX_BYTES`; a step past it fails.
 ## Read a chat window
 
 An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run is for.
-No chat agent sees this tool. It returns every message in up to 20 `channels`, and their
+No chat agent sees this tool. It returns permitted messages in up to 20 `channels`, and their
 public threads unless `threads: false`, from `since` up to but not including `until`, oldest
-first. Private threads are never read. `exclude` leaves out threads, or channels with their
-threads. Over 5,000 messages or 4 MiB, or without the bot's message content access, it fails
+first.
+
+Private threads, sealed thread notices and forwarded text are left out. `exclude` leaves
+out threads, or channels with their threads. An unreadable channel or public thread fails the
+window. Over 5,000 messages or 4 MiB, or without the bot's message content access, it fails
 and returns nothing. Its result is outside input.
 
 A workflow with such an Action publishes only where `DAIMON_MCP__PUBLIC_URL` and

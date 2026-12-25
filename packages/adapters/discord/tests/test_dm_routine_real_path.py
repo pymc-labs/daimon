@@ -716,9 +716,12 @@ async def test_routine_session_is_the_owners_live_dm_session(harness: Harness, r
     )
     stores_a = harness.memory_stores(routine_a.session_id)
     stores_b = harness.memory_stores(routine_b.session_id)
-    assert len(stores_a) == 2, "shared and personal memory are both mounted"
-    assert len(set(stores_a) & set(stores_b)) == 1, "only the shared store is common"
-    assert set(stores_a.values()) == {"read_only" if read_only else "read_write"}
+    (shared_id,) = stores_a.keys() & stores_b.keys()
+    for stores in (stores_a, stores_b):
+        assert len(stores) == 2, "shared and personal memory are both mounted"
+        (personal_id,) = stores.keys() - {shared_id}
+        assert stores[shared_id] == "read_only"
+        assert stores[personal_id] == ("read_only" if read_only else "read_write")
 
 
 RELAY = "https://mcp.example/mcp-identity/old-records"
@@ -1845,13 +1848,24 @@ async def test_routine_origin_cannot_promote_handoffs_to_attended(harness: Harne
                 now=datetime.now(UTC),
             )
         assert origin is not None
-        observed.append(origin.attended)
+        observed.append((origin.attended, origin.direct_mention_message_id, origin.lease_holder))
+        async with harness.factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": origin.id},
+                )
+                is True
+            )
         async for chunk in answer("unattended parent")(upstream, sid):
             yield chunk
 
     harness.upstream.scripts = [inspect]
     result = await harness.routine()
-    assert result.text == "unattended parent" and observed == [False]
+    assert result.text == "unattended parent" and observed == [(False, None, None)]
 
 
 async def test_routine_origin_holds_own_dm_reach_and_has_read_nothing_through_it(

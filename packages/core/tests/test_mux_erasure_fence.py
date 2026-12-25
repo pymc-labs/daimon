@@ -21,11 +21,24 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.core import _erasure_guards, platform_names, thread_release
 from daimon.core import purge as purge_module
+from daimon.core.config import DoorServer
 from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import AccountPurgeFailed, purge_account
-from daimon.core.stores import mux_erasure, mux_state, security_audit, thread_provider_releases
+from daimon.core.stores import (
+    erasure_work,
+    mux_erasure,
+    mux_state,
+    security_audit,
+    thread_provider_releases,
+)
+from daimon.core.stores.accounts import get_account
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.privacy_session_deletes import get_work
 from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.web_identity import VerifiedIdentity, link_web_identity
+from daimon.testing.factories import make_web_person
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import Scope
 from mux.contracts.resources import EnvironmentSpec
@@ -107,7 +120,9 @@ async def test_a_release_and_a_purge_of_its_account_do_not_deadlock(
     purge = None
     try:
         await asyncio.wait_for(at_the_binding.wait(), 10)
-        purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+        purge = asyncio.create_task(
+            purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+        )
         await wait_until_blocked(sm, purge, person)
         resume.set()
         assert await asyncio.wait_for(release, 10) is True
@@ -126,7 +141,7 @@ async def test_a_release_after_the_purge_is_refused(sm: Factory) -> None:
     person = await make_person(sm, uuid.uuid4(), "late-release")
     store = PostgresStateStore(sm, trust_caller_clock=True)
     conversation = await converse(store, person, "late", thread(person.tenant_id, "t"))
-    await purge_account(sm=sm, account_id=person.account_id)
+    await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     with pytest.raises(ScopeViolation, match="erased"):
         await thread_release.apply_thread_release(
             sm,
@@ -141,22 +156,120 @@ async def test_a_release_after_the_purge_is_refused(sm: Factory) -> None:
 # Operations owned by an erased principal
 
 
-async def test_an_operation_erased_by_its_principal_cannot_come_back(sm: Factory) -> None:
+@pytest.mark.parametrize("concurrent", ["none", "delete", "move"])
+async def test_an_operation_erased_by_its_principal_cannot_come_back(
+    sm: Factory, pause_purge_after_its_lock: tuple[asyncio.Event, asyncio.Event], concurrent: str
+) -> None:
     person = await make_person(sm, uuid.uuid4(), "principal-fence")
     store = PostgresStateStore(sm)
     scope = principal_only_scope(person)
     args = {"key": "principal-op", "request_digest": "d", "operation_id": "o", "now": NOW}
     await store.begin_operation(scope, **args)
-    assert (await purge_account(sm=sm, account_id=person.account_id)).db.mux_operations == 1
+    reached, release = pause_purge_after_its_lock
+    purge = asyncio.create_task(
+        purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+    )
+    try:
+        await asyncio.wait_for(reached.wait(), 10)
+        if concurrent == "delete":
+            async with sm.begin() as writer:
+                await writer.execute(
+                    text("DELETE FROM platform_principals WHERE id = :id"),
+                    {"id": person.principal_id},
+                )
+        elif concurrent == "move":
+            other = await make_person(sm, person.tenant_id, "receiving-account")
+            async with sm.begin() as session:
+                await session.execute(
+                    text("UPDATE platform_principals SET account_id = :account WHERE id = :id"),
+                    {"account": other.account_id, "id": person.principal_id},
+                )
+    finally:
+        release.set()
+        result = await purge
+
+    async with sm() as session:
+        work = await get_work(session, account_id=person.account_id)
+    assert work is not None and work.tenant_ids == (person.tenant_id,), "upstream work is durable"
+    if concurrent == "move":
+        assert result.db.mux_operations == 0, "the moved principal keeps its own operation"
+        assert await count(sm, "operation", "key = 'principal-op'") == 1
+        assert not (await store.begin_operation(scope, **args)).fresh, "the principal still works"
+        return
+
+    assert result.db.mux_operations == 1, "account purge erases the fenced principal's operation"
     with pytest.raises(ScopeViolation, match="erased"):
         await store.begin_operation(scope, **args)
     assert await count(sm, "operation", "key = 'principal-op'") == 0
 
 
+async def test_account_purge_rediscovers_a_newly_linked_web_identity(
+    sm: Factory, pause_purge_after_its_lock: tuple[asyncio.Event, asyncio.Event]
+) -> None:
+    person = await make_person(sm, uuid.uuid4(), "existing-identity")
+    store = PostgresStateStore(sm)
+    scope = principal_only_scope(person)
+    args = {"key": "older-op", "request_digest": "d", "operation_id": "o", "now": NOW}
+    await store.begin_operation(scope, **args)
+    async with sm.begin() as session:
+        tenant = await get_tenant(session, person.tenant_id)
+        account = await get_account(session, person.account_id)
+        assert tenant is not None and account is not None, "the original account can link"
+        web_person = await make_web_person(session, tenant=tenant, account=account)
+    identity = VerifiedIdentity(
+        provider="discord",
+        subject="newly-linked",
+        display_name="Test Person",
+        workspaces=((tenant.external_id, "Test Workspace"),),
+    )
+    reached, release = pause_purge_after_its_lock
+    purge = asyncio.create_task(
+        purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+    )
+    try:
+        await asyncio.wait_for(reached.wait(), 10)
+        linked = await link_web_identity(sm, person=web_person, identity=identity, now=NOW)
+        assert linked.account_id == person.account_id, (
+            "the new identity joined the original account"
+        )
+        async with sm() as session:
+            newly_linked = await find_platform_principal(
+                session, tenant_id=tenant.id, platform="discord", external_id=identity.chat_user_id
+            )
+        assert newly_linked is not None, "the new principal exists before the purge resumes"
+        async with sm.begin() as writer:
+            await writer.execute(
+                text("DELETE FROM platform_principals WHERE id = :id"),
+                {"id": person.principal_id},
+            )
+    finally:
+        release.set()
+        result = await purge
+
+    assert result.db.accounts == 1 and result.db.platform_principals == 1, (
+        "the account purge erased the newly joined identity"
+    )
+    assert result.db.mux_operations == 1, (
+        "rediscovery kept the deleted identity's operation in scope"
+    )
+    with pytest.raises(ScopeViolation, match="erased"):
+        await store.begin_operation(scope, **args)
+    new_scope = scope.model_copy(update={"principal_id": str(newly_linked.id)})
+    with pytest.raises(ScopeViolation, match="erased"):
+        await store.begin_operation(new_scope, **args)
+    async with sm() as session:
+        assert (
+            await find_platform_principal(
+                session, tenant_id=tenant.id, platform="discord", external_id=identity.chat_user_id
+            )
+            is None
+        ), "the new identity was erased"
+
+
 async def test_a_principal_that_was_never_erased_is_not_fenced(sm: Factory) -> None:
     person = await make_person(sm, uuid.uuid4(), "alive")
     other = await make_person(sm, person.tenant_id, "other")
-    await purge_account(sm=sm, account_id=person.account_id)
+    await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     begun = await PostgresStateStore(sm).begin_operation(
         principal_only_scope(other), key="k", request_digest="d", operation_id="o", now=NOW
     )
@@ -174,7 +287,7 @@ async def test_an_erased_caller_cannot_record_usage_in_a_shared_conversation(
     shared = await converse(
         store, person, "shared-usage", thread(person.tenant_id, "t"), shared=True
     )
-    await purge_account(sm=sm, account_id=person.account_id)
+    await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     with pytest.raises(ScopeViolation, match="erased"):
         await store.record_usage(shared.binding.id, usage(shared.resource, "after-erasure"))
     assert await count(sm, "usage_observation", "observation_id = 'after-erasure'") == 0
@@ -217,7 +330,7 @@ async def test_a_process_from_before_the_fence_cannot_recreate_erased_state(
     shared = await converse(
         current, person, "old-shared", thread(person.tenant_id, "shared"), shared=True
     )
-    await purge_account(sm=sm, account_id=person.account_id)
+    await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     tables = ("provider_binding_slot", "thread_lease", "operation", "usage_observation")
     before = {table: await count(sm, table) for table in tables}
 
@@ -249,7 +362,7 @@ async def test_a_process_from_before_the_fence_still_serves_everyone_else(
     other = await make_person(sm, person.tenant_id, "kept-one")
     current = PostgresStateStore(sm, trust_caller_clock=True)
     await converse(current, person, "erased-one", thread(person.tenant_id, "t1"))
-    await purge_account(sm=sm, account_id=person.account_id)
+    await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
 
     old = store_before_the_fence.PostgresStateStore(sm, trust_caller_clock=True)
     survivor = await converse(old, other, "kept-one", thread(person.tenant_id, "t2"))
@@ -297,7 +410,9 @@ async def test_a_process_from_before_the_fence_is_refused_during_a_running_purge
     person = await make_person(sm, uuid.uuid4(), "old-racing")
     current = PostgresStateStore(sm, trust_caller_clock=True)
     await converse(current, person, "old-racing", thread(person.tenant_id, "t"))
-    purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+    purge = asyncio.create_task(
+        purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+    )
     try:
         await asyncio.wait_for(reached.wait(), 10)
         old = store_before_the_fence.PostgresStateStore(sm, trust_caller_clock=True)
@@ -333,7 +448,9 @@ async def test_purge_waits_for_an_old_writer_that_got_in_first_and_then_succeeds
                 now=NOW,
                 slot=conversation.slot,
             )
-            purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+            purge = asyncio.create_task(
+                purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+            )
             await wait_until_blocked(sm, purge, person)
             assert not purge.done()
         result = await asyncio.wait_for(purge, 10)
@@ -360,7 +477,6 @@ async def _wait_for_account_lock_waiter(sm: Factory, person: Person) -> None:
             )
         if waiting:
             return
-        await asyncio.sleep(0.02)
     raise AssertionError("nothing waits for the account lock")
 
 
@@ -381,7 +497,6 @@ async def _wait_until_erasing(sm: Factory, person: Person) -> None:
             )
         if holding:
             return
-        await asyncio.sleep(0.02)
     raise AssertionError("no purge holds the erasure lock")
 
 
@@ -433,7 +548,9 @@ async def test_a_writer_holding_a_row_never_makes_a_purge_fail(
     purge = None
     try:
         await asyncio.wait_for(row_locked.wait(), 10)
-        purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+        purge = asyncio.create_task(
+            purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+        )
         if kind == "current_release":
             await wait_until_blocked(sm, purge, person)
         else:
@@ -500,7 +617,9 @@ async def test_an_old_thread_release_and_a_purge_both_finish(
     purge = None
     try:
         await asyncio.wait_for(at_the_binding.wait(), 10)
-        purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+        purge = asyncio.create_task(
+            purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+        )
         await _wait_until_erasing(sm, person)
         resume.set()
         outcome = await asyncio.wait_for(asyncio.gather(release, purge, return_exceptions=True), 15)
@@ -519,44 +638,44 @@ async def test_an_old_thread_release_and_a_purge_both_finish(
 # A purge that cannot get its lock
 
 
+@pytest.mark.parametrize("sqlstate", ["55P03", "40P01"])
+@pytest.mark.parametrize("finish", [True, False])
 async def test_a_purge_retries_a_lock_it_could_not_get_and_then_succeeds(
-    sm: Factory, monkeypatch: pytest.MonkeyPatch
+    sm: Factory, monkeypatch: pytest.MonkeyPatch, sqlstate: str, finish: bool
 ) -> None:
-    monkeypatch.setattr(purge_module, "PURGE_LOCK_TIMEOUT", "150ms")
-    person = await make_person(sm, uuid.uuid4(), "retry-then-succeed")
+    monkeypatch.setattr(purge_module, "PURGE_ATTEMPTS", 2)
+    pause = AsyncMock()
+    monkeypatch.setattr(purge_module, "pause_before_purge_retry", pause)
+    person = await make_person(sm, uuid.uuid4(), "retry-lock")
     store = PostgresStateStore(sm, trust_caller_clock=True)
     await converse(store, person, "retry", thread(person.tenant_id, "t"))
-    purge = None
-    try:
-        async with sm() as writer, writer.begin():
-            await mux_erasure.fence_writers(writer, person.key)
-            purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
-            await wait_until_blocked(sm, purge, person)
-            await asyncio.sleep(0.5)  # the first attempt times out and starts over
-            assert not purge.done()
-        result = await asyncio.wait_for(purge, 15)
-    finally:
-        if purge is not None and not purge.done():
-            purge.cancel()
-    assert result.db.accounts == 1
-    assert await count(sm, "accounts", "id = :a", a=person.account_id) == 0
+    lock = mux_erasure.lock_for_erasure
+    attempts = 0
 
+    async def lock_with_contention(session, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 or not finish:
+            await session.execute(
+                text(f"DO $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE='{sqlstate}'; END $$")
+            )
+        await lock(session, **kwargs)
 
-async def test_a_purge_that_never_gets_its_lock_fails_and_deletes_nothing(
-    sm: Factory, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(purge_module, "PURGE_LOCK_TIMEOUT", "100ms")
-    monkeypatch.setattr(purge_module, "PURGE_ATTEMPTS", 2)
-    person = await make_person(sm, uuid.uuid4(), "retry-then-fail")
-    store = PostgresStateStore(sm, trust_caller_clock=True)
-    await converse(store, person, "retry-fail", thread(person.tenant_id, "t"))
-    async with sm() as writer, writer.begin():
-        await mux_erasure.fence_writers(writer, person.key)
+    monkeypatch.setattr(mux_erasure, "lock_for_erasure", lock_with_contention)
+    if finish:
+        result = await purge_account(
+            sm=sm, account_id=person.account_id, doors=(), confirmation=None
+        )
+        assert result.db.accounts == 1
+        assert await count(sm, "accounts", "id = :a", a=person.account_id) == 0
+    else:
         with pytest.raises(AccountPurgeFailed, match="nothing was deleted"):
-            await asyncio.wait_for(purge_account(sm=sm, account_id=person.account_id), 15)
-    assert await count(sm, "accounts", "id = :a", a=person.account_id) == 1
-    assert await count(sm, "provider_binding_slot", "account_id = :a", a=person.key) == 1
-    assert await count(sm, "erased_account", "account_id = :a", a=person.account_id) == 0
+            await purge_account(sm=sm, account_id=person.account_id, doors=(), confirmation=None)
+        assert await count(sm, "accounts", "id = :a", a=person.account_id) == 1
+        assert await count(sm, "provider_binding_slot", "account_id = :a", a=person.key) == 1
+        assert await count(sm, "erased_account", "account_id = :a", a=person.account_id) == 0
+    assert attempts == 2
+    pause.assert_awaited_once_with(1)
 
 
 async def test_a_purge_does_not_retry_an_error_that_is_not_a_lock_failure(
@@ -572,7 +691,7 @@ async def test_a_purge_does_not_retry_an_error_that_is_not_a_lock_failure(
 
     monkeypatch.setattr(security_audit, "erase_account_for_privacy", broken)
     with pytest.raises(DBAPIError):
-        await purge_account(sm=sm, account_id=person.account_id)
+        await purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
     assert attempts == 1
 
 
@@ -713,7 +832,9 @@ async def test_ordinary_writes_old_and_new_and_a_purge_do_not_deadlock(
     purge = None
     try:
         async with SelfHostedEnvironments(sm)._write(person.scope()):  # pyright: ignore[reportPrivateUsage]
-            purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+            purge = asyncio.create_task(
+                purge_account(doors=(), confirmation=None, sm=sm, account_id=person.account_id)
+            )
             await _wait_for_account_lock_waiter(sm, person)
             await asyncio.wait_for(
                 old.begin_operation(
@@ -764,7 +885,24 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
     person = await make_person(sm, uuid.uuid4(), "late-retry")
     current = PostgresStateStore(sm, trust_caller_clock=True)
     conversation = await converse(current, person, "late-retry", thread(person.tenant_id, "t"))
+    async with sm() as read:
+        tenant = await get_tenant(read, person.tenant_id)
+    assert tenant is not None
+    workspace = f"discord:{tenant.external_id}"
+    doors = (
+        DoorServer.model_validate(
+            {
+                "name": "records",
+                "url": "https://records.example/mcp",
+                "issuer": "example",
+                "audience": "records",
+                "workspaces": [workspace],
+                "door": {"tools": [], "erasure": True},
+            }
+        ),
+    )
     monkeypatch.setattr(purge_module, "PURGE_ATTEMPTS", 2)
+    monkeypatch.setattr(purge_module, "pause_before_purge_retry", AsyncMock())
     original = purge_module._purge_account_transaction  # pyright: ignore[reportPrivateUsage]
     forgotten: list[tuple[Any, ...]] = []
     forget = platform_names.forget_users
@@ -784,6 +922,9 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
     async def fails_after_its_deletes(session: Any, **kwargs: Any) -> Any:
         nonlocal attempts
         attempts += 1
+        if attempts == 2:
+            async with sm() as read:
+                assert await erasure_work.for_account(read, account_id=person.account_id) == ()
         result = await original(session, **kwargs)
         if attempts == 1 or not finish:
             await session.execute(
@@ -804,7 +945,13 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
     )
     try:
         if finish:
-            result = await purge_account(sm=sm, account_id=person.account_id, anthropic=object())  # pyright: ignore[reportArgumentType]
+            result = await purge_account(
+                doors=doors,
+                confirmation=None,
+                sm=sm,
+                account_id=person.account_id,
+                anthropic=object(),
+            )  # pyright: ignore[reportArgumentType]
             assert result.db.accounts == 1 and result.db.mux_journal_events == 1
             upstream.assert_awaited_once()
             memory.assert_awaited_once()
@@ -813,7 +960,13 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
             assert platform_names.pending_count() == 0
         else:
             with pytest.raises(AccountPurgeFailed, match="nothing was deleted"):
-                await purge_account(sm=sm, account_id=person.account_id, anthropic=object())  # pyright: ignore[reportArgumentType]
+                await purge_account(
+                    doors=doors,
+                    confirmation=None,
+                    sm=sm,
+                    account_id=person.account_id,
+                    anthropic=object(),
+                )  # pyright: ignore[reportArgumentType]
             upstream.assert_not_awaited()
             memory.assert_not_awaited()
             assert await count(sm, "accounts", "id = :a", a=person.account_id) == 1
@@ -821,6 +974,11 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
             assert forgotten == []
             assert platform_names.pending_count() == 1, "a rolled-back purge keeps the queued name"
         assert attempts == 2
+        async with sm() as read:
+            work = await erasure_work.for_account(read, account_id=person.account_id)
+        assert [(row.workspace, row.server, row.op) for row in work] == (
+            [(workspace, "records", "preview")] if finish else []
+        )
     finally:
         platform_names.forget_all()
         platform_names.defer_writes(False)

@@ -16,7 +16,14 @@ from pydantic import SecretStr
 
 
 @pytest.mark.asyncio
-async def test_connect_returns_ephemeral_url_button(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("pool_timeout", [False, True])
+async def test_connect_returns_ephemeral_url_button(
+    monkeypatch: pytest.MonkeyPatch, pool_timeout: bool
+) -> None:
+    from daimon.testing.db import fail_agent_checkout
+    from daimon.testing.slack_notices import shown_text
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
     client = SimpleNamespace(
         users_info=AsyncMock(return_value={"user": {"team_id": "T1"}}),
         chat_postEphemeral=AsyncMock(),
@@ -39,11 +46,16 @@ async def test_connect_returns_ephemeral_url_button(monkeypatch: pytest.MonkeyPa
     )
     monkeypatch.setattr(github_command, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(github_command, "resolve_is_platform_admin", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        github_command,
-        "list_agents_by_tenant",
-        AsyncMock(return_value=[SimpleNamespace(name="ResearchBot", id="ma-agent")]),
-    )
+    checkouts: list[str] = []
+    if pool_timeout:
+        runtime.anthropic = None
+        checkouts = fail_agent_checkout(monkeypatch, "list", PoolTimeoutError())
+    else:
+        monkeypatch.setattr(
+            github_command,
+            "list_agents_by_tenant",
+            AsyncMock(return_value=[SimpleNamespace(name="ResearchBot", id="ma-agent")]),
+        )
     monkeypatch.setattr(github_command, "require_app_eligible_agent", AsyncMock())
     monkeypatch.setattr(
         github_command,
@@ -64,8 +76,15 @@ async def test_connect_returns_ephemeral_url_button(monkeypatch: pytest.MonkeyPa
             "response_url": "https://hooks.slack.com/services/test",
         },
     )
+    client.chat_postEphemeral.assert_awaited_once()
     kwargs = client.chat_postEphemeral.await_args.kwargs
     assert kwargs["channel"] == "C1" and kwargs["user"] == "U1"
+    if pool_timeout:
+        assert checkouts == ["list"]
+        assert shown_text(kwargs) == "GitHub setup is unavailable. Try again."
+        github_command.mint_invitation.assert_not_awaited()
+        audit.assert_not_awaited()
+        return
     assert "https://" not in kwargs["text"]
     assert kwargs["attachments"][0]["color"] == "#0C1F40"
     button = next(

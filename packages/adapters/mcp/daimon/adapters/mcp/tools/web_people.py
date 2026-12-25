@@ -208,7 +208,7 @@ async def _people_impl(
         )
         rows = rows[:size]
         identities = await identities_store.list_for_people(db, person_ids=[p.id for p in rows])
-        roles = await roles_of(db, rows)
+        roles = await roles_of(db, rows, for_management=True)
     links = await admin_links(runtime, auth, actor)
     return WebPeople(
         [_person(p, roles[p.id], _groups(identities[p.id]), details) for p in rows],
@@ -229,7 +229,7 @@ async def _person_impl(
         except WebAdminError as err:
             raise refused(err) from err
         identities = await identities_store.list_for_person(db, person_id=person.id)
-        role = await role_of(db, person)
+        role = await role_of(db, person, for_management=True)
         invite = (
             await web_invites.get_invite(db, tenant_id=person.tenant_id, invite_id=person.invite_id)
             if role == "visitor" and person.invite_id is not None
@@ -280,7 +280,7 @@ async def _update_impl(
             )
         async with runtime.session_factory() as db:
             identities = await identities_store.list_for_person(db, person_id=changed.id)
-            shown = await role_of(db, changed)
+            shown = await role_of(db, changed, for_management=True)
     except WebAdminError as err:
         raise refused(err) from err
     links = await admin_links(runtime, auth, actor)

@@ -32,8 +32,10 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.verifier import FOREIGN_HOME_CLAIM, TOKEN_KIND_CLAIM
 from daimon.adapters.mcp.eval_mcp import answer_relayed
 from daimon.adapters.mcp.tools.watches import callback_watch_terms
+from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.audience_gate import read_audience_mode
 from daimon.core.caller import (
+    Attributed,
     AuthenticatedSource,
     EvidenceReader,
     MissingStart,
@@ -42,6 +44,8 @@ from daimon.core.caller import (
     Refused,
     Revoked,
     SessionTurn,
+    WatchPoll,
+    WorkflowStep,
     plain_claims,
     requester,
     session_turn,
@@ -49,7 +53,12 @@ from daimon.core.caller import (
     verify,
 )
 from daimon.core.channel_audience import settled_audience
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer, load_watches_settings
+from daimon.core.config import (
+    DoorServer,
+    McpIdentitySettings,
+    SignedIdentityServer,
+    load_watches_settings,
+)
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES, MA_METADATA_KEY_MANAGED
@@ -58,19 +67,24 @@ from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.mcp_identity import (
+    DM_ROUTINE_DESTINATION,
     RELAY_CLAIM,
     RELAY_PATH,
     IdentitySigner,
     RelayBinding,
     RequesterBodyError,
+    ReservedAudience,
     called_tool,
     parse_relay_claim,
     read_request_body,
     relay_url,
+    routine_conversation,
     stamp_parsed,
 )
+from daimon.core.mcp_tool_call import PROTOCOL_VERSION
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.outside_place import identity_server_closure
 from daimon.core.place_decision import Operation
 from daimon.core.stores import watches
 from daimon.core.stores.agent_avatars import normalize_agent_name
@@ -78,18 +92,24 @@ from daimon.core.stores.domain import (
     ChatPlatform,
     TurnOriginRow,
 )
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.session_settle_state import find_agent_chat_session
+from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.turn_origin import origin_place
+from daimon.core.workflows.place import bound_step
 from fastmcp.server.auth.auth import TokenVerifier
 from pydantic import JsonValue, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.background import BackgroundTask
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 log = structlog.get_logger(__name__)
 
 RELAY_ROUTE = RELAY_PATH + "/{name}"
 RELAY_METHODS = ["GET", "POST", "DELETE"]
+REFUSED_TEXT = "This connector tool can't run here."
 #: A JSON-RPC request body; anything larger is refused before it is read in full.
 MAX_BODY_BYTES = 4 * 1024 * 1024
 #: Gap allowed between bytes of a POST answer, a tool call's SSE stream included.
@@ -199,22 +219,34 @@ def build_relay_clients(servers: Iterable[SignedIdentityServer]) -> dict[str, ht
     return clients
 
 
-async def read_capped_body(request: Request) -> bytes | None:
-    """The request body, or None once it passes `MAX_BODY_BYTES`."""
+async def read_capped_body(request: Request, *, limit: int = MAX_BODY_BYTES) -> bytes | None:
+    """The request body, or None once it passes the byte limit."""
     declared = request.headers.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+    if declared is not None and declared.isdigit() and int(declared) > limit:
         return None
     body = bytearray()
     async for chunk in request.stream():
-        body += chunk
-        if len(body) > MAX_BODY_BYTES:
+        if len(body) + len(chunk) > limit:
             return None
+        body.extend(chunk)
     return bytes(body)
 
 
 async def _await_turn(
     lookup: Callable[[], Awaitable[SessionTurn]], wait: TurnWait
 ) -> tuple[SessionTurn, float | None]:
+    return await _await_lookup(
+        lookup, wait, pending=lambda turn: turn.pending, unavailable=SessionTurn(pending=True)
+    )
+
+
+async def _await_lookup[T](
+    lookup: Callable[[], Awaitable[T]],
+    wait: TurnWait,
+    *,
+    pending: Callable[[T], bool],
+    unavailable: T,
+) -> tuple[T, float | None]:
     """The turn `lookup` finds, looking again with a growing pause while it is pending, and
     the seconds it waited (None when found at once). One deadline bounds every look and pause;
     past it the answer is pending. Holds no connection while it sleeps."""
@@ -224,14 +256,14 @@ async def _await_turn(
     try:
         async with asyncio.timeout(wait.timeout_s):
             found = await lookup()
-            if not found.pending:
+            if not pending(found):
                 return found, None
-            while found.pending:
+            while pending(found):
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, wait.poll_max_s)
                 found = await lookup()
     except TimeoutError:
-        found = SessionTurn(pending=True)
+        found = unavailable
     return found, loop.time() - start
 
 
@@ -249,6 +281,14 @@ def _lists_tools(parsed: object) -> bool:
     them, each `_is_listing`. An unreadable body (None) is not."""
     messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
     return all(_is_listing(message) for message in messages)
+
+
+def _requests_tool_list(parsed: object) -> bool:
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    return any(
+        isinstance(item, dict) and cast("dict[str, object]", item).get("method") == "tools/list"
+        for item in messages
+    )
 
 
 #: A logged method name is clipped to this, and a batch names at most `_LOGGED_METHODS`.
@@ -363,6 +403,149 @@ async def _held_in_audience_mode_on(
     return audience.contained or (hold.client and audience.team_by_mark)
 
 
+async def _credential_room(
+    session: AsyncSession, source: AuthenticatedSource, who: Attributed, *, now: datetime
+) -> str | None | Pending:
+    """Return the parent room, None if unplaced, or an empty ID if it cannot be resolved."""
+    binding = source.binding
+    if isinstance(who.origin, WatchPoll):
+        watch = who.origin.watch
+        return None if watch.delivery == "dm" else watch.parent_channel_id or ""
+    if binding.routine_id is not None:
+        destination = binding.destination
+        if destination == DM_ROUTINE_DESTINATION:
+            return None
+        kind, _, address = (destination or "").partition(":")
+        channel, _, parent = address.partition(":")
+        if kind == "channel":
+            return channel
+        if kind == "thread":
+            return parent
+        routine = await get_routine(session, binding.routine_id, tenant_id=source.tenant_id)
+        return None if routine is not None and routine.destination_kind in (None, "dm") else ""
+    if binding.workflow_run_id is not None:
+        step = (
+            who.origin.step
+            if isinstance(who.origin, WorkflowStep)
+            else await bound_step(
+                session,
+                tenant_id=source.tenant_id,
+                run_id=binding.workflow_run_id,
+                execution_id=binding.execution,
+                agent_name=binding.agent_name,
+            )
+        )
+        if step is None or step.subject.created_by_user_id != binding.owner:
+            return ""
+        if step.subject.destination_kind in (None, "dm"):
+            return None
+        conversation = routine_conversation(step.subject)
+        return (
+            (conversation.get("parent_channel_id") or conversation.get("channel_id") or "")
+            if conversation is not None
+            else ""
+        )
+    if binding.session_key is None:
+        return source.held_channel()
+    origin = turn_of(who)
+    if origin is not None:
+        return origin.parent_channel_id if origin_place(origin) == "channel" else None
+    row = await get_thread_session_by_id(session, id=binding.session_key)
+    if row is not None:
+        if (row.tenant_id, row.account_id, row.platform) != (
+            source.tenant_id,
+            source.account_id,
+            source.platform,
+        ):
+            return ""
+        if row.thread_id.startswith(DM_SCOPE_PREFIX):
+            return None
+        return row.origin_channel_id or row.channel_id or row.thread_id
+    if binding.grant is not None:
+        origin = await get_session_origin(
+            session,
+            tenant_id=source.tenant_id,
+            account_id=source.account_id,
+            platform=source.platform,
+            chat_session_id=binding.grant,
+            now=now,
+        )
+    if origin is None:
+        return Pending("turn")
+    if (
+        derive_agent_uuid(tenant_id=source.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
+        != source.agent_id
+    ):
+        return ""
+    return origin.parent_channel_id if origin_place(origin) == "channel" else None
+
+
+def _might_have_room(source: AuthenticatedSource, who: Attributed) -> bool:
+    binding = source.binding
+    if (
+        binding.agent_chat is not None
+        or binding.chat_grant is not None
+        or binding.dm_channel is not None
+        or binding.destination == DM_ROUTINE_DESTINATION
+    ):
+        return False
+    if isinstance(who.origin, WatchPoll):
+        return who.origin.watch.delivery != "dm"
+    if isinstance(who.origin, WorkflowStep):
+        return who.origin.step.subject.destination_kind not in (None, "dm")
+    if binding.routine_id is not None or binding.workflow_run_id is not None:
+        return True
+    if (origin := turn_of(who)) is not None:
+        return origin_place(origin) == "channel"
+    return binding.session_key is not None or source.held_channel() is not None
+
+
+_HANDSHAKE_METHODS = ("initialize", "notifications/initialized", "ping")
+
+
+def _is_handshake(message: object) -> bool:
+    return isinstance(message, dict) and cast("dict[str, object]", message).get("method") in (
+        _HANDSHAKE_METHODS
+    )
+
+
+def _closed_reply(method: str, parsed: object, server: str) -> Response | None:
+    """Keep handshake traffic working without forwarding requests for tools."""
+    if method != "POST":
+        return Response(status_code=405)
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    fields = [cast("dict[str, JsonValue]", item) for item in messages if isinstance(item, dict)]
+    if messages and all(_is_handshake(item) for item in messages):
+        return None
+    replies: list[dict[str, JsonValue]] = []
+    for item in fields:
+        if "id" not in item:
+            continue
+        reply: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": item["id"]}
+        match item.get("method"):
+            case "initialize":
+                reply["result"] = {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": server, "version": "0"},
+                }
+            case "tools/list":
+                reply["result"] = {"tools": []}
+            case "tools/call":
+                reply["result"] = {
+                    "isError": True,
+                    "content": [{"type": "text", "text": REFUSED_TEXT}],
+                }
+            case "ping":
+                reply["result"] = {}
+            case _:
+                reply["error"] = {"code": -32601, "message": "Method not found"}
+        replies.append(reply)
+    if not replies:
+        return Response(status_code=202)
+    return JSONResponse(replies if isinstance(parsed, list) else replies[0])
+
+
 def _refused(
     status: int,
     reason: str,
@@ -409,6 +592,12 @@ def _claimed_tenant(claims: Mapping[str, object]) -> uuid.UUID | None:
         return None
 
 
+def _turn_not_bound(server: SignedIdentityServer, tenant_id: uuid.UUID) -> Response:
+    return _refused(
+        503, "turn_not_bound", server=server, tenant_id=tenant_id, headers={"retry-after": "5"}
+    )
+
+
 async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | None:
     """The tenant a valid bearer names, so a refusal before its server is known is reported."""
     header = request.headers.get("authorization", "")
@@ -437,9 +626,18 @@ def _operation(
 
 
 def _tool_name(parsed: object) -> str | None:
-    """The tool a parsed `tools/call` names, clipped; never its arguments."""
-    name = called_tool(parsed)
-    return name[:64] if name is not None else None
+    """The tool a parsed `tools/call` names, clipped and safe for a log line. A batch's
+    distinct ones are joined like `_methods`; a comma inside a name is replaced."""
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    names: dict[str, None] = {}
+    for message in messages:
+        if (name := called_tool(message)) is not None:
+            clean = (char if char.isprintable() and char != "," else "?" for char in name[:64])
+            names["".join(clean)] = None
+    shown = list(names)[:_LOGGED_METHODS]
+    if len(names) > len(shown):
+        shown.append(f"+{len(names) - len(shown)}")
+    return ",".join(shown) or None
 
 
 def _relay_reads(
@@ -489,7 +687,7 @@ def _relay_reads(
 
 def known_servers(identity: McpIdentitySettings) -> dict[str, SignedIdentityServer]:
     """Return which configured server each name selects."""
-    return {server.name: server for server in identity.servers}
+    return {server.name: server for server in (*identity.ordinary_servers, *identity.doors)}
 
 
 def build_identity_relay_route(
@@ -517,6 +715,8 @@ def build_identity_relay_route(
         if server is None:
             tenant = await _bearer_tenant(auth, request)
             return _refused(404, "unknown_server", tenant_id=tenant, sessions=sessionmaker)
+        if isinstance(server, DoorServer):
+            return _refused(503, "receiver_not_ready", server=server)
         header = request.headers.get("authorization", "")
         if not header.lower().startswith("bearer "):
             return _refused(401, "no_bearer", server=server)
@@ -622,6 +822,7 @@ def build_identity_relay_route(
                 parse_hold_claim(claims[HOLD_CLAIM]).channel_id if HOLD_CLAIM in claims else None
             ),
         )
+        tool_list = request.method == "POST" and _requests_tool_list(parsed)
         reads = _relay_reads(source, sessionmaker, clock, turn_wait, server, public_url, parsed)
         who = await verify(
             source,
@@ -633,13 +834,7 @@ def build_identity_relay_route(
             unreadable=unreadable,
         )
         if isinstance(who, Pending):
-            return _refused(
-                503,
-                "turn_not_bound",
-                server=server,
-                tenant_id=tenant_id,
-                headers={"retry-after": "5"},
-            )
+            return _turn_not_bound(server, tenant_id)
         if isinstance(who, Refused):
             return _refused(
                 400 if who.reason == "bad_body" else 403,
@@ -650,6 +845,51 @@ def build_identity_relay_route(
             )
         if isinstance(who, (MissingStart, Revoked, ReadFailed)):
             raise AssertionError("execution checks unavailable")
+        if platform == "discord" and not _is_handshake(parsed) and _might_have_room(source, who):
+            async with sessionmaker() as session:
+                room_pending = False
+
+                async def lookup_room() -> str | None | Pending:
+                    room = await _credential_room(session, source, who, now=clock())
+                    if isinstance(room, Pending):
+                        # The wait never sleeps while holding a database connection.
+                        await session.commit()
+                    return room
+
+                async def room_for_rule() -> str | None:
+                    nonlocal room_pending
+                    if server.auth == "bearer" and tool_list and binding.session_key is not None:
+                        room, _ = await _await_lookup(
+                            lookup_room,
+                            turn_wait,
+                            pending=lambda value: isinstance(value, Pending),
+                            unavailable=Pending("turn"),
+                        )
+                    else:
+                        room = await lookup_room()
+                    room_pending = tool_list and isinstance(room, Pending)
+                    return "" if isinstance(room, Pending) else room
+
+                close_reason = await identity_server_closure(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    room=room_for_rule,
+                )
+            if room_pending:
+                return _turn_not_bound(server, tenant_id)
+            if (
+                close_reason
+                and (reply := _closed_reply(request.method, parsed, server.name)) is not None
+            ):
+                log.info(
+                    "mcp_identity.room_closed",
+                    server=server.name,
+                    tenant_id=str(tenant_id),
+                    tool=_tool_name(parsed),
+                    reason=close_reason,
+                )
+                return reply
         origin, now, held = turn_of(who), who.now, who.held
         headers = {
             name: value
@@ -661,7 +901,11 @@ def build_identity_relay_route(
             headers["authorization"] = f"Bearer {bearer.get_secret_value()}"
         else:
             assert tokens is not None
-            headers["authorization"] = f"Bearer {tokens.token(plain_claims(who, server), now=now)}"
+            try:
+                signed = tokens.token(plain_claims(who, server), now=now)
+            except ReservedAudience:
+                return _refused(503, "receiver_not_ready", server=server)
+            headers["authorization"] = f"Bearer {signed}"
         if request.method in ("GET", "DELETE"):
             body = b""
         if server.requester_meta and request.method == "POST":
@@ -729,14 +973,26 @@ def build_identity_relay_route(
             _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "502")
             return Response(status_code=502)
         # An upstream 5xx is a failed relay for alerting; the call still reaches the caller.
-        # The tool name is read for failure lines only, never on the success path.
+        # The parsed body, credential and binding already in hand supply these log fields.
         held_ms = round(held * 1000)
+        tool = _tool_name(parsed)
+        run_ids = {
+            name: str(value)
+            for name, value in (
+                ("routine_id", binding.routine_id),
+                ("workflow_run_id", binding.workflow_run_id),
+                ("watch_id", binding.watch_id),
+            )
+            if value is not None
+        }
         if response.status_code >= 500:
             log.warning(
                 "mcp_identity.relay_failed",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(parsed),
+                tool=tool,
+                agent_id=str(agent_id),
+                **run_ids,
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,
@@ -752,6 +1008,9 @@ def build_identity_relay_route(
                 "mcp_identity.request_relayed",
                 server=server.name,
                 tenant_id=str(tenant_id),
+                tool=tool,
+                agent_id=str(agent_id),
+                **run_ids,
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,

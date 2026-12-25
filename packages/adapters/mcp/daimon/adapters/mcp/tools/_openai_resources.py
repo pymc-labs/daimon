@@ -30,6 +30,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.stores.domain import TurnOriginRow
 from fastmcp.exceptions import ToolError
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
@@ -61,7 +62,8 @@ async def openai_skill_host(
             session,
             channel_ref(auth.tenant_id, origin.platform, origin.parent_channel_id),
         )
-    if revision is None or revision.profile == ANTHROPIC_PROFILE:
+    # A self-hosted agent's skills are Daimon's own records, so the common path serves them.
+    if revision is None or revision.profile in (ANTHROPIC_PROFILE, LOOP.profile_id):
         return None
     if revision.profile != OPENAI_PROFILE:
         raise ToolError(

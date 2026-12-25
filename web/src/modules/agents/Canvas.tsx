@@ -18,7 +18,7 @@ import { useAgentKeys, useCodingKeys, useKnowledge } from "./setup/api"
 import { GithubFacts } from "./setup/GithubPanel"
 import { Dot, Locked, Pill, PlaceIcon, RuleChip } from "./bits"
 import { bounds, depLine, layoutNarrow, layoutRing, spine, spoke, type Box, type Group, type Pt, type Size } from "./layout"
-import { EFFORT_LABEL, placeName } from "./lib"
+import { EFFORT_LABEL, placeName, priceLine } from "./lib"
 import { nodeId, nodeUi } from "./nodes/registry"
 import type { Agent, AgentConfig, AgentNode as ConnectionNode, Catalog } from "./types"
 import { useWheelZoom } from "./zoom"
@@ -161,7 +161,7 @@ function AgentNode() {
           {agent.co_owners.length > 0 && <span className="text-faint">+{agent.co_owners.length}</span>}
         </span>
         <span className="text-muted-foreground">Last 30 days</span>
-        <Money usd={agent.spend_usd} />
+        <Money usd={agent.spend_usd} estimated={agent.spend_estimated} />
         <span className="text-muted-foreground">Last used</span>
         <Ago iso={agent.last_used_at} />
       </div>
@@ -201,7 +201,7 @@ function ModelNode() {
           {config.model.backend === "anthropic" && config.model.effort && <Pill>{EFFORT_LABEL[config.model.effort]}</Pill>}
         </div>
         <div className="text-xs text-muted-foreground">
-          {PROVIDER[config.model.backend]}{c && <span className="text-faint">, ${c.in_usd} in / ${c.out_usd} out per million</span>}
+          {PROVIDER[config.model.backend]}{c && <span className="text-faint">, {priceLine(c)}</span>}
         </div>
       </div>
     </Card>

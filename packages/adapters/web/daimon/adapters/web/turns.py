@@ -19,7 +19,13 @@ import structlog
 from daimon.adapters.web.cards import WebCards
 from daimon.adapters.web.control_cards import WebControlCards
 from daimon.adapters.web.credential_cards import WebCredentialCards
-from daimon.adapters.web.files import attachment_prompt, keep_output, seal_attachment
+from daimon.adapters.web.files import (
+    attachment_files,
+    attachment_prompt,
+    attachment_videos,
+    keep_output,
+    seal_attachment,
+)
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.adapters.web.refusals import busy, failed, refusal_for
 from daimon.adapters.web.stream import StreamRegistry, TurnStream
@@ -265,8 +271,10 @@ class WebTurns:
                     status=status,
                     cost_usd=cost_usd,
                     duration_ms=ms,
+                    usage_refs=lifecycle.usage_refs,
                 )
                 if row is not None:
+                    [row] = await chat_store.priced(session, [row], markup=self.deps.markup)
                     await chat_store.update_thread(
                         session, thread_id=thread.id, updated_at=datetime.now(UTC)
                     )
@@ -335,6 +343,7 @@ class WebTurns:
                         channel_id=place,
                         thread_id=key,
                         caller_id=principal.external_id,
+                        default=self.deps.deployment_default,
                     ):
                         await self._admitted(
                             person,
@@ -354,9 +363,12 @@ class WebTurns:
             await asyncio.shield(self._end(lifecycle, "stopped"))
             raise
         except Exception as exc:
-            log.error("web.turn.failed", thread_id=str(thread.id), exc_info=exc)
-            capture_exception_with_scope(exc)
-            await self._end(lifecycle, "done", failed())
+            if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":
+                await self._end(lifecycle, "done", refusal_for(exc))
+            else:
+                log.error("web.turn.failed", thread_id=str(thread.id), exc_info=exc)
+                capture_exception_with_scope(exc)
+                await self._end(lifecycle, "done", failed(exc))
         finally:
             self._cancels.pop(thread.id, None)
             self.lifecycles.pop(thread.id, None)
@@ -579,6 +591,8 @@ class WebTurns:
                     for m in earlier
                     if m.seq < message.seq and m.content
                 ]
+                if not previous:
+                    return f"{controls}\n\n{prefix}{said(message)}"
                 history = render_previous_session(
                     bounded_turns(previous, admission.dm_history),
                     from_agent_name=admission.agent.name,
@@ -592,7 +606,11 @@ class WebTurns:
                 platform="web",
                 thread_id=key,
                 external_user_id=principal.external_id,
-                user_message=f"{controls}\n\n{prefix}{said(message)}",
+                user_message=(
+                    f"{controls}\n\n{prefix}{said(message)}"
+                    if prepared.reused or prepared.continuity.has_previous_session
+                    else await reseed()
+                ),
                 # Page text never briefs the agent's MCP servers or counts as the person's question.
                 request_text=None if message.blocks.from_page or watch else message.content,
                 # A watch's turn reads and reports, unattended (`watch_turn`).
@@ -605,6 +623,18 @@ class WebTurns:
                 reseed_user_message=reseed,
                 recovery_lifecycle=lambda fresh: self._recover(thread.id, fresh, lifecycle),
                 image_blocks=images or None,
+                video_attachments=attachment_videos(
+                    self.sessionmaker,
+                    tenant_id=tenant_id,
+                    person_id=thread.person_id,
+                    files=message.blocks.attachments,
+                ),
+                workspace_files=attachment_files(
+                    self.sessionmaker,
+                    tenant_id=tenant_id,
+                    person_id=thread.person_id,
+                    files=message.blocks.attachments,
+                ),
                 render_interval_s=self.web.render_interval_s,
                 deadline=deadline,
                 confirm_write=self.cards.hook(
@@ -614,6 +644,7 @@ class WebTurns:
             )
         if (observation := current_outcome.get()) is not None:
             lifecycle.cost_usd = observation.billed_cost(deps.markup)
+            lifecycle.usage_refs = observation.usage_refs()
         if self._cancels.get(thread.id, cancel).is_set():
             await lifecycle.finish("stopped")
         elif outcome.state.error is not None:
@@ -624,15 +655,10 @@ class WebTurns:
                 exc_info=outcome.state.error,
             )
             finish_with_error(outcome.state.error)
-            await lifecycle.finish("done", card=failed())
+            await lifecycle.finish("done", card=failed(outcome.state.error))
         else:
             used_tools = any(isinstance(b, ToolUseBlock) for b in outcome.state.content)
-            revision = admission.backend_revision
-            if (
-                used_tools
-                and outcome.outputs is not None
-                and (revision is None or revision.backend != "selfhosted")
-            ):
+            if used_tools and outcome.outputs is not None:
                 lifecycle.files = await self._outputs(outcome.outputs, tenant_id, thread.person_id)
             async with self.sessionmaker() as session:
                 published = await artifact_store.published_in(

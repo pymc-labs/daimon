@@ -53,7 +53,7 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
         run: python3 scripts/ci/plan.py tests --base "$BASE"
 
-  # The delivery-flow rules (CLAUDE.md, CONTRIBUTING.md), checked on the merge
+  # The delivery-flow rules (AGENTS.md, CONTRIBUTING.md), checked on the merge
   # result against its base. No path filter and no `needs`, so it always
   # reports and can be a required check. Stdlib only: no dependency install.
   conventions:
@@ -67,6 +67,59 @@ jobs:
       # is the base. Pushes and manual runs check the tree only.
       - name: conventions
         run: python3 scripts/check_conventions.py ${{ github.event_name == 'pull_request' && '--base HEAD^1' || '' }}
+      - name: patched permission checks (advice)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 scripts/check_test_patches.py --base HEAD^1
+
+  # What a pull request does to the tests that were there before it: tests removed, checks
+  # dropped, sentences no test names any more. A report on the run's summary page; it is in no
+  # other job's `needs` and is not a required check. The old tests run only when a row has one.
+  tests-changed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:18-alpine
+        env:
+          POSTGRES_USER: daimon
+          POSTGRES_PASSWORD: daimon
+          POSTGRES_DB: daimon
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U daimon"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    env:
+      DAIMON_DATABASE__URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon
+      DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test
+      ROWS: ${{ github.workspace }}/../tests-changed.json
+      # The runner has four cores; the default, two, is for a developer's machine.
+      TESTS_CHANGED_WORKERS: "4"
+      TMPDIR: /dev/shm
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
+      - name: list what the change does to existing tests
+        id: list
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 scripts/ci/tests_changed.py list --rows "$ROWS"
+      - if: steps.list.outputs.old-tests == 'true'
+        uses: ./.github/actions/setup-daimon
+        with:
+          database: "true"
+      - name: run the old version of those tests
+        if: steps.list.outputs.old-tests == 'true'
+        timeout-minutes: 8
+        run: uv run python scripts/ci/tests_changed.py run --rows "$ROWS"
+      - name: show the table
+        if: always() && steps.list.outcome == 'success'
+        run: python3 scripts/ci/tests_changed.py show --rows "$ROWS"
 
   lint:
     needs: changes
@@ -102,6 +155,9 @@ jobs:
 
       - name: lint test anti-patterns
         run: bash scripts/lint_anti_patterns.sh
+
+      - name: artifact style lint self-test
+        run: python3 defaults/skills/pymc-artifact-style/lint/test_publish_lint.py
 
       - name: tariff expiry warnings
         continue-on-error: true
@@ -207,7 +263,8 @@ jobs:
         with:
           name: ${{ matrix.suite }}-shard-${{ matrix.shard }}-junit
           path: ${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
-          if-no-files-found: ignore
+          overwrite: true
+          if-no-files-found: error
 
   # Exercise the staging switches together, and the production pins (both
   # backend switches off), through real turn and native agent entry points.
@@ -260,7 +317,8 @@ jobs:
         with:
           name: staging-config-${{ matrix.configuration }}-junit
           path: staging-config-${{ matrix.configuration }}.xml
-          if-no-files-found: ignore
+          overwrite: true
+          if-no-files-found: error
 
   # The offline journey end-to-ends (TARGET-V2 J1-J10): each is a user's plain ask
   # driven through the real production path with fake providers. A dedicated, named
@@ -325,7 +383,8 @@ jobs:
         with:
           name: journeys-${{ matrix.leg }}-junit
           path: journeys-${{ matrix.leg }}.xml
-          if-no-files-found: ignore
+          overwrite: true
+          if-no-files-found: error
 
   # Sharded like pytest-db (same plugin, same duration table, checked by
   # shard-check), but with two xdist workers per leg and the hang diagnostics
@@ -382,7 +441,8 @@ jobs:
         with:
           name: ${{ matrix.suite }}-shard-${{ matrix.shard }}-junit
           path: ${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
-          if-no-files-found: ignore
+          overwrite: true
+          if-no-files-found: error
       - name: Discord hang diagnostics
         if: always() && steps.discord-pytest.outcome != 'success'
         env:
@@ -433,16 +493,39 @@ jobs:
           chmod 755 "$codex_dir/codex-x86_64-unknown-linux-musl"
           echo "HARNESS_CODEX_BINARY=$codex_dir/codex-x86_64-unknown-linux-musl" >> "$GITHUB_ENV"
           "$codex_dir/codex-x86_64-unknown-linux-musl" --version | grep -Fx 'codex-cli 0.162.1'
+      - name: Install ripgrep (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: sudo apt-get install -y --no-install-recommends ripgrep
+      - name: Install pinned pi (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: |
+          pi_dir=$(mktemp -d)
+          curl --fail --location --retry 3 \
+            https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-linux-x64.tar.gz \
+            --output "$pi_dir/pi.tar.gz"
+          echo "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82  $pi_dir/pi.tar.gz" | sha256sum --check
+          tar -xzf "$pi_dir/pi.tar.gz" -C "$pi_dir"
+          echo "HARNESS_PI_BINARY=$pi_dir/pi/pi" >> "$GITHUB_ENV"
+          "$pi_dir/pi/pi" --version | grep -Fx '1.10.0'
       - name: pytest (${{ matrix.suite }})
         run: >-
           uv run pytest ${{ matrix.paths }} -n 4 --dist worksteal --timeout=300
           --durations=50 --junitxml=${{ matrix.suite }}.xml
+      # The viewer draws a PDF under its own CSP in headless Chromium. Playwright stays out of
+      # the locked dependencies, as in pytest-notebook-host.
+      - name: pytest (report-host, real browser)
+        if: matrix.suite == 'report-host'
+        run: |
+          uv run --with playwright==1.63.0 playwright install --with-deps chromium
+          uv run --with playwright==1.63.0 pytest apps/report-host/tests/test_viewer_browser.py -m slow \
+            --durations=50 --junitxml=report-host-browser.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: ${{ matrix.suite }}-junit
-          path: ${{ matrix.suite }}.xml
-          if-no-files-found: ignore
+          path: ${{ matrix.suite }}*.xml
+          overwrite: true
+          if-no-files-found: error
 
   # The mux tests against an environment that holds only daimon-mux, its extras (the
   # provider SDKs and `testing`) and the two pytest plugins CI runs with, so a stray
@@ -486,7 +569,8 @@ jobs:
         with:
           name: mux-standalone-junit
           path: mux-standalone.xml
-          if-no-files-found: ignore
+          overwrite: true
+          if-no-files-found: error
 
   door-standalone:
     needs: changes
@@ -500,33 +584,43 @@ jobs:
           enable-cache: false
       - name: build the door-only environment
         run: |
-          uv venv "$RUNNER_TEMP/door-venv" --python 3.12
           uv export --quiet --frozen --no-hashes --no-emit-workspace --package daimon-door \
             --no-header -o "$RUNNER_TEMP/door-requirements.txt"
           uv export --quiet --frozen --no-hashes --no-emit-workspace --all-packages --all-extras --all-groups \
             --no-header -o "$RUNNER_TEMP/lock-pins.txt"
           uv build --package daimon-door --wheel --out-dir "$RUNNER_TEMP/door-wheel"
-          uv pip install --python "$RUNNER_TEMP/door-venv/bin/python" \
-            -r "$RUNNER_TEMP/door-requirements.txt" -c "$RUNNER_TEMP/lock-pins.txt" \
-            hypothesis pytest-xdist pytest-timeout
-          uv pip install --python "$RUNNER_TEMP/door-venv/bin/python" --no-deps \
-            "$RUNNER_TEMP"/door-wheel/daimon_door-*.whl
+          for version in 3.12 3.14; do
+            venv="$RUNNER_TEMP/door-$version"
+            uv venv "$venv" --python "$version"
+            uv pip install --python "$venv/bin/python" \
+              -r "$RUNNER_TEMP/door-requirements.txt" -c "$RUNNER_TEMP/lock-pins.txt" \
+              hypothesis pytest-xdist pytest-timeout
+            uv pip install --python "$venv/bin/python" --no-deps \
+              "$RUNNER_TEMP"/door-wheel/daimon_door-*.whl
+          done
       - name: daimon is not importable and daimon_door is the installed wheel
         run: |
-          py="$RUNNER_TEMP/door-venv/bin/python"
+          py="$RUNNER_TEMP/door-3.12/bin/python"
           if "$py" -c "import daimon"; then echo "daimon is importable"; exit 1; fi
           "$py" -c "import daimon_door; assert 'site-packages' in daimon_door.__file__, daimon_door.__file__"
       - name: pytest (door only, its public names included)
         run: >-
-          "$RUNNER_TEMP/door-venv/bin/python" -m pytest
+          "$RUNNER_TEMP/door-3.12/bin/python" -m pytest
           -c packages/door/pytest-standalone.ini --rootdir . packages/door/tests
           -n 2 --timeout=120 --durations=50 --junitxml=door-standalone.xml
+      - name: pytest (door only, Unicode 16)
+        run: >-
+          "$RUNNER_TEMP/door-3.14/bin/python" -m pytest
+          -c packages/door/pytest-standalone.ini --rootdir . packages/door/tests/test_document.py
+          -k 'unicode_table_is_written_again_unchanged or whole_address_rule'
+          -n 2 --timeout=120 --durations=50 --junitxml=door-standalone-unicode.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: door-standalone-junit
-          path: door-standalone.xml
-          if-no-files-found: ignore
+          path: door-standalone*.xml
+          overwrite: true
+          if-no-files-found: error
 
   pytest-notebook-host:
     needs: changes
@@ -537,6 +631,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/setup-daimon
       - name: pytest (notebook-host)
+        env:
+          # Runs test_validation.py, which spawns a real `marimo export`.
+          DAIMON_NOTEBOOK_VALIDATION_IT: "1"
         run: >-
           uv run pytest apps/notebook-host -n 4 --dist worksteal --timeout=300
           --durations=50 --junitxml=notebook-host.xml
@@ -550,12 +647,22 @@ jobs:
           uv run --with playwright==1.63.0 pytest
           apps/notebook-host/tests/test_notebook_origin_browser.py -m slow
           --durations=50 --junitxml=notebook-host-browser.xml
+      # The per-notebook uid jail, as root: the runner's own user cannot drop to another uid.
+      - name: pytest (notebook-host, uid jail as root)
+        run: |
+          touch notebook-host-jail.xml  # the one file the container may write
+          docker run --rm -v "$PWD:/repo:ro" -v "$(command -v uv):/usr/local/bin/uv:ro" \
+            -v "$PWD/notebook-host-jail.xml:/notebook-host-jail.xml" -w /repo -e UV_PROJECT_ENVIRONMENT=/opt/venv \
+            -e PYTHONDONTWRITEBYTECODE=1 mirror.gcr.io/library/python:3.12-slim-bookworm sh -c '
+              uv sync --quiet --frozen --package notebook-host --group dev &&
+              /opt/venv/bin/python -m pytest apps/notebook-host/tests/test_jail_privilege.py -m slow -p no:cacheprovider --durations=50 --junitxml=/notebook-host-jail.xml'
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: notebook-host-junit
           path: notebook-host*.xml
-          if-no-files-found: ignore
+          overwrite: true
+          if-no-files-found: error
 
   # Collect-only, so it needs no database: every sharded suite's legs together
   # must collect exactly what the suite collects unsharded, each test file in
@@ -571,6 +678,24 @@ jobs:
       - uses: ./.github/actions/setup-daimon
       - name: shards cover each suite exactly once
         run: uv run python scripts/check_ci_shards.py
+
+  # Report whether each selected test job succeeded and each report ran a test.
+  # Run even when a dependency fails or is skipped so the summary can explain what happened.
+  tests-ran:
+    needs: [changes, pytest-db, pytest-staging-config, journeys-offline, pytest-discord, pytest-light, mux-standalone, door-standalone, pytest-notebook-host, image-smoke, eval-sandbox-image]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-junit"
+          path: junit
+      - name: selected tests ran
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci/tests_ran.py junit
 
   # Pull requests and self-hosted main runs without GCP config exercise the
   # three service Dockerfiles and the compute-session image without publishing
@@ -677,7 +802,9 @@ jobs:
       - name: simulated turns on the image's own Python
         # Versions match uv.lock (tests/test_ci_workflow_contract.py checks).
         run: >-
+          touch image-smoke.xml && chmod a+w image-smoke.xml &&
           docker run --rm --network host -v "$PWD:/src:ro" -w /src
+          -v "$PWD/image-smoke.xml:/image-smoke.xml"
           -e DAIMON_DATABASE__TEST_URL -e GITHUB_ACTIONS -e CI
           -e PYTHONPATH=/src/packages/testing
           --entrypoint sh daimon:smoke -c
@@ -685,7 +812,14 @@ jobs:
           pytest==9.0.3 pytest-asyncio==1.3.0 pytest-timeout==2.4.0 pytest-xdist==3.8.0
           hypothesis==6.170.5
           && exec python -m pytest tests/simulated -p no:cacheprovider -n 4 --dist worksteal
-          --timeout=300 --durations=50'
+          --timeout=300 --durations=50 --junitxml=/image-smoke.xml'
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: image-smoke-junit
+          path: image-smoke.xml
+          overwrite: true
+          if-no-files-found: error
 
   # Upgrades a database from the latest release and from the parent commit to
   # this tree's head as a role that is not a superuser, with rows in place.
@@ -738,8 +872,19 @@ jobs:
         run: docker run --rm daimon-harness:test python -c 'import numpy, pandas, pymc, pymc_marketing, daimon_harness.service'
       - name: pinned Codex version
         run: docker run --rm daimon-harness:test codex --version | grep -Fx 'codex-cli 0.162.1'
+      - name: pinned pi version
+        run: docker run --rm daimon-harness:test pi --version | grep -Fx '1.10.0'
+      - name: pi arm64 archive checksum
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/harness/Dockerfile
+          target: pi
+          build-args: TARGETARCH=arm64
       - name: tool UID cannot access the Codex relay
         run: docker run --rm -i daimon-harness:test python - < apps/harness/tests/codex_relay_probe.py
+      - name: pi runs as its own identity and cannot read the journal or a tool home
+        run: docker run --rm -i daimon-harness:test python - < apps/harness/tests/pi_probe.py
       - name: isolated tool identities
         run: docker run --rm -i -e HARNESS_PROBE_PID_BURN=1 daimon-harness:test python - < apps/harness/tests/image_probe.py
       - name: managed identity startup without an API key
@@ -824,6 +969,44 @@ jobs:
         run: >-
           uv run pytest packages/core/tests/evals/test_sandbox_pod.py -n 4 --dist worksteal
           --timeout=600 -rA --durations=50 --junitxml=eval-sandbox-image.xml
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: eval-sandbox-image-junit
+          path: eval-sandbox-image.xml
+          overwrite: true
+          if-no-files-found: error
+
+  # The pool manager on a real Docker Engine: the Compose service, a throwaway project, and a
+  # scripted fake model server on the runner as the only upstream. Nothing is published.
+  harness-pool:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'harness-pool')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - name: harness image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/harness/Dockerfile
+          cache-from: type=gha,scope=harness
+          load: true
+          tags: daimon-harness:pool-test
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
+      - name: probe environment
+        run: uv sync --locked --package daimon-harness
+      - name: pool manager
+        env:
+          POOL_IMAGE: daimon-harness:pool-test
+          PYTHONUNBUFFERED: "1"
+        run: uv run --no-sync python apps/harness/tests/pool_probe.py
 
   # Unique candidate tags are deliberately not the full-SHA tags consumed
   # by promote.yml. Passing digests pins staging to these exact tested images;

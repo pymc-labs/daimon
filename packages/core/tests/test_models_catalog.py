@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from datetime import date
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import pytest
 from daimon.core import pricing
 from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.constants import ALLOWED_MODEL_IDS, MODEL_DISPLAY_NAMES
-from daimon.core.models_catalog import catalog_model, claude_model_choices, list_model_choices
-from daimon.core.pricing import AGENT_MODEL_PRICING
-from daimon.core.stores.domain import TenantBackendPolicy
+from daimon.core.models_catalog import (
+    OPTION_VALUE_LIMIT,
+    catalog_model,
+    claude_model_choices,
+    editor_models,
+    list_model_choices,
+    option_value,
+    other_provider_value,
+)
+from daimon.core.pricing import AGENT_MODEL_PRICING, ProviderPrice, WebSearchPrice
+from daimon.core.selfhosted_models import ModelOffer, OfferedModel, SelfhostedOffer
+from daimon.core.stores.domain import SelfHostedSetupRow, TenantBackendPolicy
 from mux.contracts.ids import ModelRef
 
 
@@ -55,25 +66,59 @@ def test_claude_model_choices_labels_match_display_names() -> None:
         )
 
 
-def _tenant(*enabled: str) -> TenantBackendPolicy:
-    return TenantBackendPolicy(
-        tenant_id=uuid.uuid4(),
-        revision="1",
-        enabled_backends=("anthropic", *enabled),  # type: ignore[arg-type]
+def _offer(*enabled: str, models: tuple[str, ...] = ()) -> ModelOffer:
+    """A tenant enabling `enabled`, whose harness offers `models` (self-hosted on when given)."""
+    tenant_id = uuid.uuid4()
+    setup = SelfHostedSetupRow(
+        tenant_id=tenant_id,
+        environment_id="sh_env_a",
+        agent_id="sh_agent_a",
+        harness_origin="https://harness.example",
+        auth_ref="TOKEN",
+        default_model=models[0] if models else "none",
     )
+    offered = tuple(
+        OfferedModel(
+            id=model,
+            name=f"Model {model}",
+            provider="gateway",
+            context_window=None,
+            max_output_tokens=None,
+            input=frozenset({"text"}),
+            supports=frozenset({"tools"}),
+            price=ProviderPrice(
+                provider="selfhosted",
+                model=model,
+                checked_on=date(2026, 12, 17),
+                input=Decimal(1),
+                output=Decimal(2),
+                cache_read=Decimal(0),
+            ),
+            request_usd=Decimal(0),
+            price_source="reported",
+            fetched_at=datetime(2026, 12, 17, tzinfo=UTC),
+        )
+        for model in models
+    )
+    policy = TenantBackendPolicy(
+        tenant_id=tenant_id,
+        revision="1",
+        enabled_backends=("anthropic", *enabled, *(("selfhosted",) if models else ())),  # type: ignore[arg-type]
+    )
+    return ModelOffer(policy, SelfhostedOffer(setup, offered) if models else None)
 
 
 def test_catalog_hides_a_provider_the_tenant_has_not_enabled() -> None:
     """A tenant allowing Gemini only sees Claude and Gemini, never OpenAI."""
     providers = {
-        choice.provider for choice in list_model_choices(tenant=_tenant("gemini"), default=None)
+        choice.provider for choice in list_model_choices(offer=_offer("gemini"), default=None)
     }
     assert providers == {"anthropic", "gemini"}, f"allowlist must hide OpenAI: {providers}"
 
 
 def test_catalog_without_provider_choice_is_claude_only() -> None:
     """No tenant policy means provider choice is off: Claude models only."""
-    providers = {choice.provider for choice in list_model_choices(tenant=None, default=None)}
+    providers = {choice.provider for choice in list_model_choices(offer=None, default=None)}
     assert providers == {"anthropic"}, f"no policy must mean Claude only: {providers}"
 
 
@@ -89,7 +134,7 @@ def test_catalog_hides_a_model_whose_price_expired(monkeypatch: pytest.MonkeyPat
         for profile, rows in pricing._PROVIDER_PRICING.items()  # pyright: ignore[reportPrivateUsage]
     }
     monkeypatch.setattr(pricing, "_PROVIDER_PRICING", expired)
-    ids = {choice.id for choice in list_model_choices(tenant=_tenant("openai"), default=None)}
+    ids = {choice.id for choice in list_model_choices(offer=_offer("openai"), default=None)}
     assert "gpt-6-astra" not in ids, "an expired price must hide the model"
     assert "gpt-6-luna" in ids, "a current price keeps its model"
 
@@ -97,9 +142,7 @@ def test_catalog_hides_a_model_whose_price_expired(monkeypatch: pytest.MonkeyPat
 def test_catalog_labels_name_model_provider_and_price() -> None:
     """Each entry reads as the model's name, its provider in plain words and its price."""
     choice = next(
-        c
-        for c in list_model_choices(tenant=_tenant("openai"), default=None)
-        if c.id == "gpt-6-luna"
+        c for c in list_model_choices(offer=_offer("openai"), default=None) if c.id == "gpt-6-luna"
     )
     assert choice.label == "GPT-6 Luna", f"label is the model's name: {choice.label}"
     assert choice.description is not None, "the description carries provider and price"
@@ -111,79 +154,141 @@ def test_catalog_flags_only_the_requested_default() -> None:
     """Exactly the default model is flagged, across providers."""
     default = ModelRef(provider="openai", id="gpt-6-luna")
     flagged = [
-        c.model
-        for c in list_model_choices(tenant=_tenant("openai"), default=default)
-        if c.is_default
+        c.model for c in list_model_choices(offer=_offer("openai"), default=default) if c.is_default
     ]
     assert flagged == [default], f"only the default is flagged: {flagged}"
 
 
 def test_catalog_model_reads_provider_and_id() -> None:
     """`provider:id`, a bare id and a name each pick a catalog model."""
-    tenant = _tenant("openai")
+    offer = _offer("openai")
     luna = ModelRef(provider="openai", id="gpt-6-luna")
-    assert catalog_model("openai:gpt-6-luna", tenant=tenant) == luna, "provider:id"
-    assert catalog_model("gpt-6-luna", tenant=tenant) == luna, "bare id"
-    assert catalog_model("GPT-6 Luna", tenant=tenant) == luna, "display name"
+    assert catalog_model("openai:gpt-6-luna", offer=offer) == luna, "provider:id"
+    assert catalog_model("gpt-6-luna", offer=offer) == luna, "bare id"
+    assert catalog_model("GPT-6 Luna", offer=offer) == luna, "display name"
+
+
+def test_a_menu_posted_before_a_model_was_retired_picks_its_replacement() -> None:
+    offer = _offer("gemini")
+    carbon = ModelRef(provider="gemini", id="gemini-4-carbon")
+    assert catalog_model("gemini:gemini-4-argon", offer=offer) == carbon
+    ids = {choice.id for choice in list_model_choices(offer=offer, default=None)}
+    assert "gemini-4-argon" not in ids and "gemini-4-carbon" in ids
+
+
+@pytest.mark.parametrize("model_id", ["gemini-4-argon", "gw/google:gemini-4-argon"])
+@pytest.mark.parametrize("include_carbon", [False, True])
+def test_a_selfhosted_argon_pick_keeps_its_exact_model(model_id: str, include_carbon: bool) -> None:
+    models = (model_id, "gemini-4-carbon") if include_carbon else (model_id,)
+    offer = _offer(models=models)
+    argon = ModelRef(provider="selfhosted", id=model_id)
+    choice = next(c for c in list_model_choices(offer=offer, default=None) if c.model == argon)
+    assert catalog_model(choice.value, offer=offer) == argon
+
+
+def test_a_saved_selfhosted_argon_agent_keeps_its_exact_model() -> None:
+    offer = _offer(models=("gemini-4-argon", "gemini-4-carbon"))
+    saved = "selfhosted:gemini-4-argon"
+    argon = ModelRef(provider="selfhosted", id="gemini-4-argon")
+    flagged = [c.model for c in list_model_choices(offer=offer, default=argon) if c.is_default]
+    assert flagged == [argon]
+    assert other_provider_value(saved) == saved
+    assert catalog_model(saved, offer=offer) == argon
 
 
 @pytest.mark.parametrize("value", ["openai:gpt-6-luna", "gemini:gemini-4-argon", "nope"])
 def test_catalog_model_refuses_what_the_tenant_cannot_run(value: str) -> None:
     """A model outside this tenant's catalog is refused as not selectable."""
     with pytest.raises(AgentBackendRefused) as refused:
-        catalog_model(value, tenant=None)
+        catalog_model(value, offer=None)
     assert refused.value.reason == "model_not_selectable", f"{value} is refused as not selectable"
 
 
-def test_catalog_lists_a_selfhosted_model_once_an_agent_is_granted(monkeypatch, tmp_path) -> None:
-    import json
+def _offer_of(offer: ModelOffer, models: list[OfferedModel]) -> ModelOffer:
+    assert offer.selfhosted is not None
+    return ModelOffer(offer.policy, SelfhostedOffer(offer.selfhosted.setup, tuple(models)))
 
-    from daimon.core.config import SelfhostedBillingSettings, SelfhostedModelPrice
 
-    tenant = _tenant("selfhosted")
-    billing = SelfhostedBillingSettings(
-        models={
-            "gpt-6.1-sol": [
-                SelfhostedModelPrice(
-                    effective_from=date(2026, 1, 1), input="2", output="10", cache_read="1"
-                )
-            ]
-        }
-    )
-    monkeypatch.setenv("DAIMON_BILLING__SELFHOSTED", billing.model_dump_json())
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
-    path = tmp_path / "runtime.json"
-    path.write_text("[]")
-    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(path))
+def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:
+    """Self-hosted entries are exactly this tenant's offer; another tenant's are never listed."""
+    mine = _offer(models=("gateway/a:free", "gateway/b"))
+    theirs = _offer(models=("gateway/theirs",))
+    default = ModelRef(provider="selfhosted", id="gateway/b")
 
-    def selfhosted(agent_id: uuid.UUID | None = None) -> set[str]:
-        choices = list_model_choices(tenant=tenant, default=None, agent_id=agent_id)
-        return {c.id for c in choices if c.provider == "selfhosted"}
+    listed = [
+        c for c in list_model_choices(offer=mine, default=default) if c.provider == "selfhosted"
+    ]
 
-    assert selfhosted() == set(), "no agent grant: nothing to pick"
-    row = dict(
-        profile="selfhosted.loop",
-        tenant_id=str(tenant.tenant_id),
-        platform="*",
-        channel_id="*",
-        account_id="*",
-        config_digest="d",
-        agent_id="sh_agent_x",
-        environment_id="sh_env_x",
-        infrastructure_usd="0",
-        source_agent_id=str(granted := uuid.uuid4()),
-    )
-    path.write_text(json.dumps([row]))
-    assert selfhosted() == {"gpt-6.1-sol"}, "a tenant-wide list shows the granted model"
-    assert selfhosted(granted) == {"gpt-6.1-sol"}, "the granted agent can pick it"
-    assert selfhosted(uuid.uuid4()) == set(), "an agent without a grant is not offered it"
-    assert catalog_model("selfhosted:gpt-6.1-sol", tenant=tenant).provider == "selfhosted"
-    assert catalog_model("selfhosted:gpt-6.1-sol", tenant=tenant, agent_id=granted).id == (
-        "gpt-6.1-sol"
-    ), "the granted agent resolves it"
+    assert [c.id for c in listed] == ["gateway/a:free", "gateway/b"], "the offer, in its order"
+    assert [c.id for c in listed if c.is_default] == ["gateway/b"], "the default is flagged"
+    assert listed[0].description == "~$1 input / $2 output per million tokens"
+    assert [(c.label, c.group) for c in listed][0] == (
+        "Model gateway/a:free",
+        "Self-hosted: gateway",
+    ), "apart from a native provider's heading"
+    assert {c.group for c in list_model_choices(offer=_offer(), default=None)} == {"Anthropic"}
+    free = [replace(m, price_source="free") for m in mine.selfhosted.models]  # type: ignore[union-attr]
+    shown = list_model_choices(offer=_offer_of(mine, free), default=None)
+    assert {c.description for c in shown if c.provider == "selfhosted"} == {"Free"}
+    assert all(
+        c.provider != "selfhosted" for c in list_model_choices(offer=_offer(), default=None)
+    ), "no offer, no self-hosted entry"
+    assert catalog_model("selfhosted:gateway/a:free", offer=mine) == ModelRef(
+        provider="selfhosted", id="gateway/a:free"
+    ), "an id with a colon is picked whole"
     with pytest.raises(AgentBackendRefused):
-        catalog_model("selfhosted:gpt-6.1-sol", tenant=tenant, agent_id=uuid.uuid4())
-    foreign = _tenant("selfhosted")
-    assert not any(
-        c.provider == "selfhosted" for c in list_model_choices(tenant=foreign, default=None)
+        catalog_model("selfhosted:gateway/theirs", offer=mine)
+    assert catalog_model("gateway/theirs", offer=theirs).id == "gateway/theirs"
+
+
+def test_a_selfhosted_model_that_searches_the_web_says_so_wherever_it_is_listed() -> None:
+    plain = _offer(models=("gateway/plain", "gateway/unpriced", "gateway/searches"))
+    models = {m.id: m for m in plain.selfhosted.models}  # type: ignore[union-attr]
+    searching = replace(
+        models["gateway/searches"],
+        supports=frozenset({"tools", "web_search"}),
+        price=replace(models["gateway/searches"].price, web_search=WebSearchPrice(usd=Decimal(10))),
     )
+    listed_without_price = replace(
+        models["gateway/unpriced"], supports=frozenset({"tools", "web_search"})
+    )
+    offer = _offer_of(plain, [models["gateway/plain"], listed_without_price, searching])
+
+    price = {c.id: c.price for c in list_model_choices(offer=offer, default=None)}
+    assert price["gateway/searches"] == (
+        "~$1 input / $2 output per million tokens, with web search"
+    )
+    assert price["gateway/plain"] == "~$1 input / $2 output per million tokens"
+    assert price["gateway/unpriced"] == price["gateway/plain"], "a search with no price is not one"
+    described = {c.id: c.description for c in list_model_choices(offer=offer, default=None)}
+    assert described["gateway/searches"] == price["gateway/searches"], "the picker shows it too"
+    edited = {m.id: m.web_search for m in editor_models(offer=offer, priced=())}
+    assert edited["gateway/searches"] and not edited["gateway/plain"]
+
+
+def test_a_long_selfhosted_id_is_picked_through_its_short_option_value() -> None:
+    long_id = "openrouter/cognitivecomputations/" + "dolphin-mistral-" * 6 + "venice:free"
+    mine = _offer(models=(long_id, "gateway/b"))
+    [choice] = [c for c in list_model_choices(offer=mine, default=None) if c.id == long_id]
+    key = option_value(choice.value)
+    assert len(choice.value) > OPTION_VALUE_LIMIT >= len(key), "fits Slack and Discord"
+    assert option_value("selfhosted:gateway/b") == "selfhosted:gateway/b", "a short one stays"
+    assert catalog_model(key, offer=mine) == choice.model, "the key maps back to the model"
+    with pytest.raises(AgentBackendRefused):
+        catalog_model(key, offer=_offer(models=("gateway/b",)))
+
+
+def test_the_editor_lists_only_the_offered_selfhosted_models_with_their_group() -> None:
+    mine = _offer(models=("gateway/a",))
+    listed = {(m.backend, m.id): m for m in editor_models(offer=mine, priced=())}
+    assert listed[("selfhosted", "gateway/a")].group == "Self-hosted: gateway"
+    assert ("selfhosted", "gateway/theirs") not in listed
+    assert not any(m.backend == "selfhosted" for m in editor_models(offer=_offer(), priced=()))
+
+
+def test_a_create_names_another_providers_model_only_by_its_own_id() -> None:
+    assert other_provider_value("selfhosted:gateway/a") == "selfhosted:gateway/a"
+    assert other_provider_value("claude-sonnet-4-6") is None
+    for posted in ("gemini:gemini-4-argon", "gemini-4-argon"):  # a page opened before it retired
+        assert other_provider_value(posted) == "gemini:gemini-4-carbon"
+    assert other_provider_value(None) is None

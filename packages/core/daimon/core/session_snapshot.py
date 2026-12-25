@@ -30,7 +30,8 @@ import hashlib
 import json
 from collections.abc import Collection, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
+from uuid import UUID
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_agent_toolset20260401 import (
@@ -61,6 +62,7 @@ from daimon.core.mcp_server_url import (
     session_mcp_url,
 )
 from daimon.core.model_presets import model_choice_id
+from daimon.core.permissions import WEB_PLACE_PREFIX
 from daimon.core.repo_memory_tools import disable_mcp_tools, suppress_legacy_readers
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -71,18 +73,23 @@ from daimon.core.tool_safety import (
     with_current_tool_names,
 )
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     SerializationInfo,
     SerializerFunctionWrapHandler,
+    StrictBool,
+    StrictStr,
     TypeAdapter,
     model_serializer,
+    model_validator,
 )
 
 if TYPE_CHECKING:
     # Only the type: `stores.domain` imports this module, and `features` imports it.
     from daimon.core.features.model_input import SessionToolset
+    from daimon.core.features.session_identity import SessionIdentity
 
 type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
 type TokenScope = (
@@ -124,6 +131,69 @@ _IDENTITY_FIELDS = (
 _MUTABLE_FIELDS = ("schema_version", "tools_sha256", "mcp_servers_sha256", "env_sha256")
 
 
+def _door_text(value: str) -> str:
+    if not value or value != value.strip():
+        raise ValueError("invalid receiver identifier")
+    return value
+
+
+type _DoorText = Annotated[StrictStr, AfterValidator(_door_text)]
+
+
+class DeclaredReceiver(BaseModel):
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        revalidate_instances="always",
+        hide_input_in_errors=True,
+    )
+
+    name: _DoorText
+    digest: _DoorText
+    local_url: _DoorText
+    channel_scoped: StrictBool
+    writes: tuple[_DoorText, ...] = Field(default=(), exclude_if=lambda value: not value)
+
+
+class DoorSlot(DeclaredReceiver):
+    credential_id: _DoorText
+    first_jti: _DoorText
+
+    @model_validator(mode="after")
+    def _valid_slot(self) -> Self:
+        if str(UUID(self.first_jti)) != self.first_jti:
+            raise ValueError("invalid receiver token id")
+        return self
+
+
+class DoorMount(BaseModel):
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",
+        revalidate_instances="always",
+        hide_input_in_errors=True,
+    )
+
+    relay_vault_id: _DoorText
+    execution_vault_id: _DoorText | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    slots: tuple[DoorSlot, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _valid_mount(self) -> Self:
+        if self.execution_vault_id == self.relay_vault_id:
+            raise ValueError("receiver vault collision")
+        for key in ("name", "local_url", "credential_id", "first_jti"):
+            if len({getattr(slot, key) for slot in self.slots}) != len(self.slots):
+                raise ValueError("duplicate receiver slot")
+        return self
+
+    @property
+    def receiver_urls(self) -> tuple[str, ...]:
+        return tuple(slot.local_url for slot in self.slots)
+
+
 class SessionSnapshot(BaseModel):
     """What one MA session is running. Persisted as JSONB on `thread_sessions`."""
 
@@ -138,6 +208,14 @@ class SessionSnapshot(BaseModel):
         data: dict[str, Any] = handler(self)
         for name in (
             "chat_session_id",
+            "door_mount",
+            "has_declared_receiver",
+            "declared_receivers",
+            "receiver_vault_id",
+            "receiver_only",
+            "uses_receiver_session_credentials",
+            "receiver_tools_after_refresh",
+            "receiver_offered",
             "unavailable_repos",
             "unavailable_notice_pending",
             "unavailable_notice_sent",
@@ -153,9 +231,12 @@ class SessionSnapshot(BaseModel):
             "memory_scope",
             "model_effort",
             "identity_features",
+            "loadable_skills",
         ):
             if not data.get(name):
                 data.pop(name, None)
+        if self.legacy_receiver_names is None:
+            data.pop("legacy_receiver_names", None)
         # Absent means direct, so every snapshot written before routing existed,
         # and every direct one since, keeps its stored and compared JSON.
         if data.get("github_transport") == "direct":
@@ -197,13 +278,30 @@ class SessionSnapshot(BaseModel):
     repo_branch: str | None
     memory_store_id: str | None
     memory_read_only: bool = False
-    # The caller's own store (`memory_resource`), mounted beside the shared one
-    # with the same access. None for a session created without it, including
+    shared_memory_read_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    # The caller's own store (`memory_resource`), mounted beside the shared one.
+    # None for a session created without it, including
     # every session from before it existed: `session_compat` never replaces a
     # session only to add it.
     personal_memory_store_id: str | None = None
     vault_id: str | None
     chat_session_id: str | None = None
+    door_mount: DoorMount | None = None
+    # Older snapshots offered every slot. An empty tuple records that none remain
+    # attached, while the mount still records the session's original vaults.
+    legacy_receiver_names: tuple[_DoorText, ...] | None = None
+    # Recovery needs this evidence even after another session replaces this one.
+    has_declared_receiver: bool = False
+    declared_receivers: tuple[DeclaredReceiver, ...] = ()
+    receiver_vault_id: _DoorText | None = None
+    receiver_only: StrictBool = False
+    uses_receiver_session_credentials: StrictBool = False
+    # Tool names sent by the last in-place refresh. The provider may still
+    # show the earlier toolsets until its next turn begins.
+    receiver_tools_after_refresh: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # Offers and confirmations keyed by receiver, declaration digest and a
+    # marker for the agent's servers and tool (or tool group on older sessions).
+    receiver_offered: tuple[tuple[str, str, str], ...] = ()
     # The hold (`daimon.core.mcp_hold.hold_key`) of the Daimon credential the
     # session mounts. None for the ordinary credential, a shared thread's
     # credential-free session and every session from before holds existed. Held
@@ -220,6 +318,9 @@ class SessionSnapshot(BaseModel):
     # or a replacement; they already show in the system, skills and memory fields,
     # so they are never fingerprinted themselves.
     identity_features: tuple[tuple[str, str], ...] = ()
+    # The custom skills Dynamic left to the loader (`daimon.core.skill_loading`), as
+    # (skill id, version): what the session may load instead of having attached.
+    loadable_skills: tuple[tuple[str, str], ...] = ()
     # How the session reaches GitHub's MCP server, fixed at creation from the
     # session's own metadata. Never fingerprinted and never re-derived: the
     # desired `mcp_servers` follow the recorded mode, so turning the router
@@ -250,6 +351,51 @@ class SessionSnapshot(BaseModel):
     # is not a configuration change to the session that already froze it.
     agent_version: int
     agent_name: str
+
+    @property
+    def receiver_bindings(self) -> tuple[DeclaredReceiver, ...]:
+        return self.declared_receivers
+
+    @model_validator(mode="after")
+    def _valid_door_mount(self) -> Self:
+        mount = self.door_mount
+        active = self.legacy_receiver_names
+        if active is not None and (
+            mount is None
+            or len(set(active)) != len(active)
+            or not set(active).issubset(slot.name for slot in mount.slots)
+        ):
+            raise ValueError("invalid active legacy receivers")
+        if self.declared_receivers or self.receiver_only:
+            if (
+                mount is not None
+                or not self.has_declared_receiver
+                or self.receiver_vault_id is None
+                or self.vault_id is None
+                or any(receiver.channel_scoped for receiver in self.declared_receivers)
+                or len({receiver.name for receiver in self.declared_receivers})
+                != len(self.declared_receivers)
+                or len({receiver.local_url for receiver in self.declared_receivers})
+                != len(self.declared_receivers)
+            ):
+                raise ValueError("invalid declared receiver installation")
+            grant = self.chat_session_id
+            if grant is None or str(UUID(grant)) != grant:
+                raise ValueError("invalid receiver grant")
+        elif self.receiver_vault_id is not None:
+            raise ValueError("receiver vault without receivers")
+        if mount is None:
+            return self
+        if self.vault_id is None or self.vault_id in (
+            mount.relay_vault_id,
+            mount.execution_vault_id,
+        ):
+            raise ValueError("invalid ordinary vault for receiver")
+        _door_text(self.vault_id)
+        grant = self.chat_session_id
+        if grant is None or str(UUID(grant)) != grant:
+            raise ValueError("invalid receiver grant")
+        return self
 
 
 def refreshed_unavailable_state(
@@ -306,6 +452,11 @@ def hash_skills(skills: Sequence[MaSkill]) -> str:
     return _hash_model_list(skills)
 
 
+def skill_versions(skills: Sequence[MaSkill]) -> tuple[tuple[str, str], ...]:
+    """(skill id, version) of each custom skill, as `loadable_skills` keeps them."""
+    return tuple((skill.skill_id, skill.version) for skill in skills if skill.type == "custom")
+
+
 def hash_tools(tools: Sequence[MaTool]) -> str:
     return _hash_model_list(tools)
 
@@ -317,6 +468,20 @@ def hash_mcp_servers(mcp_servers: Sequence[BetaManagedAgentsMCPServerURLDefiniti
 def hash_env_bytes(content: bytes) -> str:
     """Hash the exact bytes `credential_env.assemble_env_bytes` produces."""
     return hashlib.sha256(content).hexdigest()
+
+
+def private_chat_shared_memory_read_only(
+    *, channel_id: str | None, private_dm_id: str | None = None, is_dm: bool = False
+) -> bool:
+    """A routine's private transcript stamp alone does not make it a private chat."""
+    # The defaults package imports the stores that depend on SessionSnapshot.
+    from daimon.core.defaults.metadata import is_private_routine_stamp
+
+    return (
+        is_dm
+        or (channel_id or "").startswith(WEB_PLACE_PREFIX)
+        or (private_dm_id is not None and not is_private_routine_stamp(private_dm_id))
+    )
 
 
 def fingerprint_identity(snapshot: SessionSnapshot) -> str:
@@ -331,12 +496,16 @@ def fingerprint_identity(snapshot: SessionSnapshot) -> str:
         # Only when set, so every snapshot without one keeps the fingerprint
         # it was recorded with.
         fields = (*fields, "personal_memory_store_id")
+    if snapshot.shared_memory_read_only:
+        fields = (*fields, "shared_memory_read_only")
     if snapshot.mcp_hold is not None:
         fields = (*fields, "mcp_hold")
     if snapshot.memory_scope is not None:
         fields = (*fields, "memory_scope")
     if snapshot.model_effort is not None:
         fields = (*fields, "model_effort")
+    if snapshot.loadable_skills:
+        fields = (*fields, "loadable_skills")
     return _fingerprint(snapshot, fields)
 
 
@@ -387,6 +556,7 @@ def snapshot_from_created_session(
     memory_scope: str | None = None,
     identity_features: tuple[tuple[str, str], ...] = (),
     model_effort: str | None = None,
+    loadable_skills: Sequence[MaSkill] = (),
 ) -> SessionSnapshot:
     """Snapshot a session we just created, from the response plus what we sent.
 
@@ -428,8 +598,10 @@ def snapshot_from_created_session(
         update={
             "mcp_hold": mcp_hold,
             "memory_scope": memory_scope,
+            "shared_memory_read_only": memory_scope is None and snapshot.shared_memory_read_only,
             "identity_features": identity_features,
             "model_effort": model_effort,
+            "loadable_skills": skill_versions(loadable_skills),
         }
     )
     if sent_system is None:
@@ -473,6 +645,8 @@ def _snapshot_from_session(
     github_mode: Literal["legacy", "app"] = "app",
     personal_memory_store_ids: Collection[str] = (),
 ) -> SessionSnapshot:
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_CHANNEL, MA_METADATA_KEY_PRIVATE_DM
+
     env_resource_id: str | None = None
     resolved_env_file_id = env_file_id
     repo_resource_id: str | None = None
@@ -488,6 +662,7 @@ def _snapshot_from_session(
     memory_store_id: str | None = None
     personal_memory_store_id: str | None = None
     memory_accesses: list[str | None] = []
+    shared_memory_access: str | None = None
 
     for resource in session.resources:
         if isinstance(resource, BetaManagedAgentsFileResource):
@@ -521,6 +696,7 @@ def _snapshot_from_session(
                 personal_memory_store_id = resource.memory_store_id
             else:
                 memory_store_id = resource.memory_store_id
+                shared_memory_access = resource.access
             memory_accesses.append(resource.access)
 
     # Read-only only when every memory mount is: one writable mount, shared or
@@ -543,6 +719,11 @@ def _snapshot_from_session(
         repo_branch=None if github_mode == "app" else repo_branch,
         memory_store_id=memory_store_id,
         memory_read_only=memory_read_only,
+        shared_memory_read_only=shared_memory_access == "read_only"
+        and private_chat_shared_memory_read_only(
+            channel_id=metadata.get(MA_METADATA_KEY_CHANNEL),
+            private_dm_id=metadata.get(MA_METADATA_KEY_PRIVATE_DM),
+        ),
         personal_memory_store_id=personal_memory_store_id,
         vault_id=vault_id if vault_id is not None else next(iter(session.vault_ids), None),
         chat_session_id=session.metadata.get(MA_METADATA_KEY_CHAT_SESSION),
@@ -573,17 +754,18 @@ def session_skills(
     agent: BetaManagedAgentsAgent,
     channel_skills: Sequence[MaSkill] = (),
     *,
-    agent_skills: bool = True,
+    identity: SessionIdentity | None = None,
 ) -> list[MaSkill]:
     """The skills a session runs: the agent's own, then the turn's extra ones.
 
     The one definition `create_session` and the drift check both use, so a
     session started with a channel's skills reads as current on its next turn.
     The extra ones, the platform's then the channel's, are decided at
-    admission (`daimon.core.channel_skills`). `agent_skills` False (the feature
-    off) leaves the agent's own out.
+    admission (`daimon.core.channel_skills`). `identity` leaves out the agent's
+    own that it turns off or leaves to the loader (`SessionIdentity.own_skills`).
     """
-    return [*(agent.skills if agent_skills else ()), *channel_skills]
+    own = None if identity is None else identity.own_skills(agent.skills)
+    return [*(agent.skills if own is None else own), *channel_skills]
 
 
 def _with_toolset(
@@ -685,6 +867,32 @@ def snapshot_has_skills(snapshot: SessionSnapshot) -> bool:
     return snapshot.skills_sha256 != hash_skills(())
 
 
+def has_daimon_toolset(
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition], tools: Sequence[MaTool]
+) -> bool:
+    return any(server.name == DAIMON_SERVER_NAME for server in servers) and any(
+        isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == DAIMON_SERVER_NAME
+        for tool in tools
+    )
+
+
+def needs_chat_session(
+    agent: BetaManagedAgentsAgent,
+    *,
+    uses_receiver_session_credentials: bool,
+    toolset: SessionToolset,
+    hidden: frozenset[str] = frozenset(),
+) -> bool:
+    """Whether this configuration needs an ordinary per-session Daimon credential."""
+    if not uses_receiver_session_credentials:
+        return any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+    return (
+        toolset.daimon_tools
+        and DAIMON_SERVER_NAME not in hidden
+        and has_daimon_toolset(agent.mcp_servers, agent.tools)
+    )
+
+
 def session_mcp_servers(
     agent: BetaManagedAgentsAgent,
     hidden_mcp_server_names: frozenset[str],
@@ -703,6 +911,31 @@ def session_mcp_servers(
     under the same name, so its toolset and permission policy are unchanged.
     With Daimon tools off, `daimon-mcp` is left out like a hidden server.
     """
+    servers, _ = session_mcp_servers_with_healing(
+        agent,
+        hidden_mcp_server_names,
+        tool_safety=tool_safety,
+        public_url=public_url,
+        confirmed_tools=confirmed_tools,
+        chat_session_id=chat_session_id,
+        github_transport=github_transport,
+        toolset=toolset,
+    )
+    return servers
+
+
+def session_mcp_servers_with_healing(
+    agent: BetaManagedAgentsAgent,
+    hidden_mcp_server_names: frozenset[str],
+    *,
+    tool_safety: ToolSafetyPolicy,
+    public_url: str | None,
+    confirmed_tools: frozenset[str] = frozenset(),
+    chat_session_id: str | None = None,
+    github_transport: GithubTransport = "direct",
+    toolset: SessionToolset | None = None,
+) -> tuple[Sequence[BetaManagedAgentsMCPServerURLDefinition], bool]:
+    """Return the effective servers and whether a reserved server URL was repaired."""
     if toolset is not None and not toolset.daimon_tools:
         hidden_mcp_server_names = hidden_mcp_server_names | {DAIMON_SERVER_NAME}
     visible = visible_mcp_servers(agent, hidden_mcp_server_names)
@@ -714,7 +947,7 @@ def session_mcp_servers(
     )
     servers = visible if healed is None else _MCP_SERVERS.validate_python(healed)
     if public_url is None:
-        return servers
+        return servers, healed is not None
     if chat_session_id is not None:
         servers = [
             server.model_copy(update={"url": session_mcp_url(public_url, chat_session_id)})
@@ -729,7 +962,7 @@ def session_mcp_servers(
             else server
             for server in servers
         ]
-    return servers
+    return servers, healed is not None
 
 
 def desired_snapshot(
@@ -751,6 +984,7 @@ def desired_snapshot(
     chat_session_id: str | None = None,
     env_file_id: str | None = None,
     memory_read_only: bool = False,
+    shared_memory_read_only: bool = False,
     personal_memory_store_id: str | None = None,
     asks_before_publishing: bool = False,
     confirmed_tools: frozenset[str] = frozenset(),
@@ -768,8 +1002,9 @@ def desired_snapshot(
     channel_skills: Sequence[MaSkill] = (),
     system_override: str | None = None,
     toolset: SessionToolset | None = None,
-    agent_skills: bool = True,
+    identity: SessionIdentity | None = None,
     identity_features: tuple[tuple[str, str], ...] = (),
+    loadable_skills: Sequence[MaSkill] = (),
 ) -> SessionSnapshot:
     """What a session created right now, for this caller, would be running.
 
@@ -787,10 +1022,11 @@ def desired_snapshot(
     turn's channel's extra skills, hashed with the agent's (`session_skills`).
     `system_override` is the prompt sent in place of the agent's own, hashed
     instead of it. `github_transport` is the recorded session's own mode (absent
-    means direct), never the router setting's current value. `agent_skills` and
-    `identity_features` come from the session's `SessionIdentity`.
+    means direct), never the router setting's current value. `identity` is the
+    session's `SessionIdentity`, `identity_features` what it stores.
     """
-    skills = session_skills(agent, channel_skills, agent_skills=agent_skills)
+    skills = session_skills(agent, channel_skills, identity=identity)
+    shared_memory_read_only = shared_memory_read_only and memory_store_id is not None
     return SessionSnapshot(
         ma_agent_id=agent.id,
         model_id=agent.model.id,
@@ -811,8 +1047,12 @@ def desired_snapshot(
         # provisioning outage does not cause a replacement on every turn. Either
         # store counts: a session holding only a personal mount (the shared
         # provisioning failed) still has memory a read-only turn must not write.
-        memory_read_only=memory_read_only
-        and (memory_store_id is not None or personal_memory_store_id is not None),
+        memory_read_only=(
+            memory_read_only
+            and (memory_store_id is not None or personal_memory_store_id is not None)
+        )
+        or (shared_memory_read_only and personal_memory_store_id is None),
+        shared_memory_read_only=shared_memory_read_only,
         personal_memory_store_id=personal_memory_store_id,
         vault_id=vault_id,
         chat_session_id=chat_session_id,
@@ -820,6 +1060,7 @@ def desired_snapshot(
         memory_scope=memory_scope,
         model_effort=model_effort,
         identity_features=identity_features,
+        loadable_skills=skill_versions(loadable_skills),
         github_transport=github_transport,
         tools_sha256=hash_tools(
             session_tools(

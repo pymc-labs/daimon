@@ -114,6 +114,7 @@ from daimon.adapters.slack.credential_submissions import post_ephemeral
 from daimon.adapters.slack.errors import render_error_notice
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.modal_limits import fit_title
+from daimon.adapters.slack.model_search import option_groups
 from daimon.adapters.slack.outsiders import channel_outsiders
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.setup_conversations import (
@@ -138,7 +139,6 @@ from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.errors import DaimonError
 from daimon.core.github_panel import (
     connect_link,
-    pending_connect_link,
     safe_github_error,
     sync_connect_admin,
 )
@@ -162,7 +162,6 @@ from daimon.core.roster import Roster, paginate
 from daimon.core.setup_conversations import setup_thread_name
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.accounts import get_account
 from daimon.core.stores.channel_skills import list_channel_skills
 from daimon.core.stores.github_access_requests import list_asker_requests
 from daimon.core.stores.github_connected_repos import agent_repo_summary
@@ -194,24 +193,6 @@ async def github_can_choose_agent(
 def _new_request_id() -> str:
     """Generate a short opaque request ID for error cross-referencing."""
     return str(uuid.uuid4())[:8]
-
-
-async def github_pending_url(
-    runtime: SlackRuntime, *, tenant_id: uuid.UUID, user_id: str
-) -> str | None:
-    async with runtime.sessionmaker.begin() as session:
-        principal = await get_or_create_platform_principal(
-            session, tenant_id=tenant_id, platform="slack", external_id=user_id
-        )
-        account = await get_account(session, principal.account_id)
-        if account is None:
-            return None
-        return await pending_connect_link(
-            session,
-            settings=runtime.settings,
-            tenant_id=tenant_id,
-            requester_account_id=account.id,
-        )
 
 
 async def github_personal_login(
@@ -775,8 +756,10 @@ async def load_details_view(
                 runtime.sessionmaker,
                 runtime.settings.turn,
                 capture_source=channel_backend.NO_CAPTURE,
+                deployment=runtime.settings,
             ),
-            _edit_deps(runtime),
+            client=runtime.anthropic,
+            session_factory=runtime.sessionmaker,
             tenant_id=tenant_id,
             agent_name=agent_name,
         )
@@ -810,6 +793,42 @@ def _edit_deps(runtime: SlackRuntime) -> AgentEditDeps:
         resolver_cache=runtime.resolver_cache,
         deployment_default=runtime.deployment_default,
     )
+
+
+async def model_suggestions(runtime: SlackRuntime, payload: dict[str, Any]) -> dict[str, Any]:
+    """The options for the panel's model search: the first matches of what was typed, in
+    groups by provider. The workspace is the signed payload's; the catalog is its offer."""
+    team: dict[str, Any] = payload.get("team") or {}
+    team_id = str(team.get("id") or "")
+    view_info: dict[str, Any] = payload.get("view") or {}
+    meta = decode_panel_metadata(str(view_info.get("private_metadata") or ""))
+    if not team_id or meta is None or not meta.agent_name:
+        return option_groups(())
+    try:
+        picker = await read_picker(
+            channel_backend.make_backend_service(
+                runtime.sessionmaker,
+                runtime.settings.turn,
+                capture_source=channel_backend.NO_CAPTURE,
+                deployment=runtime.settings,
+            ),
+            client=runtime.anthropic,
+            session_factory=runtime.sessionmaker,
+            tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            agent_name=meta.agent_name,
+        )
+    except (DaimonError, SQLAlchemyError, anthropic.APIError) as exc:
+        log.warning(
+            "slack.agent_setup.model_search_failed",
+            team_id=team_id,
+            causes=backend_refusal_causes(exc),
+            exc_info=exc,
+        )
+        return option_groups(())
+    if picker is None:
+        return option_groups(())
+    found = picker.limited(panel_views.SLACK_SELECT_LIMIT, str(payload.get("value") or ""))
+    return option_groups((c.group, panel_views.model_option(c)) for c in found)
 
 
 async def _model_action(
@@ -880,6 +899,7 @@ async def _model_action(
         capture_source=backend_capture.for_agent(
             runtime.turn_deps, account_id=principal.account_id, subject=subject
         ),
+        deployment=runtime.settings,
     )
     edit = _edit_deps(runtime)
     actor = panel_actor(tenant_id=tenant_id, account_id=principal.account_id, subject=subject)

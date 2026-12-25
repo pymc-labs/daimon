@@ -26,6 +26,7 @@ import yarl
 from aioresponses import aioresponses as AioResponsesMock
 from cryptography.fernet import Fernet
 from daimon.adapters.slack.agent_setup import avatar as avatar_module
+from daimon.adapters.slack.agent_setup import rules as panel_rules
 from daimon.adapters.slack.agent_setup.actions import (
     OPERATOR_TOKENS_NEED_ADMIN_MESSAGE,
     handle_agent_setup_action,
@@ -60,6 +61,7 @@ from daimon.adapters.slack.agent_setup.state import (
 )
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.agent_lifecycle import AgentDiscardFailedError
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.stores import agent_avatars
@@ -960,11 +962,13 @@ async def test_rule_click_refuses_a_member(
     assert policy.channel_rules == {}, "no rule was set"
 
 
+@pytest.mark.parametrize("removal_fails", [False, True], ids=["success", "copy-remains"])
 async def test_rule_clicks_refuse_a_shared_agent_then_keep_the_channel_to_a_copy(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
     monkeypatch: pytest.MonkeyPatch,
+    removal_fails: bool,
 ) -> None:
     from daimon.adapters.slack.agent_setup import actions
 
@@ -1010,8 +1014,14 @@ async def test_rule_clicks_refuse_a_shared_agent_then_keep_the_channel_to_a_copy
         return [shown_text(e) for e in posted]
 
     await handle_agent_setup_action(runtime, click(ACTION_RULE_READERS, "own"))
+    failure = AgentDiscardFailedError("team-alpha")
+    if removal_fails:
+        monkeypatch.setattr(panel_rules, "set_channel_rule", AsyncMock(side_effect=failure))
     await handle_agent_setup_action(runtime, click(ACTION_RULE_COPY))
     assert "also answers outside this channel" in texts()[0], "the plain pick says why not"
+    if removal_fails:
+        assert texts()[1] == str(failure)
+        return
     assert "Made team-alpha, a copy of shared, for this channel." in texts()[1]
     assert (
         "Own agents only: only this channel's agents read and post here.\n\nMade team-alpha"

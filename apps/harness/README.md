@@ -1,9 +1,9 @@
 # Daimon harness
 
-A standalone `daimon-harness/0` service. It runs the OpenAI Agents SDK locally
-against an Azure OpenAI deployment through `ModelAdapter`, with an opt-in
-Codex app-server loop; it never imports the
-Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
+A standalone `daimon-harness/0` service. It runs each turn on pi, the OpenAI
+Agents SDK (through `ModelAdapter`, against Azure OpenAI) or an opt-in Codex
+app-server loop, chosen by `HARNESS_LOOP`; the pool manager runs pi. It never
+imports the Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
 model request has one usage observation.
 
 ## Run locally
@@ -12,7 +12,7 @@ From the repository root:
 
 ```sh
 uv sync --all-packages --all-extras
-# Supply HARNESS_TOKEN and Azure credentials through your environment.
+# Supply HARNESS_TOKEN and a provider key through your environment.
 uv run --package daimon-harness python -m daimon_harness
 docker build --platform linux/amd64 -f apps/harness/Dockerfile -t daimon-harness .
 docker run --rm -p 8088:8088 --env-file /path/to/private/harness.env \
@@ -39,11 +39,16 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 
 | Variable | Purpose |
 | --- | --- |
-| `HARNESS_LOOP` | `agents_sdk` (default) or experimental `codex` |
+| `HARNESS_LOOP` | `agents_sdk` (default), experimental `codex`, or `pi` |
 | `HARNESS_LIVE_PROBE` | Unset by default; `openai` is an explicit Luna-only paid probe override, never a production provider default |
 | `HARNESS_CODEX_BINARY` | Codex executable path; defaults to `codex` on PATH, version 0.162.1 required |
+| `OPENROUTER_API_KEY` | Enables the `openrouter` provider (reported prices, models discovered from its list) |
+| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` | Enable the `azure` provider (Responses API, key auth) |
+| `HARNESS_PROVIDERS_FILE` | TOML file that adds or overrides providers; keys only by `key_env`, never inline; `max_output_tokens` under `[[provider.model]]` or `[provider.defaults]` sets a model's output limit (else 8192, or 32000 when it reasons) |
+| `HARNESS_DEFAULT_PROVIDER` | Provider a bare model id belongs to; default `azure` when enabled, else the only provider |
+| `HARNESS_MODELS_TTL_S` | Seconds a discovered model list stays fresh (default 3600) |
 | `HARNESS_SESSION_MODE` | `single` (default, persistent session binding) or `multi` (verified proc/tmp/UID isolation required) |
-| `HARNESS_AUTH_MODE` | `bearer` (default) or `entra`; `foundry_gateway` refuses startup |
+| `HARNESS_AUTH_MODE` | `bearer` (default) or `entra`; `foundry_gateway` refuses startup. Daimon's host sends only a bearer token |
 | `HARNESS_TOKEN` | Local/direct HTTP bearer secret; no default |
 | `HARNESS_MCP_CRED_BINDINGS` | Required for operator MCP credentials: JSON list of `{name, origin, tenants}` objects |
 | `HARNESS_DAIMON_MCP_URL` | Approved URL (normalized before comparison) for the reserved `daimon-mcp` server |
@@ -57,7 +62,27 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 | `HARNESS_REQUIRED_ROLE` | Optional Entra application role required in addition to caller identity |
 | `HARNESS_VERSION` | Image git SHA for the authenticated health response |
 
-The request's `model` is the Azure deployment name. MCP `headers_env` values
+The request's `model` is `<provider>/<model>` (the Azure deployment name for
+`azure`); a bare id belongs to `HARNESS_DEFAULT_PROVIDER`.
+
+A gateway's own search tool is named in the providers file. The relay adds
+`web_search_tool` to the request's `tools` and charges `web_search_price`
+(USD per search) for a model that lists no price of its own; Daimon runs no
+search itself, so a gateway without one offers none. Every model of the
+built-in `openrouter` provider searches (`{type = "openrouter:web_search"}`, at
+a ceiling of 0.015 USD).
+
+```toml
+[[provider]]
+id = "acme"
+api = "chat_completions"
+base_url = "https://llm.example.com/v1"
+key_env = "ACME_KEY"
+web_search_tool = { type = "acme:web_search" }
+web_search_price = "0.01"
+```
+
+MCP `headers_env` values
 are operator credential references, captured in memory before connecting. All
 tools default to automatic execution; `tool_policy: {"write": "ask"}` requests
 approval for a named tool (MCP names use `server/tool`). `deny` hides and refuses
@@ -70,8 +95,8 @@ virtual environment name. A fresh turn supplies its full bearer in
 in `os.environ`. Other servers cannot use that reference. The credential is
 excluded from request bodies, replay claims, logs and history, and known token
 values are redacted if an upstream tool echoes them. A replay needs no header.
-The Foundry gateway's documented allowlist does not include this header. Deployment must verify forwarding live. If stripped, use direct ACA ingress for MCP
-turns until a credential-exchange route is provided.
+The Foundry gateway's allowlist does not include this header, so MCP turns
+need direct ACA ingress.
 
 Startup credentials are captured in memory, removed from `os.environ`, and
 Linux `prctl(PR_SET_DUMPABLE, 0)` blocks same-UID reads of harness environment
@@ -83,9 +108,20 @@ session's `work` and `tmp` directories are writable under
 the harness HOME; the journal is private and skills are read-only to tools.
 Children receive only PATH, HOME (workspace), TMPDIR (private session scratch),
 LANG and PYTHONUSERBASE under work.
-They have CPU (up to the turn deadline, capped at 300 seconds), 4 GiB address
+Each command stops at the turn's `limits.command_s` (300 seconds unset), never
+past its deadline; its CPU limit never stops it first. The model reads that a stopped
+command timed out, with its output so far. Tools also have 4 GiB address
 space, 1024 processes, 256 open files and 256 MiB output-file limits; core dumps
-are disabled. Each command has a wall timeout (the turn deadline, capped at 300 seconds). Output
+are disabled. A session's files (`work`, `tmp`, and the shared scratch folders in
+single-session mode) stay under `HARNESS_DISK_MB` (10240): a helper with the
+tool's file access counts them before a command, then each second of command
+time. A file grows only to the limit; over it, commands run with no room to write
+and file writes are refused until files are deleted, and a command still writing
+is stopped. Free space, read each second, sees what the count cannot (deleted files a
+command holds open): under 1 GiB free, a command stops when it writes, or when a
+background process of its conversation does; a command that only reads runs on.
+Workspace setup (uploads, clones) runs under the same watch and fails with a setup
+error when stopped; at or over the limit, a message's files are refused, so uploads add at most one message's files past it. Output
 is bounded to 256 KiB with a truncation marker. Every command exit kills its process
 group, and turn cleanup kills any remaining processes of that session UID.
 
@@ -95,7 +131,9 @@ only with an injected fake adapter and no configured model/service credentials.
 The model's file tools use isolated Python helper processes under the session
 UID. Descriptor-relative traversal refuses symlinks at every component; open
 file descriptors are checked for regular files and used for ownership changes.
-FIFOs/devices are refused without waiting. Helpers have wall/CPU/memory limits,
+FIFOs/devices are refused without waiting. A refusal reaches the model as a fixed reason
+(old text not unique, no such file, not UTF-8 text), never a path or file content. A
+read stops at 100,000 characters with a marker saying so. Helpers have wall/CPU/memory limits,
 and the SDK awaits these subprocesses without file-operation threads. Every turn
 owns its tool workers, including invocations abandoned by the SDK. Cancellation
 signals and joins them, then kills remaining session-UID processes before
@@ -115,6 +153,11 @@ Sequence numbers are per session and strictly increase. Repeating a key with
 the same request replays records; conflicting key/turn payloads return 409.
 Only one turn runs per session.
 
+Every call a turn makes has an id of the harness's own, unique within the turn,
+which its `tool_use` event carries. Each MCP `tools/call` names that call in
+`_meta["daimon/call"]` (`CallRef`: `call_id`, and `thread_id` for a worker), so
+Daimon runs an approval-gated tool only for the exact call a person approved.
+
 Since 0.2.0, `GET /v0/sessions/{id}/outputs` lists the regular files under the
 session's `work/outputs` (500 files), `GET .../outputs/{output_id}` returns one
 as base64 (32 MiB), and `POST .../outputs/{output_id}/delete` removes it. They
@@ -127,8 +170,10 @@ history. Writes use SQLite WAL with synchronous FULL. All runtime SQLite operati
 on a serialized worker thread; indexed terminal state makes polls independent
 of prior turns. `$HOME/sessions/<sha256(session_id)[:32]>/work` holds tool files
 and the sibling `skills/<name>` holds skills (`SKILL.md` plus files). URL skills
-are refused in v1; provide an inline bundle. Skill instructions are included in
-the model instructions. Inline skill file paths cannot escape their directory.
+are refused in v1; provide an inline bundle. The model instructions list each skill's
+name, `SKILL.md` path and description (its first prose line without one, at most 1,024
+characters); the model reads the body from the file. Inline skill file paths cannot escape
+their directory.
 
 Disconnecting a stream does not cancel a turn. Cancellation and deadlines stop
 local work, including shell process groups. On restart, a previously claimed
@@ -138,13 +183,25 @@ are interrupted on restart. A client must submit a new turn to continue.
 
 Before model I/O, `model_request_started` is committed with SQLite FULL durability.
 Its generated request ID is reused by exactly one measured usage or
-`usage_unavailable` error record, including cancellation and restart recovery.
+`usage_unavailable` error record, including cancellation and restart recovery,
+which only a late usage (below) may follow.
 The driver can hold unmatched starts as unknown usage if the process crashes.
 Successful model responses must include usage; one event is recorded immediately
-per response. Missing usage fails the turn with `usage_missing`. A failed or
-cancelled request with no measurement emits `usage_unavailable` with its request
-identifier; no zero-token usage is invented. A hard crash between receiving a
-response and committing usage leaves its request start for host reconciliation. Conversation
+per response. Missing usage fails the turn with `usage_missing`. A request the provider
+refused (an error status) or never received is a zero usage, on every loop. A
+timed-out, cut or cancelled request with no measurement emits `usage_unavailable` with its request identifier, its generation
+and an estimate from the bytes sent and received. When its provider has a usage
+lookup (OpenRouter's `/generation`), the relay asks it for up to 45 seconds and
+records the measured usage under the same request ID, after `turn_ended` if the
+turn is over; else it records the estimate, marked `estimated`. A lookup a stop
+cut short is taken up again at the next start, and holds the worker busy until
+then. A request a restart found open closes with the estimate its start recorded.
+An own-key request's cost adds the provider's charge to the gateway's fee.
+`/v0/complete` streams its call and records the same way: a call cut or failed
+after it was sent answers `completed` with no text and its usage, also after a
+restart. A turn's cost limit holds each unmeasured request at the dearest
+measured one; on a model with no price, a request billed with no cost, an
+estimate included, stops it. Conversation
 history includes encrypted reasoning items requested for stateless Azure Responses
 continuity ([Azure reference](https://learn.microsoft.com/azure/cognitive-services/openai/quickstart#encrypted-reasoning-items))
 and is committed at successful turn completion. User input and redacted tool
@@ -154,107 +211,78 @@ older history and compacting large tool outputs, with a `context_truncated`
 notice; reasoning items and their paired calls/results from the current turn
 are retained together.
 
-## Foundry hosted-agent deployment
+## Foundry hosted agents
 
-The image is Linux amd64, serves port 8088, and exposes `/readiness` for platform
-health probes. Build it, publish it to ACR, then register an agent version using
-the image digest and the Invocations 2.0.0 protocol. The Foundry project identity
-needs image-pull permissions; the running agent identity needs model access.
-The deployment reference specifies the container contract, protocol versions,
-and environment injection. This image uses a custom FastAPI server rather than
-a protocol-library-owned loop. [Container deployment reference](https://learn.microsoft.com/azure/foundry/agents/how-to/deploy-hosted-agent).
+Foundry hosted deployment is not supported. Daimon's host reaches a harness with
+a bearer token over HTTP(S), and the Foundry gateway strips `Authorization`.
+Its `x-agent-*` headers are unsigned, so a tool process could forge them over
+loopback. `HARNESS_AUTH_MODE=foundry_gateway` therefore refuses startup. Run
+the image (Linux amd64 and arm64, port 8088, `/readiness` for health probes)
+on Azure Container Apps with private ingress and bearer authentication, or
+with Compose.
 
-The gateway's Responses protocol accepts OpenAI `/responses` requests and owns
-conversation/stream lifecycle. C3 is a custom protocol and uses Invocations:
+Other clients can still send the Invocations 2.0.0 envelope, which wraps one C3
+call:
 
 ```text
-POST {project}/agents/{name}/endpoint/protocols/invocations
-     ?api-version=v1&agent_session_id=<sandbox-id>
-Authorization: Bearer <Entra access token>
-Accept: application/json
+POST /invocations
+Authorization: Bearer <HARNESS_TOKEN>
 
 {"c3":{"method":"POST","path":"/v0/turns","query":{},"body":{...}}}
 ```
 
-`POST /invocations` dispatches the envelope to the same C3 handlers, preserving
-JSON status and SSE content. For replay, wrap a GET path and `query:{"after_seq":N}`;
-for approval/cancel, wrap the corresponding POST path. Every request must route
-to the same Foundry sandbox. This container's downstream Azure OpenAI Responses
-calls are separate from the gateway protocol.
-
-As documented on 2026-10-20, hosted-agent regions are Australia East, Brazil
-South, Canada Central/East, Central US, East US/2, France Central, Germany West
-Central, Italy North, Japan East/West, Korea Central, North Central US, Norway
-East, Poland Central, South Africa North, South Central US, South India,
-Southeast Asia, Spain Central, Sweden Central, Switzerland North/West, UAE
-North, UK South/West, West Central US, West Europe, West US/3. Model quota and
-availability must be checked separately. [Protocols and regions](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents).
-
-For Invocations the sandbox ID belongs in the query string, not the C3 body.
-The driver keeps that ID separate from its mux session ID. Foundry restores
-`$HOME` and uploaded files after idle eviction; the default idle window is 15
-minutes, configurable from 2–60 minutes, and inactive sessions expire after
-30 days. A bearer token for `https://ai.azure.com/.default` authenticates gateway
-calls. [Session routing, lifetime and authentication](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions).
-
-Live deployment gates remain: whether a client-chosen `sh-<hash>` sandbox ID
-creates a session (the docs show server-created IDs reused later); whether
-SSE pass-through and buffering; invocation request timeout; HOME ownership and PyMC import at the
-selected CPU/memory tier. These have not been tested on Azure. Use JSON acceptance
-plus polling as the baseline; no turn depends on a long-lived gateway stream.
-Do not infer an HTTP timeout from the session idle timeout.
-
-The gateway strips `Authorization`; unsigned `x-agent-*` headers can also be
-forged by tool processes over loopback. `HARNESS_AUTH_MODE=foundry_gateway`
-therefore refuses startup until a verified platform proof or network boundary
-is available. The initial deployment uses direct ACA transport with private
-ingress and bearer or Entra authentication. Foundry hosted deployment remains
-pending verification of a secure gateway proof and UID switching.
-[Gateway headers and runtime contract](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-contract).
-
-Choose ACA dynamic sessions with Azure Files mounted at HOME if the target
-region/quota, image size/Python stack, gateway isolation, custom session ID or
-concurrent polling requirements cannot be met by Foundry. Preserve the direct
-C3 endpoints and the same image; verify persistence and cancellation in that
-environment before using it for a tenant.
+`POST /invocations` dispatches the envelope to the same C3 handlers, keeping
+JSON status and SSE content. To replay, wrap a GET path with
+`query:{"after_seq":N}`; to approve or cancel, wrap the matching POST path.
 
 ## Azure Container Apps session-pool routing
 
-For `HARNESS_SESSION_MODE=single`, configure the environment's native
-`HarnessConfig` with `session_pool: true`, `transport: "direct"`,
-`harness_url` set to the existing pool's `properties.poolManagementEndpoint`,
-`auth_mode: "entra"` and `auth_ref: "https://dynamicsessions.io"`.
-The host obtains tokens for `https://dynamicsessions.io/.default`; grant its
-identity Azure ContainerApps Session Executor scoped to that pool. Bind that
-audience to the exact pool endpoint origin and permitted tenants in
-`DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS`.
+Daimon's host does not route through a session pool or sign in with Entra.
+`DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` is ignored, and an environment
+record that uses a session pool or another sign-in is refused as not
+configured. A harness on a session pool therefore needs a token the host
+holds; verify live that `Authorization` reaches the container. Each sandbox is
+ephemeral: use a long timed cooldown, and checkpoint and restore durable
+state before relying on workspace persistence after sandbox destruction.
 
-The direct transport appends `identifier=sh-<session hash>` to every unchanged
-C3 path, including submit, actions, cancel and event polling. Other query
-parameters and replay bodies are preserved. Reconstructing the driver derives
-the same identifier. The transport resolves the credential for each attempt;
-pool tokens and per-turn MCP credentials are never persisted in native state.
-Ordinary direct routing remains the default.
+## Pool manager
 
-These paths and the fixed token audience follow the
-[ACA session-pool routing documentation](https://learn.microsoft.com/en-us/azure/container-apps/sessions-usage).
-The host requires `DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` to bind audience
-`https://dynamicsessions.io` to the exact pool endpoint origin and tenant. An
-unbound audience or different origin is refused before acquiring a token.
+`python -m daimon_harness pool` runs the manager. It starts as root, makes its
+directories, then drops to UID 10000 with the Docker socket's group as its only
+group, and refuses to start when that group is 0. It serves the host's calls on
+`HARNESS_LISTEN` (`<host>:<port>`, default `0.0.0.0:8088`, or `unix:<path>`),
+starts one container per conversation from its own image through the Docker
+socket (Engine API 1.45 or newer), and forwards each call over that container's
+Unix socket. It serves `/v0/healthz`, `/v0/models` and `/v0/complete` itself.
+`/readiness` needs no token and reports `busy` while a turn runs; a turn parked
+on an approval is not busy.
 
-Pool authorization does not replace harness caller authentication. Configure the
-container with `HARNESS_AUTH_MODE=entra`,
-`HARNESS_ENTRA_AUDIENCE=https://dynamicsessions.io`, the pool tenant in
-`HARNESS_ENTRA_TENANT_ID`, and the host principal's object or app ID in
-`HARNESS_ALLOWED_CALLERS`. The pool bearer is an Entra token for that audience;
-a harness left in shared-secret bearer mode will reject it with 401. The host
-refuses this audience unless `session_pool=true`, and transports refuse empty
-session IDs before sending a request. Verify live
-that `Authorization` and `X-Daimon-*` reach the container before enabling
-admission. If forwarding fails, keep admission disabled until the verified
-per-session authentication alternative is implemented. Each sandbox is ephemeral:
-use a long timed cooldown, and checkpoint/restore durable state before relying
-on workspace persistence after sandbox destruction.
+Mount the manager's own volumes at `/run/daimon-pool` (the `shared/` and
+`conv/<key>/` socket directories), `/var/lib/daimon/checkpoints` (checkpoints
+by conversation) and `/home/harness` (the pool secret, the model-list cache,
+the `/v0/complete` database). Conversation containers get the home volume
+`<project>_conv_<key>`, no network, default confinement and six capabilities.
+Provider keys are read from the environment at start and stay in the manager;
+each container gets a derived token for the manager's pass-through,
+`POST /p/<key>/<provider>/<route>`, which allows only the provider's one model
+route and logs one `pool.model_request` line per request, with its usage or,
+when the provider reported none, its estimate.
+
+| Variable | Purpose |
+| --- | --- |
+| `HARNESS_POOL_MAX_RUNNING` | Containers at once (default 4); an idle one is evicted, else 503 `pool_full` |
+| `HARNESS_POOL_IDLE_S` | Idle seconds before removal (900) |
+| `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | Per-container limits (2048, 1, 512) |
+| `HARNESS_POOL_KEEP_DAYS` | Days a conversation may sit unused before deletion (30) |
+| `HARNESS_POOL_EGRESS_ALLOW` | Comma-separated `host:port` pairs the egress proxy allows beyond public addresses on ports 80 and 443 |
+| `HARNESS_DISK_MB` | The most one conversation's files take on disk (10240), passed to every container |
+| `HARNESS_MCP_CRED_*` | Operator MCP credentials, passed to every container |
+| `DOCKER_HOST`, `DOCKER_CERT_PATH` | Docker endpoint (default the local socket); TLS files for tcp |
+
+Each container sets `HARNESS_CHECKPOINT_DIR` (checkpoints as files; setting it
+with the Blob variables is refused) and `HARNESS_EGRESS_SOCKET`, which starts a
+forwarder on `127.0.0.1:3128` piping to the manager's egress proxy.
+
 ## Durable checkpoints for ephemeral sandboxes
 
 Configure the harness with `HARNESS_CHECKPOINT_ACCOUNT_URL` (an HTTPS Azure
@@ -271,7 +299,7 @@ environment. It requires the header-protected `IDENTITY_ENDPOINT` and
 keys or connection strings. The workspace exporter uses a dedicated signal identity with
 a minimal environment; only the service can access the archive, journal and
 storage client. If the live pool exposes only a tool-reachable session identity,
-keep admission disabled until a host-minted, per-session SAS carrier exists.
+run no ephemeral sessions until a host-minted, per-session SAS carrier exists.
 Live authentication and identity isolation still require deployment verification.
 
 Before any model I/O, the service writes a compact turn claim to
@@ -331,8 +359,9 @@ or unverifiable signalable process at the deadline fails cleanup and preserves
 the I5 seal. Disappearance is confirmed with ESRCH, including ENOENT stat reads.
 
 Enumeration requires verified proc mount visibility. With hidepid enabled, the
-trusted cleanup helper alone receives supplementary group **60002** and the proc
-mount must have `gid=60002`; ordinary tools and exporters never receive it.
+trusted cleanup helper and the disk helper (which lists tool processes by what they
+write) alone receive supplementary group **60002** and the proc mount must have
+`gid=60002`; ordinary tools and exporters never receive it.
 A trusted `python -I` bootstrap starts at UID 0, then drops every root UID before
 signalling: real UID is the session tool UID (Linux signal permission), effective
 and saved UIDs are **100000 + session tool UID** (preventing tool ptrace and
@@ -401,7 +430,7 @@ Blob access follows the Azure SDK's
 and [download](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blob-download-python)
 APIs. The harness also runs without checkpoint configuration for local persistent
 volumes; ephemeral production pools must configure and verify recovery before
-admission is enabled.
+you run turns on it.
 
 ## Tests
 
@@ -440,7 +469,7 @@ and trailing slashes; a different server name cannot alias the reserved URL.
 
 Inline skills support UTF-8 text and base64 binary files with a verified SHA-256
 digest (canonical encoding documented in the mux README). The harness rechecks
-8 MiB per-skill and 24 MiB per-turn decoded limits, stages complete bundles under
+28 MiB per-skill and 56 MiB per-turn decoded limits, stages complete bundles under
 the session's `skills` directory, and records digests under its private
 `$HOME/.daimon/sessions/<id>/skills` directory. An unchanged
 digest skips rewriting files; changed bundles replace all previous files. Seed
@@ -520,11 +549,32 @@ compares the entire recovered event suffix against the durable journal.
 
 `HARNESS_LOOP=agents_sdk` is the default. `HARNESS_LOOP=codex` selects the
 open-source Codex app-server loop; invalid values refuse startup. The image
-includes the linux/amd64 Codex 0.162.1 binary from the upstream release, verified
-by the SHA-256 in the Dockerfile. Local runs need the same version on PATH, or
+includes the Codex 0.162.1 binary for linux/amd64 and linux/arm64 from the
+upstream release, each verified by the SHA-256 in the Dockerfile. Local runs need the same version on PATH, or
 an absolute `HARNESS_CODEX_BINARY` path. Initialization checks the version.
 The upstream Apache-2.0 LICENSE and NOTICE are in `licenses/` and the image's
 `/usr/local/share/licenses/codex/` directory.
+
+The image also carries the pinned pi 1.10.0 release for linux/amd64 and
+linux/arm64 under `/opt/pi` (`pi` on PATH), each archive verified by the
+SHA-256 in the Dockerfile. Its MIT licence is in `licenses/pi/` and the image's
+`/usr/local/share/licenses/pi/`. Local runs need the same version on PATH, or
+an absolute `HARNESS_PI_BINARY` path; `pi_adapter.check_pi_version` refuses any
+other version.
+
+`HARNESS_LOOP=pi` runs each turn in one pi process with no key and no tools of
+its own: its model requests go through the metering relay, and its tool calls
+come back to the harness gate. It serves every configured provider, with
+effort, web search and the command limit; the other loops reach the Azure
+provider only. `service.capabilities` decides what each loop lists.
+pi carries no video, so a clip a person shares is saved like any file and
+leaves a marker with a fresh nonce in the prompt; for a chat-completions model
+that lists video, the relay attaches the clip to the user message holding that
+marker, at most four clips and 14,000,000 bytes a turn. The bytes never reach
+the journal: a turn parked on an approval keeps its clips in the service's own
+session directory until it ends, so it shows them again after a restart.
+Only a model of a chat-completions provider lists video, named or discovered,
+so any other model gets the "can't read videos" line and the saved file.
 
 The Codex provider uses the Responses wire API through an authenticated
 loopback relay. The relay sends requests to
@@ -674,9 +724,10 @@ and checkpoints; restore carries it into the replacement journal before repair.
 `replay_after_seq` selects only the read range and never changes the ratchet.
 Remote WAL inventory is imported with its original event sequence and identity.
 
-`tests/test_sequence_ratchet.py` runs 100 Hypothesis traces, each with 8–24
-random operations plus first-turn and final recovery checks. Its oracle records
-only HTTP events the host actually saw; request cursors remain independent.
+`tests/test_sequence_ratchet.py` runs 100 Hypothesis traces in four parallel parts
+and nine known traces, each with 8–24 operations plus first-turn and final
+recovery checks. Its oracle records only HTTP events the host actually saw;
+request cursors remain independent.
 Stale-first restore, cold cleanup cancel, first-turn loss without a checkpoint,
 failed reservation writes, approvals, turns, cancels and concurrent requests
 check immutable sequence/body identity, terminal-or-gap coverage and one usage
@@ -706,8 +757,8 @@ traces exercise stale-first recovery, cold cancel, first-turn crashes with no
 checkpoint, failed reservation writes, and turn/action/cancel interleavings.
 Mutation check: copy the harness package to a private temporary directory, change
 `Journal._next_seq()` from `max(local_next, floor, cursor + 1)` to
-`max(local_next, cursor + 1)`, and run the random-interleavings test with that copy
-first on `PYTHONPATH`. The explicit stale-first example must fail with
+`max(local_next, cursor + 1)`, and run the known-interleavings test with that copy
+first on `PYTHONPATH`. The stale-first trace must fail with
 `host-seen sequence reused`; the production implementation must pass. Do not run
 this mutation against the working source or commit it.
 

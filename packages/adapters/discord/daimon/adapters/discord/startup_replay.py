@@ -78,7 +78,7 @@ async def completed_orphan_text(
                 or state.stop_reason.type != "end_turn"
             ):
                 return None
-            return extract_final_response(state.content) or None
+            return extract_final_response(state.content, display=True) or None
     # The event replay raises mux errors (a malformed event, an unsupported profile) and
     # lost connections (a raw httpx error, `TurnConnectionLost`):
     # an unreadable result must not fail the orphan sweep, which then reruns every turn.

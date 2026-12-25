@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final, Literal, cast
@@ -27,13 +27,15 @@ from daimon.core._models import (
     ChannelConfig,
     ConnectorToken,
     Space,
+    SpaceAgent,
     SpaceRoom,
     SpaceStatus,
     SpaceSwitchDecision,
     TenantGitHubRepo,
 )
 from daimon.core.errors import StoreError
-from sqlalchemy import and_, delete, or_, select, text
+from daimon.core.scope import answering_agent_pin
+from sqlalchemy import Nullable, and_, delete, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,6 +98,40 @@ async def space_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> SpaceIds:
     return SpaceIds(workspace, named, {r.channel_id: r.space_id for r in rooms})
 
 
+@dataclass(frozen=True)
+class SpaceBinding:
+    id: uuid.UUID
+    kind: str
+    label: str
+    pinned_agent: str | None
+    agent_id: str | None
+    agent_name: str | None
+
+
+async def space_bindings(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[SpaceBinding]:
+    """Every stored Space and its current agent claim, including retained room sets."""
+    query = (
+        select(Space, Nullable(SpaceAgent))
+        .outerjoin(
+            SpaceAgent,
+            and_(SpaceAgent.space_id == Space.id, SpaceAgent.tenant_id == tenant_id),
+        )
+        .where(Space.tenant_id == tenant_id)
+        .order_by(Space.kind, Space.label, Space.id)
+    )
+    return [
+        SpaceBinding(
+            space.id,
+            space.kind,
+            space.label,
+            space.pinned_agent_name,
+            claim.ma_agent_id if claim is not None else None,
+            claim.agent_name if claim is not None else None,
+        )
+        for space, claim in (await session.execute(query)).tuples()
+    ]
+
+
 def named_space_id(tenant_id: uuid.UUID, name: str) -> uuid.UUID:
     """The id of the Space the access policy names `name` in a workspace."""
     return _md5_uuid(f"space:{tenant_id}:name:{name}")
@@ -107,6 +143,13 @@ class Pin:
 
     kind: Literal["space", "room_set"]
     label: str
+
+
+def pin_default(status: SpaceStatus | None, deployment: str | None) -> str | None:
+    """A prepared workspace records the default used to place its rooms."""
+    if status is not None and status.prepared_at is not None:
+        return status.default_agent_name
+    return deployment
 
 
 async def room_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, Pin]:
@@ -130,11 +173,15 @@ async def agent_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str
     `0263_named_space_pins_stay`), so `daimon spaces check` reads both to find the rooms
     pinned to two things."""
     rows = await session.execute(
-        select(ChannelConfig.channel_id, ChannelConfig.agent_name).where(
+        select(ChannelConfig.channel_id, ChannelConfig.mode, ChannelConfig.agent_name).where(
             ChannelConfig.tenant_id == tenant_id, ChannelConfig.agent_name.is_not(None)
         )
     )
-    return {r.channel_id: r.agent_name for r in rows}
+    return {
+        room: agent
+        for room, mode, name in rows.tuples()
+        if (agent := answering_agent_pin(mode, name))
+    }
 
 
 class RoomKeptForAgent(StoreError):
@@ -392,6 +439,20 @@ async def space_rows(
     )
 
 
+def rule_rows_for_agent(
+    rows: Iterable[tuple[str, RuleRow]],
+    *,
+    agent: str | None,
+    spaces: Collection[uuid.UUID] | None = None,
+) -> tuple[RuleRow, ...]:
+    """Keep placed rules in the requested Spaces and unclaimed rules of the calling agent."""
+    return tuple(
+        row
+        for owner, row in rows
+        if (owner == agent if row.space_id is None else spaces is None or row.space_id in spaces)
+    )
+
+
 async def rule_rows(
     session: AsyncSession,
     *,
@@ -401,35 +462,34 @@ async def rule_rows(
 ) -> tuple[RuleRow, ...]:
     """Every tool rule of `spaces`, cleared ones included, and with `agent` (the provider's
     agent id) that agent's own rules that no Space holds yet."""
-    held = AgentToolRuleRecord.space_id.in_(list(spaces))
+    record = AgentToolRuleRecord
+    held = record.space_id.in_(list(spaces))
     rows = await session.execute(
         select(
-            AgentToolRuleRecord.space_id,
-            AgentToolRuleRecord.tool_key,
-            AgentToolRuleRecord.server_url,
-            AgentToolRuleRecord.channel_id,
-            AgentToolRuleRecord.rule,
-            AgentToolRuleRecord.scope,
+            record.agent_id,
+            record.space_id,
+            record.tool_key,
+            record.server_url,
+            record.channel_id,
+            record.rule,
+            record.scope,
         ).where(
-            AgentToolRuleRecord.tenant_id == tenant_id,
-            held
-            if agent is None
-            else or_(
-                held,
-                and_(AgentToolRuleRecord.space_id.is_(None), AgentToolRuleRecord.agent_id == agent),
-            ),
+            record.tenant_id == tenant_id,
+            held if agent is None else or_(held, record.agent_id == agent),
         )
     )
-    return tuple(
-        RuleRow(
-            r.space_id,
-            r.tool_key,
-            r.server_url,
-            r.channel_id,
-            cast("RuleValue | None", r.rule),
-            cast("RuleScope", r.scope),
-        )
-        for r in rows
+    return rule_rows_for_agent(
+        (
+            (
+                owner,
+                RuleRow(
+                    space, key, url, room, cast("RuleValue | None", rule), cast("RuleScope", scope)
+                ),
+            )
+            for owner, space, key, url, room, rule, scope in rows.tuples()
+        ),
+        agent=agent,
+        spaces=spaces,
     )
 
 

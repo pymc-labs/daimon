@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from daimon.core.owner_notices import OwnerDm
 
 __all__ = [
+    "CREATOR_ACCESS_UNAVAILABLE",
     "DELIVERY_LEASE",
     "DELIVERY_POLL_INTERVAL_S",
     "NOTE_WORDS",
@@ -67,11 +68,13 @@ log = structlog.get_logger(__name__)
 
 DELIVERY_LEASE: Final[timedelta] = timedelta(minutes=2)
 DELIVERY_POLL_INTERVAL_S: Final[float] = 15.0
+_DELIVERY_BATCH_SIZE: Final[int] = 20
 #: How often run cards are looked at; each is edited at most every `chat_cards.EDIT_EVERY`.
 RUN_CARD_INTERVAL_S: Final[float] = 3.0
 FILES_FAILED: Final[str] = "File delivery failed or was interrupted; it will not be retried."
 #: The note of a post whose first send failed: none of it landed, so a post step may retry.
 NOT_SENT: Final[str] = "post_not_sent"
+CREATOR_ACCESS_UNAVAILABLE: Final[str] = "creator_access_unavailable"
 
 #: Skip notes that mean a rule refused the post, recorded `refused` on a workflow post.
 REFUSALS: Final[frozenset[str]] = frozenset(
@@ -96,6 +99,7 @@ NOTE_WORDS: Final[dict[str, str]] = {
     "not_a_destination": "the post went to a place this workflow does not list",
     "protected_channel": "the channel does not take Daimon's posts",
     "creator_cannot_post": "{who} cannot post there",
+    CREATOR_ACCESS_UNAVAILABLE: "Daimon could not check whether {who} can post there",
     "invoker_not_allowed": "{who} is no longer allowed to use Daimon in this team",
     "access_policy_unreadable": "the team's access settings could not be read",
     "audience_contained": "the channel's audience rules keep it there",
@@ -318,7 +322,9 @@ def _settled_status(outcome: DeliveryOutcome) -> SettledStatus:
         return "sent"
     if outcome.note in REFUSALS:
         return "refused"
-    return "failed" if outcome.note in ("post_failed", FILES_FAILED, NOT_SENT) else "skipped"
+    if outcome.note in ("post_failed", FILES_FAILED, NOT_SENT, CREATOR_ACCESS_UNAVAILABLE):
+        return "failed"
+    return "skipped"
 
 
 async def _settle(
@@ -394,27 +400,47 @@ async def poll_once(
     *,
     platform: str,
     post: JobPoster,
-    now: datetime,
+    now: datetime | None = None,
     owner: str | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> int:
     """Claim due posts for `platform` from both sources, post each, settle. Returns how many."""
     lease_owner = owner or f"{platform}:{uuid.uuid4()}"
-    async with sessionmaker() as session, session.begin():
-        jobs = [
-            Claim(routine=row)
-            for row in await claim_routine_deliveries(
-                session, platform=platform, owner=lease_owner, now=now, lease=DELIVERY_LEASE
-            )
-        ]
-        if post.workflow is not None:
-            jobs += [
-                Claim(workflow=row)
-                for row in await workflow_deliveries.claim_deliveries(
-                    session, platform=platform, owner=lease_owner, now=now, lease=DELIVERY_LEASE
-                )
-            ]
-    for job in jobs:
+
+    async def claim_jobs() -> AsyncIterator[Claim]:
+        # Give each source its own budget, with routine results first.
+        sources = ("routine", "workflow") if post.workflow is not None else ("routine",)
+        for source in sources:
+            for _ in range(_DELIVERY_BATCH_SIZE):
+                async with sessionmaker() as session, session.begin():
+                    claim_time = clock() if clock is not None else now or datetime.now(UTC)
+                    if source == "routine":
+                        routines = await claim_routine_deliveries(
+                            session,
+                            platform=platform,
+                            owner=lease_owner,
+                            now=claim_time,
+                            lease=DELIVERY_LEASE,
+                            limit=1,
+                        )
+                        job = Claim(routine=routines[0]) if routines else None
+                    else:
+                        workflows = await workflow_deliveries.claim_deliveries(
+                            session,
+                            platform=platform,
+                            owner=lease_owner,
+                            now=claim_time,
+                            lease=DELIVERY_LEASE,
+                            limit=1,
+                        )
+                        job = Claim(workflow=workflows[0]) if workflows else None
+                if job is None:
+                    break
+                yield job
+
+    count = 0
+    async for job in claim_jobs():
+        count += 1
         payload = job.payload
         raised = False
         if not (payload.text.strip() or payload.files):
@@ -459,7 +485,7 @@ async def poll_once(
         )
         if job.routine_result and outcome.status == "skipped" and not raised:
             _log_routine_skip(sessionmaker, job, platform, outcome)
-    return len(jobs)
+    return count
 
 
 def _log_routine_skip(
@@ -517,9 +543,7 @@ async def run_poller(
     try:
         while not should_stop():
             try:
-                await poll_once(
-                    sessionmaker, platform=platform, post=post, now=datetime.now(UTC), owner=owner
-                )
+                await poll_once(sessionmaker, platform=platform, post=post, owner=owner)
                 if owner_dm is not None:
                     await poll_owner_notices_once(sessionmaker, platform=platform, send=owner_dm)
             except Exception:

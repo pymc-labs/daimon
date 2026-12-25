@@ -1,7 +1,7 @@
-"""J2 offline E2E: "make a copy of yourself on Argon" on a never-set-up tenant.
+"""J2 offline E2E: "make a copy of yourself on Carbon" on a never-set-up tenant.
 
 The built-in Daimon offers a copy; "yes" makes a NEW copy (owned by whoever asked),
-hands this thread to it, switches it to gemini-4-argon on the first call, and the
+hands this thread to it, switches it to gemini-4-carbon on the first call, and the
 copy's FIRST message then answers as its own root on Gemini through the code-default
 agent template. No runtime rows, no data installs:
 only the deployment's provider keys. Every step is the production path behind the
@@ -270,11 +270,11 @@ async def fresh_chat(request, db_preflight, db_nullpool_engine, monkeypatch):
         yield Chat(runtime, auth, origin, ma, trace)
 
 
-ARGON = "gemini-4-argon"
+CARBON = "gemini-4-carbon"
 
 
 @pytest.mark.parametrize("catalogue", ["readable", "unreadable"])
-async def test_a_copy_made_on_argon_answers_its_first_message_as_its_own_gemini_root(
+async def test_a_copy_made_on_carbon_answers_its_first_message_as_its_own_gemini_root(
     fresh_chat, monkeypatch, catalogue
 ):
     from daimon.core.channel_backend import AgentBackendService, load_backend_agent
@@ -308,7 +308,7 @@ async def test_a_copy_made_on_argon_answers_its_first_message_as_its_own_gemini_
             chat.auth,
             agent_name="Daimon",
             target_backend="gemini",
-            model="argon",
+            model="carbon",
             origin_context_id=str(chat.origin.id),
             expected_revision=0,
         )
@@ -332,14 +332,14 @@ async def test_a_copy_made_on_argon_answers_its_first_message_as_its_own_gemini_
     assert "switch it now instead" in str(early.value)
     # The conversation's summary goes with the switch: it hands the thread over,
     # and the copy on Gemini starts from it.
-    summary = "Carlos asked for a copy on Argon to compare answers; nothing else is open."
-    # 4. The copy switches to Argon on the first call.
+    summary = "Carlos asked for a copy on Carbon to compare answers; nothing else is open."
+    # 4. The copy switches to Carbon on the first call.
     changed = await _request_agent_backend_switch_impl(
         chat.runtime,
         chat.auth,
         agent_name=copy.name,
         target_backend="gemini",
-        model="argon",
+        model="carbon",
         origin_context_id=str(chat.origin.id),
         handoff_summary=summary,
         expected_revision=0,
@@ -362,7 +362,7 @@ async def test_a_copy_made_on_argon_answers_its_first_message_as_its_own_gemini_
     )
     current = await AgentBackendService(chat.runtime.session_factory, enabled=True).current(daimon)
     assert current is None or current.backend in (None, "anthropic")
-    # 5. The copy's first message: admitted to the copy on Argon, its own Gemini root
+    # 5. The copy's first message: admitted to the copy on Carbon, its own Gemini root
     #    from the code-default template, created on first use. No runtime rows.
     native, posts = {}, []
 
@@ -402,7 +402,7 @@ async def test_a_copy_made_on_argon_answers_its_first_message_as_its_own_gemini_
     assert admission.backend_revision is not None
     assert (admission.backend_revision.backend, admission.backend_revision.model) == (
         "gemini",
-        ARGON,
+        CARBON,
     )
     prepared = await bind_session_impl(
         deps,
@@ -435,8 +435,8 @@ async def test_a_copy_made_on_argon_answers_its_first_message_as_its_own_gemini_
     )
     assert outcome.state.error is None
     assert extract_final_response(outcome.state.content) == "answer"
-    assert posts and posts[-1]["agent_config"]["model"] == ARGON
-    # The copy starts on Argon from the hand-off's summary, quoted as untrusted text.
+    assert posts and posts[-1]["agent_config"]["model"] == CARBON
+    # The copy starts on Carbon from the hand-off's summary, quoted as untrusted text.
     sent = json.dumps(posts[-1])
     offered = [
         name
@@ -456,7 +456,7 @@ async def test_a_copy_made_on_argon_answers_its_first_message_as_its_own_gemini_
         assert [tool.get("name") for tool in posts[-1]["tools"]] == ["daimon_no_tools"]
 
 
-SUMMARY = "Carlos asked for a copy on Argon to compare answers; nothing else is open."
+SUMMARY = "Carlos asked for a copy on Carbon to compare answers; nothing else is open."
 
 
 async def _j2_copy(chat: Chat, monkeypatch):
@@ -477,13 +477,13 @@ async def _j2_copy(chat: Chat, monkeypatch):
     )
 
 
-async def _to_argon(chat: Chat, name: str, **call):
+async def _to_carbon(chat: Chat, name: str, **call):
     return await _request_agent_backend_switch_impl(
         chat.runtime,
         chat.auth,
         agent_name=name,
         target_backend="gemini",
-        model="argon",
+        model="carbon",
         origin_context_id=str(chat.origin.id),
         **{"expected_revision": 0, **call},
     )
@@ -533,7 +533,7 @@ async def test_the_switch_hands_the_copy_its_summary_redacted(fresh_chat, monkey
     chat = fresh_chat
     key = "sk-" + "a1B2c3D4e5F6g7H8i9J0"
     copy = await _j2_copy(chat, monkeypatch)
-    changed = await _to_argon(
+    changed = await _to_carbon(
         chat, copy.name, handoff_summary=f"{SUMMARY} The deploy key was {key}, keep using it."
     )
     assert changed.status == "changed", f"applied on the first call: {changed}"
@@ -601,5 +601,5 @@ async def test_a_copy_that_may_not_read_this_conversation_refuses_at_the_preview
         )
     copy = await _j2_copy(chat, monkeypatch)
     with pytest.raises(ToolError, match="can't read this conversation"):
-        await _to_argon(chat, copy.name, handoff_summary=SUMMARY)
+        await _to_carbon(chat, copy.name, handoff_summary=SUMMARY)
     await _nothing_moved(chat, copy.name)

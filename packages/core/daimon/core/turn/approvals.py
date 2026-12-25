@@ -1,11 +1,8 @@
-"""Pure decision logic for `AutoApprove` tool confirmations.
+"""Tool-confirmation decisions and policy builders.
 
-This module is pure — no `anthropic` client, no `httpx`, no DB, no clock —
-so the dedup rule (which `tool_use_id`s are still fresh) is unit-testable
-without a fake stream, which is exactly where a reconnect-dedup bug would
-otherwise hide. The SEND itself (`anthropic.beta.sessions.events.send(...)`)
-stays in `driver.py` because it is I/O; this module only decides WHAT to
-send.
+The event builders and pending-id calculation are pure. The driver owns sends,
+deduplication and cancellation. The generated receiver decider reads the
+executing session and its current placement before answering a paused call.
 
 `build_confirmation_events` hardcodes `result="allow"` because it serves
 `AutoApprove` only. The per-call posture, `PolicyApproval`, has its own pair:
@@ -22,14 +19,18 @@ that talks to a platform, and a hook that raises counts as a refusal."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import structlog
+from anthropic import APIConnectionError, APIStatusError
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
 from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event import StopReason
+from daimon.core import door_approval
 from daimon.core.approval_gate import ApprovalGate
 from daimon.core.confirmation import (
     ApprovedConfirmation,
@@ -41,7 +42,15 @@ from daimon.core.confirmation import (
     no_confirmation_surface,
     prompt_for_tool_call,
 )
+from daimon.core.db_transient import is_database_io_failure
 from daimon.core.defaults.metadata import is_private_routine_stamp
+from daimon.core.door_approval import (
+    REFUSE_ROOM_MENTION,
+    REFUSE_WRITE_NEEDS_PERSON,
+    REFUSE_WRITE_RETRY,
+    WRITE_ALREADY_DONE,
+    WRITE_CHECK_FIRST,
+)
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
@@ -64,6 +73,7 @@ from daimon.core.tool_safety import (
     stricter_agent_tool_rule,
     unwrap_daimon_call,
 )
+from daimon.core.tool_titles import refusal_tool_name
 from daimon.core.turn.posture import (
     PolicyApproval,
     RequireApproval,
@@ -72,10 +82,29 @@ from daimon.core.turn.posture import (
     ToolConfirmationResult,
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon_door import may_run_under_sitting, needs_exact_card
+from mux.errors import ScopeViolation, UnsupportedCapability
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from daimon.core.stores.domain import TurnOriginRow
+    from anthropic import AsyncAnthropic
+    from anthropic.types.beta import (
+        BetaManagedAgentsMCPServerURLDefinition,
+        BetaManagedAgentsSession,
+    )
+    from daimon.core.config import DoorServer, Settings
+    from daimon.core.discord_admission import DiscordAdmission
+    from daimon.core.door_execution import ExecutionPin
+    from daimon.core.door_issue import IssuedApproval
+    from daimon.core.door_registration import DoorRegistration
+    from daimon.core.door_selection import DoorChoice
+    from daimon.core.place_decision import Restriction
+    from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
+    from daimon.core.stores.domain import ReadStamp, TurnOriginRow
+    from daimon.core.turn.file_edits import FileEditCards
+    from daimon_door import ToolKind
+    from mux.contracts.ids import Scope
+    from mux.state.lease import Lease
 
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
@@ -141,58 +170,69 @@ def agent_rule_lookup(
 
     async def _lookup(call: ToolCall) -> ResolvedAgentToolRule | None:
         name = call.server_name or ""
-        urls = [
-            url
-            for url in dict.fromkeys((server_urls.get(name), (also_urls or {}).get(name)))
-            if url is not None
-        ]
-        if not urls:
+        if name not in server_urls and name not in (also_urls or {}):
             return None
-        resolved: ResolvedAgentToolRule | None = None
-        # Only the deployment's own daimon server has a wildcard, and only when
-        # the caller named its endpoint (`also_urls`), as the session does.
-        wildcard = name == DAIMON_SERVER_NAME and name in (also_urls or {})
         async with factory() as session:
-            for url in urls:
-                resolved = stricter_agent_tool_rule(
-                    resolved,
-                    await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=call.key,
-                        server_url=url,
-                        channel_id=channel_id,
-                    ),
+
+            async def read_key(tool_key: str, url: str, channel: str | None) -> RuleRead[None]:
+                rule = await agent_tool_rules.get_for_call(
+                    session,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    tool_key=tool_key,
+                    server_url=url,
+                    channel_id=channel,
                 )
-                if name == DAIMON_SERVER_NAME:
-                    # A new own tool keeps the rules of the older tools the call stands for.
-                    for old in candidate_old_names(call.tool_name, call.input):
-                        resolved = stricter_agent_tool_rule(
-                            resolved,
-                            await agent_tool_rules.get_for_call(
-                                session,
-                                tenant_id=tenant_id,
-                                agent_id=agent_id,
-                                tool_key=f"{name}/{old}",
-                                server_url=url,
-                                channel_id=channel_id,
-                            ),
-                        )
-                if wildcard:
-                    # `daimon-mcp/*`: only an agent-wide deny means anything.
-                    sweeping = await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=f"{name}/{WILDCARD_TOOL}",
-                        server_url=url,
-                    )
-                    if sweeping is not None and sweeping.rule == "deny":
-                        resolved = stricter_agent_tool_rule(resolved, sweeping)
-        return resolved
+                return rule, ()
+
+            rule, _ = await resolve_bound_rule(
+                call,
+                read_key,
+                server_urls=server_urls,
+                channel_id=channel_id,
+                also_urls=also_urls,
+            )
+            return rule
 
     return _lookup
+
+
+type RuleRead[Match] = tuple[ResolvedAgentToolRule | None, tuple[Match, ...]]
+
+
+async def resolve_bound_rule[Match](
+    call: ToolCall,
+    read_key: Callable[[str, str, str | None], Awaitable[RuleRead[Match]]],
+    *,
+    server_urls: Mapping[str, str],
+    channel_id: str | None = None,
+    also_urls: Mapping[str, str] | None = None,
+) -> RuleRead[Match]:
+    name = call.server_name or ""
+    additional = also_urls or {}
+    urls = dict.fromkeys((server_urls.get(name), additional.get(name)))
+    resolved: ResolvedAgentToolRule | None = None
+    matches: list[Match] = []
+
+    async def read(key: str, url: str, channel: str | None, *, wildcard: bool = False) -> None:
+        nonlocal resolved
+        rule, rows = await read_key(key, url, channel)
+        if wildcard and (rule is None or rule.rule != "deny"):
+            return
+        resolved = stricter_agent_tool_rule(resolved, rule)
+        matches.extend(rows)
+
+    for url in urls:
+        if url is None:
+            continue
+        await read(call.key, url, channel_id)
+        if name == DAIMON_SERVER_NAME:
+            for old in candidate_old_names(call.tool_name, call.input):
+                await read(f"{name}/{old}", url, channel_id)
+            if name in additional:
+                # A wildcard on the deployment's own server means an agent-wide deny.
+                await read(f"{name}/{WILDCARD_TOOL}", url, None, wildcard=True)
+    return resolved, tuple(matches)
 
 
 def origin_rule_lookup(
@@ -418,6 +458,470 @@ def _unseen_refusal(call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
 
 
+_DOOR_ACCESS = ToolConfirmationResult(allow=False, deny_message="You can't use this tool here.")
+DOOR_CHECK_UNAVAILABLE = ToolConfirmationResult(
+    allow=False,
+    deny_message="The check couldn't be completed just now. Nothing ran. Call the tool again once.",
+)
+
+
+DOOR_WRITE_DENIED = ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_NEEDS_PERSON)
+
+
+@dataclass(frozen=True)
+class RoomWriteHost:
+    discord: DiscordAdmission
+    wait: Callable[[IssuedApproval, DoorServer, asyncio.Event], Awaitable[ToolConfirmationResult]]
+    file_edits: FileEditCards | None = None
+    """Set in a private chat: the cards that ask once before edits to one file."""
+
+
+def declared_write(
+    settings: Settings, server_name: str, tool: str
+) -> tuple[DoorRegistration, DoorServer] | None:
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import door_declaration
+
+    for registration in eligible_door_registrations(settings):
+        if registration.name == server_name:
+            declaration = door_declaration(settings, registration)
+            if declaration is not None and needs_exact_card(dict(declaration.door.tools).get(tool)):
+                return registration, declaration
+    return None
+
+
+def _temporary(error: Exception) -> bool:
+    if isinstance(error, APIStatusError):
+        return error.status_code in (408, 429) or error.status_code >= 500
+    return isinstance(error, APIConnectionError) or is_database_io_failure(error)
+
+
+async def decide_room_write(
+    call: ToolCall,
+    *,
+    host: RoomWriteHost,
+    settings: Settings,
+    registration: DoorRegistration,
+    declaration: DoorServer,
+    sessions: async_sessionmaker[AsyncSession],
+    client: AsyncAnthropic,
+    scope: Scope,
+    pin: ExecutionPin,
+    asker_user_id: str,
+    owner: Lease,
+    snapshot: SessionSnapshot,
+    stopped: asyncio.Event,
+    turn_ends_at: float,
+    clock: Callable[[], datetime],
+) -> ToolConfirmationResult:
+    from daimon.core.door_comparison import installed_door_registration
+    from daimon.core.door_issue import IssuedApproval, issue_approval
+    from daimon.core.door_selection import declared_door_choice
+    from daimon.core.mcp_vault import mounted_room_credential
+    from daimon.core.stores.audience_facts import FACTS_WAIT_S
+
+    if (
+        snapshot.receiver_vault_id is None
+        or not snapshot.declared_receivers
+        or call.tool_name
+        not in declared_door_choice(registration, declaration, private=pin.private).writes
+        or (installed := installed_door_registration(settings, snapshot, registration)) is None
+    ):
+        return DOOR_WRITE_DENIED
+    try:
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout_at(min(loop.time() + FACTS_WAIT_S, turn_ends_at)):
+                credential = await mounted_room_credential(
+                    client,
+                    vault_id=snapshot.receiver_vault_id,
+                    tenant_id=pin.tenant_id,
+                    account_id=pin.account_id,
+                    agent_id=pin.agent_id,
+                    grant=pin.grant,
+                    receiver=installed.name,
+                    url=installed.local_url,
+                    asker_user_id=asker_user_id,
+                    sessions=sessions,
+                    scope=scope,
+                    now=clock(),
+                    session_kind="private" if pin.private else "room",
+                )
+        except Exception as error:
+            if stopped.is_set() or loop.time() >= turn_ends_at or not _temporary(error):
+                raise
+            log.info("door.approval_refused", reason="unavailable")
+            return ToolConfirmationResult(allow=False, deny_message=REFUSE_WRITE_RETRY)
+        if credential is None and not stopped.is_set():
+            log.info("door.approval_refused", reason="credential_missing")
+        if credential is None or stopped.is_set():
+            return DOOR_WRITE_DENIED
+        issued = await issue_approval(
+            sessions,
+            settings=settings,
+            discord=host.discord,
+            client=client,
+            policy=settings.tool_safety,
+            owner=owner,
+            credential=credential,
+            origin_id=pin.origin_id,
+            registration=registration,
+            call=call,
+            turn_ends_at=turn_ends_at,
+        )
+        if not isinstance(issued, IssuedApproval):
+            return ToolConfirmationResult(allow=False, deny_message=issued.title)
+        if issued.row.status == "done":
+            return ToolConfirmationResult(allow=False, deny_message=WRITE_ALREADY_DONE)
+        if issued.row.status in ("claimed", "unconfirmed"):
+            return ToolConfirmationResult(allow=False, deny_message=WRITE_CHECK_FIRST)
+        if issued.approval is not None:
+            return await host.wait(issued, declaration, stopped)
+    except Exception as error:
+        log.warning("turn.door_approval_unavailable", error_type=type(error).__name__)
+    return DOOR_WRITE_DENIED
+
+
+def installed_read_pause(
+    call: ToolCall,
+    slot: DeclaredReceiver,
+    registration: DoorRegistration | None,
+    declaration: DoorServer | None,
+    *,
+    agent_name: str,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    policy: ToolSafetyPolicy,
+    private_draft: bool = False,
+    private: bool = False,
+    file_edit: bool = False,
+) -> ToolConfirmationResult:
+    """Filter the provider pause for a bound receiver. The relay authorizes the call.
+
+    `file_edit`: the caller asks the person about the file next, before the call goes on."""
+    from daimon.core.door_selection import (
+        PRIVATE_DRAFT,
+        installed_door_choice,
+        operator_permits_door_read,
+        private_draft_permitted,
+        private_write_permitted,
+    )
+
+    if (
+        registration is None
+        or declaration is None
+        or agent_name not in declaration.agents
+        or call.server_name != slot.name
+        or registration.name != slot.name
+        or registration.local_url != slot.local_url
+        or slot.channel_scoped is not False
+    ):
+        return _DOOR_ACCESS
+    choice = installed_door_choice(
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=call.tool_name,
+        private=private,
+    )
+    if choice is None:
+        return _DOOR_ACCESS
+    if call.tool_name == PRIVATE_DRAFT:
+        if (
+            private_draft
+            and PRIVATE_DRAFT in choice.writes
+            and private_draft_permitted(policy, server=slot.name)
+        ):
+            return ToolConfirmationResult(allow=True)
+        return _DOOR_ACCESS
+    if may_run_under_sitting(dict(declaration.door.tools).get(call.tool_name)):
+        if (
+            file_edit
+            and private
+            and call.tool_name in choice.writes
+            and private_write_permitted(policy, server=slot.name, tool=call.tool_name)
+        ):
+            return ToolConfirmationResult(allow=True)
+        return _DOOR_ACCESS
+    if call.tool_name not in choice.reads or not operator_permits_door_read(
+        policy, server=slot.name, tool=call.tool_name, arguments=call.input
+    ):
+        return _DOOR_ACCESS
+    return ToolConfirmationResult(allow=True)
+
+
+def door_pause(
+    call: ToolCall,
+    *,
+    slot: DeclaredReceiver,
+    settings: Settings,
+    choice: DoorChoice | None,
+    policy: ToolSafetyPolicy,
+    restrictions: tuple[Restriction, ...],
+    direct_mention_message_id: str | None,
+) -> ToolConfirmationResult:
+    if _is_unseen(call):
+        return ToolConfirmationResult(allow=False, deny_message=_UNSEEN_MESSAGE)
+    access = _DOOR_ACCESS
+    if call.server_name != slot.name:
+        return access
+    if direct_mention_message_id is None or not direct_mention_message_id.strip():
+        return ToolConfirmationResult(
+            allow=False,
+            deny_message=REFUSE_ROOM_MENTION,
+        )
+    if choice is None:
+        return access
+
+    from daimon.core.door_selection import door_declaration, operator_permits_door_read
+    from daimon.core.place_decision import is_receiver_tool_restricted
+
+    registration = choice.registration
+    declaration = door_declaration(settings, registration)
+    if (
+        declaration is None
+        or registration.name != slot.name
+        or registration.local_url != slot.local_url
+        or declaration.channel_scoped != slot.channel_scoped
+        or declaration.channel_scoped is not False
+    ):
+        return access
+    reads = tuple(name for name, kind in declaration.door.tools if kind == "read")
+    if (
+        call.tool_name not in choice.reads
+        or not choice.reads
+        or choice.reads != tuple(name for name in reads if name in choice.reads)
+    ):
+        return access
+    declared_kind: ToolKind | None = next(
+        (kind for name, kind in declaration.door.tools if name == call.tool_name), None
+    )
+    operator_allowed = operator_permits_door_read(
+        policy, server=slot.name, tool=call.tool_name, arguments=call.input
+    )
+    decision = door_approval.decide(
+        reserved=True,
+        verified=True,
+        declared=declared_kind,
+        denied=not operator_allowed,
+        read_only=True,
+        explicit_ask=is_receiver_tool_restricted(
+            restrictions, server=slot.name, tool=call.tool_name
+        ),
+        operator_write=False,
+        attended_write=False,
+        automatic=False,
+    )
+    if decision is door_approval.Decision.READ:
+        return ToolConfirmationResult(allow=True)
+    return access
+
+
+def door_posture(
+    posture: PolicyApproval,
+    *,
+    receivers: tuple[DeclaredReceiver, ...],
+    decide: Callable[[ToolCall, DeclaredReceiver], Awaitable[ToolConfirmationResult]],
+) -> PolicyApproval:
+    async def decide_call(call: ToolCall) -> ToolConfirmationResult:
+        if _is_unseen(call):
+            return _unseen_refusal(call)
+        for slot in receivers:
+            if slot.name == call.server_name:
+                return await decide(call, slot)
+        return await posture.decide(call)
+
+    return PolicyApproval(decide=decide_call, observe=posture.observe)
+
+
+def refuse_routine_file_edits(
+    posture: PolicyApproval, edits: frozenset[tuple[str, str]]
+) -> PolicyApproval:
+    """Explain a refused edit even if the provider remembered a tool now hidden from it."""
+
+    async def decide_call(call: ToolCall) -> ToolConfirmationResult:
+        if (call.server_name, call.tool_name) in edits:
+            return DOOR_WRITE_DENIED
+        return await posture.decide(call)
+
+    return replace(posture, decide=decide_call)
+
+
+async def read_pause_stamp(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    origin_id: uuid.UUID,
+    binding: tuple[str, str, int],
+    lease: Lease,
+    message_id: str | None,
+    author_id: str,
+) -> ReadStamp | None:
+    """Capture the committed invocation without risking the ordinary execution grant.
+
+    `message_id` is None only for a private chat, whose origin alone names its message."""
+    from daimon.core.stores.turn_origins import read_stamp_in
+
+    if message_id is None and not lease.slot.thread.thread_id.startswith("dm:"):
+        return None
+
+    try:
+        async with sessions() as db:
+            stamp = await read_stamp_in(db, origin_id=origin_id, grant=binding[0], lease=lease)
+    except Exception as error:
+        log.warning("turn.door_stamp_unavailable", error_type=type(error).__name__)
+        return None
+
+    if (
+        stamp is None
+        or stamp.origin_id != origin_id
+        or (message_id is not None and stamp.message_id != message_id)
+        or stamp.author_id != author_id
+        or (stamp.grant, stamp.holder, stamp.fence) != binding
+    ):
+        return None
+    return stamp
+
+
+async def decide_door_pause(
+    call: ToolCall,
+    slot: DeclaredReceiver,
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings | None,
+    policy: ToolSafetyPolicy,
+    snapshot: SessionSnapshot,
+    pin: tuple[ExecutionPin, ReadStamp] | None,
+    read_session: Callable[[], Awaitable[BetaManagedAgentsSession]],
+    clock: Callable[[], datetime],
+) -> ToolConfirmationResult:
+    """Decide this generated call using the executing attempt's original invocation."""
+    from daimon.core.call_place import of_turn
+    from daimon.core.door_comparison import effective_session_matches, installed_door_registration
+    from daimon.core.door_execution import ExecutionRefused, stamped_execution_in
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.door_selection import (
+        door_declaration,
+        door_space_allows,
+        installed_door_choice,
+    )
+    from daimon.core.place_decision import Operation, Unreadable, decide_operation
+
+    if _is_unseen(call):
+        return _unseen_refusal(call)
+    if settings is None or call.server_name != slot.name or slot not in snapshot.receiver_bindings:
+        return _DOOR_ACCESS
+    if pin is None:
+        return door_pause(
+            call,
+            slot=slot,
+            settings=settings,
+            choice=None,
+            policy=policy,
+            restrictions=(),
+            direct_mention_message_id=None,
+        )
+
+    execution, stamp = pin
+    try:
+        registrations = [
+            entry for entry in eligible_door_registrations(settings) if entry.name == slot.name
+        ]
+        if len(registrations) != 1:
+            return _DOOR_ACCESS
+        (registration,) = registrations
+        live_registration = installed_door_registration(settings, snapshot, registration)
+        declaration = door_declaration(settings, registration)
+        if (
+            declaration is None
+            or execution.agent_name not in declaration.agents
+            or live_registration is None
+            or live_registration.local_url != slot.local_url
+            or slot.channel_scoped is not False
+            or declaration.channel_scoped is not False
+            or snapshot.ma_agent_id != execution.ma_agent_id
+            or snapshot.agent_name != execution.agent_name
+            or snapshot.chat_session_id != execution.grant
+            or snapshot.mcp_hold is not None
+            or snapshot.memory_scope is not None
+        ):
+            return _DOOR_ACCESS
+
+        # Compare the execution after the provider request, which can outlast a relink.
+        live = await read_session()
+        async with sessions() as db:
+            facts = await stamped_execution_in(db, execution, stamp)
+        current = facts.mapping.effective_config
+        if (
+            current is None
+            or current.door_mount is not None
+            or current.receiver_bindings != snapshot.receiver_bindings
+            or current.receiver_vault_id != snapshot.receiver_vault_id
+            or current.receiver_only != snapshot.receiver_only
+            or current.agent_version != snapshot.agent_version
+            or current.vault_id != snapshot.vault_id
+            or current.mcp_hold is not None
+            or current.memory_scope is not None
+            or facts.origin.own_dm_reach
+        ):
+            return _DOOR_ACCESS
+
+        if (
+            live.archived_at is not None
+            or not effective_session_matches(live, facts)
+            or type(live.agent.mcp_servers) is not list
+            or type(live.agent.tools) is not list
+        ):
+            return _DOOR_ACCESS
+        choice = installed_door_choice(
+            live_registration,
+            declaration,
+            servers=live.agent.mcp_servers,
+            tools=live.agent.tools,
+            tool_name=call.tool_name,
+        )
+        if choice is None:
+            return _DOOR_ACCESS
+
+        caller = of_turn(
+            facts.origin,
+            person=execution.account_id,
+            asker_user_id=stamp.author_id,
+            held=None,
+        )
+        if (
+            caller.kind != "channel"
+            or caller.room_id != execution.parent_id
+            or caller.thread_id != execution.thread_id
+            or not caller.public_thread
+            or not caller.attended
+        ):
+            return _DOOR_ACCESS
+        operation = Operation(
+            execution.ma_agent_id, registration.name, registration.local_url, call.tool_name
+        )
+        decision = await decide_operation(sessions, caller, operation, clock=clock)
+        if isinstance(decision, Unreadable) and decision.retryable:
+            return DOOR_CHECK_UNAVAILABLE
+        if not door_space_allows(decision, registration.name):
+            return _DOOR_ACCESS
+        return door_pause(
+            call,
+            slot=slot,
+            settings=settings,
+            choice=choice,
+            policy=policy,
+            restrictions=decision.restrictions,
+            direct_mention_message_id=stamp.message_id,
+        )
+    except (ExecutionRefused, ScopeViolation, UnsupportedCapability):
+        return _DOOR_ACCESS
+    except Exception as error:
+        # A failed evidence read must never fall through to ordinary approval.
+        log.warning("turn.door_pause_unavailable", error_type=type(error).__name__)
+        return DOOR_CHECK_UNAVAILABLE
+
+
 def pending_confirmation_ids(
     stop_reason: StopReason | None,
     *,
@@ -447,7 +951,7 @@ def pending_confirmation_ids(
     """
     if stop_reason is None or stop_reason.type != "requires_action":
         return []
-    return [tool_use_id for tool_use_id in stop_reason.event_ids if tool_use_id not in confirmed]
+    return [call_id for call_id in dict.fromkeys(stop_reason.event_ids) if call_id not in confirmed]
 
 
 def build_confirmation_events(
@@ -517,28 +1021,30 @@ def refusal_message(call: ToolCall, verdict: ToolVerdict) -> str:
     """What the model is told when `call` is refused without a person."""
     if verdict.reason == "denied_by_operator":
         return operator_refusal(call.key)
+    name = refusal_tool_name(call.key)
     if verdict.reason == "agent_rule_deny":
-        return f"Refused: this agent's tool rule denies {call.key}. Do not retry it."
+        return f"Refused: this agent's tool rule denies {name}. Do not retry it."
     if verdict.reason == "agent_rule_ask":
         return (
-            f"Refused: this agent's tool rule requires approval for {call.key}, "
+            f"Refused: this agent's tool rule requires approval for {name}, "
             "and nobody is here to approve. Do not retry it."
         )
     if verdict.reason == "unattended_publish":
         return (
-            f"Refused: {call.tool_name} publishes, which this agent does only after the "
+            f"Refused: {name} publishes, which this agent does only after the "
             "requester approves it, and nobody is here to approve. Do not retry it in this run."
         )
     return (
-        f"Refused: {call.key} changes data outside this conversation and nobody is here to "
+        f"Refused: {name} changes data outside this conversation and nobody is here to "
         "approve it, so it did not run. Do not retry it in this run; report what you "
         "would have written instead."
     )
 
 
 def _card_failed_message(call: ToolCall) -> str:
+    name = refusal_tool_name(call.key)
     return (
-        f"The approval card for {call.key} could not be shown, so it did not run and the "
+        f"The approval card for {name} could not be shown, so it did not run and the "
         "person did not refuse it. Do not retry it. Tell the person in one line that the "
         "approval card could not be shown, so nothing was changed, and they can ask again."
     )
@@ -550,14 +1056,24 @@ def _answer_message(call: ToolCall, answer: str) -> str:
 
         log.info("reach.declined", answer=answer)
         return DECLINED
-    if answer == "expired":
+    return not_approved_message(call.key, expired=answer == "expired")
+
+
+def not_approved_message(
+    key: str,
+    *,
+    expired: bool,
+    reviewed_titles: Mapping[str, Mapping[str, str]] | None = None,
+) -> str:
+    """What the agent is told when a person left or cancelled an approval card."""
+    name = refusal_tool_name(key, reviewed_titles=reviewed_titles)
+    if expired:
         return (
-            f"Nobody approved {call.key} in time, so it did not run. Do not retry it. "
+            f"Nobody approved {name} in time, so it did not run. Do not retry it. "
             "Tell the person in one line: ask again and approve the card when it appears."
         )
     return (
-        f"The user denied {call.key}; it did not run. Do not retry it. Ask them what "
-        "they want instead."
+        f"The user denied {name}; it did not run. Do not retry it. Ask them what they want instead."
     )
 
 
@@ -850,7 +1366,8 @@ def interactive_decider(
                                 ),
                             )
                             if not read_failed
-                            else f"Refused: could not check this agent's rule for {call.key}."
+                            else "Refused: could not check this agent's rule for "
+                            f"{refusal_tool_name(call.key)}."
                         ),
                     )
             return ToolConfirmationResult(
@@ -858,6 +1375,7 @@ def interactive_decider(
                 retire_unsent=response.retire_unsent
                 if isinstance(response, ApprovedConfirmation)
                 else None,
+                on_card=True,
             )
         return ToolConfirmationResult(allow=False, deny_message=_answer_message(call, answer))
 
@@ -948,9 +1466,10 @@ def _selected_only(
             call.server_name in trusted_servers and call.tool_name in confirmed_tools
         ):
             return await decide(call)
+        name = refusal_tool_name(call.key)
         return ToolConfirmationResult(
             allow=False,
-            deny_message=f"Refused: {call.key} waits for an approval nobody here can give, "
+            deny_message=f"Refused: {name} waits for an approval nobody here can give, "
             "so it did not run. Do not retry it.",
         )
 

@@ -975,7 +975,7 @@ def seed_first_run_command(
     console = Console(highlight=False)
 
     async def run() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await run_seed_first_run(
                 rt=rt,
                 console=console,
@@ -1037,7 +1037,7 @@ def translate_command(
     settings = load_settings()
 
     async def run() -> int:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             return await run_translate(
                 rt=rt,
                 console=Console(highlight=False),
@@ -1108,7 +1108,7 @@ def export_rollback_command(
     settings = load_settings()
 
     async def run() -> str:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             try:
                 async with rt.sessionmaker.begin() as session:
                     await session.execute(text("SET TRANSACTION READ ONLY"))
@@ -1158,7 +1158,7 @@ def pause_for_handback_command(
     settings = load_settings()
 
     async def run() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await run_pause_for_handback(
                 rt=rt,
                 console=Console(highlight=False),

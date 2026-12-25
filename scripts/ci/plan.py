@@ -30,14 +30,26 @@ FILES: dict[str, str] = {
     "docs/artifacts.md": "parity",
     "docs/slack-app-manifest.yaml": "slack-manifest",
     "docs/teams-app-manifest.yaml": "teams-manifest",
-    "docker-compose.yml": "docs",
+    # Read like a docs page, and the harness service in it is what the harness-pool job runs.
+    "docker-compose.yml": "compose",
     "LICENSE": "prose",
     # Ruff and the wheel builds lint runs honour it.
     ".gitignore": "tooling",
     ".pre-commit-config.yaml": "tooling",
     "azure.yaml": "repo",
     "Makefile": "repo",
+    # The conventions tests check that each message names a section of these.
+    "AGENTS.md": "repo",
+    "CONTRIBUTING.md": "repo",
     "scripts/setup-test-db.sh": "repo",
+    "scripts/lint_anti_patterns.sh": "repo",
+    "scripts/check_test_patches.py": "repo",
+    "scripts/never_patch.txt": "repo",
+    "scripts/ci/tests_ran.py": "repo",
+    "scripts/ci/tests_changed.py": "repo",
+    "scripts/check_probe_line.py": "repo",
+    "scripts/nightly_probes.py": "repo",
+    "scripts/dev_setup.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
     "tests/workflow_pytest_runs.py": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
@@ -49,6 +61,8 @@ FILES: dict[str, str] = {
     ".github/workflows/promote.yml": "deploy-workflow",
     # The web adapter's links parity test reads it.
     "web/src/lib/deep-links.json": "web-links",
+    # The browser mock and web adapter tests share these deletion previews.
+    "web/src/mock/fixtures/delete-place-names.json": "delete-place-names",
     # The core workflow tests check the doc's claims and run the validation fixture the SPA
     # tests also replay.
     "docs/workflows.md": "workflow-docs",
@@ -84,7 +98,10 @@ RULES: tuple[tuple[str, str], ...] = (
     ("tests/simulated/", "simulated"),
     ("tests/", "tests"),
     ("qa/", "tests"),
+    # Live probes: no CI job runs them; their contract is a repo test.
+    ("probes/", "repo"),
     ("packages/mux/", "mux"),
+    ("packages/door/daimon_door/", "door-runtime"),
     ("packages/door/", "door"),
     ("packages/adapters/web/", "web"),
     ("packages/adapters/discord/", "discord"),
@@ -111,7 +128,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("apps/eval-sandbox/", "eval-sandbox"),
     ("apps/notebook-host/", "notebook-host"),
     ("apps/report-host/", "report-host"),
-    ("scripts/check_report_host_lock.py", "report-host"),
+    ("scripts/check_report_host_lock.py", "host-lock-check"),
+    ("scripts/check_notebook_host_image.py", "notebook-host"),
     # The Discord card tests replay this model.
     ("formal/", "formal"),
 )
@@ -123,6 +141,7 @@ DAIMON = (
     "staging-config", "journeys", "lint", "shard-check", "simulated", "recorded",
 )  # fmt: skip
 _HOSTS = (*DAIMON, "image-daimon")
+_DOOR = ("door", "door-standalone", "core", "mcp", "lint")
 
 #: Suites (matrix `suite` values, or the job's own key) each area needs.
 #: tests/test_ci_plan.py checks the leaf areas against what the tests import.
@@ -130,6 +149,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     # tests/test_docs_knowledge.py reads docs/, docker-compose.yml and .env.example; some
     # parity tests read the pages whose claims they hold.
     "docs": ("core", "parity"),
+    "compose": ("core", "parity", "image-harness-pool"),
     "prose": (),
     "generated": ("lint", "core"),
     "tooling": ("lint",),
@@ -145,6 +165,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "spa": ("spa", "parity", "image-daimon"),
     "web": ("web", "parity", "lint", "shard-check", "image-daimon"),
     "web-links": ("spa", "web", "parity", "image-daimon"),
+    "delete-place-names": ("spa", "web"),
     "workflow-docs": ("core",),
     "workflow-validation": ("spa", "core", "parity", "image-daimon"),
     "parity": ("parity", "staging-config", "lint", "shard-check"),
@@ -176,18 +197,34 @@ SUITES: dict[str, tuple[str, ...]] = {
     "mcp": (*_HOSTS, "mux"),
     "scheduler": _HOSTS,
     "mux": (*_HOSTS, "mux", "harness", "harness-conformance", "image-harness"),
-    # The mux tests drive the harness service.
-    "harness": ("harness", "harness-conformance", "mux", "image-harness", "lint"),
+    # The mux tests drive the harness service; the self-hosted parity tests import the package
+    # and read its fake pi and workspace setup.
+    "harness": (
+        "harness",
+        "harness-conformance",
+        "mux",
+        "parity",
+        "image-harness",
+        "image-harness-pool",
+        "lint",
+    ),
     "eval-sandbox": ("eval-sandbox", "image-eval-sandbox", "lint"),
     # The pod runtimes, whose end-to-end test runs against the built image.
     "eval-sandbox-runtime": (*_HOSTS, "mux", "image-eval-sandbox"),
     # Core's tests and daimon.testing import both hosts.
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
+    "host-lock-check": (
+        *DAIMON,
+        "notebook-host",
+        "report-host",
+        "image-notebook-host",
+        "image-report-host",
+    ),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
-    # The package (in the workspace and alone, from its wheel), its contract and the example
-    # servers built on it.
-    "door": ("door", "door-standalone", "mcp", "lint"),
+    "door": _DOOR,
+    # Core settings import the receiver package when the image starts.
+    "door-runtime": (*_DOOR, "discord", "image-daimon"),
 }
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
@@ -206,13 +243,13 @@ def _shards(suite: str, count: int, paths: str, **extra: str | int) -> list[Leg]
 _CORE = (
     "qa/live/tests packages/core packages/adapters/cli packages/adapters/scheduler"
     " packages/adapters/sidecar packages/testing tests/integration tests/platform_contract"
-    " tests/test_*.py tests/performance tests/write_workflows"
+    " tests/test_*.py tests/write_workflows"
 )
 #: The legs of the ci.yml jobs whose matrix the plan fills in: a pull request gets only
 #: the legs of its selected suites, so an unselected leg never starts. Add a shard here.
 MATRICES: dict[str, list[Leg]] = {
     "pytest-db": [
-        *_shards("core", 4, _CORE, **{"fetch-depth": 0}),
+        *_shards("core", 6, _CORE, **{"fetch-depth": 0}),
         *_shards("mcp", 2, "packages/adapters/mcp", **{"fetch-depth": 1}),
         *(
             leg
@@ -266,6 +303,7 @@ JOBS: dict[str, tuple[str, ...]] = {
     "image-smoke": ("image-daimon", "simulated"),
     "migration-upgrade": ("migration-upgrade",),
     "harness-image": ("image-harness",),
+    "harness-pool": ("image-harness-pool",),
     "eval-sandbox-image": ("image-eval-sandbox",),
 }
 ALL_SUITES = tuple(sorted({s for suites in (*SUITES.values(), *JOBS.values()) for s in suites}))
@@ -276,8 +314,10 @@ SERVICES = ("discord", "slack", "teams", "scheduler", "web")
 COMPONENTS: dict[str, tuple[str, ...]] = {
     "core": ("daimon", "mcp", "workers:all"),
     "migrations": ("daimon", "migrate", "mcp", "workers:all"),
-    "mux": ("daimon", "mcp", "workers:all"),
-    "deploy-workflow": ("daimon", "notebook", "report", "migrate", "mcp", "workers:all"),
+    # The harness image builds the mux package as well.
+    "mux": ("daimon", "mcp", "workers:all", "harness"),
+    "door-runtime": ("daimon", "mcp", "workers:all"),
+    "deploy-workflow": ("daimon", "notebook", "report", "harness", "migrate", "mcp", "workers:all"),
     "discord": ("daimon", "workers:discord"),
     "slack": ("daimon", "workers:slack"),
     "teams": ("daimon", "workers:teams"),
@@ -289,6 +329,8 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "eval-sandbox-runtime": ("daimon", "workers:all"),
     "notebook-host": ("notebook",),
     "report-host": ("report",),
+    "host-lock-check": ("notebook", "report"),
+    "harness": ("harness",),
 }
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 
@@ -350,14 +392,16 @@ def matrix_legs(job: Mapping[str, Any]) -> list[Leg]:
 
 def _shipped(path: str) -> bool:
     """False for test files, which no image copies (.dockerignore, app Dockerfiles)."""
-    return not (path.startswith(("packages/", "apps/")) and "/tests/" in path)
+    return not path.startswith("tests/") and not (
+        path.startswith(("packages/", "apps/")) and "/tests/" in path
+    )
 
 
 def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
     paths = None if paths is None else list(paths)
     full = paths is None or any(area(path) == "all" for path in paths)
     if paths is None or full:
-        parts = {"daimon", "notebook", "report", "migrate", "mcp", "workers:all"}
+        parts = {"daimon", "notebook", "report", "harness", "migrate", "mcp", "workers:all"}
     else:
         parts = {
             part for path in paths if _shipped(path) for part in COMPONENTS.get(area(path), ())
@@ -375,6 +419,7 @@ def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
         "daimon_image": flag("daimon" in parts),
         "notebook_image": flag("notebook" in parts),
         "report_image": flag("report" in parts),
+        "harness_image": flag("harness" in parts),
         "migrate": flag("migrate" in parts),
         "mcp": flag("mcp" in parts),
         "workers": "all" if every else " ".join(s for s in SERVICES if s in refreshed),

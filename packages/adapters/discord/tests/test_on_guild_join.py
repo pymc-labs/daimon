@@ -86,6 +86,7 @@ async def test_fifty_joins_seed_after_skills_api_429() -> None:
                 active -= 1
 
         with (
+            patch("daimon.adapters.discord.bot.mark_material_change", new_callable=AsyncMock),
             patch("daimon.adapters.discord.bot.reconcile_tenant_defaults", side_effect=reconcile),
             patch.object(
                 bot,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from daimon_harness.journal import BLOCK, MAX_CURSOR, Journal
-from hypothesis import HealthCheck, example, given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from mux.drivers.selfhosted.wire import Event, TurnRequest
 
@@ -264,43 +265,47 @@ class HostSeen:
             assert outcome["type"] == "usage" and outcome["data"] == data, "measured became unknown"
 
 
-OPERATIONS = st.lists(
-    st.tuples(
-        st.sampled_from(
-            [
-                "poll",
-                "turn",
-                "action",
-                "cancel",
-                "checkpoint",
-                "restore",
-                "crash",
-                "concurrent",
-                "reservation_failure",
-                "cold_cancel",
-                "remote_usage_crash",
-                "paid_reservation_failure",
-                "warning_reservation_failure",
-                "recover_retry",
-                "local_commit_failure",
-                "cleanup_failure",
-                "empty_remote_cursor",
-            ]
-        ),
+OPERATION_NAMES = [
+    "poll",
+    "turn",
+    "action",
+    "cancel",
+    "checkpoint",
+    "restore",
+    "crash",
+    "concurrent",
+    "reservation_failure",
+    "cold_cancel",
+    "remote_usage_crash",
+    "paid_reservation_failure",
+    "warning_reservation_failure",
+    "recover_retry",
+    "local_commit_failure",
+    "cleanup_failure",
+    "empty_remote_cursor",
+]
+
+
+def operations(names):
+    return st.tuples(
+        st.sampled_from(names),
         st.integers(min_value=0, max_value=3000),
         st.integers(min_value=0, max_value=2),
-    ),
-    min_size=8,
-    max_size=24,
-)
+    )
 
 
-@settings(
-    max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
-)
-@given(trace=OPERATIONS)
-@example(
-    trace=[
+@st.composite
+def traces(draw, part):
+    """8 to 24 operations. The first one belongs to this part only, so no two parts repeat a trace."""
+    first = draw(operations(OPERATION_NAMES[part::PARTS]))
+    return [first, *draw(st.lists(operations(OPERATION_NAMES), min_size=7, max_size=23))]
+
+
+PARTS = 4
+
+
+KNOWN_TRACES = [
+    [
         ("turn", 0, 0),
         ("poll", 0, 0),
         ("restore", 0, 0),
@@ -309,18 +314,24 @@ OPERATIONS = st.lists(
         ("turn", 3000, 1),
         ("crash", 0, 1),
         ("poll", 0, 2),
-    ]
-)
-@example(trace=[("remote_usage_crash", 0, 0)] * 8)
-@example(trace=[("paid_reservation_failure", 0, 0)] * 8)
-@example(trace=[("warning_reservation_failure", 0, 0)] * 8)
-@example(trace=[("recover_retry", 0, 0)] * 8)
-@example(trace=[("local_commit_failure", 0, 0)] * 8)
-@example(trace=[("local_commit_failure", 0, 1)] * 8)
-@example(trace=[("cleanup_failure", 0, 0)] * 8)
-@example(trace=[("empty_remote_cursor", 3000, 0)] * 8)
-async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trace):
-    with tempfile.TemporaryDirectory(prefix="sequence-reservation-", dir=tmp_path) as scratch:
+    ],
+    [("remote_usage_crash", 0, 0)] * 8,
+    [("paid_reservation_failure", 0, 0)] * 8,
+    [("warning_reservation_failure", 0, 0)] * 8,
+    [("recover_retry", 0, 0)] * 8,
+    [("local_commit_failure", 0, 0)] * 8,
+    [("local_commit_failure", 0, 1)] * 8,
+    [("cleanup_failure", 0, 0)] * 8,
+    [("empty_remote_cursor", 3000, 0)] * 8,
+]
+
+
+async def check_interleaving(tmp_path, monkeypatch, trace):
+    # Crashes here are simulated in the process, so nothing needs to survive a power loss. On a
+    # memory disk the journal's many fsyncs cost nothing; on a busy disk they took most of the time.
+    memory = Path("/dev/shm")
+    scratch_dir = memory if os.access(memory, os.W_OK | os.X_OK) else tmp_path
+    with tempfile.TemporaryDirectory(prefix="sequence-reservation-", dir=scratch_dir) as scratch:
         root, blobs, oracle = Path(scratch), ReservationBlobs(), HostSeen()
         blobs.oracle = oracle
         generation = serial = 0
@@ -328,15 +339,27 @@ async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trac
         manager = harness(root / "0", blobs, ControlledModel())
         supervisor, client = await manager.__aenter__()
 
+        async def wait_for_signal(task: asyncio.Task[None], signal: asyncio.Event) -> None:
+            waiting = asyncio.create_task(signal.wait())
+            try:
+                await asyncio.wait({task, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+
         async def settle():
-            for task in list(supervisor.tasks.values()):
-                async with asyncio.timeout(5):
-                    while not task.done() and not any(
-                        c.pending for c in supervisor.contexts.values()
+            changed = supervisor.changed
+            for turn_id, task in list(supervisor.tasks.items()):
+                while not task.done():
+                    changed.clear()
+                    context = supervisor.contexts.get(turn_id)
+                    if context and any(
+                        not decision.done() for decision in context.pending.values()
                     ):
-                        await asyncio.sleep(0.001)
-            # Polling is the only observation channel. Never inspect the journal
-            # to learn an event or advance a restoring client's cursor.
+                        # The action was queued for SQLite before the tool started waiting.
+                        await supervisor.io(lambda: None)
+                        break
+                    await wait_for_signal(task, changed)
 
         async def poll(cursor=0, *, expect_complete=False):
             response = await client.get(EVENTS, params={"after_seq": cursor, "replay_after_seq": 0})
@@ -540,7 +563,8 @@ async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trac
                     result = await client.post("/v0/turns", json=turn(turn_id=special, key=special))
                     assert result.status_code == 202, result.text
                     if operation in {"remote_usage_crash", "recover_retry"}:
-                        await asyncio.wait_for(ready.wait(), 5)
+                        await wait_for_signal(supervisor.tasks[special], ready)
+                        assert ready.is_set(), "the model exited before the crash cut"
                         await poll()
                         await supervisor.io(clone_local, supervisor.journal, frozen_home)
                         if operation == "remote_usage_crash":
@@ -701,6 +725,22 @@ async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trac
                 oracle.complete(await poll(cursor))
         finally:
             await manager.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("trace", KNOWN_TRACES, ids=lambda trace: f"{trace[0][0]}-{trace[0][2]}")
+async def test_sequence_ratchet_known_interleavings(tmp_path, monkeypatch, trace):
+    await check_interleaving(tmp_path, monkeypatch, trace)
+
+
+@pytest.mark.parametrize("part", range(PARTS))
+@settings(
+    max_examples=max(1, (settings.default.max_examples if settings.default else 100) // PARTS),
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(data=st.data())
+async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, part, data):
+    """The profile's traces, split into parts that run side by side."""
+    await check_interleaving(tmp_path, monkeypatch, data.draw(traces(part), label="trace"))
 
 
 async def test_unauthenticated_request_cannot_raise_the_ratchet(tmp_path):

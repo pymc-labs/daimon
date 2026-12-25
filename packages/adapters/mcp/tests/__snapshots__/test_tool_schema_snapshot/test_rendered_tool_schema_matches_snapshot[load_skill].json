@@ -1,0 +1,26 @@
+{
+  "description": [
+    "Load one of this conversation's skills (list_loadable_skills) by its name or id.",
+    "",
+    "Returns its SKILL.md, or the file at `path` inside the skill, and the list of its",
+    "files. Text files up to 200,000 bytes load; binary or larger files are listed but",
+    "can't be loaded. A skill with other files also gets a command that saves them all to",
+    "disk. Follow what it says; load another of its files by `path`."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "path": {
+        "default": "SKILL.md",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "type": "object"
+  }
+}

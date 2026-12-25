@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { useState } from "react"
+import { useId, useState } from "react"
+import { useNavigate } from "react-router"
 import { toast } from "sonner"
 
 import { Ago } from "@/components/common"
@@ -11,12 +12,14 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { api } from "@/lib/api"
+import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { plural, shortDate } from "@/lib/format"
 import { useMe } from "@/lib/hooks"
 import { Pill } from "@/modules/agents/bits"
 import { clientName } from "@/modules/agents/setup/clients"
+import { Notice } from "@/modules/channels/shared"
+import { reset } from "@/modules/chat/turns"
 
 type AgentRef = { id: string; name: string }
 export type Profile = {
@@ -27,7 +30,36 @@ export type Profile = {
   chat_accounts: { platform: string; name: string | null }[]
   keys: { id: string; agent: AgentRef | null; client: string | null; created_at: string; expires_at: string | null; bound: boolean }[]
 }
-export type DeletePreview = { enabled: boolean; scope: string[]; held: string[]; kept: string[] }
+export type DeletePreview = {
+  enabled: boolean
+  scope: string[]
+  held: string[]
+  kept: string[]
+  account_id: string
+  workspace_name: string
+  place_label: string
+  display_name: string
+}
+
+export type DeleteReceipt = { ok: true; receiver_cleanup_queued: boolean }
+
+async function readDeletePreview(): Promise<DeletePreview> {
+  const p = await api.get<DeletePreview>("/api/profile/delete")
+  if (
+    !p ||
+    typeof p.enabled !== "boolean" ||
+    ![p.account_id, p.workspace_name, p.place_label, p.display_name].every(
+      (value) => typeof value === "string" && value.trim().length > 0,
+    ) ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(p.account_id) ||
+    ![p.scope, p.held, p.kept].every(
+      (lines) => Array.isArray(lines) && lines.every((line) => typeof line === "string"),
+    )
+  ) {
+    throw new Error("Incomplete deletion preview")
+  }
+  return p
+}
 
 const KEY = ["profile"]
 
@@ -78,6 +110,7 @@ function Body({ d }: { d: Profile }) {
   const unlink = useMutation({ mutationFn: (id: string) => api.del(`/api/profile/sign-ins/${id}`), onSuccess: () => done("Sign-in removed") })
   const revoke = useMutation({ mutationFn: (id: string) => api.del(`/api/profile/keys/${id}`), onSuccess: () => done("Key revoked") })
   const [deleting, setDeleting] = useState(false)
+  const [commitUncertain, setCommitUncertain] = useState(false)
   return (
     <>
       <Section title="Memory">
@@ -158,30 +191,83 @@ function Body({ d }: { d: Profile }) {
 
       <Section title="Delete my data">
         <Row>
-          <span className="flex-1">Remove you and everything tied to you from this workspace</span>
+          <span className="flex-1">Review what will be deleted and what will stay.</span>
           <Button variant="destructive" size="sm" onClick={() => setDeleting(true)}>Delete my data</Button>
         </Row>
+        {commitUncertain && (
+          <Notice out={{
+            error: "I couldn't confirm whether your account was deleted. Please check with the person who runs this service before trying again.",
+            notes: [],
+          }} />
+        )}
       </Section>
-      {deleting && <DeleteDialog name={d.name} onClose={() => setDeleting(false)} />}
+      {deleting && <DeleteDialog
+        onClose={() => setDeleting(false)}
+        onUncertain={() => {
+          setCommitUncertain(true)
+          setDeleting(false)
+        }}
+      />}
     </>
   )
 }
 
-function DeleteDialog({ name, onClose }: { name: string; onClose: () => void }) {
+function DeleteDialog({ onClose, onUncertain }: { onClose: () => void; onUncertain: () => void }) {
   const qc = useQueryClient()
+  const navigate = useNavigate()
   const [typed, setTyped] = useState("")
-  const preview = useQuery({ queryKey: [...KEY, "delete"], queryFn: () => api.get<DeletePreview>("/api/profile/delete") })
+  const opening = useId()
+  const preview = useQuery({
+    queryKey: ["delete-preview", opening],
+    queryFn: readDeletePreview,
+    staleTime: "static",
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  })
   const erase = useMutation({
-    mutationFn: () => api.post("/api/profile/delete", { confirm: typed }),
-    onSuccess: () => { qc.clear(); location.assign("/signed-out") },
+    mutationFn: (body: { confirm: string; account_id: string }) =>
+      api.post<DeleteReceipt>("/api/profile/delete", body),
+    onSuccess: ({ receiver_cleanup_queued }) => {
+      qc.clear()
+      reset()
+      void navigate("/signed-out", { replace: true, state: { receiver_cleanup_queued } })
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 503 && error.code === "delete_commit_uncertain") {
+        onUncertain()
+        return
+      }
+      if (
+        error instanceof ApiError &&
+        error.status === 403 &&
+        (error.code === "stale_delete_preview" || error.code === "stale_delete_confirmation")
+      ) {
+        onClose()
+        void qc.resetQueries({ queryKey: KEY, exact: true })
+        void qc.invalidateQueries({ queryKey: ["me"], exact: true })
+        toast.error(error.code === "stale_delete_confirmation"
+          ? "I couldn't verify that this is still your account. Nothing was deleted by this request. Open Delete my data again."
+          : "Your workspace or account changed. Nothing was deleted. " +
+            "Check your workspace and open Delete my data again.")
+        return
+      }
+      toast.error(error.message)
+    },
   })
   const p = preview.data
+  const canDelete =
+    !!p?.enabled &&
+    !preview.isError &&
+    !preview.isFetching &&
+    !erase.isPending &&
+    typed.trim().toLowerCase() === p.display_name.trim().toLowerCase()
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
         <DialogHeader><DialogTitle>Delete my data</DialogTitle></DialogHeader>
         <QueryState query={preview}>{(d) => (
-          <div className="space-y-4 text-sm">
+          <div className="flex min-w-0 flex-col gap-4 text-sm">
             {d.scope.map((line) => <p key={line}>{line}</p>)}
             <div>
               <div className="mb-1 font-medium">Deleted</div>
@@ -193,17 +279,38 @@ function DeleteDialog({ name, onClose }: { name: string; onClose: () => void }) 
                 <ul className="list-disc space-y-0.5 pl-5">{d.kept.map((h) => <li key={h}>{h}</li>)}</ul>
               </div>
             )}
-            {d.enabled ? (
-              <div className="space-y-1.5">
-                <Label htmlFor="confirm-name">Type {name} to confirm</Label>
-                <Input id="confirm-name" autoComplete="off" value={typed} onChange={(e) => setTyped(e.target.value)} />
-              </div>
-            ) : <p className="text-muted-foreground">Deleting is paused. Ask an admin.</p>}
+            <div className="flex min-w-0 flex-col gap-1.5">
+              <p id="delete-account" className="font-semibold [overflow-wrap:anywhere]">
+                Your account in {d.workspace_name} ({d.place_label})
+              </p>
+              {d.enabled ? (
+                <>
+                  <Label htmlFor="confirm-name" className="[overflow-wrap:anywhere]">
+                    Type {d.display_name} to confirm
+                  </Label>
+                  <Input
+                    id="confirm-name"
+                    aria-describedby="delete-account"
+                    autoComplete="off"
+                    value={typed}
+                    onChange={(e) => setTyped(e.target.value)}
+                  />
+                </>
+              ) : <p className="text-muted-foreground">Deleting is paused. Ask an admin.</p>}
+            </div>
           </div>
         )}</QueryState>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button variant="destructive" disabled={!p?.enabled || typed.trim().toLowerCase() !== name.trim().toLowerCase() || erase.isPending} onClick={() => erase.mutate()}>Delete</Button>
+          <Button
+            variant="destructive"
+            disabled={!canDelete}
+            onClick={() => {
+              if (canDelete && p) {
+                erase.mutate({ confirm: typed, account_id: p.account_id })
+              }
+            }}
+          >Delete</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

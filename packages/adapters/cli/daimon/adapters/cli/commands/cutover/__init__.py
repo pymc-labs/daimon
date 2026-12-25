@@ -1,5 +1,5 @@
 """`daimon cutover`: the one-time steps that move a workspace off a source system's tools:
-reword saved text that names them, and copy its routine tool approvals and account links.
+reword saved text, copy account links and move agents to a new tool server.
 
 Hidden: an operator runs these steps once for a workspace, before the source system's tools
 go. Each step's work is in its own module; the commands here only build the
@@ -10,41 +10,38 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Protocol
+from typing import Annotated, Any, Protocol
 
 import typer
-from daimon.adapters.cli.commands.cutover import approvals, links, reword
+from daimon.adapters.cli.commands.cutover import links, reword, swap_apply
 from daimon.adapters.cli.commands.cutover.names import NamesFileError, Table, load_table
 from daimon.adapters.cli.errors import run_cli
-from daimon.adapters.cli.runtime import build_runtime
+from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.config import load_settings
 from daimon.core.errors import UserFacingError
 from daimon.core.stores import prompt_backups
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+_BACKUP_WARNING = "No command can restore these backups."
+
 cutover_app = typer.Typer(
-    help="Reword saved text, and copy routine tool approvals and account links.",
+    help="Reword saved text, copy account links and move agents to a new tool server.",
     hidden=True,
     no_args_is_help=True,
 )
 reword_app = typer.Typer(
     help=(
-        "Change saved text that names a tool the switch renames or removes, and undo it. "
-        "Each run keeps a backup of every place it changed until you drop it: keep it until "
-        "the switch is final (the release that removes the source system's tools), so the "
-        "switch can still be rolled back, then drop it."
+        "Find old tool names in saved text and apply renames. "
+        f"Each run keeps a backup of every place it changed until you drop it. {_BACKUP_WARNING}"
     ),
     no_args_is_help=True,
 )
 cutover_app.add_typer(reword_app, name="reword")
-approvals_app = typer.Typer(
-    help="Copy the source system's routine tool approvals, once the rewording has run.",
-    no_args_is_help=True,
-)
-cutover_app.add_typer(approvals_app, name="approvals")
 links_app = typer.Typer(
     help="Copy people's account links (company email, GitHub account and the others the "
     "source system holds) from the source system.",
@@ -65,7 +62,8 @@ TenantOption = Annotated[uuid.UUID, typer.Option("--tenant", help="The workspace
 _NAMES_HELP = (
     "The names file: a JSON object with servers (the tool servers that go away), renames "
     "(old name to new), gone (old name to what to use instead) and after_server (names "
-    "from renames or gone that count only after a server's name)."
+    "from renames or gone that count only after a server's name). An optional off_to maps a "
+    "gone name to the new tool that an agent's own switched-off setting carries to."
 )
 NamesOption = Annotated[Path, typer.Option("--names", help=_NAMES_HELP)]
 NewRunNamesOption = Annotated[
@@ -92,7 +90,7 @@ def _cli(work: Work) -> None:
     settings = load_settings()
 
     async def run() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             console = Console(highlight=False)
 
             def say(line: str) -> None:
@@ -176,38 +174,13 @@ async def run_install(
             out(f"{place}: would be reworded")
         out(f"Would reword {len(left)} places of run {run_id}; nothing was written.")
         return 0
+    out(_BACKUP_WARNING)
     counts = _say_steps(out, await reword.install(sessions, tenant_id, run_id, operator=operator))
     out(
         f"Run {run_id}: {counts['written']} written, {counts['skipped']} skipped. "
         "Run install again with --run to finish a skipped place."
     )
     return 1 if counts["skipped"] else 0
-
-
-async def run_undo(
-    sessions: async_sessionmaker[AsyncSession],
-    out: Out,
-    *,
-    tenant_id: uuid.UUID,
-    operator: str,
-    run_id: uuid.UUID | None,
-    dry_run: bool,
-) -> int:
-    """Undo a run (the latest when `run_id` is None); 1 when a place was kept or skipped."""
-    if run_id is None:
-        async with sessions() as session:
-            run_id = await prompt_backups.latest_run(session, tenant_id=tenant_id)
-        if run_id is None:
-            out("No rewording run in this workspace: nothing to undo.")
-            return 1
-    steps = await reword.undo(sessions, tenant_id, run_id, operator=operator, dry_run=dry_run)
-    counts = _say_steps(out, steps)
-    verb = "Would put back" if dry_run else "Put back"
-    out(
-        f"{verb} {counts['undone']} places of run {run_id}; {counts['kept']} left as someone "
-        f"changed them, {counts['skipped']} skipped." + (" Nothing was written." if dry_run else "")
-    )
-    return 1 if counts["kept"] or counts["skipped"] else 0
 
 
 async def run_drop(
@@ -218,7 +191,7 @@ async def run_drop(
     if not gone:
         out(f"No run {run_id} in this workspace.")
         return 1
-    out(f"Dropped run {run_id}: {gone} backed-up places. It can no longer be undone.")
+    out(f"Dropped run {run_id}: {gone} backed-up places.")
     return 0
 
 
@@ -229,19 +202,22 @@ def scan_command(tenant: TenantOption, names: NamesOption) -> None:
     _cli(lambda sessions, out, _op: run_scan(sessions, out, tenant_id=tenant, table=table))
 
 
-@reword_app.command("install")
+@reword_app.command(
+    "install",
+    help=(
+        "Reword every routine prompt that names a renamed tool, keeping a backup of each. "
+        f"{_BACKUP_WARNING}\n\n"
+        "Without --run it starts a new run from the names file; with --run it finishes the places "
+        "that run skipped, with the names it was planned with. A routine's approvals move with its "
+        "prompt when the change is only renamed tools."
+    ),
+)
 def install_command(
     tenant: TenantOption,
     names: NewRunNamesOption = None,
     run: RunOption = None,
     dry_run: DryRunOption = False,
 ) -> None:
-    """Reword every routine prompt that names a renamed tool, keeping a backup of each.
-
-    Without --run it starts a new run from the names file; with --run it finishes the places
-    that run skipped, with the names it was planned with. A routine's approvals move with its
-    prompt when the change is only renamed tools.
-    """
     if run is not None and names is not None:
         raise typer.BadParameter(
             "a run carries on with the names it was planned with: leave it out with --run.",
@@ -263,55 +239,18 @@ def install_command(
     )
 
 
-@reword_app.command("undo")
-def undo_command(
-    tenant: TenantOption, run: RunOption = None, dry_run: DryRunOption = False
-) -> None:
-    """Put back what a run changed (the latest run without --run), with the approvals it
-    moved. A place someone changed since is left as they made it."""
-    _cli(
-        lambda sessions, out, operator: run_undo(
-            sessions, out, tenant_id=tenant, operator=operator, run_id=run, dry_run=dry_run
-        )
-    )
-
-
 @reword_app.command("drop")
 def drop_command(
     tenant: TenantOption,
     run: Annotated[uuid.UUID, typer.Option("--run", help="The run to drop.")],
 ) -> None:
-    """Delete a run's backups once the switch is final: after the release that removes the
-    source system's tools, putting the old names back would only break routines. A dropped
-    run can no longer be undone."""
+    """Delete a run's backups after the release that removes the source system's tools."""
     _cli(lambda sessions, out, _op: run_drop(sessions, out, tenant_id=tenant, run_id=run))
 
 
 ExportOption = Annotated[
     Path, typer.Option("--export", help="The source system's export: a JSON file.")
 ]
-
-
-@approvals_app.command("import")
-def approvals_import_command(
-    tenant: TenantOption,
-    export: ExportOption,
-    names: NamesOption,
-    dry_run: DryRunOption = False,
-) -> None:
-    """Import each approval that still describes its routine, at its current revision and
-    under the tool's new name; list the rest for a person. Run it after reword install.
-    Safe to run again."""
-    table = _table(names)
-    try:
-        rows = approvals.load_export(export)
-    except approvals.ExportError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--export") from exc
-    _cli(
-        lambda sessions, out, _op: approvals.run_import(
-            sessions, out, tenant_id=tenant, export=rows, table=table, dry_run=dry_run
-        )
-    )
 
 
 @links_app.command("import")
@@ -330,3 +269,90 @@ def links_import_command(
             sessions, out, tenant_id=tenant, export=found, dry_run=dry_run
         )
     )
+
+
+@dataclass(frozen=True)
+class SwapHost:
+    """An embedding application's runtime and event-loop boundary."""
+
+    open_runtime: Callable[[], AbstractAsyncContextManager[CliRuntime]]
+    dispatch: Callable[[Coroutine[Any, Any, None]], None]
+
+
+@cutover_app.command("swap-server")
+def swap_server_command(
+    ctx: typer.Context,
+    sources: Annotated[
+        list[str] | None, typer.Option("--from", help="Old server. Repeat for each.")
+    ] = None,
+    targets: Annotated[list[str] | None, typer.Option("--to", help="One signed receiver.")] = None,
+    names: Annotated[Path | None, typer.Option("--names", help=_NAMES_HELP)] = None,
+    dry_run: DryRunOption = False,
+    restore: Annotated[
+        Path | None,
+        typer.Option("--restore", help="Put the agents back from the file a move saved."),
+    ] = None,
+) -> None:
+    """Move agents off old tool servers to a signed receiver, with their tool rules and
+    prompts. Stop everything first. Safe to run again: it finishes a move that stopped."""
+    if restore is not None:
+        if sources or targets or names or dry_run:
+            raise typer.BadParameter("Give --restore on its own.")
+
+        async def restoring(rt: CliRuntime, say: Out) -> int:
+            return await swap_apply.run_restore(rt, say, restore)
+
+        _swap(ctx, restoring, writes=True)
+        return
+    if not sources or not targets or names is None:
+        raise typer.BadParameter("Give --from, --to and --names, or --restore on its own.")
+    if len(targets) != 1 or targets[0] in sources:
+        raise typer.BadParameter("Give one destination distinct from the old servers.")
+    if len(sources) != len(set(sources)):
+        raise typer.BadParameter("Name each old server once.")
+    table = _table(names)
+    if not set(sources) <= table.servers.keys():
+        raise typer.BadParameter("List each old server in the names file.")
+
+    async def swapping(rt: CliRuntime, say: Out) -> int:
+        return await swap_apply.run_swap(rt, say, sources, targets[0], table, dry_run=dry_run)
+
+    _swap(ctx, swapping, writes=not dry_run)
+
+
+def _swap(
+    ctx: typer.Context, work: Callable[[CliRuntime, Out], Awaitable[int]], *, writes: bool
+) -> None:
+    console = Console(highlight=False)
+    host = ctx.obj if isinstance(ctx.obj, SwapHost) else None
+
+    def say(line: str) -> None:
+        console.print(line, markup=False, emoji=False, soft_wrap=True)
+
+    async def run() -> None:
+        lines: list[str] = []
+
+        def keep(line: str) -> None:
+            lines.append(line)
+
+        try:
+            runtime = build_runtime(load_settings()) if host is None else host.open_runtime()
+            async with runtime as rt:
+                # A run that writes says each step as it happens, so stopping it loses none.
+                code = await work(rt, say if writes else keep)
+        except Exception:
+            say(
+                "The command ended early. Keep everything stopped and run it again."
+                if writes
+                else "Could not complete the swap report. Nothing was written."
+            )
+            raise typer.Exit(1) from None
+        for line in lines:
+            say(line)
+        if code:
+            raise typer.Exit(code)
+
+    if host is None:
+        run_cli(run(), console=Console(stderr=True, highlight=False))
+    else:
+        host.dispatch(run())

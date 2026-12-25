@@ -17,6 +17,7 @@ from daimon.core.turn.persistence import (
     TurnPersistence,
 )
 from daimon.testing.factories import make_tenant
+from daimon.testing.stopped_clock import stopped_clock
 from mux.state.lease import Lease
 from mux.state.memory import MemoryStateStore
 from mux.state.store import StateStore, binding_slot
@@ -120,17 +121,22 @@ async def test_waiter_acquires_after_the_holder_releases(
 
 
 async def test_waiter_times_out_at_its_bound_and_leaves_the_holder_alone(
-    stores: Callable[[], StateStore],
+    stores: Callable[[], StateStore], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = stores()
     held = await hold(store)
     persistence, pump = waiter(store, quick(0.2))
 
-    started = asyncio.get_running_loop().time()
-    with pytest.raises(TimeoutError):
-        await persistence.run(pump)
+    with stopped_clock() as clock:
 
-    assert 0.15 <= asyncio.get_running_loop().time() - started < 3
+        async def elapse(delay: float, _cancel: asyncio.Event | None) -> None:
+            await clock.advance(delay)
+
+        monkeypatch.setattr(persistence, "_sleep_or_cancel", elapse)
+        started = clock.now()
+        with pytest.raises(TimeoutError):
+            await clock.finish(persistence.run(pump))
+        assert 0.15 <= clock.now() - started < 3
     assert not pump.execution_entered and not pump.execution_exited
     assert pump.lease is None and not persistence.lease_acquired
     assert await holder_still_owns(store, held)

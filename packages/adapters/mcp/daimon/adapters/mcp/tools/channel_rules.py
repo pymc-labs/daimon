@@ -36,7 +36,12 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_pins import POLICY_UNREADABLE_REFUSAL
 from daimon.core.authz import Action
 from daimon.core.channel_ids import InvalidChannelId, normalize_channel_id
-from daimon.core.channel_rules import ChannelRuleRefused, set_agent_rule, set_channel_rule
+from daimon.core.channel_rules import (
+    ChannelRuleRefused,
+    rule_failure_message,
+    set_agent_rule,
+    set_channel_rule,
+)
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.github_connect_cards import repos_come_too_line
@@ -121,7 +126,7 @@ async def _channel_label(runtime: McpRuntime, auth: AuthIdentity, channel_id: st
 def _refused(exc: DaimonError, action: Action) -> ToolError:
     if isinstance(exc, ChannelRuleRefused) and exc.reason in ("admin_required", "sealed_channel"):
         record_authz_denial(action, exc.reason)
-    return ToolError(f"{exc} Nothing was changed. Tell the caller.")
+    return ToolError(f"{rule_failure_message(exc)} Tell the caller.")
 
 
 async def _set_channel_rule_impl(
@@ -163,7 +168,6 @@ async def _set_channel_rule_impl(
             carry=carry,
             copy_name=copy_name,
             copy_ma_agent_id=copy_ma_agent_id,
-            archive_on_failure=False,
         )
 
     try:

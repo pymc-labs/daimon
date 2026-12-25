@@ -19,12 +19,14 @@ ALLOWED_MODEL_IDS: tuple[str, ...] = tuple(AGENT_MODEL_PRICING.keys())
 # one here — `models_catalog.claude_model_choices` falls back to the raw id for
 # any id missing from this map, and `test_models_catalog` asserts none does.
 MODEL_DISPLAY_NAMES: Final[dict[str, str]] = {
+    "claude-opus-5-6": "Opus 5.6",
     "claude-opus-5-5": "Opus 5.5",
     "claude-opus-5-5-fast": "Opus 5.5 fast",
     "claude-fable-5-2": "Fable 5.2",
     "claude-opus-5": "Opus 5",
     "claude-opus-4-8": "Opus 4.8",
     "claude-opus-4-7": "Opus 4.7",
+    "claude-sonnet-5-6": "Sonnet 5.6",
     "claude-sonnet-5-5": "Sonnet 5.5",
     "claude-sonnet-5": "Sonnet 5",
     "claude-sonnet-4-6": "Sonnet 4.6",
@@ -52,6 +54,10 @@ DEFAULT_AGENT_MODEL: str = "claude-sonnet-5-5"
 # re-runnable probe at `packages/core/tests/contracts/test_skill_cap.py` checks
 # the provider accepts that many, because its own limit has moved before.
 AGENT_SKILL_CAP: int = 50
+# Skills one conversation leaves to the loader (Dynamic, `skill_loading`). They take no
+# attached slot, so the provider's limit does not bound them; this does, so the first
+# message's list of them and each loader call stay a bounded read.
+LOADABLE_SKILL_CAP: Final[int] = 200
 AGENT_MCP_CAP: int = 20
 
 # The byte cap on a single key/token value entered through a private form.

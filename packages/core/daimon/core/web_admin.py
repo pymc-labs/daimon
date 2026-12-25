@@ -418,13 +418,13 @@ async def change_person(
     """Change a person's role or suspend or restore them. Only an owner touches an owner."""
     tenant_id = admin.tenant_id
     target = await person_in(db, tenant_id, person_id)
-    was = await role_of(db, target)
+    was = await role_of(db, target, for_management=True)
     if "owner" in (was, role) and admin.role != "owner":
         raise WebAdminError("Only an owner can do that.", status=403)
     if role is not None and role != was:
         await _set_role(db, admin, target, role)
         target = await person_in(db, tenant_id, person_id)
-        if await role_of(db, target) != role:
+        if await role_of(db, target, for_management=True) != role:
             raise WebAdminError("This role comes from their chat workspace.", status=409)
         if was == "owner" and not await web_roles.has_active_owner(db, tenant_id=tenant_id):
             raise WebAdminError("A workspace needs an owner.", status=409)

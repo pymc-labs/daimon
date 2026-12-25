@@ -30,7 +30,7 @@ from mux.profiles import (
     native_agent_tools,
     neutral_catalog_profile_for,
 )
-from mux.profiles.gemini import OPT_IN_MODELS
+from mux.profiles.gemini import OPT_IN_MODELS, RETIRED_MODELS
 from pydantic import ValidationError
 
 
@@ -40,7 +40,7 @@ def test_declared_profiles_and_their_core_status() -> None:
         "openai.persistent_workspace": True,
         "openai.conversation_only": False,
         "gemini.inline_reuse": False,
-        "selfhosted.loop": False,
+        "selfhosted.loop": True,
     }
 
 
@@ -432,6 +432,17 @@ def test_selectable_models_list_the_default_first_and_never_pro() -> None:
         "gpt-6.2-sol",
     ), "Luna stays the default; every Astra and Sol are allowed"
     assert not any("pro" in model for model in selectable_models("gemini"))
+
+
+def test_a_retired_model_still_runs_but_is_not_offered() -> None:
+    from mux.profiles import offered_models, selectable_models
+
+    runs, offered = selectable_models("gemini"), offered_models("gemini")
+    for retired, successor in RETIRED_MODELS.items():
+        assert retired in runs and retired not in offered
+        assert successor in offered, "its replacement can be picked"
+    assert set(runs) - set(offered) == set(RETIRED_MODELS), "nothing else is held back"
+    assert offered_models("openai") == selectable_models("openai")
 
 
 @pytest.mark.parametrize("profile", [PERSISTENT_WORKSPACE, INLINE_REUSE, MANAGED_AGENTS])

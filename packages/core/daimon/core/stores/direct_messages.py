@@ -16,7 +16,7 @@ from daimon.core._models import (
     ThreadAgentBinding,
 )
 from daimon.core.errors import DaimonError, UserFacingError
-from daimon.core.session_fence_retry import FenceUnavailable, try_fence
+from daimon.core.session_fence_retry import FenceUnavailable, try_fence_or_busy
 from daimon.core.stores.thread_sessions import retire_dm_scope
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, select, text, union
@@ -197,7 +197,7 @@ async def start_conversation(session: AsyncSession, *, conversation: DirectMessa
     )
     if row is not None and row.claimed_at is not None:
         try:
-            await try_fence(
+            await try_fence_or_busy(
                 session, owner_dm_fence(row.platform, row.external_user_id), schema_scoped=True
             )
         except FenceUnavailable:
@@ -259,7 +259,10 @@ async def claim_message(
         )
     row.claimed_at = claimed_at
     row.updated_at = func.now()
-    row.recent_message_ids = [*row.recent_message_ids, *unseen][-50:]
+    recent = [*row.recent_message_ids, *unseen][-50:]
+    # The running turn uses the first message as its private read authority.
+    trigger = message_ids[0]
+    row.recent_message_ids = recent if trigger in recent else [trigger, *recent[-49:]]
     await session.flush()
     return DirectMessageRow.model_validate(row)
 
@@ -314,26 +317,29 @@ async def finish_message(
 
 async def quarantine_conversation(
     session: AsyncSession, *, conversation: DirectMessageRow
-) -> list[str]:
+) -> tuple[bool, list[str]]:
     """Remove this exact conversation and retire the provider sessions of its scope.
 
-    Returns the retired MA session ids, for a best-effort upstream archive. A
-    later message finds no conversation; a fresh /dm-me starts a new scope.
+    Return whether this call closed the route and the retired MA session ids.
+    A replacement keeps its route while the old scope's sessions are retired.
     """
-    await session.execute(
-        delete(DirectMessageConversation).where(
+    removed = await session.scalar(
+        delete(DirectMessageConversation)
+        .where(
             DirectMessageConversation.platform == conversation.platform,
             DirectMessageConversation.route_key == conversation.route_key,
             DirectMessageConversation.external_user_id == conversation.external_user_id,
             DirectMessageConversation.scope_id == conversation.scope_id,
         )
+        .returning(DirectMessageConversation.scope_id)
     )
-    return await retire_dm_scope(
+    retired = await retire_dm_scope(
         session,
         tenant_id=conversation.tenant_id,
         platform=conversation.platform,
         scope_id=conversation.scope_id,
     )
+    return removed is not None, retired
 
 
 async def lock_route(

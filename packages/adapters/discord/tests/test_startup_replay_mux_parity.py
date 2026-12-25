@@ -56,7 +56,13 @@ def events(
         if user
         else []
     )
-    result.extend(turn_events(agent_text="Recovered answer", usage_event_id=None, now=processed))
+    result.extend(
+        turn_events(
+            agent_text="Recovered [answer](/mnt/session/outputs/reply.txt)",
+            usage_event_id=None,
+            now=processed,
+        )
+    )
     if failed:
         result[-1]["stop_reason"] = {"type": "retries_exhausted"}
     return result

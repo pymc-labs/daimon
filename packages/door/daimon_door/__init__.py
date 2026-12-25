@@ -31,6 +31,7 @@ Each raises `Refused`, whose `code` says why and whose `stage` says how to answe
 from importlib.metadata import version
 
 from daimon_door._document import (
+    FILE_ID,
     VERSION,
     AgentCaller,
     Caller,
@@ -38,6 +39,7 @@ from daimon_door._document import (
     Document,
     Entry,
     Evidence,
+    FileGrantWrite,
     GateOff,
     History,
     LiveCaller,
@@ -60,24 +62,42 @@ from daimon_door._document import (
     read_document,
 )
 from daimon_door._door import (
+    EFFECT,
     UNCONFIRMED,
     Call,
     Door,
+    Effect,
     Erasure,
     Identity,
     MemorySpentIds,
     SpentIds,
     ToolKind,
+    digest,
+    is_write,
     key_id,
+    may_run_under_sitting,
+    needs_exact_card,
     request_method,
+    validate_tools,
     write_result,
 )
-from daimon_door._json import JsonValue
+from daimon_door._file import FILE_KEY, FileFacts, read_file_facts
+from daimon_door._json import JsonValue, strict_json
 from daimon_door._refused import Code, Refused, Stage
 
 __version__ = version("daimon-door")
 
 __all__ = [
+    "EFFECT",
+    "Effect",
+    "FILE_ID",
+    "FILE_KEY",
+    "FileFacts",
+    "FileGrantWrite",
+    "is_write",
+    "may_run_under_sitting",
+    "needs_exact_card",
+    "read_file_facts",
     "UNCONFIRMED",
     "ToolKind",
     "VERSION",
@@ -117,8 +137,11 @@ __all__ = [
     "Unreadable",
     "__version__",
     "document_text",
+    "digest",
     "key_id",
     "read_document",
     "request_method",
+    "strict_json",
+    "validate_tools",
     "write_result",
 ]

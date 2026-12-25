@@ -12,6 +12,8 @@ from typing import Any
 import pytest
 import yaml
 
+from scripts import canary
+
 _WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 _ROOT = _WORKFLOWS.parents[1]
 
@@ -62,7 +64,7 @@ def _pytest_commands(job: dict[str, Any]) -> list[str]:
     return commands
 
 
-def test_ci_pytest_commands_collect_top_level_and_performance_tests() -> None:
+def test_ci_pytest_commands_collect_top_level_tests() -> None:
     """Expand the paths passed to pytest, so newly added tests remain selected."""
     selected: set[Path] = set()
     for job in _workflow("ci.yml")["jobs"].values():
@@ -81,7 +83,6 @@ def test_ci_pytest_commands_collect_top_level_and_performance_tests() -> None:
 
     expected = {
         *(_ROOT / "tests").glob("test_*.py"),
-        *(_ROOT / "tests/performance").glob("test_*.py"),
     }
     assert expected, "the selection check needs test files to inspect"
     assert expected <= selected, f"CI omits: {sorted(expected - selected)}"
@@ -92,7 +93,7 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     deploy = jobs["deploy-gcp"]
     legs = _legs(jobs["pytest-db"])
     discord_legs = _legs(jobs["pytest-discord"])
-    for suite, count in (("core", 4), ("mcp", 2), ("discord", 2)):
+    for suite, count in (("core", 6), ("mcp", 2), ("discord", 2)):
         suite_legs = [leg for leg in legs + discord_legs if leg["suite"] == suite]
         shards = [leg["shard"] for leg in suite_legs]
         assert shards == list(range(count)), f"{suite} must run every shard exactly once"
@@ -223,7 +224,7 @@ def test_core_legs_check_out_full_history() -> None:
     assert checkout["with"]["fetch-depth"] == "${{ matrix.fetch-depth }}"
     legs = _legs(job)
     core = [leg for leg in legs if leg["suite"] == "core"]
-    assert len(core) == 4
+    assert len(core) == 6
     assert all(leg["fetch-depth"] == 0 for leg in core), "core must fetch every branch and commit"
     assert all(isinstance(leg["fetch-depth"], int) for leg in legs)
 
@@ -325,6 +326,7 @@ def test_candidate_is_not_promotable_until_staging_gates_pass() -> None:
     assert "gcloud artifacts tags create" in script
     assert "gcloud artifacts docker tags add" not in script
     assert script.rfind("steps.tags.outputs.daimon") > script.rfind("steps.tags.outputs.report")
+    assert script.rfind("steps.tags.outputs.daimon") > script.rfind("promote_tag daimon-harness")
     assert without_freshness(deploy[promotable]["if"]) == "steps.images.outputs.prebuilt == 'true'"
 
 
@@ -362,13 +364,17 @@ def test_prebuilt_staging_is_pinned_and_production_promotes_the_soaked_digests()
     # A build lands on the tag the images step chose, never straight on the SHA tag.
     assert {
         step["with"]["tags"] for step in steps if step.get("name", "").startswith("Build + push")
-    } == {f"${{{{ steps.images.outputs.{name} }}}}" for name in ("daimon", "notebook", "report")}
+    } == {
+        f"${{{{ steps.images.outputs.{name} }}}}"
+        for name in ("daimon", "notebook", "report", "harness")
+    }
     assert builds == {
         f"Build + push {name} image": f"steps.images.outputs.build_{output} == 'true'"
         for name, output in (
             ("daimon", "daimon"),
             ("notebook-host", "notebook"),
             ("report-host", "report"),
+            ("harness", "harness"),
         )
     }
     crane = next(step for step in steps if step.get("uses", "").startswith("imjasonh/setup-crane@"))
@@ -384,7 +390,7 @@ def test_prebuilt_staging_is_pinned_and_production_promotes_the_soaked_digests()
     validate, deploy = promote["jobs"]["validate"], promote["jobs"]["deploy"]
     assert deploy["needs"] == "validate"
     assert deploy["with"]["environment"] == "production"
-    digests = ("daimon_digest", "notebook_digest", "report_digest")
+    digests = ("daimon_digest", "notebook_digest", "report_digest", "harness_digest")
     for name in digests:
         assert deploy["with"][name] == f"${{{{ needs.validate.outputs.{name} }}}}"
     assert deploy["with"]["source_registry"] == "${{ needs.validate.outputs.registry }}"
@@ -415,6 +421,24 @@ def test_every_promote_ends_with_a_production_canary_judged_by_the_reply() -> No
         "${{ matrix.environment != 'staging' && '--no-outcomes' || '' }}"
     )
     assert "$NO_OUTCOMES" in run["run"]
+    assert job["permissions"]["actions"] == verify["permissions"]["actions"] == "read"
+    assert job["timeout-minutes"] == "${{ matrix.environment == 'staging' && 45 || 10 }}"
+    assert (
+        run["env"]["GITHUB_TOKEN"] == "${{ matrix.environment == 'staging' && github.token || '' }}"
+    )
+    assert (
+        run["env"]["DEPLOY_REPO"]
+        == "${{ matrix.environment == 'staging' && github.repository || '' }}"
+    )
+    assert '--wait-for-deploys "$DEPLOY_REPO"' in run["run"]
+
+
+def test_canary_deploy_job_names_match_the_workflows() -> None:
+    ci_name = _workflow("ci.yml")["jobs"]["deploy-gcp"]["name"]
+    manual_name = _workflow("deploy.yml")["jobs"]["deploy"]["name"]
+    environment = "${{ inputs.environment }}"
+    assert ci_name == manual_name.replace(environment, "staging") == canary.STAGING_DEPLOY
+    assert manual_name.replace(environment, "production") == canary.PRODUCTION_DEPLOY
 
 
 _DIGEST = {
@@ -432,6 +456,151 @@ _BUILT = {
     name: f"example.test/test-project/images/{pkg}:{_RUN_TAG}"
     for name, pkg in (("daimon", "daimon"), ("notebook", "notebook-host"), ("report", "report-host"))
 }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("selective", "tagged", "failure"),
+    [
+        (True, ("daimon", "notebook-host", "report-host", "daimon-harness"), ""),
+        (False, ("daimon", "notebook-host", "report-host", "daimon-harness"), ""),
+        # A previous run can stop after tagging the other images, before daimon.
+        (True, ("notebook-host", "report-host", "daimon-harness"), ""),
+        (True, (), "lookup"),
+        (True, (), "harness_lookup"),
+        (False, (), "harness_lookup"),
+        (True, (), "package_missing"),
+        (True, (), "repository_missing"),
+        (True, ("daimon",), "malformed"),
+        (True, ("daimon",), "unserved"),
+    ],
+)
+def test_staging_reuses_each_existing_commit_tag_before_any_build(
+    tmp_path: Path, selective: bool, tagged: tuple[str, ...], failure: str
+) -> None:
+    step = next(step for step in _deploy_steps() if step.get("id") == "images")
+    script = step["run"].replace("${{ inputs.environment }}", "staging")
+    script = script.replace("${{ vars.GCP_PROJECT_ID }}", "test-project")
+    packages = {"daimon": "daimon", "notebook": "notebook-host", "report": "report-host",
+                "harness": "daimon-harness"}  # fmt: skip
+    for name, package in packages.items():
+        script = script.replace(
+            f"${{{{ steps.tags.outputs.{name} }}}}",
+            f"example.test/test-project/images/{package}:{'a' * 40}",
+        )
+    tagged_digests = {
+        package: "sha256:" + char * 64
+        for package, char in zip(packages.values(), "def8", strict=True)
+    }
+    cases = "\n".join(
+        f'    *"--package={package} "*) echo "'
+        f'{"sha256:invalid" if failure == "malformed" else tagged_digests[package]}" ;;'
+        for package in tagged
+    )
+    # Observed gcloud 589 response for a never-pushed package on a public registry;
+    # its response headers and filter query are trimmed, and the project, repository
+    # and package names differ in this test.
+    missing_package = (
+        "ERROR: (gcloud.artifacts.tags.list) HttpError accessing "
+        "<https://artifactregistry.googleapis.com/v1/projects/test-project/locations/region-a/"
+        "repositories/images/packages/daimon-harness/tags?alt=json>: response: "
+        "<{'status': 404}>, content <{\n"
+        '  "error": {\n    "code": 404,\n    "message": "Requested entity was not found.",\n'
+        '    "status": "NOT_FOUND"\n  }\n}\n>'
+    )
+    harness_failure = (
+        f'    *"--package=daimon-harness "*) printf "%s\\n" {shlex.quote(missing_package)} >&2; return 1 ;;\n'
+        if failure in {"package_missing", "repository_missing"}
+        else '    *"--package=daimon-harness "*) echo permission-denied >&2; return 1 ;;\n'
+    )
+    repository_failure = (
+        '    *"artifacts repositories describe "*) echo "404 NOT_FOUND: repository not found" >&2; return 1 ;;\n'
+        if failure == "repository_missing"
+        else '    *"artifacts repositories describe "*) ;;\n'
+    )
+    fake = (
+        'gcloud() { printf "%s\\n" "$*" >> "$FAKE_LOG"; case "$* " in\n'
+        + (
+            '    *"artifacts tags list "*) echo permission-denied >&2; return 1 ;;\n'
+            if failure == "lookup"
+            else (
+                harness_failure
+                if failure in {"harness_lookup", "package_missing", "repository_missing"}
+                else ""
+            )
+            + cases
+            + "\n"
+        )
+        + repository_failure
+        + '    *"extract(deployed-sha)"*) echo "'
+        + "b" * 40
+        + '" ;;\n'
+        + '    *"extract("*) ;;\n'
+        + (
+            f'    *"artifacts docker images describe example.test/test-project/images/daimon@{tagged_digests["daimon"]} "*) return 1 ;;\n'
+            if failure == "unserved"
+            else ""
+        )
+        + '    *"artifacts docker images describe "*) ;;\n'
+        + "  esac; }\n"
+    )
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "FAKE_LOG": str(tmp_path / "calls"),
+        "RUNNER_TEMP": str(tmp_path),
+        "AR_HOST": "example.test",
+        "REPO": "images",
+        "PROJECT_ID": "test-project",
+        "REGION": "region-a",
+        "ZONE": "zone-a",
+        "VM_PREFIX": "env-daimon",
+        "SELECTIVE": str(selective).lower(),
+        "RUN_TAG": _RUN_TAG,
+        "HARNESS_VM": "env-daimon-harness",
+        "PLAN_BASE": "a" * 40,
+        **{
+            f"{name.upper()}_DIGEST": _DIGEST.get(name, "") if selective else ""
+            for name in packages
+        },
+        **{f"{name.upper()}_CHANGED": "true" for name in packages},
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", fake + script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if failure and failure != "package_missing":
+        assert result.returncode != 0
+        assert "build_harness=" not in (output.read_text() if output.exists() else "")
+        if failure == "harness_lookup":
+            assert (
+                "artifacts tags list --package=daimon-harness" in (tmp_path / "calls").read_text()
+            )
+        if failure == "repository_missing":
+            assert "artifacts repositories describe images" in (tmp_path / "calls").read_text()
+            assert "404 NOT_FOUND: repository not found" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    if failure == "package_missing":
+        assert result.stderr == ""
+        assert "artifacts repositories describe images" in (tmp_path / "calls").read_text()
+        assert outputs["build_harness"] == "true"
+        assert outputs["harness"] == f"example.test/test-project/images/daimon-harness:{_RUN_TAG}"
+        return
+    for name, package in packages.items():
+        if package in tagged:
+            assert (
+                outputs[name]
+                == f"example.test/test-project/images/{package}@{tagged_digests[package]}"
+            )
+            assert outputs[f"build_{name}"] == "false"
+        elif selective:
+            assert outputs[name] == f"example.test/test-project/images/{package}@{_DIGEST[name]}"
+            assert outputs[f"build_{name}"] == "false"
 
 
 @pytest.mark.parametrize(
@@ -487,6 +656,7 @@ def test_image_selection_shell_validation(
         [
             "gcloud() {",
             '  case "$*" in',
+            *(['    *"artifacts tags list"*) return 1 ;;'] if environment == "production" else []),
             *(f'    *"extract({key}-image)"*) echo "$REC_{key.upper()}" ;;' for key in ("daimon", "notebook", "report")),
             "  esac",
             "}",
@@ -497,6 +667,7 @@ def test_image_selection_shell_validation(
     env = {
         **os.environ,
         "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
         "AR_HOST": "example.test",
         "REPO": "images",
         "ZONE": "zone-a",
@@ -543,6 +714,7 @@ def test_unusable_deployed_image_is_rebuilt(tmp_path: Path, recorded: str, serve
     env = {
         **os.environ,
         "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
         "AR_HOST": "example.test",
         "REPO": "images",
         "ZONE": "zone-a",
@@ -573,40 +745,67 @@ _SOURCE = "example.test/staging-project/images"
 
 _SHA = "abc1234" + "0" * 33
 _MAIN = "1" * 40
+_HARNESS = "sha256:" + "9" * 64
+
+
+#: What gcloud prints for a tag that does not exist.
+_NOT_FOUND = (
+    'echo "ERROR: (gcloud.artifacts.docker.images.describe) Image not found." >&2; return 1'
+)
+_ALL = ("daimon", "notebook-host", "report-host")
 
 
 @pytest.mark.parametrize(
-    ("tagged", "release", "expected"),
+    ("tagged", "release", "untagged", "expected"),
     [
-        (("daimon", "notebook-host", "report-host"), _MAIN, {
-            **{f"{name}_digest": _DIGEST[name] for name in _TAGS}, "registry": _SOURCE,
+        (_ALL, _MAIN, _NOT_FOUND, {
+            **{f"{name}_digest": _DIGEST[name] for name in _TAGS}, "harness_digest": "",
+            "registry": _SOURCE,
         }),
-        (("daimon", "notebook-host"), _MAIN, None),
+        ((*_ALL, "daimon-harness"), _MAIN, _NOT_FOUND, {
+            **{f"{name}_digest": _DIGEST[name] for name in _TAGS}, "harness_digest": _HARNESS,
+            "registry": _SOURCE,
+        }),
+        (("daimon", "notebook-host"), _MAIN, _NOT_FOUND, None),
         # A tag pushed by hand onto a build from a branch, or with no release at all.
-        (("daimon", "notebook-host", "report-host"), "2" * 40, None),
-        (("daimon", "notebook-host", "report-host"), "", None),
+        (_ALL, "2" * 40, _NOT_FOUND, None),
+        (_ALL, "", _NOT_FOUND, None),
+        # Only a missing harness tag skips the harness: any other error, or a malformed
+        # digest, fails.
+        (_ALL, _MAIN, 'echo "ERROR: PERMISSION_DENIED" >&2; return 1', None),
+        (_ALL, _MAIN, "echo sha256:not-a-digest", None),
     ],
 )  # fmt: skip
 def test_promote_resolves_the_soaked_digests_of_main_builds(
-    tmp_path: Path, tagged: tuple[str, ...], release: str, expected: dict[str, str] | None
+    tmp_path: Path,
+    tagged: tuple[str, ...],
+    release: str,
+    untagged: str,
+    expected: dict[str, str] | None,
 ) -> None:
     """A SHA without all three full-SHA tags, or a daimon image main did not build, fails
-    before reviewers are paged."""
+    before reviewers are paged. The harness tag is optional."""
     steps = _workflow("promote.yml")["jobs"]["validate"]["steps"]
     step = next(step for step in steps if step.get("id") == "soaked")
     assert step["if"] == "inputs.rebuild != true", "rebuild needs no staging image"
     digests = {"daimon": _DIGEST["daimon"], "notebook-host": _DIGEST["notebook"],
-               "report-host": _DIGEST["report"]}  # fmt: skip
+               "report-host": _DIGEST["report"], "daimon-harness": _HARNESS}  # fmt: skip
     cases = "".join(
         f'    *"{_SOURCE}/{package}:{_SHA} "*) echo "{digests[package]}" ;;\n' for package in tagged
     )
     fake = (
-        f'gcloud() {{\n  case "$* " in\n    *configure-docker*) ;;\n{cases}    *) return 1 ;;\n  esac\n}}\n'
+        f'gcloud() {{\n  case "$* " in\n    *configure-docker*) ;;\n{cases}    *) {untagged} ;;\n  esac\n}}\n'
         f'crane() {{ echo \'{{"config": {{"Env": ["DAIMON_RELEASE={release}"]}}}}\'; }}\n'
         f'git() {{ [ "$*" = "merge-base --is-ancestor {_MAIN} {_SHA}" ]; }}\n'
     )
     output = tmp_path / "outputs"
-    env = {**os.environ, "GITHUB_OUTPUT": str(output), "SHA": _SHA, "REGISTRY": _SOURCE}
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
+        "SHA": _SHA,
+        "REGISTRY": _SOURCE,
+    }
     result = subprocess.run(
         ["bash", "-e", "-o", "pipefail", "-c", fake + step["run"]],
         env=env,
@@ -678,6 +877,184 @@ def test_production_copies_the_soaked_digests_instead_of_building(
     ]  # fmt: skip
 
 
+def _deploy_steps() -> list[dict[str, Any]]:
+    return _workflow("deploy.yml")["jobs"]["deploy"]["steps"]
+
+
+@pytest.mark.parametrize(
+    ("has_pool", "describe", "vm"),
+    [
+        (True, "echo RUNNING", "env-daimon-harness"),
+        (True, "echo TERMINATED", ""),
+        (True, "echo \"The resource 'x' was not found\" >&2; return 1", ""),
+        # A rollback to a SHA from before the harness.
+        (False, "echo RUNNING", ""),
+        # Any other failure is loud, never a silent skip.
+        (True, "echo permission denied >&2; return 1", None),
+    ],
+)
+def test_the_harness_runs_only_on_a_running_vm_at_a_sha_that_has_it(
+    tmp_path: Path, has_pool: bool, describe: str, vm: str | None
+) -> None:
+    step = next(step for step in _deploy_steps() if step.get("id") == "harness_vm")
+    if has_pool:
+        pool = tmp_path / "apps/harness/src/daimon_harness/pool.py"
+        pool.parent.mkdir(parents=True)
+        pool.touch()
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
+        "ZONE": "zone-a",
+        "VM": "env-daimon-harness",
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", f"gcloud() {{ {describe}; }}\n" + step["run"]],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if vm is None:
+        assert result.returncode != 0
+        return
+    assert result.returncode == 0, result.stderr
+    assert (output.read_text() if output.exists() else "") == (f"vm={vm}\n" if vm else "")
+
+
+_PLAN_BASE = "a" * 40
+
+
+@pytest.mark.parametrize(
+    ("environment", "selective", "harness_vm", "digest", "changed", "took", "expected"),
+    [
+        # Main CI: the VM's image when unchanged since the commit the VM last took, else a
+        # build under a run tag.
+        ("staging", True, "env-daimon-harness", "", False, _PLAN_BASE, {
+            "harness": "example.test/test-project/images/daimon-harness@sha256:" + "8" * 64,
+            "build_harness": "false",
+        }),
+        ("staging", True, "env-daimon-harness", "", True, _PLAN_BASE, {
+            "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
+            "build_harness": "true",
+        }),
+        # A VM that was stopped through a deploy is behind: its recorded image is stale.
+        ("staging", True, "env-daimon-harness", "", False, "b" * 40, {
+            "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
+            "build_harness": "true",
+        }),
+        ("staging", True, "env-daimon-harness", "", False, "", {
+            "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
+            "build_harness": "true",
+        }),
+        ("staging", False, "env-daimon-harness", "", False, _PLAN_BASE, {
+            "harness": f"example.test/test-project/images/daimon-harness:{_RUN_TAG}",
+            "build_harness": "true",
+        }),
+        ("production", False, "env-daimon-harness", _HARNESS, False, _PLAN_BASE, {
+            "harness": f"example.test/test-project/images/daimon-harness@{_HARNESS}",
+            "build_harness": "false",
+        }),
+        # No soaked harness, or no VM: the harness is left as it is.
+        ("production", False, "env-daimon-harness", "", False, _PLAN_BASE, {}),
+        ("production", False, "", _HARNESS, False, _PLAN_BASE, {}),
+        ("staging", True, "", "", True, _PLAN_BASE, {}),
+        ("staging", False, "", "", False, _PLAN_BASE, {}),
+    ],
+)  # fmt: skip
+def test_harness_image_selection(
+    tmp_path: Path,
+    environment: str,
+    selective: bool,
+    harness_vm: str,
+    digest: str,
+    changed: bool,
+    took: str,
+    expected: dict[str, str],
+) -> None:
+    script = next(step["run"] for step in _deploy_steps() if step.get("id") == "images")
+    for expression, value in {
+        "${{ inputs.environment }}": environment,
+        "${{ vars.GCP_PROJECT_ID }}": "test-project",
+        "${{ steps.tags.outputs.harness }}": "example/harness:abc1234",
+        **{f"${{{{ steps.tags.outputs.{name} }}}}": tag for name, tag in _TAGS.items()},
+    }.items():
+        script = script.replace(expression, value)
+    recorded = "example.test/test-project/images/daimon-harness@sha256:" + "8" * 64
+    fake = (
+        "crane() { :; }\n"
+        f'gcloud() {{ case "$*" in *"extract(harness-image)"*) echo "{recorded}" ;; '
+        f'*"extract(deployed-sha)"*) echo "{took}" ;; '
+        '*extract*) ;; *images\\ describe*) echo "${5#*@}" ;; esac; }\n'
+    )
+    promote = environment == "production"
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
+        "AR_HOST": "example.test",
+        "REPO": "images",
+        "ZONE": "zone-a",
+        "VM_PREFIX": "env-daimon",
+        "SELECTIVE": str(selective).lower(),
+        "RUN_TAG": _RUN_TAG,
+        "SOURCE_REGISTRY": _SOURCE if promote else "",
+        **{f"{name.upper()}_DIGEST": _DIGEST[name] if promote else "" for name in _TAGS},
+        "HARNESS_DIGEST": digest,
+        "HARNESS_CHANGED": str(changed).lower(),
+        "HARNESS_VM": harness_vm,
+        "PLAN_BASE": _PLAN_BASE if selective else "",
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", fake + script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert {k: v for k, v in outputs.items() if k.endswith("harness")} == expected
+
+
+def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion() -> None:
+    steps = _deploy_steps()
+    names = [step.get("name", "") for step in steps]
+    by_name = dict(zip(names, steps, strict=True))
+    assert without_freshness(by_name["Build + push harness image"]["if"]) == (
+        "steps.images.outputs.build_harness == 'true'"
+    )
+    refresh = by_name["Refresh harness VM"]
+    assert without_freshness(refresh["if"]) == "steps.images.outputs.harness != ''"
+    position = names.index("Refresh harness VM")
+    assert names.index("Register the IAP SSH key") < position
+    assert names.index("Wait for staging IAP SSH key registration") < position
+    # After Daimon's own services roll, before the gates and the records.
+    assert names.index("Refresh worker VM containers (recreate in place)") < position
+    assert names.index("Wait for notebook-host VM refresh") < position
+    assert position < names.index("Health gate") < names.index(_RECORD_STEP)
+    run = refresh["run"]
+    skip = run.index('echo "harness config unchanged: nothing to recreate"')
+    # First, a bounded wait for the VM's startup script (Docker, registry login).
+    remote = run[run.index("set -euo pipefail") :]
+    assert remote.index("systemctl is-active google-startup-scripts") < remote.index("config()")
+    assert "for i in $(seq 1 60); do" in remote.split("config()")[0]
+    assert run.index("before=$(config)") < run.index("daimon-refresh-env") < skip
+    assert skip < run.index("compose pull") < run.index("/readiness") < run.index("image prune")
+    # The gate wants a container that never restarted, so a changed config always recreates it.
+    assert 'if [ "$after" = "$before" ]; then\n' in run
+    assert run.index("compose up -d --remove-orphans --force-recreate") < run.index("/readiness")
+    assert "--env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml" in run
+    # The record and the promotable tag carry the harness only when it was refreshed.
+    assert by_name[_RECORD_STEP]["env"]["HARNESS_IMAGE"] == "${{ steps.images.outputs.harness }}"
+    promotable = by_name["Mark tested staging images promotable"]
+    assert promotable["env"]["HARNESS_IMAGE"] == "${{ steps.record.outputs.harness }}"
+    assert 'if [ -n "$HARNESS_IMAGE" ]; then' in promotable["run"]
+
+
 _RECORD_STEP = "Record deployed image digests for VM boot"
 _FAKE_GCLOUD = r"""
 gcloud() {
@@ -721,12 +1098,19 @@ def test_boot_digests_write_only_the_deploy_owned_keys() -> None:
     assert "daimon-secret-env" not in script
     assert "startup-script" not in script
     keys = re.findall(r"record \"\$VM_PREFIX-\w+\" ([\w-]+)", script)
-    assert keys == ["daimon-image", "notebook-image", "report-image", "deployed-sha"]
+    assert keys == [
+        "daimon-image",
+        "notebook-image",
+        "report-image",
+        "harness-image",
+        "deployed-sha",
+        "deployed-sha",
+    ]
 
 
-@pytest.mark.parametrize("fail_write", [False, True])
+@pytest.mark.parametrize(("fail_write", "harness"), [(False, True), (False, False), (True, True)])
 def test_boot_digests_script_records_full_digest_references(
-    tmp_path: Path, fail_write: bool
+    tmp_path: Path, fail_write: bool, harness: bool
 ) -> None:
     step = _record_step()
     base = "example.test/proj/images"
@@ -741,6 +1125,8 @@ def test_boot_digests_script_records_full_digest_references(
         "DAIMON_IMAGE": f"{base}/daimon:abc1234",
         "NOTEBOOK_IMAGE": f"{base}/notebook-host@sha256:{'b' * 64}",
         "REPORT_IMAGE": f"{base}/report-host:abc1234",
+        # Empty when the deploy skipped the harness.
+        "HARNESS_IMAGE": f"{base}/daimon-harness:abc1234" if harness else "",
     }
     if fail_write:
         env["FAKE_FAIL_WRITE"] = "1"
@@ -768,6 +1154,10 @@ def test_boot_digests_script_records_full_digest_references(
         vm, key, value = line.split(" ")
         written[(vm, key)] = value
     assert written.pop(("env-daimon-workers", "deployed-sha")) == sha
+    recorded_harness = written.pop(("env-daimon-harness", "harness-image"), "")
+    assert bool(recorded_harness) is harness
+    # The harness VM records the commit it took, so one stopped through a deploy is rebuilt.
+    assert written.pop(("env-daimon-harness", "deployed-sha"), "") == (sha if harness else "")
     assert set(written) == {
         ("env-daimon-workers", "daimon-image"),
         ("env-daimon-notebook", "notebook-image"),
@@ -783,7 +1173,12 @@ def test_boot_digests_script_records_full_digest_references(
         "daimon": written[("env-daimon-workers", "daimon-image")],
         "notebook": written[("env-daimon-notebook", "notebook-image")],
         "report": written[("env-daimon-notebook", "report-image")],
+        **({"harness": recorded_harness} if harness else {}),
     }
+    if harness:
+        assert re.fullmatch(
+            rf"{re.escape(base)}/daimon-harness@sha256:[0-9a-f]{{64}}", recorded_harness
+        )
 
 
 @pytest.mark.parametrize(
@@ -1136,3 +1531,44 @@ def test_staging_deploys_wait_out_a_quiet_window() -> None:
     assert jobs["docker-publish-candidate"].get("needs") is None, (
         "the candidate image is not delayed"
     )
+
+
+def test_anti_pattern_lint_finds_a_new_app_test_folder(tmp_path: Path) -> None:
+    test = tmp_path / "apps/x/tests/test_shape.py"
+    test.parent.mkdir(parents=True)
+    constructor = "MagicMock"
+    test.write_text(f'fake = {constructor}(id="agent_example")\n')
+    result = subprocess.run(
+        ["bash", str(_ROOT / "scripts/lint_anti_patterns.sh")],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout
+    assert "apps/x/tests/test_shape.py:1:" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("title", "accepted"),
+    [
+        ("fix: keep the reply", True),
+        ("feat(core)!: drop it", True),
+        ("chore: bump the vendor-sdks group with 5 updates", True),
+        ("Enforce room access", False),
+        ("feature: add it", False),
+        ("fix(core: add it", False),
+        ("fix: ", False),
+        ("plain\nfix: second line", False),
+        ('"; exit 0; #', False),
+    ],
+)
+def test_the_title_check_accepts_only_conventional_commits(title: str, accepted: bool) -> None:
+    [step] = _workflow("pr-title.yml")["jobs"]["pr-title"]["steps"]
+    # The title reaches the script only as a variable, so it can never run as code.
+    assert step["env"] == {"TITLE": "${{ github.event.pull_request.title }}"}
+    assert "${{" not in step["run"]
+    ran = subprocess.run(
+        ["bash", "-e", "-c", step["run"]], env={"TITLE": title}, capture_output=True, text=True
+    )
+    assert (ran.returncode == 0) is accepted, ran.stdout

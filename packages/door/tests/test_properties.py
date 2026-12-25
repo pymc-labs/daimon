@@ -50,8 +50,11 @@ from daimon_door import (
     key_id,
     read_document,
     request_method,
+    strict_json,
+    validate_tools,
     write_result,
 )
+from daimon_door import digest as receiver_digest
 from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
@@ -68,8 +71,10 @@ REGISTERED_TOOLS = (
     ("records_search", "read"),
     ("records_add", "write"),
     ("records_share", "needs_a_person"),
+    ("records_edit", "file_edit"),
 )
-"""A write only a person asking in chat may approve: a card, never a write without one."""
+"""`needs_a_person`: a write only a person asking in chat may approve, never one without a card.
+`file_edit`: only under a permission for one file."""
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
 NO_EMAIL = {"account": ACCOUNT, "email": None, "email_how": None, "github_id": None}
 TOOL_CALL = "tools/call"
@@ -104,6 +109,8 @@ STAGES: dict[Code, Stage] = {
     # Section 5, a write without its approval: an error result that says nothing changed.
     "needs_a_card": "approval",
     "different_call": "approval",
+    "other_file": "approval",
+    "grant_ended": "approval",
 }
 """Where each refusal happens, and so how a server answers it, from the steps of section 4."""
 
@@ -116,6 +123,11 @@ def digest(text: str) -> str:
     return b64(hashlib.sha256(text.encode()).digest())
 
 
+@pytest.mark.parametrize("text", ["", " ", " a\n", "é", "e\u0301", "雪", "\t{}\r\n"])
+def test_public_digest_hashes_exact_utf8_bytes(text: str) -> None:
+    assert receiver_digest(text) == b64(hashlib.sha256(text.encode("utf-8")).digest())
+
+
 def door(
     spent: SpentIds | None = None, keys: str | list[Any] | None = None, *, now: float = NOW
 ) -> Door:
@@ -126,6 +138,7 @@ def door(
         spent=spent or MemorySpentIds(lambda: now),
         tools=REGISTERED_TOOLS,
         clock=lambda: now,
+        personal_writes=frozenset({"records_add", "records_edit"}),
     )
 
 
@@ -920,6 +933,10 @@ VALID_TOOLS = {
 def test_tool_registration_preserves_exact_kinds_in_an_immutable_table(
     tools: tuple[tuple[str, str], ...],
 ) -> None:
+    declared = validate_tools(tools)
+    assert list(declared.items()) == list(tools), "the public validator keeps declaration order"
+    with pytest.raises(TypeError):
+        declared["other"] = "read"
     for _ in range(2):
         built = Door(
             NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), tools=tools
@@ -956,6 +973,8 @@ INVALID_TOOLS: dict[str, object] = {
 
 @pytest.mark.parametrize("tools", INVALID_TOOLS.values(), ids=INVALID_TOOLS.keys())
 def test_invalid_tool_registration_is_refused_before_serving(tools: object) -> None:
+    with pytest.raises(ValueError):
+        validate_tools(tools)
     with pytest.raises(ValueError):
         Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), tools=tools)
 
@@ -1338,15 +1357,18 @@ def test_request_method_preserves_the_method_and_explicit_null_meta(
 def test_a_signed_document_reaches_the_tool_as_the_value_it_means(drawn: Drawn) -> None:
     """Oracle: section 3's meaning, built beside the draw. A read runs a read tool on its own
     arguments; a card write, its `op` made for this call (section 5), runs a write tool on the
-    signed arguments."""
+    signed arguments; a file permission runs an edit of that file until it ends."""
     document_wire, meant = drawn
-    signed_arguments = '{"n":1}'
-    reads = document_wire["operation"]["kind"] == "read"
-    tool = "records_search" if reads else "records_add"
+    operation = document_wire["operation"]
+    reads, edits = operation["kind"] == "read", operation["kind"] == "file_grant"
+    tool = "records_search" if reads else "records_edit" if edits else "records_add"
+    approved = {"file": operation["file"], "n": 1} if edits else {"n": 1}
+    signed_arguments = json.dumps(approved, separators=(",", ":"))
     if not reads:
-        op = digest(f"{NAME}\n{tool}\n{signed_arguments}")
-        document_wire["operation"]["op"] = op
-        meant = dataclasses.replace(meant, operation=dataclasses.replace(meant.operation, op=op))
+        change = {"op": digest(f"{NAME}\n{tool}\n{signed_arguments}")}
+        change |= {"until": NOW + 60} if edits else {}
+        operation |= change
+        meant = dataclasses.replace(meant, operation=dataclasses.replace(meant.operation, **change))
     call, ran = run_tool(
         text_of(document_wire),
         tool,
@@ -1354,7 +1376,7 @@ def test_a_signed_document_reaches_the_tool_as_the_value_it_means(drawn: Drawn) 
         meta={"daimon/arguments": signed_arguments},
     )
     assert call.document == meant, "the document the tool is given is the one that was signed"
-    assert call.arguments == ({"q": "x"} if reads else {"n": 1}), "on the right arguments"
+    assert call.arguments == ({"q": "x"} if reads else approved), "on the right arguments"
     assert ran == [tool], "the tool ran"
 
 
@@ -1559,6 +1581,7 @@ TOOLS = {
     "read": "records_search",
     "write": "records_add",
     "write-needing-a-person": "records_share",
+    "file-edit": "records_edit",
     "unknown": "records_drop",
     "unnamed": "",
 }
@@ -1568,7 +1591,8 @@ def contract_says(proof: str, tool: str, place: str) -> Code | None:
     """Sections 3, 4 and 5, in their words and order: a routine's write in no decided place is
     no document; an unreadable place refuses the call; a tool the server did not register is
     refused; a read runs only a registered read and a write only a registered write; a write
-    needing a person runs only on a card. None: the tool runs."""
+    needing a person runs only on a card, and an edit only under a file's permission. None: the
+    tool runs."""
     if proof == "routine" and not place.startswith("placed"):
         return "document_unreadable"
     if place.startswith("unreadable"):
@@ -1579,6 +1603,8 @@ def contract_says(proof: str, tool: str, place: str) -> Code | None:
         return "needs_a_card"
     if proof != "read" and tool == "read":
         return "wrong_operation"
+    if tool == "file-edit":
+        return "needs_a_card"
     if proof not in ("read", "card") and tool == "write-needing-a-person":
         return "needs_a_card"
     return None
@@ -1613,14 +1639,20 @@ ADMISSION = {
     ("needs_a_person", "read"): "needs_a_card",
     ("needs_a_person", "card"): None,
     ("needs_a_person", "automatic"): "needs_a_card",
+    ("file_edit", "read"): "needs_a_card",
+    ("file_edit", "card"): "needs_a_card",
+    ("file_edit", "automatic"): "needs_a_card",
 }
 
 
 @pytest.mark.parametrize(("kind", "operation"), ADMISSION, ids=lambda value: value)
 def test_call_and_recheck_share_kind_admission(kind: str, operation: str) -> None:
-    name = {"read": "records_search", "write": "records_add", "needs_a_person": "records_share"}[
-        kind
-    ]
+    name = {
+        "read": "records_search",
+        "write": "records_add",
+        "needs_a_person": "records_share",
+        "file_edit": "records_edit",
+    }[kind]
     text = (
         TEXT
         if operation == "read"
@@ -2073,6 +2105,9 @@ def test_each_signed_json_value_has_one_meaning(location: str, members: str) -> 
     surrogate can only be an extra member there, so it is sent only where an object's members
     are free: a Space's settings, the approved arguments and the erasure body."""
     valid = {"header": f'"k":"{KID}"', "claims": '"k":"t"'}.get(location, '"k":1')
+    assert strict_json("{" + valid + "}") is not None
+    with pytest.raises(ValueError):
+        strict_json("{" + members + "}")
     run(_send_with(location, valid))
     assert sent(_send_with(location, members)) == SIGNED_AT[location]
 
@@ -2246,3 +2281,8 @@ def test_a_write_result_carries_only_what_its_outcome_allows() -> None:
     assert linked["_meta"] == {"daimon/link": "https://x.example/7"}, "a done write's link"
     failed = write_result("No.", outcome="failed", link="https://x.example/7")
     assert "_meta" not in failed, "a failed write shows no link"
+    for effect in ("changed", "unchanged", "needs_input", "partial"):
+        said = write_result("x", outcome="failed", effect=effect)
+        assert said["_meta"] == {"daimon/effect": effect}, "what the tool did"
+    unknown = write_result("x", outcome="unconfirmed", effect="changed")
+    assert unknown["_meta"] == {"daimon/outcome": "unconfirmed"}, "nobody knows, so nobody says"

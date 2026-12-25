@@ -7,8 +7,11 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from daimon.adapters.teams import setup_card
+from daimon.adapters.teams.model_search import SEARCH_LIMIT
 from daimon.core.agent_details import AgentDetails
 from daimon.core.answering_map import AnsweringMap, ChannelAnswer, ChannelEnvironment
+from daimon.core.model_switch import ModelPicker
+from daimon.core.models_catalog import ModelChoice
 from daimon.core.roster import paginate
 from daimon.core.scope import AnsweringPlace
 
@@ -174,3 +177,41 @@ def test_the_agents_owner_is_offered_add_skill_and_a_member_is_not() -> None:
     assert "Add skill" not in text(owned=False)
     # The coding-tool token stays an admin's.
     assert "coding tools" not in text(owned=True)
+
+
+def _model_pick(count: int) -> dict[str, object]:
+    choices = tuple(
+        ModelChoice(
+            id=f"m{i}", label=f"Model {i}", description=None, is_default=False, provider="openai"
+        )
+        for i in range(count)
+    )
+    details = AgentDetails(
+        ma_agent_id="ag_helper",
+        name="Helper",
+        model_id="model",
+        model_display_name="Model",
+        daimon_managed=False,
+        created_by_is_workspace=True,
+        created_at=datetime.now(UTC),
+        answers_here=True,
+        applies_note="",
+    )
+    card = setup_card.details_card(
+        details,
+        here="c",
+        page=0,
+        coding_tools=False,
+        is_admin=True,
+        model_picker=ModelPicker(choices=choices, current=choices[0].model),
+    )
+    body = card.model_dump(by_alias=True, exclude_none=True)["body"]
+    return next(b for b in body if b["type"] == "Input.ChoiceSet")
+
+
+def test_the_model_choice_searches_as_typed_only_past_what_it_lists() -> None:
+    """At the limit the list is as it was; past it the input asks the bot for matches."""
+    assert "choices.data" not in _model_pick(SEARCH_LIMIT), "listed whole"
+    longer = _model_pick(SEARCH_LIMIT + 1)
+    assert len(longer["choices"]) == SEARCH_LIMIT, "the first matches show"  # type: ignore[arg-type]
+    assert longer["choices.data"]["dataset"] == "daimon.models:agent:Helper"  # type: ignore[index]

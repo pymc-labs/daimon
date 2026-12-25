@@ -23,7 +23,7 @@ DOCS = Path(__file__).resolve().parents[2] / "docs" / "providers.md"
 def test_the_provider_guide_lists_where_routines_run() -> None:
     row = next(line for line in DOCS.read_text().splitlines() if line.startswith("| Routines |"))
     cells = [cell.strip() for cell in row.strip("|").split("|")]
-    assert cells[1:] == ["Yes", "With sandbox tools turned on", "Yes", "Not supported"]
+    assert cells[1:] == ["Yes", "With sandbox tools turned on", "Yes", "Yes"]
 
 
 async def test_an_openai_routine_without_the_sandbox_opt_in_is_refused_in_words(

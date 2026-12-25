@@ -32,6 +32,7 @@ from daimon.adapters.slack.modal_limits import (
     finish_modal,
     fit_title,
 )
+from daimon.adapters.slack.model_search import external_model_select
 from daimon.adapters.slack.setup_conversations import setup_button
 from daimon.adapters.slack.web_button import open_in_web_button
 from daimon.core.agent_detail_lists import DetailListName, format_detail_lists
@@ -54,7 +55,7 @@ from daimon.core.model_switch import (
     TRY_AGAIN_LABEL,
     ModelPicker,
 )
-from daimon.core.models_catalog import ModelChoice
+from daimon.core.models_catalog import ModelChoice, option_value
 from daimon.core.panel_operator_tokens import PANEL_SCOPES, PANEL_TTL_DAYS, operator_token_line
 from daimon.core.platform_words import words_for
 from daimon.core.roster import Page, Roster, RosterAgent
@@ -617,18 +618,22 @@ def build_details_view(
     blocks.extend(_repo_blocks(details))
     blocks.extend(_detail_list_blocks(details, meta=meta))
     if model_picker is not None and model_picker.choices:
-        options = [_model_option(choice) for choice in model_picker.limited(SLACK_SELECT_LIMIT)]
-        picker: dict[str, Any] = {
-            "type": "static_select",
-            "action_id": ACTION_BACKEND_SELECT,
-            "placeholder": {"type": "plain_text", "text": "Model"},
-            "options": options,
-        }
-        current = next(
-            (option for option in options if option["value"] == _pick_value(model_picker)), None
-        )
-        if current is not None:
-            picker["initial_option"] = current
+        shown = [model_option(choice) for choice in model_picker.limited(SLACK_SELECT_LIMIT)]
+        current = next((o for o in shown if o["value"] == _pick_value(model_picker)), None)
+        picker: dict[str, Any]
+        if len(model_picker.choices) > SLACK_SELECT_LIMIT:
+            picker = external_model_select(
+                action_id=ACTION_BACKEND_SELECT, placeholder="Model", initial_option=current
+            )
+        else:
+            picker = {
+                "type": "static_select",
+                "action_id": ACTION_BACKEND_SELECT,
+                "placeholder": {"type": "plain_text", "text": "Model"},
+                "options": shown,
+            }
+            if current is not None:
+                picker["initial_option"] = current
         blocks.append(_section("*Model*", accessory=picker))
         if model_picker.efforts:
             levels = [
@@ -692,13 +697,13 @@ def build_details_view(
 
 
 def _pick_value(picker: ModelPicker) -> str:
-    return f"{picker.current.provider}:{picker.current.id}"
+    return option_value(f"{picker.current.provider}:{picker.current.id}")
 
 
-def _model_option(choice: ModelChoice) -> dict[str, Any]:
+def model_option(choice: ModelChoice) -> dict[str, Any]:
     option: dict[str, Any] = {
         "text": {"type": "plain_text", "text": choice.label[:75]},
-        "value": choice.value,
+        "value": option_value(choice.value),
     }
     if choice.description:
         option["description"] = {"type": "plain_text", "text": choice.description[:75]}

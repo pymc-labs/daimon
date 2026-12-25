@@ -297,7 +297,7 @@ async def test_account_erasure_closes_the_persons_router_sessions(
     _, shared_bearer = await _record(db_session, tenant.id, ma_session_id="sesn_shared")
     await db_session.commit()
 
-    await purge_account(sm=db_session_factory, account_id=account.id)
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=account.id)
 
     async with db_session_factory() as session:
         erased = await router_sessions.get(session, router_session_id=record.id)

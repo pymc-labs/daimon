@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
+from functools import partial
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
@@ -26,9 +32,10 @@ from daimon.adapters.mcp.tools.agents import (
     _update_agent_impl,
     register_agent_tools,
 )
-from daimon.core import agent_fork
+from daimon.core import agent_fork, agent_lifecycle, channel_backend
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
+from daimon.core.config import McpIdentitySettings
 from daimon.core.constants import AGENT_MCP_CAP, AGENT_SKILL_CAP
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED, tenant_scoped_display_title
@@ -44,6 +51,7 @@ from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import upsert_user_skill
 from daimon.testing.asgi import call_mcp_tool
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
@@ -61,8 +69,10 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
     make_fake_ma_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 from starlette.types import ASGIApp
+from structlog.testing import capture_logs
 
 from ..harness import auth_identity, production_identity_middleware
 
@@ -79,6 +89,23 @@ def _make_settings(*, public_url: str | None = None) -> MagicMock:
     settings.mcp.member_copy_limit = 5
     settings.github.oauth_scopes = ("repo", "read:user")
     return settings
+
+
+def _door_identity() -> McpIdentitySettings:
+    return McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "orchard-ledger",
+                    "url": "https://orchard.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "orchard-ledger",
+                    "workspaces": ["discord:1"],
+                    "door": {"tools": []},
+                }
+            ]
+        }
+    )
 
 
 def _runtime(
@@ -525,17 +552,24 @@ async def test_list_agents_impl_never_returns_system_prompt(
     )
 
 
+@pytest.mark.parametrize("avatar_fails", [False, True])
 async def test_create_agent_impl_calls_ma_create(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    avatar_fails: bool,
 ) -> None:
+    from daimon.core import agent_identity
+
     tenant_id = uuid.uuid4()
     account_id = uuid.uuid4()
     queued: list[tuple[uuid.UUID, str]] = []
-    monkeypatch.setattr(
-        agents_mod,
-        "queue_agent_face",
-        lambda _factory, *, tenant_id, agent_name, **_: queued.append((tenant_id, agent_name)),
-    )
+
+    def schedule(_factory: object, *, tenant_id: uuid.UUID, agent_name: str) -> None:
+        queued.append((tenant_id, agent_name))
+        if avatar_fails:
+            raise RuntimeError("avatar unavailable")
+
+    monkeypatch.setattr(agent_identity, "_schedule_face", schedule)
 
     created: list[dict[str, Any]] = []
 
@@ -554,13 +588,24 @@ async def test_create_agent_impl_calls_ma_create(
     )
     client = build_fake_anthropic(router.dispatch)
 
-    spec = AgentSpec(name="demo", model="claude-opus-4-5")
-    auth = auth_identity(account_id, tenant_id)
-    result = await _create_agent_impl(
-        _runtime(client, session_factory=db_session_factory), auth, spec
+    token = "create-agent"
+    claims = {
+        "sub": str(account_id),
+        "tenant_id": str(tenant_id),
+        "role": "admin",
+        "client_id": "test",
+    }
+    app = _agents_mcp_app(client, token, claims, db_session_factory)
+    result = await call_mcp_tool(
+        app,
+        token=token,
+        name="create_agent",
+        arguments={"name": "demo", "model": "claude-sonnet-4-6"},
     )
-    assert result.name == "demo", "should return the created agent name"
-    assert result.id == "ag_new", "should store the MA-assigned id"
+    reply = result["result"]
+    assert not reply.get("isError"), reply
+    assert reply["structuredContent"]["name"] == "demo"
+    assert reply["structuredContent"]["id"] == "ag_new"
     assert len(created) == 1, "should call MA create exactly once"
     assert created[0].get("metadata", {}).get("daimon_tenant") == str(tenant_id), (
         "should tag the agent with the tenant id"
@@ -1147,6 +1192,73 @@ async def _member_copy(db_session_factory, monkeypatch, **auth_changes):
     return tenant_id, auth, created, runtime
 
 
+class _OneConnection(AsyncAdaptedQueuePool):
+    def _do_get(self):
+        assert self.checkedout() == 0, "the one-connection pool is exhausted"
+        return super()._do_get()
+
+
+async def test_a_member_can_copy_with_one_connection(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    schema = isolated_test_schema(db_committing_engine)
+    assert schema is not None
+    engine = build_test_engine(
+        db_committing_engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=_OneConnection,
+        pool_size=1,
+        max_overflow=0,
+    )
+    from daimon.core.stores import agent_owners
+
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        tenant_id, auth, created, runtime = await _member_copy(sessions, monkeypatch)
+        runtime.settings.mcp.member_copy_limit = 1
+
+        async def start_copy(
+            runtime: McpRuntime, _auth: AuthIdentity, *, copy_ma_agent_id: str, **_kwargs: object
+        ) -> None:
+            async with runtime.session_factory() as session:
+                agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=copy_ma_agent_id)
+                assert await agent_owners.owner_of(session, tenant_id, agent_id) == auth.account_id
+
+        monkeypatch.setattr(agents_mod, "start_copy_on_source_backend", start_copy)
+        copy = await _fork_agent_impl(
+            runtime,
+            auth,
+            source_name="src",
+            new_name="src",
+            expected_ma_agent_id="ag_src",
+            new_copy_if_taken=True,
+        )
+        assert copy.name == "src-2"
+        with pytest.raises(ToolError, match="most is 1"):
+            await _fork_agent_impl(
+                runtime, auth, source_name="src", new_name="another", expected_ma_agent_id="ag_src"
+            )
+        assert len(created) == 1
+    finally:
+        await engine.dispose()
+
+
+async def test_a_copy_may_name_its_sources_own_retired_model(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Argon resolves to Carbon, but an agent already on Argon still runs on it."""
+    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
+    monkeypatch.setattr(agents_mod, "_runs_on_model", AsyncMock(return_value="gemini-4-argon"))
+    monkeypatch.setattr(agents_mod, "start_copy_on_source_backend", AsyncMock())
+    copy = partial(
+        _fork_agent_impl, runtime, auth, source_name="src", expected_ma_agent_id="ag_src"
+    )
+    with pytest.raises(ToolError, match="can't become Gemini 4 Neon"):
+        await copy(new_name="other", model="neon")
+    assert created == []
+    assert (await copy(new_name="mycopy", model="argon")).name == "mycopy"
+
+
 async def test_a_member_copy_keeps_every_tool_rule_its_source_has(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1303,6 +1415,81 @@ async def test_a_copy_of_a_members_hidden_copy_stays_hidden_and_counts(
         )
 
 
+@pytest.mark.parametrize("archive_fails", [False, True], ids=["removed", "copy-remains"])
+@pytest.mark.parametrize("failure_at", ["owner", "startup"])
+async def test_a_failed_numbered_copy_is_archived_under_the_picked_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    failure_at: str,
+    archive_fails: bool,
+) -> None:
+    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
+    error = RuntimeError(f"{failure_at} failed")
+    if failure_at == "owner":
+        monkeypatch.setattr(agent_fork, "_record_copy_owner", AsyncMock(side_effect=error))
+    else:
+        monkeypatch.setattr(
+            agents_mod,
+            "source_backend_for_copy",
+            AsyncMock(return_value=("openai", "gpt-6-astra")),
+        )
+        monkeypatch.setattr(agents_mod, "_start_on_backend", AsyncMock(side_effect=error))
+
+    locked_names: list[str] = []
+    real_lock = agent_lifecycle.agent_name_lock
+
+    def track_name_lock(*args: Any, name: str, **kwargs: Any):
+        locked_names.append(name)
+        return real_lock(*args, name=name, **kwargs)
+
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", track_name_lock)
+
+    archive = AsyncMock(side_effect=OSError("archive refused"))
+    if archive_fails:
+        monkeypatch.setattr(agent_lifecycle, "archive_agent", archive)
+    expected_error = ToolError if archive_fails else RuntimeError
+    with pytest.raises(expected_error) as failed:
+        await _fork_agent_impl(
+            runtime,
+            auth,
+            source_name="src",
+            new_name="src",
+            expected_ma_agent_id="ag_src",
+            new_copy_if_taken=True,
+        )
+
+    assert created[0]["name"] == "src-2"
+    if archive_fails:
+        assert "Ask an admin to archive src-2." in str(failed.value)
+        assert "Nothing was created" not in str(failed.value)
+        archive.assert_awaited_once()
+        assert archive.await_args.args[1] == "ag_new1"
+        assert not created[1:]
+    else:
+        assert failed.value is error
+        assert created[1:] == [{"archived": "ag_new1"}]
+    assert locked_names == ["src", "src-2"]
+
+
+async def test_a_cancelled_copy_is_archived_after_the_provider_creates_it(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
+
+    async def cancel_after_create(*_args: Any, **_kwargs: Any) -> None:
+        assert len(created) == 1
+        cancel_scope.cancel()
+        await anyio.lowlevel.checkpoint()
+
+    monkeypatch.setattr(agent_fork, "_record_copy_owner", cancel_after_create)
+    with anyio.CancelScope() as cancel_scope, pytest.raises(asyncio.CancelledError):
+        await _fork_agent_impl(
+            runtime, auth, source_name="src", new_name="mycopy", expected_ma_agent_id="ag_src"
+        )
+
+    assert created[1:] == [{"archived": "ag_new1"}]
+
+
 async def test_a_copy_that_cant_take_its_sources_rules_is_never_kept(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1314,11 +1501,12 @@ async def test_a_copy_that_cant_take_its_sources_rules_is_never_kept(
         raise RuntimeError("rules store down")
 
     monkeypatch.setattr(agent_tool_rules, "copy_rules", broken)
-    with pytest.raises(ToolError, match="tool rules"):
+    with capture_logs() as logs, pytest.raises(ToolError, match="tool rules"):
         await _fork_agent_impl(
             runtime, auth, source_name="src", new_name="mycopy", expected_ma_agent_id="ag_src"
         )
-    assert created[-1] == {"archived": "ag_new1"}, "the new copy is archived"
+    assert created[1:] == [{"archived": "ag_new1"}], "the new copy is archived once"
+    assert not any(entry["log_level"] == "error" for entry in logs)
     async with db_session_factory() as session:
         owner = await agent_owners.owner_of(
             session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_new1")
@@ -1851,8 +2039,29 @@ async def test_create_agent_impl_stamps_daimon_account_when_called(
     )
 
 
+@pytest.mark.parametrize(
+    ("supplied_servers", "expected_names", "expected_urls"),
+    [
+        ([], ["daimon-mcp"], ["https://daimon.example/mcp"]),
+        (
+            [{"name": "alias", "type": "url", "url": "https://daimon.example/mcp"}],
+            ["alias"],
+            ["https://daimon.example/mcp"],
+        ),
+        (
+            [{"name": "daimon-mcp", "type": "url", "url": "https://old.example/mcp"}],
+            ["daimon-mcp"],
+            ["https://daimon.example/mcp"],
+        ),
+    ],
+)
+@pytest.mark.parametrize("with_door", [False, True])
 async def test_create_agent_merges_daimon_mcp_when_public_url_set(
     db_session_factory: async_sessionmaker[AsyncSession],
+    supplied_servers: list[dict[str, str]],
+    expected_names: list[str],
+    expected_urls: list[str],
+    with_door: bool,
 ) -> None:
     """#139: create_agent via reconcile_agent merges daimon-mcp server + mcp_toolset
     into the create payload when public_url is set."""
@@ -1876,26 +2085,38 @@ async def test_create_agent_merges_daimon_mcp_when_public_url_set(
     )
     client = build_fake_anthropic(router.dispatch)
 
-    spec = AgentSpec(name="demo", model="claude-opus-4-5")
+    spec = AgentSpec.model_validate(
+        {
+            "name": "demo",
+            "model": "claude-opus-4-5",
+            "mcp_servers": supplied_servers,
+            "tools": [
+                {"type": "mcp_toolset", "mcp_server_name": server["name"]}
+                for server in supplied_servers
+            ],
+        }
+    )
     auth = auth_identity(account_id, tenant_id)
+    runtime = _runtime(client, public_url=public_url, session_factory=db_session_factory)
+    runtime.settings.mcp_identity = McpIdentitySettings()
+    if with_door:
+        runtime.settings.mcp_identity = _door_identity()
     await _create_agent_impl(
-        _runtime(client, public_url=public_url, session_factory=db_session_factory),
+        runtime,
         auth,
         spec,
     )
 
     assert len(created) == 1, "should call MA create exactly once"
     mcp_server_names = [s.get("name") for s in created[0].get("mcp_servers", [])]
-    assert "daimon-mcp" in mcp_server_names, (
-        "#139: create payload must include daimon-mcp server entry when public_url set"
-    )
+    assert mcp_server_names == expected_names, "creation keeps the effective server names"
     mcp_server_urls = [s.get("url") for s in created[0].get("mcp_servers", [])]
-    assert public_url in mcp_server_urls, "#139: daimon-mcp server url must match the public_url"
+    assert mcp_server_urls == expected_urls, "creation keeps the effective server URLs"
     tool_types_names = [
         (t.get("type"), t.get("mcp_server_name")) for t in created[0].get("tools", [])
     ]
     assert ("mcp_toolset", "daimon-mcp") in tool_types_names, (
-        "#139: create payload must include mcp_toolset referencing daimon-mcp"
+        "the built-in MCP toolset remains available"
     )
     tool_types = [t.get("type") for t in created[0].get("tools", [])]
     assert "agent_toolset_20260401" in tool_types, (
@@ -3930,7 +4151,9 @@ async def test_update_agent_impl_raises_clear_error_when_skills_exceed_org_cap(
 # block (panel parity — D-06b re-key closes that window).
 
 
-async def test_create_agent_impl_rejects_guild_stamped_name_collision() -> None:
+async def test_create_agent_impl_rejects_guild_stamped_name_collision(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """create_agent raises ToolError when a guild-stamped agent with the same name exists."""
     tenant_id = uuid.uuid4()
     account_id = uuid.uuid4()
@@ -3966,7 +4189,7 @@ async def test_create_agent_impl_rejects_guild_stamped_name_collision() -> None:
     spec = AgentSpec(name="demo", model="claude-opus-4-5")
     auth = auth_identity(account_id, tenant_id)
     with pytest.raises(ToolError, match="already exists"):
-        await _create_agent_impl(_runtime(client), auth, spec)
+        await _create_agent_impl(_runtime(client, session_factory=db_session_factory), auth, spec)
 
 
 async def test_fork_agent_impl_rejects_guild_stamped_name_collision(
@@ -4005,13 +4228,14 @@ async def test_fork_agent_impl_rejects_guild_stamped_name_collision(
     client = build_fake_anthropic(router.dispatch)
 
     auth = auth_identity(account_id, tenant_id)
-    with pytest.raises(ToolError, match="already exists"):
+    with capture_logs() as logs, pytest.raises(ToolError, match="already exists"):
         await _fork_agent_impl(
             _runtime(client, session_factory=db_session_factory),
             auth,
             source_name="source",
             new_name="myfork",
         )
+    assert all(entry["event"] != "create_agent.outcome_unknown" for entry in logs)
 
 
 async def test_fork_agent_impl_new_copy_if_taken_takes_the_next_free_name(
@@ -4068,7 +4292,9 @@ async def test_fork_agent_impl_new_copy_if_taken_takes_the_next_free_name(
     assert result.name == "daimon-argon-3", "the result names the new copy"
 
 
-async def test_create_agent_rejects_name_held_by_other_owner() -> None:
+async def test_create_agent_rejects_name_held_by_other_owner(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
     """create_agent raises ToolError when any same-name agent exists in the tenant,
     regardless of owner. Inverted from the previous owner-scoped check — personal-stamped
     agents now also block (tenant-scoped name uniqueness matches the ma_index identity model).
@@ -4108,7 +4334,7 @@ async def test_create_agent_rejects_name_held_by_other_owner() -> None:
     spec = AgentSpec(name="demo", model="claude-opus-4-5")
     auth = auth_identity(account_id, tenant_id)
     with pytest.raises(ToolError, match="already exists"):
-        await _create_agent_impl(_runtime(client), auth, spec)
+        await _create_agent_impl(_runtime(client, session_factory=db_session_factory), auth, spec)
 
 
 async def test_fork_agent_rejects_new_name_held_by_other_owner(
@@ -4369,9 +4595,12 @@ def _conflict_response() -> httpx.Response:
 # ---------------------------------------------------------------------------
 
 
-async def test_attach_mcp_server_rejects_reserved_name() -> None:
+@pytest.mark.parametrize("door", [False, True])
+async def test_attach_mcp_server_rejects_reserved_name(
+    db_session_factory: async_sessionmaker[AsyncSession], door: bool
+) -> None:
     """#142: using 'daimon-mcp' as server_name raises ToolError with zero update calls."""
-    tenant_id = uuid.uuid4()
+    tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
     account_id = uuid.uuid4()
 
     update_calls: list[str] = []
@@ -4407,12 +4636,18 @@ async def test_attach_mcp_server_rejects_reserved_name() -> None:
     client = build_fake_anthropic(router.dispatch)
 
     auth = auth_identity(account_id, tenant_id)
-    with pytest.raises(ToolError, match="reserved built-in daimon server"):
+    runtime = _runtime(client, session_factory=db_session_factory)
+    if door:
+        runtime.settings.mcp_identity = _door_identity()
+    with pytest.raises(
+        ToolError,
+        match="This connection isn’t ready yet" if door else "reserved built-in daimon server",
+    ):
         await _attach_mcp_server_impl(
-            _runtime(client),
+            runtime,
             auth,
             agent_name="a",
-            server_name="daimon-mcp",
+            server_name="orchard-ledger" if door else "daimon-mcp",
             url="https://some.example/mcp",
         )
     assert update_calls == [], "#142: reserved name guard must fire before any update call"
@@ -5657,7 +5892,7 @@ def test_create_spec_accepts_the_current_generation_models() -> None:
         _build_create_spec,  # pyright: ignore[reportPrivateUsage]
     )
 
-    for model in ("claude-sonnet-5-5", "claude-opus-5-5"):
+    for model in ("claude-sonnet-5-6", "claude-opus-5-6"):
         spec = _build_create_spec(
             name="a",
             model=model,
@@ -6126,6 +6361,75 @@ async def test_create_agent_records_the_person_who_created_it_as_owner(
     assert [(row.operation, row.account_id) for row in rows] == [("create", creator.id)]
 
 
+@pytest.mark.parametrize("archive_fails", [False, True])
+async def test_create_refuses_to_start_a_replacement_with_the_same_name(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    archive_fails: bool,
+) -> None:
+    from daimon.testing.factories import make_account
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord")
+        creator = await make_account(session, tenant=tenant)
+    made = ma_agent(id="ag_original", name="demo", tenant_id=tenant.id)
+    replacement = ma_agent(id="ag_replacement", name="demo", tenant_id=tenant.id)
+    after_create = False
+    real_lock = agent_lifecycle.agent_name_lock
+
+    @asynccontextmanager
+    async def lock(
+        factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, name: str
+    ) -> AsyncIterator[AsyncSession]:
+        nonlocal after_create
+        async with real_lock(factory, tenant_id=tenant_id, name=name) as session:
+            yield session
+        after_create = True
+
+    archived = made.model_copy(update={"archived_at": datetime.now(UTC)})
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda _r, _m: list_response([replacement.model_dump(mode="json")] if after_create else []),
+    )
+    router.add(
+        "POST", r"/v1/agents", lambda _r, _m: httpx.Response(200, json=made.model_dump(mode="json"))
+    )
+    router.add(
+        "GET",
+        r"/v1/agents/ag_original",
+        lambda _r, _m: httpx.Response(200, json=archived.model_dump(mode="json")),
+    )
+    removed: list[str] = []
+
+    def archive(_req: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if archive_fails:
+            return httpx.Response(400, json={"error": {"type": "invalid_request_error"}})
+        removed.append(match.group(1))
+        return httpx.Response(200, json=archived.model_dump(mode="json"))
+
+    router.add("POST", r"/v1/agents/([^/]+)/archive", archive)
+    service = MagicMock(edit_refusal=AsyncMock(return_value="owner_or_admin_required"))
+    monkeypatch.setattr(agent_lifecycle, "agent_name_lock", lock)
+    monkeypatch.setattr(channel_backend, "make_backend_service", lambda *_a, **_kw: service)
+    monkeypatch.setattr(channel_backend, "backend_selection_enabled", lambda _settings: True)
+    monkeypatch.setattr(agents_mod, "_require_selectable_model", AsyncMock())
+    auth = auth_identity(creator.id, tenant.id, role=Role.ADMIN, platform="discord")
+    async with build_fake_anthropic(router.dispatch) as client:
+        message = "Ask an admin to archive demo" if archive_fails else "No such agent"
+        with pytest.raises(ToolError, match=message):
+            await _create_agent_impl(
+                _runtime(client, session_factory=db_session_factory),
+                auth,
+                AgentSpec(name="demo", model="claude-sonnet-4-6"),
+                backend=("openai", "gpt-6-astra"),
+            )
+    service.edit_refusal.assert_not_awaited()
+
+    assert removed == ([] if archive_fails else [made.id])
+
+
 async def test_two_people_creating_one_name_get_one_agent_and_one_owner(
     db_preflight, db_nullpool_engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6586,8 +6890,11 @@ async def test_update_agent_refuses_a_new_daimon_actions_connection_and_keeps_an
         assert not update_calls
 
 
+@pytest.mark.parametrize("door", [False, True])
 async def test_a_refused_update_moves_to_no_other_provider(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    door: bool,
 ) -> None:
     """A model on another provider with a new reserved-name connection: nothing changes."""
     from daimon.adapters.mcp.tools import agents as agents_mod
@@ -6609,16 +6916,25 @@ async def test_a_refused_update_moves_to_no_other_provider(
         update_calls=update_calls,
     )
     client = build_fake_anthropic(router.dispatch)
-    with pytest.raises(ToolError, match="reserved"):
+    runtime = _runtime(client, session_factory=db_session_factory)
+    if door:
+        runtime.settings.mcp_identity = _door_identity()
+    with pytest.raises(ToolError, match="This connection isn’t ready yet" if door else "reserved"):
         await _update_agent_impl(
-            _runtime(client, session_factory=db_session_factory),
+            runtime,
             auth_identity(account_id, tenant_id),
             name="a",
             model="other-provider-model",
             description=None,
             system=None,
             tools=None,
-            mcp_servers=[{"name": "daimon-actions", "type": "url", "url": "https://x.example/mcp"}],  # type: ignore[list-item]
+            mcp_servers=[
+                {
+                    "name": "orchard-ledger" if door else "daimon-actions",
+                    "type": "url",
+                    "url": "https://x.example/mcp",
+                }
+            ],  # type: ignore[list-item]
             skills=None,
         )
     assert moved == [] and update_calls == [], "a refused edit changes nothing"

@@ -30,6 +30,7 @@ from daimon.adapters.slack.admin import WorkspaceWebClient, resolve_requester
 from daimon.adapters.slack.agent_setup.actions import (
     handle_agent_setup_action,
     handle_agent_setup_command,
+    model_suggestions,
 )
 from daimon.adapters.slack.agent_setup.add_skill import (
     evaluate_add_skill_submission,
@@ -45,6 +46,7 @@ from daimon.adapters.slack.agent_setup.operator_tokens import (
     run_operator_token_submission,
 )
 from daimon.adapters.slack.agent_setup.panel_views import (
+    ACTION_BACKEND_SELECT,
     CALLBACK_ADD_SKILL,
     CALLBACK_AVATAR_UPLOAD,
     CALLBACK_CHANNEL_SKILLS,
@@ -55,12 +57,7 @@ from daimon.adapters.slack.agent_setup.submit import (
     evaluate_new_agent_submission,
     run_new_agent_submission,
 )
-from daimon.adapters.slack.attachments import (
-    ProxyUrlContext,
-    build_attachment_url_prefix,
-    build_image_url_prefix,
-    build_skipped_image_prefix,
-)
+from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
 from daimon.adapters.slack.billing_panel.actions import (
     handle_billing_command,
     handle_panel_action,
@@ -151,12 +148,13 @@ from daimon.adapters.slack.interactions import build_retry_handlers, resolve_web
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
 from daimon.adapters.slack.member_sync import SlackMemberSync
 from daimon.adapters.slack.memory import handle_memory_command
+from daimon.adapters.slack.model_search import option_groups
 from daimon.adapters.slack.names import (
     event_channel,
     remember_event_channel,
     remember_payload_names,
 )
-from daimon.adapters.slack.output_delivery import NoticeKeys, deliver_session_outputs
+from daimon.adapters.slack.output_delivery import deliver_session_outputs
 from daimon.adapters.slack.own_cards import handle_own_card_click, is_own_card_action
 from daimon.adapters.slack.privacy_panel.actions import (
     handle_privacy_block_action,
@@ -225,6 +223,9 @@ from daimon.adapters.slack.thread_handoff import (
     handle_hand_over_click,
 )
 from daimon.adapters.slack.thread_model import (
+    PICK_ACTION_ID as THREAD_MODEL_PICK_ACTION_ID,
+)
+from daimon.adapters.slack.thread_model import (
     SHORTCUT_CALLBACK_ID as THREAD_MODEL_SHORTCUT_ID,
 )
 from daimon.adapters.slack.thread_model import (
@@ -233,6 +234,7 @@ from daimon.adapters.slack.thread_model import (
     handle_thread_model_confirm,
     handle_thread_model_pick,
     handle_thread_model_shortcut,
+    thread_model_suggestions,
 )
 from daimon.adapters.slack.tool_confirmation import (
     CONFIRMATION_CUSTOM_ID_PREFIX,
@@ -240,8 +242,8 @@ from daimon.adapters.slack.tool_confirmation import (
 )
 from daimon.adapters.slack.vision import (
     SlackFile,
-    download_as_image_blocks,
-    is_vision_image,
+    video_attachments,
+    workspace_files,
 )
 from daimon.adapters.slack.watch_access import require_watch_post_access
 from daimon.adapters.slack.workflow_cards import (
@@ -295,7 +297,6 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import untag_opted_out
-from daimon.core.output_delivery import NoticedFiles
 from daimon.core.output_runtime import OutputRuntime
 from daimon.core.platform_words import words_for
 from daimon.core.routine_delivery import run_delivery_poller
@@ -350,6 +351,7 @@ from daimon.core.turn.slots import (
     wait_for_slot,
 )
 from daimon.core.turn.state import ToolUseBlock
+from daimon.core.turn.steering import Attached
 from daimon.core.turn.thread_queue import (
     QUEUE_NOTICE,
     HeldThreads,
@@ -367,7 +369,7 @@ from daimon.core.turn_origin import (
 )
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import answers, chat_cards
-from mux.errors import ScopeViolation
+from mux.errors import ProviderError, ScopeViolation
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.async_client import AsyncBaseSocketModeClient
 from slack_sdk.socket_mode.request import SocketModeRequest
@@ -439,6 +441,11 @@ type _Submitted = tuple[dict[str, Any] | None, _SubmissionJob | None]
 type _SubmissionHandler = Callable[[dict[str, Any]], Awaitable[_Submitted]]
 
 
+def _reaction(event: dict[str, Any]) -> str:
+    """A queued message's mark: 👀 once a running reply took it, else ⌛."""
+    return "eyes" if event.get("_steered") else _PENDING_REACTION
+
+
 def _author_id(event: dict[str, Any]) -> str:
     """The Slack user id that authored an event, or "" when there is none.
 
@@ -504,6 +511,11 @@ def _revokes_bot_token(event: dict[str, Any]) -> bool:
     return bool(tokens.get("bot"))
 
 
+def _steer_key(event: dict[str, Any]) -> str:
+    """The key a message is steered by (`daimon.core.turn.steering`)."""
+    return f"{event.get('channel')}:{event.get('event_ts') or event.get('ts')}"
+
+
 def _collect_files(events: list[dict[str, Any]]) -> list[SlackFile]:
     """Flatten the ``files`` arrays across events, preserving order.
 
@@ -560,10 +572,6 @@ class SlackApp:
         # cancel registry above).
         self._confirmations = SlackConfirmationCards()
         self._provider_actions = SlackProviderActions()
-        # Output-delivery notice dedup per thread and warning log dedup per workspace.
-        self._delivery_notice_keys = NoticeKeys()
-        # Oversize outputs stay listed; each is announced once, not every sweep.
-        self._noticed_output_files = NoticedFiles()
         # Chains output sweeps per MA session so two never overlap.
         self._output_sweeps: dict[str, asyncio.Task[None]] = {}
         # Drain flag — set on SIGTERM; blocks new mention handling.
@@ -1145,9 +1153,9 @@ class SlackApp:
                 web_client,
                 channel_id=channel_id,
                 thread_ts=thread_ts,
-                notice_keys=self._delivery_notice_keys,
+                notice_keys=self.runtime.notice_keys,
                 team_id=team_id,
-                noticed_files=self._noticed_output_files,
+                noticed_files=self.runtime.noticed_files,
                 requester_user_id=requester_user_id,
                 requester_label=requester_label,
                 sessions=self.runtime.sessionmaker,
@@ -1255,6 +1263,15 @@ class SlackApp:
             if followup is not None:
                 self._spawn(followup())
             return  # view_submission fully handled
+
+        # A search in a model select is answered in the ack, like a view_submission.
+        if req.type == "interactive" and payload.get("type") == "block_suggestion":
+            await client.send_socket_mode_response(
+                SocketModeResponse(
+                    envelope_id=req.envelope_id, payload=await self._model_suggestions(payload)
+                )
+            )
+            return
 
         # ACK FIRST for all non-view_submission envelope types.
         if is_app_mention:
@@ -1670,6 +1687,18 @@ class SlackApp:
         user: dict[str, Any] = payload.get("user") or {}
         return await self._host_check(_payload_team_id(payload), str(user.get("id") or ""))
 
+    async def _model_suggestions(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The options a model select asks for; only a verified host member's search is answered."""
+        action_id = str(payload.get("action_id") or "")
+        if action_id not in (THREAD_MODEL_PICK_ACTION_ID, ACTION_BACKEND_SELECT):
+            return option_groups(())
+        if await self._submitter_check(payload) != "member":
+            log.info("slack.on_request.unverified_model_search_refused")
+            return option_groups(())
+        if action_id == THREAD_MODEL_PICK_ACTION_ID:
+            return await thread_model_suggestions(self.runtime, payload)
+        return await model_suggestions(self.runtime, payload)
+
     async def _verify_then_route_block_action(
         self, payload: dict[str, Any], action_id: str
     ) -> None:
@@ -2046,6 +2075,25 @@ class SlackApp:
         )
         return slack_settings.history_page_limit
 
+    async def _attached(
+        self, event: dict[str, Any], team_id: str, web_client: AsyncWebClient
+    ) -> Attached:
+        """A message with files as a new reply takes it, for a running reply to take instead."""
+        files = _collect_files([event])
+        token, http = web_client.token or "", self.runtime.http_client
+        prefix, images = await attachments_for_turn(
+            files,
+            token=token,
+            http_client=http,
+            proxy=proxy_context(self.runtime.settings, team_id),
+        )
+        return Attached(
+            "\n".join(part for part in (prefix, str(event.get("text") or "")) if part),
+            images,
+            video_attachments(files, token=token, http_client=http),
+            workspace_files(files, token=token, http_client=http),
+        )
+
     async def _orchestrate(
         self,
         event: dict[str, Any],
@@ -2107,13 +2155,28 @@ class SlackApp:
             self._pending.setdefault(thread_key, []).append(event)
             generation = self._processing.generation(thread_key)
             notify = self._processing.should_notify(thread_key)
+            # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
+            if not event.get("_handover_agent_id") and await self._processing.offer(
+                thread_key,
+                _author_id(event),
+                str(event.get("text") or ""),
+                _steer_key(event),
+                functools.partial(self._attached, event, team_id, web_client)
+                if event.get("files")
+                else None,
+            ):
+                event["_steered"] = True
             with contextlib.suppress(SlackApiError, aiohttp.ClientError, asyncio.TimeoutError):
                 await web_client.reactions_add(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                     channel=channel,
                     timestamp=event.get("_reaction_ts") or event_ts,
-                    name=_PENDING_REACTION,
+                    name=_reaction(event),
                 )
-            if notify and self._processing.is_current(thread_key, generation):
+            if (
+                notify
+                and not event.get("_steered")
+                and self._processing.is_current(thread_key, generation)
+            ):
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                         channel=channel, thread_ts=thread_id, text=QUEUE_NOTICE
@@ -2299,8 +2362,16 @@ class SlackApp:
                     user_events, channel=channel, web_client=web_client
                 )
 
+        async def taken(events: list[dict[str, Any]]) -> None:
+            await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
+
         try:
-            await self._thread_queue.drain((team_id, channel, thread_id), compose=compose, run=run)
+            await self._thread_queue.drain(
+                (team_id, channel, thread_id),
+                compose=compose,
+                run=run,
+                steered=(_steer_key, taken),
+            )
         finally:
             await self._clear_pending_reactions(
                 list(unsettled.values()), channel=channel, web_client=web_client
@@ -2326,7 +2397,7 @@ class SlackApp:
                 await web_client.reactions_remove(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                     channel=q_channel,
                     timestamp=q_ts,
-                    name=_PENDING_REACTION,
+                    name=_reaction(event),
                 )
             except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
                 log.info(
@@ -2412,6 +2483,7 @@ class SlackApp:
             channel_id=channel,
             thread_id=thread_id,
             caller_id=str(event.get("user") or ""),
+            default=self.runtime.deployment_default,
             force=False,
         ):
             return await self._run_thread_turn_observed_guarded(
@@ -2894,39 +2966,25 @@ class SlackApp:
                 # failing the whole explanation.
                 owner_name = "the previous agent"
                 try:
-                    if (
-                        admission.backend_revision is None
-                        or admission.backend_revision.backend != "selfhosted"
-                    ):
-                        owner_agent = await retrieve_agent(
-                            self.runtime.anthropic,
-                            error.source_agent_id,
-                            scope=resource_scope(tenant_id=str(tenant_id)),
-                            records=self.runtime.sessionmaker,
-                        )
-                        owner_name = owner_agent.name
-                except (anthropic.APIStatusError, ScopeViolation):
+                    owner_agent = await retrieve_agent(
+                        self.runtime.anthropic,
+                        error.source_agent_id,
+                        scope=resource_scope(tenant_id=str(tenant_id)),
+                        records=self.runtime.sessionmaker,
+                    )
+                    owner_name = owner_agent.name
+                except (anthropic.APIStatusError, ScopeViolation, ProviderError, DaimonError):
                     pass
                 explanation = render_responder_changed_without_handoff(
                     new_responder=admission.agent.name,
                     owner=owner_name,
                     channel=f"<#{channel}>",
-                    offer_button=not (
-                        admission.backend_revision is not None
-                        and admission.backend_revision.backend == "selfhosted"
-                    ),
+                    offer_button=True,
                 )
-                hand_over = (
-                    []
-                    if (
-                        admission.backend_revision is not None
-                        and admission.backend_revision.backend == "selfhosted"
-                    )
-                    else build_hand_over_blocks(
-                        text=explanation,
-                        agent_id=admission.agent.id,
-                        agent_name=admission.agent.name,
-                    )
+                hand_over = build_hand_over_blocks(
+                    text=explanation,
+                    agent_id=admission.agent.id,
+                    agent_name=admission.agent.name,
                 )
                 if lifecycle.status_ts is not None:
                     await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs
@@ -2997,21 +3055,7 @@ class SlackApp:
                 )
 
             # --- Build user message ---
-            proxy_base = self.runtime.settings.mcp.app_root_url
-            proxy_secret = (
-                self.runtime.settings.mcp.jwt_secret.get_secret_value()
-                if self.runtime.settings.mcp.jwt_secret is not None
-                else None
-            )
-            now_i = int(time.time())
-            # None when the proxy is unconfigured — no signing secret to mint URLs with.
-            proxy_ctx = (
-                ProxyUrlContext(
-                    public_url=proxy_base, secret=proxy_secret, team_id=team_id, now=now_i
-                )
-                if proxy_base is not None and proxy_secret is not None
-                else None
-            )
+            proxy_ctx = proxy_context(self.runtime.settings, team_id)
 
             user_text = (
                 content_override if content_override is not None else str(event.get("text") or "")
@@ -3082,28 +3126,14 @@ class SlackApp:
 
             # --- Attachments & vision ---
             files = files or []
-            trigger_images = [f for f in files if is_vision_image(f)]
-            data_files = [f for f in files if not is_vision_image(f)]
-
-            image_blocks, images_skipped = await download_as_image_blocks(
-                trigger_images, token=web_client.token or "", http_client=self.runtime.http_client
+            synthetic_prefix, image_blocks = await attachments_for_turn(
+                files,
+                token=web_client.token or "",
+                http_client=self.runtime.http_client,
+                proxy=proxy_ctx,
             )
-            skipped_ids = {f["id"] for f, _ in images_skipped}
-            inlined = [f for f in trigger_images if f["id"] not in skipped_ids]
-
-            synthetic_prefix = ""
-            if proxy_ctx is not None:
-                synthetic_prefix = "\n".join(
-                    part
-                    for part in (
-                        build_attachment_url_prefix(data_files, proxy_ctx),
-                        build_image_url_prefix(inlined, proxy_ctx),
-                        build_skipped_image_prefix(images_skipped, proxy_ctx),
-                    )
-                    if part
-                )
-                if synthetic_prefix:
-                    user_message = synthetic_prefix + "\n" + user_message
+            if synthetic_prefix:
+                user_message = synthetic_prefix + "\n" + user_message
 
             # --- Run the turn (run_prepared_turn owns the driver
             # call and the one-shot dead-session recovery cycle). lifecycle and
@@ -3263,6 +3293,16 @@ class SlackApp:
                         reseed_user_message=_reseed_user_message,
                         recovery_lifecycle=_recovery_lifecycle,
                         image_blocks=image_blocks or None,
+                        video_attachments=video_attachments(
+                            files,
+                            token=web_client.token or "",
+                            http_client=self.runtime.http_client,
+                        ),
+                        workspace_files=workspace_files(
+                            files,
+                            token=web_client.token or "",
+                            http_client=self.runtime.http_client,
+                        ),
                         render_interval_s=2.0,
                         deadline=turn_deadline_at,
                         confirm_write=self._confirmations.hook(

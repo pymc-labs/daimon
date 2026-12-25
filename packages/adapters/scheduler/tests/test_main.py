@@ -8,9 +8,12 @@ lifecycle (covered by ``tests/integration/test_routines_end_to_end.py``).
 from __future__ import annotations
 
 import asyncio
+import errno
 import functools
 import json
 import os
+import signal
+import ssl
 import types
 import unittest.mock
 import uuid
@@ -18,20 +21,25 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anthropic
+import asyncpg
 import httpx
 import pytest
 import structlog.testing
 from anthropic import AsyncAnthropic, NotFoundError
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.adapters.scheduler import main as scheduler_main
 from daimon.adapters.scheduler.main import (
     _build_fire,  # pyright: ignore[reportPrivateUsage]  # test seam for balance gate + debit binding
     _close_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # vault cleanup retry
+    _reattach_agent_chats,  # pyright: ignore[reportPrivateUsage]  # --once reattach pass
     _refresh_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # MCP token renewal
     _run_loops,  # pyright: ignore[reportPrivateUsage]  # tick and usage-sweep loops
     _settle_promo_credit,  # pyright: ignore[reportPrivateUsage]  # test seam for the promo settlement wrapper
+    _sweep_github_app_tokens,  # pyright: ignore[reportPrivateUsage]  # test seam for the token close step
     _sweep_github_issued_tokens,  # pyright: ignore[reportPrivateUsage]  # test seam for the closed-token prune wrapper
     _sweep_long_jobs,  # pyright: ignore[reportPrivateUsage]  # long-job claim boundary
     _sweep_privacy_deletes,  # pyright: ignore[reportPrivateUsage]  # privacy retry boundary
@@ -41,11 +49,13 @@ from daimon.adapters.scheduler.main import (
     _usage_sweep_once,  # pyright: ignore[reportPrivateUsage]  # --once usage pass
     _validate_mcp_settings,
 )
+from daimon.core import erasure_fanout
 from daimon.core.config import Settings
 from daimon.core.github_app_session import AppSessionAccess, GitHubTokenMintUnavailable
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.mcp_identity import encode_seed
 from daimon.core.pricing import MODEL_PRICING, ModelRates
 from daimon.core.promo_codes import build_promo_code_terms
 from daimon.core.rule_views import RoutineOrigin
@@ -53,13 +63,14 @@ from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores import (
+    erasure_work,
     github_issued_tokens,
     spend_allowances,
     tenant_ledger,
 )
 from daimon.core.stores import promo_codes as promo_store
 from daimon.core.stores.accounts import delete_account
-from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.domain import RoutineRow, ThreadSessionRow
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.scoped_config_write import set_fields
@@ -70,14 +81,18 @@ from daimon.testing.factories import (
     make_account,
     make_channel_budget,
     make_ledger_entry,
+    make_platform_principal,
     make_tenant,
 )
-from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy import event, exc, text
+from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 # Routine fires collect generated files; skip the real 6 s settle wait.
 pytestmark = pytest.mark.usefixtures("instant_routine_file_settle")
+
+# A hang guard for tests that boot the scheduler, including cold provider SDK imports.
+_SCHEDULER_STARTUP_GUARD_S = 30
 
 
 @pytest.fixture
@@ -615,12 +630,13 @@ async def _refresh_mapped(
         {11: {"contents": "none"}},
     ),
 ) -> tuple[unittest.mock.AsyncMock, unittest.mock.AsyncMock, unittest.mock.AsyncMock]:
-    """Run the mapped refresh; ``listed`` is the pre-fence then in-fence mapping read.
-
-    The closing prune read sees the pre-fence listing again.
-    """
-    lister = unittest.mock.AsyncMock(side_effect=[*listed, listed[0]])
+    """Run the mapped refresh; ``listed`` is the pre-fence then in-fence mapping read."""
+    lister = unittest.mock.AsyncMock(side_effect=listed)
     monkeypatch.setattr("daimon.adapters.scheduler.main.list_live_app_sessions", lister)
+    monkeypatch.setattr(
+        "daimon.adapters.scheduler.main.list_live_app_session_ids",
+        unittest.mock.AsyncMock(return_value={item.mapping.ma_session_id for item in listed[0]}),
+    )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.list_live_mcp_app_sessions",
         unittest.mock.AsyncMock(return_value=[]),
@@ -805,9 +821,13 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
     await github_issued_tokens.mark_delivered(db_session, token_id=pending.token_id)
     await github_issued_tokens.mark_revoked(db_session, token_id=pending.token_id)
     await db_session.commit()
+    past_failure = (1, datetime.now(UTC) - timedelta(minutes=1))
+    fresh_refresh_state.update({session_id: past_failure, "gone": past_failure})
     async with db_session_factory() as session:
         [discovered] = await github_issued_tokens.list_live_app_sessions(session)
     assert discovered.agent_id == agent_id and discovered.expires_at is None
+    validate = unittest.mock.Mock(wraps=ThreadSessionRow.model_validate)
+    monkeypatch.setattr(ThreadSessionRow, "model_validate", validate)
     rotate = unittest.mock.AsyncMock()
     monkeypatch.setattr("daimon.adapters.scheduler.main.rotate_live_app_tokens", rotate)
     monkeypatch.setattr(
@@ -825,6 +845,8 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     rotate.assert_not_awaited()
+    validate.assert_not_called()
+    assert fresh_refresh_state == {session_id: past_failure}
     await db_session.execute(
         text(
             "UPDATE thread_sessions SET active_turn_message_id = 'turn-1', "
@@ -837,6 +859,10 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     rotate.assert_awaited_once()
+    # One row in the sweep and one in the fenced re-read. The prune pass
+    # needs only the ID.
+    assert [call.args[0].ma_session_id for call in validate.call_args_list] == [session_id] * 2
+    validate.reset_mock()
     # Idle again, holding one expired and one live token from two installations:
     # the live one still gets its access check, and narrowed access replaces it.
     await db_session.execute(
@@ -846,6 +872,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         ),
         {"sid": session_id},
     )
+    expiry_by_repo = {}
     for installation_id, repo_id, expires_in in ((2, 12, -1), (3, 13, 30)):
         row = await github_issued_tokens.create_pending(
             db_session,
@@ -862,16 +889,20 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
             db_session, token_id=row.token_id, token="live", fernet=fernet
         )
         await github_issued_tokens.mark_delivered(db_session, token_id=row.token_id)
+        expiry_by_repo[repo_id] = datetime.now(UTC) + timedelta(minutes=expires_in)
         await db_session.execute(
             text("UPDATE github_issued_tokens SET expires_at = :at WHERE token_id = :id"),
-            {"at": datetime.now(UTC) + timedelta(minutes=expires_in), "id": row.token_id},
+            {"at": expiry_by_repo[repo_id], "id": row.token_id},
         )
     await db_session.commit()
     async with db_session_factory() as session:
-        [discovered] = await github_issued_tokens.list_live_app_sessions(session)
-    assert discovered.expires_at is not None and discovered.expires_at < datetime.now(UTC)
-    assert discovered.last_expires_at is not None
-    assert discovered.last_expires_at > datetime.now(UTC)
+        [discovered] = await github_issued_tokens.list_live_app_sessions(
+            session, refresh_at=datetime.now(UTC)
+        )
+    assert discovered.expires_at == expiry_by_repo[12]
+    assert discovered.last_expires_at == expiry_by_repo[13]
+    assert discovered.permissions_by_repo == {12: {"contents": "write"}, 13: {"contents": "write"}}
+    validate.reset_mock()
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.effective_repo_state",
         unittest.mock.AsyncMock(return_value=((url,), {12: {"contents": "read"}})),
@@ -880,6 +911,7 @@ async def test_idle_mapped_session_renews_only_for_a_turn_or_a_narrowed_live_tok
         anthropic, db_session_factory, settings=settings, fernet=fernet
     )
     assert rotate.await_count == 2
+    assert [call.args[0].ma_session_id for call in validate.call_args_list] == [session_id] * 4
 
 
 async def test_mapped_refresh_rereads_turn_state_inside_the_fence(
@@ -973,8 +1005,12 @@ async def test_mapped_refresh_reads_the_clock_per_session(
         unittest.mock.AsyncMock(return_value=False),
     )
     rotate = unittest.mock.AsyncMock()
-    lister = unittest.mock.AsyncMock(side_effect=[[first, second], [first], [second], []])
+    lister = unittest.mock.AsyncMock(side_effect=[[first, second], [first], [second]])
     monkeypatch.setattr("daimon.adapters.scheduler.main.list_live_app_sessions", lister)
+    monkeypatch.setattr(
+        "daimon.adapters.scheduler.main.list_live_app_session_ids",
+        unittest.mock.AsyncMock(return_value={"first", "second"}),
+    )
     monkeypatch.setattr(
         "daimon.adapters.scheduler.main.list_live_mcp_app_sessions",
         unittest.mock.AsyncMock(return_value=[]),
@@ -1146,7 +1182,7 @@ async def test_refresh_retires_a_session_ma_reports_gone(
     lister, _, _ = await _refresh_mapped(db_session_factory, monkeypatch, [[item]], rotate=rotate)
     assert rotate.await_count == 1
     assert retrieve.await_count == 1
-    assert lister.await_count == 2, "the pre-fence listing and the prune only"
+    lister.assert_awaited_once()  # The prune uses the ID listing.
     retired_refresh_state.clear()
     await _refresh_mapped(db_session_factory, monkeypatch, [[item], [item]], rotate=rotate)
     assert rotate.await_count == 2
@@ -2146,6 +2182,55 @@ async def test_fire_gates_on_and_attributes_to_the_routine_channel(
     assert partial.keywords["channel_id"] == "chan-9"
 
 
+async def test_fire_refuses_a_record_agent_that_would_answer_on_claude(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name one of Daimon's own agents holds, at a place that answers on Claude: refused in
+    words before its environment is looked up or a turn starts."""
+    tenant = await make_tenant(db_session)
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
+    row = await create_routine(
+        db_session,
+        created_by_user_id="u3",
+        agent_id="agent_z",
+        agent_name="aria",
+        cron_expr="* * * * *",
+        timezone_="UTC",
+        trigger_message="trigger",
+        tenant_id=tenant.id,
+        channel_id="chan-9",
+    )
+    await db_session.commit()
+    run_turn, environment = unittest.mock.AsyncMock(), unittest.mock.AsyncMock()
+    fire = await _build_fire(
+        client=AsyncAnthropic(api_key="sk-test", base_url="http://localhost:99999"),
+        sm=db_session_factory,
+        settings=_make_test_settings(monkeypatch),
+        deployment_default=DeploymentDefault(),
+        resolver_cache=new_resolver_cache(),
+    )
+    with (
+        unittest.mock.patch("daimon.adapters.scheduler.main.run_turn", run_turn),
+        unittest.mock.patch(
+            "daimon.adapters.scheduler.main.resolve_agent",
+            unittest.mock.AsyncMock(return_value="sh_agent_aria"),
+        ),
+        unittest.mock.patch("daimon.adapters.scheduler.main.resolve_environment", environment),
+    ):
+        await fire(row)
+
+    async with db_session_factory() as s:
+        fetched = await get_routine(s, row.id, tenant_id=tenant.id)
+    assert fetched is not None and fetched.last_error == (
+        "aria is one of Daimon's own agents, which Claude can't run. Switch it to another"
+        " provider, or clear the Claude pin where it runs."
+    )
+    run_turn.assert_not_called()
+    environment.assert_not_called()
+
+
 async def test_fire_stamps_a_sealed_destinations_seal_on_the_routine_session(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -2694,6 +2779,7 @@ async def test_fire_closure_threads_public_url_from_settings(
         session_factory: object,
         defaults_root: object,
         *,
+        door_names: frozenset[str],
         tenant_id: uuid.UUID,
         public_url: str | None = None,
     ) -> object:
@@ -2930,6 +3016,70 @@ async def test_github_token_prune_deletes_closed_rows_and_keeps_live_ones(
             (await session.execute(text("SELECT token_id FROM github_issued_tokens"))).scalars()
         )
     assert remaining == {young_revoked, old_delivered}
+
+
+async def test_github_token_sweep_closes_expired_rows_without_calling_github(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    token_prune_state: dict[str, datetime],
+) -> None:
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    ids: dict[str, uuid.UUID] = {}
+    for name, status, expired_ago in (
+        ("old", "delivered", timedelta(days=8)),
+        ("expired", "delivered", timedelta(hours=2)),
+        ("expired_stored", "stored", timedelta(hours=2)),
+        ("just_expired", "delivered", timedelta(minutes=30)),
+        ("live", "delivered", timedelta(minutes=-30)),
+    ):
+        ids[name] = uuid.uuid4()
+        await db_session.execute(
+            text("""
+            INSERT INTO github_issued_tokens
+                (token_id, tenant_id, agent_id, session_id, installation_id, repo_ids,
+                 permissions, grant_versions, expires_at, status)
+            VALUES (:token_id, :tenant, gen_random_uuid(), 'sesn_expiry', 77, ARRAY[1]::bigint[],
+                    '{}'::jsonb, '{}'::jsonb, :expires_at, :status)
+            """),
+            {
+                "token_id": ids[name],
+                "tenant": tenant.id,
+                "expires_at": now - expired_ago,
+                "status": status,
+            },
+        )
+    await db_session.commit()
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+
+    with (
+        unittest.mock.patch(
+            "daimon.adapters.scheduler.main.revoke_token",
+            side_effect=AssertionError("called GitHub"),
+        ),
+        unittest.mock.patch("daimon.adapters.scheduler.main.select_stale_tokens", return_value=[]),
+    ):
+        await _sweep_github_app_tokens(db_session_factory, fernet=fernet)
+
+    async def statuses() -> dict[uuid.UUID, str]:
+        async with db_session_factory() as session:
+            rows = await session.execute(text("SELECT token_id, status FROM github_issued_tokens"))
+            return {row.token_id: row.status for row in rows}
+
+    assert await statuses() == {
+        ids["old"]: "revoked",
+        ids["expired"]: "revoked",
+        ids["expired_stored"]: "revoked",
+        ids["just_expired"]: "delivered",
+        ids["live"]: "delivered",
+    }
+    async with db_session_factory() as session:
+        audited = await session.scalar(text("SELECT count(*) FROM security_audit_events"))
+    assert audited == 0, "closing an expired token writes no audit row"
+
+    await _sweep_github_issued_tokens(db_session_factory)
+    assert ids["old"] not in await statuses(), "a closed row goes 7 days after its expiry"
+    assert ids["expired"] in await statuses()
 
 
 async def test_sweep_retired_turn_card_intents_swallows_sqlalchemy_error(
@@ -3313,6 +3463,7 @@ async def _fire_with_fake_turn(
     final: str = "Weekly summary: all green.",
     reports_problem: bool = False,
     agent_post_tool: str = "send_message",
+    turn_refusal: Exception | None = None,
 ) -> tuple[RoutineRow, dict[str, object]]:
     from daimon.core.stores.direct_messages import set_dm_enabled
     from daimon.core.turn.state import ToolUseBlock, TurnState
@@ -3349,6 +3500,8 @@ async def _fire_with_fake_turn(
 
     async def fake_run_turn(**kwargs: object) -> object:
         seen.update(kwargs)
+        if turn_refusal is not None:
+            raise turn_refusal
         blocks: list[ToolUseBlock] = []
         if agent_posts_to is not None:
             blocks.append(
@@ -3421,6 +3574,30 @@ async def _fire_with_fake_turn(
         after = await get_routine(s, row.id, tenant_id=tenant.id)
     assert after is not None
     return after, seen
+
+
+async def test_claude_channel_routine_records_membership_refusal_without_alerting(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+    from structlog.testing import capture_logs
+
+    rest = _SentDms()
+    with capture_logs() as logs:
+        after, seen = await _fire_with_fake_turn(
+            db_session,
+            db_session_factory,
+            monkeypatch,
+            destination=("channel", "234"),
+            agent_posts_to=None,
+            send_dm=rest,
+            turn_refusal=AdmissionDenied(reason="membership_unavailable"),
+        )
+    assert seen and after.last_error is not None and "Try again in a minute." in after.last_error
+    assert after.enabled and after.delivery_status is None and not rest.sent
+    assert not any(log["event"] == "routine.fire_failed" for log in logs)
 
 
 async def test_fire_without_destination_is_unchanged(
@@ -3876,6 +4053,88 @@ async def test_once_usage_pass_honours_the_switch(enabled: bool, expected: int) 
     assert calls == expected, f"usage pass ran {calls} times with enabled={enabled}"
 
 
+async def test_once_reattach_pass_waits_for_the_turns_it_resumes() -> None:
+    """`--once` exits only after the agent chat turns it went on with end."""
+    calls: list[str] = []
+
+    class Chats:
+        async def reattach_stale(self) -> int:
+            calls.append("reattach")
+            return 1
+
+        async def wait(self) -> None:
+            calls.append("wait")
+
+    await _reattach_agent_chats(cast(Any, Chats()), wait=True)
+    assert calls == ["reattach", "wait"]
+
+
+@pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("erasure_complete", [True, False])
+async def test_once_runs_every_sweep_before_it_waits_for_resumed_chat_turns(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, erasure_complete: bool
+) -> None:
+    """The providers start before the resumed turns, and billing sweeps do not wait for them."""
+    from daimon.adapters.scheduler import main as scheduler
+    from daimon.core.turn.deps import TurnDeps
+
+    settings = _make_test_settings(monkeypatch)
+    settings.observability.health_interval_s = 0
+    monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
+    monkeypatch.setattr(scheduler, "configure_logging", lambda _level: None)
+    monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
+    monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
+    calls: list[str] = []
+
+    def providers(_self: object) -> None:
+        calls.append("providers")
+
+    async def reattach(_chats: object, *, wait: bool = False) -> None:
+        calls.append("reattach+wait" if wait else "reattach")
+
+    async def pending_usage(*_args: object, **_kwargs: object) -> None:
+        calls.append("pending_usage")
+
+    async def headless_usage(*_args: object, **_kwargs: object) -> None:
+        calls.append("headless_usage")
+
+    async def workflow(*_args: object) -> None:
+        calls.append("workflows")
+
+    async def receiver(*_args: object, **_kwargs: object) -> bool:
+        calls.append("receiver")
+        return erasure_complete
+
+    monkeypatch.setattr(TurnDeps, "start_context_providers", providers)
+    monkeypatch.setattr(scheduler, "_reattach_agent_chats", reattach)
+    monkeypatch.setattr(scheduler, "_drain_pending_usage", pending_usage)
+    monkeypatch.setattr(scheduler, "_sweep_headless_usage", headless_usage)
+    monkeypatch.setattr(scheduler, "_workflows_once", workflow)
+    monkeypatch.setattr(scheduler, "sweep_erasure", receiver)
+
+    async def client_for(_settings: Settings) -> AsyncAnthropic:
+        return AsyncAnthropic(
+            api_key="test-key",
+            max_retries=0,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _request: httpx.Response(200, json={"data": [], "has_more": False})
+                )
+            ),
+        )
+
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S):
+        exit_code = await scheduler.run(
+            ["--once"], _anthropic_factory=client_for, _engine_override=db_committing_engine
+        )
+
+    assert calls[0] == "providers", "the providers start before any resumed turn"
+    assert calls[-3:] == ["workflows", "receiver", "reattach+wait"]
+    assert {"pending_usage", "headless_usage"} <= set(calls[:-3])
+    assert exit_code == (0 if erasure_complete else 1)
+
+
 async def test_only_a_routine_answering_its_owner_alone_reads_their_personal_memory(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -4043,7 +4302,7 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
 ) -> None:
     from daimon.adapters.scheduler.main import _sweep_mcp_tokens
     from daimon.core.mcp_auth import mint_chat_mcp_token
-    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 
     account = await make_account(db_session)
     old = datetime.now(UTC) - timedelta(days=2)
@@ -4061,11 +4320,42 @@ async def test_mcp_token_sweep_prunes_only_past_the_retention_grace(
         secret=b"a" * 32,
         now=datetime.now(UTC) - timedelta(hours=2),
     )
+    _, scoped_jti, _ = await mint_chat_mcp_token(
+        db_session,
+        account_id=account.id,
+        agent_id=uuid.uuid4(),
+        secret=b"a" * 32,
+        now=old,
+        chat_session_id=str(uuid.uuid4()),
+        receiver_name="reports",
+    )
+    receiver_old, receiver_recent, receiver_live, user_label = (uuid.uuid4() for _ in range(4))
+    now = datetime.now(UTC)
+    for jti, expiry, label in (
+        (receiver_old, old, f"vault-door:{receiver_old}"),
+        (receiver_recent, now - timedelta(minutes=15), f"vault-door:{receiver_recent}"),
+        (receiver_live, now + timedelta(minutes=15), f"vault-door:{receiver_live}"),
+        (user_label, old, "vault-door:example"),
+    ):
+        await create_mcp_token_row(
+            db_session,
+            jti=jti,
+            account_id=account.id,
+            tenant_id=account.tenant_id,
+            agent_id=str(uuid.uuid4()),
+            label=label,
+            expires_at=expiry,
+            created_at=expiry - timedelta(hours=1),
+        )
     await db_session.commit()
     await _sweep_mcp_tokens(db_session_factory)
     async with db_session_factory() as session:
         assert await get_mcp_token(session, jti=expired_jti) is None
         assert await get_mcp_token(session, jti=recent_jti) is not None
+        assert await get_mcp_token(session, jti=receiver_old) is None
+        assert await get_mcp_token(session, jti=scoped_jti) is None
+        for surviving in (receiver_recent, receiver_live, user_label):
+            assert await get_mcp_token(session, jti=surviving) is not None
 
 
 @pytest.mark.parametrize("allowed", [True, False])
@@ -4499,14 +4789,16 @@ async def test_fire_has_no_sandbox_file_outputs_from_real_headless_turn(
 
 
 @pytest.mark.parametrize("at_destination", [False, True], ids=["origin", "destination"])
-async def test_selfhosted_routine_refuses_before_any_anthropic_access(
+async def test_selfhosted_routine_runs_as_a_provider_turn_without_anthropic(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     at_destination: bool,
 ) -> None:
+    """The destination's backend decides, as for OpenAI or Gemini (`admit_place`)."""
     from typing import cast
 
+    from daimon.core.anthropic_guard import without_anthropic
     from daimon.core.channel_backend import channel_ref, set_channel_backend
     from mux.contracts.config import BackendConfig
 
@@ -4535,30 +4827,72 @@ async def test_selfhosted_routine_refuses_before_any_anthropic_access(
         destination_id="dest",
     )
     await db_session.commit()
+    ran = await _fake_provider_routine(monkeypatch, db_session, tenant.id, "sh_agent_test")
     fire = await _build_fire(
         client=cast(AsyncAnthropic, NoAnthropic()),
         sm=db_session_factory,
         settings=_make_test_settings(monkeypatch),
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
+        dm_turn_deps=cast("Any", SimpleNamespace()),
     )
-    await fire(row)
+    with without_anthropic():
+        await fire(row)
     after = await get_routine(db_session, row.id, tenant_id=tenant.id)
     assert after is not None
-    assert after.last_error == "selfhosted_routines_unsupported"
+    assert after.last_error is None and ran == ["test"], "the fire runs on the harness"
+
+
+async def _fake_provider_routine(
+    monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession, tenant_id: uuid.UUID, agent_id: str
+) -> list[str]:
+    """A funded tenant whose provider routine admission and turn are faked; returns the
+    routines it admitted."""
+    from daimon.core.provider_routine import ProviderRoutineRun
+    from daimon.core.turn.state import TurnState
+
+    await tenant_ledger.insert_entry(
+        db_session,
+        tenant_id=tenant_id,
+        delta_usd=Decimal("10.00"),
+        reason="trial_credit",
+        idempotency_key=f"trial:{tenant_id}",
+    )
+    await db_session.commit()
+    admitted: list[str] = []
+
+    async def fake_admit(deps: object, routine: RoutineRow, **kwargs: object) -> object:
+        admitted.append(routine.agent_name)
+        return SimpleNamespace(agent=SimpleNamespace(id=agent_id, name="test", metadata={}))
+
+    async def fake_run(deps: object, admission: object, **kwargs: object) -> ProviderRoutineRun:
+        return ProviderRoutineRun("Weekly summary: all green.", TurnState(content=[]))
+
+    monkeypatch.setattr("daimon.adapters.scheduler.main.admit_provider_routine", fake_admit)
+    monkeypatch.setattr("daimon.adapters.scheduler.main.run_provider_routine", fake_run)
+    return admitted
+
+
+_NATIVE = {
+    "gemini": ("gemini.inline_reuse", "gemini-3.8-flash"),
+    "selfhosted": ("selfhosted.loop", "gpt-6-luna"),
+}
 
 
 @pytest.mark.parametrize("quiet", [False, True])
 @pytest.mark.parametrize("pinned", ["channel", "agent"])
+@pytest.mark.parametrize("backend", ["gemini", "selfhosted"])
 async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    backend: Literal["gemini", "selfhosted"],
     pinned: str,
     quiet: bool,
 ) -> None:
-    """A routine whose channel or agent is on Gemini runs as an unattended provider turn,
-    with no Anthropic access, and its reply is delivered (or kept quiet) as on Claude."""
+    """A routine whose channel or agent is on Gemini or a self-hosted harness runs as an
+    unattended provider turn, with no Anthropic access, and its reply is delivered (or kept
+    quiet) as on Claude."""
     from typing import cast
 
     from daimon.core.anthropic_guard import without_anthropic
@@ -4579,13 +4913,12 @@ async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
         reason="trial_credit",
         idempotency_key=f"trial:{tenant.id}",
     )
+    profile, model = _NATIVE[backend]
     if pinned == "channel":
         await set_channel_backend(
             db_session,
             channel_ref(tenant.id, tenant.platform, "4200"),
-            BackendConfig(
-                backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"
-            ),
+            BackendConfig(backend=backend, profile=profile, model=model),
         )
     else:
         await record_born_backend(
@@ -4593,8 +4926,8 @@ async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
             tenant_id=tenant.id,
             record_id="agt_native",
             agent_name="test",
-            provider="gemini",
-            model="gemini-3.8-flash",
+            provider=backend,
+            model=model,
         )
     row = await create_routine(
         db_session,
@@ -4719,24 +5052,24 @@ async def test_thread_routine_checks_parent_and_retained_backend_before_anthropi
         destination_id=destination,
     )
     await db_session.commit()
+    ran = await _fake_provider_routine(monkeypatch, db_session, tenant.id, "agt_saved")
     fire = await _build_fire(
         client=cast(AsyncAnthropic, NoAnthropic()),
         sm=db_session_factory,
         settings=_make_test_settings(monkeypatch),
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
+        dm_turn_deps=cast("Any", SimpleNamespace()),
     )
     with without_anthropic():
         await fire(row)
     after = await get_routine(db_session, row.id, tenant_id=tenant.id)
     assert after is not None
-    expected = (
-        "routine_destination_parent_unknown"
-        if platform == "discord" and backend_case == "legacy"
-        else "selfhosted_routines_unsupported"
-    )
-    assert after.last_error == expected
-    assert after.last_result_tail is None
+    if platform == "discord" and backend_case == "legacy":
+        assert after.last_error == "routine_destination_parent_unknown"
+        assert after.last_result_tail is None and ran == []
+    else:
+        assert after.last_error is None and ran == ["test"], "it runs on the harness"
 
 
 async def _role_gated_fire(
@@ -4746,7 +5079,7 @@ async def _role_gated_fire(
     fetch: Callable[..., Awaitable[object]] | None,
     *,
     send_dm: _SentDms | None = None,
-    gated_name: str = "daimon",
+    gated_name: str | None = "daimon",
     ran_agent_name: str = "daimon",
     fires: int = 1,
 ) -> tuple[RoutineRow, dict[str, object]]:
@@ -4759,7 +5092,11 @@ async def _role_gated_fire(
         monkeypatch,
         destination=None,
         agent_posts_to=None,
-        policy=TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))}),
+        policy=(
+            TenantAccessPolicy(agent_rules={gated_name: AgentRule(invoker_role_ids=("123",))})
+            if gated_name is not None
+            else TenantAccessPolicy(invoker_role_ids=("123",))
+        ),
         membership_resolver=CachedMembershipResolver(fetch) if fetch is not None else None,  # type: ignore[arg-type]
         send_dm=send_dm,
         ran_agent_name=ran_agent_name,
@@ -4997,15 +5334,19 @@ async def test_routine_refuses_a_non_member_without_pausing(
     assert not rest.sent
 
 
-async def test_routine_role_gated_agent_retries_when_membership_is_unreadable(
+@pytest.mark.parametrize("gated_name", ["daimon", None], ids=["agent-role", "workspace-role"])
+async def test_routine_role_gate_retries_when_membership_is_unreadable(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    gated_name: str | None,
 ) -> None:
     async def fetch(*_args: object) -> object:
         raise RuntimeError("discord down")
 
-    after, seen = await _role_gated_fire(db_session, db_session_factory, monkeypatch, fetch)
+    after, seen = await _role_gated_fire(
+        db_session, db_session_factory, monkeypatch, fetch, gated_name=gated_name
+    )
     assert not seen
     assert after.last_error == "membership_unavailable"
 
@@ -5127,3 +5468,1318 @@ async def test_a_routine_aimed_at_a_channel_the_bot_cannot_reach_waits_quietly(
     assert (not seen) is wait, "with the setting on the turn never starts"
     assert (after.last_error == "bot_access_unavailable") is wait
     assert after.enabled is True and not rest.sent
+
+
+@pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("once", [True, False], ids=["once", "continuous"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "available",
+        "first-busy",
+        "candidate-refused",
+        "discovery-refused",
+        "discovery-refused-twice",
+    ],
+)
+async def test_pending_expires_without_waiter(
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    once: bool,
+    failure: str,
+) -> None:
+    from daimon.adapters.scheduler import main as scheduler
+    from daimon.core.session_fence_retry import FenceUnavailable
+    from daimon.core.stores import access_policy, write_proofs
+
+    settings = _make_test_settings(monkeypatch)
+    settings.observability.health_interval_s = 0
+    monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
+
+    def configure_logging(_level: str) -> None:
+        pass
+
+    monkeypatch.setattr(scheduler, "configure_logging", configure_logging)
+    monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
+    monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+    now = datetime(2026, 1, 15, 0, 1, tzinfo=UTC)
+    engine = db_committing_engine
+    sm = async_sessionmaker(engine, expire_on_commit=False)
+
+    reject_checkout = None
+    refusals = 0
+    discovery_skips = {"discovery-refused": 1, "discovery-refused-twice": 2}.get(failure, 0)
+    expected_refusals = 1 if failure == "candidate-refused" else discovery_skips
+
+    def checkout(_connection: object, _record: object, _proxy: object) -> None:
+        nonlocal refusals
+        if asyncio.current_task() is reject_checkout and refusals < expected_refusals:
+            refusals += 1
+            raise ConnectionRefusedError("sample database connection refused")
+
+    async def clock(session: AsyncSession) -> datetime:
+        nonlocal reject_checkout
+        if discovery_skips:
+            reject_checkout = asyncio.current_task()
+        if failure == "candidate-refused":
+            # Discovery already owns a connection when the next checkout is refused.
+            await session.connection()
+            reject_checkout = asyncio.current_task()
+        return now
+
+    monkeypatch.setattr(scheduler, "database_clock", clock)
+
+    async with sm.begin() as session:
+        principal = await make_platform_principal(
+            session, platform="discord", external_id="requester"
+        )
+        execution = {
+            "origin_id": str(uuid.uuid4()),
+            "mapping_id": str(uuid.uuid4()),
+            "token_id": str(uuid.uuid4()),
+            "recovery_deadline": "2026-01-15T00:05:00Z",
+            "attempt_digest": "A" * 43,
+        }
+        evidence = json.dumps(
+            {
+                "source": {
+                    "guild_id": "workspace",
+                    "parent_channel_id": "room",
+                    "thread_id": "thread",
+                    "message_id": "source",
+                    "provider_session_id": "session",
+                    "principal_id": str(principal.id),
+                },
+                "execution": execution,
+                "attachment": {
+                    "upstream_url": "https://receiver.example/tools",
+                    "relay_url": "https://service.example/tools",
+                    "registration_digest": "A" * 43,
+                },
+                "authority": {"destination_key": "indistinguishable", "authority_digest": "A" * 43},
+                "declaration": {"kind": "write", "cannot_undo": False},
+            }
+        )
+        await session.execute(
+            text("""
+            INSERT INTO write_proofs
+                (id, tenant_id, account_id, platform_user_id, agent_id, run_id, decision_id, server,
+                 tool, arguments, evidence, card, status, created_at, expires_at, answered_at, claimed_at)
+            SELECT gen_random_uuid(), :tenant, :account, :requester, gen_random_uuid(), runs.id,
+                   sample.decision, 'sample', sample.tool, '{}', CAST(:evidence AS jsonb),
+                   jsonb_build_object('posted', sample.posted, 'message_ids', sample.messages),
+                   sample.status, timestamp with time zone '2026-01-15 00:00:00+00',
+                   CAST(sample.expires AS timestamptz), CAST(sample.answered AS timestamptz),
+                   CAST(sample.claimed AS timestamptz)
+            FROM (VALUES
+                ('expired', 'other', false, ARRAY[]::text[], 'pending',
+                 '2026-01-15 00:00:59+00', NULL, NULL),
+                ('peer', 'change', true, ARRAY['peer'], 'approved',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:02+00', NULL),
+                ('abandoned', 'change', true, ARRAY['first'], 'claimed',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:01+00', '2026-01-15 00:00:30+00'),
+                ('live', 'live', true, ARRAY['latest'], 'claimed',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:01+00', '2026-01-15 00:00:31+00')
+            ) AS sample(decision, tool, posted, messages, status, expires, answered, claimed)
+            CROSS JOIN (SELECT gen_random_uuid() AS id) AS runs
+        """),
+            {
+                "tenant": principal.tenant_id,
+                "account": principal.account_id,
+                "requester": principal.external_id,
+                "evidence": evidence,
+            },
+        )
+
+    async with sm.begin() as session:
+        first = await make_platform_principal(session, platform="discord", external_id="first")
+        await session.execute(
+            text("""
+            INSERT INTO write_proofs
+                (id, tenant_id, account_id, platform_user_id, agent_id, run_id, decision_id, server,
+                 tool, arguments, evidence, card, status, created_at, expires_at)
+            SELECT '00000000-0000-0000-0000-000000000001', :tenant, :account, :requester,
+                   agent_id, gen_random_uuid(), 'first-busy', server, tool, arguments,
+                   jsonb_set(evidence, '{source,principal_id}', to_jsonb(CAST(:principal AS text))),
+                   card, status, created_at, expires_at
+            FROM write_proofs WHERE tenant_id = :other AND decision_id = 'expired'
+            """),
+            {
+                "tenant": first.tenant_id,
+                "account": first.account_id,
+                "requester": first.external_id,
+                "principal": str(first.id),
+                "other": principal.tenant_id,
+            },
+        )
+
+    transport_calls: list[httpx.Request] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        # The once-only mode also runs unrelated vault housekeeping when it is due.
+        if request.method == "GET" and request.url.path == "/v1/vaults":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        transport_calls.append(request)
+        return httpx.Response(500)
+
+    async def client_for(_settings: Settings) -> AsyncAnthropic:
+        return AsyncAnthropic(
+            api_key="test-key",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
+        )
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", lambda *_args: None)
+    passes = 2 if failure in {"candidate-refused", "discovery-refused-twice"} else 1
+
+    async def run_housekeeping(
+        *, housekeeping: Callable[[], Awaitable[None]], stop_event: asyncio.Event, **_loops: object
+    ) -> None:
+        for _ in range(passes):
+            await housekeeping()
+        stop_event.set()
+
+    async def lock_policy_without_retry(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+        try:
+            await access_policy.lock_policy_writes_shared(session, tenant_id=tenant_id)
+        except FenceUnavailable as error:
+            # Exhaust the retry budget after PostgreSQL refuses the try-lock.
+            assert error.reason == "advisory", "the held policy lock must cause the refusal"
+            raise FenceUnavailable(asyncio.get_running_loop().time(), error.reason) from error
+
+    monkeypatch.setattr(scheduler, "_run_loops", run_housekeeping)
+    event.listen(engine.sync_engine, "checkout", checkout)
+    try:
+        async with asyncio.timeout(30), sm.begin() as holder:
+            if failure == "first-busy":
+                await access_policy.lock_policy_writes_exclusive(holder, tenant_id=first.tenant_id)
+                monkeypatch.setattr(
+                    write_proofs, "lock_policy_writes_shared", lock_policy_without_retry
+                )
+            with structlog.testing.capture_logs() as logs:
+                rc = await scheduler.run(
+                    ["--once"] if once else [],
+                    _anthropic_factory=client_for,
+                    _engine_override=engine,
+                )
+    finally:
+        event.remove(engine.sync_engine, "checkout", checkout)
+    assert refusals == expected_refusals
+    assert transport_calls == []
+    async with sm() as session:
+        rows = (
+            await session.execute(
+                text("""
+            SELECT decision_id, status, finished_at, unconfirmed_at, receipt
+            FROM write_proofs
+            ORDER BY decision_id
+        """)
+            )
+        ).all()
+    if once and failure == "discovery-refused-twice":
+        assert rows == [
+            ("abandoned", "claimed", None, None, None),
+            ("expired", "pending", None, None, None),
+            ("first-busy", "pending", None, None, None),
+            ("live", "claimed", None, None, None),
+            ("peer", "approved", None, None, None),
+        ]
+    else:
+        assert rows == [
+            ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
+            ("expired", "expired", now, None, None),
+            ("first-busy", "pending", None, None, None)
+            if failure == "first-busy" or (once and failure == "candidate-refused")
+            else ("first-busy", "expired", now, None, None),
+            ("live", "claimed", None, None, None),
+            ("peer", "retired", now, None, None),
+        ]
+    assert rc == (1 if once and failure != "available" else 0)
+    reports = [
+        entry.get("skipped")
+        for entry in logs
+        if entry.get("event") == "scheduler.write_proof_sweep_incomplete"
+    ]
+    assert reports == ([] if failure == "available" else [discovery_skips or 1])
+    skipped_tenants = [
+        entry.get("tenant_id")
+        for entry in logs
+        if entry.get("event") == "write_proofs.sweep_candidate_skipped"
+    ]
+    assert skipped_tenants == (
+        [str(first.tenant_id)] if failure in {"first-busy", "candidate-refused"} else []
+    )
+    assert (
+        sum(entry.get("event") == "write_proofs.sweep_discovery_skipped" for entry in logs)
+        == discovery_skips
+    )
+
+
+_RECEIVER_PREVIEW = b'{"v":1,"op":"preview","erased":false,"counts":{}}'
+_RECEIVER_REQUEST = "3732b570-4f02-562a-86b0-cf1b31cef65b"
+_RECEIVER_BODY = (
+    b'{"op":"preview","person":{"account_id":"00000000-0000-0000-0000-000000000001",'
+    b'"chat_users":[],"emails":[],"github_ids":[]},'
+    b'"request_id":"3732b570-4f02-562a-86b0-cf1b31cef65b","v":1}'
+)
+_MISSING_JWT = (
+    "DAIMON_MCP__JWT_SECRET is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account using this secret."
+)
+_MISSING_URL = (
+    "DAIMON_MCP__PUBLIC_URL is required for the scheduler — "
+    "routine fires bind the daimon-mcp vault per-account"
+)
+_LIMITED_MESSAGE = (
+    "Routine dispatch is unavailable because its MCP configuration "
+    "is incomplete. Receiver erasure cleanup is still running."
+)
+_SECRET_DB_ERROR = "synthetic-private-input"
+_DISCOVERY_WARNING = {
+    "event": "scheduler.erasure_discovery_failed",
+    "reason": "store_failed",
+    "log_level": "warning",
+}
+
+
+def _combined_refusal():
+    return OSError(
+        "Multiple exceptions: "
+        f"[Errno {errno.ECONNREFUSED}] Connect call failed ('::1', 5432, 0, 0), "
+        f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432)"
+    )
+
+
+def _refusal():
+    return ConnectionRefusedError(_SECRET_DB_ERROR)
+
+
+def _programming_error():
+    return ProgrammingError("SELECT ...", None, Exception(_SECRET_DB_ERROR))
+
+
+def _mixed_refusal():
+    return OSError(
+        "Multiple exceptions: "
+        f"[Errno {errno.ECONNREFUSED}] Connect call failed ('192.0.2.1', 5432), "
+        f"[Errno {errno.EACCES}] Permission denied"
+    )
+
+
+_STORE_FAILURES = [
+    pytest.param(
+        _refusal,
+        {"error_type": "ConnectionRefusedError"},
+        id="refusal",
+    ),
+    pytest.param(
+        _combined_refusal,
+        {"error_type": "OSError"},
+        id="combined-refusal",
+    ),
+    pytest.param(
+        _programming_error,
+        {"error_type": "ProgrammingError"},
+        id="programming",
+    ),
+    pytest.param(
+        lambda: PermissionError(errno.EACCES, _SECRET_DB_ERROR, "/private/ca.pem"),
+        {"error_type": "PermissionError", "errno": errno.EACCES},
+        id="permission",
+    ),
+    pytest.param(
+        lambda: FileNotFoundError(errno.ENOENT, _SECRET_DB_ERROR, "/private/ca.pem"),
+        {"error_type": "FileNotFoundError", "errno": errno.ENOENT},
+        id="missing-file",
+    ),
+    pytest.param(
+        lambda: OSError(_SECRET_DB_ERROR),
+        {"error_type": "OSError"},
+        id="unclassified",
+    ),
+    pytest.param(
+        _mixed_refusal,
+        {"error_type": "OSError"},
+        id="mixed-refusal",
+    ),
+    pytest.param(
+        lambda: ssl.SSLCertVerificationError(_SECRET_DB_ERROR),
+        {"error_type": "SSLCertVerificationError"},
+        id="certificate",
+    ),
+    pytest.param(
+        lambda: asyncpg.InterfaceError(_SECRET_DB_ERROR),
+        {"error_type": "InterfaceError"},
+        id="interface",
+    ),
+    pytest.param(
+        lambda: asyncpg.TargetServerAttributeNotMatched(_SECRET_DB_ERROR),
+        {"error_type": "TargetServerAttributeNotMatched"},
+        id="no-primary",
+    ),
+    pytest.param(
+        lambda: asyncpg.InsufficientPrivilegeError(_SECRET_DB_ERROR),
+        {"error_type": "InsufficientPrivilegeError", "sqlstate": "42501"},
+        id="database-code",
+    ),
+    pytest.param(
+        lambda: ExceptionGroup(
+            _SECRET_DB_ERROR,
+            [PermissionError(errno.EACCES, _SECRET_DB_ERROR), TimeoutError()],
+        ),
+        {
+            "error_type": "ExceptionGroup",
+            "members": [
+                {"error_type": "PermissionError", "errno": errno.EACCES},
+                {"error_type": "TimeoutError"},
+            ],
+        },
+        id="database-group",
+    ),
+]
+
+
+def _assert_store_redaction(logs):
+    assert _SECRET_DB_ERROR not in repr(logs)
+    assert "192.0.2.1" not in repr(logs)
+    assert "Multiple exceptions:" not in repr(logs)
+    assert "/private/ca.pem" not in repr(logs)
+
+
+def _assert_discovery_warning(logs, expected):
+    assert [
+        entry
+        for entry in logs
+        if entry["event"] in (_DISCOVERY_WARNING["event"], "scheduler.step.failed")
+    ] == [{**_DISCOVERY_WARNING, **expected}]
+    _assert_store_redaction(logs)
+
+
+@pytest.fixture
+def receiver_startup(db_clean, db_nullpool_engine, monkeypatch):
+    def configure(*, missing=None, enrolled=True, signing=True, usage=False, interval=0):
+        _isolate_settings_env(monkeypatch)
+        monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY")
+        settings = Settings(
+            _env_file=None,
+            mcp={
+                "jwt_secret": None if missing in ("jwt", "both") else "a" * 32,
+                "public_url": None
+                if missing in ("url", "both")
+                else "https://management.example/mcp",
+            },
+            mcp_identity={
+                "signing_key": encode_seed(Ed25519PrivateKey.generate()) if signing else None,
+                "servers": [
+                    {
+                        "name": "records",
+                        "url": "https://records.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "records",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": [], "erasure": True},
+                    }
+                ]
+                if enrolled
+                else [],
+            },
+            observability={"health_interval_s": 0},
+        )
+        key = uuid.uuid4().int >> 65
+        monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(key))
+        monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+        monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", str(interval))
+        monkeypatch.setenv("DAIMON_SCHEDULER__USAGE_SWEEP_ENABLED", str(usage))
+        monkeypatch.setattr(scheduler_main, "load_settings", lambda: settings)
+        monkeypatch.setattr(scheduler_main, "configure_logging", lambda _level: None)
+        monkeypatch.setattr(scheduler_main, "init_sentry", lambda **_kwargs: None)
+
+        handlers = {}
+        event_loop = asyncio.get_running_loop()
+        monkeypatch.setattr(event_loop, "add_signal_handler", handlers.__setitem__)
+        monkeypatch.setattr(
+            event_loop, "remove_signal_handler", lambda sig: handlers.pop(sig, None)
+        )
+        monkeypatch.setattr(scheduler_main, "mark_shutting_down", lambda: None)
+
+        async def run(*argv, engine=db_nullpool_engine, client=None):
+            async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S):
+                return await scheduler_main.run(
+                    list(argv),
+                    _anthropic_factory=client or _receiver_test_provider,
+                    _engine_override=engine,
+                )
+
+        return SimpleNamespace(
+            run=run,
+            settings=settings,
+            key=key,
+            handlers=handlers,
+            engine=db_nullpool_engine,
+            sessions=async_sessionmaker(db_nullpool_engine, expire_on_commit=False),
+        )
+
+    return configure
+
+
+async def test_once_uses_the_advisory_engine_for_push_resync(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    app_engine = startup.engine
+    lock_engine = app_engine.execution_options()
+
+    def engine_for_role(_url, *, role, **_kwargs):
+        return {"app": app_engine, "advisory_lock": lock_engine}[role]
+
+    async def resync(*, engine, **_kwargs):
+        assert engine is lock_engine
+
+    drain = unittest.mock.AsyncMock(side_effect=resync)
+    monkeypatch.setattr(scheduler_main, "build_engine", engine_for_role)
+    monkeypatch.setattr(scheduler_main, "_drain_github_push_resync", drain)
+    assert await startup.run("--once", engine=None) == 0
+    drain.assert_awaited_once()
+
+
+async def _receiver_test_provider(settings: Settings) -> AsyncAnthropic:
+    return AsyncAnthropic(
+        api_key=settings.anthropic.resolved_api_key(),
+        max_retries=0,
+        http_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, json={"data": [], "has_more": False})
+            )
+        ),
+    )
+
+
+async def _receiver_work(startup, account=1, *, live=False, acknowledged=False):
+    account_id = uuid.UUID(int=account)
+    async with startup.sessions.begin() as session:
+        await make_account(session, id=account_id)
+        work = await erasure_work.ensure_work(
+            session,
+            account_id=account_id,
+            workspace="discord:1",
+            server="records",
+            issuer="daimon",
+            origin="https://records.example:443",
+        )
+        if not live:
+            await delete_account(session, account_id=account_id)
+        if acknowledged:
+            assert (
+                await erasure_work.acknowledge(session, work=work, local_user="example-operator")
+                == "recorded"
+            )
+    return work
+
+
+async def _receiver_state(startup, work):
+    async with startup.sessions() as session:
+        return await erasure_work.get_pending(session, request_id=work.request_id)
+
+
+def _forbid_receiver_calls(*_args, **_kwargs):
+    pytest.fail("this startup must not reach that operation")
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_receiver_active_lock_probe_runs_with_empty_queue(
+    receiver_startup, monkeypatch, limited
+):
+    startup = receiver_startup(missing="jwt" if limited else None, interval=3600)
+    erasure_done, tick_blocked = asyncio.Event(), asyncio.Event()
+    probe_started, tick_cancelled = asyncio.Event(), asyncio.Event()
+    real_sweep = scheduler_main.sweep_erasure
+
+    async def sweep(*args, **kwargs):
+        result = await real_sweep(*args, **kwargs)
+        assert result
+        erasure_done.set()
+        return result
+
+    async def tick(**_kwargs):
+        tick_blocked.set()
+        try:
+            await asyncio.Future()
+        finally:
+            tick_cancelled.set()
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def install_probe(lock):
+        await watch(lock)
+        raw = lock.raw
+        original = type(raw).fetchval
+
+        async def fetchval(driver, query, *args, **kwargs):
+            if driver is not raw or query != "SELECT 1":
+                return await original(driver, query, *args, **kwargs)
+            await erasure_done.wait()
+            if not limited:
+                await tick_blocked.wait()
+            probe_started.set()
+            raise TimeoutError
+
+        monkeypatch.setattr(type(raw), "fetchval", fetchval)
+
+    monkeypatch.setattr(scheduler_main, "sweep_erasure", sweep)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", install_probe)
+    monkeypatch.setattr(scheduler_main, "OWNER_PROBE_INTERVAL_S", 0)
+
+    run = asyncio.create_task(startup.run())
+    try:
+        await erasure_done.wait()
+        if not limited:
+            await tick_blocked.wait()
+        await asyncio.wait_for(probe_started.wait(), timeout=2)
+        assert await run == 1
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+    assert tick_cancelled.is_set() is not limited
+
+
+async def test_receiver_signal_during_queued_probe_skips_next_claim(receiver_startup, monkeypatch):
+    startup = receiver_startup(interval=3600)
+    pending = asyncio.Event()
+    dispatched = []
+    real_probe = scheduler_main._SchedulerLock.probe
+
+    async def probe(owner):
+        pending.set()
+        await real_probe(owner)
+
+    async def tick(**_kwargs):
+        dispatched.append(True)
+
+    async def run_two_ticks(*, tick, **_kwargs):
+        await tick()
+        assert len(dispatched) == 1
+        async with owner._use_connection, asyncio.TaskGroup() as tasks:
+            waiting_tick = tasks.create_task(tick())
+            await pending.wait()
+            startup.handlers[signal.SIGTERM]()
+            await waiting_tick
+            assert not owner.lost.is_set()
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def capture(lock):
+        nonlocal owner
+        await watch(lock)
+        owner = lock
+
+    owner = None
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", capture)
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "probe", probe)
+    monkeypatch.setattr(scheduler_main, "_run_loops", run_two_ticks)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main, "_SCHEDULER_LOCK_CHECK_BUDGET_S", 0.25)
+    assert await startup.run() == 0
+    assert dispatched == [True]
+
+
+async def test_receiver_once_cancels_claim_on_lock_termination(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    backend = None
+
+    watch = scheduler_main._SchedulerLock.watch
+
+    async def capture(lock):
+        nonlocal backend
+        await watch(lock)
+        backend = lock.raw.get_server_pid()
+
+    async def tick(**_kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(scheduler_main._SchedulerLock, "watch", capture)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(scheduler_main, "_send_held_owner_notices", _forbid_receiver_calls)
+    run = asyncio.create_task(startup.run("--once"))
+    try:
+        await started.wait()
+        assert backend is not None
+        async with startup.engine.connect() as control:
+            assert await control.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": backend})
+        assert await asyncio.wait_for(asyncio.shield(run), timeout=2) == 1
+        assert cancelled.is_set()
+    finally:
+        if not run.done():
+            run.cancel()
+            await asyncio.gather(run, return_exceptions=True)
+
+
+async def test_receiver_pass_runs_once_without_a_provider_key(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    assert startup.settings.anthropic.api_key is None
+    requests = []
+
+    async def exchange(*, target, ca_certificate, token, body):
+        requests.append((target, body))
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    assert await startup.run("--once") == 0
+    assert requests == [("https://records.example:443/daimon/v1/erasure", _RECEIVER_BODY)]
+    assert (await _receiver_state(startup, work)).op == "erase"
+
+
+async def test_receiver_loop_retries_only_after_the_existing_pause(receiver_startup, monkeypatch):
+    startup = receiver_startup(missing="jwt", interval=713)
+    work = await _receiver_work(startup)
+    paused = asyncio.Event()
+    release = asyncio.Event()
+    original_wait = asyncio.wait_for
+    waits = []
+    requests = []
+
+    async def controlled_wait(awaitable, timeout):
+        if timeout != 713:
+            return await original_wait(awaitable, timeout)
+        waits.append(timeout)
+        if len(waits) == 1:
+            try:
+                paused.set()
+                await release.wait()
+            finally:
+                awaitable.close()
+            raise TimeoutError
+        return await awaitable
+
+    async def exchange(*, body, **_kwargs):
+        requests.append(body)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("receiver unavailable")
+        startup.handlers[signal.SIGTERM]()
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(asyncio, "wait_for", controlled_wait)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S), asyncio.TaskGroup() as tasks:
+        process = tasks.create_task(startup.run())
+        await paused.wait()
+        assert requests == [_RECEIVER_BODY], "the second exchange must wait for the pause"
+        assert await _receiver_state(startup, work) == work
+        release.set()
+    assert process.result() == 0
+    assert waits and waits[0] == 713
+    assert requests == [_RECEIVER_BODY, _RECEIVER_BODY]
+    assert (await _receiver_state(startup, work)).op == "erase"
+
+
+@pytest.mark.parametrize("usage", [True, False])
+async def test_slow_receiver_does_not_delay_other_scheduler_work(
+    receiver_startup, monkeypatch, usage
+):
+    startup = receiver_startup(usage=usage)
+    work = await _receiver_work(startup)
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+    dispatching = asyncio.Event()
+    checked = {}
+    waited_for = ["dispatch", "housekeeping", "github", "privacy", "compute", "catalog", "usage"]
+    observed = {name: asyncio.Event() for name in waited_for}
+    acquire = scheduler_main._acquire_advisory_lock
+
+    async def acquire_and_observe(*args):
+        connection = await acquire(*args)
+        checked["owner"] = connection
+        return connection
+
+    async def exchange(**_kwargs):
+        owner = checked["owner"]
+        assert not owner.in_transaction(), "ownership query must finish before HTTP"
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            assert not owner.closed, "receiver must end before its ownership is released"
+            stopped.set()
+
+    def observe(name):
+        async def step(*_args, **_kwargs):
+            await entered.wait()
+            observed[name].set()
+            if name == "dispatch":
+                await dispatching.wait()
+
+        return step
+
+    for name, step in zip(
+        waited_for,
+        (
+            "_run_one_tick_step",
+            "_send_held_owner_notices",
+            "_refresh_github_app_sessions",
+            "_sweep_privacy_deletes",
+            "_sweep_compute",
+            "_sweep_selfhosted_catalogs",
+            "_sweep_headless_usage",
+        ),
+        strict=True,
+    ):
+        monkeypatch.setattr(scheduler_main, step, observe(name))
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+
+    async with asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S), asyncio.TaskGroup() as tasks:
+        process = tasks.create_task(startup.run())
+        for name in waited_for if usage else waited_for[:-1]:
+            await observed[name].wait()
+        if not usage:
+            assert not observed["usage"].is_set()
+        async with startup.sessions.begin() as session:
+            assert (
+                await erasure_work.acknowledge(session, work=work, local_user="example-operator")
+                == "recorded"
+            ), "operator can commit while HTTP is in flight"
+        startup.handlers[signal.SIGTERM]()
+        dispatching.set()
+
+    assert process.result() == 0
+    assert stopped.is_set() and checked["owner"].closed
+    assert await _receiver_state(startup, work) == "acknowledged"
+
+
+@pytest.mark.parametrize("missing", ["jwt", "url", "both"])
+@pytest.mark.parametrize("eligibility", ["enrolled", "pending", "live", "acknowledged", "empty"])
+async def test_limited_startup_requires_enrollment_or_outstanding_work(
+    receiver_startup, monkeypatch, missing, eligibility
+):
+    startup = receiver_startup(missing=missing, enrolled=eligibility == "enrolled")
+    if eligibility not in ("enrolled", "empty"):
+        await _receiver_work(
+            startup,
+            live=eligibility == "live",
+            acknowledged=eligibility == "acknowledged",
+        )
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    reads = []
+    discover = erasure_work.pending_ids
+
+    async def observe(session):
+        reads.append(True)
+        return await discover(session)
+
+    monkeypatch.setattr(erasure_work, "pending_ids", observe)
+    detail = _MISSING_URL if missing == "url" else _MISSING_JWT
+    with structlog.testing.capture_logs() as logs:
+        if eligibility in ("enrolled", "pending"):
+            assert await startup.run("--once") == (0 if eligibility == "enrolled" else 1)
+        else:
+            with pytest.raises(RuntimeError) as refusal:
+                await startup.run("--once")
+            assert str(refusal.value) == detail
+    if eligibility in ("enrolled", "pending"):
+        assert [entry for entry in logs if entry["event"] == "scheduler.erasure_only"] == [
+            {
+                "event": "scheduler.erasure_only",
+                "message": _LIMITED_MESSAGE,
+                "detail": detail,
+                "log_level": "warning",
+            },
+        ]
+    else:
+        assert all(entry["event"] != "scheduler.erasure_only" for entry in logs)
+    assert len(reads) == (2 if eligibility == "pending" else 1)
+
+
+@pytest.mark.parametrize("once", [True, False])
+async def test_limited_startup_runs_only_receiver_work(receiver_startup, monkeypatch, once):
+    startup = receiver_startup(missing="jwt")
+    work = await _receiver_work(startup)
+    from daimon.core.turn.deps import TurnDeps
+
+    for name in (
+        "AsyncAnthropic",
+        "open_legacy_client",
+        "build_turn_deps",
+        "AgentChats",
+        "LongJobExecutor",
+        "_sweep_retention",
+        "retention_sweep",
+        "_sweep_selfhosted_catalogs",
+        "runtime_health",
+        "_run_loops",
+        "drain_owner_notices",
+        "drain_outcomes",
+        "drain_ops_events",
+    ):
+        monkeypatch.setattr(scheduler_main, name, _forbid_receiver_calls)
+    monkeypatch.setattr(TurnDeps, "start_context_providers", _forbid_receiver_calls)
+    monkeypatch.setattr(scheduler_main.workflows, "WorkflowEngine", _forbid_receiver_calls)
+    requests = []
+
+    async def exchange(*, body, **_kwargs):
+        assert signal.SIGTERM in startup.handlers
+        requests.append(body)
+        if not once:
+            startup.handlers[signal.SIGTERM]()
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    assert await startup.run(*(["--once"] if once else []), client=_forbid_receiver_calls) == 0
+    assert requests == [_RECEIVER_BODY]
+    assert startup.handlers == {}
+    assert (await _receiver_state(startup, work)).op == "erase"
+    async with startup.engine.connect() as connection:
+        assert await connection.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": startup.key}
+        )
+
+
+@pytest.mark.parametrize("limited", [False, True])
+async def test_missing_signer_does_not_disable_the_scheduler(
+    receiver_startup, monkeypatch, limited
+):
+    startup = receiver_startup(missing="url" if limited else None, signing=False)
+    work = await _receiver_work(startup)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    routine = unittest.mock.AsyncMock()
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", routine)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run("--once") == 1
+    assert routine.await_count == (0 if limited else 1)
+    assert [entry for entry in logs if entry["event"] == "erasure.exchange_failed"] == [
+        {
+            "event": "erasure.exchange_failed",
+            "request_id": _RECEIVER_REQUEST,
+            "server": "records",
+            "op": "preview",
+            "reason": "signer_missing",
+            "log_level": "warning",
+        }
+    ]
+    assert await _receiver_state(startup, work) == work
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "normal-acquire",
+        "limited-acquire",
+        pytest.param("eligibility", id="failed_eligibility_read_is_not_an_empty_queue"),
+    ],
+)
+@pytest.mark.parametrize(("make_error", "expected"), _STORE_FAILURES)
+async def test_receiver_start_failure_is_closed_and_nonzero(
+    receiver_startup, monkeypatch, phase, make_error, expected
+):
+    startup = receiver_startup(
+        missing=None if phase == "normal-acquire" else "jwt",
+        enrolled=phase != "eligibility",
+    )
+
+    async def fail(*_args):
+        raise make_error()
+
+    if phase == "eligibility":
+        monkeypatch.setattr(erasure_work, "pending_ids", fail)
+        monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", _forbid_receiver_calls)
+    else:
+        monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", fail)
+    monkeypatch.setattr(scheduler_main, "start_liveness_responder", _forbid_receiver_calls)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run("--once", client=_forbid_receiver_calls) == 1
+
+    report = {
+        "event": "scheduler.erasure_start_failed",
+        "reason": "store_failed",
+        "log_level": "error",
+        **expected,
+    }
+    if phase != "normal-acquire":
+        report["detail"] = _MISSING_JWT
+    assert [entry for entry in logs if entry["event"].startswith("scheduler.")] == [report]
+    _assert_store_redaction(logs)
+
+
+@pytest.mark.parametrize("limited", [False, True], ids=["normal", "limited"])
+@pytest.mark.parametrize(("make_error", "expected"), _STORE_FAILURES)
+async def test_receiver_once_discovery_failure_is_closed_and_nonzero(
+    receiver_startup, monkeypatch, limited, make_error, expected
+):
+    startup = receiver_startup(missing="jwt" if limited else None)
+    work = await _receiver_work(startup)
+
+    async def refuse(_session):
+        raise make_error()
+
+    monkeypatch.setattr(erasure_work, "pending_ids", refuse)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run("--once") == 1
+
+    _assert_discovery_warning(logs, expected)
+    assert await _receiver_state(startup, work) == work
+
+
+@pytest.mark.parametrize("stage", ["startup", "discovery"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError(_SECRET_DB_ERROR),
+        exc.ArgumentError(_SECRET_DB_ERROR),
+        exc.CompileError(_SECRET_DB_ERROR),
+        exc.InvalidRequestError(_SECRET_DB_ERROR),
+        exc.MissingGreenlet(_SECRET_DB_ERROR),
+        ExceptionGroup("mixed", [OSError(), RuntimeError(_SECRET_DB_ERROR)]),
+    ],
+    ids=["runtime", "argument", "compile", "invalid-request", "greenlet", "mixed"],
+)
+async def test_receiver_discovery_propagates_unrelated_errors(
+    receiver_startup, monkeypatch, stage, error
+):
+    startup = receiver_startup(missing="jwt")
+
+    async def unrelated(*_args):
+        raise error
+
+    if stage == "startup":
+        monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", unrelated)
+    else:
+        monkeypatch.setattr(erasure_work, "pending_ids", unrelated)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(BaseException) as raised:
+        await startup.run("--once")
+
+    assert raised.value is error
+    assert not any(
+        entry["event"]
+        in {
+            "scheduler.erasure_start_failed",
+            "scheduler.erasure_discovery_failed",
+        }
+        for entry in logs
+    )
+
+
+@pytest.mark.parametrize(("make_error", "expected"), _STORE_FAILURES)
+async def test_receiver_discovery_refusal_does_not_stop_normal_loops(
+    receiver_startup, monkeypatch, make_error, expected
+):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    discover = erasure_work.pending_ids
+    failed = asyncio.Event()
+    ticked = asyncio.Event()
+    requests = []
+
+    async def discovery(session):
+        if not failed.is_set():
+            failed.set()
+            raise make_error()
+        if requests:
+            startup.handlers[signal.SIGTERM]()
+        await ticked.wait()
+        return await discover(session)
+
+    async def tick(*_args, **_kwargs):
+        if failed.is_set():
+            ticked.set()
+
+    async def exchange(*, body, **_kwargs):
+        assert ticked.is_set()
+        requests.append(body)
+        return _RECEIVER_PREVIEW
+
+    monkeypatch.setattr(erasure_work, "pending_ids", discovery)
+    monkeypatch.setattr(scheduler_main, "_run_one_tick_step", tick)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    with structlog.testing.capture_logs() as logs:
+        assert await startup.run() == 0
+
+    assert failed.is_set()
+    assert ticked.is_set()
+    assert requests == [_RECEIVER_BODY]
+    _assert_discovery_warning(logs, expected)
+    assert (await _receiver_state(startup, work)).op == "erase"
+
+
+@pytest.mark.parametrize("approval_complete", [False, True])
+@pytest.mark.parametrize("receiver_complete", [False, True])
+async def test_receiver_once_preserves_existing_recovery_exit(
+    receiver_startup, monkeypatch, approval_complete, receiver_complete
+):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    phases = []
+
+    async def recover(_sessions):
+        phases.append("approval")
+        return approval_complete
+
+    async def receive(**_kwargs):
+        phases.append("receiver")
+        return _RECEIVER_PREVIEW
+
+    async def reattach(_chats, *, wait):
+        assert wait
+        phases.append("reattach")
+
+    def fail_commit(_session):
+        raise ConnectionRefusedError(_SECRET_DB_ERROR)
+
+    apply = erasure_work.apply_answer
+
+    async def apply_then_lose_commit(session, **kwargs):
+        advanced = await apply(session, **kwargs)
+        event.listen(session.sync_session, "before_commit", fail_commit, once=True)
+        return advanced
+
+    if not receiver_complete:
+        monkeypatch.setattr(erasure_work, "apply_answer", apply_then_lose_commit)
+    monkeypatch.setattr(scheduler_main, "_sweep_write_proofs", recover)
+    monkeypatch.setattr(scheduler_main, "_reattach_agent_chats", reattach)
+    monkeypatch.setattr(erasure_fanout, "_exchange", receive)
+    assert await startup.run("--once") == (0 if approval_complete and receiver_complete else 1)
+    assert phases == ["approval", "receiver", "reattach"]
+    assert (await _receiver_state(startup, work)).op == (
+        "erase" if receiver_complete else "preview"
+    )
+
+
+@pytest.mark.parametrize("limited", [True, False])
+@pytest.mark.parametrize("loss", ["transfer", "terminated"])
+async def test_lost_lock_stops_receiver_dispatch(receiver_startup, monkeypatch, limited, loss):
+    startup = receiver_startup(missing="jwt" if limited else None)
+    first = await _receiver_work(startup)
+    second = await _receiver_work(startup, 2)
+    ownership = []
+    replacement = None
+    posts = []
+    acquire = scheduler_main._acquire_advisory_lock
+
+    async def acquire_and_observe(*args):
+        owner = await acquire(*args)
+        ownership.append(owner)
+        return owner
+
+    async def exchange(*, body, **_kwargs):
+        nonlocal replacement
+        posts.append(json.loads(body)["request_id"])
+        if len(posts) == 1:
+            if loss == "transfer":
+                assert await ownership[0].scalar(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    {"key": startup.key},
+                )
+                await ownership[0].rollback()
+                replacement = await acquire(startup.engine, startup.key)
+                assert replacement is not None
+            else:
+                backend = await ownership[0].scalar(text("SELECT pg_backend_pid()"))
+                await ownership[0].rollback()
+                async with startup.engine.connect() as other:
+                    assert await other.scalar(
+                        text("SELECT pg_terminate_backend(:pid, 500)"),
+                        {"pid": backend},
+                    )
+                await asyncio.Future()  # confirmed loss must cancel the in-flight exchange
+        else:
+            startup.handlers[signal.SIGTERM]()
+        return _RECEIVER_PREVIEW
+
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    hard_exits = []
+
+    def observe_hard_exit(delay, callback, *args, **kwargs):
+        handle = call_later(delay, callback, *args, **kwargs)
+        if callback is os._exit:
+            hard_exits.append(handle)
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", observe_hard_exit)
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", acquire_and_observe)
+    monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+    try:
+        with structlog.testing.capture_logs() as logs:
+            code = await startup.run(*(["--once"] if not limited else []))
+        assert posts == [_RECEIVER_REQUEST], "the old scheduler must not send a second POST"
+        assert code == 1 and len(ownership) == 1 and ownership[0].closed
+        assert len(hard_exits) == 1 and hard_exits[0].cancelled(), (
+            "a finished shutdown must not leave a timer that ends the process"
+        )
+        assert [entry for entry in logs if entry["event"] == "scheduler.erasure_lock_lost"] == [
+            {"event": "scheduler.erasure_lock_lost", "log_level": "error"},
+        ]
+        assert (await _receiver_state(startup, first)).op == (
+            "preview" if loss == "terminated" else "erase"
+        )
+        assert await _receiver_state(startup, second) == second
+    finally:
+        if replacement is not None:
+            await replacement.close()
+
+
+async def test_receiver_lock_loss_skips_new_chat_claims(receiver_startup, monkeypatch):
+    startup = receiver_startup()
+    work = await _receiver_work(startup)
+    from daimon.core.agent_chat_turns import AgentChats
+
+    waited = []
+    actual_wait = AgentChats.wait
+
+    async def wait(chats):
+        waited.append(True)
+        await actual_wait(chats)
+
+    async def no_ownership(_connection, _key, **_kwargs):
+        return False
+
+    monkeypatch.setattr(scheduler_main, "_holds_scheduler_lock", no_ownership)
+    monkeypatch.setattr(scheduler_main, "_reattach_agent_chats", _forbid_receiver_calls)
+    monkeypatch.setattr(erasure_fanout, "_exchange", _forbid_receiver_calls)
+    monkeypatch.setattr(AgentChats, "wait", wait)
+    assert await startup.run("--once") == 1
+    assert waited == [True]
+    assert await _receiver_state(startup, work) == work
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "listener",
+        "normal-setup",
+        "acquire-commit",
+        "cancel",
+        "contention",
+        "unlock",
+    ],
+)
+async def test_receiver_shutdown_releases_resources(receiver_startup, monkeypatch, failure):
+    startup = receiver_startup(missing=None if failure == "normal-setup" else "jwt")
+    held = None
+    acquire = scheduler_main._acquire_advisory_lock
+    handlers = startup.handlers
+    tracked = []
+    listeners = []
+    providers = []
+    discarded = []
+    disposed = []
+    in_flight = asyncio.Event()
+    exchange_ended = asyncio.Event()
+    actual_listen = scheduler_main.start_liveness_responder
+
+    async def track_acquire(*args):
+        connection = await acquire(*args)
+        if connection is not None:
+            tracked.append(connection)
+        return connection
+
+    async def track_listener(port):
+        if failure == "listener":
+            raise RuntimeError("listener failed")
+        server = await actual_listen(port)
+        listeners.append(server)
+        return server
+
+    async def track_provider(settings):
+        client = await _receiver_test_provider(settings)
+        providers.append(client)
+        return client
+
+    def fail_setup(*_args):
+        raise RuntimeError("setup failed")
+
+    async def exchange(**_kwargs):
+        in_flight.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            assert tracked and not tracked[0].closed
+            exchange_ended.set()
+
+    original_commit = AsyncConnection.commit
+
+    async def fail_commit(connection):
+        if not tracked:
+            tracked.append(connection)
+            raise ConnectionRefusedError(_SECRET_DB_ERROR)
+        await original_commit(connection)
+
+    def refuse_unlock(_connection, _cursor, statement, _params, _context, _many):
+        if "pg_advisory_unlock" in statement:
+            raise ProgrammingError(statement, None, Exception(_SECRET_DB_ERROR))
+
+    def observe_invalidation(*_args):
+        discarded.append(True)
+
+    def observe_disposal(_engine):
+        disposed.append(True)
+
+    monkeypatch.setattr(scheduler_main, "_acquire_advisory_lock", track_acquire)
+    monkeypatch.setattr(scheduler_main, "start_liveness_responder", track_listener)
+    if failure == "listener":
+        monkeypatch.setattr(scheduler_main, "build_engine", lambda *_a, **_kw: startup.engine)
+    if failure == "normal-setup":
+        monkeypatch.setattr(scheduler_main, "parse_deployment_default", fail_setup)
+    elif failure == "acquire-commit":
+        monkeypatch.setattr(AsyncConnection, "commit", fail_commit)
+    elif failure == "contention":
+        held = await acquire(startup.engine, startup.key)
+        assert held is not None
+    elif failure == "unlock":
+        event.listen(startup.engine.sync_engine, "before_cursor_execute", refuse_unlock)
+    elif failure == "cancel":
+        await _receiver_work(startup)
+        monkeypatch.setattr(erasure_fanout, "_exchange", exchange)
+
+    event.listen(startup.engine.sync_engine, "invalidate", observe_invalidation)
+    event.listen(startup.engine.sync_engine, "engine_disposed", observe_disposal)
+    try:
+        with structlog.testing.capture_logs() as logs:
+            if failure in ("listener", "normal-setup"):
+                with pytest.raises(RuntimeError, match="failed"):
+                    await startup.run(
+                        "--once",
+                        engine=None if failure == "listener" else startup.engine,
+                        client=track_provider,
+                    )
+            elif failure == "cancel":
+                async with (
+                    asyncio.timeout(_SCHEDULER_STARTUP_GUARD_S),
+                    asyncio.TaskGroup() as tasks,
+                ):
+                    task = tasks.create_task(startup.run())
+                    await in_flight.wait()
+                    task.cancel()
+                assert task.cancelled() and exchange_ended.is_set()
+            else:
+                expected = 0 if failure == "unlock" else 1
+                assert await startup.run("--once", client=track_provider) == expected
+        if failure == "unlock":
+            assert [
+                entry for entry in logs if entry["event"] == "scheduler.erasure_cleanup_failed"
+            ] == [
+                {"event": "scheduler.erasure_cleanup_failed", "log_level": "error"},
+            ]
+    finally:
+        event.remove(startup.engine.sync_engine, "invalidate", observe_invalidation)
+        event.remove(startup.engine.sync_engine, "engine_disposed", observe_disposal)
+        if held is not None:
+            await held.close()
+        if failure == "unlock":
+            event.remove(startup.engine.sync_engine, "before_cursor_execute", refuse_unlock)
+    assert handlers == {}
+    assert all(not listener.is_serving() for listener in listeners)
+    assert all(client.is_closed() for client in providers)
+    assert all(connection.closed for connection in tracked)
+    assert disposed == ([True] if failure == "listener" else [])
+    assert discarded == ([True] if failure in ("acquire-commit", "unlock") else [])
+    async with startup.engine.connect() as connection:
+        assert await connection.scalar(
+            text("SELECT pg_try_advisory_lock(:key)"), {"key": startup.key}
+        )

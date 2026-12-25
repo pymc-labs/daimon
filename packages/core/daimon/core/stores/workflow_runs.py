@@ -29,7 +29,20 @@ from daimon.core._models import (
 from daimon.core.stores.file_uploads import delete_run_uploads
 from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import Text, and_, case, cast, delete, func, literal, or_, select, true, update
+from sqlalchemy import (
+    ColumnElement,
+    Text,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+    update,
+)
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -77,6 +90,8 @@ class RunRow(_Row):
     card: dict[str, Any] | None
     budget_usd: Decimal
     cost_usd: Decimal
+    #: The requests in `cost_usd` still billed at an estimate.
+    estimates: int = 0
     deadline_at: datetime | None
     last_seq: int
     head_hash: str | None
@@ -304,14 +319,19 @@ async def add_cost(
     step_id: uuid.UUID | None,
     cost_usd: Decimal,
     attempt_id: uuid.UUID | None = None,
+    estimates: int = 0,
 ) -> None:
     """Roll a debit up to the run, and to its step and attempt when known; a called run's
-    debit also reaches each calling run and its Workflow step, up to `MAX_CHAIN_DEPTH`."""
+    debit also reaches each calling run and its Workflow step, up to `MAX_CHAIN_DEPTH`.
+    `estimates` changes the count of requests the run and attempt bill at an estimate."""
     if attempt_id is not None:
         await session.execute(
             update(WorkflowAttempt)
             .where(WorkflowAttempt.id == attempt_id)
-            .values(cost_usd=WorkflowAttempt.cost_usd + cost_usd)
+            .values(
+                cost_usd=WorkflowAttempt.cost_usd + cost_usd,
+                estimates=WorkflowAttempt.estimates + estimates,
+            )
         )
     at: uuid.UUID | None = run_id
     for _ in range(MAX_CHAIN_DEPTH + 1):
@@ -327,7 +347,10 @@ async def add_cost(
             await session.execute(
                 update(WorkflowRun)
                 .where(WorkflowRun.id == at)
-                .values(cost_usd=WorkflowRun.cost_usd + cost_usd)
+                .values(
+                    cost_usd=WorkflowRun.cost_usd + cost_usd,
+                    estimates=WorkflowRun.estimates + estimates,
+                )
                 .returning(WorkflowRun.parent_run_id, WorkflowRun.parent_step_id)
             )
         ).first()
@@ -773,6 +796,53 @@ async def save_files_before(
     )
 
 
+def _open_lanes_with_sessions(
+    tenant_id: uuid.UUID, run_states: tuple[str, ...]
+) -> tuple[ColumnElement[bool], ...]:
+    return (
+        WorkflowLane.tenant_id == tenant_id,
+        WorkflowLane.status == "open",
+        WorkflowLane.session_id.is_not(None),
+        WorkflowLane.run_id.in_(
+            select(WorkflowRun.id).where(
+                WorkflowRun.tenant_id == tenant_id, WorkflowRun.status.in_(run_states)
+            )
+        ),
+    )
+
+
+async def count_resumable_lanes(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+    """Count open lanes with saved sessions in active runs."""
+    return int(
+        await session.scalar(
+            select(func.count())
+            .select_from(WorkflowLane)
+            .where(*_open_lanes_with_sessions(tenant_id, ACTIVE_RUN_STATES))
+        )
+        or 0
+    )
+
+
+async def archive_retryable_lanes(
+    session: AsyncSession, *, tenant_id: uuid.UUID, dry_run: bool
+) -> int:
+    """Make failed or timed-out runs retry with fresh sessions. Keep usage attribution."""
+    eligible = _open_lanes_with_sessions(tenant_id, ("failed", "timed_out"))
+    if dry_run:
+        return int(
+            await session.scalar(select(func.count()).select_from(WorkflowLane).where(*eligible))
+            or 0
+        )
+    archived = (
+        update(WorkflowLane)
+        .where(*eligible)
+        .values(status="archived")
+        .returning(WorkflowLane.id)
+        .cte("archived")
+    )
+    return int(await session.scalar(select(func.count()).select_from(archived)) or 0)
+
+
 async def get_lane(session: AsyncSession, *, run_id: uuid.UUID, lane: str) -> str | None:
     """The open session of a lane, if one was created."""
     return await session.scalar(
@@ -860,8 +930,9 @@ async def list_attempts(session: AsyncSession, step_id: uuid.UUID) -> list[Attem
 
 async def list_attempt_costs(
     session: AsyncSession, run_id: uuid.UUID
-) -> list[tuple[str, int, int | None, datetime, Decimal]]:
-    """Each attempt's step (node, visit, item), start and cost, oldest first."""
+) -> list[tuple[str, int, int | None, datetime, Decimal, bool]]:
+    """Each attempt's step (node, visit, item), start, cost and whether that holds an
+    estimate, oldest first."""
     rows = await session.execute(
         select(
             WorkflowStep.node_id,
@@ -869,6 +940,7 @@ async def list_attempt_costs(
             WorkflowStep.item_index,
             WorkflowAttempt.started_at,
             WorkflowAttempt.cost_usd,
+            WorkflowAttempt.estimates > 0,
         )
         .join(WorkflowStep, WorkflowStep.id == WorkflowAttempt.step_id)
         .where(WorkflowStep.run_id == run_id)

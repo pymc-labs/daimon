@@ -1,5 +1,6 @@
 """A step's agent lookup heals only the default agent, named or not, never a renamed-away seeded
-one, and an Action step looks up the workflow's default agent."""
+one, an Action step looks up the workflow's default agent, and a name a Daimon record holds
+means the record, seeded first on an install with no Anthropic key."""
 
 from __future__ import annotations
 
@@ -7,10 +8,34 @@ import uuid
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from daimon.adapters.scheduler.workflows import HeadlessLaneTurn, lane_turn
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.defaults.owned import owned_scope
+from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.workflows.spec import parse_spec
+from daimon.testing.factories import make_tenant, make_tenant_config
 from daimon.testing.workflows import make_settings
+from mux.contracts.extensions import ExtensionConfig
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import Agent, AgentSpec, Environment, EnvironmentSpec
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def make_records(
+    sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, agent: str, environment: str
+) -> tuple[Agent, Environment]:
+    scope = owned_scope(tenant_id, None)
+    model = ModelRef(provider="selfhosted", id="m")
+    made = await SelfHostedAgents(sm).create(scope, AgentSpec(name=agent, model=model), key="a")
+    native = {"harness_url": "https://harness.example/", "auth_ref": "HARNESS_TOKEN"}
+    config = ExtensionConfig(namespace="selfhosted.environment", version=1, value=native)
+    spec = EnvironmentSpec(name=environment, execution="self_hosted", native_config=config)
+    return made, await SelfHostedEnvironments(sm).create(scope, spec, key="e")
 
 
 @pytest.mark.parametrize(("agent", "healed"), [("aria", False), (None, True), ("default", True)])
@@ -77,3 +102,78 @@ async def test_an_action_step_runs_on_the_workflows_default_agent(
         await turn.targets(work)  # type: ignore[arg-type]
 
     assert looked_up == ["mailer"], f"the Action's agent: {looked_up}"
+
+
+async def test_a_step_finds_the_daimon_records_its_names_hold_without_managed_agents(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await make_tenant_config(db_session, tenant=tenant, environment_name="box")
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    agent, environment = await make_records(sm, tenant.id, "aria", "box")
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "own",
+            "start": "a",
+            "nodes": {"a": {"kind": "agent", "agent": "aria", "instructions": "go"}},
+        }
+    )
+    turn = HeadlessLaneTurn(
+        SimpleNamespace(),  # type: ignore[arg-type] -- any Managed Agents call fails
+        sm,
+        make_settings(),
+        DeploymentDefault(),
+        new_resolver_cache(),
+    )
+    work = SimpleNamespace(
+        node=spec.nodes["a"], run=SimpleNamespace(tenant_id=tenant.id), spec=spec, place=None
+    )
+
+    targets = await turn.targets(work)  # type: ignore[arg-type]
+
+    assert targets == (agent.ref.id, environment.ref.id), "the step runs the team's own records"
+
+
+async def test_a_step_before_any_chat_on_an_install_with_no_anthropic_key_seeds_its_records(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    seeded: list[tuple[Agent, Environment]] = []
+
+    async def reconcile(*_a: object, **_kw: object) -> None:
+        if not seeded:  # the defaults apply makes the team's records, as on first use
+            seeded.append(await make_records(sm, tenant.id, "default", "default"))
+
+    def anthropic(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"no Anthropic call without a key: {request.url}")
+
+    client = build_fake_anthropic(anthropic)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    monkeypatch.setattr(lane_turn, "reconcile_tenant_defaults", reconcile)
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "first",
+            "start": "a",
+            "nodes": {"a": {"kind": "agent", "instructions": "go"}},
+        }
+    )
+    turn = HeadlessLaneTurn(
+        client,
+        sm,
+        make_settings(),
+        DeploymentDefault(),
+        new_resolver_cache(),
+    )
+    work = SimpleNamespace(
+        node=spec.nodes["a"], run=SimpleNamespace(tenant_id=tenant.id), spec=spec, place=None
+    )
+
+    targets = await turn.targets(work)  # type: ignore[arg-type]
+
+    agent, environment = seeded[0]
+    assert targets == (agent.ref.id, environment.ref.id), "the step runs the seeded records"

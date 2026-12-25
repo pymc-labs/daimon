@@ -279,7 +279,7 @@ async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts
             assert await asking is False
     finally:
         async with sessions.begin() as s:
-            await delete_tenant(s, tenant_id=tenant.id)
+            await delete_tenant(s, tenant_id=tenant.id, doors=())
 
 
 async def _while_the_lookup_holds_the_routine(

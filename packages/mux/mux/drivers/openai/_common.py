@@ -45,13 +45,11 @@ def revision(value: Mapping[str, JsonValue]) -> Revision:
 
 
 def query(page: PageRequest) -> dict[str, str | int]:
-    if page.limit is not None and page.limit > 100:
-        raise ProviderError("invalid_request", retryable=False, native_code="page_limit")
     result: dict[str, str | int] = {}
     if page.cursor is not None:
         result["after"] = page.cursor
     if page.limit is not None:
-        result["limit"] = page.limit
+        result["limit"] = min(page.limit, 100)
     if page.order is not None:
         result["order"] = page.order
     return result

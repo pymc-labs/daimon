@@ -1,10 +1,12 @@
 """Executable record: a GPT or Gemini turn shows the same debit in every chat footer.
 
 Discord, Slack and Teams read one core rule (`LATE_TURN_COSTS.turn_debit`), the pricing
-the usage outbox settles with, markup included. An unpriced model, a partial reading or
+the usage outbox settles with, markup included; a web reply shows the same debit
+(`web_chat.priced`). An unpriced model, a partial reading or
 usage not reported yet shows no cost. A GPT turn's usage reported after the turn ended
 is edited into the footer it posted, until a later turn starts in its thread (that turn
-may edit the message). Deliberate gaps are recorded in `DELIBERATE_GAPS`.
+may edit the message). A debit priced from an estimate says so; an exact report read
+later replaces it, and none may come. Deliberate gaps are recorded in `DELIBERATE_GAPS`.
 """
 
 from __future__ import annotations
@@ -15,8 +17,9 @@ import contextlib
 import inspect
 import itertools
 import textwrap
+import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,11 +30,12 @@ from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
 from daimon.adapters.teams.lifecycle import TeamsTurnLifecycle
 from daimon.core import usage_recording
-from daimon.core.pricing import provider_prices
+from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.selfhosted_usage import record_selfhosted_usage
 from daimon.core.turn import run
 from daimon.core.turn.outcomes import TurnObservation
-from daimon.core.turn.state import TextBlock, TurnState
+from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.core.usage_totals import ProviderUsageTotals
 from microsoft_teams.api import MessageActivityInput, SentActivity
 from mux.contracts.ids import ResourceRef
@@ -47,7 +51,6 @@ _ids = itertools.count()
 
 #: Paths that never edit a late GPT debit into a footer, and why.
 DELIBERATE_GAPS = {
-    "web chat": "renders no per-turn cost",
     "scheduler durable re-reads": "settle in another process, which holds no footer to edit",
     "MCP edit and tidy tools": "edit in the MCP server's process; a later turn in the thread"
     " stops the late edit, but an edit from another thread's turn is not seen",
@@ -237,6 +240,36 @@ async def test_late_gpt_usage_is_edited_into_the_footer_on_every_platform(platfo
     assert any("$0.015" in write for write in late), f"{platform} never edited it in: {late}"
 
 
+async def test_a_web_reply_takes_the_late_gpt_debit(db_session) -> None:
+    """Web chat prices a reply from its requests' usage whenever it is read, so usage
+    reported after the reply ended shows, whichever process recorded it."""
+    from daimon.core.stores import usage_events, web_chat
+    from daimon.core.stores.domain import WebMessageBlocks, WebMessageRow
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session)
+    reply = WebMessageRow(
+        id=uuid.uuid4(), tenant_id=tenant.id, thread_id=uuid.uuid4(), role="assistant",
+        content="ok", blocks=WebMessageBlocks(), turn_id=None, status="done", cost_usd=None,
+        duration_ms=1, feedback=None, seq=1, created_at=datetime.now(UTC),
+        usage_refs=[{"session_id": "web", "event_id": "usage"}],
+    )  # fmt: skip
+    [ended] = await web_chat.priced(db_session, [reply], markup=Decimal(1))
+    assert ended.cost_usd is None
+    late = _observation("openai", "gpt-6-luna", revision=2, final=True, session="web")
+    late = late.model_copy(update={"input_cache_write_tokens": 0})
+    await usage_events.project_revision(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id=None,
+        observation=late,
+        initial=True,
+        channel_id=None,
+    )
+    [read] = await web_chat.priced(db_session, [reply], markup=Decimal(1))
+    assert f"${read.cost_usd:.3f}" == "$0.015" and not read.cost_estimated
+
+
 @pytest.mark.parametrize("platform", _PLATFORMS)
 async def test_usage_settled_before_the_footer_renders_is_shown_at_once(platform: str) -> None:
     """A re-read can beat the terminal render: the footer then takes that debit."""
@@ -245,6 +278,56 @@ async def test_usage_settled_before_the_footer_renders_is_shown_at_once(platform
     _settle(_observation("openai", "gpt-6-luna", revision=2, final=True, session=session))
     shown = (await _finish_turn(platform, ProviderUsageTotals().add_observation(unknown)))()
     assert any("$0.015" in write for write in shown), f"{platform} footer missed it: {shown}"
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_selfhosted_footer_shows_the_settled_debit_of_its_requests(platform: str) -> None:
+    """Each request settles as it is recorded; the footer shows their sum once all did."""
+    session = f"selfhosted-{platform}"
+    requests = [
+        _observation("selfhosted", "acme/model", session=session).model_copy(
+            update={"id": f"request-{n}", "grain": "model_request", "basis": "increment"}
+        )
+        for n in (1, 2)
+    ]
+    totals = ProviderUsageTotals()
+    for request in requests:
+        totals = totals.add_observation(request)
+    price = ProviderPrice(
+        "selfhosted", "acme/model", date(2026, 1, 1), Decimal("0.1"), Decimal("0.5"), Decimal(0)
+    )
+    LATE_TURN_COSTS.settle(
+        requests[0], price=price, infrastructure_usd=Decimal(0), markup=Decimal(1)
+    )
+    assert "$" not in await _footer(platform, totals), "one request is not settled yet"
+    LATE_TURN_COSTS.settle(
+        requests[1], price=price, infrastructure_usd=Decimal(0), markup=Decimal(1)
+    )
+    footer = await _footer(platform, totals)
+    assert "$0.03" in footer, f"{platform} footer should show both requests, got {footer!r}"
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_an_estimated_debit_is_marked_in_every_footer_until_reported(platform: str) -> None:
+    """At render, and when a late estimate is edited in; the exact report drops the mark."""
+    session = f"estimate-{platform}"
+    estimate = _observation("openai", "gpt-6-luna", revision=2, session=session)
+    _settle(estimate.model_copy(update={"estimated": True}))
+    shown = (await _finish_turn(platform, ProviderUsageTotals().add_observation(estimate)))()
+    assert any("$0.015 (estimate)" in write for write in shown), f"{platform}: {shown}"
+    late = f"late-estimate-{platform}"
+    unknown = _observation("openai", "gpt-6-luna", completeness="unknown", session=late)
+    writes = await _finish_turn(platform, ProviderUsageTotals().add_observation(unknown))
+    ended = len(writes())
+    guessed = _observation("openai", "gpt-6-luna", revision=2, session=late)
+    _settle(guessed.model_copy(update={"estimated": True}))
+    await LATE_TURN_COSTS.wait()
+    assert any("$0.015 (estimate)" in w for w in writes()[ended:]), f"{platform}: {writes()}"
+    ended = len(writes())
+    _settle(_observation("openai", "gpt-6-luna", revision=3, final=True, session=late))
+    await LATE_TURN_COSTS.wait()
+    exact = writes()[ended:]
+    assert exact and not any("estimate" in w for w in exact), f"{platform}: {exact}"
 
 
 def _calls(source: str, name: str) -> bool:
@@ -267,7 +350,11 @@ async def test_a_later_turn_in_the_thread_stops_the_late_edit(platform: str) -> 
     assert writes() == ended, f"{platform} edited a released footer"
 
 
-async def test_a_rewritten_slack_status_card_takes_no_late_debit() -> None:
+async def test_a_rewritten_slack_status_card_takes_no_late_debit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A refused edit is retried after 1, 4 and 16 s; the test needs the retries, not the waits.
+    monkeypatch.setattr(LATE_TURN_COSTS, "_retry_s", (0.0, 0.0, 0.0))
     session = "rewritten-slack"
     unknown = _observation("openai", "gpt-6-luna", completeness="unknown", session=session)
     client = _Slack()
@@ -275,8 +362,11 @@ async def test_a_rewritten_slack_status_card_takes_no_late_debit() -> None:
         client=client, channel="C", thread_ts="1.0", cancel=asyncio.Event(), author_id="U",
         register=lambda *a: None, deregister=lambda *a: None, **_common(),
     )  # fmt: skip
-    state = TurnState(usage_totals=ProviderUsageTotals().add_observation(unknown))
+    # A turn that only used a tool ends on the status card itself, with the footer on it.
+    tool = ToolUseBlock(kind="tool_use", id="t", type="agent.tool_use", name="bash", input={})
+    state = TurnState(content=[tool], usage_totals=ProviderUsageTotals().add_observation(unknown))
     await slack.on_terminal_success(state)
+    assert slack._summary_posts, "the card carried no footer, so nothing here is tested"
     await slack._repair_terminal_flush("It failed.")
     ended = len(client.writes)
     _settle(_observation("openai", "gpt-6-luna", revision=2, final=True, session=session))
@@ -309,12 +399,15 @@ def test_every_chat_footer_takes_the_late_debit_and_every_recording_settles_it()
     """Found from the code: each lifecycle pricing a turn reads the one core rule."""
     packages = _ROOT / "packages"
     readers = {
-        parts[1] if parts[0] == "adapters" else parts[0]
+        parts[1] if parts[0] == "adapters" else path.stem
         for path in packages.rglob("*.py")
         if "tests" not in (parts := path.relative_to(packages).parts)
         and _calls(path.read_text(), "turn_debit")
     }
-    assert readers == set(_PLATFORMS), f"footers reading the late debit: {readers}"
-    recorder = inspect.getsource(usage_recording.record_provider_usage)
-    assert _calls(recorder, "settle"), "every recorded revision must reach the waiting footer"
+    # An agent chat conversation's cost is its footer: a late GPT debit is written into it.
+    assert readers == {*_PLATFORMS, "agent_chat_turns"}, f"readers of the late debit: {readers}"
+    for recorder in (usage_recording.record_provider_usage, record_selfhosted_usage):
+        assert _calls(inspect.getsource(recorder), "settle"), (
+            f"every revision {recorder.__name__} records must reach the waiting footer"
+        )
     assert _calls(inspect.getsource(run.run_prepared_turn), "release"), "a later turn stops it"

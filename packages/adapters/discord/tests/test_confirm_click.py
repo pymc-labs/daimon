@@ -126,8 +126,10 @@ def _member(user_id: int) -> dict[str, Any]:
     }
 
 
-def _not_found() -> discord.NotFound:
-    return discord.NotFound(cast(Any, SimpleNamespace(status=404, reason="Not Found")), "Unknown")
+def _not_found(code: int = 10003) -> discord.NotFound:
+    return discord.NotFound(
+        cast(Any, SimpleNamespace(status=404, reason="Not Found")), {"code": code}
+    )
 
 
 class _FakeHTTP:
@@ -152,7 +154,7 @@ class _FakeHTTP:
     async def get_member(self, guild_id: int, user_id: int) -> dict[str, Any]:
         self.calls += 1
         if user_id not in self.members:
-            raise _not_found()
+            raise _not_found(10007)
         return _member(user_id)
 
     async def get_channel(self, channel_id: int) -> dict[str, Any]:
@@ -477,6 +479,29 @@ async def test_refusals_click_nothing_and_are_audited(
     else:
         # No server, so no tenant for an audit row: the structured log has it.
         assert world.audit.events == []
+
+
+@pytest.mark.parametrize(
+    ("code", "outcome", "reason"),
+    [
+        (10007, "denied", "not a member"),
+        (10004, "error", "could not check"),
+        (10013, "error", "could not check"),
+    ],
+)
+async def test_confirm_click_distinguishes_unverified_membership(
+    monkeypatch: pytest.MonkeyPatch, control: Path, code: int, outcome: str, reason: str
+) -> None:
+    world = _World(monkeypatch)
+    answer = world.post_card()
+    monkeypatch.setattr(world.http, "get_member", AsyncMock(side_effect=_not_found(code)))
+
+    result = await world.clicker(control).handle(_request(), peer_uid=1000)
+
+    assert result["outcome"] == outcome
+    assert reason in result["reason"]
+    assert not answer.done()
+    assert world.http.edits == []
 
 
 async def test_another_requesters_card_is_refused(

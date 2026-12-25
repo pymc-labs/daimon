@@ -54,7 +54,7 @@ function Trail({ s, now }: { s: StepRun; now: number }) {
   return (
     <span className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground tabular">
       {t != null && <span>{duration(t)}</span>}
-      {s.cost_usd > 0 && <Money usd={s.cost_usd} className="w-11 text-right" />}
+      {s.cost_usd > 0 && <Money usd={s.cost_usd} estimated={s.cost_estimated} className="w-11 text-right" />}
     </span>
   )
 }

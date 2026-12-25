@@ -43,12 +43,16 @@ from daimon.adapters.mcp.watch_polling import (
     run_poll,
 )
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.caller import AuthenticatedSource, Refused, Verified, WatchPoll, verify
 from daimon.core.config import SignedIdentityServer
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import RELAY_CLAIM, IdentityClaims, IdentitySigner, parse_relay_claim
 from daimon.core.mcp_tool_call import McpCallError, McpToolSession, mcp_tool_session
 from daimon.core.stores import watches
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -772,7 +776,9 @@ async def through_relay(
             servers=servers,
             auth=DaimonJWTVerifier(secret=secret.encode(), sessionmaker=fx.runtime.session_factory),
             sessionmaker=fx.runtime.session_factory,
-            tokens=_WatchSigner(Ed25519PrivateKey.from_private_bytes(b"\x01" * 32))
+            tokens=_WatchSigner(
+                Ed25519PrivateKey.from_private_bytes(b"\x01" * 32), door_names=frozenset()
+            )
             if signed
             else None,
             bearers=None if signed else {name: SecretStr(TOKEN) for name in servers},
@@ -872,7 +878,7 @@ async def test_a_signed_poll_sends_base_claims_and_keeps_its_statement_order(
     fx.transport.expected_wire = [SIGNED_WATCH_WIRE]
     body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fixture_counter_read","arguments":{}}}'
     engine = fx.runtime.session_factory.kw["bind"]
-    with statements(engine) as seen:
+    with statements(engine) as seen, structlog.testing.capture_logs() as logs:
         async with httpx.AsyncClient(transport=relay, base_url="https://os.example") as client:
             response = await client.post(
                 "/mcp-identity/internal",
@@ -884,6 +890,8 @@ async def test_a_signed_poll_sends_base_claims_and_keeps_its_statement_order(
                 },
             )
     assert response.status_code == 200 and len(fx.transport.requests) == 1
+    line = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
+    assert (line["tool"], line["watch_id"]) == ("fixture_counter_read", str(watch.id))
     compare_wire(fx.transport.requests[0], SIGNED_WATCH_WIRE)
     claims = pyjwt.decode(
         fx.transport.requests[0].headers["authorization"].removeprefix("Bearer "),
@@ -896,9 +904,10 @@ async def test_a_signed_poll_sends_base_claims_and_keeps_its_statement_order(
     assert claims["agent_name"] == "analyst" and claims["ws"].startswith("discord:")
     assert seen[:2] == POLL_STATEMENTS[:2]
     assert (
-        len(seen) == 4
+        len(seen) == 5
         and seen[2].startswith("SELECT feature_values.id, feature_values.tenant_id")
         and seen[3] == POLL_STATEMENTS[19]
+        and seen[4].startswith("SELECT feature_values.id, feature_values.tenant_id")
     )
 
 
@@ -1082,6 +1091,7 @@ async def test_direct_poll_check_keeps_watch_and_refusal_precedence(bridge, monk
     assert matched.origin.watch.id == watch.id
     forbidden = {**allowed, "params": {"name": "lead_fixture_submit", "arguments": {}}}
     assert await check(forbidden) == Refused("watch_poll_tool_refused")
+    assert await check(None, unreadable=True) == Refused("bad_body")
     async with fx.runtime.session_factory.begin() as db:
         await db.execute(
             text("UPDATE watches SET owner_external_id = 'someone-else' WHERE id=:id"),
@@ -1116,6 +1126,70 @@ async def test_a_relay_poll_is_refused_in_a_contained_room_in_audience_mode_on(
     await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
     reached = len(fx.transport.requests) > sent
     assert reached is not contained, f"contained={contained}: the poll reached the server={reached}"
+
+
+@pytest.mark.parametrize("signed", [False, True], ids=["bearer", "signed"])
+@pytest.mark.parametrize("delivery", ["thread", "dm"])
+async def test_spaces_uses_the_watch_report_room_for_its_poll(
+    bridge, monkeypatch, signed, delivery
+):
+    fx = bridge
+    relay = (await through_relay(fx, monkeypatch, signed=signed)).relay
+    watch = await get(fx, (await create(fx, server="internal", delivery=delivery)).watch_id)
+    assert await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
+    authorization = relay.requests[-1].headers["authorization"]
+    now = datetime.now(UTC)
+    async with fx.runtime.session_factory.begin() as session:
+        await publish_facts(
+            session, tenant_id=watch.tenant_id, now=now, fresh_until=now + timedelta(hours=1),
+            rooms={watch.parent_channel_id: StoredRoom(RoomFacts(False, False, team_by_mark=True))},
+        )  # fmt: skip
+        await set_feature_value(
+            session, tenant_id=watch.tenant_id, target=FeatureTarget("workspace"),
+            key="audience_hold", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+
+    for spaces in ("off", "on"):
+        async with fx.runtime.session_factory.begin() as session:
+            await set_feature_value(
+                session, tenant_id=watch.tenant_id, target=FeatureTarget("workspace"),
+                key="spaces", value=spaces, set_by=None, surface="cli",
+            )  # fmt: skip
+        path = "/mcp-identity/internal"
+        async with httpx.AsyncClient(
+            transport=relay, base_url="https://os.example",
+            headers={"Authorization": authorization, "Accept": "application/json, text/event-stream"},
+        ) as client:  # fmt: skip
+            handshake = await client.post(path, json=INIT_BODY)
+            assert handshake.status_code == 200
+            if session_id := handshake.headers.get("mcp-session-id"):
+                client.headers["mcp-session-id"] = session_id
+            initialized = await client.post(
+                path, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
+            )
+            assert initialized.status_code == 202
+            before = len(fx.transport.requests)
+            messages = [
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "fixture_counter_read", "arguments": {}},
+                },
+            ]
+            blocked = spaces == "on" and delivery == "thread"
+            for message in messages:
+                response = await client.post(path, json=message)
+                assert response.status_code == 200
+                if blocked:
+                    result = response.json()["result"]
+                    if message["method"] == "tools/list":
+                        assert result == {"tools": []}
+                    else:
+                        assert result["isError"]
+                        assert result["content"][0]["text"] == identity_relay.REFUSED_TEXT
+            assert len(fx.transport.requests) - before == (0 if blocked else 2)
 
 
 async def test_checking_an_edit_through_the_relay_only_lists_tools(bridge, monkeypatch):

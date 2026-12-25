@@ -106,7 +106,7 @@ def test_cli_prints_counts(tmp_path, monkeypatch):
     import daimon.adapters.cli.commands.tags as tags
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=object())
 
     async def fake_import(sessionmaker, *, tenant_id, manifest):

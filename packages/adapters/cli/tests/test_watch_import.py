@@ -42,7 +42,7 @@ def test_watch_cli_reports_mapping_errors_and_thread_only_confirmation(
             return begin()
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=Sessions())
 
     tenant = uuid.uuid4()
@@ -134,7 +134,7 @@ def test_watch_list_shows_one_tenant_without_instructions_or_evidence(monkeypatc
         yield object()
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=session)
 
     tenant = uuid.uuid4()
@@ -178,7 +178,7 @@ def test_watch_list_refuses_unknown_tenant(monkeypatch):
         yield object()
 
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=session)
 
     monkeypatch.setattr(watch_commands, "build_runtime", runtime)
@@ -188,13 +188,13 @@ def test_watch_list_refuses_unknown_tenant(monkeypatch):
     assert result.exit_code == 2 and "No such tenant" in result.output
 
 
-def _runtime() -> Callable[[object], AbstractAsyncContextManager[SimpleNamespace]]:
+def _runtime() -> Callable[..., AbstractAsyncContextManager[SimpleNamespace]]:
     @asynccontextmanager
     async def session() -> AsyncIterator[object]:
         yield object()
 
     @asynccontextmanager
-    async def runtime(_settings: object) -> AsyncIterator[SimpleNamespace]:
+    async def runtime(_settings: object, *, role: str = "app") -> AsyncIterator[SimpleNamespace]:
         yield SimpleNamespace(sessionmaker=session)
 
     return runtime

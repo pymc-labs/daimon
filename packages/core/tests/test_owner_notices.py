@@ -70,7 +70,9 @@ async def _routine(
 class _World:
     """The notifier's calls out, recorded: the agent call, metering, DMs and issues."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, write_fails: bool = False) -> None:
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, *, write_fails: bool = False, blank: bool = False
+    ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.metered: list[str] = []
         self.sent: list[OwnerNotice] = []
@@ -81,10 +83,11 @@ class _World:
             self.calls.append(kwargs)
             if write_fails:
                 raise RuntimeError("provider down")
+            # A blank answer is a refused one (`auxiliary_complete`), its usage still spent.
             return AuxiliaryCompletion(
-                "Your weekly readout failed.",
+                "" if blank else "Your weekly readout failed.",
                 CompletionUsage(input_tokens=10, output_tokens=5),
-                False,
+                blank,
                 "anthropic",
                 "claude-opus-5-5",
             )
@@ -136,6 +139,7 @@ class _World:
     [
         ("agent", TerminationReason.UPSTREAM, "agent"),
         ("write_fails", TerminationReason.UPSTREAM, "plain"),
+        ("answers_blank", TerminationReason.UPSTREAM, "plain"),
         ("budget_refused", TerminationReason.ADMISSION_CHANNEL_BUDGET_EXCEEDED, "plain"),
         ("refused_fire", "owner_not_allowed", "plain"),
         ("cut_by_update", TerminationReason.INTERRUPTED, "plain"),
@@ -154,7 +158,7 @@ async def test_the_owner_gets_the_agents_words_or_the_plain_card(
     """A refusal, a run an update cut short and a reported problem get the card with no
     call; a failed send is an issue, never resent."""
     row = await _routine(db_session, "discord")
-    world = _World(monkeypatch, write_fails=case == "write_fails")
+    world = _World(monkeypatch, write_fails=case == "write_fails", blank=case == "answers_blank")
     world.send_fails = case == "send_fails"
 
     await world.notifier(db_session_factory, row)(row, reason, True)
@@ -166,13 +170,14 @@ async def test_the_owner_gets_the_agents_words_or_the_plain_card(
         ]
         assert held == [1, 0], "sent once"
 
-    calls = 1 if case in ("agent", "write_fails", "send_fails") else 0
+    calls = 1 if case in ("agent", "write_fails", "send_fails", "answers_blank") else 0
     assert len(world.calls) == calls, "the agent writes only for a run that failed"
     if calls:
         call = world.calls[0]
         assert call["system"] == "You are Analyst." and "tools" not in call, "its own, no tools"
         assert "Weekly readout" in call["prompt"], "from the facts"
-    assert world.metered == (["owner_notice"] if case in ("agent", "send_fails") else [])
+    metered = case in ("agent", "send_fails", "answers_blank")
+    assert world.metered == (["owner_notice"] if metered else []), "a blank answer is paid"
     [notice] = world.sent
     assert (notice.text is not None) == (case in ("agent", "send_fails")), "the card otherwise"
     assert notice.title == {
@@ -328,7 +333,11 @@ async def _claim(sm: async_sessionmaker[AsyncSession], row: RoutineRow, *, hour:
     """`row` as the scheduler claims it at `hour` o'clock."""
     at = datetime(2026, 12, 1, hour, tzinfo=UTC)
     async with sm() as s, s.begin():
-        await s.execute(update(Routine).where(Routine.id == row.id).values(last_fired_at=at))
+        await s.execute(
+            update(Routine)
+            .where(Routine.id == row.id)
+            .values(last_fired_at=at, last_finished_at=None, last_finished_claim_at=None)
+        )
     async with sm() as s:
         claimed = await get_routine(s, row.id, tenant_id=row.tenant_id)
     assert claimed is not None

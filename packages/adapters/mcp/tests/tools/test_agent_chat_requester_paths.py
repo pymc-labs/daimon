@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import functools
 import re
 import uuid
 from collections.abc import Callable
@@ -46,6 +47,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.session_settle_state import AgentChatSession, SessionProvenance
 from daimon.testing import AGENT_ID, build_turn_router
 from daimon.testing.factories import make_ledger_entry, make_platform_principal, make_tenant
+from daimon.testing.source_scan import docstring_ids
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, session_response
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
@@ -181,6 +183,7 @@ _DRIVER_STATE = {
 _REPO = _MCP_ROOT.parents[4].parent
 
 
+@functools.cache
 def _source_functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]]:
     """Every function in the non-test Python of packages/ and apps/."""
     found: list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef]] = []
@@ -214,6 +217,7 @@ _DRIVER_STATE_READERS = {
     "unattended_turn",
     "find_agent_chat_session",
     "count_agent_chat_provenance_for_account",
+    "conversation_grant_of",
 }
 #: Writers outside the fence that only clear where a session came from, for an account's
 #: erasure or its tenant's deletion; no send decides from those columns.
@@ -287,8 +291,12 @@ def test_the_state_that_names_a_driver_is_written_only_under_the_session_fence()
             "packages/core/daimon/core/agent_chat_requester.py:record_driver"
         }, writer
     assert callers("erase_agent_chat_provenance_for_tenant") == {
-        "packages/core/daimon/core/stores/tenants.py:delete_tenant",
+        "packages/core/daimon/core/stores/tenants.py:_delete_locked_tenant",
         "packages/core/daimon/core/stores/tenant_retirement.py:begin_retirement",
+    }
+    assert callers("_delete_locked_tenant") == {
+        "packages/core/daimon/core/stores/tenants.py:delete_tenant",
+        "packages/core/daimon/core/stores/tenants.py:delete_retired_tenant",
     }
     # The account eraser is an `erasure.ERASABLE` entry, named there and nowhere else.
     users = {
@@ -327,6 +335,7 @@ _NAMES_THE_COLUMNS = {
     "packages/core/alembic/versions/0230_agent_chat_signed_in.py": "adds a column",
     "packages/core/alembic/versions/0231_agent_chat_send_count.py": "adds two columns",
     "packages/core/alembic/versions/0232_agent_chat_session_grant.py": "adds three columns",
+    "packages/core/alembic/versions/0291_company_data_read.py": "adds a column",
 }
 
 
@@ -340,6 +349,7 @@ def test_no_other_file_names_the_agent_chat_columns() -> None:
         "agent_chat_grant",
         "agent_chat_channel",
         "agent_chat_account_id",
+        "agent_chat_company_data_read_at",
     )
     naming = sorted(
         str(path.relative_to(_REPO))
@@ -1065,3 +1075,294 @@ async def test_a_continue_binds_the_relay_vault_of_a_session_started_before(
         await _continue_turn_impl(runtime, world.auth, _EXISTING, "hi")
     assert refresh.await_args is not None
     assert refresh.await_args.kwargs["agent_chat"] == (_EXISTING if opted_in else None)
+
+
+_DESTRUCTIVE_TENANT_ENTRIES = {
+    "delete_tenant",
+    "delete_retired_tenant",
+    "delete_after_retirement",
+    "begin_retirement",
+    "retire_with_result",
+    "retire",
+    "purge_batch",
+    "delete_identity_batch",
+}
+
+
+def _entry_call(call: ast.Call) -> str | None:
+    target = call.args[0] if _called(call) == "partial" and call.args else call.func
+    if isinstance(target, ast.Name):
+        if target.id == "retire" and not any(
+            keyword.arg == "tenant_id" for keyword in call.keywords
+        ):
+            return None
+        return target.id
+    if not isinstance(target, ast.Attribute):
+        return None
+    if target.attr == "retire" and (
+        not isinstance(target.value, ast.Name) or target.value.id != "tenant_retirement"
+    ):
+        return None
+    return target.attr
+
+
+def _missing_tenant_doors(tree: ast.AST) -> list[int]:
+    return [
+        call.lineno
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and _entry_call(call) in _DESTRUCTIVE_TENANT_ENTRIES
+        and not any(keyword.arg == "doors" for keyword in call.keywords)
+    ]
+
+
+def _writes_lifecycle_pair(fn: ast.AST) -> bool:
+    lifecycle = {"archived_at", "retired_at"}
+    nodes = tuple(ast.walk(fn))
+    tenant_write = any(
+        isinstance(node, ast.Call)
+        and _called(node) in {"update", "insert", "pg_insert"}
+        and node.args
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "Tenant"
+        for node in nodes
+    )
+    writes_field = any(
+        isinstance(node, ast.keyword)
+        and node.arg in lifecycle
+        or isinstance(node, ast.Constant)
+        and node.value in ("archived_at", "retired_at")
+        for node in nodes
+    )
+    return (
+        tenant_write
+        and writes_field
+        or any(
+            isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Store)
+            and node.attr in lifecycle
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "tenant"
+            or isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and re.search(
+                r"\bUPDATE\s+tenants\s+SET\s+(?:archived_at|retired_at)\s*=", node.value, re.I
+            )
+            for node in nodes
+        )
+    )
+
+
+_IDENTITY_MODELS = {"Account", "CliPrincipal", "PlatformPrincipal"}
+_IDENTITY_TABLES = {"accounts", "cli_principals", "platform_principals"}
+
+
+def _identity_write_shapes(tree: ast.AST) -> set[str]:
+    shapes: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = _called(node)
+            if name in _IDENTITY_MODELS:
+                shapes.add("insert")
+            if name in {"insert", "pg_insert", "delete"} and node.args:
+                table = node.args[0]
+                if isinstance(table, ast.Attribute) and table.attr == "__table__":
+                    table = table.value
+                if isinstance(table, ast.Name) and table.id in _IDENTITY_MODELS:
+                    shapes.add("delete" if name == "delete" else "insert")
+        for spelling in _strings(node):
+            for verb, table in re.findall(
+                r"\b(INSERT\s+INTO|DELETE\s+FROM)\s+(accounts|cli_principals|platform_principals)\b",
+                spelling,
+                re.I,
+            ):
+                if table.lower() in _IDENTITY_TABLES:
+                    shapes.add(verb.split()[0].lower())
+    return shapes
+
+
+def test_tenant_destructive_entries_and_lifecycle_writers_are_shared() -> None:
+    assert _missing_tenant_doors(ast.parse("await delete_tenant(session, tenant_id=item)")) == [1]
+    assert _missing_tenant_doors(
+        ast.parse("op = partial(delete_retired_tenant, review=review)")
+    ) == [1]
+    assert (
+        _missing_tenant_doors(
+            ast.parse("await delete_tenant(session, tenant_id=item, doors=doors)")
+        )
+        == []
+    )
+    for shape in (
+        "tenant.retired_at = None",
+        "update(Tenant).values(archived_at=now)",
+        "values['archived_at'] = now; update(Tenant).values(**values)",
+        "pg_insert(Tenant).on_conflict_do_update(set_={'retired_at': None})",
+        'text("UPDATE tenants SET archived_at = :now")',
+    ):
+        assert _writes_lifecycle_pair(ast.parse(shape)), shape
+    assert not _writes_lifecycle_pair(ast.parse("update(Artifact).values(archived_at=now)"))
+
+    assert _missing_tenant_doors(ast.parse("await session.retire()")) == []
+    assert _missing_tenant_doors(
+        ast.parse("await tenant_retirement.retire(sm, tenant_id=item)")
+    ) == [1]
+    assert _identity_write_shapes(ast.parse("db.add(Account(tenant_id=owner))")) == {"insert"}
+    assert _identity_write_shapes(ast.parse("insert(PlatformPrincipal.__table__)")) == {"insert"}
+    assert _identity_write_shapes(
+        ast.parse('text("DELETE FROM cli_principals WHERE id = :id")')
+    ) == {"delete"}
+
+    functions = _source_functions()
+    missing = {where: lines for where, fn in functions if (lines := _missing_tenant_doors(fn))}
+    assert missing == {}, "destructive tenant calls pass their declared receivers"
+
+    core = "packages/core/daimon/core"
+    cli = "packages/adapters/cli/daimon/adapters/cli/commands/tenants.py"
+    teams = "packages/adapters/teams/daimon/adapters/teams/installations.py"
+    assert {where for where, fn in functions if _writes_lifecycle_pair(fn)} == {
+        f"{core}/defaults/provisioning.py:provision_tenant",
+        f"{core}/defaults/provisioning.py:archive_tenant",
+        f"{core}/defaults/provisioning.py:teardown_slack_install",
+        f"{core}/stores/tenants.py:set_provision_status",
+        f"{core}/stores/teams_installations.py:delete_teams_installation",
+        f"{core}/stores/tenant_retirement.py:begin_retirement",
+        f"{core}/stores/tenant_retirement.py:finish_retirement",
+    }
+    calls = [
+        (where, _entry_call(call))
+        for where, fn in functions
+        for call in ast.walk(fn)
+        if isinstance(call, ast.Call)
+    ]
+    assert {
+        (where, entry)
+        for where, entry in calls
+        if entry
+        in {
+            "delete_tenant",
+            "delete_retired_tenant",
+            "delete_after_retirement",
+        }
+    } == {
+        (f"{cli}:tenants_delete", "delete_after_retirement"),
+        (f"{core}/tenant_retirement.py:delete_after_retirement", "delete_retired_tenant"),
+    }
+    identity_writers = [
+        (where, _identity_write_shapes(fn))
+        for where, fn in functions
+        if where.startswith(core + "/")
+    ]
+    assert {where for where, shapes in identity_writers if "insert" in shapes} == {
+        f"{core}/stores/identity.py:get_or_create_cli_principal",
+        f"{core}/stores/identity.py:get_or_create_platform_principal",
+        f"{core}/stores/identity.py:create_platform_principal",
+        f"{core}/defaults/provisioning.py:provision_tenant",
+    }
+    assert {where for where, shapes in identity_writers if "delete" in shapes} == {
+        f"{core}/stores/accounts.py:delete_account",
+    }
+    assert {
+        where for where, name in calls if name == "delete_account" and where.startswith(core + "/")
+    } == {
+        f"{core}/purge.py:_purge_account_transaction",
+    }
+    assert {
+        where
+        for where, name in calls
+        if name == "_delete_selected" and where.startswith(core + "/")
+    } == {
+        f"{core}/stores/tenant_erasure.py:delete_identity_batch",
+    }
+    assert sorted(
+        where for where, name in calls if name == "restore" and where.startswith(teams)
+    ) == [
+        f"{teams}:_record_chat",
+        f"{teams}:observe",
+        f"{teams}:observe",
+        f"{teams}:on_install",
+    ]
+    (restore,) = [fn for where, fn in functions if where == f"{teams}:restore"]
+    assert any(
+        isinstance(call, ast.Call)
+        and _called(call) == "set_provision_status"
+        and any(
+            kw.arg == "clear_archive"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is True
+            for kw in call.keywords
+        )
+        for call in ast.walk(restore)
+    )
+
+
+def _tenant_text_findings(tree: ast.AST) -> list[int]:
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    docs = docstring_ids(tree)
+    findings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Constant, ast.JoinedStr)) or id(node) in docs:
+            continue
+        parent = parents.get(node)
+        if isinstance(parent, ast.JoinedStr):
+            continue
+        tenant_diagnostic = " ".join(_strings(node)).startswith(
+            (
+                "This tenant changed",
+                "The reviewed retirement",
+                "The tenant is busy",
+                "Other records still depend on this tenant",
+                "Accounts kept arriving",
+                "I couldn't confirm whether this cleanup step finished",
+                "tenant ",
+            )
+        )
+        private_error = isinstance(parent, ast.Call) and _called(parent) in {
+            "StoreError",
+            "TenantMissingError",
+            "TenantCommitUncertainError",
+            "SettlePending",
+        }
+        if tenant_diagnostic and not private_error:
+            findings.append(node.lineno)
+        if any(
+            " · " in value or re.search(r"\b(?:Discord|Slack|Teams)\b", value)
+            for value in _strings(node)
+        ):
+            findings.append(node.lineno)
+    return findings
+
+
+def test_tenant_erasure_text_contract() -> None:
+    for source in (
+        'MESSAGE = "This tenant changed during cleanup. This command stopped."',
+        'run(uncertain=TenantCommitUncertain("The tenant is busy."))',
+        'def retire(message="This tenant changed during cleanup. This command stopped."): pass',
+        'raise StoreError("Ask a Discord admin.")',
+        'raise StoreError("Wait · try again")',
+    ):
+        assert _tenant_text_findings(ast.parse(source)) == [1], source
+    assert (
+        _tenant_text_findings(
+            ast.parse(
+                'run(uncertain=TenantCommitUncertainError("The tenant is busy."))',
+            )
+        )
+        == []
+    )
+
+    core = _REPO / "packages/core/daimon/core"
+    lifecycle = core / "stores/tenant_erasure.py"
+    required = {
+        lifecycle: {"TenantMissingError", "TenantDependentsError"},
+        core / "tenant_retirement.py": {"TenantCommitUncertainError"},
+    }
+    for path, names in required.items():
+        tree = ast.parse(path.read_text())
+        assert names <= {
+            node.name
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+            and any(isinstance(base, ast.Name) and base.id == "StoreError" for base in node.bases)
+        }
+    for path in (lifecycle, core / "tenant_retirement.py", core / "stores/tenant_retirement.py"):
+        assert _tenant_text_findings(ast.parse(path.read_text())) == [], path.relative_to(_REPO)

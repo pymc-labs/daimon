@@ -22,12 +22,14 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import daimon.adapters.mcp.tools.routines as _routines_mod
+import discord
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core import routine_service
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
@@ -928,7 +930,7 @@ def _text_channel(
     return channel
 
 
-def _private_thread(*, parent: object, caller_is_member: bool) -> object:
+def _private_thread(*, parent: object, caller_is_member: bool) -> MagicMock:
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -944,7 +946,7 @@ def _private_thread(*, parent: object, caller_is_member: bool) -> object:
         thread.fetch_member = AsyncMock(return_value=object())
     else:
         thread.fetch_member = AsyncMock(
-            side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "no")
+            side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
         )
     return thread
 
@@ -1296,16 +1298,28 @@ async def test_create_routine_refuses_a_discord_channel_the_caller_cannot_post_i
         )
 
 
-async def test_create_routine_refuses_a_private_thread_the_caller_is_not_in(
+@pytest.mark.parametrize(
+    ("payload", "error_type", "message"),
+    [
+        ({"code": 10007}, ToolError, "You can't post"),
+        ({"code": 10004}, ToolFailedForNow, "Try again"),
+        ({"code": 10013}, ToolFailedForNow, "Try again"),
+        ("<html>gone</html>", ToolFailedForNow, "Try again"),
+    ],
+)
+async def test_create_routine_requires_confirmed_private_thread_membership(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, int] | str,
+    error_type: type[ToolError],
+    message: str,
 ) -> None:
     parent = _text_channel()
-    _discord_channels(
-        monkeypatch, {1234: _private_thread(parent=parent, caller_is_member=False), 444: parent}
-    )
-    with pytest.raises(ToolError, match="You can't post"):
+    thread = _private_thread(parent=parent, caller_is_member=False)
+    thread.fetch_member.side_effect = discord.NotFound(MagicMock(status=404), payload)
+    _discord_channels(monkeypatch, {1234: thread, 444: parent})
+    with pytest.raises(error_type, match=message):
         await _create(
             committing_sessionmaker,
             db_session,

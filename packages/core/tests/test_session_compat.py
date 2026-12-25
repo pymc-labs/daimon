@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any
+from uuid import UUID
 
 import pytest
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
@@ -349,6 +350,57 @@ def test_decision_is_reuse_when_recorded_and_desired_are_identical() -> None:
     assert decision == ReuseAsIs(), "identical snapshots must reuse the session untouched"
 
 
+@pytest.fixture
+def receiver_snapshot() -> dict[str, Any]:
+    return {
+        **make_snapshot(vault_id="vault-1").model_dump(mode="json"),
+        "chat_session_id": str(UUID(int=1)),
+        "door_mount": {
+            "relay_vault_id": "vault-2",
+            "slots": [
+                {
+                    "name": "item-a",
+                    "digest": "digest-1",
+                    "local_url": "https://example.org/item-a",
+                    "channel_scoped": False,
+                    "credential_id": "cred-1",
+                    "first_jti": str(UUID(int=2)),
+                },
+            ],
+        },
+    }
+
+
+def test_receiver_grant_cannot_satisfy_new_management_vault(
+    receiver_snapshot: dict[str, Any],
+) -> None:
+    recorded = SessionSnapshot.model_validate(receiver_snapshot)
+    desired = make_snapshot(vault_id=recorded.vault_id, chat_session_id=recorded.chat_session_id)
+    assert _decide_session_compatibility(recorded=recorded, desired=desired) == ReplaceSession(
+        reasons=("vault",)
+    ), "a receiver grant alone cannot satisfy management"
+    desired = desired.model_copy(update={"repo_branch": "topic", "mcp_hold": "hold-1"})
+    assert _decide_session_compatibility(recorded=recorded, desired=desired) == ReplaceSession(
+        reasons=("repo_branch", "vault", "credential_hold")
+    ), "the vault reason keeps its position among the other differences"
+
+
+@pytest.mark.parametrize("case", ["no-management", "execution-vault", "legacy-management"])
+def test_only_a_historical_receiver_mount_requires_replacement(
+    receiver_snapshot: dict[str, Any], case: str
+) -> None:
+    if case == "execution-vault":
+        receiver_snapshot["door_mount"]["execution_vault_id"] = "vault-3"
+    elif case == "legacy-management":
+        del receiver_snapshot["door_mount"]
+    recorded = SessionSnapshot.model_validate(receiver_snapshot)
+    grant = None if case == "no-management" else recorded.chat_session_id
+    desired = make_snapshot(vault_id="vault-1", chat_session_id=grant)
+    assert (recorded.door_mount is None) == (case == "legacy-management"), "read the recorded form"
+    expected = ReuseAsIs() if recorded.door_mount is None else ReplaceSession(reasons=("vault",))
+    assert _decide_session_compatibility(recorded=recorded, desired=desired) == expected
+
+
 def test_app_token_swap_keeps_session_but_repo_set_change_replaces_it() -> None:
     url = "https://github.com/example/one"
     recorded = make_snapshot(
@@ -423,6 +475,19 @@ def test_decision_replaces_session_when_one_identity_field_differs(
     assert decision == ReplaceSession(reasons=(reason,)), (
         f"a change to {field} is only reachable by replacing the session, reported as {reason!r}"
     )
+
+
+def test_a_changed_loadable_skill_replaces_the_session_and_the_same_set_does_not() -> None:
+    """Dynamic: adding, removing or re-pinning a skill left to load replaces the session, as
+    a change to attached skills does; the same set keeps it."""
+    held = make_snapshot(loadable_skills=(("skill_a", "1"),))
+    for changed in ((("skill_a", "2"),), (("skill_a", "1"), ("skill_b", "1")), ()):
+        decision = _decide_session_compatibility(
+            recorded=held, desired=make_snapshot(loadable_skills=changed)
+        )
+        assert decision == ReplaceSession(reasons=("skills",)), f"{changed} replaces it"
+    same = make_snapshot(loadable_skills=(("skill_a", "1"),))
+    assert _decide_session_compatibility(recorded=held, desired=same) == ReuseAsIs(), "kept"
 
 
 def test_identity_reasons_are_in_fixed_order_when_several_fields_differ() -> None:

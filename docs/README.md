@@ -17,6 +17,7 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 - [Open the web app](web.md).
 <!-- /knowledge -->
 - [Connect a tool](mcp-servers.md).
+- [Add a skill a server serves](mcp-skills.md).
 - [Build a tool server](door-package.md) that Daimon calls with a signed identity.
 
 ## Run it yourself
@@ -24,6 +25,8 @@ Daimon is a governance layer for enterprise agent workflows. Define who can use 
 [Choose a model provider](providers.md), [set up a deployment](self-hosting.md) and [set usage limits](billing.md). See the [architecture](architecture.md) for what runs where.
 
 [Import people and routines](imports.md) from another system or [connect a context provider](context.md).
+
+[Move a workspace to a signed tool server](switch-day.md).
 
 ## Reference
 

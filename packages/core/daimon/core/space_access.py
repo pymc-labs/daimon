@@ -46,6 +46,8 @@ from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_tool_rules import (
     _NEW_KEY,  # pyright: ignore[reportPrivateUsage]
+    StoredAgentToolRule,
+    current_rows,
 )
 from daimon.core.stores.spaces import GrantRow, KeyRow, RuleRow, SignInRow, SpaceIds, SpaceRows
 from daimon.core.tool_safety import ResolvedAgentToolRule, stricter_agent_tool_rule
@@ -315,6 +317,12 @@ def server_rules(
     `daimon.core.stores.agent_tool_rules` reads them. A row no Space holds yet (the calling
     agent's own, which the caller reads for that agent alone: `stores.spaces.rule_rows`)
     holds wherever its room does, and only a deny or an ask of it, as a narrowing Space's."""
+    return resolve_server_matches(server_matches(place, spaces, rules=rules, server_url=server_url))
+
+
+def server_matches(
+    place: Place, spaces: Spaces, *, rules: Iterable[RuleRow], server_url: str
+) -> Iterable[tuple[str, RuleRow]]:
     visible = visible_spaces(place, spaces)
     sources = rule_sources(place, spaces)
     # Every row that may speak here, cleared and allowing ones included, so that a row under
@@ -325,17 +333,31 @@ def server_rules(
         if (r.channel_id is None or r.channel_id == visible.room)
         and (r.space_id is None or r.space_id in sources)
     ]
-    held = {(r.space_id, r.channel_id, r.tool_key) for r in rows}
-    found: dict[str, ResolvedAgentToolRule] = {}
-    for r in rows:
-        key = current_tool_key(r.tool_key)
-        if key != r.tool_key and (r.space_id, r.channel_id, key) in held:
-            continue
+    for r in current_rows(rows, key=lambda row: ((row.space_id, row.channel_id), row.tool_key)):
         if r.rule is None or not same_mcp_url(r.server_url, server_url):
             continue
         if r.space_id not in visible.order and r.rule not in ("deny", "ask"):
             continue  # outside the Spaces in reach, only a rule that narrows holds
-        tool, rule = _tool(key), ResolvedAgentToolRule(rule=r.rule, scope=r.rule_scope)
+        yield _tool(current_tool_key(r.tool_key)), r
+
+
+def current_space_rows(rows: Iterable[StoredAgentToolRule]) -> list[StoredAgentToolRule]:
+    return current_rows(
+        rows,
+        key=lambda r: (
+            (r.tenant_id, r.space_id, r.agent_id if r.space_id is None else None, r.channel_id),
+            r.tool_key,
+        ),
+    )
+
+
+def resolve_server_matches(
+    matches: Iterable[tuple[str, RuleRow]],
+) -> dict[str, ResolvedAgentToolRule]:
+    found: dict[str, ResolvedAgentToolRule] = {}
+    for tool, row in matches:
+        # The matching iterator excludes clears before yielding any row.
+        rule = ResolvedAgentToolRule.model_validate({"rule": row.rule, "scope": row.rule_scope})
         found[tool] = stricter_agent_tool_rule(found.get(tool), rule) or rule
     return found
 
@@ -505,6 +527,7 @@ __all__ = [
     "Spaces",
     "Standing",
     "Visible",
+    "current_space_rows",
     "current_tool_key",
     "load_spaces",
     "normalize_channel_id",
@@ -512,8 +535,10 @@ __all__ = [
     "resolve_credentials",
     "resolve_place",
     "resolve_repo_grants",
+    "resolve_server_matches",
     "rule_for",
     "rule_sources",
+    "server_matches",
     "server_rules",
     "spaces_from",
     "visible_spaces",

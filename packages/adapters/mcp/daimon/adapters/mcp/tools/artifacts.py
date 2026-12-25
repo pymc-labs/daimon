@@ -28,6 +28,7 @@ from daimon.adapters.mcp.middleware.capability_gate import absent_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import call_place
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
 from daimon.adapters.mcp.tools._scopes import require_scope, scope_tags
 from daimon.adapters.mcp.tools.setup_target import (
     get_web_turn_origin,
@@ -248,13 +249,21 @@ async def hub_call(runtime: McpRuntime, auth: AuthIdentity, agent_id: str, tool:
 
 
 async def _usable(
-    runtime: McpRuntime, db: AsyncSession, auth: AuthIdentity, slug: str, *, watch: bool = False
+    runtime: McpRuntime,
+    db: AsyncSession,
+    auth: AuthIdentity,
+    slug: str,
+    *,
+    watch: bool = False,
+    for_update: bool = False,
 ) -> tuple[ArtifactRow, access.Role]:
     """The page at `slug` and the caller's role, when tools may touch it. A page the caller
     cannot use reads as missing, so a name never confirms a page they may not see. A watch
     is fed without the chat's admin standing (`store.tool_role`), so it is made without it;
     a locked page takes none."""
-    artifact = await store.get_by_slug(db, tenant_id=auth.tenant_id, slug=slug)
+    artifact = await store.get_by_slug(
+        db, tenant_id=auth.tenant_id, slug=slug, for_update=for_update
+    )
     role: access.Role = "none"
     if artifact is not None and artifact.lock is not None:
         role = "none" if watch else await _lock_role(runtime, db, auth, artifact, artifact.lock)
@@ -294,7 +303,7 @@ async def _lock_role(
             if pinned and live and sealed and run.run_as_account_id == auth.account_id
             else "none"
         )
-    place = await call_place(runtime, auth)
+    place = await call_place(runtime, auth, session=db)
     own_dm = place.entry == "turn" and place.kind == "dm" and place.person == auth.account_id
     return role if own_dm and place.attended else "none"
 
@@ -508,7 +517,9 @@ async def publish_impl(
     now = datetime.now(UTC)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            existing = await store.get_by_slug(db, tenant_id=auth.tenant_id, slug=slug)
+            existing = await store.get_by_slug(
+                db, tenant_id=auth.tenant_id, slug=slug, for_update=True
+            )
             role: access.Role = "none"
             if existing is not None:
                 role = await _caller_role(runtime, db, auth, caller, existing)
@@ -765,7 +776,7 @@ async def write_impl(
         checked = await _check_sources(runtime, first, sources)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            artifact, role = await _usable(runtime, db, auth, slug)
+            artifact, role = await _usable(runtime, db, auth, slug, for_update=True)
             if await _woken_by_outside_page(db, auth, now) and (
                 await store.visible_outside_workspace(db, artifact)
             ):
@@ -842,7 +853,7 @@ async def delete_impl(
     await _admit(runtime, auth)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            artifact, role = await _usable(runtime, db, auth, slug)
+            artifact, role = await _usable(runtime, db, auth, slug, for_update=True)
             await store.delete_artifact(db, artifact, role=role, now=datetime.now(UTC))
     return f"Deleted page {slug!r} with its versions, data and watches."
 
@@ -858,7 +869,7 @@ async def transfer_impl(
     caller = await _admit(runtime, auth)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            artifact, role = await _usable(runtime, db, auth, slug)
+            artifact, role = await _usable(runtime, db, auth, slug, for_update=True)
             saved = await store.transfer(
                 db,
                 artifact,
@@ -889,10 +900,10 @@ async def create_page_watch(
     caller = await _admit(runtime, auth)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            artifact, role = await _usable(runtime, db, auth, slug, watch=True)
+            # Serialize admission and the watch caps with other page writes.
+            artifact, role = await _usable(runtime, db, auth, slug, watch=True, for_update=True)
             if not artifact.events:
                 raise ToolError(f"Page {slug!r} does not send events. Turn events on first.")
-            await store.lock(db, artifact)  # two makers cannot both pass the caps below
             live = [
                 w
                 for w in await watches.page_watches(
@@ -1161,14 +1172,22 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
         auth, agent_id = await resolve(ctx, daimon_id)
         return auth, await hub_call(runtime, auth, agent_id, tool)
 
-    @mcp.tool(name="artifact_upload_url", description=_hub_doc("artifact_upload_url"))
+    @mcp.tool(
+        name="artifact_upload_url",
+        annotations=HUB_LABELS["artifact_upload_url"],
+        description=_hub_doc("artifact_upload_url"),
+    )
     async def hub_upload_url(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, filename: str = "page.html"
     ) -> UploadSlot:
         auth, _ = await person_of(ctx, daimon_id, "artifact_upload_url")
         return await upload_url_impl(runtime, auth, filename)
 
-    @mcp.tool(name="artifact_publish", description=_hub_doc("artifact_publish"))
+    @mcp.tool(
+        name="artifact_publish",
+        annotations=HUB_LABELS["artifact_publish"],
+        description=_hub_doc("artifact_publish"),
+    )
     async def hub_publish(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
@@ -1208,19 +1227,31 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
             rules=rules,
         )
 
-    @mcp.tool(name="artifact_list", description=_hub_doc("artifact_list"))
+    @mcp.tool(
+        name="artifact_list",
+        annotations=HUB_LABELS["artifact_list"],
+        description=_hub_doc("artifact_list"),
+    )
     async def hub_list(ctx: Context, daimon_id: str) -> Pages:  # pyright: ignore[reportUnusedFunction]
         auth, _ = await person_of(ctx, daimon_id, "artifact_list")
         return await list_impl(runtime, auth)
 
-    @mcp.tool(name="artifact_source", description=_hub_doc("artifact_source"))
+    @mcp.tool(
+        name="artifact_source",
+        annotations=HUB_LABELS["artifact_source"],
+        description=_hub_doc("artifact_source"),
+    )
     async def hub_source(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, slug: str, version: int | None = None
     ) -> SourceLink:
         auth, by = await person_of(ctx, daimon_id, "artifact_source")
         return await source_impl(runtime, auth, by=by, slug=slug, version=version)
 
-    @mcp.tool(name="artifact_db_query", description=_hub_doc("artifact_db_query"))
+    @mcp.tool(
+        name="artifact_db_query",
+        annotations=HUB_LABELS["artifact_db_query"],
+        description=_hub_doc("artifact_db_query"),
+    )
     async def hub_db_query(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
@@ -1243,7 +1274,11 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
             doc_id=doc_id,
         )
 
-    @mcp.tool(name="artifact_db_write", description=_hub_doc("artifact_db_write"))
+    @mcp.tool(
+        name="artifact_db_write",
+        annotations=HUB_LABELS["artifact_db_write"],
+        description=_hub_doc("artifact_db_write"),
+    )
     async def hub_db_write(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         daimon_id: str,
@@ -1270,12 +1305,20 @@ def register_hub_artifact_tools(mcp: FastMCP, runtime: McpRuntime, resolve: HubR
             sources=sources or (),
         )
 
-    @mcp.tool(name="artifact_delete", description=_hub_doc("artifact_delete"))
+    @mcp.tool(
+        name="artifact_delete",
+        annotations=HUB_LABELS["artifact_delete"],
+        description=_hub_doc("artifact_delete"),
+    )
     async def hub_delete(ctx: Context, daimon_id: str, slug: str) -> str:  # pyright: ignore[reportUnusedFunction]
         auth, by = await person_of(ctx, daimon_id, "artifact_delete")
         return await delete_impl(runtime, auth, by=by, slug=slug)
 
-    @mcp.tool(name="artifact_transfer", description=_hub_doc("artifact_transfer"))
+    @mcp.tool(
+        name="artifact_transfer",
+        annotations=HUB_LABELS["artifact_transfer"],
+        description=_hub_doc("artifact_transfer"),
+    )
     async def hub_transfer(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, daimon_id: str, slug: str, person: str
     ) -> Handed:

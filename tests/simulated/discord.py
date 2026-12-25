@@ -12,6 +12,7 @@ from daimon.adapters.discord.confirm_click import (
     _ClickAdapter,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.discord.tool_confirmation import confirmation_requester
+from daimon.adapters.discord.views import CancelView
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.discord_ingress import IngressHTTP
 from daimon.testing.discord_surface import OfflineDiscordGateway
@@ -27,7 +28,7 @@ if TYPE_CHECKING:
     from discord.types.guild import Guild as GuildPayload
     from discord.types.user import User as UserPayload
 
-GUILD, CHANNEL, PERSON, BOT, DM = 4100, 4101, 4103, 4104, 4199
+GUILD, CHANNEL, PERSON, BOT, DM = 4100, 4101, 4103, 154000000000000104, 4199
 
 
 class _HTTP(IngressHTTP):
@@ -37,7 +38,7 @@ class _HTTP(IngressHTTP):
 
     async def get_member(self, guild_id: int, member_id: int) -> dict[str, Any]:
         return {
-            "user": _user(member_id),
+            "user": _user(member_id, bot=member_id == BOT),
             "roles": [],
             "joined_at": "2026-11-01T00:00:00+00:00",
             "deaf": False,
@@ -114,6 +115,8 @@ class Discord:
         self.bot = _Bot(
             runtime=runtime, intents=discord.Intents.none(), http_client=cast(HTTPClient, self.http)
         )
+        # One guild sends no bursts to share a read, and no test waits out the quiet window.
+        self.bot._audience_sync._debounce_s = 0.0  # pyright: ignore[reportPrivateUsage]
 
     async def install(self) -> None:
         """The guild-join path: provision the tenant, then seed its defaults."""
@@ -140,9 +143,11 @@ class Discord:
         await self.bot._async_setup_hook()  # pyright: ignore[reportPrivateUsage]
         state = self.bot._connection  # pyright: ignore[reportPrivateUsage]
         state.user = discord.ClientUser(state=state, data=cast("UserPayload", _user(BOT, bot=True)))
+        # Discord always includes the bot's own member in the gateway guild payload.
+        data = {**_guild(), "members": [await self.http.get_member(GUILD, BOT)]}
         guild = discord.Guild(
             state=state,
-            data=cast("GuildPayload", _guild()),
+            data=cast("GuildPayload", data),
         )
         channel = discord.TextChannel(
             state=state,
@@ -155,6 +160,7 @@ class Discord:
             data = json.loads(made.response_json)
             guild._add_thread(discord.Thread(guild=guild, state=state, data=data))  # pyright: ignore[reportPrivateUsage]
         self.http.connection_state, self.http.guild_id, self.http.bot_user_id = state, GUILD, BOT
+        self.bot.dispatch("connect")
         return guild
 
     async def say(self, text: str, *, thread: int | None = None) -> list[str]:
@@ -200,7 +206,7 @@ class Discord:
         return [_text(p) for p in self.http.posts[start:]]
 
     async def press(self, label: str) -> list[str]:
-        """Click a live Confirm card's button through the gateway's interaction parser."""
+        """Click a live card's button through the gateway's interaction parser."""
         state = self.bot._connection  # pyright: ignore[reportPrivateUsage]
         found = self._card(label)
         assert found is not None, f"no live card with a {label!r} button: {self.texts()}"
@@ -248,7 +254,19 @@ class Discord:
         views = self.bot._connection._view_store._views  # pyright: ignore[reportPrivateUsage]
         for message_id, items in views.items():
             for (_, custom_id), item in items.items():
-                if getattr(item, "label", None) == label and confirmation_requester(item.view):
+                if getattr(item, "label", None) != label:
+                    continue
+                if (
+                    label == "Stop"
+                    and isinstance(item.view, CancelView)
+                    and any(
+                        message.message_id == str(message_id) and "Stop" in message.component_labels
+                        for surface in self.http.surfaces.values()
+                        for message in surface.surviving_messages()
+                    )
+                ):
+                    return cast(int, message_id), custom_id
+                if label != "Stop" and confirmation_requester(item.view):
                     return cast(int, message_id), custom_id
         return None
 

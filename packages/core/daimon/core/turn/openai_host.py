@@ -26,6 +26,7 @@ from daimon.core.mux_backend import (
 )
 from daimon.core.pricing import ProviderPrice
 from daimon.core.session_compat import ReplaceSession
+from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.admission import reauthorize
@@ -62,11 +63,22 @@ from daimon.core.turn.replace_binding import (
     retire_session,
 )
 from daimon.core.turn.runtimes import HostedBackend
+from daimon.core.turn.session_skills import (
+    fetches_skill_files,
+    session_channel_skills,
+    tell_skill_notices,
+)
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
-from mux.contracts.resources import ProviderBinding, ResourceBinding, Session, SessionSpec
+from mux.contracts.resources import (
+    SESSION_CREATED,
+    ProviderBinding,
+    ResourceBinding,
+    Session,
+    SessionSpec,
+)
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import (
     Authorization,
@@ -74,6 +86,7 @@ from mux.drivers.openai import (
     OpenAIDriver,
     SessionControls,
     Transport,
+    artifact_route,
 )
 from mux.errors import (
     ContinuityLost,
@@ -82,6 +95,7 @@ from mux.errors import (
     ScopeViolation,
     UnsupportedCapability,
 )
+from mux.profiles import get_profile
 from mux.profiles.openai import NATIVE_MODELS, PERSISTENT_WORKSPACE
 from mux.state.lease import Lease, Slot
 from mux.state.operations import request_digest
@@ -121,6 +135,7 @@ class OpenAIHostRuntime(TurnRuntime):
     authorization: Authorization
     controls: SessionControls
     mcp_secrets: MCPSecretResolver | None = field(default=None, kw_only=True)
+    origin_bound_mcp: bool = field(default=False, kw_only=True)
     price: ProviderPrice | None = None
     infrastructure: Callable[[UsageObservation], Awaitable[Decimal | None]] = unknown_infrastructure
     #: Enforces the row's spend limit host-side; set when the profile has no native cap.
@@ -177,6 +192,21 @@ def driver(
             binding if binding is not None and binding.native_refs.get("session") == id_ else None
         )
 
+    def authorize(request_scope: Scope, kind: str, id_: str | None) -> bool:
+        if runtime.authorization(request_scope, kind, id_):
+            return True
+        if request_scope != scope or kind != "artifact" or id_ is None:
+            return False
+        # Published artifacts are owned by the persisted session. Uploaded input
+        # files have a separate authority and cannot be resolved as session artifacts.
+        try:
+            session_id, _ = artifact_route(id_)
+        except ValueError:
+            return False
+        return lookup(request_scope, session_id) is not None and runtime.authorization(
+            request_scope, "session", session_id
+        )
+
     # Each turn rewrites the session's MCP bearer in place. It keeps the slot grant
     # the session was created with, so the bearer matches the grant the executing
     # driver binds to its origin; it never takes the origin's own id.
@@ -197,7 +227,7 @@ def driver(
         profile_id=revision.profile,
         journal=cast(OpenAIRecoveryJournal, runtime.journal),
         usage_revisions=cast(OpenAIUsageRevisions, runtime.usage_store),
-        authorization=runtime.authorization,
+        authorization=authorize,
         binding_lookup=lookup,
         session_controls=runtime.controls,
         mcp_secrets=mcp_secrets,
@@ -369,7 +399,9 @@ async def _create(
             resource=native.ref,
             result=native.model_dump(mode="json"),
         )
-        return native
+        # Marked created as Gemini's driver does; a replay above returns it unmarked.
+        kept = native.native if isinstance(native.native, dict) else {}
+        return native.model_copy(update={"native": {**kept, SESSION_CREATED: True}})
     finally:
         if replacing is None:
             await store.release_lease(lease)
@@ -552,9 +584,17 @@ async def _prepare_with_runtime(
             }
         )
     )
+    # The skills it loads are part of its plan; none leaves the digest as it was.
+    split = session_channel_skills(request)
+    loadable = loadable_digest(split.loadable)
     plan_digest = request_digest(
-        {"spec": digest_body(planned_spec), "controls": digest_body(runtime.controls)}
+        {
+            "spec": digest_body(planned_spec),
+            "controls": digest_body(runtime.controls),
+            **({"loadable": loadable} if loadable else {}),
+        }
     )
+    downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
     binding = await store.get_binding(slot)
     reused = binding is not None
     continuity = CONTINUED
@@ -598,6 +638,7 @@ async def _prepare_with_runtime(
                     else {}
                 ),
                 **({ERA_REF: era} if era else {}),
+                **loader_refs(split.identity, split.loadable, downloads=downloads),
             },
             generation=1,
             config_revision=revision.local,
@@ -633,6 +674,20 @@ async def _prepare_with_runtime(
             reuse_existing=request.reuse_existing and request.transfer is None,
         )
     )
+    native: Session | None = None
+    backend: OpenAIDriver | None = None
+    if binding is not None and not isinstance(decision, ReplaceSession):
+        backend = driver(runtime, revision, request.scope, binding)
+        try:
+            native = await backend.sessions.retrieve(
+                request.scope, session_ref(binding, runtime.account_scope_id)
+            )
+        except ProviderError as error:
+            if error.native_code != "active_root_unavailable":
+                raise
+            decision = ReplaceSession(reasons=("provider_turn_paused",))
+        if native is not None and native.state == "requires_action":
+            decision = ReplaceSession(reasons=("provider_turn_paused",))
     if binding is not None and isinstance(decision, ReplaceSession):
         old = binding
         # A session of another provider or account scope is not read with this one's driver.
@@ -664,6 +719,7 @@ async def _prepare_with_runtime(
                     uploaded=uploaded,
                 )
             verified, published = await publishable(created, old.id, era)
+            await tell_skill_notices(request, split, created.native)
             successors.append(verified)
             return published
 
@@ -701,6 +757,7 @@ async def _prepare_with_runtime(
             ),
         )
         binding, continuity, native = replaced.binding, replaced.continuity, successors[-1]
+        reused = False
         backend = driver(runtime, revision, request.scope, binding)
     elif binding is None:
         backend = driver(runtime, revision, request.scope)
@@ -728,15 +785,12 @@ async def _prepare_with_runtime(
             else str(uuid5(NAMESPACE_URL, "openai:binding:" + slot.model_dump_json())),
         )
         native, published = await publishable(created, binding_id, era)
+        await tell_skill_notices(request, split, created.native)
         binding = await store.put_binding(published, expected_generation=0)
         backend = driver(runtime, revision, request.scope, binding)
-    else:
-        backend = driver(runtime, revision, request.scope, binding)
-        native = await backend.sessions.retrieve(
-            request.scope, session_ref(binding, runtime.account_scope_id)
-        )
-        if native.state == "terminated":
-            raise ContinuityLost(binding.id, ("OpenAI session terminated",))
+    assert native is not None and backend is not None
+    if native.state == "terminated":
+        raise ContinuityLost(binding.id, ("OpenAI session terminated",))
     ref = native.ref
     # runtime_for admitted exactly one native model; usage is priced at its rate.
     model_id = revision.model or ""
@@ -802,6 +856,8 @@ async def _prepare_with_runtime(
             )
         return settled
 
+    from daimon.core.turn.runtime_manifest import has_hosted_receiver
+
     return PreparedTurn(
         admission=request.admission,
         ma_session_id=ref.id,
@@ -812,7 +868,11 @@ async def _prepare_with_runtime(
         _record=record,
         backend=backend,
         session_ref=ref,
-        native_chat_session_id=binding.native_refs.get("daimon_chat_session_id"),
+        native_chat_session_id=(
+            None
+            if runtime.origin_bound_mcp and has_hosted_receiver(request.deps.settings, request)
+            else binding.native_refs.get("daimon_chat_session_id")
+        ),
         continuity=continuity,
         # Revokes a template turn's per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,

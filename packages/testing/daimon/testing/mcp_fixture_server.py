@@ -151,7 +151,8 @@ def build_fixture_server(
         if principal == CALLER or owner_token == token:
             raise ValueError("an owner bearer must differ from the agent's")
     journal = CallJournal(journal_path)
-    mcp = FastMCP("mcp-fixture")
+    # The version in the recorded handshakes; unset, it would be the installed FastMCP's.
+    mcp = FastMCP("mcp-fixture", version="3.2.4")
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     def lead_fixture_read(marker: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]

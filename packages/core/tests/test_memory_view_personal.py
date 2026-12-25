@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core.memory_store import AnthropicMemoryStore
 from daimon.core.memory_view import (
     MemoryRequest,
     PersonalMemoryReply,
@@ -68,8 +69,9 @@ async def _code(client: AsyncAnthropic, store_id: str) -> str:
 async def _reply(
     client: AsyncAnthropic, store_id: str | None, request: MemoryRequest
 ) -> PersonalMemoryReply:
+    store = None if store_id is None else AnthropicMemoryStore(client, store_id)
     return await personal_memory_reply(
-        client, agent_name="daimon", store_id=store_id, request=request, command="/memory"
+        store, agent_name="daimon", request=request, command="/memory"
     )
 
 

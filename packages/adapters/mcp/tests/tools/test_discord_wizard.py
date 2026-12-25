@@ -653,7 +653,9 @@ async def test_post_wizard_checks_private_membership_but_allows_public_thread(
                 "guild_id": "111",
             }
         if route.path == "/channels/{channel_id}/thread-members/{user_id}":
-            raise discord.NotFound(MagicMock(status=404), {"message": "Unknown Member"})
+            raise discord.NotFound(
+                MagicMock(status=404), {"code": 10007, "message": "Unknown Member"}
+            )
         if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
             posts.append(str(route.channel_id))
             return _message_payload(message_id="9202", channel_id="999")

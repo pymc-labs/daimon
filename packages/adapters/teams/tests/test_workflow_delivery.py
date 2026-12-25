@@ -289,8 +289,9 @@ async def test_a_bot_the_team_does_not_have_and_a_message_it_will_not_take_say_s
     world = await _world(db_session, nodes)
     await world.run()
     monkeypatch.setattr(RosterChats, "member", refused)
-    await _deliver(world, outcomes=outcomes)
-    assert [o.note for o in outcomes] == ["bot_not_in_team"], "not `creator_cannot_post`"
+    assert await _deliver(world, outcomes=outcomes) == ()
+    assert [o.note for o in outcomes] == ["bot_not_in_team", "recipient_not_on_platform"]
+    assert await world.delivery_notes("notice") == ["recipient_not_on_platform"]
 
     async def rejected(*_: object, **__: object) -> str:
         request = httpx.Request("POST", "https://teams.example/v3")
@@ -303,8 +304,9 @@ async def test_a_bot_the_team_does_not_have_and_a_message_it_will_not_take_say_s
     await world.run()
     monkeypatch.undo()
     monkeypatch.setattr(RosterChats, "post", rejected)
-    await _deliver(world, outcomes=outcomes)
-    assert outcomes[-1].note == "post_failed", "a 400 is the message, not the place"
+    assert await _deliver(world, outcomes=outcomes) == ()
+    assert [o.note for o in outcomes] == ["post_failed", "recipient_not_on_platform"]
+    assert await world.delivery_notes("notice") == ["recipient_not_on_platform"]
 
 
 async def _with_big_file(db_session: AsyncSession) -> World:

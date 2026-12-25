@@ -76,6 +76,8 @@ async def test_every_interaction_remembers_the_clickers_name(
     await db_session.commit()
     bot = MagicMock()
     bot.runtime.sessionmaker = db_session_factory
+    bot._file_edit_cards.handle_press = AsyncMock(return_value=False)
+    bot._room_write_cards.handle_press = AsyncMock(return_value=True)
     interaction = MagicMock(spec=discord.Interaction)
     interaction.guild_id = GUILD
     interaction.user = _user(user_id=100000000000000043)

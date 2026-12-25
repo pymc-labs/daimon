@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -35,7 +36,6 @@ from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
     TenantAccessPolicy,
 )
-from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.audience_gate import GATED_PLATFORMS, audience_fact
 from daimon.core.authz import (
     Action,
@@ -47,6 +47,7 @@ from daimon.core.authz import (
     authorize,
     build_agent_ref,
     home_hold,
+    unresolved_reader,
 )
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.config import env_admits
@@ -55,18 +56,17 @@ from daimon.core.dm_access import DmGroups, sender_admits
 from daimon.core.executing_agent import executing_agent_ref
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
-from daimon.core.mux_backend import resource_scope
 from daimon.core.permissions import (
     agent_permissions,
     any_agent_rules,
     any_own_readers,
     any_readers_limited,
     home_of,
+    needs_executing_agent,
 )
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.turn_origins import (
     get_active_origin,
     get_live_origin,
@@ -110,6 +110,10 @@ _HELD_READ_MSG = (
 _OWN_AGENTS_MSG = (
     "this channel is kept to its own agents: only they read it, so nothing was read. "
     "Tell the caller. Do not retry."
+)
+_UNRESOLVED_READ_MSG = (
+    "this conversation's agent could not be found, so daimon can't tell which channels it "
+    "may read, and nothing was read. Tell the caller. Do not retry."
 )
 _HELD_OUTSIDE_MSG = (
     "this conversation is held to the channel it runs in, so nothing is read, posted or sent "
@@ -362,7 +366,6 @@ async def _executing_agent(
         policy,
         tenant_id=auth.tenant_id,
         agent_id=auth.chat_agent_id or auth.agent_id,
-        self_hosted=auth.anthropic_disabled,
     )
 
 
@@ -381,20 +384,14 @@ async def require_dm_grant(
     executing = auth.chat_agent_id or auth.agent_id
     name: str | None = None
     if executing is not None:
-        if auth.anthropic_disabled or anthropic_disabled():
-            record = await SelfHostedAgents(runtime.session_factory).find_by_derived_uuid(
-                resource_scope(tenant_id=str(auth.tenant_id)), executing
-            )
-            name = None if record is None else record.spec.name
-        else:
-            agent = await find_agent_by_derived_uuid_cached(
-                runtime.client,
-                runtime.resolver_cache,
-                tenant_id=auth.tenant_id,
-                agent_id=executing,
-                records=runtime.session_factory,
-            )
-            name = None if agent is None else agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
+        agent = await find_agent_by_derived_uuid_cached(
+            runtime.client,
+            runtime.resolver_cache,
+            tenant_id=auth.tenant_id,
+            agent_id=executing,
+            records=runtime.session_factory,
+        )
+        name = None if agent is None else agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name
         if name is None:
             raise ToolError(_RUNS_IN_SEND_MSG)
     admitted = await sender_admits(
@@ -734,8 +731,12 @@ class ChannelReadPolicy:
     def withholds_hits(self) -> bool:
         """Whether search hits may be withheld, so a total or page size taken from
         the platform could count hits the caller may not see: some channel's
-        readers are limited, or the call is held to one channel."""
-        return self.hold is not None or any_readers_limited(self.policy)
+        readers are limited, the call is held to one channel, or its agent can't be found."""
+        return (
+            self.hold is not None
+            or any_readers_limited(self.policy)
+            or unresolved_reader(self.policy, self.agent)
+        )
 
     def allows(
         self,
@@ -761,7 +762,10 @@ class ChannelReadPolicy:
     def lists(self, channel_id: str, parent_channel_id: str | None = None) -> bool:
         """Whether a channel list may name this channel: a call held to a channel
         kept to its own agents names only it. Limited readers hide messages, not
-        the name. A held credential names only the channel it is held to."""
+        the name. A held credential names only the channel it is held to, and an agent
+        that can't be found names none (`unresolved_reader`)."""
+        if unresolved_reader(self.policy, self.agent):
+            return False
         if self.hold is not None and not self.hold.contains(channel_id, parent_channel_id):
             return False
         held = home_hold(self.policy, self.agent, self.origin_place)
@@ -791,6 +795,9 @@ class ChannelReadPolicy:
         if decision.reason in _HELD_REASONS:
             record_authz_denial(Action.READ_CHANNEL, decision.reason)
             raise ChannelReadRefused(_HELD_OUTSIDE_MSG)
+        if decision.reason == "agent_unresolved":
+            record_authz_denial(Action.READ_CHANNEL, decision.reason)
+            raise ChannelReadRefused(_UNRESOLVED_READ_MSG)
         if not self.lists(channel_id, parent_channel_id):
             raise ChannelReadRefused(_HELD_READ_MSG)
         if decision.reason == "own_agents_only":
@@ -828,7 +835,7 @@ async def load_read_policy(
     policy = await load_channel_policy(runtime, auth)
     agent = (
         await _executing_agent(runtime, auth, policy)
-        if any_own_readers(policy)
+        if needs_executing_agent(policy)
         else AgentRef.none()
     )
     if auth.hold is not None:
@@ -884,6 +891,8 @@ async def require_within_hold(
 ) -> None:
     """Refuse a target outside the channel the call is held to, as a read is."""
     read = await load_read_policy(runtime, auth, origin_context_id=origin_context_id)
+    if unresolved_reader(read.policy, read.agent):
+        raise ToolError(_UNRESOLVED_READ_MSG)
     if not read.lists(channel_id, parent_channel_id):
         raise ToolError(_HELD_READ_MSG)
 
@@ -1075,14 +1084,16 @@ async def get_verified_origin(
     return origin
 
 
-async def get_session_turn_origin(runtime: McpRuntime, auth: AuthIdentity) -> TurnOriginRow | None:
+async def get_session_turn_origin(
+    runtime: McpRuntime, auth: AuthIdentity, *, session: AsyncSession | None = None
+) -> TurnOriginRow | None:
     """The chat turn the calling provider session runs, without the model naming it; None
     outside a chat turn or when the origin belongs to another responder, as the call gate."""
     if auth.platform is None or auth.chat_agent_id is None or auth.chat_session_id is None:
         return None
-    async with runtime.session_factory() as session:
+    async with nullcontext(session) if session is not None else runtime.session_factory() as db:
         origin = await get_session_origin(
-            session,
+            db,
             tenant_id=auth.tenant_id,
             account_id=auth.requester_account_id or auth.account_id,
             platform=auth.platform,

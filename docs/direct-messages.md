@@ -126,9 +126,10 @@ workspace admins [monitor](admins.md#read-monitored-conversations) the agent,
 Daimon does not say so in the conversation.
 
 A cold conversation starts with no history and no channel access. Switching
-server or starting a new one never carries the old history across. An active
-conversation always wins over discovery, so a message never moves to another
-server, even after access is revoked.
+server or starting a new one never carries the old history across. Messages
+normally stay in the open conversation. Messages sent while a switch is open
+wait for the selected conversation. If the switch fails or expires, open the
+conversation you want from `/dm-settings` before sending those messages again.
 
 ## Settings for direct messages
 

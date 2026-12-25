@@ -220,7 +220,7 @@ def test_cli_rejects_a_file_with_the_wrong_shape(tmp_path: Path, mutate):
 
 def test_cli_imports_all_files_in_one_run_and_prints_counts(tmp_path: Path, monkeypatch):
     @asynccontextmanager
-    async def runtime(_settings):
+    async def runtime(_settings, *, role="app"):
         yield SimpleNamespace(sessionmaker=object(), anthropic=object())
 
     seen: list[tuple[str, list[str]]] = []

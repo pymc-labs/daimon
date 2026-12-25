@@ -21,6 +21,8 @@ from aiohttp import web
 from pydantic import JsonValue
 
 from .errors import HarnessError
+from .providers import upstream_model
+from .relay import failed_ending, input_estimate, usage_data
 from .runtime import TurnContext
 
 
@@ -121,12 +123,22 @@ class ResponsesRelay:
             self.handlers.discard(task)
 
     async def observation(
-        self, kind: Literal["usage", "error"], data: dict[str, JsonValue]
+        self,
+        kind: Literal["usage", "error"],
+        data: dict[str, JsonValue],
+        *also: tuple[Literal["usage", "error"], dict[str, JsonValue]],
     ) -> bool:
-        """Finish one journal write before cancellation can choose another outcome."""
+        """Finish one request's outcome, its first event and `also`, before cancellation can
+        choose another."""
+
+        outcome: list[tuple[Literal["usage", "error"], dict[str, JsonValue]]] = [
+            (kind, data),
+            *also,
+        ]
 
         async def commit() -> None:
-            await self.context.emit(kind, data)
+            for event, fields in outcome:
+                await self.context.emit(event, fields)
 
         request_id = str(data["request_id"])
         task = self.outcomes.get(request_id)
@@ -226,7 +238,7 @@ class ResponsesRelay:
         # Only these Responses fields cross the provider boundary. Never forward
         # Codex metadata, cache identifiers, storage, background or tier options.
         body: dict[str, JsonValue] = {
-            "model": self.context.request.model,
+            "model": upstream_model(self.context.request.model),
             "input": cast(
                 list[JsonValue],
                 [
@@ -254,9 +266,12 @@ class ResponsesRelay:
         self.context.model_input = retained
         request_id = str(uuid4())
         reported = False
-        await self.context.emit(
-            "model_request_started", {"request_id": request_id, "model": self.context.request.model}
-        )
+        started: dict[str, JsonValue] = {
+            "request_id": request_id,
+            "model": self.context.request.model,
+            "estimated_input_tokens": input_estimate(json.dumps(body).encode()),
+        }
+        await self.context.emit("model_request_started", started)
         downstream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         try:
             # Authentication acquisition is after the durable inventory, too.
@@ -343,15 +358,8 @@ class ResponsesRelay:
                 await downstream.write_eof()
         except (Exception, asyncio.CancelledError) as exc:
             if not reported:
-                await self.observation(
-                    "error",
-                    {
-                        "kind": "usage_unavailable",
-                        "request_id": request_id,
-                        "message": "Model request ended without usage",
-                        "retryable": False,
-                    },
-                )
+                first, *rest = failed_ending(started, exc, "Model request ended without usage")
+                await self.observation(*first, *rest)
             self.failure = (
                 exc
                 if isinstance(exc, HarnessError)
@@ -369,22 +377,3 @@ class ResponsesRelay:
             else:
                 raise web.HTTPBadGateway(text="Harness relay failed") from None
         return downstream
-
-
-def usage_data(usage: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    """Require actual counts; optional detail fields have the Responses default 0."""
-    values = {
-        "input_tokens": usage.get("input_tokens"),
-        "output_tokens": usage.get("output_tokens"),
-    }
-    for source, destination, field in (
-        ("input_tokens_details", "cached_input_tokens", "cached_tokens"),
-        ("output_tokens_details", "reasoning_tokens", "reasoning_tokens"),
-    ):
-        details = usage.get(source) or {}
-        if not isinstance(details, dict):
-            raise HarnessError("usage_missing", "Invalid provider usage details")
-        values[destination] = details.get(field, 0)
-    if any(type(value) is not int or value < 0 for value in values.values()):
-        raise HarnessError("usage_missing", "Invalid provider usage counts")
-    return values

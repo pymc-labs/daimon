@@ -93,6 +93,7 @@ from daimon.core.mcp_attach import (
     McpConnectDecision,
     decide_mcp_connect,
 )
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_token_connect import (
     connect_mcp_server_with_token,
 )
@@ -685,6 +686,9 @@ async def run_mcp_credential_submission(
         dispatch_continuations=dispatch_continuations,
     )
 
+    if request.target in runtime.settings.mcp_identity.door_names:
+        return await port.reply(DOOR_CONNECTION_REFUSAL)
+
     mcp = runtime.settings.mcp
     if mcp.public_url is None or mcp.jwt_secret is None:
         return await port.reply(
@@ -710,6 +714,7 @@ async def run_mcp_credential_submission(
             public_url=str(mcp.public_url),
             connect=connect_mcp_server_with_token,
         ),
+        door_names=runtime.settings.mcp_identity.door_names,
         now=now,
     )
 
@@ -1103,6 +1108,7 @@ async def run_skill_repo_credential_submission(
                     client, user_id=user_id, host_team_id=team_id, action=None
                 ),
                 token=value,
+                sessions=runtime.sessionmaker,
             )
         except DaimonError as err:
             # Keep upstream details in operator logs, never in the receipt.

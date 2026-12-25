@@ -8,8 +8,10 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_channel_writable
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core.authz import Place
 from daimon.core.channel_visibility import create_thread_refusal, send_refusal
+from daimon.core.discord_rest import classify_discord_member_404
 from fastmcp.exceptions import ToolError
 
 
@@ -69,20 +71,47 @@ async def _bot_lacks_read_permission(  # pyright: ignore[reportUnusedFunction]
     guild: discord.Guild, channel: discord.abc.GuildChannel | discord.Thread
 ) -> str | None:
     """Check the bot's actual role permissions after an empty read."""
-    me = guild._state.user  # pyright: ignore[reportPrivateUsage]
-    if me is None:
-        return None
-    bot = await guild.fetch_member(me.id)
-    if isinstance(channel, discord.Thread):
-        parent = await _ensure_thread_parent_cached(channel)
-        perms = parent.permissions_for(bot)
-    else:
-        perms = channel.permissions_for(bot)
-    if not perms.view_channel:
-        return "view"
-    if not perms.read_message_history:
-        return "history"
-    return None
+    return await _BotReadPermissionCheck(guild).missing(channel)
+
+
+class _BotReadPermissionCheck:
+    """One bot member and one permission decision per parent room in a window."""
+
+    def __init__(self, guild: discord.Guild) -> None:
+        self.guild = guild
+        self.bot: discord.Member | None = None
+        self.rooms: dict[int, str | None] = {}
+
+    async def missing(
+        self,
+        channel: discord.abc.GuildChannel | discord.Thread,
+        parent: discord.abc.GuildChannel | None = None,
+    ) -> str | None:
+        room_id = (
+            parent.id
+            if parent is not None
+            else (channel.parent_id if isinstance(channel, discord.Thread) else channel.id)
+        )
+        if room_id in self.rooms:
+            return self.rooms[room_id]
+        me = self.guild._state.user  # pyright: ignore[reportPrivateUsage]
+        if me is None:
+            return None
+        if self.bot is None:
+            self.bot = await self.guild.fetch_member(me.id)
+        room = parent or (
+            await _ensure_thread_parent_cached(channel)
+            if isinstance(channel, discord.Thread)
+            else channel
+        )
+        perms = room.permissions_for(self.bot)
+        missing = (
+            "view"
+            if not perms.view_channel
+            else ("history" if not perms.read_message_history else None)
+        )
+        self.rooms[room.id] = missing
+        return missing
 
 
 def _check_send_permission(  # pyright: ignore[reportUnusedFunction]
@@ -189,10 +218,23 @@ async def _check_thread_view(  # pyright: ignore[reportUnusedFunction]
             if not await in_thread():
                 raise ToolError("missing view_channel permission")
             return
-        try:
-            await thread.fetch_member(int(user_id))
-        except discord.NotFound as e:
-            raise ToolError("missing view_channel permission") from e
+        if not await _is_thread_member(thread, int(user_id)):
+            raise ToolError("missing view_channel permission")
+
+
+async def _is_thread_member(thread: discord.Thread, user_id: int) -> bool:
+    """Check thread membership, leaving an inconclusive 404 retryable."""
+    try:
+        await thread.fetch_member(user_id)
+    except discord.NotFound as exc:
+        if exc.status == 404 and exc.code == 10003:  # The thread was deleted.
+            return False
+        if classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member":
+            return False
+        raise ToolFailedForNow(
+            "Daimon couldn't check your Discord thread membership. Try again."
+        ) from exc
+    return True
 
 
 async def _require_discord_channel_writable(  # pyright: ignore[reportUnusedFunction]

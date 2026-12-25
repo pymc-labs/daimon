@@ -59,7 +59,7 @@ async def web_actor_of(runtime: McpRuntime, auth: AuthIdentity) -> WebAdmin:
     return WebAdmin(
         tenant_id=auth.tenant_id,
         account_id=auth.account_id,
-        role=role,
+        role="member" if auth.client and role != "visitor" else role,
         person_id=None if person is None else person.id,
     )
 

@@ -26,6 +26,8 @@ MULTIAGENT: Capability = "multiagent"
 #: Spend of one asking turn's self-helpers together, at list price: the native
 #: coordinator's per-turn budget default, so both paths stop at the same amount.
 TURN_BUDGET_USD = Decimal("10")
+#: The profile whose harness runs the copies itself, as workers of the reply.
+WORKERS_PROFILE = "selfhosted.loop"
 _NAMESPACE = MULTIAGENT_NAMESPACE
 
 

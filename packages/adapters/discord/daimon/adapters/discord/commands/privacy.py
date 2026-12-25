@@ -102,6 +102,7 @@ class PrivacyCog(commands.Cog):
                 return
             view = PrivacyPanelView(
                 runtime=runtime,
+                tenant_id=tenant_id,
                 account_id=account_id,
                 allowed_user_id=interaction.user.id,
                 user_name=user_name,

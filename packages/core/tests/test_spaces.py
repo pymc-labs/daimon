@@ -8,18 +8,28 @@ against an oracle written without the module, on a small profile by default; set
 from __future__ import annotations
 
 import ast
+import json
 import os
+import random
 import re
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+import sys
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, fields, replace
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from daimon.core import spaces
-from daimon.core.access_policy import ChannelRule, room_fact_rules
+from daimon.core import authz, spaces
+from daimon.core.access_policy import (
+    ChannelRule,
+    LimitedRooms,
+    TenantAccessPolicy,
+    is_discord_snowflake,
+    room_fact_rules,
+    with_public_thread_room,
+)
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.spaces import (
     PATHS,
@@ -58,6 +68,40 @@ WEB = ("turn", "web", "web")
 MCP = ("handle", "mcp", "personal")
 PRIVATE_PATHS = (DM, WEB, MCP)
 FIXTURE = Path(__file__).parent / "fixtures" / "spaces_policy.yaml"
+
+
+@pytest.mark.parametrize(
+    ("rooms", "roles", "other_pins", "stored_pins", "expected"),
+    [
+        ((), [{TEAM_A}], (), {}, True),
+        ((), [{TEAM_A}, {GUEST_A}], (), {}, False),
+        ((), [{TEAM_A}], (), {GENERAL: "other"}, False),
+        ((), [{TEAM_A}], (GENERAL,), {}, False),
+        ((), [{TEAM_A}], (), None, True),
+        ((), [{TEAM_B}], (), {}, False),
+        ((), [{GUEST_A, TEAM_C}], (), {}, False),
+        ((), [], (), {}, False),
+        ((GENERAL,), [{TEAM_A}, {GUEST_A}], (), {GENERAL: "example"}, True),
+        ((GENERAL,), [{GUEST_A}], (), {}, False),
+        ((GENERAL,), [{TEAM_A}], (), {GENERAL: "other"}, False),
+        ((GENERAL,), [{ACME}], (), {GENERAL: "example"}, False),
+        ((SMALL,), [{TEAM_A}], (), {GENERAL: "example"}, False),
+        ((GENERAL,), [], (), {GENERAL: "example"}, False),
+    ],
+)
+def test_space_fits(rooms, roles, other_pins, stored_pins, expected):
+    spec = spaces.SpaceSpec("example", rooms, (TEAM_A, TEAM_B), (GUEST_A,))
+    assert (
+        spaces.space_fits(
+            spec,
+            GENERAL,
+            tuple(map(frozenset, roles)),
+            frozenset({TEAM_A, TEAM_C}),
+            frozenset((*rooms, *other_pins)),
+            stored_named_pins=stored_pins,
+        )
+        is expected
+    )
 
 
 def key(room: str) -> str:
@@ -603,6 +647,162 @@ def test_the_policy_file_refuses_unknown_top_level_keys_and_old_names() -> None:
             spaces.from_yaml_spaces({"a": {"member_roles": [ACME], old: []}})
 
 
+_STORED_SERVER_SETTINGS = {
+    "records": {
+        "v": [
+            None,
+            False,
+            True,
+            0,
+            -1,
+            100000000000000000000,
+            "1e20",
+            "é",
+            "😀",
+            "\u0001",
+            "\\u0000",
+            {},
+            [],
+        ]
+    }
+}
+_INTEGER_DIGITS = min(sys.get_int_max_str_digits() or 131072, 131072)
+
+
+@pytest.mark.parametrize(
+    ("attachments", "message"),
+    [
+        ({"records": None}, "['records'] must be a JSON object of finite values"),
+        ({"records": []}, "['records'] must be a JSON object of finite values"),
+        ({"records": {"v": float("nan")}}, "['records'] must be a JSON object of finite values"),
+        (
+            {"archive": {"v": float("inf")}, "records": {}},
+            "['archive'] must be a JSON object of finite values",
+        ),
+        (
+            {"records": {"v": date(2026, 12, 19)}},
+            "['records'] must be a JSON object of finite values",
+        ),
+        ({"records": {"v": {1: "bad"}}}, "['records'] must be a JSON object of finite values"),
+        ({1: {}}, " must use text server names"),
+        ({" records ": {}, "records": {}}, " names 'records' twice"),
+        ({" ": {}}, " holds an empty entry"),
+        ("records", " must be a list or a mapping"),
+        pytest.param(
+            {"records": {"v": [1.0]}}, "['records'] must use integers for numbers", id="one-float"
+        ),
+        pytest.param(
+            {"records": {"v": [0.25]}}, "['records'] must use integers for numbers", id="fraction"
+        ),
+        pytest.param(
+            {"records": {"v": [0.0]}}, "['records'] must use integers for numbers", id="zero-float"
+        ),
+        pytest.param(
+            {"records": {"v": [-0.0]}},
+            "['records'] must use integers for numbers",
+            id="negative-zero",
+        ),
+        pytest.param(
+            {"records": {}, "archive": {"v": [1e20]}},
+            "['archive'] must use integers for numbers",
+            id="unrelated-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": [1e-20]}},
+            "['records'] must use integers for numbers",
+            id="small-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": ["a\u0000b"]}}, "['records'] must not contain U+0000", id="nul-value"
+        ),
+        pytest.param(
+            {"records": {"v": [{"a\u0000b": "value"}]}},
+            "['records'] must not contain U+0000",
+            id="nul-key",
+        ),
+        pytest.param(
+            {"records": {"v": ["\ud800"]}},
+            "['records'] must be a JSON object of finite values",
+            id="unpaired-surrogate",
+        ),
+        pytest.param(
+            {"records": {"v": [10**_INTEGER_DIGITS]}},
+            "['records'] contains an integer too large to store",
+            id="over-integer-limit",
+        ),
+    ],
+)
+def test_invalid_server_attachments_name_the_space_and_problem(
+    attachments: object, message: str
+) -> None:
+    with pytest.raises(ValueError) as err:
+        spaces.from_yaml_spaces({"north": {"member_roles": [ACME], "mcp_servers": attachments}})
+    assert str(err.value) == "space 'north' mcp_servers" + message
+
+
+@pytest.mark.parametrize(
+    ("attachment_field", "names", "written"),
+    [
+        ({}, (), []),
+        ({"mcp_servers": None}, (), []),
+        ({"mcp_servers": []}, (), []),
+        ({"mcp_servers": {}}, (), []),
+        ({"mcp_servers": ["b", "a", " b "]}, ("b", "a"), ["b", "a"]),
+        ({"mcp_servers": (7, " 7 ", "a")}, ("7", "a"), ["7", "a"]),
+        ({"mcp_servers": {"b": {}, "a": {}}}, ("b", "a"), ["b", "a"]),
+        (
+            {"mcp_servers": {" b ": {}, "a": {"enabled": False}}},
+            ("b", "a"),
+            {"b": {}, "a": {"enabled": False}},
+        ),
+        ({"mcp_servers": {"a": {"x": None}}}, ("a",), {"a": {"x": None}}),
+        pytest.param(
+            {"mcp_servers": _STORED_SERVER_SETTINGS},
+            ("records",),
+            _STORED_SERVER_SETTINGS,
+            id="stored-json-types",
+        ),
+        pytest.param(
+            {"mcp_servers": {"records": {"": 10 ** (_INTEGER_DIGITS - 1)}}},
+            ("records",),
+            {"records": {"": 10 ** (_INTEGER_DIGITS - 1)}},
+            id="integer-limit",
+        ),
+    ],
+)
+def test_server_attachments_round_trip(
+    attachment_field: dict[str, object],
+    names: tuple[str, ...],
+    written: list[str] | dict[str, Any],
+) -> None:
+    compiled = spaces.load_yaml_spaces_doc(
+        {"spaces": {"north": {"member_roles": [ACME], **attachment_field}}}
+    ).policy
+    spec = spaces.spaces_of(compiled)["north"]
+    assert tuple(spec.server_settings) == spec.mcp_servers == names
+    for form in (compiled["spaces"]["north"], spec.to_json()):
+        assert json.dumps(form["mcp_servers"]) == json.dumps(written)
+        assert "server_settings" not in form
+
+
+def test_server_blocks_are_independent_of_input_and_serialized_copies() -> None:
+    settings = {"records": {"nested": [{"enabled": False, "limit": 0, "folders": [], "tags": {}}]}}
+    spec = spaces.spaces_of(
+        {"spaces": {"north": {"member_roles": [ACME], "mcp_servers": settings}}}
+    )["north"]
+    first = spec.to_json()["mcp_servers"]
+    settings["records"]["nested"][0]["enabled"] = True
+    assert first["records"]["nested"][0]["enabled"] is False
+    first["records"]["nested"][0]["limit"] = 9
+    assert spec.to_json()["mcp_servers"] == {
+        "records": {"nested": [{"enabled": False, "limit": 0, "folders": [], "tags": {}}]}
+    }
+    invalid = replace(spec, server_settings={"records": {"nested": [1.0]}})
+    with pytest.raises(ValueError) as err:
+        invalid.to_json()
+    assert str(err.value) == "space 'north' mcp_servers['records'] must use integers for numbers"
+
+
 def test_compiling_resolves_names_and_reading_the_stored_form_back_changes_nothing() -> None:
     policy = spaces.from_yaml_spaces(
         {
@@ -661,6 +861,7 @@ def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> 
         "acme-agent",
     )
     assert globex.mcp_servers == ("globex-hub",)
+    assert globex.server_settings == {"globex-hub": {}}
     assert doc.policy["excluded_room_ids"] == [EXCLUDED]
 
     people = {
@@ -905,12 +1106,12 @@ def _mutants() -> dict[str, Callable[[pytest.MonkeyPatch], None]]:
         m.setattr(spaces, "_may_use", lambda pol, f, asker, sp: spaces._holds(f, asker, sp.viewers))
 
     def no_viewer_check(m: pytest.MonkeyPatch) -> None:
-        m.setattr(spaces, "_all_viewers_in", lambda f, viewers, roles: True)
+        m.setattr(spaces, "_all_viewers_in", lambda viewers, roles: True)
 
     def repos_in_private(m: pytest.MonkeyPatch) -> None:
         real = spaces._private
 
-        def opens_repos(facts: Mapping[str, Any], pol: Any, call: Call) -> Audience:
+        def opens_repos(facts: spaces.SpacesSnapshot, pol: Any, call: Call) -> Audience:
             got = real(facts, pol, call)
             mine = (s for name in got.spaces for s in spaces._shares(pol.spaces[name]))
             return replace(got, shares=tuple(dict.fromkeys(mine)))
@@ -919,7 +1120,7 @@ def _mutants() -> dict[str, Callable[[pytest.MonkeyPatch], None]]:
 
     def first_of_many(m: pytest.MonkeyPatch) -> None:
         real = spaces._matched_unpinned
-        m.setattr(spaces, "_matched_unpinned", lambda pol, f, viewers: real(pol, f, viewers)[:1])
+        m.setattr(spaces, "_matched_unpinned", lambda pol, viewers: real(pol, viewers)[:1])
 
     def pinned_rooms_in_chat(m: pytest.MonkeyPatch) -> None:
         m.setattr(spaces._Policy, "pinned_rooms", property(lambda self: frozenset()))
@@ -951,6 +1152,235 @@ def test_the_oracle_catches_each_broken_rule(mutant: str, monkeypatch: pytest.Mo
 
     with pytest.raises(AssertionError):
         probe()
+
+
+def test_room_answer_builds_limited_rooms_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    rooms = {str(1000 + i): ("member",) for i in range(200)}
+    facts = world(
+        {"member": [TEAM_A]}, rooms, {}, hold="on", room_facts=dict.fromkeys(rooms, False)
+    )
+    init = LimitedRooms.__init__
+    builds = 0
+
+    def counted(self: LimitedRooms, *args: Any, **kwargs: Any) -> None:
+        nonlocal builds
+        builds += 1
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(LimitedRooms, "__init__", counted)
+    assert len(decide(facts, Call(ROOM, "member", "1000")).chat_rooms) == 200
+    assert builds == 1
+
+
+def _uncached_bits(f: spaces._Facts, person: spaces.DiscordMember, room: str) -> int:
+    base = spaces.discord_base_permissions(person, guild_id=f.guild_id, role_permissions=f.roles)
+    held = spaces.discord_channel_permissions(
+        person, guild_id=f.guild_id, base_permissions=base, overwrites=f.rooms[room]
+    )
+    return VR if held & spaces.DISCORD_ADMINISTRATOR else held & VR
+
+
+def _uncached_audience(f: spaces._Facts, room: str) -> spaces._RoomReaders:
+    rights = {u: _uncached_bits(f, p, room) for u, p in f.people.items()}
+    viewers = frozenset(u for u, bits in rights.items() if bits & spaces._VIEW)
+    return spaces._RoomReaders(
+        tuple(sorted(viewers)),
+        viewers,
+        frozenset(f.people[u].role_ids for u in viewers),
+        frozenset(u for u, bits in rights.items() if bits == VR),
+    )
+
+
+def _uncached_chat(f: spaces._Facts, asker: str | None, room: str | None) -> tuple[str, ...]:
+    person = f.people.get(asker or "")
+    if person is None:
+        return ()
+    viewers = _uncached_audience(f, f.here(room)).viewers if room is not None else ()
+    return tuple(
+        key(c)
+        for c in f.rooms
+        if f.meta[c][0] not in spaces._THREADS
+        and _uncached_bits(f, person, c) == VR
+        and all(_uncached_bits(f, f.people[u], c) == VR for u in viewers)
+    )
+
+
+class _ReferenceLimits:
+    """Hand-set readers win. Otherwise a public thread follows its parent, and a
+    snowflake with no automatic fact is narrow when the hold says unknown is narrow."""
+
+    def __init__(self, policy: TenantAccessPolicy) -> None:
+        self.policy = policy
+        hand = {c for c, rule in policy.channel_rules.items() if rule.readers != "any"}
+        self.explicit = hand | {
+            c for c, rule in policy.automatic_channel_rules.items() if rule.readers != "any"
+        }
+        self.parents = {c: p for c, p in policy.automatic_public_threads.items() if c not in hand}
+        self.listed = self.explicit | {c for c, p in self.parents.items() if p in self.explicit}
+
+    def room(self, channel: str) -> str:
+        return self.parents.get(channel, channel)
+
+    def __contains__(self, channel: str) -> bool:
+        if channel in self.explicit:
+            return True
+        if channel in self.parents:
+            return self.parents[channel] in self
+        return (
+            self.policy.automatic_unknown_narrow
+            and channel not in self.policy.automatic_channel_rules
+            and is_discord_snowflake(channel)
+        )
+
+    def __bool__(self) -> bool:
+        return bool(self.listed) or self.policy.automatic_unknown_narrow
+
+
+def _uncached_policy_read(
+    policy: TenantAccessPolicy,
+    origin: Collection[str],
+    channel: str,
+    parent: str | None = None,
+) -> bool:
+    limited = _ReferenceLimits(policy)
+    room = limited.room(channel)
+    if room == channel and channel in limited:
+        return channel in origin
+    required = {p for p in (room, parent) if p is not None and p != channel and p in limited}
+    return required.issubset(origin)
+
+
+def _uncached_thread_rule(
+    policy: spaces._Policy, channel: str, parent: str | None
+) -> TenantAccessPolicy:
+    if parent is None:
+        return policy.rules
+    return with_public_thread_room(policy.rules, channel_id=parent, thread_id=channel)
+
+
+def _audience_fields(answer: Audience) -> tuple[object, ...]:
+    return tuple(getattr(answer, f.name) for f in fields(Audience))
+
+
+def _draw_room_policy(
+    rng: random.Random, public: str, archived: str, *, exclude_general: bool
+) -> dict[str, Any]:
+    named: dict[str, Any] = {}
+    if rng.choice((True, False)):
+        named["team"] = {"member_roles": [TEAM_A]}
+    if rng.choice((True, False)):
+        named["project"] = {
+            "rooms": [ACME_ROOM],
+            "member_roles": [ACME],
+            "guest_roles": rng.choice(([TEAM_A], [])),
+        }
+    rules = {
+        channel: rule
+        for channel in (GENERAL, SMALL, ACME_ROOM, public, archived)
+        if (
+            rule := rng.choice(
+                (
+                    {},
+                    {"readers": "inside"},
+                    {"readers": "own", "writers": "own"},
+                    {"writers": "none"},
+                )
+            )
+        )
+    }
+    excluded = [GENERAL] if exclude_general else []
+    if rng.choice((True, False)):
+        excluded.append(EXCLUDED)
+    return {
+        **compiled(named, excluded_rooms=excluded),
+        "internal_role_ids": rng.choice(([TEAM_A], [TEAM_A, ACME])),
+        "channel_rules": rules,
+    }
+
+
+def _fresh_answers(
+    facts: Mapping[str, Any], policies: Iterable[Mapping[str, Any]], calls: Iterable[Call]
+) -> list[list[tuple[object, ...]]]:
+    return [
+        [_audience_fields(decide({**facts, "policy": policy}, call)) for call in calls]
+        for policy in policies
+    ]
+
+
+def test_room_answers_match_per_person_permission_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = random.Random(971)
+    public, private, missing_room, orphan, archived = (
+        "730000000000000031",
+        "730000000000000032",
+        "720000000000000033",
+        "730000000000000034",
+        "730000000000000035",
+    )
+    rooms = (GENERAL, SMALL, ACME_ROOM, EXCLUDED)
+    for i in range(240):
+        people = {
+            "a": [TEAM_A],
+            "b": [TEAM_A],
+            "c": [ACME],
+            "d": rng.choice([[], [TEAM_A], [ACME], [TEAM_A, ACME]]),
+            "bot": [TEAM_A, ACME],
+        }
+        threads = {public: (GENERAL, 11), private: (GENERAL, 12), orphan: (missing_room, 11)}
+        policies = (
+            _draw_room_policy(rng, public, archived, exclude_general=False),
+            _draw_room_policy(rng, public, archived, exclude_general=True),
+        )
+        facts = world(
+            people,
+            dict.fromkeys(rooms, ()),
+            policies[0],
+            fresh=i % 13 != 0,
+            threads=threads,
+            hold=("on", "off", "shadow")[i % 3],
+            room_facts={r: rng.choice((True, False)) for r in rooms if i % 7 or r != SMALL},
+        )
+        del facts["asker"]
+        if i % 2:
+            facts["public_threads"] = {public: GENERAL}
+        facts["guild"]["owner"] = rng.choice(("a", "nobody"))
+        facts["members"][-1]["bot"] = True
+        if i % 5 == 0:
+            facts["members"][1]["timed_out_until"] = facts["state"]["fresh_until"]
+        if i % 11 == 0:
+            facts["roles"][ACME] = spaces.DISCORD_ADMINISTRATOR
+        masks = ((0, 0), (0, VR), (VR, 0), (0, DISCORD_READ_HISTORY))
+        for room in facts["rooms"][: len(rooms)]:
+            room["overwrites"] = [
+                [kind, target, allow, deny]
+                for kind, targets in ((0, (GUILD, TEAM_A, ACME)), (1, tuple(people)))
+                for target in targets
+                for allow, deny in [rng.choice(masks)]
+                if allow or deny
+            ]
+        who = rng.choice(("a", "b", "c", "d"))
+        calls = (
+            Call(ROOM, who, channel=rng.choice(rooms)),
+            Call(ROOM, who, channel=public, parent=GENERAL, public_thread=True),
+            Call(ROOM, who, channel=archived, parent=SMALL, public_thread=True),
+            Call(ROOM, who, channel=rng.choice((private, missing_room, orphan))),
+            Call(ROOM, None, channel=GENERAL),
+            Call(DM, who, reach=True),
+            Call(DM, None),
+        )
+        snapshot = spaces.SpacesSnapshot(facts)
+        answers = [snapshot.with_policy(policy) for policy in policies]
+        actual = [[_audience_fields(answer(call)) for call in calls] for answer in answers]
+
+        assert actual == _fresh_answers(facts, policies, calls), (i, who)
+        with monkeypatch.context() as slow:
+            slow.setattr(spaces._Facts, "bits", _uncached_bits)
+            slow.setattr(spaces._Facts, "audience", _uncached_audience)
+            slow.setattr(spaces, "_chat_rooms", _uncached_chat)
+            slow.setattr(spaces._Policy, "rules_at", _uncached_thread_rule)
+            slow.setattr(TenantAccessPolicy, "limited_rooms", property(_ReferenceLimits))
+            slow.setattr(spaces, "readable_from", _uncached_policy_read)
+            slow.setattr(authz, "readable_from", _uncached_policy_read)
+            assert actual == _fresh_answers(facts, policies, calls), (i, who)
 
 
 def test_every_place_kind_is_one_the_decision_knows() -> None:
@@ -1100,13 +1530,21 @@ def test_a_file_may_keep_or_remove_an_old_setting_never_add_or_change_one(
 
 def test_an_old_setting_a_file_keeps_is_written_as_stored() -> None:
     stored = spaces.spaces_of(SAVED_OLD_ROW)
+    configured = spaces.spaces_of(
+        {
+            "spaces": {
+                "alpha": {**stored["alpha"].to_json(), "mcp_servers": {"records": {"keep": False}}}
+            }
+        }
+    )["alpha"]
     filed = {
-        "alpha": replace(stored["alpha"], carried_settings={"drive": {"personal_access": True, "folders": ["f-1"]}}),
+        "alpha": replace(configured, carried_settings={"drive": {"personal_access": True, "folders": ["f-1"]}}),
         "beta": replace(stored["beta"], carried_settings={"drive": {}, "meetings": []}),
         "gamma": replace(stored["beta"], name="gamma", carried_settings={"meetings": ["m-new"]}),
     }  # fmt: skip
     kept = spaces.with_stored_carried(filed, stored)
     assert kept["alpha"].carried_settings == {"drive": OLD["drive"]}
+    assert kept["alpha"].to_json()["mcp_servers"] == {"records": {"keep": False}}
     assert kept["beta"].carried_settings == {
         "drive": EMPTY_OLD["drive"],
         "meetings": [],

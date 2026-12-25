@@ -93,18 +93,14 @@ MCP tool on one agent:
 daimon agents tool-rules --help
 ```
 
-The MCP tool `set_agent_tool_rule` does the same. The key is exactly
-`server/tool`, bound to the agent and the server URL attached under that name.
-A server name never contains `/`, and attaching one is refused.
-Changing either makes the rule stop matching. Only a person can edit rules: an
-agent key, or an agent acting for an admin, is refused. Every edit is audited.
-Use [Tool safety](https://pymc-labs.github.io/daimon/features/) and enable
-[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules).
-Tool safety defaults on. Agent rules default off.
+Only human admins can edit rules, and each edit is audited. The
+`set_agent_tool_rule` MCP tool takes an exact `server/tool` key, bound to the
+agent and server URL. Renaming the server or changing its URL breaks the match. Enable
+[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules)
+to use agent rules. Tool safety defaults on. Agent rules default off.
 
-- **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` beats `ask`, which beats
-  `allow`; the operator's deny list beats all.
+- **Scope.** Channel rules cover the channel and its threads. `deny` beats
+  `ask`, which beats `allow`. The operator's deny list beats all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
   for a read and refuses unattended outside
@@ -134,10 +130,21 @@ the server's own read-only and destructive hints decide instead.
 A rule on a publish tool makes it ask in every channel and refuse in routines,
 even where the rule does not name the channel.
 
-> **Warning:** OpenAI, Gemini and self-hosted agents cannot ask first on
-> Daimon's tools. Their turn is refused when the agent has an `ask` rule or a
-> channel-scoped `deny` on one. Agent-wide `deny` rules still work.
-> The operator log records `turn.backend_unsupported`.
+> **Note:** On OpenAI and Gemini, an `ask` rule on a Daimon tool posts an
+> Approve card, as on Claude, and so does a self-hosted agent's. Agent-wide
+> `deny` rules always apply. With the `host_call_gate` feature off, an OpenAI or
+> Gemini turn whose agent has an `ask` rule is refused, and the operator log
+> records `turn.backend_unsupported`.
+
+### Rooms pinned to a Space
+
+The room's agent pin chooses who answers in a fresh thread. The Space
+controls access. `deny` and `ask` rules follow the agent until a Space holds
+them. The agent's room set, a Space for its pinned rooms, keeps its keys and rules.
+
+When moving a room out of that set, unpin the agent, apply, and pin it again
+even if apply is refused. The default agent can answer while the pin is unset.
+[Switch-day steps](switch-day.md#8-store-the-reviewed-permissions).
 
 ## Approval overrides
 
@@ -211,8 +218,9 @@ MCP checks admin or owner status on every request. Demotion or removal stops
 the key on the next request. Leaving the server alone doesn't revoke access.
 An admin must remove ownership. Running sessions keep their one-hour credential.
 
-**Details → Coding keys** lists live keys. Owners can view and revoke their own.
-Admins can manage all of them. Copy the token at creation. It's shown once.
+**Details → Coding keys** lists live keys. Owners can view and revoke their own;
+admins manage all. Copy each token when shown; it appears once.
+Archiving an agent or channel copy revokes its keys.
 
 After a [workspace move](operations.md#move-to-another-anthropic-workspace),
 MCP uses `workspace_move_map` to recognize keys issued before the agent was

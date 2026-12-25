@@ -39,7 +39,7 @@ import re
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 from xml.sax.saxutils import escape
@@ -570,28 +570,36 @@ async def mcp_context_prefix(
     request_text: str | None,
     permitted: ToolPermitted,
     cancel: asyncio.Event,
+    mounted: Collection[str] | None = None,
 ) -> str:
     """The servers' answers about this turn's message, else ``""``.
 
     Only a person's own chat message addressed to the agent is asked about
     (`request_text`, which the chat adapters pass): never a routine, a hand-off,
-    or a turn held to a shared channel or in a sealed one. Returns ``""`` as
-    soon as `cancel` is set.
+    or a turn held to a shared channel or in a sealed one. Only the connectors the
+    reply mounts are asked (`mounted`, by name; None: all of the agent's, as on
+    Claude), so a provider is never sent answers from a server it cannot call.
+    Returns ``""`` as soon as `cancel` is set.
     """
     if fetch is None or origin != "chat" or request_text is None or cancel.is_set():
         return ""
     if not admission.feature_on("mcp_briefing"):
         return ""
+    servers = [
+        (server.name, server.url)
+        for server in admission.agent.mcp_servers
+        if mounted is None or server.name in mounted
+    ]
     prompt = plain_text(request_text)
     if not prompt or admission.hold is not None or admission.shared_channel:
         return ""
-    if admission.origin_seal_ids:
+    if admission.origin_seal_ids or not servers:
         return ""
     work = asyncio.create_task(
         fetch(
             tenant_id=tenant_id,
             ma_agent_id=admission.agent.id,
-            servers=[(server.name, server.url) for server in admission.agent.mcp_servers],
+            servers=servers,
             platform=platform,
             thread_scope=plan_thread_scope_id(platform, admission.origin_channel_id, thread_id),
             prompt=prompt,

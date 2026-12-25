@@ -130,14 +130,15 @@ def check_selection(backend: Provider, profile: str, model: str | None) -> None:
     """Raise `InvalidConfig` unless backend, profile and model agree.
 
     The profile must belong to the backend, and a model, when named, must
-    not be blank. Only the default backend may leave the model unset.
+    not be blank. Only the default backend may leave the model unset: an open
+    backend (self-hosted) has no default model either.
     """
     if not profile.startswith(f"{backend}."):
         raise InvalidConfig(f"profile {profile!r} does not belong to backend {backend!r}")
     if model is not None and not model.strip():
         raise InvalidConfig("model must not be blank")
     if backend != DEFAULT_BACKEND and model is None:
-        raise InvalidConfig(f"backend {backend!r} needs an explicit model")
+        raise InvalidConfig("model_required")
 
 
 def resolve_default(config: BackendConfig | None) -> ResolvedBackend:

@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 from daimon.core.config import load_settings, load_turn_settings
 from daimon.core.host_calls import gate_path
+from daimon.core.provider_routine import routine_scope_thread
 from daimon.core.turn.gemini_deployment import GeminiPlan
 from daimon.core.turn.openai_deployment import OpenAIDeployment
 from daimon.core.turn.runtime_manifest import (
@@ -264,3 +265,164 @@ def test_every_non_ma_profile_mounts_connectors_never_a_loss(profile: str) -> No
         source, daimon, provider=provider, relay_on=False, public_url=daimon.url
     )
     assert off == (), "with the relay off nothing mounts"
+
+
+def test_openai_reserves_room_for_the_receiver_before_connectors() -> None:
+    from daimon.core.turn.runtime_manifest import relayed_connectors
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+    from mux.drivers.openai.mcp_auth import shared_intent
+
+    names = tuple(prefix + "x" * 12 for prefix in "abcdef")
+    source = AgentSpec(
+        name="source",
+        model=ModelRef(provider="anthropic", id="m"),
+        mcp_servers=tuple(MCPConnection(name=n, url=f"https://{n}.invalid/mcp") for n in names),
+        tools=tuple(ToolSpec(name=n, kind="mcp_toolset") for n in names),
+    )
+    root = MCPConnection(
+        name="daimon-mcp", url="https://d.invalid/mcp", credential_ref="caller-mcp:" + "x" * 111
+    )
+    ordinary = relayed_connectors(
+        source, root, provider="openai", relay_on=True, public_url=root.url
+    )
+    assert tuple(c.name for c in ordinary) == names
+
+    relayed = relayed_connectors(
+        source,
+        root,
+        provider="openai",
+        relay_on=True,
+        public_url=root.url,
+        receivers=("data-receiver",),
+    )
+    assert tuple(c.name for c in relayed) == ("data-receiver", *names[:-1])
+    assert relayed[0].url == f"{root.url}/connectors/data-receiver"
+    assert relayed[0].credential_ref == root.credential_ref
+    intent = shared_intent((root, *relayed))
+    overflow = shared_intent((root, *relayed, ordinary[-1]))
+    assert intent is not None and len(intent) == 512
+    assert overflow is not None and len(overflow) > 512
+    assert (
+        relayed_connectors(
+            source,
+            root,
+            provider="openai",
+            relay_on=False,
+            public_url=root.url,
+            receivers=("data-receiver",),
+        )
+        == ()
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "receivers", "expected", "reports"),
+    [
+        ("gemini", ("pymc-data",), ("pymc_data",), ["pymc-data"]),
+        ("openai", ("pymc_data",), ("pymc_data",), ["pymc_data"]),
+        ("openai", ("pymc-data",), ("pymc-data", "pymc_data"), []),
+        # Declared by the agent, but no toolset lists it: neither one is mounted.
+        ("openai", ("unlisted",), ("pymc_data",), ["unlisted"]),
+        # Gemini cannot tell these two apart, so neither is guessed.
+        ("gemini", ("1-data", "mcp-1-data"), ("pymc_data",), ["1-data", "mcp-1-data"]),
+        ("openai", ("data", "data"), ("data", "pymc_data"), []),
+        ("gemini", ("data", "data"), ("data", "pymc_data"), []),
+    ],
+)
+def test_a_receiver_name_conflict_keeps_the_agents_connector(
+    provider: str, receivers: tuple[str, ...], expected: tuple[str, ...], reports: list[str]
+) -> None:
+    from daimon.core.turn.runtime_manifest import relayed_connectors
+    from mux.contracts.ids import ModelRef
+    from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
+
+    source = AgentSpec(
+        name="source",
+        model=ModelRef(provider="anthropic", id="m"),
+        mcp_servers=(
+            MCPConnection(name="pymc_data", url="https://own.invalid/mcp"),
+            MCPConnection(name="unlisted", url="https://unlisted.invalid/mcp"),
+        ),
+        tools=(ToolSpec(name="pymc_data", kind="mcp_toolset"),),
+    )
+    root = MCPConnection(name="daimon-mcp", url="https://d.invalid/mcp", credential_ref="turn")
+    conflicts: list[str] = []
+    relayed = relayed_connectors(
+        source,
+        root,
+        provider=provider,
+        relay_on=True,
+        public_url=root.url,
+        receivers=receivers,
+        on_name_conflict=conflicts.append,
+    )
+    assert tuple(c.name for c in relayed) == expected
+    assert relayed[-1].url == f"{root.url}/connectors/pymc_data"
+    assert conflicts == reports
+
+
+@pytest.mark.parametrize(
+    ("provider", "switch", "asks"),
+    [
+        ("selfhosted", "off", True),
+        ("selfhosted", "on", True),
+        ("openai", "on", True),
+        ("openai", "off", False),
+    ],
+)
+def test_a_self_hosted_agent_asks_before_a_gated_call_whatever_the_switch_says(
+    provider: str, switch: str, asks: bool
+) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from daimon.core.config import Settings
+    from daimon.core.turn.runtime_manifest import asks_before_gated_calls
+
+    settings = Settings(
+        database={"url": "postgresql+asyncpg://offline/unused"},
+        features={"host_call_gate": switch},
+        _env_file=None,
+    )
+    request = cast(Any, SimpleNamespace(answers_on=None, platform="slack"))
+
+    assert asks_before_gated_calls(provider, settings, request) is asks
+
+
+@pytest.mark.parametrize(
+    ("thread_id", "changes", "eligible"),
+    [
+        ("room", {"hold": object()}, False),
+        ("room", {"shared_owner": uuid.UUID(int=1)}, False),
+        ("room", {"shared_channel": True}, False),
+        ("room", {"source_shared": True}, False),
+        ("room", {"source_sealed": True}, False),
+        ("room", {"origin_seal_ids": {"sealed"}}, False),
+        ("room", {"relay_scoped": True}, False),
+        (routine_scope_thread(uuid.UUID(int=1)), {}, False),
+        ("dm:owner", {}, True),
+        ("dm:owner", {"dm_routine_relay": object()}, True),
+    ],
+)
+def test_hosted_receiver_places_keep_a_stable_list(thread_id, changes, eligible):
+    from types import SimpleNamespace
+
+    from daimon.core.turn.runtime_manifest import _hosted_receiver_place
+
+    admission = SimpleNamespace(
+        **(
+            {
+                "hold": None,
+                "shared_owner": None,
+                "shared_channel": False,
+                "source_shared": False,
+                "source_sealed": False,
+                "origin_seal_ids": frozenset(),
+                "relay_scoped": False,
+            }
+            | changes
+        )
+    )
+    request = SimpleNamespace(platform="discord", thread_id=thread_id, admission=admission)
+    assert _hosted_receiver_place(request) is eligible

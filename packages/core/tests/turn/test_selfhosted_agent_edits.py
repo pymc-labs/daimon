@@ -7,10 +7,17 @@ turn already running when the edit lands finishes on the old one.
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
+import hashlib
+import io
+import json
+import tarfile
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import drain_outcomes
@@ -310,6 +317,76 @@ async def test_changed_environment_replaces_the_session(thread):
         "the replacement is the next generation of the same binding"
     )
     assert after.native_refs["session"] != before.native_refs["session"], "a new session"
+
+
+def workspace_route(thread, refuse: str | None = None) -> dict[str, bytes]:
+    """The harness's workspace route over one archive per session; `refuse` answers 413."""
+    archives: dict[str, bytes] = {}
+    thread.wire.capabilities = ["workspace"]
+
+    def intercept(request):
+        if not request.url.path.endswith("/workspace"):
+            return None
+        if refuse is not None:
+            return httpx.Response(413, json={"detail": refuse})
+        session = request.url.path.split("/")[-2]
+        if request.method == "POST":
+            archives[session] = base64.b64decode(json.loads(request.content)["content_b64"])
+            return httpx.Response(200, json={"restored": True})
+        data = archives.get(session, b"")
+        archive = {"content_b64": base64.b64encode(data).decode(), "left_out": ["link"]}
+        archive |= {"sha256": hashlib.sha256(data).hexdigest(), "left_out_count": 1}
+        return httpx.Response(200, json=archive)
+
+    thread.wire.intercept = intercept
+    return archives
+
+
+def framing(prepared) -> str:
+    blocks = prepared.continuity.system_blocks
+    return prepared.continuity.user_prefix + "".join(block["text"] for block in blocks)
+
+
+def notes_archive() -> bytes:
+    """`notes.txt` in a working directory, as the harness archives it; the same bytes on
+    every call, as a gzip header holds no time."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        member = tarfile.TarInfo("notes.txt")
+        member.size = 4
+        archive.addfile(member, io.BytesIO(b"plan"))
+    return gzip.compress(buffer.getvalue(), mtime=0)
+
+
+async def test_changed_environment_keeps_the_working_files_in_place(thread):
+    """The new session gets the old one's working files before its first turn."""
+    archives = workspace_route(thread)
+    await thread.turn()
+    before = await thread.binding()
+    archives[before.native_refs["session"]] = notes_archive()
+    environment = thread.environments.value
+    thread.environments.value = environment.model_copy(
+        update={"ref": other("environment", "other")}
+    )
+    prepared = await thread.prepare()
+    after = await thread.binding()
+    assert archives[after.native_refs["session"]] == notes_archive(), "restored before its turn"
+    assert (prepared.continuity.state, prepared.continuity.transfer_kind) == ("replaced", "full")
+    assert prepared.continuity.files == (), "no output file is carried on top"
+    text = framing(prepared)
+    assert "carried over to the same paths" in text and "`link`" in text, text
+
+
+async def test_working_files_too_large_to_carry_fall_back_to_the_output_files(thread):
+    workspace_route(thread, refuse=wire.WORKSPACE_TOO_LARGE)
+    await thread.turn()
+    environment = thread.environments.value
+    thread.environments.value = environment.model_copy(
+        update={"ref": other("environment", "other")}
+    )
+    prepared = await thread.prepare()
+    assert prepared.continuity.transfer_kind == "transcript"
+    assert "together they were too large to carry" in framing(prepared)
 
 
 async def test_binding_of_another_account_scope_is_replaced_unread(thread):

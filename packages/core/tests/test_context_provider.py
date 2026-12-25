@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.util
 import json
-import time
 import uuid
 from pathlib import Path
 from unittest import mock
@@ -25,6 +25,7 @@ from daimon.core.context_provider import (
 )
 from daimon.core.stores import context_providers
 from daimon.testing.factories import make_tenant
+from daimon.testing.stopped_clock import StoppedClock, stopped_clock
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,6 +50,19 @@ REQUEST = ContextRequest(
 
 async def loaded(request: ContextRequest) -> LoadedProvider:
     return LoadedProvider(CONFIG, "fixture-server")
+
+
+def _stopped() -> contextlib.AbstractContextManager[StoppedClock]:
+    """The turn's budgets are read off `time.monotonic` and waited out on the loop."""
+    return stopped_clock("time.monotonic")
+
+
+async def _turn(owner: ContextProviders, load=loaded, *, accept: bool = False) -> ContextResponse:
+    """One whole turn: what it was given, acknowledged when `accept`."""
+    async with owner.turn(REQUEST, load) as result:
+        if accept:
+            result.accepted()
+        return result.response
 
 
 async def test_dedupe_only_after_acceptance_and_reset_with_new_session() -> None:
@@ -201,21 +215,22 @@ async def test_300_ms_provider_is_injected_until_system_acknowledged() -> None:
         )
 
     owner = ContextProviders(provider=provider)
-    # An unaccepted first response must retain the first-call budget on retry.
-    for accept in (False, True):
-        async with owner.turn(REQUEST, loaded) as result:
-            assert result.response.turn_fragment == "cards"
+    with _stopped() as clock:
+        # An unaccepted first response must retain the first-call budget on retry.
+        for accept in (False, True):
+            first = asyncio.create_task(_turn(owner, accept=accept))
+            await clock.advance(0.3)
+            assert (await clock.finish(first)).turn_fragment == "cards"
             assert 300 < requests[-1].deadline_ms <= 400
             assert not requests[-1].system_fragment_received
-            if accept:
-                result.accepted()
-    started = time.monotonic()
-    async with owner.turn(REQUEST, loaded) as later:
-        assert later.response == ContextResponse()
-        assert time.monotonic() - started < 0.3
+        later = asyncio.create_task(_turn(owner))
+        await clock.advance(0.201)
+        assert later.done(), "the turn ends at its 200 ms budget, not at the provider's answer"
+        assert later.result() == ContextResponse()
         assert requests[-1].system_fragment_received
         assert 0 < requests[-1].deadline_ms <= 200
-    await asyncio.gather(*owner._detached)
+        await clock.advance(0.1)
+        await clock.finish(asyncio.gather(*owner._detached))
 
 
 async def test_first_call_budget_includes_config_read() -> None:
@@ -231,12 +246,15 @@ async def test_first_call_budget_includes_config_read() -> None:
         return ContextResponse(status="ok", system_fragment="late")
 
     owner = ContextProviders(provider=provider)
-    started = time.monotonic()
-    async with owner.turn(REQUEST, load) as result:
-        assert result.response == ContextResponse()
-        assert time.monotonic() - started < 0.5
-    assert 0 < requests[0].deadline_ms <= 300
-    await asyncio.gather(*owner._detached)
+    with _stopped() as clock:
+        turn = asyncio.create_task(_turn(owner, load))
+        await clock.advance(0.1)  # the config read
+        await clock.advance(0.301)
+        assert turn.done(), "400 ms from the start, the config read included"
+        assert turn.result() == ContextResponse()
+        assert 0 < requests[0].deadline_ms <= 300
+        await clock.advance(0.05)
+        await clock.finish(asyncio.gather(*owner._detached))
     assert not next(iter(owner.sessions.values())).system_received
 
 
@@ -251,11 +269,12 @@ async def test_first_call_over_400_ms_finishes_without_acknowledging() -> None:
         return await fixture(config, request)
 
     owner = ContextProviders(provider=provider)
-    started = time.monotonic()
-    async with owner.turn(REQUEST, loaded) as result:
-        assert 0.35 < time.monotonic() - started < 0.55
-        assert result.response == ContextResponse()
-        result.accepted()
+    with _stopped() as clock:
+        turn = asyncio.create_task(_turn(owner, accept=True))
+        await clock.advance(0.399)
+        assert not turn.done(), "the first call is given its whole budget"
+        await clock.advance(0.002)
+        assert turn.done() and turn.result() == ContextResponse()
     assert len(owner._detached) == 1
     release.set()
     await asyncio.gather(*owner._detached)
@@ -283,26 +302,27 @@ async def test_concurrent_ack_uses_200_ms_from_hook_start(lock_wait: float) -> N
 
     owner = ContextProviders(provider=provider)
 
-    async def second() -> None:
-        started = time.monotonic()
-        async with owner.turn(REQUEST, second_load) as result:
-            assert result.response == ContextResponse()
-            assert time.monotonic() - started < 0.35
-
-    async with owner.turn(REQUEST, loaded) as first:
-        task = asyncio.create_task(second())
-        await second_loaded.wait()
-        await asyncio.sleep(lock_wait)
-        first.accepted()
-    await task
-    if lock_wait < 0.2:
-        assert len(requests) == 2
-        assert requests[-1].system_fragment_received
-        assert 0 < requests[-1].deadline_ms <= 110
-    else:
-        # The fallback deadline already elapsed while waiting; do not call the provider.
-        assert len(requests) == 1
-    await asyncio.gather(*owner._detached)
+    with _stopped() as clock:
+        async with owner.turn(REQUEST, loaded) as first:
+            task = asyncio.create_task(_turn(owner, second_load))
+            await second_loaded.wait()
+            await clock.advance(lock_wait)
+            first.accepted()
+        if lock_wait < 0.2:
+            await clock.advance(0.2 - lock_wait + 0.001)
+        else:
+            await clock.settle()
+        assert task.done(), "200 ms from the hook's start, the lock wait included"
+        assert task.result() == ContextResponse()
+        if lock_wait < 0.2:
+            assert len(requests) == 2
+            assert requests[-1].system_fragment_received
+            assert 0 < requests[-1].deadline_ms <= 110
+        else:
+            # The fallback deadline already elapsed while waiting; do not call the provider.
+            assert len(requests) == 1
+        await clock.advance(0.1)
+        await clock.finish(asyncio.gather(*owner._detached))
 
 
 @pytest.mark.parametrize(
@@ -325,11 +345,12 @@ async def test_lock_wait_uses_current_acknowledgement_budget(
         assert holding.response.system_fragment
         if acknowledged:
             holding.accepted()
-        started = time.monotonic()
-        async with owner.turn(REQUEST, load) as blocked:
-            elapsed = time.monotonic() - started
-            assert blocked.response == ContextResponse()
-            assert expected_budget_ms / 1000 * 0.75 <= elapsed < expected_budget_ms / 1000 + 0.1
+        with _stopped() as clock:
+            blocked = asyncio.create_task(_turn(owner, load))
+            await clock.advance(expected_budget_ms / 1000 * 0.75)
+            assert not blocked.done(), "it waits for the lock as long as its budget allows"
+            await clock.advance(expected_budget_ms / 1000 * 0.25 + 0.001)
+            assert blocked.done() and blocked.result() == ContextResponse()
         assert len(fixture.requests) == 1
         assert not owner._detached
 
@@ -354,13 +375,12 @@ async def test_hard_deadline_includes_cancellation_resistant_provider_and_config
         )
 
     owner = ContextProviders(provider=slow)
-    started = time.monotonic()
-    async with owner.turn(REQUEST, short) as result:
-        elapsed = time.monotonic() - started
-        assert not result.response.turn_fragment
-        assert elapsed < 0.15
+    with _stopped() as clock:
+        hung = asyncio.create_task(_turn(owner, short))
+        await clock.advance(0.021)
+        assert hung.done() and not hung.result().turn_fragment, "20 ms, whatever the provider does"
     release.set()
-    await asyncio.wait_for(finished.wait(), 1)
+    await asyncio.wait_for(finished.wait(), 10)
     assert not next(iter(owner.sessions.values())).hashes
 
     async def slow_load(request: ContextRequest) -> LoadedProvider:
@@ -368,10 +388,10 @@ async def test_hard_deadline_includes_cancellation_resistant_provider_and_config
         return await loaded(request)
 
     release.clear()
-    started = time.monotonic()
-    async with owner.turn(REQUEST, slow_load) as result:
-        assert not result.response.turn_fragment
-        assert time.monotonic() - started < 0.35
+    with _stopped() as clock:
+        hung = asyncio.create_task(_turn(owner, slow_load))
+        await clock.advance(0.201)
+        assert hung.done() and not hung.result().turn_fragment, "the config read is capped too"
     release.set()
     await asyncio.gather(*owner._detached)
 
@@ -400,11 +420,10 @@ async def test_late_provider_warms_next_turn_without_acknowledging() -> None:
         )
 
     owner = ContextProviders(provider=provider)
-    started = time.monotonic()
-    async with owner.turn(REQUEST, short) as result:
-        assert time.monotonic() - started < 0.2
-        assert result.response == ContextResponse()
-        result.accepted()
+    with _stopped() as clock:
+        first = asyncio.create_task(_turn(owner, short, accept=True))
+        await clock.advance(0.021)
+        assert first.done() and first.result() == ContextResponse(), "the turn moved on"
     pending = tuple(owner._detached)
     assert len(pending) == 1
     release.set()
@@ -573,11 +592,10 @@ async def test_late_config_read_finishes_and_closes_session_cleanly(db_nullpool_
         pytest.fail("late config must not start a provider call")
 
     owner = ContextProviders(provider=forbidden)
-    started = time.monotonic()
-    async with owner.turn(REQUEST, slow_load) as result:
-        assert time.monotonic() - started < 0.3
-        assert result.response == ContextResponse()
-        result.accepted()
+    with _stopped() as clock:
+        turn = asyncio.create_task(_turn(owner, slow_load, accept=True))
+        await clock.advance(0.201)
+        assert turn.done() and turn.result() == ContextResponse(), "the turn left the read behind"
     assert len(owner._detached) == 1
     await asyncio.gather(*owner._detached)
     assert finished.is_set() and not cancelled

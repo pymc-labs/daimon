@@ -2,10 +2,11 @@ import { useState } from "react"
 
 import { PanelSection, SettingRow } from "@/components/panel"
 import { Button } from "@/components/ui/button"
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { ChevronDown } from "lucide-react"
+
+import { ModelPicker } from "@/components/ModelPicker"
 import { useConfirm } from "@/lib/confirm"
 import { modelLabel } from "@/lib/format"
-import { byProvider } from "@/lib/providers"
 import { useSave, type Outcome } from "./api"
 import { Notice } from "./shared"
 import type { ChannelDetail, ChannelSettings } from "./types"
@@ -33,21 +34,12 @@ export function Model({ c, s }: { c: ChannelDetail; s: ChannelSettings }) {
       <SettingRow label="Model" overridden={!!pin}>
         <span className="flex min-w-0 items-center gap-2">
           {choices.length ? (
-            <Select value="" onValueChange={(v) => void set(v)} disabled={save.pending}>
-              <SelectTrigger className="h-8 min-w-40"><SelectValue placeholder={text} /></SelectTrigger>
-              <SelectContent>
-                {byProvider(choices, (x) => x.provider).map((g) => (
-                  <SelectGroup key={g.provider}>
-                    <SelectLabel>{g.name}</SelectLabel>
-                    {g.models.map((x) => (
-                      <SelectItem key={x.value} value={x.value}>
-                        <span className="flex w-full items-center gap-2">{x.label}{x.price && <span className="ml-auto pl-4 text-xs text-muted-foreground tabular">{x.price}</span>}</span>
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                ))}
-              </SelectContent>
-            </Select>
+            <ModelPicker
+              disabled={save.pending}
+              options={choices.map((x) => ({ value: x.value, label: x.label, group: x.group, hint: x.price }))}
+              onPick={(v) => void set(v)}
+              trigger={<Button type="button" variant="outline" className="h-8 min-w-40 justify-between font-normal">{text}<ChevronDown /></Button>}
+            />
           ) : (
             <span className="truncate">{text}</span>
           )}

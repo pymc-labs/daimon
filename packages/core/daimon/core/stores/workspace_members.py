@@ -303,6 +303,7 @@ async def list_chat_standings(
             WorkspaceMemberSync.tenant_id.is_not(None),
             WorkspaceMember.platform_user_id.is_not(None),
             WorkspaceMember.is_admin,
+            PlatformPrincipal.foreign_home_id,
         )
         .join(
             Tenant,
@@ -325,7 +326,7 @@ async def list_chat_standings(
     )
     standings: dict[tuple[uuid.UUID, uuid.UUID], ChatStandingRow] = {}
     # Newest first, so the oldest is written last and wins.
-    for tenant_id, account_id, platform, user_id, synced, member, is_admin in rows.tuples():
+    for tenant_id, account_id, platform, user_id, synced, member, is_admin, home in rows.tuples():
         standings[(tenant_id, account_id)] = ChatStandingRow(
             tenant_id=tenant_id,
             account_id=account_id,
@@ -334,5 +335,6 @@ async def list_chat_standings(
             synced=synced,
             member=member,
             is_admin=bool(is_admin),
+            foreign_home_id=home,
         )
     return standings

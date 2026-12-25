@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache
 from typing import Final, cast
@@ -21,10 +21,13 @@ from daimon.core.access_policy import place_thread_id
 from daimon.core.config import Settings, get_repo_memory_settings
 from daimon.core.features.deployment import deployment_value, in_workspace
 from daimon.core.features.registry import (
+    DYNAMIC,
     FEATURES,
     FeatureSpec,
     Requirement,
     Tier,
+    depends_on_at,
+    loads_skills_on,
     resolution_order,
 )
 from daimon.core.features.resolver import (
@@ -33,6 +36,7 @@ from daimon.core.features.resolver import (
     Unavailable,
     resolve_feature,
 )
+from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.stores.domain import FeatureValueRow
 from daimon.core.stores.feature_values import feature_revision, place_values
 from daimon.core.stores.support import get_support_setup
@@ -99,6 +103,17 @@ def _adapter_set_up(settings: Settings, platform: str) -> bool:
     return adapters.get(platform) is not None
 
 
+def _memory_store_set_up(settings: Settings, agent_id: str | None) -> bool:
+    """One memory per agent, whatever model replies: a self-hosted agent's is in Daimon's own
+    database, any other agent's with Anthropic, so it needs the Anthropic key. With no agent
+    named, every agent the install can reach has one: without the key, only self-hosted ones."""
+    if settings.anthropic.api_key is not None:
+        return True
+    if agent_id is None:
+        return deployment_on(settings, "selfhosted_harness", "*")
+    return keeps_daimon_memory(agent_id)
+
+
 _SETUP: Final[Mapping[Requirement, Callable[[Settings], bool]]] = {
     "compute_setup": lambda s: (
         s.compute.enabled and bool(s.compute.deployment_id) and s.compute.provider_configured
@@ -110,8 +125,6 @@ _SETUP: Final[Mapping[Requirement, Callable[[Settings], bool]]] = {
         s.report_host.host_url is not None and s.report_host.admin_secret is not None
     ),
     "gemini_key": lambda s: s.gemini.api_key is not None,
-    # Every memory store lives with Anthropic, whichever backend answers.
-    "anthropic_key": lambda s: s.anthropic.api_key is not None,
     "microsoft_accounts": lambda s: s.microsoft_accounts_enabled and bool(s.crypto.keys),
     "repo_memory_setup": lambda s: get_repo_memory_settings(s).enabled,
     "teams_public_url": lambda s: s.teams is not None and s.teams.public_url is not None,
@@ -175,6 +188,7 @@ def unavailable_reason(
     ]
     if settings is not None and (
         ("platform_adapter" in judged and not _adapter_set_up(settings, place.platform))
+        or ("memory_store" in judged and not _memory_store_set_up(settings, place.agent_id))
         or not all(
             support_met(need, settings, place.platform, support)
             for need in judged
@@ -303,14 +317,18 @@ def resolve_one(
     `support` the workspace's own support setup."""
     reason = unavailable_reason(spec, settings, place, support, server_setup=server_setup)
     if reason is None and any(
-        resolved is not None and dep in resolved and not resolved[dep].on for dep in spec.depends_on
+        resolved is not None and dep in resolved and not resolved[dep].on
+        for dep in depends_on_at(spec, place.backend)
     ):
         reason = "depends_on"
     fixed = spec.backend_fixed.get(place.backend) if reason == "backend" and place.backend else None
     values = tier_values(spec, settings, place, rows, agent_builtins)
-    return resolve_feature(
+    found = resolve_feature(
         spec, values, unavailable=reason, fixed=fixed, default=spec.default_for(place.platform)
     )
+    if found.value == DYNAMIC and not loads_skills_on(place.backend):
+        return replace(found, value="on", fallback="backend")
+    return found
 
 
 def may_turn_on(settings: Settings, key: str, platform: str) -> bool:
@@ -321,8 +339,9 @@ def may_turn_on(settings: Settings, key: str, platform: str) -> bool:
     return resolved.unavailable is None and (resolved.on or not resolved.locked)
 
 
-def deployment_on(settings: Settings, key: str, platform: str) -> bool:
-    """Whether a deployment-only feature is on for `platform`: its value and its setup."""
+def deployment_on(settings: Settings | None, key: str, platform: str) -> bool:
+    """Whether a deployment-only feature is on for `platform`: its value and its setup.
+    Without `settings` the process env answers."""
     place = FeaturePlace(uuid.UUID(int=0), platform)
     return resolve_one(FEATURES[key], settings, place, ()).on
 

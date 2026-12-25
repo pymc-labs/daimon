@@ -1,19 +1,32 @@
 """Regression: recovery adopts only a session matching the current decision, and decides again before its send."""
 
+import asyncio
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
+from daimon.core import handoff_context
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
+from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.thread_sessions import get_thread_session_by_id
+from daimon.core.stores.pending_carry_overs import (
+    delete_pending_carry_over,
+    get_pending_carry_over,
+)
+from daimon.core.stores.thread_sessions import create_thread_session, get_thread_session_by_id
 from daimon.core.turn import prepare as prep_mod
+from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
 from daimon.core.turn.run import _replace_dead_session
+from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import run_prepared
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.state.lease import Slot
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_action_time_races import setup
@@ -81,8 +94,8 @@ async def test_recovery_adopt_already_sealed_replacement_is_allowed(
     assert recovered.admission.memory_read_only
 
 
-@pytest.mark.parametrize("change", ["none", "pin", "seal"])
-async def test_recovery_reseed_policy_change_before_send(db_session, db_committing_engine, change):
+async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str, vault: bool):
+    """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -91,7 +104,7 @@ async def test_recovery_reseed_policy_change_before_send(db_session, db_committi
         tenant=tenant,
         account=account,
         platform="discord",
-        thread_id="thread-2",
+        thread_id=thread_id,
         ma_session_id="sess_old",
     )
     await db_session.commit()
@@ -100,25 +113,24 @@ async def test_recovery_reseed_policy_change_before_send(db_session, db_committi
     deps = _deps(sessionmaker=db_session_factory, router=router)
     agent = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
     env = ma_environment(id="env_1", tenant_id=tenant.id)
-    place = build_turn_place(channel_id="vault", thread_id="thread-2")
-    grant = AdmissionGrant(
-        tenant_id=tenant.id,
-        subject=build_subject(is_admin=False, platform_user_id="user-1"),
-        surface=Surface.CHANNEL,
-        turn_place=place,
-        agent=build_agent_ref(agent.name, agent.metadata, "daimon"),
-        run_place=place,
-        channel_id="vault",
-        thread_id="thread-2",
-        is_dm=False,
-        human_invocation=True,
-    )
-    admission = replace(
-        _admission(account_id=account.id, agent=agent, env=env),
-        grant=grant,
-        origin_channel_id="vault",
-        origin_thread_id="thread-2",
-    )
+    admission = _admission(account_id=account.id, agent=agent, env=env)
+    if vault:
+        place = build_turn_place(channel_id="vault", thread_id=thread_id)
+        grant = AdmissionGrant(
+            tenant_id=tenant.id,
+            subject=build_subject(is_admin=False, platform_user_id="user-1"),
+            surface=Surface.CHANNEL,
+            turn_place=place,
+            agent=build_agent_ref(agent.name, agent.metadata, "daimon"),
+            run_place=place,
+            channel_id="vault",
+            thread_id=thread_id,
+            is_dm=False,
+            human_invocation=True,
+        )
+        admission = replace(
+            admission, grant=grant, origin_channel_id="vault", origin_thread_id=thread_id
+        )
     prepared = _prepared_turn(
         deps=deps,
         admission=admission,
@@ -127,6 +139,88 @@ async def test_recovery_reseed_policy_change_before_send(db_session, db_committi
         ma_session_id="sess_old",
         mapping_id=row.id,
         session_account_id=account.id,
+    )
+    return tenant, db_session_factory, deps, prepared, bodies, batches
+
+
+async def test_ceiling_during_reseed_leaves_adopted_session_and_usage_to_its_holder(
+    db_session, db_committing_engine, monkeypatch
+):
+    thread_id = "thread-2"
+    tenant, factory, deps, prepared, _, _ = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id=thread_id, vault=False
+    )
+    now = datetime.now(UTC)
+    turn_limit = 120.0
+    timeout = asyncio.timeout
+    ceiling = timeout(None)
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id=""),
+            thread_id=thread_id,
+        ),
+        account_id=str(prepared.admission.account_id),
+    )
+
+    async def adopt_replacement(*args, **kwargs):
+        async with factory.begin() as session:
+            await mux_state.acquire_lease(
+                session,
+                slot,
+                holder="other-holder",
+                turn_id="other-turn",
+                clock=mux_state.fixed_clock(now),
+                ttl=timedelta(minutes=1),
+            )
+            mapping = await create_thread_session(
+                session,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id=thread_id,
+                account_id=prepared.admission.account_id,
+                ma_session_id="adopted",
+            )
+        return run_module._Replacement(  # pyright: ignore[reportPrivateUsage]
+            ma_session_id=mapping.ma_session_id,
+            mapping_id=mapping.id,
+            model_id="claude-opus-4-6",
+            transfer_kind="history",
+            previous_session=prepared.ma_session_id,
+            adopted=True,
+        )
+
+    async def reseed():
+        ceiling.reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+
+    settle = AsyncMock()
+    monkeypatch.setattr(run_module, "_settle", settle)
+    monkeypatch.setattr(run_module, "_replace_dead_session", adopt_replacement)
+    monkeypatch.setattr(
+        asyncio, "timeout", lambda delay: ceiling if delay == turn_limit else timeout(delay)
+    )
+    outcome = await run_prepared(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        thread_id=thread_id,
+        reseed_user_message=reseed,
+        deadline=now + timedelta(seconds=turn_limit),
+        now=lambda: now,
+    )
+    assert outcome.termination is TerminationReason.CEILING
+    assert outcome.recovered and outcome.ma_session_id == "adopted"
+    settle.assert_not_awaited()
+    assert outcome.mapping_id is not None
+    async with factory() as session:
+        mapping = await get_thread_session_by_id(session, id=outcome.mapping_id)
+        assert mapping is not None and mapping.status == "live"
+
+
+@pytest.mark.parametrize("change", ["none", "pin", "seal"])
+async def test_recovery_reseed_policy_change_before_send(db_session, db_committing_engine, change):
+    tenant, db_session_factory, deps, prepared, bodies, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-2", vault=True
     )
 
     async def reseed():
@@ -253,3 +347,131 @@ async def test_checkpoint_after_lock_wait(db_session, db_committing_engine, monk
     else:
         await task
     assert not ran, "checkpoint executed the old session after the policy change"
+
+
+_NOTICE = "<daimon_notices>skills</daimon_notices>"
+
+
+def _texts(batches, session_id):
+    """The user message text of each batch sent to `session_id`."""
+    return [
+        event["content"][-1]["text"]
+        for sid, events in batches
+        if sid == session_id
+        for event in events
+        if event["type"] == "user.message"
+    ]
+
+
+async def _next_turn(deps, prepared, tenant_id, batches):
+    """A later turn that reuses the replacement `sess_1`; returns the text it sent."""
+    await run_prepared(
+        deps,
+        replace(prepared, ma_session_id="sess_1", mapping_id=None),
+        tenant_id=tenant_id,
+        thread_id="thread-3",
+        user_message="again",
+    )
+    return _texts(batches, "sess_1")[-1]
+
+
+@pytest.fixture
+def with_notice(monkeypatch):
+    """Recoveries create a replacement that has a skill notice to tell."""
+    original = run_module._replace_dead_session  # pyright: ignore[reportPrivateUsage]
+
+    async def replacement(*args, **kwargs):
+        return replace(await original(*args, **kwargs), skill_notice=_NOTICE)
+
+    monkeypatch.setattr(run_module, "_replace_dead_session", replacement)
+
+
+async def test_a_recovery_that_never_sends_still_tells_the_next_turn_its_skills(
+    db_session, db_committing_engine, with_notice
+):
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-3", vault=False
+    )
+
+    async def failing_reseed():
+        raise RuntimeError("stopped between the replacement and its send")
+
+    with pytest.raises(RuntimeError):
+        await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id="thread-3",
+            reseed_user_message=failing_reseed,
+        )
+    assert not _texts(batches, "sess_1"), "the replacement was never sent to"
+    async with factory() as db:
+        kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_1")
+    assert kept is not None and kept.user_prefix == _NOTICE, "only the skill notice is kept"
+    text = await _next_turn(deps, prepared, tenant.id, batches)
+    assert text.count(_NOTICE) == 1, "the next turn tells the replacement once"
+    assert await _next_turn(deps, prepared, tenant.id, batches) == "again", "and never again"
+
+
+async def test_a_recovery_that_sends_claims_its_notice(
+    db_session, db_committing_engine, with_notice
+):
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-3", vault=False
+    )
+    outcome = await run_prepared(deps, prepared, tenant_id=tenant.id, thread_id="thread-3")
+    assert outcome.recovered and outcome.state.error is None
+    (text,) = _texts(batches, "sess_1")
+    assert text.count(_NOTICE) == 1, "the recovery message carries the notice once"
+    async with factory() as db:
+        kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_1")
+    assert kept is None, "the send claimed the kept notice"
+    assert await _next_turn(deps, prepared, tenant.id, batches) == "again", "no repeat"
+
+
+async def test_a_recovery_whose_notice_another_turn_claims_still_tells_the_loss(
+    db_session, db_committing_engine, with_notice, monkeypatch
+):
+    """Another turn on the replacement sends the kept notice first: the recovery send leaves
+    the notice out, so it is told once, and still says the conversation's context was lost."""
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-3", vault=False
+    )
+    keep = run_module._keep_recovery_notice  # pyright: ignore[reportPrivateUsage]
+
+    async def claimed_first(*args, **kwargs):
+        claim = await keep(*args, **kwargs)
+        async with factory.begin() as db:
+            await delete_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_1")
+        return claim
+
+    monkeypatch.setattr(run_module, "_keep_recovery_notice", claimed_first)
+    # A model that takes Daimon's words as a system message: the loss framing rides one.
+    monkeypatch.setattr(handoff_context, "supports_system_message", lambda _model: True)
+    outcome = await run_prepared(deps, prepared, tenant_id=tenant.id, thread_id="thread-3")
+    assert outcome.recovered and outcome.state.error is None
+    (text,) = _texts(batches, "sess_1")
+    assert _NOTICE not in text, "the other turn told the notice"
+    (events,) = [events for sid, events in batches if sid == "sess_1"]
+    assert [e["type"] for e in events] == ["user.message", "system.message"], (
+        "the loss framing is still sent"
+    )
+
+
+async def test_a_recovery_without_a_skill_notice_writes_no_carry_over(
+    db_session, db_committing_engine, monkeypatch
+):
+    tenant, _, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-3", vault=False
+    )
+    writes = []
+
+    async def spy(*_args, **kwargs):
+        writes.append(kwargs)
+
+    monkeypatch.setattr(run_module, "record_pending_carry_over", spy)
+    outcome = await run_prepared(deps, prepared, tenant_id=tenant.id, thread_id="thread-3")
+    assert outcome.recovered and outcome.state.error is None
+    assert not writes, "nothing at Dynamic: no carry-over is kept"
+    (text,) = _texts(batches, "sess_1")
+    assert "daimon_notices" not in text, "and the message carries no skill notice"

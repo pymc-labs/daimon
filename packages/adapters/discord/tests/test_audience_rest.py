@@ -1,5 +1,5 @@
 """Our own REST read of a server: all or nothing, bounded, and polite to Discord's rate
-limits. Discord is a fake (`httpx.MockTransport`); waits are a few milliseconds."""
+limits. Discord is a fake (`httpx.MockTransport`), with controlled waits."""
 
 from __future__ import annotations
 
@@ -7,17 +7,25 @@ import asyncio
 import copy
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-from daimon.adapters.discord.audience_rest import (
+from daimon.core import discord_rest
+from daimon.core.audience_facts import AudienceMember, RoomFacts
+from daimon.core.discord_rest import (
     MEMBER_PAGE,
+    DiscordRestReader,
     ReadFailed,
+    ValidatedScan,
+    ValidationError,
     rooms_from_snapshot,
     snapshot_from_payloads,
+    validate_rest_payloads,
 )
-from daimon.core.audience_facts import AudienceMember, RoomFacts
+from daimon.core.signed_contents import ScanFacts
+from pydantic import SecretStr
 
 from . import audience_fakes as fake
 
@@ -37,7 +45,7 @@ async def test_a_read_turns_raw_payloads_into_room_facts_and_pages_to_the_end() 
     server.members.append(timed_out)
     discord_api = fake.RestDiscord(server)
 
-    snapshot = await discord_api.reader().read(fake.GUILD, now=NOW)
+    snapshot = await discord_api.reader(retry_backoff_s=0).read(fake.GUILD, now=NOW)
 
     assert _facts(snapshot) == {
         "1": RoomFacts(False, False),
@@ -55,7 +63,7 @@ async def test_a_read_turns_raw_payloads_into_room_facts_and_pages_to_the_end() 
 
     server.members = [fake.rest_member(1000 + n, fake.CORE) for n in range(MEMBER_PAGE)]
     server.owner_id = 1000
-    snapshot = await discord_api.reader().read(fake.GUILD, now=NOW)
+    snapshot = await discord_api.reader(retry_backoff_s=0).read(fake.GUILD, now=NOW)
     assert len(snapshot.members) == MEMBER_PAGE
     assert snapshot.member_pages == 2, "exactly 1,000 members: a second, empty page ends it"
 
@@ -154,7 +162,7 @@ async def test_a_failed_member_page_or_a_lost_answer_fails_the_whole_read() -> N
 
     server.hooks["members"] = second_page_down
     with pytest.raises(ReadFailed) as failed:
-        await discord_api.reader(attempts=2).read(fake.GUILD, now=NOW)
+        await discord_api.reader(attempts=2, retry_backoff_s=0).read(fake.GUILD, now=NOW)
     assert failed.value.reason == "attempts_exhausted"
     assert server.reads["members"] == 3, "page one, then page two twice"
 
@@ -163,25 +171,53 @@ async def test_a_failed_member_page_or_a_lost_answer_fails_the_whole_read() -> N
 
     server.hooks = {"channels": forbidden}
     with pytest.raises(ReadFailed) as failed:
-        await discord_api.reader().read(fake.GUILD, now=NOW)
+        await discord_api.reader(retry_backoff_s=0).read(fake.GUILD, now=NOW)
     assert failed.value.reason == "http_403", "no retry for a refusal"
 
 
-async def test_a_read_never_outlives_its_deadline() -> None:
+async def test_a_read_never_outlives_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     server = fake.RestServer()
     discord_api = fake.RestDiscord(server)
-    never = asyncio.Event()
+    entered, never = asyncio.Event(), asyncio.Event()
+    deadline = asyncio.timeout(None)
+    budgets = []
 
     async def hang(_request: httpx.Request) -> None:
+        entered.set()
         await never.wait()
 
+    def timeout(budget: float) -> asyncio.Timeout:
+        budgets.append(budget)
+        return deadline
+
     server.hooks["members"] = hang
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    with pytest.raises(ReadFailed) as failed:
-        await discord_api.reader(scan_deadline_s=0.05).read(fake.GUILD, now=NOW)
+    _replace_rest_asyncio(monkeypatch, timeout=timeout)
+    reading = asyncio.create_task(
+        discord_api.reader(scan_deadline_s=5, retry_backoff_s=0).read(fake.GUILD, now=NOW)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert budgets == [5]
+        deadline.reschedule(asyncio.get_running_loop().time())
+        with pytest.raises(ReadFailed) as failed:
+            await asyncio.wait_for(reading, 2)
+    finally:
+        reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
     assert failed.value.reason == "deadline"
-    assert loop.time() - started < 0.5
+
+
+def _replace_rest_asyncio(monkeypatch, *, sleep=asyncio.sleep, timeout=asyncio.timeout):
+    monkeypatch.setattr(
+        discord_rest,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=asyncio.get_running_loop,
+            TaskGroup=asyncio.TaskGroup,
+            sleep=sleep,
+            timeout=timeout,
+        ),
+    )
 
 
 def _limited(*, is_global: bool, retry_after: float) -> httpx.Response:
@@ -196,97 +232,524 @@ def _limited(*, is_global: bool, retry_after: float) -> httpx.Response:
     )
 
 
-async def test_429_cooldowns_are_shared_kept_between_reads_and_survive_a_cancel() -> None:
+async def test_429_cooldowns_are_shared_kept_between_reads_and_survive_a_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A route 429 holds back only its route, a global one every route of every server.
     The cooldowns are plain numbers on the reader, so a read cancelled while it waits
     leaves them standing, and the next read waits out the rest instead of hanging."""
     one, two = fake.RestServer(), fake.RestServer(4001)
     discord_api = fake.RestDiscord(one, two)
-    reader = discord_api.reader(attempts=2)
-    loop = asyncio.get_running_loop()
+    now = 0.0
+    held = False
+    entered, release = asyncio.Event(), asyncio.Event()
+    delays = []
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        delays.append(delay)
+        if held:
+            entered.set()
+            await release.wait()
+        now += delay
+
+    _replace_rest_asyncio(monkeypatch, sleep=sleep)
+    reader = discord_api.reader(attempts=2, retry_backoff_s=0, monotonic=lambda: now)
     sent: list[tuple[str, float]] = []
     first = [True]
 
     async def route_limited(request: httpx.Request) -> httpx.Response | None:
-        sent.append(("members", loop.time()))
+        sent.append(("members", now))
         if first[0]:
             first[0] = False
             return _limited(is_global=False, retry_after=0.03)
         return None
 
     one.hooks["members"] = route_limited
-    started = loop.time()
     await reader.read(fake.GUILD, now=NOW)
-    assert len(sent) == 2 and sent[1][1] - sent[0][1] >= 0.03, "the retry waited out the route"
-    assert reader.limits.global_until < started, "a route limit is not global"
+    assert sent == [("members", 0), ("members", 0.03)], "the retry waited out the route"
+    assert delays == [0.03]
+    assert reader.limits.global_until == 0, "a route limit is not global"
 
     # A global 429 on server one holds back server two's read, which is cancelled while
     # it waits; the next read still waits out the rest, then reaches Discord.
+    global_attempts = 0
+
     async def global_limited(_request: httpx.Request) -> httpx.Response:
+        nonlocal global_attempts, held
+        global_attempts += 1
+        if global_attempts == 2:
+            held = True
         return _limited(is_global=True, retry_after=0.04)
 
     one.hooks = {"guild": global_limited}
     with pytest.raises(ReadFailed):
         await reader.read(fake.GUILD, now=NOW)
+    assert global_attempts == 2
     until = reader.limits.global_until
-    assert until > loop.time()
+    assert until > now
     before = len(discord_api.log)
+    entered.clear()
     waiting = asyncio.create_task(reader.read(4001, now=NOW))
-    await asyncio.sleep(0.01)
-    assert len(discord_api.log) == before, "server two waits for the global cooldown"
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert len(discord_api.log) == before, "server two waits for the global cooldown"
+        assert delays[-1] == pytest.approx(until - now)
+    finally:
+        waiting.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
     assert reader.limits.global_until == until, "the cancel left the cooldown standing"
 
     snapshot = await reader.read(4001, now=NOW)
-    assert loop.time() >= until and snapshot.guild_id == "4001", "then it reads, not hangs"
+    assert now == until and snapshot.guild_id == "4001", "then it reads, not hangs"
     assert len(discord_api.log) == before + 4
 
     # A cooldown longer than the read's deadline fails the read at once.
-    reader_two = fake.RestDiscord(two).reader(scan_deadline_s=1)
-    reader_two.limits.global_until = loop.time() + 10
-    started = loop.time()
+    reader_two = fake.RestDiscord(two).reader(
+        scan_deadline_s=1, retry_backoff_s=0, monotonic=lambda: now
+    )
+    reader_two.limits.global_until = now + 10
+    before_waits = len(delays)
     with pytest.raises(ReadFailed) as failed:
         await reader_two.read(4001, now=NOW)
-    assert failed.value.reason == "rate_limited" and loop.time() - started < 0.5
+    assert failed.value.reason == "rate_limited" and len(delays) == before_waits
 
 
-async def test_a_waiting_request_honours_a_cooldown_that_grew_while_it_slept() -> None:
+async def test_a_waiting_request_honours_a_cooldown_that_grew_while_it_slept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Another server's global 429 can lengthen the cooldown while a request waits out the
     old one: it waits again instead of going early."""
     server = fake.RestServer()
-    reader = fake.RestDiscord(server).reader()
-    loop = asyncio.get_running_loop()
+    now = 0.0
+    reader = fake.RestDiscord(server).reader(retry_backoff_s=0, monotonic=lambda: now)
     sent: list[float] = []
+    sleeping: asyncio.Queue[tuple[float, asyncio.Future[None]]] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        wake = asyncio.get_running_loop().create_future()
+        sleeping.put_nowait((delay, wake))
+        await wake
 
     async def record(_request: httpx.Request) -> None:
-        sent.append(loop.time())
+        sent.append(now)
+
+    async def collect_waits(delay: float) -> list[asyncio.Future[None]]:
+        waits = [await asyncio.wait_for(sleeping.get(), 2) for _ in range(4)]
+        assert [seconds for seconds, _ in waits] == pytest.approx([delay] * 4)
+        assert sent == [], "all requests are still waiting"
+        return [wake for _, wake in waits]
 
     for route in ("guild", "channels", "threads", "members"):
         server.hooks[route] = record
-    reader.limits.global_until = loop.time() + 0.02
+    _replace_rest_asyncio(monkeypatch, sleep=sleep)
+    reader.limits.global_until = 0.02
     reading = asyncio.create_task(reader.read(fake.GUILD, now=NOW))
-    await asyncio.sleep(0.01)
-    extended = reader.limits.global_until = loop.time() + 0.04  # a 429 elsewhere, meanwhile
-    await reading
-    assert len(sent) == 4 and min(sent) >= extended, "no request before the longer cooldown"
+    try:
+        original = await collect_waits(0.02)
+        reader.limits.global_until = 0.04
+        now = 0.02
+        for wake in original:
+            wake.set_result(None)
+        extended = await collect_waits(0.02)
+        now = 0.04
+        for wake in extended:
+            wake.set_result(None)
+        await asyncio.wait_for(reading, 2)
+    finally:
+        reading.cancel()
+        await asyncio.gather(reading, return_exceptions=True)
+    assert sent == [0.04] * 4, "no request before the longer cooldown"
 
 
-async def test_an_exhausted_bucket_cools_its_route_before_the_next_request() -> None:
+async def test_an_exhausted_bucket_cools_its_route_before_the_next_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     server = fake.RestServer()
     server.members = [fake.rest_member(1000 + n, fake.CORE) for n in range(MEMBER_PAGE)]
     server.owner_id = 1000
     discord_api = fake.RestDiscord(server)
-    loop = asyncio.get_running_loop()
+    now = 0.0
     sent: list[float] = []
+    waits = []
+
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        waits.append(delay)
+        now += delay
 
     async def last_in_bucket(request: httpx.Request) -> httpx.Response:
-        sent.append(loop.time())
+        sent.append(now)
         answer = server.payload("members", request.url.params)
         headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "0.03"}
         return httpx.Response(200, json=answer, headers=headers)
 
     server.hooks["members"] = last_in_bucket
-    await discord_api.reader().read(fake.GUILD, now=NOW)
-    assert len(sent) == 2 and sent[1] - sent[0] >= 0.03
+    _replace_rest_asyncio(monkeypatch, sleep=sleep)
+    await discord_api.reader(retry_backoff_s=0, monotonic=lambda: now).read(fake.GUILD, now=NOW)
+    assert sent == [0, 0.03]
+    assert waits == [0.03]
+
+
+def _signed_result(found):
+    if isinstance(found, ValidatedScan):
+        return found.scan_facts, found.bot_user_id
+    return found
+
+
+def _signed_payloads() -> dict[str, Any]:
+    return _payloads(fake.RestServer())
+
+
+@pytest.mark.parametrize("value", [..., False, True, None, 1, {}])
+def test_signed_scan_ignores_age_fields(value):
+    payloads = _signed_payloads()
+    guild = payloads["guild"]
+    guild.pop("nsfw_level", None)
+    for channel in payloads["channels"]:
+        channel.pop("nsfw", None)
+    room = payloads["channels"][0]
+    room["parent_id"] = "8"
+    thread = payloads["threads"]["threads"][0]
+    thread["type"] = 11
+    category = {"id": "8", "type": 4, "name": "item-a", "permission_overwrites": []}
+    payloads["channels"].append(category)
+    if value is not ...:
+        guild["nsfw_level"] = value
+        for channel in (room, category, thread):
+            channel["nsfw"] = value
+    before = copy.deepcopy(payloads)
+    found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
+    assert _signed_result(found) == (ScanFacts({"1": "8"}, ()), "40")
+    assert payloads == before
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda p: p["channels"][0].update(flags=1 << 17), "channel_masked"),
+        (lambda p: p["channels"].append(p["channels"][0]), "channel_duplicate"),
+        (lambda p: p["channels"][0].update(flags=True), "channel_flags"),
+        (lambda p: p["channels"][0].update(parent_id="2"), "category_invalid"),
+        pytest.param(_break("guild.features"), "guild_features_missing", id="missing-features"),
+        pytest.param(
+            lambda p: p["guild"].update(features=None), "guild_features_invalid", id="null-features"
+        ),
+    ],
+)
+def test_signed_validation_refuses_unsafe_ordinary_success(change, reason) -> None:
+    payloads = _signed_payloads()
+    change(payloads)
+    snapshot = snapshot_from_payloads(str(fake.GUILD), now=NOW, **payloads)
+    assert snapshot.guild_id == str(fake.GUILD), "ordinary parsing still accepts this response"
+
+    assert validate_rest_payloads(
+        str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads
+    ) == ValidationError(reason), "signed validation refuses the ambiguous result"
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_break("guild"), "guild_missing"),
+        (_break("guild.id"), "guild_id_missing"),
+        (_break("guild.owner_id"), "owner_id_missing"),
+        (_break("guild.roles"), "roles_missing"),
+        (lambda p: p["guild"]["roles"].__setitem__(0, None), "role_missing"),
+        (_break("guild.roles.0.id"), "role_id_missing"),
+        (_break("guild.roles.0.permissions"), "role_permissions_missing"),
+        (_break("channels"), "channels_missing"),
+        (lambda p: p["channels"].__setitem__(0, None), "channel_missing"),
+        (_break("channels.0.id"), "channel_id_missing"),
+        (_break("channels.0.type"), "channel_type_missing"),
+        (_break("channels.0.name"), "channel_name_missing"),
+        (_break("channels.0.permission_overwrites"), "overwrites_missing"),
+        (
+            lambda p: p["channels"][0]["permission_overwrites"].__setitem__(0, None),
+            "overwrite_missing",
+        ),
+        (_break("channels.0.permission_overwrites.0.id"), "overwrite_id_missing"),
+        (_break("channels.0.permission_overwrites.0.type"), "overwrite_type_missing"),
+        (_break("channels.0.permission_overwrites.0.allow"), "overwrite_allow_missing"),
+        (_break("channels.0.permission_overwrites.0.deny"), "overwrite_deny_missing"),
+        (_break("threads.threads"), "threads_missing"),
+        (lambda p: p["threads"]["threads"].__setitem__(0, None), "thread_missing"),
+        (_break("threads.threads.0.id"), "thread_id_missing"),
+        (_break("threads.threads.0.type"), "thread_type_missing"),
+        (_break("threads.threads.0.name"), "thread_name_missing"),
+        (_break("threads.threads.0.parent_id"), "thread_parent_missing"),
+        (lambda p: p["member_pages"].__setitem__(0, None), "members_missing"),
+        (lambda p: p["member_pages"][0].__setitem__(0, None), "member_missing"),
+        (_break("member_pages.0.0.user"), "member_user_missing"),
+        (_break("member_pages.0.0.user.id"), "member_id_missing"),
+        (lambda p: p["member_pages"][0][0]["roles"].append(1), "member_role_missing"),
+        (
+            lambda p: p["member_pages"][0][0].update(communication_disabled_until=1),
+            "timeout_missing",
+        ),
+        (lambda p: p["guild"].update(id="9"), "guild_id_mismatch"),
+        (lambda p: p["guild"]["roles"].append(p["guild"]["roles"][0]), "role_duplicate"),
+        (_break("guild.roles.0"), "everyone_role_missing"),
+        (lambda p: p["member_pages"][0].extend([None] * 1000), "member_page_too_long"),
+        (lambda p: p["member_pages"].append([]), "member_page_short"),
+        (lambda p: p["member_pages"][0].reverse(), "member_order"),
+        (lambda p: p["member_pages"].clear(), "member_pages_incomplete"),
+        (_break("member_pages.0.0"), "owner_not_a_member"),
+        (lambda p: p["member_pages"][0][0]["roles"].append("9"), "member_role_unresolved"),
+        (lambda p: p["member_pages"][0][7]["user"].update(bot=1), "member_bot"),
+        (lambda p: p["threads"]["threads"][0].update(type=4), "thread_type"),
+        (lambda p: p["channels"][0]["permission_overwrites"][0].update(type=3), "overwrite_type"),
+        (lambda p: p["member_pages"][0][0].update(communication_disabled_until="bad"), "timeout"),
+        (lambda p: p["channels"][0].update(id="01"), "invalid_id"),
+        (lambda p: p["guild"].update(id="0" + str(fake.GUILD)), "invalid_id"),
+        (lambda p: p["guild"].update(owner_id="010"), "invalid_id"),
+        (lambda p: p["member_pages"][0][0]["user"].update(id="²"), "invalid_id"),
+        (lambda p: p["channels"][0].update(guild_id="9"), "guild_id_mismatch"),
+        (lambda p: p["guild"]["roles"][0].update(permissions="١"), "permission_bits"),
+        (lambda p: p["guild"]["roles"][0].update(permissions=str(1 << 63)), "permission_bits"),
+        (
+            lambda p: p["member_pages"][0][0]["roles"].append(str(fake.CORE)),
+            "member_role_duplicate",
+        ),
+        (lambda p: p.update(now=NOW.replace(tzinfo=None)), "now_timezone"),
+        (
+            lambda p: p["member_pages"][0][0].update(
+                communication_disabled_until="2026-05-01T00:00:00"
+            ),
+            "timeout_timezone",
+        ),
+        (lambda p: p.update(bot_user_id="9"), "bot_missing"),
+        (lambda p: p.update(bot_user_id="10"), "bot_not_bot"),
+        pytest.param(
+            _break("guild.features"), "guild_features_missing", id="guild-features-missing"
+        ),
+        pytest.param(
+            lambda p: p["guild"].update(features=[0]),
+            "guild_features_invalid",
+            id="guild-features-invalid",
+        ),
+        pytest.param(
+            lambda p: (p["guild"].pop("features"), p.update(bot_user_id="10")),
+            "bot_not_bot",
+            id="bot-before-features",
+        ),
+        pytest.param(
+            lambda p: (p["guild"].update(features=None), p["channels"][0].update(flags=True)),
+            "guild_features_invalid",
+            id="features-before-channel",
+        ),
+        (lambda p: p["threads"]["threads"][0].update(id="2"), "channel_duplicate"),
+        (lambda p: p["channels"][0].update(type="20"), "channel_type_missing"),
+        (lambda p: p["channels"][0].update(flags=-1), "channel_flags"),
+        (lambda p: p["channels"][0].update(flags=(1 << 17) | 1), "channel_masked"),
+        (
+            lambda p: p["channels"][0]["permission_overwrites"].append(
+                p["channels"][0]["permission_overwrites"][0]
+            ),
+            "overwrite_duplicate",
+        ),
+        (
+            lambda p: p["channels"][0]["permission_overwrites"][0].update(type=0, id="9"),
+            "overwrite_role_unresolved",
+        ),
+        pytest.param(_break("channels.0.parent_id"), "category_missing", id="room-parent-omitted"),
+        (lambda p: p["channels"][0].update(parent_id="1"), "category_invalid"),
+        pytest.param(
+            lambda p: p["channels"].extend(
+                [
+                    {
+                        "id": "8",
+                        "name": "item-a",
+                        "type": 4,
+                        "parent_id": None,
+                        "permission_overwrites": [],
+                    },
+                    {
+                        "id": "9",
+                        "name": "item-b",
+                        "type": 4,
+                        "parent_id": "8",
+                        "permission_overwrites": [],
+                    },
+                ]
+            ),
+            "category_invalid",
+            id="nested-category",
+        ),
+        (_break("threads.threads.0.thread_metadata.archived"), "thread_metadata"),
+        (
+            lambda p: p["threads"]["threads"][0]["thread_metadata"].update(archived=True),
+            "thread_archived",
+        ),
+        (lambda p: p["channels"][0].update(permissions="0"), "permission_shape"),
+        pytest.param(None, None, id="category-parent-null"),
+        pytest.param(_break("channels.2.parent_id"), None, id="category-parent-omitted"),
+    ],
+)
+def test_signed_validation_binds_bot_categories_and_complete_pages(change, reason):
+    payloads = _signed_payloads()
+    guild_id = str(fake.GUILD)
+    payloads.update(now=NOW, bot_user_id=str(fake.BOT))
+    if reason is not None:
+        change(payloads)
+        for key in ("guild", "channels", "threads"):
+            payloads.setdefault(key, None)
+        assert validate_rest_payloads(guild_id, **payloads) == ValidationError(reason)
+        return
+    payloads["channels"][0]["parent_id"] = "8"
+    payloads["channels"].append(
+        {
+            "id": "8",
+            "name": "item-a",
+            "type": 4,
+            "parent_id": None,
+            "permission_overwrites": [],
+        }
+    )
+    if change is not None:
+        change(payloads)
+    original_page = payloads["member_pages"][0]
+    payloads["member_pages"] = [
+        original_page + [fake.rest_member(100 + n, fake.CORE) for n in range(992)],
+        [],
+    ]
+    before = copy.deepcopy(payloads)
+    found = validate_rest_payloads(guild_id, **payloads)
+    assert _signed_result(found) == (ScanFacts({"1": "8"}, ()), "40")
+    assert found.snapshot == snapshot_from_payloads(
+        guild_id,
+        now=NOW,
+        **{k: v for k, v in payloads.items() if k not in {"now", "bot_user_id"}},
+    )
+    assert found.snapshot.channels[0].parent_id is None, (
+        "the ordinary snapshot continues to ignore channel categories"
+    )
+    assert payloads == before, "the reader's payloads are unchanged"
+    payloads["member_pages"].pop()
+    assert validate_rest_payloads(guild_id, **payloads) == ValidationError(
+        "member_pages_incomplete"
+    )
+
+
+def test_signed_scan_leaves_out_places_it_cannot_use():
+    """Discord lists kinds of channel Daimon doesn't know, and threads of channels the bot can't
+    see. One of those must not stop the reads in every other room."""
+    payloads = _signed_payloads()
+    args = {"bot_user_id": str(fake.BOT), "now": NOW}
+    expected = validate_rest_payloads(str(fake.GUILD), **payloads, **args)
+    assert isinstance(expected, ValidatedScan)
+    room, thread = payloads["channels"][0], payloads["threads"]["threads"][0]
+    payloads["channels"].insert(0, {**room, "id": "70", "type": 20, "parent_id": None})
+    payloads["threads"]["threads"][:0] = [
+        {**thread, "id": "71", "parent_id": "99"},
+        {**thread, "id": "72", "parent_id": "70"},
+    ]
+    before = copy.deepcopy(payloads)
+    found = validate_rest_payloads(str(fake.GUILD), **payloads, **args)
+    assert found == expected
+    assert {place.id for place in found.snapshot.channels} == {"1", "2", "3"}
+    assert payloads == before
+    payloads["channels"][0]["id"] = room["id"]
+    assert validate_rest_payloads(str(fake.GUILD), **payloads, **args) == ValidationError(
+        "channel_duplicate"
+    )
+
+
+async def test_servers_read_at_once_keep_their_own_answers():
+    servers = {gid: _payloads(fake.RestServer(gid)) for gid in (fake.GUILD, fake.GUILD + 1)}
+    before = copy.deepcopy(servers)
+    calls = []
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def transport(request):
+        _, _, _, guild_id, *suffix = request.url.path.strip("/").split("/")
+        gid, route = int(guild_id), suffix[0] if suffix else "guild"
+        calls.append((gid, route))
+        if route == "guild" and gid == fake.GUILD:
+            reached.set()
+            await release.wait()
+        payload = servers[gid]
+        return httpx.Response(
+            200, json=payload["member_pages"][0] if route == "members" else payload[route]
+        )
+
+    reader = DiscordRestReader(SecretStr("example"), transport=httpx.MockTransport(transport))
+    later = NOW + timedelta(seconds=1)
+    first = asyncio.create_task(reader.read(fake.GUILD, now=NOW))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=2)
+        second = await reader.read(fake.GUILD + 1, now=later)
+        assert not first.done(), "a held server does not hold the next one"
+    finally:
+        release.set()
+    for snapshot, gid, now in [
+        (await first, fake.GUILD, NOW),
+        (second, fake.GUILD + 1, later),
+    ]:
+        assert snapshot == snapshot_from_payloads(str(gid), now=now, **before[gid])
+    assert sorted(calls) == [
+        (gid, route) for gid in servers for route in ("channels", "guild", "members", "threads")
+    ], "each server is asked for each route once"
+
+
+@pytest.mark.parametrize(
+    ("features", "expected"),
+    [
+        pytest.param(["EXAMPLE"], (), id="unfamiliar"),
+        pytest.param(
+            ["discoverable", " PREVIEW_ENABLED", "DISCOVERABLE "], (), id="exact-spelling"
+        ),
+        pytest.param(["MEMBER_VERIFICATION_GATE_ENABLED"], (), id="screening-only"),
+        pytest.param(["COMMUNITY"], (), id="community-only"),
+        pytest.param(["DISCOVERABLE"], ("DISCOVERABLE",), id="discoverable"),
+        pytest.param(["PREVIEW_ENABLED"], ("PREVIEW_ENABLED",), id="preview"),
+        pytest.param(
+            ["DISCOVERABLE", "PREVIEW_ENABLED"], ("DISCOVERABLE", "PREVIEW_ENABLED"), id="both"
+        ),
+        pytest.param(
+            ["PREVIEW_ENABLED", "EXAMPLE", "DISCOVERABLE"],
+            ("DISCOVERABLE", "PREVIEW_ENABLED"),
+            id="reordered",
+        ),
+        pytest.param(["EXAMPLE", "EXAMPLE"], "guild_features_invalid", id="duplicate-unknown"),
+        pytest.param(
+            ["DISCOVERABLE", "DISCOVERABLE"], "guild_features_invalid", id="duplicate-protected"
+        ),
+        pytest.param("DISCOVERABLE", "guild_features_invalid", id="features-not-list"),
+    ],
+)
+def test_signed_scan_normalizes_guild_evidence(features, expected):
+    payloads = _signed_payloads()
+    payloads["guild"]["features"] = features
+    found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
+    if isinstance(expected, str):
+        assert found == ValidationError(expected)
+    else:
+        assert _signed_result(found) == (ScanFacts({}, expected), "40")
+
+
+@pytest.mark.parametrize(
+    ("kind", "parent_kind", "expected"),
+    [
+        pytest.param(10, 5, None, id="announcement"),
+        pytest.param(11, 0, None, id="public"),
+        pytest.param(12, 0, None, id="private"),
+        pytest.param(10, 0, "thread_parent_unresolved", id="incompatible-parent"),
+        pytest.param(12, 5, "thread_parent_unresolved", id="incompatible-private-parent"),
+    ],
+)
+def test_signed_scan_checks_thread_parent_kind(kind, parent_kind, expected):
+    payloads = _signed_payloads()
+    payloads["threads"]["threads"][0]["type"] = kind
+    payloads["channels"][0].update(type=parent_kind, parent_id="8")
+    payloads["channels"].append(
+        {"id": "8", "type": 4, "name": "item-a", "permission_overwrites": []}
+    )
+    payloads["channels"].reverse()
+    found = validate_rest_payloads(str(fake.GUILD), bot_user_id=str(fake.BOT), now=NOW, **payloads)
+    if expected is None:
+        assert _signed_result(found) == (ScanFacts({"1": "8"}, ()), "40")
+    else:
+        assert found == ValidationError(expected)

@@ -37,7 +37,6 @@ from daimon.core.memory_view import (
     personal_memory_reply,
     resolve_channel_agent,
 )
-from daimon.core.mux_backend import resource_scope
 from daimon.core.turn_hold import RequesterOrg
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -154,14 +153,11 @@ async def _personal_memory_text(
     )
     if agent is None:
         return _EMPTY, "notice"
-    store_id = await get_own_personal_memory_store(runtime.sessionmaker, agent)
     reply = await personal_memory_reply(
-        runtime.anthropic,
+        await get_own_personal_memory_store(runtime.sessionmaker, runtime.anthropic, agent),
         agent_name=agent.agent_name,
-        store_id=store_id,
         request=request,
         command="/memory",
-        scope=resource_scope(tenant_id=str(agent.tenant_id)),
         held=agent.hold is not None,
     )
     return _personal_text(reply)
@@ -220,8 +216,8 @@ async def handle_memory_command(runtime: SlackRuntime, payload: dict[str, Any]) 
         if resolved is None:
             text, kind = _EMPTY, "notice"
         elif not path_arg:
-            agent_name, store_id = resolved
-            paths = await list_memory_paths(runtime.anthropic, store_id)
+            agent_name, store = resolved
+            paths = await list_memory_paths(store)
             kind = "content" if paths else "notice"
             text = (
                 _EMPTY
@@ -232,8 +228,8 @@ async def handle_memory_command(runtime: SlackRuntime, payload: dict[str, Any]) 
                 )
             )
         else:
-            _agent_name, store_id = resolved
-            content = await get_memory_content(runtime.anthropic, store_id, path_arg)
+            _agent_name, store = resolved
+            content = await get_memory_content(store, path_arg)
             if content is None:
                 text = f"No memory file called `{path_arg}`.\n\nRun `/memory` to see them all."
                 kind = "error"

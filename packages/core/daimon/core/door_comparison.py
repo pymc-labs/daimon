@@ -1,0 +1,799 @@
+"""Compare the recorded receiver installation with current read evidence."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from typing import TypeGuard, cast
+
+import structlog
+from anthropic.types.beta import (
+    BetaManagedAgentsAgent,
+    BetaManagedAgentsMCPServerURLDefinition,
+    BetaManagedAgentsMCPToolset,
+    BetaManagedAgentsSession,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_file_resource import (
+    BetaManagedAgentsFileResource,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resource import (
+    BetaManagedAgentsGitHubRepositoryResource,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_memory_store_resource import (
+    BetaManagedAgentsMemoryStoreResource,
+)
+from daimon.core.access_policy import TenantAccessPolicy, with_public_thread_room
+from daimon.core.authz import AgentRef, build_agent_ref, build_subject, build_turn_place
+from daimon.core.config import DoorServer, Settings
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_AGENT_CHAT,
+    MA_METADATA_KEY_CHANNEL,
+    MA_METADATA_KEY_PRIVATE_DM,
+    MA_METADATA_KEY_SEALED,
+    MA_METADATA_KEY_THREAD,
+)
+from daimon.core.door_document import member_space
+from daimon.core.door_execution import (
+    ExecutionFacts,
+    PrivateReadPin,
+)
+from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.door_selection import (
+    DoorChoice,
+    DoorConnections,
+    agent_arrays,
+    checked_door_arrays,
+    door_conflicts,
+    door_declaration,
+    door_pair,
+    door_pair_present,
+    installed_door_choice,
+    relays_allow_receivers,
+    saved_agent_matches,
+)
+from daimon.core.ma_metadata_keys import (
+    MA_METADATA_KEY_ACCOUNT,
+    MA_METADATA_KEY_CHAT_SESSION,
+    MA_METADATA_KEY_TENANT,
+)
+from daimon.core.mcp_auth import DoorAuthority
+from daimon.core.mcp_identity import session_kind_for_thread
+from daimon.core.permissions import limiting_ids_at
+from daimon.core.session_seal import origin_stamp, seal_ids, session_facts
+from daimon.core.session_snapshot import (
+    DeclaredReceiver,
+    MaTool,
+    SessionSnapshot,
+    hash_mcp_servers,
+    hash_tools,
+)
+from daimon.core.signed_evidence import SignedEvidence
+from daimon.core.stores.domain import (
+    Role,
+    ThreadSessionRow,
+    TurnOriginRow,
+)
+from daimon.core.turn.admission import (
+    inherited_memory_read_only,
+    place_memory_read_only,
+    require_public_discord_permission,
+)
+from daimon.core.turn.errors import AdmissionDenied
+from daimon_door import Document, History, LiveCaller, Placed, Read
+from pydantic import HttpUrl
+
+log = structlog.get_logger(__name__)
+
+
+def _nonblank(value: object) -> TypeGuard[str]:
+    return type(value) is str and bool(value) and value == value.strip()
+
+
+def _seal_id(value: object) -> bool:
+    return _nonblank(value) and "," not in value and value not in ("true", "\x00unknown-seal")
+
+
+def _known_seals(value: object) -> TypeGuard[tuple[str, ...]]:
+    if type(value) is not tuple:
+        return False
+    items = cast("tuple[object, ...]", value)
+    return all(_seal_id(item) for item in items) and len(set(items)) == len(items)
+
+
+def _installed_door_binding(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    registration: DoorRegistration,
+) -> tuple[DoorRegistration, DeclaredReceiver] | None:
+    root = settings.mcp.public_url
+    if snapshot.door_mount is not None or not snapshot.declared_receivers or root is None:
+        return None
+    registration = registration.for_session(str(root))
+    declaration = door_declaration(settings, registration)
+    if declaration is None or declaration.channel_scoped is not False:
+        return None
+    for slot in snapshot.receiver_bindings:
+        if (
+            slot.name == registration.name
+            and slot.local_url == registration.local_url
+            and slot.channel_scoped is False
+        ):
+            return registration, slot
+    return None
+
+
+def installed_door_registration(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    registration: DoorRegistration,
+) -> DoorRegistration | None:
+    """Resolve the live declaration at the receiver address installed in this session."""
+    binding = _installed_door_binding(settings, snapshot, registration)
+    return binding[0] if binding is not None else None
+
+
+def recorded_door_registration(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    registration: DoorRegistration,
+) -> DoorRegistration | None:
+    """Match the recorded offer when deciding whether to keep or replace an installation."""
+    binding = _installed_door_binding(settings, snapshot, registration)
+    if binding is None:
+        return None
+    installed, slot = binding
+    return installed if slot.digest == installed.digest else None
+
+
+def same_installation(original: ThreadSessionRow, current: ThreadSessionRow) -> bool:
+    first = original.effective_config
+    latest = current.effective_config
+    first_place = original.place
+    latest_place = current.place
+    if first is None or latest is None or first_place is None or latest_place is None:
+        return False
+    if (
+        original.account_id is None
+        or current.account_id is None
+        or not _known_seals(original.seal_ids)
+        or not _known_seals(current.seal_ids)
+    ):
+        return False
+
+    for row, snapshot, place in ((original, first, first_place), (current, latest, latest_place)):
+        if (
+            not all(
+                _nonblank(value)
+                for value in (
+                    row.ma_session_id,
+                    row.ma_agent_id,
+                    # A private chat's session row has no channel, only its `dm:` scope.
+                    row.thread_id if row.thread_id.startswith("dm:") else row.channel_id,
+                    row.thread_id,
+                    place.channel_id,
+                    snapshot.ma_agent_id,
+                    snapshot.agent_name,
+                )
+            )
+            or type(snapshot.agent_version) is not int
+            or type(snapshot.memory_read_only) is not bool
+        ):
+            return False
+        if place.thread_id is None:
+            if row.platform != "discord" or place.platform != "discord":
+                return False
+        elif not _nonblank(place.thread_id):
+            return False
+
+    return (
+        first.door_mount is None
+        and latest.door_mount is None
+        and first.receiver_bindings == latest.receiver_bindings
+        and first.receiver_vault_id == latest.receiver_vault_id
+        and first.receiver_only == latest.receiver_only
+        and (
+            original.id,
+            original.tenant_id,
+            original.account_id,
+            original.ma_session_id,
+            original.ma_agent_id,
+            original.platform,
+            original.channel_id,
+            original.thread_id,
+            first_place,
+        )
+        == (
+            current.id,
+            current.tenant_id,
+            current.account_id,
+            current.ma_session_id,
+            current.ma_agent_id,
+            current.platform,
+            current.channel_id,
+            current.thread_id,
+            latest_place,
+        )
+        and (
+            first.ma_agent_id,
+            first.agent_name,
+            first.agent_version,
+            first.chat_session_id,
+            first.vault_id,
+            first.mcp_hold,
+            first.memory_scope,
+            first.memory_store_id,
+            first.personal_memory_store_id,
+            first.memory_read_only,
+        )
+        == (
+            latest.ma_agent_id,
+            latest.agent_name,
+            latest.agent_version,
+            latest.chat_session_id,
+            latest.vault_id,
+            latest.mcp_hold,
+            latest.memory_scope,
+            latest.memory_store_id,
+            latest.personal_memory_store_id,
+            latest.memory_read_only,
+        )
+        and frozenset(original.seal_ids) == frozenset(current.seal_ids)
+    )
+
+
+def recorded_vaults_present(snapshot: SessionSnapshot, vault_ids: object) -> bool:
+    if snapshot.door_mount is not None or type(vault_ids) is not list:
+        return False
+    ids = cast("list[object]", vault_ids)
+    if not all(_nonblank(value) for value in ids):
+        return False
+    members = set(ids)
+    return (
+        len(members) == len(ids)
+        and snapshot.vault_id in members
+        and (snapshot.receiver_vault_id is None or snapshot.receiver_vault_id in members)
+    )
+
+
+def _effective_arrays(
+    session: BetaManagedAgentsSession,
+) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, ...], tuple[MaTool, ...]]:
+    try:
+        agent = session.agent
+        if (
+            "agent" in session.model_fields_set
+            and {"mcp_servers", "tools"} <= agent.model_fields_set
+            and type(agent.mcp_servers) is list
+            and type(agent.tools) is list
+        ):
+            return checked_door_arrays(servers=agent.mcp_servers, tools=agent.tools)
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        pass
+    raise ValueError("invalid receiver array evidence") from None
+
+
+def _string_metadata(value: object) -> TypeGuard[Mapping[str, str]]:
+    return isinstance(value, Mapping) and all(
+        type(key) is str and type(item) is str
+        for key, item in cast("Mapping[object, object]", value).items()
+    )
+
+
+def _public_stamp_matches(
+    mapping: ThreadSessionRow,
+    metadata: Mapping[str, str],
+    parent_id: str,
+    thread_id: str,
+) -> bool:
+    place = mapping.place
+    facts = session_facts(metadata, owned=True, legacy_thread_id=thread_id)
+    if (
+        place is None
+        or mapping.platform != "discord"
+        or place.platform != "discord"
+        or mapping.thread_id != thread_id
+        or not _nonblank(parent_id)
+        or not _nonblank(thread_id)
+        or place.channel_id != parent_id
+        or facts.channel != parent_id
+        or facts.private
+        or MA_METADATA_KEY_AGENT_CHAT in metadata
+    ):
+        return False
+    if place.thread_id is None:
+        return facts.thread in (None, thread_id)
+    return (
+        place.thread_id == thread_id and place.public_thread is True and facts.thread == thread_id
+    )
+
+
+def effective_session_matches(
+    session: BetaManagedAgentsSession,
+    execution: ExecutionFacts,
+) -> bool:
+    pin = execution.pin
+    snapshot = execution.mapping.effective_config
+    if snapshot is None or type(snapshot.agent_version) is not int:
+        return False
+    try:
+        if pin.private:
+            _effective_arrays(session)
+            return (
+                type(session.resources) is list
+                and pin.agent_name == snapshot.agent_name
+                and private_session_matches(session, private_pin(execution), execution.mapping)
+            )
+        if not {"id", "agent", "vault_ids", "metadata", "resources"} <= session.model_fields_set:
+            return False
+        agent = session.agent
+        if not {"id", "name", "version"} <= agent.model_fields_set:
+            return False
+        _effective_arrays(session)
+        metadata = session.metadata
+        return (
+            _nonblank(session.id)
+            and session.id == pin.ma_session_id
+            and _nonblank(agent.id)
+            and agent.id == pin.ma_agent_id == snapshot.ma_agent_id
+            and _nonblank(agent.name)
+            and agent.name == pin.agent_name == snapshot.agent_name
+            and type(agent.version) is int
+            and agent.version == snapshot.agent_version
+            and recorded_vaults_present(snapshot, session.vault_ids)
+            and type(session.resources) is list
+            and _string_metadata(metadata)
+            and metadata.get(MA_METADATA_KEY_TENANT) == str(pin.tenant_id)
+            and metadata.get(MA_METADATA_KEY_ACCOUNT) == str(pin.account_id)
+            and metadata.get(MA_METADATA_KEY_CHAT_SESSION) == pin.grant
+            and _public_stamp_matches(execution.mapping, metadata, pin.parent_id, pin.thread_id)
+        )
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def private_pin(execution: ExecutionFacts) -> PrivateReadPin:
+    pin = execution.pin
+    return PrivateReadPin(pin.origin_id, pin.grant, execution.lease, pin.message_id)
+
+
+def private_session_matches(
+    session: BetaManagedAgentsSession, pin: PrivateReadPin, mapping: ThreadSessionRow
+) -> bool:
+    snapshot, agent, metadata = mapping.effective_config, session.agent, session.metadata
+    thread = pin.lease.slot.thread
+    return (
+        snapshot is not None
+        and {"id", "agent", "vault_ids", "metadata", "resources"} <= session.model_fields_set
+        and {"id", "name", "version"} <= agent.model_fields_set
+        and session.id == mapping.ma_session_id
+        and agent.id == mapping.ma_agent_id == snapshot.ma_agent_id
+        and agent.name == snapshot.agent_name
+        and type(agent.version) is int
+        and agent.version == snapshot.agent_version
+        and recorded_vaults_present(snapshot, session.vault_ids)
+        and _string_metadata(metadata)
+        and metadata.get(MA_METADATA_KEY_TENANT) == thread.channel.tenant_id
+        and metadata.get(MA_METADATA_KEY_ACCOUNT) == pin.lease.slot.account_id
+        and metadata.get(MA_METADATA_KEY_CHAT_SESSION) == snapshot.chat_session_id == pin.grant
+        and metadata.get(MA_METADATA_KEY_PRIVATE_DM) == mapping.thread_id == thread.thread_id
+        and MA_METADATA_KEY_AGENT_CHAT not in metadata
+        and _known_seals(mapping.seal_ids)
+        and seal_ids(metadata) == frozenset(mapping.seal_ids)
+    )
+
+
+def _private_session(session: BetaManagedAgentsSession) -> bool:
+    """Which cards the session could have been offered. This grants nothing."""
+    metadata = session.metadata
+    return (
+        _string_metadata(metadata)
+        and MA_METADATA_KEY_AGENT_CHAT not in metadata
+        and session_kind_for_thread(metadata.get(MA_METADATA_KEY_PRIVATE_DM, "")) == "private"
+    )
+
+
+def installed_session_door_choice(
+    session: BetaManagedAgentsSession,
+    declaration: DoorServer,
+    registration: DoorRegistration,
+    tool_name: str | None = None,
+) -> DoorChoice | None:
+    """Read the tools the provider session still holds under this declaration."""
+    try:
+        servers, tools = _effective_arrays(session)
+    except ValueError:
+        return None
+    return installed_door_choice(
+        registration,
+        declaration,
+        servers=servers,
+        tools=tools,
+        tool_name=tool_name,
+        private=_private_session(session),
+    )
+
+
+def session_tools_match_snapshot(
+    session: BetaManagedAgentsSession, snapshot: SessionSnapshot
+) -> bool:
+    """Check that the provider shows the tool arrays last sent to it."""
+    try:
+        servers, tools = _effective_arrays(session)
+    except ValueError:
+        return False
+    names = {slot.name for slot in snapshot.receiver_bindings}
+    if snapshot.receiver_tools_after_refresh:
+        receiver_tools = {
+            tool.mcp_server_name: tuple(sorted(config.name for config in tool.configs))
+            for tool in tools
+            if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name in names
+        }
+        if receiver_tools != snapshot.receiver_tools_after_refresh:
+            return False
+    return (
+        hash_mcp_servers([server for server in servers if server.name not in names])
+        == snapshot.mcp_servers_sha256
+        and hash_tools(
+            [
+                tool
+                for tool in tools
+                if not isinstance(tool, BetaManagedAgentsMCPToolset)
+                or tool.mcp_server_name not in names
+            ]
+        )
+        == snapshot.tools_sha256
+    )
+
+
+def installed_read_present(
+    session: BetaManagedAgentsSession,
+    declaration: DoorServer,
+    registration: DoorRegistration,
+    tool_name: str,
+) -> bool:
+    choice = installed_session_door_choice(session, declaration, registration, tool_name)
+    return choice is not None and tool_name in choice.reads
+
+
+def installed_write_present(
+    session: BetaManagedAgentsSession,
+    declaration: DoorServer,
+    registration: DoorRegistration,
+    tool_name: str,
+) -> bool:
+    choice = installed_session_door_choice(session, declaration, registration, tool_name)
+    return choice is not None and tool_name in choice.writes
+
+
+def ordinary_connections_clear(
+    session: BetaManagedAgentsSession,
+    saved: BetaManagedAgentsAgent,
+    choice: DoorChoice,
+    tool_name: str,
+    connections: DoorConnections,
+) -> bool:
+    try:
+        agent_arrays(saved)
+        servers, tools = _effective_arrays(session)
+    except ValueError:
+        return False
+    if not door_pair_present(choice, servers=servers, tools=tools, tool_name=tool_name):
+        return False
+    name = choice.registration.name
+    return not door_conflicts(
+        choice.registration,
+        saved=saved,
+        servers=tuple(server for server in servers if server.name != name),
+        tools=tuple(
+            tool
+            for tool in tools
+            if not isinstance(tool, BetaManagedAgentsMCPToolset) or tool.mcp_server_name != name
+        ),
+        connections=connections,
+    )
+
+
+def require_current_permission(
+    origin: TurnOriginRow,
+    evidence: SignedEvidence,
+    saved: BetaManagedAgentsAgent,
+) -> None:
+    if not saved_agent_matches(
+        saved,
+        tenant_id=origin.tenant_id,
+        ma_agent_id=origin.responder_ma_agent_id,
+        agent_name=origin.responder_name,
+    ):
+        raise AdmissionDenied(reason="invoker_not_allowed")
+    require_room_reader(
+        origin, evidence, build_agent_ref(saved.name, saved.metadata, origin.responder_name)
+    )
+
+
+def require_room_reader(origin: TurnOriginRow, evidence: SignedEvidence, agent: AgentRef) -> None:
+    if (
+        not isinstance(cast("object", evidence), SignedEvidence)
+        or origin.platform != "discord"
+        or origin.tenant_id != evidence.tenant_id
+        or origin.parent_channel_id != evidence.parent_id
+        or origin.thread_id != evidence.thread_id
+        or origin.public_thread is not True
+        or origin.sender_foreign is not False
+        or origin.shared_channel is not False
+    ):
+        raise AdmissionDenied(reason="invoker_not_allowed")
+    viewers = [viewer for viewer in evidence.viewers if viewer.discord_id == evidence.asker_id]
+    if len(viewers) != 1:
+        raise AdmissionDenied(reason="invoker_not_allowed")
+    (viewer,) = viewers
+    policy = with_public_thread_room(
+        evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
+    )
+    subject = build_subject(
+        is_admin=(
+            origin.role is Role.ADMIN
+            and evidence.asker_platform_admin is True
+            and origin.sender_foreign is False
+            and origin.shared_channel is False
+        ),
+        platform_user_id=evidence.asker_id,
+        role_ids=viewer.role_ids,
+        verified_membership=True,
+        client=False,
+    )
+    place = build_turn_place(
+        channel_id=evidence.parent_id,
+        thread_id=evidence.thread_id,
+        category_id=evidence.category_id,
+    )
+    require_public_discord_permission(policy, subject=subject, agent=agent, place=place)
+
+
+def unheld_installation(
+    authority: DoorAuthority,
+    origin: TurnOriginRow,
+    snapshot: SessionSnapshot,
+) -> bool:
+    return (
+        authority.hold is None
+        and snapshot.mcp_hold is None
+        and snapshot.memory_scope is None
+        and origin.sender_foreign is False
+        and origin.shared_channel is False
+    )
+
+
+def relay_scope_clear(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    saved: BetaManagedAgentsAgent,
+    session: BetaManagedAgentsSession,
+) -> bool:
+    try:
+        if not isinstance(settings.mcp.public_url, HttpUrl):
+            return False
+        if snapshot.door_mount is not None:
+            return False
+        saved_servers, _ = agent_arrays(saved)
+        servers, _ = _effective_arrays(session)
+        return relays_allow_receivers(
+            settings, (server.url for server in (*saved_servers, *servers))
+        )
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def installed_door_pairs(
+    settings: Settings,
+    snapshot: SessionSnapshot,
+    saved: BetaManagedAgentsAgent,
+    session: BetaManagedAgentsSession,
+    *,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    on_name_conflict: Callable[[str], None] | None = None,
+) -> tuple[
+    tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset], ...],
+    set[str],
+]:
+    """The receivers a session keeps when its ordinary `servers` and `tools` are replaced.
+
+    Keep the installed tools still permitted by the live declaration and report
+    which kept receivers lost tools. An ordinary server with the same name or
+    address takes the receiver's place.
+    """
+    if snapshot.door_mount is not None or not snapshot.receiver_bindings:
+        return (), set()
+    try:
+        live_servers, live_tools = _effective_arrays(session)
+    except ValueError:
+        return (), set()
+    kept: list[tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]] = []
+    trimmed: set[str] = set()
+    installed_counts = {
+        tool.mcp_server_name: len(tool.configs)
+        for tool in live_tools
+        if isinstance(tool, BetaManagedAgentsMCPToolset)
+    }
+    for candidate in eligible_door_registrations(settings):
+        registration = installed_door_registration(settings, snapshot, candidate)
+        if registration is None:
+            continue
+        declaration = door_declaration(settings, registration)
+        if declaration is None or snapshot.agent_name not in declaration.agents:
+            continue
+        choice = installed_door_choice(
+            registration,
+            declaration,
+            servers=live_servers,
+            tools=live_tools,
+            private=_private_session(session),
+        )
+        if choice is not None and not door_conflicts(
+            registration,
+            saved=saved,
+            servers=servers,
+            tools=tools,
+            connections=DoorConnections(frozenset(), frozenset()),
+            on_name_conflict=on_name_conflict,
+        ):
+            kept.append(door_pair(choice))
+            if len(choice.names) < installed_counts[registration.name]:
+                trimmed.add(registration.name)
+    recorded_names = {slot.name for slot in snapshot.receiver_bindings}
+    if dropped := sorted(recorded_names - {server.name for server, _ in kept}):
+        log.info("session.door_dropped", receivers=dropped)
+    return tuple(kept), trimmed
+
+
+def seals_match(
+    authority: DoorAuthority,
+    mapping: ThreadSessionRow,
+    metadata: Mapping[str, str],
+    policy: TenantAccessPolicy,
+    parent_id: str,
+    thread_id: str,
+) -> bool:
+    if not _known_seals(mapping.seal_ids) or not all(_seal_id(item) for item in authority.seal_ids):
+        return False
+    recorded = frozenset(mapping.seal_ids)
+    current = limiting_ids_at(policy, channel_id=parent_id, thread_id=thread_id)
+    if recorded != authority.seal_ids or recorded | current != authority.seal_ids:
+        return False
+    try:
+        if (
+            not _string_metadata(metadata)
+            or not _public_stamp_matches(mapping, metadata, parent_id, thread_id)
+            or seal_ids(metadata) != authority.seal_ids
+        ):
+            return False
+        expected = origin_stamp(
+            channel_id=parent_id, thread_id=metadata.get(MA_METADATA_KEY_THREAD), seal=recorded
+        )
+        return all(
+            (key in metadata) == (key in expected) and metadata.get(key) == expected.get(key)
+            for key in (MA_METADATA_KEY_CHANNEL, MA_METADATA_KEY_THREAD, MA_METADATA_KEY_SEALED)
+        )
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        return False
+
+
+def room_is_narrow(evidence: SignedEvidence) -> bool:
+    policy = with_public_thread_room(
+        evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
+    )
+    rule = policy.automatic_channel_rules.get(evidence.parent_id)
+    return (rule is not None and rule.readers == "inside") or (
+        rule is None and (policy.automatic_unknown_narrow or policy.automatic_facts_missing)
+    )
+
+
+def memory_access_permitted(
+    origin: TurnOriginRow,
+    snapshot: SessionSnapshot,
+    session: BetaManagedAgentsSession,
+    evidence: SignedEvidence,
+    agent: AgentRef,
+    seals: frozenset[str],
+) -> bool:
+    if type(origin.memory_read_only) is not bool:
+        return False
+    policy = with_public_thread_room(
+        evidence.policy, channel_id=evidence.parent_id, thread_id=evidence.thread_id
+    )
+    place = build_turn_place(
+        channel_id=evidence.parent_id,
+        thread_id=evidence.thread_id,
+        category_id=evidence.category_id,
+    )
+    required = (
+        origin.memory_read_only
+        or place_memory_read_only(
+            policy, agent, place, bool(seals), room_is_narrow(evidence), False
+        )
+        or inherited_memory_read_only(policy, agent, place, evidence.thread_id, seals)
+    )
+
+    mounted = _recorded_memory_access(session, snapshot)
+    return mounted is not None and (
+        (not snapshot.memory_read_only and not required)
+        or all(access == "read_only" for access in mounted.values())
+    )
+
+
+def private_memory_access_permitted(
+    session: BetaManagedAgentsSession,
+    pin: PrivateReadPin,
+    mapping: ThreadSessionRow,
+    origin: TurnOriginRow,
+) -> bool:
+    snapshot = mapping.effective_config
+    if snapshot is None or origin.id != pin.origin_id or type(origin.memory_read_only) is not bool:
+        return False
+    mounted = _recorded_memory_access(session, snapshot)
+    if mounted is None:
+        return False
+    if snapshot.memory_read_only or origin.memory_read_only or mapping.seal_ids:
+        return all(access == "read_only" for access in mounted.values())
+    return snapshot.memory_store_id is None or mounted[snapshot.memory_store_id] == "read_only"
+
+
+def _recorded_memory_access(
+    session: BetaManagedAgentsSession, snapshot: SessionSnapshot
+) -> dict[str, str] | None:
+    mounted: dict[str, str] = {}
+    try:
+        if "resources" not in session.model_fields_set or type(session.resources) is not list:
+            return None
+        for resource in cast("list[object]", session.resources):
+            if isinstance(resource, BetaManagedAgentsMemoryStoreResource):
+                if (
+                    not {"type", "memory_store_id", "access"} <= resource.model_fields_set
+                    or resource.type != "memory_store"
+                    or not _nonblank(resource.memory_store_id)
+                    or resource.memory_store_id in mounted
+                    or resource.access not in ("read_only", "read_write")
+                ):
+                    return None
+                mounted[resource.memory_store_id] = resource.access
+            elif not (
+                (isinstance(resource, BetaManagedAgentsFileResource) and resource.type == "file")
+                or (
+                    isinstance(resource, BetaManagedAgentsGitHubRepositoryResource)
+                    and resource.type == "github_repository"
+                )
+            ):
+                return None
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        return None
+
+    recorded = [
+        item
+        for item in (snapshot.memory_store_id, snapshot.personal_memory_store_id)
+        if item is not None
+    ]
+    if not all(_nonblank(item) for item in recorded):
+        return None
+    if len(recorded) != len(set(recorded)) or set(recorded) != mounted.keys():
+        return None
+    return mounted
+
+
+def read_document_for(evidence: SignedEvidence) -> Document:
+    if not isinstance(cast("object", evidence), SignedEvidence):
+        raise TypeError("confirmed receiver evidence required")
+
+    history = evidence.history
+    return Document(
+        evidence.receiver,
+        LiveCaller(evidence.person),
+        Read(),
+        Placed(
+            "space",
+            evidence.parent_id,
+            evidence.thread_id,
+            evidence.policy_rev,
+            spaces=(member_space(evidence.space_name, evidence.settings_json),),
+            history=History(history.rooms, history.closed_threads, history.open_threads, "closed"),
+            all_readers_internal=evidence.all_readers_internal,
+        ),
+    )

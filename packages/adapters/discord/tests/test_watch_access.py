@@ -93,7 +93,7 @@ async def test_watch_authority_is_entirely_rest(db_session_factory, monkeypatch,
     client = gateway_with_stale_owner()
     rest = WatchDiscordRest(client)
     rest.private = True
-    denied = discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+    denied = discord.NotFound(MagicMock(status=404, reason="gone"), {"code": 10007})
     if mode.startswith("poison_"):
         # Any read of a cached guild, role, member, user, parent or thread --
         # even cache lookup machinery -- fails the test instead of granting access.
@@ -225,7 +225,7 @@ async def test_watch_transport_failure_only_pauses_proved_denial(
         await require_watch_thread_access(factory, row, client)
 
     delivery = OutputAuthorization(authorize)
-    proved_denial = failure in {403, 404, "parent_changed", "member_changed"}
+    proved_denial = failure in {403, "parent_changed", "member_changed"}
     with pytest.raises(AdmissionDenied if proved_denial else type(error)):
         await delivery.check()
     async with factory() as db:
@@ -262,9 +262,9 @@ async def test_the_bots_own_lockout_waits_but_never_hides_an_owner_who_lost_acce
     if case == "bot_cannot_post":
         rest.bot_roles = []
     if case == "bot_channel_gone":
-        rest.channel_error = discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+        rest.channel_error = discord.NotFound(MagicMock(status=404, reason="gone"), {"code": 10003})
     if case == "owner_gone_bot_locked_out":
-        rest.member_error = discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+        rest.member_error = discord.NotFound(MagicMock(status=404, reason="gone"), {"code": 10007})
 
     waits = case in ("bot_locked_out", "bot_cannot_post")
     with pytest.raises(BotAccessUnavailable if waits else AdmissionDenied):

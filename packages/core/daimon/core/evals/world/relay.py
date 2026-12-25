@@ -267,10 +267,12 @@ class TargetRelay:
         transport: httpx.AsyncBaseTransport | None = None,
         resolve: Resolver = resolve_public_address,
         lock_poll_s: float = 5.0,
+        lock_engine: AsyncEngine | None = None,
     ) -> None:
         self._sessions, self._fernet = sessions, fernet
         self._transport, self._resolve = transport, resolve
         self._lock_poll_s = lock_poll_s
+        self._lock_engine = lock_engine
         self._items: dict[uuid.UUID, _Open] = {}
 
     def _engine(self) -> AsyncEngine:
@@ -312,7 +314,9 @@ class TargetRelay:
                 if key not in locked:
                     locked.add(key)
                     state.locks.append(
-                        await environment_lock(self._engine(), key, cancel, self._lock_poll_s)
+                        await environment_lock(
+                            self._lock_engine or self._engine(), key, cancel, self._lock_poll_s
+                        )
                     )
                 removed = sorted({p.profile for p in mapped.personas.values()
                                   if p.state == "removed"})  # fmt: skip

@@ -8,7 +8,6 @@ import json
 import os
 from datetime import datetime, timedelta
 from decimal import Decimal
-from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Literal, cast
@@ -774,6 +773,6 @@ BACKEND = HostedBackend(
     codec=compose_gemini_codec,
     prepare=prepare_gemini_turn,
     reader=old_gemini_session,
-    tariffs=partial(pricing.provider_prices, PROFILE),
     completions=_side_call_completions,
+    reaches_loader=True,
 )

@@ -8,9 +8,8 @@ import asyncio
 import datetime as dt
 import json
 import ssl
-import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +22,6 @@ import jwt as pyjwt
 import pytest
 import structlog
 from anthropic import AsyncAnthropic
-from authlib.jose.rfc7519 import claims as authlib_claims
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -42,7 +40,7 @@ from daimon.adapters.mcp.identity_relay import (
 )
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
@@ -51,7 +49,9 @@ from daimon.core.mcp_identity import (
     IdentitySigner,
     RelayBinding,
     SigningKey,
+    encode_seed,
     generate_signing_key,
+    identity_signer,
 )
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_vault import chat_mcp_credential, relay_read_token
@@ -67,6 +67,7 @@ from daimon.core.turn_hold import TurnHold
 from daimon.testing.eval_world import eval_case, make_eval_principal, make_running_item
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.stopped_clock import stopped_clock
 from daimon.testing.wire import compare_wire, recorded_transport
 from fastmcp.server.auth.providers import jwt as fastmcp_jwt
 from mux.contracts.ids import Scope
@@ -115,6 +116,22 @@ def test_known_servers_selects_configured_entries_in_order() -> None:
     for server in identity.servers:
         assert selected[server.name] is server, "select the configured entry itself"
     assert known_servers(McpIdentitySettings()) == {}, "empty settings select no servers"
+
+
+def test_known_servers_keeps_a_typed_door_without_an_ordinary_client() -> None:
+    door = DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        agents=["Orchard"],
+        door={"tools": []},
+    )
+    identity = McpIdentitySettings(servers=[SERVER, door])
+    assert identity.ordinary_servers == (SERVER,)
+    assert known_servers(identity) == {"tools": SERVER, "orchard-ledger": door}
+    assert known_servers(identity)["orchard-ledger"] is door
 
 
 def _public_ca() -> tuple[str, bytes]:
@@ -356,11 +373,21 @@ def _relay(
     app_out: list[Starlette] | None = None,
     jwt_secret: bytes = SECRET,
     expected_wire: list[dict[str, object]] | None = None,
+    identity: McpIdentitySettings | None = None,
 ) -> httpx.AsyncClient:
     """The relay route for `server`, and for the `beside` entries of the same deployment.
     The relay reads through `sessions` (the token check through `factory`) and signs with
     `signer`, else with `key`."""
-    servers = {listed.name: listed for listed in (server, *beside)}
+    servers = (
+        known_servers(identity)
+        if identity is not None
+        else {listed.name: listed for listed in (server, *beside)}
+    )
+    client_names = (
+        {entry.name for entry in identity.ordinary_servers}
+        if identity is not None
+        else set(servers)
+    )
     app = Starlette()
     if app_out is not None:
         app_out.append(app)
@@ -370,7 +397,12 @@ def _relay(
             servers=servers,
             auth=DaimonJWTVerifier(secret=jwt_secret, sessionmaker=factory),
             sessionmaker=sessions or factory,
-            tokens=signer or (IdentitySigner(key) if key is not None else None),
+            tokens=(
+                identity_signer(identity)
+                if identity is not None
+                else signer
+                or (IdentitySigner(key, door_names=frozenset()) if key is not None else None)
+            ),
             bearers=bearers,
             anthropic=anthropic,
             clients={
@@ -381,7 +413,7 @@ def _relay(
                         else httpx.MockTransport(upstream.handle)
                     )
                 )
-                for name in servers
+                for name in client_names
             },
             clock=clock,
             turn_wait=turn_wait,
@@ -502,13 +534,59 @@ async def _call(client: httpx.AsyncClient, token: str) -> httpx.Response:
     return await client.post("/mcp-identity/tools", headers={"authorization": f"Bearer {token}"})
 
 
+@pytest.mark.parametrize("mixed", [False, True])
 async def test_person_turn_is_signed_and_forwarded(
     db_session_factory: async_sessionmaker[AsyncSession],
+    mixed: bool,
 ) -> None:
     person = await _person(db_session_factory)
     token, _ = await _chat_session(db_session_factory, person, "thread-1")
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(db_session_factory, upstream, key) as client:
+    if mixed:
+        identity = McpIdentitySettings.model_validate(
+            {
+                "signing_key": encode_seed(key),
+                "servers": [
+                    SERVER.model_dump(),
+                    {
+                        "name": "orchard-ledger",
+                        "url": "https://orchard.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "orchard-ledger",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": []},
+                    },
+                    {
+                        **SERVER.model_dump(),
+                        "name": "example-alias",
+                        "url": "https://orchard.example:443/a/../mcp/?alias=1",
+                    },
+                ],
+            }
+        )
+    async with _relay(
+        db_session_factory, upstream, key, identity=identity if mixed else None
+    ) as client:
+        if mixed:
+            refused = await client.post(
+                "/mcp-identity/orchard-ledger",
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"authorization": f"Bearer {token}"},
+            )
+            assert (refused.status_code, refused.content) == (503, b"")
+            assert upstream.requests == [], "the reserved route sends no request"
+            alias = await client.post(
+                "/mcp-identity/example-alias",
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"authorization": f"Bearer {token}"},
+            )
+            assert (alias.status_code, alias.json()) == (
+                200,
+                {"jsonrpc": "2.0", "id": 1, "result": {}},
+            )
+            (alias_request,) = upstream.requests
+            assert alias_request.url.host == "orchard.example"
+            assert _identity(alias_request, key)["sub"] == "discord:user-1"
         response = await client.post(
             "/mcp-identity/tools",
             content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
@@ -520,7 +598,8 @@ async def test_person_turn_is_signed_and_forwarded(
         )
     assert response.status_code == 200, "the server's answer passes back"
     assert response.headers["mcp-session-id"] == "up-1", "the server's session id passes back"
-    (sent,) = upstream.requests
+    assert len(upstream.requests) == (2 if mixed else 1), "each ordinary route forwards once"
+    sent = upstream.requests[-1]
     assert str(sent.url) == SERVER.url, "the request goes to the configured server"
     assert sent.headers["mcp-session-id"] == "up-1", "the client's session id is forwarded"
     claims = _identity(sent, key)
@@ -531,6 +610,244 @@ async def test_person_turn_is_signed_and_forwarded(
     assert claims["agent_name"] == "Helper", "the name the turn answered under"
     assert claims["iss"] == "daimon-test", "the configured issuer"
     assert token not in json.dumps(dict(sent.headers)), "Daimon's own credential stays here"
+
+
+async def test_reserved_audience_on_an_ordinary_relay_refuses_before_upstream(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    upstream, key = _Upstream(), generate_signing_key()
+    forged = SERVER.model_copy(update={"audience": "orchard-ledger"})
+    signer = IdentitySigner(key, door_names=frozenset({"orchard-ledger"}))
+    async with _relay(db_session_factory, upstream, key, server=forged, signer=signer) as client:
+        response = await client.post(
+            "/mcp-identity/tools", headers={"authorization": f"Bearer {token}"}
+        )
+    assert (response.status_code, response.content) == (503, b"")
+    assert upstream.requests == []
+
+
+async def test_identity_relay_only_accepts_a_relay_credential(db_session_factory):
+    from structlog.testing import capture_logs
+
+    person = await _person(db_session_factory)
+    receiver = DoorServer.model_validate(
+        {
+            "name": "reports",
+            "url": "https://reports.example/mcp",
+            "issuer": "example",
+            "audience": "reports",
+            "agents": ["reader"],
+            "workspaces": ["discord:guild-1"],
+            "channel_scoped": False,
+            "door": {"tools": [["summary", "read"]]},
+        }
+    )
+    async with db_session_factory.begin() as db:
+        ordinary, restricted = [
+            (
+                await chat_mcp_credential(
+                    db,
+                    account_id=person.account_id,
+                    agent_id=person.agent_id,
+                    jwt_secret=SECRET,
+                    public_url=url,
+                    now=dt.datetime.now(dt.UTC),
+                    chat_session_id="session-grant",
+                    session_kind="room",
+                    receiver_name=name,
+                )
+            )["auth"]["token"]
+            for url, name in (
+                ("https://d.test/mcp", None),
+                ("https://d.test/mcp/connectors/reports", "reports"),
+            )
+        ]
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(db_session_factory, upstream, key, beside=(receiver,)) as client:
+        with capture_logs() as logs:
+            assert (await _call(client, ordinary)).status_code == 403
+            assert (await _call(client, restricted)).status_code == 401
+            legacy = await client.post(
+                "/mcp-identity/reports", headers={"Authorization": f"Bearer {restricted}"}
+            )
+            assert legacy.status_code == 503
+    assert [
+        entry["reason"] for entry in logs if entry["event"] == "mcp_identity.relay_refused"
+    ] == ["not_session_credential", "token_rejected", "receiver_not_ready"]
+    assert not upstream.requests
+
+
+@pytest.mark.parametrize("selected", [True, False], ids=["installed", "no-selection"])
+async def test_room_routine_calls_its_pack_with_or_without_a_receiver(
+    db_session_factory,
+    monkeypatch,
+    selected,
+):
+    from daimon.core.call_place import CallPlace
+    from daimon.core.headless_runner import run_turn
+    from daimon.core.mcp_identity import RELAY_CLAIM, parse_relay_claim, routine_destination_key
+    from daimon.core.stores.lead_intake import bind_routine_execution
+    from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+    from mux.testing.drivers.anthropic.ma import NotHandled, sse_response
+
+    from packages.core.tests.test_session_preparation import (
+        _RECEIVER_ROOM,
+        _RECEIVER_USER,
+        _receiver_creation_world,
+    )
+
+    tokens = {}
+
+    def scripted(request):
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/credentials"):
+            auth = json.loads(request.content)["auth"]
+            if "/mcp-identity/pack-" in auth["mcp_server_url"]:
+                tokens[auth["mcp_server_url"]] = auth["token"]
+        if request.method == "POST" and path.endswith("/events"):
+            return httpx.Response(200, json={"data": None})
+        if request.method == "GET" and path.endswith("/events/stream"):
+            at = dt.datetime.now(dt.UTC).isoformat()
+            return sse_response(
+                [
+                    {
+                        "id": "evt-answer",
+                        "type": "agent.message",
+                        "processed_at": at,
+                        "content": [{"type": "text", "text": "Routine finished."}],
+                    },
+                    {
+                        "id": "evt-end",
+                        "type": "session.status_idle",
+                        "processed_at": at,
+                        "stop_reason": {"type": "end_turn"},
+                    },
+                ]
+            )
+        raise NotHandled
+
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        db_session_factory,
+        monkeypatch,
+        packs=2,
+        request_observer=scripted,
+    )
+    settings = deps.settings
+    admission = create.args[1]
+    tenant_id = create.keywords["tenant_id"]
+    account_id = create.keywords["session_account_id"]
+    agent = admission.agent
+    person = _Person(
+        tenant_id, account_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+    )
+
+    if not selected:
+        # Keep the offer valid, then have the final saved-agent check find name clashes.
+        from packages.core.tests.test_session_preparation import _register
+
+        saved = transport.state.ma.agents[agent.id]
+        servers = [
+            {"type": "url", "name": d.name, "url": f"https://other.example/{d.name}"}
+            for d in settings.mcp_identity.doors
+        ]
+        _register(
+            transport.state,
+            type(agent).model_validate({**saved, "mcp_servers": [*saved["mcp_servers"], *servers]}),
+        )
+
+    routine_id = await _routine(
+        db_session_factory,
+        person,
+        owner=_RECEIVER_USER,
+        agent_id=agent.id,
+        destination_kind="channel",
+        destination_id=_RECEIVER_ROOM,
+    )
+    async with db_session_factory() as db:
+        routine = await get_routine(db, routine_id, tenant_id=tenant_id)
+    assert routine is not None
+    execution = uuid.uuid4()
+    secret = settings.mcp.jwt_secret.get_secret_value().encode()
+    upstream, key = _Upstream(), generate_signing_key()
+    packs = settings.mcp_identity.ordinary_servers
+    try:
+        async with bind_routine_execution(
+            db_session_factory, tenant_id, routine_id, execution, lifetime_s=600
+        ):
+            result = await run_turn(
+                anthropic=deps.anthropic,
+                agent_id=agent.id,
+                environment_id=admission.environment.id,
+                trigger_message="Summarize the report",
+                platform="discord",
+                routine_id=routine_id,
+                runs_as_user=_RECEIVER_USER,
+                routine_destination=routine_destination_key(routine),
+                room_routine=CallPlace(
+                    tenant_id,
+                    "routine",
+                    "discord",
+                    "channel",
+                    None,
+                    _RECEIVER_USER,
+                    _RECEIVER_ROOM,
+                    routine_id=routine_id,
+                ),
+                mcp_settings=settings.mcp,
+                feature_settings=settings,
+                tool_safety=OPEN_TOOL_SAFETY,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                agent_uuid=person.agent_id,
+                session_factory=db_session_factory,
+                membership_resolver=deps.membership_resolver,
+            )
+            assert result == "Routine finished."
+            assert transport.creates == 1
+            (session,) = transport.state.sessions.values()
+            assert any("/connectors/" in s.url for s in session.agent.mcp_servers) is selected
+            assert len(tokens) == 2
+            verifier = DaimonJWTVerifier(secret=secret, sessionmaker=db_session_factory)
+            async with _relay(
+                db_session_factory,
+                upstream,
+                key,
+                packs[0],
+                beside=(packs[1],),
+                jwt_secret=secret,
+            ) as client:
+                for address, token in tokens.items():
+                    access = await verifier.verify_token(token)
+                    assert access is not None
+                    binding = parse_relay_claim(access.claims[RELAY_CLAIM])
+                    assert (binding.session_key, binding.grant) == (None, None)
+                    assert (binding.routine_id, binding.owner, binding.execution) == (
+                        routine_id,
+                        _RECEIVER_USER,
+                        execution,
+                    )
+                    response = await client.post(
+                        httpx.URL(address).path,
+                        content=_tool_call(),
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    assert response.status_code == 200
+        assert len(upstream.requests) == 2
+        for request, pack in zip(
+            upstream.requests, sorted(packs, key=lambda p: p.name), strict=True
+        ):
+            forwarded = pyjwt.decode(
+                request.headers["authorization"].removeprefix("Bearer "),
+                key.public_key(),
+                algorithms=["EdDSA"],
+                audience=pack.audience,
+            )
+            assert forwarded["routine"] == str(routine_id)
+            assert forwarded["owner"] == f"discord:{_RECEIVER_USER}"
+    finally:
+        await deps.anthropic.close()
 
 
 async def test_two_live_turns_each_get_their_own_message_and_each_call_its_own_jti(
@@ -723,9 +1040,7 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
         async with read_token() as twin:
             assert twin is not None and twin != mounted["auth"]["token"]
             with structlog.testing.capture_logs() as logs:
-                started = time.monotonic()
                 tools = await read_mcp_catalogue(relay_url, twin)
-                elapsed = time.monotonic() - started
         assert [tool["annotations"] for tool in tools] == [{"readOnlyHint": True}]
         methods = [json.loads(request.content)["method"] for request in upstream.requests]
         assert methods == ["initialize", "notifications/initialized", "tools/list"]
@@ -742,7 +1057,6 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
             "which stays at the relay"
         )
         assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"]
-        assert elapsed < 1.0, f"a bound turn is not waited for, took {elapsed:.2f}s"
 
         # The read over, its credential is revoked: the relay's verifier refuses it.
         assert (await _post(relay, twin, _LIST)).status_code == 401
@@ -786,7 +1100,7 @@ class _Stalled:
 
 @pytest.mark.parametrize("case", ["row not written", "lookup stalls", *_LET_GO])
 async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
-    db_session_factory: async_sessionmaker[AsyncSession], case: str
+    db_session_factory: async_sessionmaker[AsyncSession], case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A turn session's tool listing whose turn is not written, holds the grant no more, or
     cannot be read in time is refused once the wait ends: never answered as nobody's, and
@@ -802,19 +1116,35 @@ async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
             async with db_session_factory() as db, db.begin():
                 await db.execute(text(_LET_GO[case]))
     upstream = _Upstream()
+    looked = asyncio.Event()
+    wait_for_turn = identity_relay._await_turn
+
+    async def observe[T](lookup: Callable[[], Awaitable[T]]) -> T:
+        if case == "lookup stalls":
+            looked.set()
+        found = await lookup()
+        looked.set()
+        return found
+
+    async def wait_with_observer(lookup, wait):
+        return await wait_for_turn(lambda: observe(lookup), wait)
+
+    monkeypatch.setattr(identity_relay, "_await_turn", wait_with_observer)
     async with _relay(
         db_session_factory,
         upstream,
         generate_signing_key(),
         sessions=_Stalled if case == "lookup stalls" else None,  # type: ignore[arg-type]
     ) as client:
-        started = time.monotonic()
-        response = await _post(client, token, _LIST)
-        elapsed = time.monotonic() - started
+        with stopped_clock() as clock:
+            async with asyncio.TaskGroup() as tasks:
+                listing = tasks.create_task(_post(client, token, _LIST))
+                await clock.finish(looked.wait())
+                await clock.advance(QUICK.timeout_s + 0.001)
+                response = await clock.finish(listing)
     assert response.status_code == 503, "refused, so the provider connects again later"
     assert response.headers["retry-after"] == "5", "with a retry hint"
     assert upstream.requests == [], "never answered as nobody's"
-    assert elapsed < 1.0, f"the wait ends at its bound, took {elapsed:.2f}s"
 
 
 async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
@@ -834,7 +1164,6 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
         db_session_factory, person, RelayBinding("Agent A", uuid.uuid4(), grant="g-p")
     )
     upstream, key = _Upstream(), generate_signing_key()
-    started = time.monotonic()
     batch = json.dumps([json.loads(_LIST), json.loads(_tool_call()), json.loads(_LIST)])
     with structlog.testing.capture_logs() as logs:
         async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
@@ -855,9 +1184,14 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
         "tools/list,tools/call",
         None,
     ], "each line names its method, a batch its distinct ones, a stream none"
+    assert [line["tool"] for line in relayed] == [None, None, None, "send", "send", None], (
+        "a batch names the tool it calls"
+    )
     assert {line["held_ms"] for line in relayed} == {0}, "and that none was held"
     assert [line["http"] for line in relayed] == [*["POST"] * 5, "GET"], "and its verb"
-    assert "send" not in json.dumps(relayed), "never a tool's name or input"
+    fields = {"event", "log_level", "server", "tenant_id", "tool", "agent_id", "status"}
+    fields |= {"person", "auth", "http", "method", "held_ms"}
+    assert all(set(line) == fields for line in relayed), "never a tool's input"
     many = [{"method": f"m{n}" + "x" * 60} for n in range(9)]
     assert identity_relay._methods(many) == ",".join(  # pyright: ignore[reportPrivateUsage]
         [*(f"m{n}" + "x" * 46 for n in range(4)), "+5"]
@@ -874,11 +1208,50 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     assert stream.status_code == 200, "a standing stream lists nothing and is not held"
     assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
     bearer = _Upstream()
-    async with _relay(
-        db_session_factory, bearer, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=SLOW
-    ) as client:
-        assert (await _post(client, pending, _LIST)).status_code == 200, "a bearer server too"
-    assert time.monotonic() - started < 2.0, "none of them waited for a turn"
+    with structlog.testing.capture_logs() as bearer_logs:
+        async with _relay(
+            db_session_factory, bearer, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=SLOW
+        ) as client:
+            assert (await _post(client, pending, _LIST)).status_code == 200, "a bearer server too"
+    assert not [
+        line for line in logs + bearer_logs if line["event"] == "mcp_identity.turn_awaited"
+    ], "none of them waited for a turn"
+
+
+async def test_a_closed_room_logs_lists_and_calls_without_their_contents(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.audience_facts import RoomFacts
+    from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-closed", grant="closed")
+    now = dt.datetime.now(dt.UTC)
+    async with db_session_factory() as db, db.begin():
+        await set_feature_value(
+            db, tenant_id=person.tenant_id, target=FeatureTarget("workspace"),
+            key="audience_hold", value="on", set_by=None, surface="cli",
+        )  # fmt: skip
+        await publish_facts(
+            db, tenant_id=person.tenant_id, now=now, fresh_until=now + dt.timedelta(hours=1),
+            rooms={"chan-1": StoredRoom(RoomFacts(True, False))},
+        )  # fmt: skip
+    upstream = _Upstream()
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
+            listed = await _post(client, token, _LIST)
+            called = await _post(client, token, _tool_call())
+    assert listed.json()["result"]["tools"] == []
+    assert called.json()["result"]["isError"] is True
+    assert upstream.requests == []
+    closed = [entry for entry in logs if entry["event"] == "mcp_identity.room_closed"]
+    assert [(entry["server"], entry["tool"], entry["reason"]) for entry in closed] == [
+        ("tools", None, "outside_readers"),
+        ("tools", "send", "outside_readers"),
+    ]
+    assert "hi" not in json.dumps(closed)
 
 
 _NOT_ONLY_LISTING = {
@@ -906,12 +1279,13 @@ async def test_a_body_that_is_not_only_a_listing_is_relayed_at_once(
     )
     upstream, key = _Upstream(), generate_signing_key()
     async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
-        started = time.monotonic()
-        response = await _post(client, pending, json.dumps(message))
-        elapsed = time.monotonic() - started
+        with structlog.testing.capture_logs() as logs:
+            response = await _post(client, pending, json.dumps(message))
     assert response.status_code == 200, "relayed as before"
     assert "sub" not in _identity(upstream.requests[0], key), "as nobody's, as before"
-    assert elapsed < 1.0, f"without waiting for a turn: {elapsed:.2f}s"
+    assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"], (
+        "without waiting for a turn"
+    )
 
 
 async def test_a_late_call_never_takes_the_next_turns_claims(
@@ -1067,6 +1441,47 @@ async def test_each_relay_failure_is_an_issue_with_its_own_reason(
         ("bridge.relay_failed", person.tenant_id, "relay_unconfigured", "tools"),
         ("bridge.relay_failed", person.tenant_id, "503", "tools"),
     ]
+
+
+async def test_relay_log_identifies_calls_without_accepting_untrusted_log_text(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    routine_id = await _routine(db_session_factory, person)
+    routine_token = await _token(
+        db_session_factory,
+        person,
+        RelayBinding("Agent A", routine_id=routine_id, owner="user-1"),
+    )
+    strange = "x" * 63 + "\nforged=1" + "y" * 100
+
+    def call(name: object) -> str:
+        return json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}}
+        )
+
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(
+            db_session_factory, _Upstream(), None, BEARER_SERVER, bearers=_BEARERS
+        ) as client:
+            assert (await _post(client, token, _tool_call())).status_code == 200
+            assert (await _post(client, routine_token, _tool_call())).status_code == 200
+            assert (await _post(client, token, _LIST)).status_code == 200
+            assert (await _post(client, token, call(strange))).status_code == 200
+            assert (await _post(client, token, call(42))).status_code == 200
+        async with _relay(
+            db_session_factory, _Upstream(status=503), None, BEARER_SERVER, bearers=_BEARERS
+        ) as client:
+            assert (await _post(client, token, _tool_call())).status_code == 503
+
+    relayed = [line for line in logs if line["event"] == "mcp_identity.request_relayed"]
+    failed = [line for line in logs if line["event"] == "mcp_identity.relay_failed"]
+    assert [line["tool"] for line in relayed] == ["send", "send", None, "x" * 63 + "?", None]
+    assert [line["agent_id"] for line in relayed] == [str(person.agent_id)] * 5
+    assert relayed[1]["routine_id"] == str(routine_id)
+    assert all("routine_id" not in line for i, line in enumerate(relayed) if i != 1)
+    assert [(line["tool"], line["agent_id"]) for line in failed] == [("send", str(person.agent_id))]
 
 
 BEARER_KEY = "bearer-key-1"
@@ -1600,8 +2015,16 @@ async def test_the_turn_holding_the_grant_is_named_until_it_lets_go(
 async def test_a_platform_the_server_does_not_understand_is_never_stamped(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+
     async with db_session_factory() as db, db.begin():
         tenant = await make_tenant(db, platform="slack", workspace_id="T1")
+        for key in ("audience_hold", "spaces"):
+            await set_feature_value(
+                db, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+                key=key, value="on", set_by=None, surface="cli",
+            )  # fmt: skip
         principal = await make_platform_principal(
             db, platform="slack", external_id="U1", tenant=tenant
         )
@@ -2192,7 +2615,6 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     monkeypatch.setattr(verifier_module, "datetime", Clock)
     monkeypatch.setattr(pyjwt.api_jwt, "datetime", Clock)
     fixed_seconds = SimpleNamespace(time=lambda: fixed_now.timestamp())
-    monkeypatch.setattr(authlib_claims, "time", fixed_seconds)
     monkeypatch.setattr(fastmcp_jwt, "time", fixed_seconds)
     person = await _person(committing_sessionmaker)
     key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
@@ -2229,7 +2651,7 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
                 server,
                 turn_wait=wait,
                 clock=lambda: fixed_now,
-                signer=PinnedSigner(key),
+                signer=PinnedSigner(key, door_names=frozenset()),
                 expected_wire=[expected[grant]] if signed_in is not None else [],
             ) as client:
                 listing = asyncio.create_task(_post(client, token, _LIST))

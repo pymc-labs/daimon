@@ -73,6 +73,7 @@ async def create_blank_agent(
         spec=spec,
         account_id=account_id,
         public_url=public_url,
+        door_names=runtime.settings.mcp_identity.door_names,
         creator_account_id=creator_account_id,
         taken_message=f"This server already has an agent named **{name}**. Pick a different name.",
     )

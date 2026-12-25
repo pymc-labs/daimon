@@ -36,10 +36,13 @@ from daimon.core._models import (
     Tenant,
     TenantGitHubRepo,
     TenantLedger,
+    TurnOrigin,
     UsageEvent,
 )
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.channel_budget_notice import BudgetAlert
+from daimon.core.config import DoorServer
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import TenantConfigRow, TenantScopeRef
 from daimon.core.stores import (
@@ -48,6 +51,7 @@ from daimon.core.stores import (
     routines,
     scoped_config_read,
     scoped_config_write,
+    selfhosted_memory,
     slack_user_tokens,
     thread_sessions,
     usage_events,
@@ -91,6 +95,7 @@ from daimon.core.stores.tenant_ledger import insert_entry
 from daimon.core.stores.web_people import upsert_member
 from daimon.core.wizard.spec import Option, Step, StepKind, WizardSpec
 from daimon.core.wizard.state import new_short_id
+from mux.contracts.config import BackendConfig
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -139,6 +144,19 @@ async def make_task_continuation(
     await session.flush()
     await session.refresh(orm)
     return TaskContinuationRow.model_validate(orm)
+
+
+def make_erasure_receiver(workspace: str = "discord:1", *, name: str = "records") -> DoorServer:
+    return DoorServer.model_validate(
+        {
+            "name": name,
+            "url": "https://records.example/mcp",
+            "issuer": "daimon",
+            "audience": name,
+            "workspaces": [workspace],
+            "door": {"tools": [], "erasure": True},
+        }
+    )
 
 
 async def make_tenant(
@@ -245,6 +263,24 @@ async def make_platform_principal(
     return PlatformPrincipalRow.model_validate(orm)
 
 
+async def relink_platform_principal(
+    session: AsyncSession, *, principal: PlatformPrincipalRow, account_id: uuid.UUID
+) -> None:
+    """Move an existing principal to another account without replacing its identity."""
+    statement = (
+        update(PlatformPrincipal)
+        .where(
+            PlatformPrincipal.id == principal.id,
+            PlatformPrincipal.account_id == principal.account_id,
+        )
+        .values(account_id=account_id)
+        .returning(PlatformPrincipal.id)
+    )
+    result = await session.execute(statement)
+    assert result.scalar_one() == principal.id
+    await session.flush()
+
+
 async def mark_principal_foreign(
     session: AsyncSession, *, account_id: uuid.UUID, home_id: str = "other-org"
 ) -> None:
@@ -253,6 +289,18 @@ async def mark_principal_foreign(
         update(PlatformPrincipal)
         .where(PlatformPrincipal.account_id == account_id)
         .values(foreign_home_id=home_id)
+    )
+    await session.flush()
+
+
+async def bind_origin_to_lease(
+    session: AsyncSession, *, origin_id: uuid.UUID, holder: str, fence: int
+) -> None:
+    """Record on a turn's origin the lease that runs it."""
+    await session.execute(
+        update(TurnOrigin)
+        .where(TurnOrigin.id == origin_id)
+        .values(lease_holder=holder, lease_fence=fence)
     )
     await session.flush()
 
@@ -673,6 +721,30 @@ async def make_agent_memory_store(
     orm = await session.get(AgentMemoryStore, (tenant.id, agent_id))
     assert orm is not None, "insert_memory_store must leave a resolvable binding row"
     return AgentMemoryStoreRow.model_validate(orm, from_attributes=True)
+
+
+async def make_selfhosted_channel_memory(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    agent_id: uuid.UUID,
+    files: dict[str, str],
+) -> None:
+    """Pin the channel to the self-hosted backend and give the agent Daimon-kept shared memory."""
+    await set_channel_backend(
+        session,
+        channel_ref(tenant_id, platform, channel_id),
+        BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna"),
+    )
+    store_id = await selfhosted_memory.ensure_store(
+        session, tenant_id=tenant_id, agent_id=agent_id, scope=selfhosted_memory.SHARED_SCOPE
+    )
+    for path, content in files.items():
+        await selfhosted_memory.create_memory(
+            session, tenant_id=tenant_id, store_id=store_id, path=path, content=content
+        )
 
 
 async def make_thread_session(

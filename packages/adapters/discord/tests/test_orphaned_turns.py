@@ -13,6 +13,7 @@ import asyncio
 import json
 import re
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from secrets import randbits
 from typing import Any
@@ -36,7 +37,11 @@ from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.stores import write_proofs
+from daimon.core.stores.discord_gateway_lease import GatewayLease
 from daimon.core.stores.domain import TurnCardIntentRow
+from daimon.core.stores.thread_session_lineage import mark_retired
 from daimon.core.stores.thread_sessions import (
     get_thread_session_by_id,
     list_orphaned_turns,
@@ -57,6 +62,8 @@ from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+
+from packages.core.tests.test_session_compat import receiver_snapshot as receiver_snapshot
 
 
 def _make_bot(
@@ -650,10 +657,19 @@ async def test_a_turn_started_before_on_ready_is_not_interrupted_by_the_boot_swe
     )
 
 
+@pytest.mark.parametrize("lease_held", [False, True])
 async def test_setup_hook_arms_the_orphan_barrier_before_the_gateway_connects(
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    lease_held: bool,
 ) -> None:
     bot = _make_bot(db_session_factory)
+    lease = MagicMock(spec=GatewayLease, held=lease_held)
+    bot.runtime = replace(bot.runtime, gateway_lease=lease)
+    bot.runtime.settings.environment.name = "test"  # pyright: ignore[reportAttributeAccessIssue]
+    bot.runtime.settings.discord.command_guild_ids = (123, 456)  # pyright: ignore[reportOptionalMemberAccess, reportAttributeAccessIssue]
+    read_cards = AsyncMock(return_value=[])
+    monkeypatch.setattr(write_proofs, "recent_posted_cards", read_cards)
     bot.add_cog = AsyncMock()  # pyright: ignore[reportAttributeAccessIssue]  # cogs are not under test
     bot.add_dynamic_items = MagicMock()  # pyright: ignore[reportAttributeAccessIssue]
     bot.start_orphan_recovery = MagicMock()  # pyright: ignore[reportAttributeAccessIssue]
@@ -661,6 +677,34 @@ async def test_setup_hook_arms_the_orphan_barrier_before_the_gateway_connects(
     await bot.setup_hook()
 
     bot.start_orphan_recovery.assert_called_once_with()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    assert read_cards.await_count == int(lease_held)
+    if lease_held:
+        assert read_cards.await_args is not None
+        assert read_cards.await_args.kwargs == {"guild_ids": ("123", "456")}
+
+
+async def test_timed_out_card_startup_read_can_be_retried(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot = _make_bot(db_session_factory)
+    bot.runtime = replace(bot.runtime, gateway_lease=MagicMock(spec=GatewayLease, held=True))
+    read_cards = write_proofs.recent_posted_cards
+    fail = AsyncMock(side_effect=TimeoutError)
+    spawn = MagicMock()
+    monkeypatch.setattr(bot, "_spawn", spawn)
+    with monkeypatch.context() as first_read:
+        first_read.setattr(write_proofs, "recent_posted_cards", fail)
+        await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    fail.assert_awaited_once()
+    spawn.assert_not_called()
+
+    # Count the retry and the subsequent skip while running the real query.
+    retry = AsyncMock(wraps=read_cards)
+    monkeypatch.setattr(write_proofs, "recent_posted_cards", retry)
+    await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    await bot._start_room_write_card_recovery()  # pyright: ignore[reportPrivateUsage]
+    retry.assert_awaited_once()
 
 
 async def test_a_hung_interrupt_does_not_hold_the_sweep(
@@ -1067,19 +1111,85 @@ async def test_two_workers_close_an_orphan_card_once(
     assert await list_orphaned_turns(db_session, platform="discord") == []
 
 
-@pytest.mark.parametrize("card", [False, True], ids=["older-card", "card"])
+@pytest.mark.parametrize(
+    ("case", "card"),
+    [
+        ("ordinary", False),
+        ("ordinary", True),
+        ("other-thread", True),
+        ("other-tenant", False),
+        ("own", False),
+        ("retired", True),
+        ("other-account", False),
+        ("unreadable", True),
+        ("retired-without-mount", True),
+    ],
+)
 async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    receiver_snapshot: dict[str, Any],
+    case: str,
     card: bool,
 ) -> None:
+    """An answer comes back unless a session of its thread had a signed receiver."""
     from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import MARouter, list_response
 
-    await _make_orphan(db_session, ma_session_id="sesn_completed")
+    now = datetime.now(UTC)
+    tenant = await make_tenant(db_session)
+    account_id = uuid.uuid4()
+    signed = SessionSnapshot.model_validate(receiver_snapshot)
+    if case not in ("ordinary", "own"):
+        elsewhere = await make_tenant(db_session) if case == "other-tenant" else tenant
+        earlier_config = signed
+        if case == "retired-without-mount":
+            earlier_config = signed.model_copy(
+                update={"door_mount": None, "has_declared_receiver": True}
+            )
+        earlier = await new_thread_session(
+            db_session,
+            tenant_id=elsewhere.id,
+            account_id=uuid.uuid4() if case == "other-account" else account_id,
+            thread_id="556" if case == "other-thread" else "555",
+            ma_session_id="sesn_earlier",
+            effective_config=earlier_config,
+            created_at=now - timedelta(seconds=3),
+        )
+        if case in ("retired", "retired-without-mount"):
+            await mark_retired(db_session, id=earlier.id)
+    if case == "unreadable":
+        await db_session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = "
+                "jsonb_set(effective_config, '{schema_version}', '2')"
+            )
+        )
+    current = await new_thread_session(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account_id,
+        thread_id="555",
+        ma_session_id="sesn_completed",
+        # An ordinary session's stored JSON may spell out that it has no receiver.
+        effective_config=signed
+        if case == "own"
+        else signed.model_copy(update={"door_mount": None}),
+        created_at=now - timedelta(seconds=1),
+    )
+    if case != "own":
+        await db_session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = "
+                "effective_config || '{\"door_mount\": null}' WHERE id = :id"
+            ),
+            {"id": current.id},
+        )
+    await mark_turn_active(db_session, id=current.id, active_turn_message_id="777", now=now)
+    await db_session.commit()
+
     router = MARouter()
     router.add_session(ma_session(id="sesn_completed", status="idle"))
-    now = datetime.now(UTC)
     events = [
         {
             "id": "evt_user",
@@ -1088,23 +1198,45 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
             "content": [{"type": "text", "text": "question"}],
         }
     ]
-    events.extend(turn_events(agent_text="Recovered current answer", now=now))
+    ordinary = case in ("ordinary", "other-thread", "other-tenant")
+    answer = "Recovered current answer" if ordinary else "private answer " * 2000
+    events.extend(turn_events(agent_text=answer, now=now))
     router.add("GET", r"/v1/sessions/sesn_completed/events", lambda _r, _m: list_response(events))
-    anthropic = build_fake_anthropic(router.dispatch)
-    bot = _make_bot(db_session_factory, anthropic=anthropic)
-    thread = _reachable_thread(card=card)
-    bot.get_channel = MagicMock(return_value=thread)
-    await bot._retire_orphaned_turns()
-    kwargs = thread.fetch_message.return_value.edit.await_args.kwargs
+    reads: list[str] = []
+    interrupts = _InterruptRecorder()
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return interrupts(request)
+        reads.append(request.url.path)
+        return router.dispatch(request)
+
+    async with build_fake_anthropic(provider) as anthropic:
+        bot = _make_bot(db_session_factory, anthropic=anthropic)
+        thread = _reachable_thread(card=card)
+        bot.get_channel = MagicMock(return_value=thread)
+        await bot._retire_orphaned_turns()
+    thread.send.assert_not_called()
+    assert await list_orphaned_turns(db_session, platform="discord") == []
+    message = thread.fetch_message.return_value
+    message.edit.assert_awaited_once()
+    kwargs = message.edit.await_args.kwargs
+    if not ordinary:
+        assert reads == []
+        assert kwargs["content"] is None and kwargs["embeds"] == []
+        assert not kwargs.get("attachments")
+        words = "\n".join(component_text(kwargs["view"].to_components()))
+        assert "Daimon restarted before this request finished." in words
+        assert "private answer" not in words
+        assert interrupts.sent == [("sesn_completed", "user.interrupt")]
+        return
+    assert interrupts.sent == []
     if card:
-        # A card can never become plain text again, so the answer goes into the card.
         assert kwargs["content"] is None and kwargs["embeds"] == []
         assert component_text(kwargs["view"].to_components()) == ["Recovered current answer"]
     else:
         assert kwargs["content"] == "Recovered current answer"
         assert kwargs["embeds"] == [] and kwargs["view"] is None
-    thread.send.assert_not_called()
-    assert await list_orphaned_turns(db_session, platform="discord") == []
 
 
 async def test_recovery_leaves_another_workers_live_turn_and_card_alone(

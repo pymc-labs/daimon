@@ -29,7 +29,7 @@ from daimon.core.stores.teams_installations import (
     record_teams_chat,
     record_teams_installation,
 )
-from daimon.core.stores.tenants import get_tenant, set_provision_status
+from daimon.core.stores.tenants import set_provision_status
 from daimon.core.teams_graph import GraphUnavailable, TeamGroups
 from microsoft_teams.api import (
     ActivityBase,
@@ -201,13 +201,11 @@ class TeamInstalls:
     async def restore(self) -> None:
         """Clear the tenant's archive and provision it again; a live tenant is left alone."""
         try:
-            async with self._sessionmaker() as session:
-                tenant = await get_tenant(session, self._tenant_id)
-            if tenant is None or tenant.archived_at is None:
-                return
-            await set_provision_status(
+            restored = await set_provision_status(
                 self._sessionmaker, tenant_id=self._tenant_id, clear_archive=True
             )
+            if not restored:
+                return
         except SQLAlchemyError as err:
             log.warning("teams.tenant.restore_failed", error=type(err).__name__)
             return

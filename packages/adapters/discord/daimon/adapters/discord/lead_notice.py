@@ -9,7 +9,9 @@ from collections.abc import Awaitable, Callable, Mapping
 import structlog
 from daimon.adapters.discord.card import card_rows, card_view
 from daimon.core.config import DirectMessagePolicy, env_admits
-from daimon.core.lead_intake_notices import LeadNotice, Outcome, SendNotice
+from daimon.core.discord_rest import classify_discord_member_404
+from daimon.core.lead_intake_notices import LeadNotice, SendNotice
+from daimon.core.stores.lead_intake_notices import Outcome
 
 import discord
 
@@ -19,8 +21,8 @@ OpenDm = Callable[[int, int], Awaitable[discord.abc.Messageable]]
 #: Whether a member may read a channel's history: the lead read rule's native part.
 CanRead = Callable[[int, int, int], Awaitable[bool]]
 
-# Unknown Member, Unknown User, Cannot send messages to this user (DMs closed or blocked).
-_UNREACHABLE = frozenset({10007, 10013, 50007})
+# Unknown User, Cannot send messages to this user (DMs closed or blocked).
+_UNREACHABLE = frozenset({10013, 50007})
 
 
 def discord_lead_notifier(
@@ -56,7 +58,12 @@ def discord_lead_notifier(
             )
             return "sent"
         except discord.HTTPException as exc:
-            if exc.code in _UNREACHABLE or exc.status in (403, 404):
+            if (
+                exc.code in _UNREACHABLE
+                or exc.status == 403
+                or (exc.status == 404 and exc.code in (10003, 10004))  # Gone channel or server
+                or classify_discord_member_404(exc.status, {"code": exc.code}) == "not_member"
+            ):
                 log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
                 return "refused"
             log.info("lead_intake.notice_undelivered", err_type=type(exc).__name__)

@@ -58,7 +58,6 @@ ADMIT_REFUSALS = {
     "'tenant_archived'",
     "'routine_dms_closed' if granted else 'owner_not_allowed'",
     "'routine_destination_parent_unknown'",
-    "'routines_unsupported'",
     "error",
     "reason",
     "OWNER_LACKS_ROLE_ERROR",

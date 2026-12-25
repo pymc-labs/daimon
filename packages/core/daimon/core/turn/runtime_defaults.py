@@ -27,6 +27,7 @@ from mux.profiles import (
     selectable_models,
     shared_threads_available,
 )
+from mux.profiles.selfhosted import LOOP
 
 if TYPE_CHECKING:
     from daimon.core.turn.prepare import ProviderPreparationRequest
@@ -160,7 +161,7 @@ def default_rows(
 
 
 def capture_template_rows(
-    tenant_id: str, *, openai_project: str | None
+    tenant_id: str, *, openai_project: str | None, selfhosted_models: tuple[str, ...] = ()
 ) -> list[dict[str, JsonValue]]:
     """This tenant's code-default agent templates, as source capture reads them.
 
@@ -173,6 +174,9 @@ def capture_template_rows(
     runs in the MCP server, which may not carry a key the chat host has.
     Turn selection still enforces `provider_key_present`, so listing one here can
     never serve a provider this deployment is not keyed for (smoke 0eee1b8e J6).
+    `selfhosted_models` are the team's offered self-hosted models: a Claude agent moved
+    to one keeps its Daimon MCP tools there as on OpenAI. A self-hosted turn runs on
+    the team's harness setup, never on a manifest row, so this row serves capture only.
     """
     common: dict[str, JsonValue] = {
         "api_key_env": DEFAULT_KEY_ENV[OPENAI],
@@ -181,4 +185,17 @@ def capture_template_rows(
     return [
         *(row for row in _gemini_rows(tenant_id) if row.get("root_materialization") is True),
         _openai_root(tenant_id, common, SPEND_LIMIT_CENTS),
+        *(
+            [
+                {
+                    **_scope(tenant_id, LOOP.profile_id),
+                    "api_key_env": None,
+                    "configuration_grant": _grant(LOOP.profile_id, selfhosted_models),
+                    "root_materialization": True,
+                    "template_capabilities": "mcp",
+                }
+            ]
+            if selfhosted_models
+            else []
+        ),
     ]

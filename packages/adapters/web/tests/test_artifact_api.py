@@ -2,21 +2,124 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import unquote
 
 import httpx
+import pytest
+from daimon.adapters.web import artifacts as web_artifacts
+from daimon.core.artifact_pages.access import PageChange
 from daimon.core.config import ArtifactPagesSettings
+from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_invites, web_people
 from daimon.core.stores.domain import ArtifactRow, WebPersonRow
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .agent_support import OWN, make_admin
 from .artifact_support import COOKIE, member_of, page_client, page_settings, publish, team
 from .chat_support import visitor_of
 from .conftest import web_settings
+
+
+@pytest.mark.parametrize(
+    ("method", "suffix"),
+    [
+        ("PATCH", ""),
+        ("POST", "/people"),
+        ("POST", "/link"),
+        ("DELETE", ""),
+        ("POST", "/transfer"),
+        ("POST", "/versions/1/restore"),
+        ("PUT", "/data/votes/a"),
+        ("DELETE", "/data/votes/a"),
+    ],
+)
+async def test_management_writes_authorize_under_the_page_lock(
+    db_committing_engine: AsyncEngine, db_clean: None, method: str, suffix: str
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    t = await team(sessions)
+    third = await member_of(sessions, t.tenant_id, "Cy")
+    owner_only = (method == "DELETE" and suffix == "") or suffix == "/transfer"
+    owner, editor = (t.member, t.owner) if owner_only else (t.owner, t.member)
+    change: dict[str, object] = {
+        "editors": (editor.account_id, third.account_id),
+        "people": (editor.account_id,),
+        "access": "people",
+    }
+    if suffix == "/link":
+        change.update(access="public", expires_at=datetime.now(UTC) + timedelta(days=1))
+    page = await publish(sessions, owner, **change)
+    if suffix.endswith("/restore"):
+        page = await publish(sessions, owner, **change)
+    body = {
+        ("PATCH", ""): {"title": "Changed"},
+        ("POST", "/people"): {"email": "new@example.com"},
+        ("POST", "/transfer"): {"person": str(third.account_id)},
+        ("PUT", "/data/votes/a"): {"data": {}},
+    }.get((method, suffix))
+    caller = owner if owner_only else editor
+    async with (
+        page_client(sessions, caller) as client,
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        sessions.begin() as holder,
+    ):
+        now = datetime.now(UTC)
+        if owner_only:
+            await artifact_store.transfer(
+                holder, page, to_account_id=editor.account_id, role="owner", now=now
+            )
+        else:
+            await artifact_store.update_settings(
+                holder,
+                page,
+                PageChange(editors=(third.account_id,)),
+                account_id=owner.account_id,
+                role="owner",
+                now=now,
+            )
+        request = tasks.create_task(
+            client.request(method, f"/api/artifacts/{page.id}{suffix}", headers=OWN, json=body)
+        )
+        while not request.done() and not await holder.scalar(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            pass
+        assert not request.done(), "the web write must wait for the page update to commit"
+
+    response = request.result()
+    assert response.status_code == (404 if suffix == "/link" else 403), response.text
+
+
+async def test_edit_commits_before_fetching_agent_details(
+    db_committing_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    t = await team(sessions)
+    page = await publish(sessions, t.owner)
+
+    async def listed_agents(*_: object) -> list[object]:
+        async with sessions() as db:
+            saved = await artifact_store.get(db, page.id)
+            assert saved is not None and saved.title == "Updated"
+        return []
+
+    monkeypatch.setattr(web_artifacts, "listed_agents", listed_agents)
+    async with page_client(sessions, t.owner) as client:
+        response = await client.patch(
+            f"/api/artifacts/{page.id}", json={"title": "Updated"}, headers=OWN
+        )
+    assert response.status_code == 200 and response.json()["title"] == "Updated"
 
 
 async def test_a_public_page_is_listed_only_to_those_who_manage_it(
@@ -66,7 +169,9 @@ async def test_a_page_transfers_to_an_editor_only(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     t = await team(db_session_factory)
-    page = await publish(db_session_factory, t.owner, editors=(t.member.account_id,))
+    page = await publish(
+        db_session_factory, t.owner, editors=(t.member.account_id,), editors_can_share=False
+    )
     other = await publish(db_session_factory, t.owner, slug="other")
 
     async with page_client(db_session_factory, t.owner) as client:
@@ -74,12 +179,15 @@ async def test_a_page_transfers_to_an_editor_only(
         refused = await client.post(url, json={"person": str(t.member.account_id)}, headers=OWN)
         url = f"/api/artifacts/{page.id}/transfer"
         moved = await client.post(url, json={"person": str(t.member.account_id)}, headers=OWN)
+        current = await client.get(f"/api/artifacts/{page.id}")
 
     assert refused.status_code == 422, refused.text
     assert moved.status_code == 200, moved.text
     body = moved.json()
     assert body["owner"]["id"] == str(t.member.account_id)
     assert [e["id"] for e in body["editors"]] == [str(t.owner.account_id)]
+    assert body["role"] == current.json()["role"] == "editor"
+    assert body["can"] == {"edit": True, "share": False, "delete": False, "transfer": False}
 
 
 async def test_restore_refuses_the_current_version(
@@ -112,8 +220,11 @@ async def test_a_data_write_over_the_document_cap_is_refused(
     assert refused.status_code == 422 and "limit" in refused.json()["detail"]
 
 
+@pytest.mark.parametrize("directory_unavailable", [False, True])
 async def test_sharing_by_email_makes_a_visitor_who_reaches_only_the_page(
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    directory_unavailable: bool,
 ) -> None:
     """A new address becomes a visitor with no agents and a sign-in link that lands on the
     page; a known address is added with no link; the sharer's daily cap holds."""
@@ -127,7 +238,19 @@ async def test_sharing_by_email_makes_a_visitor_who_reaches_only_the_page(
     )
     url = f"/api/artifacts/{page.id}/people"
     async with page_client(db_session_factory, t.owner, settings=capped) as client:
-        made = await client.post(url, json={"email": " New@Example.com "}, headers=OWN)
+        email = " New@Example.com "
+        with monkeypatch.context() as patch, capture_logs() as logs:
+            if directory_unavailable:
+                patch.setattr(
+                    web_artifacts,
+                    "listed_agents",
+                    AsyncMock(side_effect=RuntimeError(f"Directory lookup failed for {email}")),
+                )
+            made = await client.post(url, json={"email": email}, headers=OWN)
+            if directory_unavailable:
+                with pytest.raises(RuntimeError, match="Directory lookup failed"):
+                    await client.get(f"/api/artifacts/{page.id}")
+
         known = await client.post(url, json={"email": "BEA@example.com"}, headers=OWN)
         over = await client.post(url, json={"email": "other@example.com"}, headers=OWN)
         public = await client.post(
@@ -138,6 +261,19 @@ async def test_sharing_by_email_makes_a_visitor_who_reaches_only_the_page(
     link = made.json()["invite_link"]
     token, next_page = link.split("/invite/")[1].split("?next=")
     assert unquote(next_page) == f"/a/{page.public_id}/poll", link
+    if directory_unavailable:
+        warnings = [
+            entry for entry in logs if entry["event"] == "web.artifacts.agent_details_unavailable"
+        ]
+        assert warnings == [
+            {
+                "event": "web.artifacts.agent_details_unavailable",
+                "log_level": "warning",
+                "artifact_id": str(page.id),
+                "error_type": "RuntimeError",
+            }
+        ]
+
     assert known.status_code == 200 and known.json()["invite_link"] is None, known.text
     assert sorted(p["kind"] for p in known.json()["people"]) == ["member", "visitor"]
     assert over.status_code == 429 and public.status_code == 422, (over.text, public.text)

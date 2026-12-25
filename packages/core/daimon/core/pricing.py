@@ -15,7 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, localcontext
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol
 
 import structlog
 from mux.contracts.usage import UsageObservation
@@ -122,11 +122,12 @@ class UsageCounts(Protocol):
 # provider cost. `test_pricing.py` pins every row and has an opt-in live check
 # (`pytest -m contract packages/core/tests/test_pricing.py`) against the page.
 AGENT_PRICING_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
-AGENT_PRICING_CHECKED_ON = "2026-11-10"
+AGENT_PRICING_CHECKED_ON = "2026-12-23"
 # Server web search, $10 per 1,000 searches with no free allowance; a failed search
 # is not billed. Checked 2026-11-15 against AGENT_PRICING_SOURCE.
 AGENT_WEB_SEARCH_USD = Decimal("0.01")
 AGENT_MODEL_PRICING: dict[str, ModelRates] = {
+    "claude-opus-5-6": ModelRates(input=4.0, output=20.0, cache_write=5.0, cache_read=0.20),
     "claude-opus-5-5": ModelRates(input=4.0, output=20.0, cache_write=5.0, cache_read=0.20),
     # Local preset/tariff key, resolved before provider I/O.
     "claude-opus-5-5-fast": ModelRates(input=8.0, output=40.0, cache_write=10.0, cache_read=0.40),
@@ -134,6 +135,7 @@ AGENT_MODEL_PRICING: dict[str, ModelRates] = {
     "claude-opus-5": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
     "claude-opus-4-8": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
     "claude-opus-4-7": ModelRates(input=5.0, output=25.0, cache_write=6.25, cache_read=0.50),
+    "claude-sonnet-5-6": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.10),
     "claude-sonnet-5-5": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.10),
     "claude-sonnet-5": ModelRates(input=2.0, output=10.0, cache_write=2.50, cache_read=0.20),
     "claude-sonnet-4-6": ModelRates(input=3.0, output=15.0, cache_write=3.75, cache_read=0.30),
@@ -266,14 +268,13 @@ def cost_of_totals(
     return short_cost + long_cost
 
 
-def format_cost(amount: float | None) -> str | None:
-    """Max 3 decimals, trailing zeros stripped. Amounts < $0.001 render as `<$0.001`."""
+def format_cost(amount: float | None, *, estimated: bool = False) -> str | None:
+    """Max 3 decimals, trailing zeros stripped. Amounts < $0.001 render as `<$0.001`; an
+    `estimated` one ends in "(estimate)"."""
     if amount is None:
         return None
-    if amount < 0.001:
-        return "<$0.001"
-    s = f"{amount:.3f}".rstrip("0").rstrip(".")
-    return f"${s}"
+    s = "<$0.001" if amount < 0.001 else "$" + f"{amount:.3f}".rstrip("0").rstrip(".")
+    return s + " (estimate)" if estimated else s
 
 
 @dataclass(frozen=True)
@@ -305,7 +306,8 @@ class ProviderPrice:
     than asserting that the provider reported a zero count. Reasoning is
     already included in output. Actual infrastructure cost is supplied
     separately for the observation's grain and revision. A host-admitted tariff
-    pins its validity check to admitted_on; ordinary prices use the receipt date.
+    pins its validity check to admitted_on; ordinary prices use the receipt date. No table
+    can price an admitted tariff's usage again, so its rows keep their settled cost.
     """
 
     provider: str
@@ -324,6 +326,11 @@ class ProviderPrice:
     admitted_on: date | None = None
     # None: the tariff prices no web search, so a turn that ran one stays pending.
     web_search: WebSearchPrice | None = None
+    # USD per model request, on top of tokens and searches.
+    request: Decimal = Decimal(0)
+    # `reported`: the provider's reported cost bills; this price bills when none is.
+    # `free`: the rates are zero, so only infrastructure bills.
+    source: Literal["reported", "table", "free"] = "table"
 
     def current_on(self, on: date) -> bool:
         """Check the frozen admission date when the host admitted this tariff."""
@@ -348,7 +355,7 @@ class ProviderPrice:
             raise ValueError("pricing validity must extend beyond its checked date")
         if not self.provider or not self.model:
             raise ValueError("provider pricing requires provider and model identity")
-        for rate in (self.input, self.output, self.cache_read, self.cache_write):
+        for rate in (self.input, self.output, self.cache_read, self.cache_write, self.request):
             if rate is not None and (not rate.is_finite() or rate < 0):
                 raise ValueError("provider rates must be finite nonnegative Decimals")
 
@@ -377,9 +384,10 @@ def provider_uncached_input_tokens(usage: UsageObservation, price: ProviderPrice
         raise ValueError("usage and dated provider pricing identity differ")
     written = usage.input_cache_write_tokens
     if price.cache_write is None:
-        if written not in (None, 0):
+        # A free model's every stage is free, cache writes included.
+        if written not in (None, 0) and price.source != "free":
             raise ValueError("provider reported an inapplicable cache-write stage")
-        written = 0
+        written = written or 0
     elif unreported_cache_writes(usage, price):
         written = 0
     if usage.input_tokens is None or usage.input_cached_tokens is None or written is None:
@@ -420,6 +428,7 @@ def provider_cost_of(
     A caller may explicitly supply zero for inapplicable infrastructure.
     Equal cached/uncached rates permit exact inclusive-input pricing even
     when the split is unreported. No missing native count is filled in.
+    A `reported` price bills the provider's reported cost, when there is one.
     """
     tokens = provider_usage_tokens(usage, price)
     if (
@@ -441,11 +450,10 @@ def provider_cost_of(
     if not infrastructure_usd.is_finite() or infrastructure_usd < 0:
         raise ValueError("actual infrastructure cost must be finite and nonnegative")
     searches = web_search_cost(usage, price, paid_web_searches)
-    if searches is None:
+    if searches is None or (price.request and usage.grain != "model_request"):
         return None
     with localcontext() as context:
         context.prec = 80
-        infrastructure_usd += searches
         if tokens is None:
             if (
                 usage.input_tokens is None
@@ -456,10 +464,15 @@ def provider_cost_of(
             ):
                 return None
             incoming = Decimal(usage.input_tokens) * price.input
-            return (incoming + Decimal(usage.output_tokens or 0) * price.output) / Decimal(
+            model = (incoming + Decimal(usage.output_tokens or 0) * price.output) / Decimal(
                 1_000_000
-            ) + infrastructure_usd
-        return _token_cost(tokens, price) + infrastructure_usd
+            )
+        else:
+            model = _token_cost(tokens, price)
+        model += searches + price.request
+        if price.source == "reported" and usage.reported_cost_usd is not None:
+            model = usage.reported_cost_usd
+        return model + infrastructure_usd
 
 
 def web_search_cost(
@@ -469,7 +482,7 @@ def web_search_cost(
     paid = usage.web_searches if paid is None else paid
     if not 0 <= paid <= usage.web_searches:
         raise ValueError("paid web searches exceed the searches the usage ran")
-    if not usage.web_searches:
+    if not usage.web_searches or price.source == "free":
         return Decimal(0)
     if price.web_search is None:
         return None
@@ -658,6 +671,7 @@ PROVIDER_PRICING_SOURCES = (
     "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
     "https://developers.openai.com/api/docs/guides/agents-api/observability",
     "https://aistudio.google.com/docs/pricing",
+    "https://aistudio.google.com/docs/caching",
     "https://ai.google.dev/gemini-api/docs/antigravity-agent",
     "https://developers.openai.com/api/docs/pricing",
     "https://developers.openai.com/api/docs/guides/tools-web-search",
@@ -667,6 +681,17 @@ _OPENAI_SEARCH = WebSearchPrice(Decimal("0.01"))
 # Gemini 3 and newer share 5,000 free Google Search queries a month per project,
 # then $14 per 1,000 queries.
 _GEMINI_SEARCH = WebSearchPrice(Decimal("0.014"), free_monthly=5_000, pool="gemini-3")
+
+
+def _writes_billed_from_2027(price: ProviderPrice) -> tuple[ProviderPrice, ProviderPrice]:
+    """A Gemini 4 tariff, and its successor: from 2027-01-12 a cache write costs 1.25x input.
+
+    Checked 2026-12-23 on the caching page; the other rates stay.
+    """
+    written = price.input * Decimal("1.25")
+    return price, replace(price, checked_on=date(2027, 1, 12), cache_write=written)
+
+
 _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
     {
         PERSISTENT_WORKSPACE.profile_id: (
@@ -768,8 +793,8 @@ _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
                 Decimal("0.15"),
                 web_search=_GEMINI_SEARCH,
             ),
-            # Argon and Carbon share one tariff: intro rates through 2026-11-30,
-            # then the standard rates from 2026-12-01.
+            # Argon and Carbon share one tariff: intro rates through 2026-11-30, then the
+            # standard rates. Google has answered Argon calls with Carbon since 2026-12-15.
             *(
                 row
                 for model, checked_on in (
@@ -787,35 +812,41 @@ _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
                         valid_before=date(2026, 12, 1),
                         web_search=_GEMINI_SEARCH,
                     ),
-                    ProviderPrice(
-                        INLINE_REUSE.provider,
-                        model,
-                        date(2026, 12, 1),
-                        Decimal("4.00"),
-                        Decimal("20.00"),
-                        Decimal("0.20"),
-                        web_search=_GEMINI_SEARCH,
+                    *_writes_billed_from_2027(
+                        ProviderPrice(
+                            INLINE_REUSE.provider,
+                            model,
+                            date(2026, 12, 1),
+                            Decimal("4.00"),
+                            Decimal("20.00"),
+                            Decimal("0.20"),
+                            web_search=_GEMINI_SEARCH,
+                        )
                     ),
                 )
             ),
-            ProviderPrice(
-                INLINE_REUSE.provider,
-                "gemini-4-hydrogen",
-                date(2026, 11, 15),
-                Decimal("1.50"),
-                Decimal("7.50"),
-                Decimal("0.075"),
-                web_search=_GEMINI_SEARCH,
+            *_writes_billed_from_2027(
+                ProviderPrice(
+                    INLINE_REUSE.provider,
+                    "gemini-4-hydrogen",
+                    date(2026, 11, 15),
+                    Decimal("1.50"),
+                    Decimal("7.50"),
+                    Decimal("0.075"),
+                    web_search=_GEMINI_SEARCH,
+                )
             ),
             # Neon: checked 2026-11-24 on the pricing page. One flat tariff, no intro rate.
-            ProviderPrice(
-                INLINE_REUSE.provider,
-                "gemini-4-neon",
-                date(2026, 11, 24),
-                Decimal("3.00"),
-                Decimal("15.00"),
-                Decimal("0.15"),
-                web_search=_GEMINI_SEARCH,
+            *_writes_billed_from_2027(
+                ProviderPrice(
+                    INLINE_REUSE.provider,
+                    "gemini-4-neon",
+                    date(2026, 11, 24),
+                    Decimal("3.00"),
+                    Decimal("15.00"),
+                    Decimal("0.15"),
+                    web_search=_GEMINI_SEARCH,
+                )
             ),
         ),
     }

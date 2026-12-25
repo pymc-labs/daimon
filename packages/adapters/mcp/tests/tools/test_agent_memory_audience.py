@@ -1,11 +1,6 @@
-"""Shared memory is read-only for a DM turn when the server's audience mode is `on`.
-
-The existing `dm_memory_read_only` switch and a narrow room's seal (via admission) already
-made it read-only; the mode adds to them. `shadow` logs and changes nothing; `off` is today.
-"""
+"""Private hosted turns can write personal memory unless the whole turn is read-only."""
 
 import uuid
-from collections.abc import Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -17,12 +12,17 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_memory as tools
 from daimon.core import host_memory
+from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.host_memory import HostMemoryPlace, choose_store
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import routine_scope_thread
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.factories import make_account, make_tenant
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
 
@@ -31,7 +31,15 @@ ROOM = "room-thread"
 
 
 def _origin(
-    tenant: uuid.UUID, account: uuid.UUID, thread: str, *, read_only: bool
+    tenant: uuid.UUID,
+    account: uuid.UUID,
+    thread: str,
+    *,
+    read_only: bool,
+    attended: bool = True,
+    record: str = "ma_agent",
+    platform: str = "discord",
+    parent: str = "channel",
 ) -> TurnOriginRow:
     return TurnOriginRow(
         id=uuid.uuid4(),
@@ -40,11 +48,11 @@ def _origin(
         chat_session_id="signed-session",
         memory_read_only=read_only,
         human_invocation=True,
-        attended=True,
-        platform="discord",
-        parent_channel_id="channel",
+        attended=attended,
+        platform=platform,
+        parent_channel_id=parent,
         thread_id=thread,
-        responder_ma_agent_id="ma_agent",
+        responder_ma_agent_id=record,
         responder_name="Agent",
         configuration_target_ma_agent_id=None,
         configuration_target_name=None,
@@ -70,15 +78,30 @@ async def _open(
     read_only: bool = False,
     switch: bool = False,
     personal: bool = False,
+    selfhosted: bool = False,
+    chat_personal: bool | None = None,
+    record: str = "ma_agent",
+    keyed: bool = True,
+    step: bool = False,
+    platform: str = "discord",
+    parent: str = "channel",
+    routine: bool = False,
+    write: bool = False,
+    personal_on: bool = True,
+    hold: TurnHold | None = None,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
         account,
         tenant,
         role=Role.USER,
-        platform="discord",
-        chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id="ma_agent"),
-        no_confirmation_surface=True,
+        platform=platform,
+        chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id=record),
+        no_confirmation_surface=not selfhosted,
+        anthropic_disabled=selfhosted,
+        host_builtins=routine,
+        hold=hold,
+        **({"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()} if step else {}),
     )
     runtime = cast(
         "McpRuntime",
@@ -88,18 +111,44 @@ async def _open(
     async def read_mode(*_: object, **__: object) -> str:
         return mode
 
-    on: Callable[[str], bool] = lambda key: key != "dm_memory_read_only" or switch  # noqa: E731
+    def on(key: str) -> bool:
+        return {"dm_memory_read_only": switch, "memory_personal": personal_on}.get(key, True)
+
     monkeypatch.setattr(host_memory, "audience_mode", read_mode)
-    monkeypatch.setattr(tools, "anthropic_configured", lambda _client: True)
+
+    def configured(_client: object) -> bool:
+        return keyed
+
+    monkeypatch.setattr(tools, "anthropic_configured", configured)
     monkeypatch.setattr(
         tools,
         "require_turn_origin",
-        AsyncMock(return_value=_origin(tenant, account, thread, read_only=read_only)),
+        AsyncMock(
+            return_value=_origin(
+                tenant,
+                account,
+                thread,
+                read_only=read_only,
+                attended=chat_personal is None and not routine,
+                record=record,
+                platform=platform,
+                parent=parent,
+            )
+        ),
     )
+    if chat_personal is not None:
+        # An agent chat turn: unattended, its conversation opened with or without it.
+        chat = SimpleNamespace(account_id=account, personal_memory=chat_personal)
+        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
+    if step:
+        found = AsyncMock(return_value=SimpleNamespace(personal=False, subject=None))
+        monkeypatch.setattr(tools, "bound_step", found)
     monkeypatch.setattr(tools, "resolve_features", AsyncMock(return_value=SimpleNamespace(on=on)))
     memory = await tools.open_host_memory(
         runtime, auth, origin_context_id="origin", personal=personal
     )
+    if write:
+        assert await tools._answer(memory.create("/test.md", "note")) == "Saved /test.md."  # pyright: ignore[reportPrivateUsage]
     return cast("Any", memory)._place  # pyright: ignore[reportPrivateUsage]
 
 
@@ -108,8 +157,8 @@ async def _open(
     [
         ("on", DM, False, False, True),
         ("on", ROOM, False, False, False),
-        ("shadow", DM, False, False, False),
-        ("off", DM, False, False, False),
+        ("shadow", DM, False, False, True),
+        ("off", DM, False, False, True),
         ("off", DM, False, True, True),
         ("off", ROOM, True, False, True),
         ("on", ROOM, True, False, True),
@@ -126,6 +175,178 @@ async def test_a_dm_turns_shared_memory_follows_the_mode(
 ) -> None:
     place = await _open(monkeypatch, mode=mode, thread=thread, read_only=read_only, switch=switch)
     assert place.read_only is expected
+    personal = await _open(
+        monkeypatch, mode=mode, thread=thread, read_only=read_only, switch=switch, personal=True
+    )
+    assert personal.read_only is (read_only or (thread == DM and (switch or mode == "on")))
+
+
+@pytest.mark.parametrize(
+    ("platform", "parent", "thread", "private"),
+    [
+        ("discord", "channel", DM, True),
+        ("slack", "D123", "1234.5678", True),
+        ("teams", "chat", "19:abc@unq.gbl.spaces", True),
+        ("discord", "channel", ROOM, False),
+    ],
+    ids=["discord-dm", "slack-dm", "teams-one-to-one", "room"],
+)
+async def test_hosted_memory_writes_in_chats(
+    monkeypatch: pytest.MonkeyPatch, platform: str, parent: str, thread: str, private: bool
+) -> None:
+    store = SimpleNamespace(records=AsyncMock(return_value=[]), create=AsyncMock(return_value=True))
+    monkeypatch.setattr(host_memory.HostMemory, "_store", AsyncMock(return_value=store))
+
+    async def write(*, personal: bool) -> None:
+        await _open(
+            monkeypatch,
+            mode="off",
+            platform=platform,
+            parent=parent,
+            thread=thread,
+            write=True,
+            personal=personal,
+        )
+
+    if private:
+        with pytest.raises(
+            ToolError, match="shared memory is read-only in private chats.*Use personal memory"
+        ):
+            await write(personal=False)
+        store.create.assert_not_awaited()
+    else:
+        await write(personal=False)
+    await write(personal=True)
+    assert store.create.await_count == (1 if private else 2)
+
+
+@pytest.mark.parametrize("selfhosted", [False, True], ids=["provider", "selfhosted"])
+@pytest.mark.parametrize(
+    ("read_only", "personal_on", "refusal"),
+    [
+        (False, True, "shared memory is read-only in private chats.*Use personal memory"),
+        (False, False, r"shared memory is read-only in private chats\.$"),
+        (True, True, r"^Memory is read-only here\.$"),
+    ],
+    ids=["private", "personal-off", "all-read-only"],
+)
+async def test_web_memory_refuses_shared_writes_and_ignores_the_dm_only_switch(
+    monkeypatch: pytest.MonkeyPatch,
+    selfhosted: bool,
+    read_only: bool,
+    personal_on: bool,
+    refusal: str,
+) -> None:
+    store = SimpleNamespace(records=AsyncMock(return_value=[]), create=AsyncMock(return_value=True))
+    monkeypatch.setattr(host_memory.HostMemory, "_store", AsyncMock(return_value=store))
+
+    async def write(*, personal: bool) -> None:
+        await _open(
+            monkeypatch,
+            mode="on",
+            platform="web",
+            parent="web:person",
+            thread="web:thread",
+            switch=True,
+            selfhosted=selfhosted,
+            personal=personal,
+            read_only=read_only,
+            personal_on=personal_on,
+            write=True,
+        )
+
+    with pytest.raises(ToolError, match=refusal):
+        await write(personal=False)
+    store.create.assert_not_awaited()
+    if read_only:
+        with pytest.raises(ToolError, match=refusal):
+            await write(personal=True)
+    elif not personal_on:
+        with pytest.raises(ToolError, match="Personal memory is off here"):
+            await write(personal=True)
+    else:
+        await write(personal=True)
+        store.create.assert_awaited_once()
+
+
+async def test_a_held_web_chat_can_write_its_channel_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SimpleNamespace(records=AsyncMock(return_value=[]), create=AsyncMock(return_value=True))
+
+    async def channel_store(memory: host_memory.HostMemory) -> object:
+        assert memory._kind == "channel"  # pyright: ignore[reportPrivateUsage]
+        return store
+
+    monkeypatch.setattr(host_memory.HostMemory, "_store", channel_store)
+    place = await _open(
+        monkeypatch,
+        mode="on",
+        platform="web",
+        parent="web:visitor",
+        thread="web:thread",
+        hold=TurnHold("web", "web:visitor", client=True),
+        write=True,
+    )
+    assert not place.read_only
+    store.create.assert_awaited_once()
+
+
+@pytest.mark.parametrize("destination", ["owner-dm", "room", "own-transcript"])
+async def test_hosted_routine_memory_keeps_its_place_and_existing_restrictions(
+    monkeypatch: pytest.MonkeyPatch, destination: str
+) -> None:
+    routine_id = uuid.uuid4()
+    in_dm = destination == "owner-dm"
+    in_room = destination == "room"
+    row = SimpleNamespace(
+        destination_kind="channel" if in_room else None,
+        destination_id="room" if in_room else None,
+        channel_id="room" if in_room else None,
+    )
+    monkeypatch.setattr(tools, "get_routine", AsyncMock(return_value=row))
+
+    # The provider fire runs with built-ins enabled but has no routine claim.
+    # A non-DM provider fire already stamps the whole turn read-only.
+    async def open_memory(*, personal: bool) -> HostMemoryPlace:
+        return await _open(
+            monkeypatch,
+            mode="off",
+            thread=DM if in_dm else routine_scope_thread(routine_id),
+            routine=True,
+            read_only=not in_dm,
+            personal=personal,
+        )
+
+    assert (await open_memory(personal=False)).read_only
+    if in_room:
+        with pytest.raises(ToolError, match="no personal memory"):
+            await open_memory(personal=True)
+    else:
+        assert (await open_memory(personal=True)).read_only is not in_dm
+
+
+async def test_a_daimon_records_self_hosted_turn_opens_daimons_own_memory_with_no_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Daimon record's self-hosted turn gets memory without a key, in Daimon's own store."""
+    place = await _open(
+        monkeypatch, mode="off", thread=ROOM, selfhosted=True, record="sh_agent_1", keyed=False
+    )
+    assert place.daimon_memory, "the agent's memory is Daimon's own store"
+    resolve = cast("AsyncMock", getattr(tools, "resolve_features"))  # noqa: B009
+    assert resolve.await_args is not None, "features were read"
+    assert resolve.await_args.args[2].backend == "selfhosted", "features judged as self-hosted"
+
+
+async def test_a_claude_records_self_hosted_turn_opens_its_anthropic_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One memory per agent: the record decides the store, never the reply's model."""
+    place = await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True)
+    assert not place.daimon_memory, "a Claude record keeps its Anthropic memory"
+    with pytest.raises(ToolError, match="needs an Anthropic key"):
+        await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True, keyed=False)
 
 
 async def test_shadow_logs_the_turn_on_would_change_and_never_text(
@@ -181,3 +402,174 @@ async def test_a_provider_routine_fire_reads_personal_memory_only_where_claude_m
         return
     with pytest.raises(ToolError, match="no personal memory"):
         await _open(monkeypatch, mode="off", thread=thread, personal=True)
+
+
+@pytest.mark.parametrize("opened_with", [True, False], ids=["hub", "agent-key"])
+async def test_an_agent_chat_reads_personal_memory_only_when_opened_with_it(
+    monkeypatch: pytest.MonkeyPatch, opened_with: bool
+) -> None:
+    """As its Claude session mounts it: the caller's own store, read-only, only on request."""
+    thread = agent_chat_scope(uuid.uuid4())
+    if opened_with:
+        place = await _open(
+            monkeypatch,
+            mode="off",
+            thread=thread,
+            personal=True,
+            selfhosted=True,
+            chat_personal=True,
+            record="sh_agent_1",
+        )
+        assert place.read_only, "an agent chat turn has no built-ins to write with"
+        assert place.account_id is not None, "the caller's own personal memory"
+        return
+    with pytest.raises(ToolError, match="without personal memory"):
+        await _open(
+            monkeypatch,
+            mode="off",
+            thread=thread,
+            personal=True,
+            selfhosted=True,
+            chat_personal=False,
+            record="sh_agent_1",
+        )
+
+
+async def test_a_workflow_step_can_not_create_edit_or_delete_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A step with read built-ins is offered the memory tools; the server makes them read-only."""
+    place = await _open(
+        monkeypatch, mode="off", thread=ROOM, selfhosted=True, record="sh_agent_1", step=True
+    )
+    assert place.read_only, "a step reads memory as a Claude step mounts it"
+    memory = host_memory.HostMemory(cast("Any", None), cast("Any", _Session), place, "shared")
+    for refused in (
+        memory.create("a.md", "x"),
+        memory.str_replace("a.md", "x", "y"),
+        memory.delete("a.md"),
+    ):
+        with pytest.raises(host_memory.HostMemoryError, match="read-only"):
+            await refused
+
+
+@pytest.mark.parametrize(
+    ("case", "personal_refusal"),
+    [
+        ("openai", "Personal memory is off here."),
+        ("gemini", "Personal memory is off here."),
+        ("selfhosted", "Personal memory is off here."),
+        ("held", "Personal memory is not used in this channel."),
+        ("shared", "A shared conversation has no personal memory."),
+        ("agent-chat", "This conversation was started without personal memory."),
+        ("personal-agent-chat", "Personal memory is off here."),
+        ("workflow", "Personal memory is off here."),
+        ("routine", "A routine that posts for others has no personal memory."),
+        ("unattended", "Memory is off when nobody is in the conversation."),
+    ],
+)
+async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    personal_refusal: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    for key in ("memory_shared", "memory_personal", "memory_channel"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="off",
+            locked=True,
+            set_by=None,
+            surface="cli",
+        )
+    await db_session.commit()
+
+    selfhosted = case == "selfhosted"
+    agent_chat = case.endswith("agent-chat")
+    thread = ROOM
+    if agent_chat:
+        thread = agent_chat_scope(uuid.uuid4())
+        chat = SimpleNamespace(account_id=account.id, personal_memory=case == "personal-agent-chat")
+        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
+    if case == "routine":
+        thread = routine_scope_thread(uuid.uuid4())
+        routine = SimpleNamespace(
+            destination_kind="channel", destination_id="room", channel_id="room"
+        )
+        monkeypatch.setattr(tools, "get_routine", AsyncMock(return_value=routine))
+    if case == "workflow":
+        subject = SimpleNamespace(destination_kind=None, destination_id=None, channel_id=None)
+        monkeypatch.setattr(
+            tools,
+            "bound_step",
+            AsyncMock(return_value=SimpleNamespace(personal=True, subject=subject)),
+        )
+    # Both hosted providers use the same signed memory tool path and record kind.
+    record = "sh_agent_test" if selfhosted else f"dm_agent_{case}"
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        chat_agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=record),
+        no_confirmation_surface=not selfhosted,
+        anthropic_disabled=selfhosted,
+        host_builtins=case == "routine",
+        hold=TurnHold("discord", "channel", True) if case == "held" else None,
+        requester_account_id=uuid.uuid4() if case == "shared" else None,
+        **(
+            {"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()}
+            if case == "workflow"
+            else {}
+        ),
+    )
+    monkeypatch.setattr(tools, "_auth", AsyncMock(return_value=auth))
+    monkeypatch.setattr(tools, "anthropic_configured", lambda _: True)
+    origin = _origin(
+        tenant.id,
+        account.id,
+        thread,
+        read_only=False,
+        record=record,
+        attended=not agent_chat and case not in {"routine", "workflow", "unattended"},
+    )
+    monkeypatch.setattr(tools, "require_turn_origin", AsyncMock(return_value=origin))
+    store = AsyncMock(side_effect=AssertionError("memory is off"))
+    monkeypatch.setattr(host_memory.HostMemory, "_store", store)
+    runtime = cast(
+        "McpRuntime",
+        SimpleNamespace(client=object(), settings=None, session_factory=db_session_factory),
+    )
+    mcp = FastMCP()
+    tools.register_agent_memory_tools(mcp, runtime)
+    shared_refusal = {
+        "held": "Memory is off in this channel.",
+        "unattended": "Memory is off when nobody is in the conversation.",
+    }.get(case, "Memory is off here.")
+    tool_args: dict[str, dict[str, str]] = {
+        "memory_view": {},
+        "memory_create": {"content": "note"},
+        "memory_str_replace": {"old_str": "old", "new_str": "new"},
+        "memory_delete": {},
+    }
+    async with Client(mcp) as client:
+        for tool, args in tool_args.items():
+            for personal, refusal in ((False, shared_refusal), (True, personal_refusal)):
+                with pytest.raises(ToolError) as error:
+                    await client.call_tool(
+                        tool,
+                        {
+                            "origin_context_id": "origin",
+                            "personal": personal,
+                            "path": "/note",
+                            **args,
+                        },
+                    )
+                assert str(error.value) == refusal
+    store.assert_not_awaited()

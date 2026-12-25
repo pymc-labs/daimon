@@ -127,7 +127,7 @@ def import_history_command(
         exports.append(CarryOverExport.model_validate_json(path.read_bytes()))
 
     async def run() -> None:
-        async with build_runtime(load_settings()) as runtime:
+        async with build_runtime(load_settings(), role="migrate") as runtime:
             await check_agent(runtime, tenant_id=tenant, agent_name=agent)
             counts = await import_carry_overs(
                 runtime.sessionmaker, tenant_id=tenant, agent_name=agent, exports=exports

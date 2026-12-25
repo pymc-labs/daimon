@@ -285,3 +285,110 @@ async def test_a_renewal_waits_for_an_account_deletion_in_progress(
         await deleting.commit()
     failed, _ = await renewing
     assert not failed, "after the deletion lock is released the renewal goes on"
+
+
+async def test_tenant_capture_orders_operator_renewal(
+    app: Starlette,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.adapters.mcp.tools import operator_token_renew
+    from daimon.core import tenant_retirement
+    from daimon.core.stores import erasure_work, tenant_erasure, tenants
+    from daimon.testing.factories import make_erasure_receiver
+
+    tenant_id, old_jti, token = await _token(committing_sessionmaker, "token:renew", days_left=5)
+    account_id = (await _row(committing_sessionmaker, old_jti)).account_id
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm() as observer:
+        target = await tenants.get_tenant(observer, tenant_id)
+        assert target is not None
+    door = make_erasure_receiver(f"discord:{target.external_id}")
+
+    held_token = asyncio.Event()
+    release_renewal = asyncio.Event()
+    fence_attempt = asyncio.Event()
+    release_retirement = asyncio.Event()
+    tenant_probe = []
+    tenant_locks = []
+    renewal_pid = None
+    real_lock = operator_token_renew.lock_mcp_token
+    real_fence = tenant_erasure.lock_account
+    real_tenant_lock = tenant_erasure.lock_lifecycle_tenant
+    expected_account = account_id
+
+    async def hold_token(session, **kwargs):
+        nonlocal renewal_pid
+        locked = await real_lock(session, **kwargs)
+        renewal_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        held_token.set()
+        await release_renewal.wait()
+        available = await session.scalar(
+            text("SELECT id FROM tenants WHERE id = :id FOR KEY SHARE NOWAIT"),
+            {"id": tenant_id},
+        )
+        tenant_probe.append(available)
+        return locked
+
+    async def watch_fence(session, *, account_id):
+        if not fence_attempt.is_set():
+            assert await session.scalar(text("SELECT pg_backend_pid()")) != renewal_pid
+            assert account_id == expected_account, (
+                "retirement fences the account whose token is renewing"
+            )
+            assert tenant_locks == [], "the matched account fence precedes the tenant update lock"
+            fence_attempt.set()
+        await real_fence(session, account_id=account_id)
+        await release_retirement.wait()
+
+    async def watch_tenant_lock(session, **kwargs):
+        assert fence_attempt.is_set(), "the privacy fence must be attempted before tenant U"
+        tenant_locks.append(kwargs["tenant_id"])
+        return await real_tenant_lock(session, **kwargs)
+
+    monkeypatch.setattr(operator_token_renew, "lock_mcp_token", hold_token)
+    monkeypatch.setattr(tenant_erasure, "lock_account", watch_fence)
+    monkeypatch.setattr(tenant_erasure, "lock_lifecycle_tenant", watch_tenant_lock)
+    # Only a deadlock may end this early: a busy machine can need several seconds for the queries.
+    async with asyncio.timeout(60), asyncio.TaskGroup() as tasks:
+        renewing = tasks.create_task(_renew(app, token))
+        await held_token.wait()
+        retiring = tasks.create_task(
+            tenant_retirement.retire(sm, tenant_id=tenant_id, doors=(door,))
+        )
+        await fence_attempt.wait()
+        assert not retiring.done() and tenant_locks == [], (
+            "the retirement waits before acquiring its lifecycle lock"
+        )
+        release_renewal.set()
+        failed, successor = await renewing
+        assert not failed, "renewal finishes while retirement waits on its account fence"
+        assert tenant_probe == [tenant_id], "renewal can still acquire the tenant key share"
+        new_jti = uuid.UUID(successor["jti"])
+        async with sm() as observer:
+            assert await get_mcp_token(observer, jti=new_jti) is not None
+            audit = [
+                item
+                for item in await list_events(observer, tenant_id=tenant_id)
+                if item.tool_name == "mcp/renew_operator_token"
+            ]
+            assert len(audit) == 1 and audit[0].token_jti == old_jti
+        release_retirement.set()
+    assert retiring.result() is True
+    async with sm() as observer:
+        assert await get_mcp_token(observer, jti=new_jti) is None
+        work = await erasure_work.for_account(observer, account_id=account_id)
+        assert tuple(
+            (item.account_id, item.workspace, item.server, item.issuer, item.origin, item.op)
+            for item in work
+        ) == (
+            (
+                account_id,
+                f"discord:{target.external_id}",
+                "records",
+                "daimon",
+                "https://records.example:443",
+                "preview",
+            ),
+        )

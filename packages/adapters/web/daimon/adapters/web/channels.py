@@ -61,7 +61,7 @@ from daimon.core.channel_directory import (
 from daimon.core.channel_rules import READERS_LABELS, WRITERS_LABELS, ChannelRuleRefused
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.platform_names import ChannelStatus
-from daimon.core.stores.access_policy import AccessPolicyUnreadable
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, PolicyBusyError
 from daimon.core.stores.agent_tool_rules import list_channel_rule_history
 from daimon.core.stores.channel_budgets import get_channel_budget
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
@@ -137,6 +137,9 @@ class BudgetJson(BaseModel):
 class SpendJson(BaseModel):
     month_usd: float
     last_30_days_usd: float
+    month_estimated: bool = False
+    last_30_days_estimated: bool = False
+    """Whether the month's, or the 30 days', spend holds an estimate."""
 
 
 class PathNodeJson(BaseModel):
@@ -316,7 +319,10 @@ def channel_json(row: ChannelRow, *, figures: bool, name: str | None = None) -> 
         tags=list(row.tags),
         budget=_budget(row.budget) if figures else None,
         spend=SpendJson(
-            month_usd=_usd(row.spend.month_usd), last_30_days_usd=_usd(row.spend.recent_usd)
+            month_usd=_usd(row.spend.month_usd),
+            last_30_days_usd=_usd(row.spend.recent_usd),
+            month_estimated=row.spend.month_estimated,
+            last_30_days_estimated=row.spend.recent_estimated,
         )
         if figures
         else None,
@@ -817,6 +823,8 @@ def channel_refusals() -> Iterator[None]:
     except ChannelRuleRefused as exc:
         status = 403 if exc.reason in ("admin_required", "sealed_channel") else 422
         raise HTTPException(status, str(exc)) from exc
+    except PolicyBusyError as exc:
+        raise HTTPException(503, str(exc)) from exc
     except AccessPolicyUnreadable as exc:
         raise HTTPException(503, _UNREADABLE) from exc
     except DaimonError as exc:

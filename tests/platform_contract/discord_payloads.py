@@ -73,7 +73,7 @@ def stop_button_view() -> Any:
 def turn_card_working_with_stop() -> Any:
     text = _turn_text(
         "TOOL_RUNNING",
-        plan_lines=("☑️ Load the data", "⏳ Fit the model", "\u2007\u2007\u2007Write it up"),
+        plan_lines=("☑️ Load the data", "⏳ Fit the model", "☐ Write it up"),
         tool_lines=("+3 earlier", "☑️ Read a file", "⏳ Running a command"),
         text_preview="Preview text.",
         cost_str="$0.04",
@@ -112,7 +112,11 @@ def privacy_panel_v2() -> Any:
 
     def build() -> dict[str, Any]:
         view = PrivacyPanelView(
-            runtime=runtime, account_id=uuid.uuid4(), allowed_user_id=1, user_name="alice"
+            runtime=runtime,
+            tenant_id=uuid.UUID(int=101),
+            account_id=uuid.uuid4(),
+            allowed_user_id=1,
+            user_name="example",
         )
         return _layout_body(view)
 

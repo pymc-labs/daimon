@@ -8,22 +8,44 @@ preview branch is compared without the objects main's branch changes.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import secrets
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from alembic.script import ScriptDirectory
-from daimon.core._models import Base
+from daimon.core._models import Base, WriteProof
 from daimon.testing.db import DatabasePreflight, build_test_engine, require_owned_sessionmaker
-from sqlalchemy import Connection, Text, inspect, text
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.migrations import load_migration
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    Connection,
+    Text,
+    insert,
+    inspect,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from scripts.rechain_migrations import migration_hash_errors
+
+from .factories.write_proofs import proof_evidence, proof_values
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -179,9 +201,18 @@ MAIN_BRANCH_COLUMNS = {
 # Columns added after the continuation migration; heads below HEAD skip them.
 AFTER_MERGE_COLUMNS = {
     ("watches", "last_fired_at"),
+    ("long_job", "cost_estimated"),
     ("direct_message_conversations", "updated_at"),
     ("turn_origins", "helper_of"),
     ("turn_origins", "serves_helpers"),
+    ("turn_origins", "direct_mention_message_id"),
+    ("turn_origins", "lease_holder"),
+    ("turn_origins", "lease_fence"),
+    ("turn_origins", "door_release_revision"),
+    ("turn_origins", "direct_mention_user_id"),
+    ("turn_origins", "door_release_evidence"),
+    ("turn_origins", "private_answer_withheld"),
+    ("turn_origins", "hosted_receivers"),
     ("mcp_tokens", "client"),
     ("thread_model_settings", "provider"),
     ("thread_model_settings", "effort"),
@@ -199,6 +230,7 @@ AFTER_MERGE_COLUMNS = {
     ("compute_sessions", "wake_turns"),
     ("mcp_tokens", "renewal_root"),
     ("mcp_tokens", "eval_item_id"),
+    ("tenant_access_policies", "selfhosted_models"),
 }
 AFTER_MERGE_OBJECTS = {
     "ix_usage_observation_provider_observed_at",
@@ -368,7 +400,16 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         compared_tables = compared_tables - {"web_logins", "web_login_accounts"}
     else:
         # 0187 folds progress_plan_scopes (no longer modelled) into feature_values.
-        compared_tables = compared_tables | {"feature_values"}
+        compared_tables = compared_tables | {
+            "feature_values",
+            "discord_signed_evidence",
+            "erasure_work",
+            "door_offers",
+            "company_data_changes",
+            "company_data_switch",
+            "file_grants",
+            "file_grant_attempts",
+        }
     if expected not in (LONG_JOBS_HEAD, ADMINS_HEAD, *TOP):
         compared_tables = {name for name in compared_tables if not name.startswith("long_job")}
     if expected not in TOP:
@@ -555,6 +596,30 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             if c["name"] == "ck_routine_sandbox_history_via"
         ]
         assert all(f"'{name}'" in via["sqltext"] for name in ("mcp", "cli", "edit"))
+    if expected == HEAD:
+        [offer_kind] = [
+            c
+            for c in inspector.get_check_constraints("door_offers")
+            if c["name"] == "ck_door_offers_kind"
+        ]
+        assert all(f"'{name}'" in offer_kind["sqltext"] for name in ("file", "teams"))
+        # `compare_metadata` ignores checks: compare their names and the values they allow.
+        for table in (
+            "company_data_changes",
+            "company_data_switch",
+            "file_grants",
+            "file_grant_attempts",
+        ):
+            mapped = {
+                str(c.name): set(re.findall(r"'(\w+)'", str(c.sqltext)))
+                for c in Base.metadata.tables[table].constraints
+                if isinstance(c, CheckConstraint)
+            }
+            stored = {
+                str(c["name"]): set(re.findall(r"'(\w+)'", c["sqltext"]))
+                for c in inspector.get_check_constraints(table)
+            }
+            assert mapped == stored and mapped, table
     # The usage table retains legacy repair columns intentionally absent from
     # the ORM. Compare only the two columns introduced by this chain.
     usage_columns = {c["name"]: c for c in inspector.get_columns("usage_reconcile_progress")}
@@ -562,6 +627,49 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         assert isinstance(usage_columns[name]["type"], Text)
         assert usage_columns[name]["nullable"]
     connection.commit()
+
+
+def _assert_migration_hashes(scripts: Path) -> None:
+    errors = migration_hash_errors(scripts / "hashes.txt")
+    assert not errors, "\n".join(errors)
+
+
+def test_applied_migration_files_are_unchanged() -> None:
+    _assert_migration_hashes(SCRIPTS)
+
+
+@pytest.mark.parametrize(
+    ("name", "contents", "message"),
+    [
+        ("0001_base.py", b"# edited\n", r"Changed or missing: \['0001_base.py'\]"),
+        ("0001_base.py", None, r"Changed or missing: \['0001_base.py'\]"),
+        ("0002_new.py", b"# new\n", r"files without hashes: \['0002_new.py'\]"),
+        ("hashes.txt", b"0" * 64 + b"  0001_base.py\n", "duplicate migration 0001_base.py"),
+    ],
+    ids=["edited", "missing", "unpinned", "duplicate"],
+)
+def test_applied_migration_hashes_reject_drift(
+    tmp_path: Path, name: str, contents: bytes | None, message: str
+) -> None:
+    versions = tmp_path / "versions"
+    versions.mkdir()
+    base = versions / "0001_base.py"
+    base.write_bytes(b"# applied\n")
+    digest = hashlib.sha256(base.read_bytes()).hexdigest()
+    manifest = tmp_path / "hashes.txt"
+    manifest.write_text(f"{digest}  {base.name}\n", encoding="utf-8")
+    _assert_migration_hashes(tmp_path)
+
+    path = versions / name
+    if name == manifest.name and contents is not None:
+        manifest.write_bytes(contents + manifest.read_bytes())
+    elif contents is None:
+        path.unlink()
+    else:
+        path.write_bytes(contents)
+
+    with pytest.raises(AssertionError, match=message):
+        _assert_migration_hashes(tmp_path)
 
 
 def test_authoritative_chain() -> None:
@@ -778,6 +886,207 @@ async def test_main_deployment_upgrades_to_the_merged_head(
             _assert_head(sync)
 
         await connection.run_sync(exercise)
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "previous-head"])
+async def test_write_proofs_upgrade_and_repeat(
+    migration_database: AsyncEngine, populated: bool
+) -> None:
+    migration = load_migration("write_proofs")
+    async with migration_database.connect() as connection:
+
+        def exercise(sync: Connection) -> None:
+            config = _config(SCRIPTS, sync)
+            if populated:
+                command.upgrade(config, migration.down_revision)
+                tenant_id = sync.scalar(
+                    text(
+                        "INSERT INTO tenants (platform, external_id) VALUES ('discord', 'existing') "
+                        "RETURNING id"
+                    )
+                )
+                account_id = sync.scalar(
+                    text(
+                        "INSERT INTO accounts (tenant_id, role) VALUES (:tenant, 'admin') RETURNING id"
+                    ),
+                    {"tenant": tenant_id},
+                )
+                sync.commit()
+            command.upgrade(config, HEAD)
+            assert inspect(sync).has_table("write_proofs")
+            if not populated:
+                tenant_id = sync.scalar(
+                    text(
+                        "INSERT INTO tenants (platform, external_id) VALUES ('discord', 'existing') "
+                        "RETURNING id"
+                    )
+                )
+                account_id = sync.scalar(
+                    text(
+                        "INSERT INTO accounts (tenant_id, role) VALUES (:tenant, 'admin') RETURNING id"
+                    ),
+                    {"tenant": tenant_id},
+                )
+            proof = proof_values(tenant_id, account_id, uuid4())
+            sync.execute(insert(WriteProof.__table__).values(proof))
+            sync.commit()
+
+            command.upgrade(config, HEAD)
+            assert (
+                sync.scalar(text("SELECT role FROM accounts WHERE id = :id"), {"id": account_id})
+                == "admin"
+            )
+            assert (
+                sync.scalar(
+                    text("SELECT external_id FROM tenants WHERE id = :id"), {"id": tenant_id}
+                )
+                == "existing"
+            )
+            assert sync.execute(select(WriteProof.__table__)).mappings().one() == proof
+
+        await connection.run_sync(exercise)
+
+
+def _proof_catalog(sync: Connection, schema: str) -> tuple[object, ...]:
+    inspector = inspect(sync)
+    return (
+        [
+            (c["name"], str(c["type"]), c["nullable"])
+            for c in inspector.get_columns("write_proofs", schema=schema)
+        ],
+        inspector.get_check_constraints("write_proofs", schema=schema),
+        inspector.get_pk_constraint("write_proofs", schema=schema),
+        inspector.get_unique_constraints("write_proofs", schema=schema),
+        inspector.get_foreign_keys("write_proofs", schema=schema),
+        inspector.get_indexes("write_proofs", schema=schema),
+        sync.execute(
+            text(
+                "SELECT pg_get_triggerdef(oid), pg_get_functiondef(tgfoid) FROM pg_trigger "
+                "WHERE tgrelid = to_regclass(format('%I.write_proofs', CAST(:schema AS text))) "
+                "AND NOT tgisinternal ORDER BY tgname"
+            ),
+            {"schema": schema},
+        ).all(),
+    )
+
+
+@pytest.mark.fresh_schema
+async def test_write_proof_migration_constraints_and_model_parity(db_session: AsyncSession) -> None:
+    migration = load_migration("write_proofs")
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    principal_id = uuid4()
+    current = proof_values(tenant.id, account.id, principal_id)
+    created = datetime(2026, 1, 15, tzinfo=UTC)
+    answer, claim, uncertain = (created + timedelta(seconds=n) for n in (1, 2, 3))
+    claimed = current | {
+        "id": uuid4(),
+        "run_id": uuid4(),
+        "status": "claimed",
+        "answered_at": answer,
+        "claimed_at": claim,
+        "card": {"posted": True, "message_ids": ["one", "two"]},
+    }
+    unconfirmed = claimed | {
+        "status": "unconfirmed",
+        "finished_at": uncertain,
+        "unconfirmed_at": uncertain,
+        "receipt": {"reason": "abandoned"},
+    }
+    table = WriteProof.__table__
+
+    def exercise(sync: Connection) -> None:
+        schema = sync.scalar(text("SELECT current_schema()"))
+        orm = _proof_catalog(sync, schema)
+        assert [
+            c["name"] for c in inspect(sync).get_columns("write_proofs", schema=schema)
+        ] == list(current)
+
+        with Operations.context(MigrationContext.configure(sync)):
+            migration.downgrade()
+            assert not inspect(sync).has_table("write_proofs", schema=schema)
+            migration.upgrade()
+
+        def refuses(values: dict[str, object], constraint: str) -> None:
+            with pytest.raises(IntegrityError) as error, sync.begin_nested():
+                sync.execute(insert(table).values(values))
+            assert error.value.orig.__cause__.constraint_name == constraint
+
+        sync.execute(insert(table).values(current))
+        refuses(current | {"id": uuid4()}, "uq_write_proofs_decision")
+        nested_source = proof_evidence(principal_id)
+        nested_source["source"]["message_id"] = ["message"]
+        for changes, constraint in (
+            ({"status": "unknown"}, "states"),
+            ({"answered_at": answer}, "states"),
+            ({"status": "approved", "answered_at": answer}, "states"),
+            ({"created_at": current["expires_at"]}, "chronology"),
+            ({"receipt": {"text": "Premature"}}, "receipt"),
+            ({"card": {"posted": True, "message_ids": []}}, "card"),
+            ({"card": {"posted": False, "message_ids": [["one"]]}}, "card"),
+            ({"evidence": proof_evidence(principal_id) | {"unknown": {}}}, "evidence"),
+            ({"evidence": proof_evidence(principal_id) | {"source": {}}}, "evidence"),
+            ({"evidence": nested_source}, "evidence"),
+        ):
+            refuses(
+                current | {"id": uuid4(), "run_id": uuid4()} | changes,
+                f"ck_write_proofs_{constraint}",
+            )
+        for group, field, invalid in (
+            ("attachment", "upstream_url", "https://user:example@receiver.example/tools"),
+            ("attachment", "relay_url", "https://receiver.example/tools?key=example"),
+            ("execution", "attempt_digest", "A" * 42 + "B"),
+            ("source", "principal_id", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"),
+            ("execution", "recovery_deadline", "2026-02-30T00:00:00Z"),
+        ):
+            evidence = proof_evidence(principal_id)
+            evidence[group][field] = invalid
+            refuses(
+                current | {"id": uuid4(), "run_id": uuid4(), "evidence": evidence},
+                "ck_write_proofs_evidence",
+            )
+        approved_at_expiry = current | {
+            "id": uuid4(),
+            "run_id": uuid4(),
+            "status": "approved",
+            "answered_at": current["expires_at"],
+            "card": {"posted": True, "message_ids": ["one"]},
+        }
+        refuses(approved_at_expiry, "ck_write_proofs_chronology")
+        refuses(claimed | {"claimed_at": created}, "ck_write_proofs_chronology")
+        refuses(claimed | {"claimed_at": current["expires_at"]}, "ck_write_proofs_chronology")
+        refuses(unconfirmed | {"finished_at": None}, "ck_write_proofs_states")
+        refuses(
+            unconfirmed | {"finished_at": uncertain + timedelta(seconds=1)},
+            "ck_write_proofs_chronology",
+        )
+        for receipt in (None, JSON.NULL, {"reason": None}, {"text": "x" * 1_048_576}):
+            refuses(unconfirmed | {"receipt": receipt}, "ck_write_proofs_receipt")
+
+        later = uncertain + timedelta(seconds=1)
+        for status, receipt in (("done", {"text": "Done"}), ("failed", {"reason": "upstream"})):
+            proof_id = uuid4()
+            sync.execute(insert(table).values(unconfirmed | {"id": proof_id, "run_id": uuid4()}))
+            target = update(table).where(table.c.id == proof_id)
+            sync.execute(target.values(status=status, finished_at=later, receipt=receipt))
+            for changed in (None, later):
+                with pytest.raises(IntegrityError) as error, sync.begin_nested():
+                    sync.execute(target.values(unconfirmed_at=changed))
+                assert error.value.orig.__cause__.constraint_name == "ck_write_proofs_uncertainty"
+            row = sync.execute(select(table).where(table.c.id == proof_id)).mappings().one()
+            assert (row["status"], row["finished_at"], row["unconfirmed_at"]) == (
+                status,
+                later,
+                uncertain,
+            ), "a later result preserves the first uncertainty timestamp"
+        assert _proof_catalog(sync, schema) == orm
+
+        # A table can be restored while its trigger function remains in the schema.
+        sync.execute(text("DROP TABLE write_proofs"))
+        table.create(sync)
+        assert _proof_catalog(sync, schema) == orm
+
+    await db_session.run_sync(lambda session: exercise(session.connection()))
 
 
 RECRUITMENT_TABLES = {

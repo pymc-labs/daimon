@@ -134,6 +134,10 @@ async def fetch_discord_user(http: httpx.AsyncClient, *, access_token: str) -> D
     )
 
 
+def _name_text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 async def _fetch_discord_guilds(
     http: httpx.AsyncClient, *, headers: dict[str, str]
 ) -> list[tuple[str, str]]:
@@ -144,7 +148,7 @@ async def _fetch_discord_guilds(
         response = await http.get(f"{DISCORD_API}/users/@me/guilds", headers=headers, params=params)
         response.raise_for_status()
         page: list[dict[str, Any]] = response.json()
-        guilds.extend((str(g["id"]), str(g["name"])) for g in page)
+        guilds.extend((str(g["id"]), _name_text(g.get("name")) or "") for g in page)
         if len(page) < DISCORD_GUILDS_PAGE:
             return guilds
         params = {"limit": DISCORD_GUILDS_PAGE, "after": str(page[-1]["id"])}
@@ -239,7 +243,7 @@ async def exchange_slack_user_code(
         access_token=str(authed_user["access_token"]),
         scope=str(authed_user.get("scope", "")),
         team_id=str(team["id"]) if team.get("id") is not None else None,
-        team_name=str(team["name"]) if team.get("name") is not None else None,
+        team_name=_name_text(team.get("name")),
         user_id=str(user_id) if user_id is not None else None,
         expires_in=int(expires_in) if expires_in is not None else None,
         refresh_token=cast(str | None, authed_user.get("refresh_token")) or None,

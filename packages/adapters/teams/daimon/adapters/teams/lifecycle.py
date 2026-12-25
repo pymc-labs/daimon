@@ -539,9 +539,10 @@ class TeamsTurnLifecycle(OutputGate):
         """
         if not await self._footer_shown():
             return None
-        t = state.usage_totals
+        t, estimated = state.usage_totals, False
         if self._provider_draft is not None or isinstance(t, ProviderUsageTotals):
             cost = LATE_TURN_COSTS.turn_debit(t, markup=self._markup, show=self._show_late_debit)
+            estimated = LATE_TURN_COSTS.estimated(t)
         else:
             cost = (
                 cost_of_totals(
@@ -559,7 +560,7 @@ class TeamsTurnLifecycle(OutputGate):
         return format_summary(
             agent_name=None if named_above else self._agent_name,
             elapsed_seconds=self._summary_at[1],
-            cost=format_cost(cost),
+            cost=format_cost(cost, estimated=estimated),
             left=await self._balance(),
         )
 
@@ -575,7 +576,7 @@ class TeamsTurnLifecycle(OutputGate):
             )
         )
 
-    async def _show_late_debit(self, debit: float) -> bool:
+    async def _show_late_debit(self, debit: float, *, estimated: bool = False) -> bool:
         """Edit a debit priced after the turn ended into each summary line the turn posted."""
         if self._summary_at is None or not await self._footer_shown():
             return False
@@ -583,7 +584,7 @@ class TeamsTurnLifecycle(OutputGate):
         summary = format_summary(
             agent_name=None if named_above else self._agent_name,
             elapsed_seconds=elapsed,
-            cost=format_cost(debit),
+            cost=format_cost(debit, estimated=estimated),
             left=await self._balance(),
         )
         applied = False
@@ -625,7 +626,7 @@ class TeamsTurnLifecycle(OutputGate):
     def _answer_text(self, state: TurnState) -> str:
         sealed = extract_sealed_responses(state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS)
         parts = [text for _, text in sealed]
-        if final := extract_final_response(state.content):
+        if final := extract_final_response(state.content, display=True):
             parts.append(final)
         return "\n\n".join(parts)
 

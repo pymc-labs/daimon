@@ -89,20 +89,35 @@ async def test_a_finish_queues_its_post_and_the_shared_poller_settles_it(
         {"kind": "channel", "channel_id": "C0HOME", "thread_id": None, "home": True},
         "Count: 3",
     ), "the Finish queues its rendered message for the home channel"
+    await world.run(inputs={"n": 4})
+    _, second = await _rows(world)
     posted: list[DeliveryRow] = []
+    now = NOW
+
+    def clock():
+        return now
 
     async def routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
 
     async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        nonlocal now
+        assert row.lease_owner is not None
+        async with world.sm() as session:
+            if not await workflow_deliveries.still_claimed(
+                session, row.id, owner=row.lease_owner, now=clock()
+            ):
+                return DeliveryOutcome(status="skipped", note="interrupted")
         posted.append(row)
+        if len(posted) == 1:
+            now += timedelta(minutes=3)
         return DeliveryOutcome(status="delivered")
 
     poster = JobPoster(routine, workflow)
-    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW) == 1
-    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW) == 0, "at most once"
-    [settled] = await _rows(world)
-    assert ([p.id for p in posted], settled.status) == ([row.id], "sent")
+    assert await poll_once(world.sm, platform="slack", post=poster, now=NOW, clock=clock) == 2
+    assert [p.id for p in posted] == [row.id, second.id]
+    assert await poll_once(world.sm, platform="slack", post=poster, now=clock(), clock=clock) == 0
+    assert [settled.status for settled in await _rows(world)] == ["sent", "sent"]
     types = await world.verified(run.id)
     assert "delivery.queued" in types and types[-1] == "delivery.sent", types
     assert await poll_once(world.sm, platform="slack", post=JobPoster(routine), now=NOW) == 0, (
@@ -539,8 +554,8 @@ async def test_a_post_speaking_as_whoever_starts_the_run_only_warns_about_the_sp
 
 
 async def test_discord_publisher_membership_is_left_to_the_run(db_session: AsyncSession) -> None:
-    """Deliberate gap (L13): on Discord, whether the publisher may post (`invoker_not_allowed`)
-    needs their live membership, which only the surface reads; the run checks it per post."""
+    """Deliberate gap (L13): on Discord, whether the publisher may post needs their live
+    membership, which only the surface reads; the run checks it per post."""
     world = await make_world(db_session, _digest("home"), "t", platform="discord", home="111")
     await _linked(db_session, world, "discord")
     await platform_names.upsert_channel_names(
@@ -554,7 +569,7 @@ async def test_discord_publisher_membership_is_left_to_the_run(db_session: Async
         lease_expires_at=None, note=None, created_at=NOW, sent_at=None,
     )  # fmt: skip
     assert await clear_post(world.sm, row, platform="discord", dm_policies={}) == (
-        "invoker_not_allowed"
+        "creator_access_unavailable"
     ), "a post checks membership it has not read"
     assert await _problems(world, db_session) == DestinationProblems([], []), "publish leaves it"
 

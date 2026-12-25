@@ -19,21 +19,20 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Literal, cast
+from typing import Any, cast
 
-from daimon.adapters.discord.audience_rest import (
-    GuildSnapshot,
+from daimon.core.discord_rest import (
     ReadFailed,
     channel_from_payload,
     id_from_payload,
     member_id_from_payload,
+    raw_channel,
     role_from_payload,
     timeout_from_payload,
 )
-from daimon.core.audience_facts import AudienceChannel
 from daimon.core.features.snapshot import FeaturePlace, feature_in_or_none
 from daimon.core.stores import discord_raw_facts as raw_store
-from daimon.core.stores.discord_raw_facts import Channel, Member, Overwrite, RawFacts
+from daimon.core.stores.discord_raw_facts import Member
 from sqlalchemy.ext.asyncio import AsyncSession
 
 RawChange = Callable[[AsyncSession, uuid.UUID], Awaitable[object]]
@@ -46,20 +45,6 @@ async def raw_facts_wanted(session: AsyncSession, tenant_id: uuid.UUID, platform
     place = FeaturePlace(tenant_id, platform)
     found = await feature_in_or_none(session, None, place, "spaces")
     return found is not None and found.value in ("shadow", "on")
-
-
-def raw_facts_of(snapshot: GuildSnapshot) -> RawFacts:
-    """The whole set one read states."""
-    return RawFacts(
-        guild_id=snapshot.guild_id,
-        owner_id=snapshot.owner_id,
-        roles=dict(snapshot.role_permissions),
-        channels=tuple(_channel(c) for c in snapshot.channels),
-        members=tuple(
-            Member(m.user_id, tuple(sorted(m.role_ids)), m.is_bot, snapshot.timeouts.get(m.user_id))
-            for m in snapshot.members
-        ),
-    )
 
 
 def raw_change(event: str, data: Mapping[str, Any]) -> RawChange | None:
@@ -78,7 +63,7 @@ def raw_change(event: str, data: Mapping[str, Any]) -> RawChange | None:
         gone = (id_from_payload(data.get("role_id"), "role_id"),)
         return lambda s, t: raw_store.drop_roles(s, tenant_id=t, role_ids=gone)
     if event in ("CHANNEL_CREATE", "CHANNEL_UPDATE"):
-        channels = (_channel(channel_from_payload(data)),)
+        channels = (raw_channel(channel_from_payload(data)),)
         return lambda s, t: raw_store.put_channels(s, tenant_id=t, channels=channels)
     if event == "CHANNEL_DELETE":
         deleted = (id_from_payload(data.get("id"), "channel_id"),)
@@ -96,17 +81,3 @@ def _member(data: Mapping[str, Any]) -> Member:
         raise ReadFailed("member_bot")
     role_ids = (id_from_payload(r, "member_role") for r in cast("list[object]", roles))
     return Member(user_id, tuple(sorted(role_ids)), bot, timeout_from_payload(data))
-
-
-def _channel(channel: AudienceChannel) -> Channel:
-    return Channel(
-        channel.id,
-        channel.type,
-        channel.parent_id,
-        channel.name,
-        tuple(Overwrite(_target(o.type), o.id, o.allow, o.deny) for o in channel.overwrites),
-    )
-
-
-def _target(kind: int) -> Literal[0, 1]:
-    return 1 if kind == raw_store.MEMBER else 0

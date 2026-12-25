@@ -473,7 +473,7 @@ def import_policies_command(
     console = Console(highlight=False)
 
     async def run() -> None:
-        async with build_runtime(load_settings()) as rt:
+        async with build_runtime(load_settings(), role="migrate") as rt:
             await dm_import_policies(rt=rt, console=console, dry_run=dry_run, as_json=as_json)
 
     run_cli(run(), console=console)

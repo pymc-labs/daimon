@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
@@ -14,12 +16,20 @@ from daimon.adapters.cli.output import emit_rows
 from daimon.core.config import load_settings
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.context_prompt import DEFAULT_FRAGMENTS
-from daimon.core.db import build_engine, build_session_factory
+from daimon.core.db import build_engine, build_session_factory, read_only_snapshot
 from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.stores.accounting_outbox import list_pending_usage
+from daimon.core.stores.company_data_calls import (
+    TOOL_USAGE_MAX_DAYS,
+    TOOL_USAGE_MAX_TOOLS,
+    ToolUsage,
+    tool_usage,
+)
 from daimon.core.stores.turn_usage import WORKFLOW, list_turn_usage, usage_by_channel
 from daimon.core.usage_sweep import settle_backlog
 from rich.console import Console
+from rich.table import Column, Table
+from rich.text import Text
 
 usage_app = typer.Typer(help="Content-free usage telemetry and pending billing observations.")
 
@@ -48,6 +58,8 @@ def usage_turns_command(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         try:
             sm = build_session_factory(engine)
@@ -73,6 +85,8 @@ def usage_turns_command(
                             "cost_usd",
                             "known_cost_usd",
                             "unpriced_calls",
+                            "estimated_calls",
+                            "capped_calls",
                         ),
                         as_json=as_json,
                     )
@@ -100,6 +114,8 @@ def usage_turns_command(
                             "cache_read_input_tokens",
                             "cache_creation_input_tokens",
                             "cost_usd",
+                            "estimated_calls",
+                            "capped_calls",
                             "billing_posture",
                         ),
                         as_json=as_json,
@@ -108,6 +124,80 @@ def usage_turns_command(
             await engine.dispose()
 
     asyncio.run(query())
+
+
+@usage_app.command("tools")
+def usage_tools_command(
+    tenant_id: UUID,
+    days: Annotated[int, typer.Option(min=1, max=TOOL_USAGE_MAX_DAYS)] = 30,
+    limit: Annotated[int, typer.Option(min=1, max=TOOL_USAGE_MAX_TOOLS)] = 50,
+    as_json: Annotated[bool, JSON_OPTION] = False,
+) -> None:
+    """Report one tenant's data tool calls.
+
+    Confirmed changes from a coding tool may take a few minutes to appear.
+    """
+    settings = load_settings()
+
+    async def query() -> ToolUsage:
+        engine = build_engine(
+            str(settings.database.url),
+            pool_size=settings.database.pool_size,
+            max_overflow=settings.database.max_overflow,
+            pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
+        )
+        try:
+            sm = build_session_factory(engine)
+            async with read_only_snapshot(sm) as session:
+                return await tool_usage(session, tenant_id=tenant_id, days=days, limit=limit)
+        finally:
+            await engine.dispose()
+
+    report = asyncio.run(query())
+    console = Console(highlight=False)
+    if as_json:
+        console.print(json.dumps(asdict(report)), soft_wrap=True, markup=False)
+        return
+
+    columns = (
+        "Tool",
+        "Calls",
+        "People",
+        "Former member calls",
+        "Places",
+        "Entries",
+        "Outcomes",
+        "p50 ms",
+        "p95 ms",
+        "Server p50 ms",
+        "Server p95 ms",
+    )
+    table = Table(*(Column(name, overflow="fold") for name in columns), padding=0)
+    for line in report.tools:
+        table.add_row(
+            Text(line.tool),
+            str(line.calls),
+            str(line.people),
+            str(line.former_member_calls),
+            Text("\n".join(f"{place}: {count}" for place, count in line.by_place.items())),
+            Text("\n".join(f"{entry}: {count}" for entry, count in line.by_entry.items())),
+            Text(
+                "\n".join(
+                    f"{outcome} ({reason}): {count}" if reason else f"{outcome}: {count}"
+                    for outcome, reason, count in line.outcomes
+                )
+            ),
+            *(
+                f"{ms:g}" if ms is not None else ""
+                for ms in (line.p50_ms, line.p95_ms, line.server_p50_ms, line.server_p95_ms)
+            ),
+        )
+    console.print(table)
+    if report.total_tools > len(report.tools):
+        console.print(f"Showing {len(report.tools)} of {report.total_tools} tools.")
+    console.print(report.note)
 
 
 @usage_app.command("settle-backlog")
@@ -143,6 +233,8 @@ def usage_settle_backlog_command(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="migrate",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         try:
             async with (
@@ -206,6 +298,8 @@ def usage_pending_command(
             pool_size=settings.database.pool_size,
             max_overflow=settings.database.max_overflow,
             pool_timeout=settings.database.pool_timeout,
+            role="app",
+            apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         try:
             async with build_session_factory(engine)() as session:

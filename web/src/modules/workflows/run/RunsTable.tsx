@@ -59,7 +59,7 @@ export function RunsTable({ runs, showWorkflow }: { runs: RunSummary[]; showWork
               <TableCell className="whitespace-nowrap max-sm:hidden"><Ago iso={r.started_at} /></TableCell>
               <TableCell className="tabular max-sm:hidden">{took == null ? <span className="text-faint">–</span> : duration(took)}</TableCell>
               <TableCell className="tabular text-muted-foreground max-xl:hidden">v{r.version}</TableCell>
-              <TableCell className="pr-4 text-right lg:pr-6"><Money usd={r.cost_usd} /></TableCell>
+              <TableCell className="pr-4 text-right lg:pr-6"><Money usd={r.cost_usd} estimated={r.cost_estimated} /></TableCell>
             </TableRow>
           )
         })}

@@ -24,9 +24,8 @@ from daimon.core.channel_backend import (
     BackendActor,
     make_backend_service,
 )
-from daimon.core.provider_keys import deployment_keyed_providers
 from daimon.core.stores import web_workspace_settings as workspace_settings
-from daimon.core.stores.access_policy import PolicyBusyError
+from daimon.core.stores.access_policy import PolicyBusyError, tenant_default_backends
 from daimon.core.web_admin import WebAdminError
 from fastapi import APIRouter, HTTPException
 from mux.contracts.ids import Provider
@@ -53,6 +52,8 @@ class SettingsChange(BaseModel):
     default_agent: str | None = None
     invokers: InvokersChange | None = None
     providers: list[Provider] | Literal["default"] | None = None
+    # Model ids the self-hosted harness offers here; "all" offers every one.
+    selfhosted_models: list[str] | Literal["all"] | None = None
 
 
 def settings_router(runtime: WebRuntime) -> APIRouter:
@@ -60,7 +61,10 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
 
     def backends() -> AgentBackendService:
         return make_backend_service(
-            runtime.sessionmaker, runtime.settings.turn, capture_source=NO_CAPTURE
+            runtime.sessionmaker,
+            runtime.settings.turn,
+            capture_source=NO_CAPTURE,
+            deployment=runtime.settings,
         )
 
     async def providers_json(tenant_id: uuid.UUID) -> dict[str, Any] | None:
@@ -68,11 +72,25 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
         if not service.enabled:
             return None
         policy = await service.tenant_policy(tenant_id)
-        keyed = {*deployment_keyed_providers(), *policy.enabled_backends}
+        async with runtime.sessionmaker() as db:
+            # The deployment default: the keyed providers, and self-hosted once set up.
+            keyed = {*await tenant_default_backends(db, tenant_id), *policy.enabled_backends}
+        catalog = await service.selfhosted_catalog(tenant_id)
         return {
             "offered": [{"id": p, "label": label} for p, label in _PROVIDERS if p in keyed],
             "allowed": list(policy.enabled_backends),
             "followed": not policy.explicit,
+            "selfhosted": None
+            if not catalog
+            else {
+                "models": [
+                    {"id": m.model_id, "label": m.name, "group": m.provider} for m in catalog
+                ],
+                # The admin's own list: ids and `*` patterns, edited as they are.
+                "allowed": None
+                if policy.selfhosted_models is None
+                else list(policy.selfhosted_models),
+            },
         }
 
     async def settings_json(caller: WebCaller) -> dict[str, Any]:
@@ -123,28 +141,46 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
             )
         except WebAdminError as error:
             raise refused(error) from error
-        if body.providers is not None:
-            await set_providers(caller, subject, body.providers)
+        if body.providers is not None or body.selfhosted_models is not None:
+            await set_offer(caller, subject, body.providers, body.selfhosted_models)
         return await settings_json(caller)
 
-    async def set_providers(
-        caller: WebCaller, subject: Subject, wanted: list[Provider] | Literal["default"]
+    async def set_offer(
+        caller: WebCaller,
+        subject: Subject,
+        providers: list[Provider] | Literal["default"] | None,
+        models: list[str] | Literal["all"] | None,
     ) -> None:
-        """The provider list, through the service that audits it as a security event.
+        """The provider and self-hosted model lists, in one write through the service that
+        audits them as security events, so a refusal keeps both as they were.
 
-        The service runs its own transaction, so the web audit row follows it.
+        The service runs its own transaction, so the web audit rows follow it.
         """
         tenant_id, account_id = caller.person.tenant_id, caller.person.account_id
         service = backends()
         if not service.enabled:
             raise HTTPException(status_code=422, detail=configuration_refusal("feature_disabled"))
         current = await service.tenant_policy(tenant_id)
-        listed = None if wanted == "default" else tuple(dict.fromkeys(wanted))
-        if listed == (current.enabled_backends if current.explicit else None):
+        listed = tuple(dict.fromkeys(providers)) if isinstance(providers, list) else None
+        change_providers = providers is not None and listed != (
+            current.enabled_backends if current.explicit else None
+        )
+        patterns = tuple(models) if isinstance(models, list) else None
+        change_models = models is not None and patterns != current.selfhosted_models
+        if not (change_providers or change_models):
             return
         actor = BackendActor(tenant_id=tenant_id, account_id=account_id, subject=subject)
         try:
-            await service.set_tenant_allowlist(tenant_id, listed, current.revision, actor)
+            if change_providers:
+                await service.set_tenant_allowlist(
+                    tenant_id,
+                    listed,
+                    current.revision,
+                    actor,
+                    selfhosted_models=patterns if change_models else ...,
+                )
+            else:
+                await service.set_selfhosted_models(tenant_id, patterns, current.revision, actor)
         except PolicyBusyError as exc:
             raise HTTPException(status_code=409, detail=_BUSY) from exc
         except AgentBackendRefused as exc:
@@ -153,20 +189,27 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(
                 status_code=422, detail="Anthropic stays on. Nothing changed."
             ) from exc
-        detail = (
-            "Use the default providers"
-            if listed is None
-            else ", ".join(_PROVIDER_LABEL[p] for p in listed)
-        )
-        async with runtime.sessionmaker.begin() as db:
-            await audit(
-                db,
-                tenant_id=tenant_id,
-                actor_account_id=account_id,
-                action="Changed setting",
-                target="Providers",
-                detail=detail,
-                at=runtime.now(),
+        changes: list[tuple[str, str]] = []
+        if change_providers:
+            named = (
+                "Use the default providers"
+                if listed is None
+                else ", ".join(_PROVIDER_LABEL[p] for p in listed)
             )
+            changes.append(("Providers", named))
+        if change_models:
+            count = "All models" if patterns is None else f"{len(patterns)} models"
+            changes.append(("Self-hosted models", count))
+        async with runtime.sessionmaker.begin() as db:
+            for target, detail in changes:
+                await audit(
+                    db,
+                    tenant_id=tenant_id,
+                    actor_account_id=account_id,
+                    action="Changed setting",
+                    target=target,
+                    detail=detail,
+                    at=runtime.now(),
+                )
 
     return router

@@ -31,6 +31,7 @@ from daimon.adapters.teams.add_skill import (
 from daimon.adapters.teams.billing_panel import TeamChannels, named_channels
 from daimon.adapters.teams.card_actions import (
     FAILED,
+    PANEL_ERRORS,
     SENDING_PANEL_ERRORS,
     Actor,
     card_actor,
@@ -47,6 +48,7 @@ from daimon.adapters.teams.card_actions import (
 )
 from daimon.adapters.teams.commands import CommandContext
 from daimon.adapters.teams.identity import DENIED
+from daimon.adapters.teams.model_search import AGENT_DATASET, SEARCH_LIMIT, results
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.adapters.teams.setup_conversation import (
     end_setup_conversation,
@@ -106,12 +108,15 @@ from daimon.core.roster import Roster, RosterAgent, load_roster, paginate
 from daimon.core.rule_views import load_rule_viewer
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_markdown
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
+from daimon.core.stores.domain import is_personal_read_row
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.stores.platform_names import get_channel_names
 from daimon.core.stores.teams_installations import list_teams_installations
 from microsoft_teams.api import (
     AdaptiveCardInvokeActivity,
     AdaptiveCardInvokeResponse,
+    SearchInvokeActivity,
+    SearchInvokeResponse,
     TaskFetchInvokeActivity,
     TaskModuleInvokeResponse,
     TaskSubmitInvokeActivity,
@@ -622,16 +627,7 @@ class SetupPanel:
         )
         model_picker: ModelPicker | None = None
         if actor.admin_for(DelegatedAction.AGENT_SETTINGS) or owned:
-            model_picker = await read_picker(
-                channel_backend.make_backend_service(
-                    self._runtime.sessionmaker,
-                    self._runtime.settings.turn,
-                    capture_source=channel_backend.NO_CAPTURE,
-                ),
-                self._edit_deps(),
-                tenant_id=actor.tenant_id,
-                agent_name=name,
-            )
+            model_picker = await self._model_picker(actor, name)
         return cards.details_card(
             details,
             here=actor.conversation_id,
@@ -644,6 +640,54 @@ class SetupPanel:
             model_picker=model_picker,
             channel_names=channel_names,
         )
+
+    async def _model_picker(self, actor: Actor, name: str) -> ModelPicker | None:
+        return await read_picker(
+            channel_backend.make_backend_service(
+                self._runtime.sessionmaker,
+                self._runtime.settings.turn,
+                capture_source=channel_backend.NO_CAPTURE,
+                deployment=self._runtime.settings,
+            ),
+            client=self._runtime.anthropic,
+            session_factory=self._runtime.sessionmaker,
+            tenant_id=actor.tenant_id,
+            agent_name=name,
+        )
+
+    async def on_search(self, ctx: ActivityContext[SearchInvokeActivity]) -> SearchInvokeResponse:
+        """The agent's models matching what was typed on its details card; none unless the
+        asker is verified and is an admin or the agent's owner, as for the card itself."""
+        actor = await card_actor(self._runtime, ctx.activity)
+        if actor is None:
+            return results(())
+        name = (ctx.activity.value.dataset or "").removeprefix(AGENT_DATASET)
+        try:
+            target = await self._skill_target(actor, name)
+            if target is None:
+                return results(())
+            if not actor.admin_for(DelegatedAction.AGENT_SETTINGS):
+                async with self._runtime.sessionmaker() as session:
+                    if not await owns_agent(
+                        session,
+                        tenant_id=actor.tenant_id,
+                        ma_agent_id=target.ma_agent_id,
+                        platform="teams",
+                        platform_user_id=actor.user_id,
+                    ):
+                        return results(())
+            picker = await self._model_picker(actor, name)
+            if picker is None:
+                return results(())
+        except PANEL_ERRORS as exc:
+            log.warning(
+                "teams.agent_setup.search_failed",
+                causes=backend_refusal_causes(exc),
+                exc_info=exc,
+            )
+            return results(())
+        found = picker.limited(SEARCH_LIMIT, ctx.activity.value.query_text)
+        return results((cards.model_title(c), c.value) for c in found)
 
     def _edit_deps(self) -> AgentEditDeps:
         return panel_edit_deps(
@@ -707,6 +751,7 @@ class SetupPanel:
             capture_source=backend_capture.for_agent(
                 self._runtime.turn_deps, account_id=account_id, subject=subject
             ),
+            deployment=self._runtime.settings,
         )
         edit = self._edit_deps()
         who = panel_actor(tenant_id=actor.tenant_id, account_id=account_id, subject=subject)
@@ -1003,9 +1048,10 @@ class SetupPanel:
         account_id = await get_or_create_account(self._runtime, actor)
         async with self._runtime.sessionmaker.begin() as session:
             row = await get_mcp_token(session, jti=jti)
-            mine = row is not None and (row.tenant_id, row.account_id) == (
-                actor.tenant_id,
-                account_id,
+            mine = (
+                row is not None
+                and not is_personal_read_row(row)
+                and (row.tenant_id, row.account_id) == (actor.tenant_id, account_id)
             )
             revoked = (
                 await revoke_mcp_token(session, jti=jti, now=datetime.now(UTC)) if mine else None

@@ -4,11 +4,12 @@
 load preview → views.update(main view). Read-only; never creates a principal.
 
 `handle_privacy_block_action` — routes:
-  - action_id "privacy_delete_open" → resolve account + preview → views.open(delete modal)
-  - action_id "privacy_export"      → chat.postEphemeral with held-data summary
+  - action_id "privacy_delete_open" → push loading view → read → update pushed view
+  - action_id "privacy_export" → push the held-data summary
+  - action_id "privacy_slack_disconnect" → remove the token and update the panel
 
-I/O shell: catches DaimonError | anthropic.APIError | SlackApiError | SQLAlchemyError
-at the boundary (S3). Slow work runs after the Socket Mode ack (S1).
+The socket acknowledgement precedes these handlers. An authenticated Delete
+click spends its modal trigger before reading the deletion preview.
 
 Discord analogs:
   /privacy handler  → PrivacyPanelView.__init__ + _on_delete (privacy_panel/panel.py)
@@ -26,10 +27,12 @@ import aiohttp
 import anthropic
 import structlog
 from cryptography.fernet import InvalidToken
+from daimon.adapters.slack.click_replies import CLICK_REPLY_ERRORS, update_modal
 from daimon.adapters.slack.errors import generate_request_id, surface_command_error
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.privacy_panel.read import load_purge_preview, resolve_privacy_account
 from daimon.adapters.slack.privacy_panel.views import (
+    build_delete_failed_view,
     build_delete_modal,
     build_delete_paused_view,
     build_disconnect_result_view,
@@ -39,12 +42,21 @@ from daimon.adapters.slack.privacy_panel.views import (
 )
 from daimon.adapters.slack.runtime import SlackRuntime, resolve_bot_display_name
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.monitoring import monitors_any
 from daimon.core.observability import capture_exception_with_scope
-from daimon.core.privacy import account_other_providers, legal_links, summary_line
+from daimon.core.privacy import (
+    PRIVACY_READ_FAILED,
+    RECEIVER_PREVIEW_FAILED,
+    PrivacyReadFailed,
+    account_other_providers,
+    deletion_scope,
+    legal_links,
+    privacy_read,
+    summary_line,
+)
 from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.slack_oauth import build_slack_connect_url
 from daimon.core.stores.slack_user_tokens import delete_slack_user_token, get_slack_user_token
@@ -198,12 +210,12 @@ async def handle_privacy_block_action(
     """Handle privacy-related block_actions interactive payloads.
 
     Routes:
-      "privacy_delete_open"     — resolve account + preview, push the delete confirm modal
+      "privacy_delete_open"     — push loading view → read → update pushed view
       "privacy_export"          — push a modal with the held-data summary
       "privacy_slack_disconnect" — delete the slack_user_tokens row, then
                                     best-effort revoke (delete first)
 
-    Catches DaimonError | SlackApiError | SQLAlchemyError at the boundary (S3).
+    Client resolution, deletion reads and modal delivery have separate boundaries.
     """
     team_info: dict[str, Any] = payload.get("team") or {}
     team_id: str = str(team_info.get("id") or "")
@@ -224,38 +236,7 @@ async def handle_privacy_block_action(
 
         tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
 
-        if action_id == "privacy_delete_open":
-            if not runtime.settings.privacy.delete_enabled:
-                await web_client.views_push(  # pyright: ignore[reportUnknownMemberType]
-                    trigger_id=trigger_id,
-                    view=build_delete_paused_view(),
-                )
-                return
-            async with runtime.sessionmaker() as s:
-                account_id = await resolve_privacy_account(
-                    s, tenant_id=tenant_id, platform_user_id=user_id
-                )
-            if account_id is None:
-                log.warning("privacy.delete_open.no_account", user_id=user_id)
-                return
-            preview = await load_purge_preview(sm=runtime.sessionmaker, account_id=account_id)
-            # views.push, not views.open: the button lives in the open privacy
-            # modal, and Slack answers ok to views.open from a modal trigger
-            # while rendering nothing.
-            await web_client.views_push(  # pyright: ignore[reportUnknownMemberType]
-                trigger_id=trigger_id,
-                view=build_delete_modal(
-                    preview,
-                    account_id=account_id,
-                    user_name=user_name,
-                    view_id=current_view_id,
-                    display_name=resolve_bot_display_name(runtime.settings),
-                    providers=await account_other_providers(
-                        runtime.sessionmaker, account_id=account_id
-                    ),
-                ),
-            )
-        elif action_id == "privacy_export":
+        if action_id == "privacy_export":
             # The panel is a modal — its block_actions payloads carry no
             # channel, so the summary is pushed as a stacked modal rather than
             # posted as an ephemeral channel message.
@@ -320,3 +301,96 @@ async def handle_privacy_block_action(
             action_id=action_id,
             exc_info=exc,
         )
+        return
+
+    if action_id != "privacy_delete_open":
+        return
+
+    if not runtime.settings.privacy.delete_enabled:
+        try:
+            await web_client.views_push(  # pyright: ignore[reportUnknownMemberType]
+                trigger_id=trigger_id,
+                view=build_delete_paused_view(),
+            )
+        except CLICK_REPLY_ERRORS as error:
+            log.warning(
+                "privacy.delete_open.push_failed",
+                phase="pause",
+                error_type=type(error).__name__,
+            )
+        return
+
+    try:
+        response = await web_client.views_push(  # pyright: ignore[reportUnknownMemberType]
+            trigger_id=trigger_id,
+            view=build_loading_view(),
+        )
+    except CLICK_REPLY_ERRORS as error:
+        log.warning(
+            "privacy.delete_open.push_failed",
+            phase="preview",
+            error_type=type(error).__name__,
+        )
+        return
+
+    opened: dict[str, Any] = response.get("view") or {}  # pyright: ignore[reportUnknownMemberType]
+    pushed_id = str(opened.get("id") or "")
+    if not pushed_id or pushed_id == current_view_id:
+        log.warning("privacy.delete_open.missing_pushed_view")
+        return
+
+    display_name = resolve_bot_display_name(runtime.settings)
+    try:
+        with privacy_read():
+            async with runtime.sessionmaker() as session:
+                account_id = await resolve_privacy_account(
+                    session,
+                    tenant_id=tenant_id,
+                    platform_user_id=user_id,
+                )
+        if account_id is None:
+            view = build_delete_failed_view(
+                UserFacingError(
+                    "Could not verify your account — nothing was deleted. "
+                    "Please re-open `/privacy`."
+                )
+            )
+        else:
+            with privacy_read():
+                preview = await load_purge_preview(
+                    sm=runtime.sessionmaker,
+                    account_id=account_id,
+                )
+                providers = await account_other_providers(
+                    runtime.sessionmaker,
+                    account_id=account_id,
+                )
+            with privacy_read(RECEIVER_PREVIEW_FAILED):
+                scope = await deletion_scope(
+                    runtime.sessionmaker,
+                    account_id=account_id,
+                    doors=runtime.settings.mcp_identity.doors,
+                    display_name=display_name,
+                    providers=providers,
+                )
+            view = build_delete_modal(
+                preview,
+                account_id=account_id,
+                user_name=user_name,
+                view_id=current_view_id,
+                display_name=display_name,
+                providers=providers,
+                scope=scope,
+            )
+    except PrivacyReadFailed as error:
+        view = build_delete_failed_view(error)
+    except Exception:
+        await update_modal(
+            web_client,
+            view_id=pushed_id,
+            view=build_delete_failed_view(UserFacingError(PRIVACY_READ_FAILED)),
+        )
+        raise
+
+    if not await update_modal(web_client, view_id=pushed_id, view=view):
+        log.warning("privacy.delete_open.outcome_not_shown", phase="preview")

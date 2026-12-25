@@ -24,6 +24,7 @@ from daimon.core.config import (
 from daimon.core.mcp_auth import mint_jwt
 from daimon.core.stores import accounts
 from daimon.core.stores.domain import Role
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -98,6 +99,20 @@ async def test_non_admin_list_tools(
         f"list_credentials is agent-chat-tagged and must not appear for a "
         f"session with no agent identity; got: {tool_names}"
     )
+
+
+async def test_listed_tools_carry_their_titles(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """The title the chat apps draw is the one a client reads, and the hints stay as they were."""
+    admin_token, _ = await _seed_admin_and_user(sessionmaker)
+    result = await mcp_session(_make_app(sessionmaker), token=admin_token, method="tools/list")
+    tools = {t["name"]: t for t in result["result"]["tools"]}  # type: ignore[index]
+    assert {"search_tools", "call_tool", "add_skill"} <= tools.keys()
+    assert {name: tool.get("title") for name, tool in tools.items()} == {
+        name: DAIMON_TOOL_TITLES[name] for name in tools
+    }
+    assert all("title" not in (tool.get("annotations") or {}) for tool in tools.values())
 
 
 async def test_non_admin_search_excludes_admin_tools(

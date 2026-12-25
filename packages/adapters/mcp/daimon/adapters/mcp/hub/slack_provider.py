@@ -24,7 +24,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
-from daimon.adapters.mcp.hub.claims import encode_hub_claims
+from daimon.adapters.mcp.hub.claims import REFRESH_EXPIRY_S, encode_hub_claims
 from daimon.core.hub_identity import resolve_hub_tenants
 from daimon.core.platform_sign_in import SLACK_TOKEN_URL, exchange_slack_user_code
 from daimon.core.slack_oauth import SLACK_USER_SCOPES
@@ -39,31 +39,34 @@ SLACK_AUTH_TEST_URL = "https://slack.com/api/auth.test"
 _FALLBACK_EXPIRY_S = 30 * 24 * 60 * 60
 
 
+async def _slack_auth_test(http: httpx.AsyncClient, token: str) -> httpx.Response:
+    return await http.post(SLACK_AUTH_TEST_URL, headers={"Authorization": f"Bearer {token}"})
+
+
 class SlackTokenVerifier(TokenVerifier):
     def __init__(self, *, http_client: httpx.AsyncClient | None = None) -> None:
         super().__init__()
         self._http = http_client or httpx.AsyncClient(timeout=10.0)
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        response = await self._http.post(
-            SLACK_AUTH_TEST_URL, headers={"Authorization": f"Bearer {token}"}
-        )
+        response = await _slack_auth_test(self._http, token)
         if response.status_code != 200:
             return None
         body = response.json()
         if not body.get("ok"):
             return None
+        user_id, team_id = str(body["user_id"]), str(body["team_id"])
         return AccessToken(
             token=token,
             client_id="slack",
             scopes=[],
             expires_at=None,
-            claims={"sub": str(body["user_id"]), "team_id": str(body["team_id"])},
+            claims={"sub": user_id, "team_id": team_id},
         )
 
 
 class _SlackTokenClient:
-    """Stand-in for authlib's client: only ``fetch_token`` is ever called on the exchange path."""
+    """Stand-in for authlib's client: an exchange calls only ``fetch_token`` and ``aclose``."""
 
     def __init__(self, *, http: httpx.AsyncClient, client_id: str, client_secret: str) -> None:
         self._http = http
@@ -95,6 +98,9 @@ class _SlackTokenClient:
             lifted["refresh_token"] = grant.refresh_token
         return lifted
 
+    async def aclose(self) -> None:
+        """The proxy closes its client after each exchange; the provider keeps this HTTP client."""
+
 
 class SlackHubProvider(OAuthProxy):
     def __init__(
@@ -122,6 +128,7 @@ class SlackHubProvider(OAuthProxy):
             jwt_signing_key=jwt_signing_key,
             allowed_client_redirect_uris=allowed_client_redirect_uris,
             fallback_access_token_expiry_seconds=_FALLBACK_EXPIRY_S,
+            fallback_refresh_token_expiry_seconds=REFRESH_EXPIRY_S,
         )
         self._session_factory = session_factory
 

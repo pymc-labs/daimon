@@ -28,7 +28,9 @@ from jwt.utils import base64url_decode
 from daimon_door._document import (
     CardWrite,
     Document,
+    FileGrantWrite,
     GateOff,
+    PersonalCaller,
     Read,
     Unreadable,
     _identifier,  # pyright: ignore[reportPrivateUsage]  # shared validator
@@ -37,8 +39,49 @@ from daimon_door._document import (
 from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
 
-ToolKind = Literal["read", "write", "needs_a_person"]
+ToolKind = Literal["read", "write", "needs_a_person", "file_edit"]
+"""A `file_edit` changes one file a person allowed for a while; `write` and `needs_a_person`
+need an approval of the exact call."""
 
+
+def is_write(kind: ToolKind | None) -> bool:
+    """Whether this is a recognized kind that changes something."""
+    return needs_exact_card(kind) or may_run_under_sitting(kind)
+
+
+def needs_exact_card(kind: ToolKind | None) -> bool:
+    """Whether a person approves each call of this kind, with its exact arguments."""
+    return kind in ("write", "needs_a_person")
+
+
+def may_run_under_sitting(kind: ToolKind | None) -> bool:
+    """Whether one permission for one file covers several calls of this kind."""
+    return kind == "file_edit"
+
+
+def validate_tools(tools: tuple[tuple[str, ToolKind], ...]) -> Mapping[str, ToolKind]:
+    """Check a receiver's declared tools and return a fresh immutable ordered mapping."""
+    if type(tools) is not tuple:
+        raise ValueError("tools takes a plain tuple of name and kind pairs")
+    checked: dict[str, ToolKind] = {}
+    for pair in tools:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise ValueError("each tool takes a plain pair of name and kind")
+        tool, kind = pair
+        if type(tool) is not str or not tool:
+            raise ValueError("each tool needs a nonempty plain string name")
+        if any(ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F for character in tool):
+            raise ValueError("tool names cannot contain control characters")
+        if type(kind) is not str or kind not in ("read", "write", "needs_a_person", "file_edit"):
+            raise ValueError("each tool needs a valid plain string kind")
+        if tool in checked:
+            raise ValueError(f"duplicate tool: {tool}")
+        checked[tool] = kind
+    return MappingProxyType(checked)
+
+
+MAX_GRANT_S: Final = 1800
+"""The most seconds a file permission may still have when a call is checked."""
 MAX_LIFETIME_S: Final = 120
 """The most seconds between `iat` and `exp` a token may span: what Daimon signs."""
 LEEWAY_S: Final = 5
@@ -171,15 +214,23 @@ def _raw(key: Ed25519PublicKey) -> bytes:
     return key.public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
+type Effect = Literal["changed", "unchanged", "needs_input", "partial"]
+EFFECT: Final = "daimon/effect"
+"""Beside a write's answer: everything asked was done, nothing was, the tool needs another value
+first, or a part was done."""
+
+
 def write_result(
     text: str,
     *,
     outcome: Literal["done", "failed", "unconfirmed"] = "done",
     link: str | None = None,
+    effect: Effect | None = None,
 ) -> dict[str, JsonValue]:
     """A write's MCP tool result. Its text is a receipt only (ids, a status, the caller's own
     arguments), never data read from storage. `unconfirmed`: the write was sent and its outcome
-    is not known. `link`: an address a done card may show as "Open it"."""
+    is not known. `link`: an address a done card may show as "Open it". `effect`: what the tool
+    did, when it knows; without it Daimon says that it can't tell."""
     result: dict[str, JsonValue] = {
         "content": [{"type": "text", "text": text}],
         "isError": outcome != "done",
@@ -188,6 +239,9 @@ def write_result(
         result["_meta"] = dict(UNCONFIRMED)
     elif outcome == "done" and link is not None:
         result["_meta"] = {"daimon/link": link}
+    if effect is not None and outcome != "unconfirmed":
+        # `UNCONFIRMED` already says that nobody knows.
+        result["_meta"] = {**cast("dict[str, JsonValue]", result.get("_meta", {})), EFFECT: effect}
     return result
 
 
@@ -221,7 +275,9 @@ class Door:
     another, each the output of `daimon mcp identity-public-key` or its PEM block alone, in any
     mix; or a JWK or a JSON list of JWKs alone. Hold two during a rotation. `spent` keeps each
     token id once (`SpentIds`). `tools` declares each tool once as a read, write, or write that
-    needs a person asking in chat to approve it on a card. An undeclared tool is refused."""
+    needs a person asking in chat to approve it on a card, or edit of one allowed file. An
+    undeclared tool is refused. `personal_writes` names the writes a person's own client may make:
+    none unless the server says so."""
 
     def __init__(
         self,
@@ -233,27 +289,13 @@ class Door:
         tools: tuple[tuple[str, ToolKind], ...],
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
+        personal_writes: Iterable[str] = (),
     ) -> None:
         # Checked as given: a server may pass anything here, whatever its annotations say.
         for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
             if not isinstance(cast("object", text), str):
                 raise ValueError(f"a door's {named} is a string")
-        if type(tools) is not tuple:
-            raise ValueError("tools takes a plain tuple of name and kind pairs")
-        checked: dict[str, ToolKind] = {}
-        for pair in tools:
-            if type(pair) is not tuple or len(pair) != 2:
-                raise ValueError("each tool takes a plain pair of name and kind")
-            tool, kind = pair
-            if type(tool) is not str or not tool:
-                raise ValueError("each tool needs a nonempty plain string name")
-            if any(ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F for character in tool):
-                raise ValueError("tool names cannot contain control characters")
-            if type(kind) is not str or kind not in ("read", "write", "needs_a_person"):
-                raise ValueError("each tool needs a valid plain string kind")
-            if tool in checked:
-                raise ValueError(f"duplicate tool: {tool}")
-            checked[tool] = kind
+        checked = validate_tools(tools)
         try:
             loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
         except TypeError as error:
@@ -268,7 +310,16 @@ class Door:
         _identifier(name, "server")
         self.name = name
         self.workspace = workspace
-        self._tools = MappingProxyType(checked)
+        if isinstance(cast("object", personal_writes), (str, bytes)):
+            raise ValueError("personal_writes must be an iterable of tool names")
+        try:
+            allowed = tuple(personal_writes)
+        except TypeError as error:
+            raise ValueError("personal_writes must be an iterable of tool names") from error
+        if any(type(tool) is not str or not is_write(checked.get(tool)) for tool in allowed):
+            raise ValueError("personal_writes names only declared writes")
+        self._tools = checked
+        self._personal_writes = frozenset(allowed)
         self._keys: dict[str, Ed25519PublicKey] = {}
         for key in held:  # each key by the `kid` derived from it, whatever label it came with
             kid = key_id(key)
@@ -366,19 +417,36 @@ class Door:
         kind = self._tools.get(tool)
         if kind is None:
             raise Refused("unknown_tool")
-        match document.operation:
+        operation = document.operation
+        match operation:
             case Read():
                 if kind != "read":
                     raise Refused("needs_a_card")
                 return None
-            case CardWrite() | GateOff() as write:
+            case CardWrite() | GateOff():
                 if kind == "read":
                     raise Refused("wrong_operation")
-                if isinstance(write, GateOff) and kind == "needs_a_person":
+                if may_run_under_sitting(kind):
+                    raise Refused("needs_a_card")
+                if isinstance(operation, GateOff) and kind == "needs_a_person":
                     raise Refused(
                         "needs_a_card", "this change needs a person to ask for it in chat"
                     )
-                return self._approved(tool, write.op, signed_arguments())
+            case FileGrantWrite():
+                if not may_run_under_sitting(kind):
+                    raise Refused("wrong_operation")
+
+        if isinstance(document.caller, PersonalCaller) and tool not in self._personal_writes:
+            raise Refused("needs_a_card", "a person's own client may not make this change here")
+        text, arguments = self._approved(tool, operation.op, signed_arguments())
+        if isinstance(operation, FileGrantWrite):
+            file = arguments.get("file")
+            if type(file) is not str or file != operation.file:
+                raise Refused("other_file")
+            now = self._clock()
+            if not now - LEEWAY_S <= operation.until <= now + MAX_GRANT_S + LEEWAY_S:
+                raise Refused("grant_ended")
+        return text, arguments
 
     def _approved(self, tool: str, op: str, text: object) -> tuple[str, dict[str, JsonValue]]:
         """`text`, the `daimon/arguments` string a write's `op` signs for this server and tool,
@@ -579,14 +647,14 @@ def _chat_user(user: JsonValue) -> Mapping[str, str]:
     return MappingProxyType(cast("dict[str, str]", found))
 
 
-def _signs(digest: object, text: str) -> bool:
-    """Whether `digest` is the `_digest` of `text`. A text with a lone surrogate has no UTF-8
+def _signs(signed_digest: object, text: str) -> bool:
+    """Whether `signed_digest` is the digest of `text`. A text with a lone surrogate has no UTF-8
     bytes, so nothing signed it."""
     try:
-        expected = _digest(text)
+        expected = digest(text)
     except UnicodeEncodeError:
         return False
-    return _same(digest, expected)
+    return _same(signed_digest, expected)
 
 
 def _same(digest: object, expected: str) -> bool:
@@ -607,7 +675,7 @@ def _canonical(part: str) -> bool:
         return False
 
 
-def _digest(text: str) -> str:
+def digest(text: str) -> str:
     """base64url, no padding, of the SHA-256 of `text`'s UTF-8 bytes: `aud_sha` and `op`."""
     return _b64(hashlib.sha256(text.encode("utf-8")).digest())
 

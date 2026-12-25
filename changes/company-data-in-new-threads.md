@@ -1,0 +1,1 @@
+- **Company data works in the thread Daimon opens for a mention.** Discord repeats a message when a thread opens on it or a link preview arrives. Daimon took that for an edit and left company data out of the answer.

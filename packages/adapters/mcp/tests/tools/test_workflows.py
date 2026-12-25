@@ -7,12 +7,13 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import daimon.adapters.mcp.tools.workflows as tools
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -21,6 +22,7 @@ from daimon.core.config import (
     WebSettings,
 )
 from daimon.core.posted_controls import PostedCard
+from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.accounts import get_account, set_role
@@ -73,6 +75,19 @@ async def _person(
     await db_session.commit()  # the tools open their own transactions
     auth = auth_identity(account.id, tenant.id, role=Role.USER, platform="discord", **fields)
     return _runtime(sessionmaker), auth
+
+
+async def test_unavailable_discord_membership_leaves_workflow_destination_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        tools, "resolve_place", AsyncMock(side_effect=ToolFailedForNow("Try again."))
+    )
+    auth = auth_identity(uuid.uuid4(), uuid.uuid4(), platform="discord", platform_user_id="42")
+    check = tools._destinations(MagicMock(), auth)
+    assert check is not None
+    with pytest.raises(PlacementUnchecked, match="Try again"):
+        await check("thread", "123")
 
 
 async def test_edit_workflow_draft_when_edits_add_and_connect_nodes_then_the_revision_moves(

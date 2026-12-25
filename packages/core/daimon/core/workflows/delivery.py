@@ -36,7 +36,13 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
-from daimon.core.delivery import FILES_FAILED, DeliveryOutcome, job_payload, note_words
+from daimon.core.delivery import (
+    CREATOR_ACCESS_UNAVAILABLE,
+    FILES_FAILED,
+    DeliveryOutcome,
+    job_payload,
+    note_words,
+)
 from daimon.core.errors import UserFacingError
 from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
@@ -74,6 +80,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
+from daimon.core.turn.reply_links import display_reply_links
 from daimon.core.web_links import WebAt
 from daimon.core.workflows import people
 from daimon.core.workflows.engine import (
@@ -839,7 +846,8 @@ async def destination_problems(
             cleared = await clear_post(sm, row, platform=tenant.platform, dm_policies={})
             # Discord reads the publisher's live membership, which only the surface can ask.
             if isinstance(cleared, str) and not (
-                cleared == "invoker_not_allowed" and tenant.platform == "discord"
+                cleared in ("invoker_not_allowed", CREATOR_ACCESS_UNAVAILABLE)
+                and tenant.platform == "discord"
             ):
                 if speaks_as_publisher or cleared not in _SPEAKER_NOTES:
                     found.errors.append(f"{place}: {note_words(cleared)}")
@@ -1016,7 +1024,9 @@ async def speaker_refusal(
             user_id=speaker,
             require_fresh=True,
         )
-        if subject.verified_membership is not True or not authorize(
+        if subject.verified_membership is None:
+            return CREATOR_ACCESS_UNAVAILABLE
+        if not subject.verified_membership or not authorize(
             policy, subject=subject, action=Action.ACT_FOR_CREATOR, surface=Surface.WORKFLOW
         ):
             return "invoker_not_allowed"
@@ -1231,7 +1241,8 @@ async def post_text(
     """The post's words with its mentions first, then `lines` (`PostFiles.lines`), every
     mention rule, the run link and, unless it is the owner's notice, the line naming the
     workflow."""
-    words = "\n\n".join(p for p in (str(post.row.payload.get("text") or ""), *lines) if p)
+    answer = display_reply_links(str(post.row.payload.get("text") or ""))
+    words = "\n\n".join(p for p in (answer, *lines) if p)
     if tags := await _mention_tags(sm, post.row, platform):
         # An ask's words open with its `## title`, which must start a line.
         gap = "\n" if post.row.kind == "ask" else " "

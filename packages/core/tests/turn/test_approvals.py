@@ -35,9 +35,10 @@ def test_pending_confirmation_ids_returns_empty_list_when_all_ids_already_seen()
 
 
 def test_pending_confirmation_ids_preserves_event_ids_order() -> None:
-    stop_reason = make_requires_action(event_ids=["tu_3", "tu_1", "tu_2"])
-
-    assert pending_confirmation_ids(stop_reason, confirmed=set()) == ["tu_3", "tu_1", "tu_2"]
+    # Enough IDs that an unordered collection cannot keep this order by chance.
+    ids = ["tu_3", "tu_1", "tu_8", "tu_2", "tu_7", "tu_5", "tu_4", "tu_6"]
+    stop_reason = make_requires_action(event_ids=ids)
+    assert pending_confirmation_ids(stop_reason, confirmed=set()) == ids
 
 
 def test_pending_confirmation_ids_does_not_mutate_confirmed() -> None:

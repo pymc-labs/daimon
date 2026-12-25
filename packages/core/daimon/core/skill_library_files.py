@@ -27,11 +27,19 @@ from daimon.core.agent_skill_files import (
     files_doc,
 )
 from daimon.core.agent_target import ChangeRecorder
+from daimon.core.anthropic_guard import anthropic_configured
+from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.mux_compat import create_skill, publish_skill_version
 from daimon.core.skill_library import library_skill, own_skills
+from daimon.core.skill_listing import reads_catalog
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_files
+from daimon.core.skills.selfhosted import (
+    add_library_skill,
+    add_library_version,
+    library_skill_names,
+)
 from daimon.core.stores.server_skills import mirror_of_skill
 from mux.contracts.errors import ProviderError, ScopeViolation
 from pydantic import BaseModel
@@ -80,6 +88,7 @@ async def skill_lock(
     # pass; the process lock orders them first, the advisory lock orders other processes.
     local = _LOCKS.get(key) or _LOCKS.setdefault(key, asyncio.Lock())
     async with local, deps.session_factory() as session, session.begin():
+        await allow_provider_lock_wait(session)
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
         )
@@ -133,18 +142,28 @@ async def _publish(
         raise AgentEditError(str(exc), kind="invalid") from exc
     if bundle.preview.name != name:
         raise AgentEditError(f"SKILL.md name must stay {name}.", kind="invalid")
-    try:
-        published = await publish_skill_version(
-            deps.client, skill_id, data=bundle.zip_bytes, scope=actor.scope()
-        )
-    except (anthropic.APIStatusError, ProviderError, ScopeViolation) as exc:
-        raise AgentEditError(
-            "The skill could not be saved. Try again.", kind="unavailable"
-        ) from exc
+    if reads_catalog(deps.client, skill_id):
+        try:
+            version = (
+                await add_library_version(deps.session_factory, actor.scope(), skill_id, bundle)
+            ).version or ""
+        except SkillIngestError as exc:
+            raise AgentEditError(str(exc), kind="invalid") from exc
+    else:
+        try:
+            version = (
+                await publish_skill_version(
+                    deps.client, skill_id, data=bundle.zip_bytes, scope=actor.scope()
+                )
+            ).version
+        except (anthropic.APIStatusError, ProviderError, ScopeViolation) as exc:
+            raise AgentEditError(
+                "The skill could not be saved. Try again.", kind="unavailable"
+            ) from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():
-            await audited(session, _target(name, published.version))
-    return SkillRef(id=skill_id, name=name, version=published.version)
+            await audited(session, _target(name, version))
+    return SkillRef(id=skill_id, name=name, version=version)
 
 
 async def save_library_files(
@@ -241,6 +260,8 @@ async def create_library_skill(
 
 async def custom_skill_names(deps: AgentEditDeps, *, actor: AgentActor) -> frozenset[str]:
     """The names the tenant's own library skills hold."""
+    if not anthropic_configured(deps.client):
+        return await library_skill_names(deps.session_factory, actor.tenant_id)
     rows, _truncated = await list_skills_lenient(deps.client)
     return frozenset(bare for row, bare in own_skills(actor, rows) if row.source == "custom")
 
@@ -256,6 +277,12 @@ async def create_custom_skill(
     slug = bundle.preview.name
     if slug in await custom_skill_names(deps, actor=actor):
         raise AgentEditError(f"A skill named {slug} already exists.", kind="taken")
+    if not anthropic_configured(deps.client):
+        try:
+            kept = await add_library_skill(deps.session_factory, actor.scope(), bundle)
+        except SkillIngestError as exc:
+            raise AgentEditError(str(exc), kind="invalid") from exc
+        return SkillRef(id=kept.id, name=slug, version=kept.version or "1")
     title = tenant_scoped_display_title(tenant_id=actor.tenant_id, name=slug)
     try:
         created = await create_skill(

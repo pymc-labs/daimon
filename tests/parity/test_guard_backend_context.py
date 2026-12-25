@@ -5,9 +5,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GUARD_SITES = {
-    "packages/core/daimon/core/thread_handoff.py",
     "packages/core/daimon/core/continuity/dispatch.py",
     "packages/core/daimon/core/continuity/watch_reports.py",
+    # A helper's own turn: its thread key and the asking person, as it is admitted and run.
+    "packages/core/daimon/core/helpers.py",
     "packages/adapters/discord/daimon/adapters/discord/bot.py",
     "packages/adapters/discord/daimon/adapters/discord/commands/here.py",
     "packages/adapters/slack/daimon/adapters/slack/app.py",

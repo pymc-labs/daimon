@@ -13,6 +13,7 @@ No try/except — exceptions propagate (guideline:architecture).
   revoking one of them only when it is that agent's.
 - list_account_coding_keys / revoke_account_coding_key: one person's own live coding keys
   across every agent of a workspace.
+- revoke_agent_tokens: every live credential of one agent, when it is archived.
 - lock_mcp_token / add_issued_usd: the per-token promo issuing ceiling.
 - revoke_family_except: a renewal revokes the rest of the caller's renewal family.
 - update_mcp_token_scopes: replace the scopes of a live operator token's renewal family.
@@ -35,8 +36,19 @@ from decimal import Decimal
 from typing import Any, cast
 
 from daimon.core._models import McpToken
+from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
-from sqlalchemy import ColumnElement, CursorResult, String, and_, delete, func, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    CursorResult,
+    String,
+    and_,
+    delete,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -106,6 +118,22 @@ async def get_mcp_token(
     if orm is None:
         return None
     return McpTokenRow.model_validate(orm)
+
+
+async def read_locked_door_token(
+    session: AsyncSession,
+    *,
+    jti: uuid.UUID,
+) -> McpTokenRow | None:
+    columns = McpToken.__table__.c
+    statement = (
+        select(*(columns[name] for name in McpTokenRow.model_fields))
+        .where(columns.jti == jti)
+        .with_for_update(read=True)
+    )
+    result = await read_persisted_columns(session, statement, reject_new=True)
+    row = result.mappings().one_or_none()
+    return None if row is None else McpTokenRow.model_validate(row)
 
 
 async def lock_operator_token_family(session: AsyncSession, *, root: uuid.UUID) -> None:
@@ -325,6 +353,25 @@ async def revoke_coding_key(
         stmt = stmt.where(McpToken.account_id == account_id)
     orm = (await session.execute(stmt)).scalar_one_or_none()
     return None if orm is None else McpTokenRow.model_validate(orm)
+
+
+async def revoke_agent_tokens(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, now: datetime
+) -> int:
+    """Revoke every live credential made for this agent (coding keys, in-session and
+    report credentials); how many. An archived agent's keys stop with it."""
+    stmt = (
+        update(McpToken)
+        .where(
+            McpToken.tenant_id == tenant_id,
+            McpToken.kind == "agent",
+            McpToken.agent_id == str(agent_id),
+            McpToken.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+        .returning(McpToken.jti)
+    )
+    return len((await session.execute(stmt)).all())
 
 
 async def list_account_coding_keys(

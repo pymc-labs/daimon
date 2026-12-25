@@ -8,6 +8,8 @@ Subcommands:
   * janitor            — find and optionally archive orphan daimon-mcp:* vaults.
   * sweep-credentials  — delete+recreate stale is_admin creds (defense-in-depth).
   * identity-keygen, identity-public-key — the key for signed MCP caller identities.
+  * identity-entry, identity-check-tools — prepare and check a signed receiver declaration.
+  * identity-erasure-pending, identity-erasure-acknowledge — review outstanding erasure requests.
 
 No `serve` subcommand; deployment invokes uvicorn against
 `daimon.adapters.mcp.server:create_mcp_app` directly.
@@ -19,6 +21,10 @@ import datetime as dt
 import json
 
 import typer
+from daimon.adapters.cli.commands.mcp_erasure import register_erasure_commands
+from daimon.adapters.cli.commands.mcp_registration import (
+    register_registration_commands,
+)
 from daimon.adapters.cli.commands.mcp_tokens import register_token_commands
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
@@ -44,6 +50,8 @@ from rich.table import Table
 
 mcp_app = typer.Typer(help="Operator commands for the daimon-mcp adapter.")
 register_token_commands(mcp_app)
+register_erasure_commands(mcp_app)
+register_registration_commands(mcp_app)
 
 
 @mcp_app.command("url")
@@ -222,7 +230,7 @@ def mcp_janitor_command(
     console = Console(highlight=False)
 
     async def _with_runtime() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await mcp_janitor(rt=rt, console=console, apply=apply)
 
     run_cli(_with_runtime(), console=console)
@@ -279,7 +287,7 @@ def mcp_sweep_credentials_command(
     console = Console(highlight=False)
 
     async def _with_runtime() -> None:
-        async with build_runtime(settings) as rt:
+        async with build_runtime(settings, role="migrate") as rt:
             await mcp_sweep_credentials(rt=rt, console=console, apply=apply)
 
     run_cli(_with_runtime(), console=console)

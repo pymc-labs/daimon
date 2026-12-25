@@ -11,6 +11,7 @@ import io
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable, Mapping
+from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -196,6 +197,12 @@ class NeutralResourceHost:
             shared_slot=shared_slot,
         )
 
+    def with_records(self, sessions: async_sessionmaker[AsyncSession]) -> NeutralResourceHost:
+        host = copy(self)
+        host.sessions = sessions
+        host.catalog = self.catalog.with_records(sessions)
+        return host
+
     def check(self, agent: Agent) -> None:
         ref = agent.ref
         if (
@@ -262,6 +269,17 @@ class NeutralResourceHost:
             self.check(row.agent)
         return tuple(row for row in rows if row.agent.lifecycle == "active")
 
+    async def used_names(self) -> set[str]:
+        """Reserve catalog IDs with any history and the display names of active agents."""
+        names: set[str] = set()
+        for row in await self.catalog.list_agents(self.scope):
+            self.check(row.agent)
+            names.add(row.catalog_id)
+            if row.agent.lifecycle == "active":
+                spec = row.agent.spec
+                names.add((spec.metadata or {}).get(MA_METADATA_KEY_NAME) or spec.name)
+        return names
+
     async def find(self, name: str) -> HostAgentView | None:
         matches = [
             row
@@ -280,6 +298,7 @@ class NeutralResourceHost:
         *,
         expected_revision: int,
         key: str,
+        on_provider_create: Callable[[Agent], None] | None = None,
     ) -> AgentRevision:
         """Publish authored intent with native creation and a catalog revision check."""
         current = await self.catalog.get_agent(self.scope, catalog_id)
@@ -287,6 +306,8 @@ class NeutralResourceHost:
             raise CatalogConflict("agent changed before native creation")
         created = await self.backend.agents.create(self.scope, spec, key=key)
         self.check(created)
+        if on_provider_create is not None:
+            on_provider_create(created)
         # Keep authored intent, rather than losing compiled tool declarations on edits.
         authored = created.model_copy(update={"spec": spec})
         published = False
@@ -298,7 +319,7 @@ class NeutralResourceHost:
             return row
         finally:
             # A lost CAS or commit ACK never proves the native identity unpublished.
-            if not published:
+            if not published and on_provider_create is None:
                 _log.warning(
                     "neutral_resources.agent_publication_failed_native_retained",
                     catalog_id=catalog_id,
@@ -328,11 +349,51 @@ class NeutralResourceHost:
             )
         return row
 
+    @property
+    def digest_pins(self) -> bool:
+        return self.profile.skill_digest == "version"
+
+    async def mount_names(self, agent: Agent, pin: SkillRef) -> set[str]:
+        """The names a pinned skill mounts under; one name for every retained version."""
+        if pin.version is None:
+            # This read consumes only a mount name. Do not demand a native
+            # version when all retained versions have that same name.
+            rows = [
+                row for row in await self.catalog.list_skills(self.scope) if row.skill_id == pin.id
+            ]
+            names = {row.bundle.preview.name for row in rows}
+            if len(names) == 1:
+                return names
+        return {(await self.retained(pin)).bundle.preview.name}
+
+    async def latest_version(self, skill_id: str) -> str:
+        native = await self.backend.skills.retrieve(self.scope, skill_id)
+        latest = native.latest_version
+        if latest is None or latest.id != skill_id or latest.version in (None, "latest"):
+            raise CatalogConflict("native skill has no concrete latest version")
+        return latest.version
+
+    async def create_skill(self, bundle: SkillBundle) -> UploadedSkill:
+        native = await self.backend.skills.create(
+            self.scope, skill_upload(bundle), key=self.operation_key + ":skill:create"
+        )
+        latest = native.latest_version
+        if latest is None or latest.id != native.id or latest.version in (None, "latest"):
+            raise CatalogConflict("created skill has no concrete version")
+        return UploadedSkill(native.id, latest.version)
+
+    async def publish_skill(self, skill_id: str, bundle: SkillBundle) -> UploadedSkill:
+        native = await self.backend.skills.publish_version(
+            self.scope,
+            skill_id,
+            skill_upload(bundle),
+            key=self.operation_key + ":skill:publish",
+        )
+        LATEST_VERSIONS.forget(skill_id)
+        return UploadedSkill(native.ref.id, native.version)
+
     async def add(self, catalog_id: str, bundle: SkillBundle, *, recheck: AgentGate) -> AddedSkill:
-        row = await self.read(catalog_id)
-        await recheck(row.agent)
-        host = _NeutralSkillAddHost(self, catalog_id, row.agent.spec.name, recheck)
-        return await add_skill(host, agent=row.agent, agent_name=row.agent.spec.name, bundle=bundle)
+        return await add_catalog_skill(self, catalog_id, bundle, recheck=recheck)
 
     async def fork(
         self,
@@ -342,6 +403,7 @@ class NeutralResourceHost:
         recheck: AgentGate,
         public_url: str | None,
         extra_metadata: Mapping[str, str] | None = None,
+        on_provider_create: Callable[[Agent], None] | None = None,
     ) -> HostAgentCopy:
         from daimon.core.agent_guidance import apply_credential_guidance
         from daimon.core.features.model_input import guidance_applies
@@ -483,35 +545,115 @@ class NeutralResourceHost:
             }
         )
         created_agent = await self.publish(
-            new_name, spec, expected_revision=0, key=self.operation_key + ":copy:agent"
+            new_name,
+            spec,
+            expected_revision=0,
+            key=self.operation_key + ":copy:agent",
+            on_provider_create=on_provider_create,
         )
         return HostAgentCopy(HostAgentView(created_agent), tuple(dropped), tuple(copied))
 
+    async def discard_copy(self, catalog_id: str, created: Agent) -> None:
+        """Remove the exact native copy, even if its catalog transaction rolled back."""
+        self.check(created)
+        self._require_native_delete()
+        row = await self.catalog.get_agent(self.scope, catalog_id)
+        if row is not None and row.agent.ref != created.ref:
+            raise CatalogConflict("another agent now uses the copy's catalog name")
+        try:
+            await self._delete_native(catalog_id, created)
+        except ProviderError as exc:
+            if exc.category != "not_found":
+                raise
+        if row is not None:
+            await self.catalog.put_agent(
+                self.scope,
+                catalog_id,
+                row.agent.model_copy(update={"lifecycle": "deleted"}),
+                expected_revision=row.local_revision,
+            )
+
     async def retire(self, catalog_id: str) -> None:
         row = await self.entry(catalog_id)
-        if self.profile.support_for("agent_delete") not in SUPPORTED:
-            # No fictional native deletion or local tombstone on a refused delete.
-            raise UnsupportedCapability(("agent_delete",), self.backend.capabilities().profile_id)
+        self._require_native_delete()
         await self.catalog.put_agent(
             self.scope,
             catalog_id,
             row.agent.model_copy(update={"lifecycle": "deleted"}),
             expected_revision=row.local_revision,
         )
+        await self._delete_native(catalog_id, row.agent)
+
+    def _require_native_delete(self) -> None:
+        if self.profile.support_for("agent_delete") not in SUPPORTED:
+            # No fictional native deletion or local tombstone on a refused delete.
+            raise UnsupportedCapability(("agent_delete",), self.backend.capabilities().profile_id)
+
+    async def _delete_native(self, catalog_id: str, agent: Agent) -> None:
         await self.backend.agents.delete(
-            self.scope, row.agent.ref, key=self.operation_key + ":retire:" + catalog_id
+            self.scope, agent.ref, key=self.operation_key + ":retire:" + catalog_id
         )
+
+
+class SkillCatalogHost(Protocol):
+    """What the catalog skill adder needs of a host: catalog, agent record and skill store."""
+
+    scope: Scope
+    operation_key: str
+    catalog: PostgresNeutralCatalog
+
+    @property
+    def digest_pins(self) -> bool: ...
+
+    async def read(self, catalog_id: str) -> AgentRevision: ...
+
+    async def agents(self) -> tuple[AgentRevision, ...]: ...
+
+    async def publish(
+        self, catalog_id: str, spec: AgentSpec, *, expected_revision: int, key: str
+    ) -> AgentRevision: ...
+
+    async def mount_names(self, agent: Agent, pin: SkillRef) -> set[str]: ...
+
+    async def latest_version(self, skill_id: str) -> str: ...
+
+    async def create_skill(self, bundle: SkillBundle) -> UploadedSkill: ...
+
+    async def publish_skill(self, skill_id: str, bundle: SkillBundle) -> UploadedSkill: ...
+
+
+async def add_catalog_skill(
+    host: SkillCatalogHost,
+    catalog_id: str,
+    bundle: SkillBundle,
+    *,
+    recheck: AgentGate,
+    attach: bool = True,
+) -> AddedSkill:
+    """Add one checked bundle to a catalog agent through `host`; one rule for every provider."""
+    row = await host.read(catalog_id)
+    await recheck(row.agent)
+    adder = _NeutralSkillAddHost(host, catalog_id, row.agent.spec.name, recheck, attach=attach)
+    return await add_skill(adder, agent=row.agent, agent_name=row.agent.spec.name, bundle=bundle)
 
 
 class _NeutralSkillAddHost:
     def __init__(
-        self, host: NeutralResourceHost, catalog_id: str, agent_name: str, recheck: AgentGate
+        self,
+        host: SkillCatalogHost,
+        catalog_id: str,
+        agent_name: str,
+        recheck: AgentGate,
+        *,
+        attach: bool = True,
     ) -> None:
         self.host = host
         self.catalog_id = catalog_id
         self.agent_name = agent_name
         self._recheck = recheck
+        self._attach_on_add = attach
         self.uploaded: UploadedSkill | None = None
+        self.bundle: SkillBundle | None = None
 
     def attached_ids(self, agent: Agent) -> frozenset[str]:
         return frozenset(pin.id for pin in agent.spec.skills or ())
@@ -536,11 +678,8 @@ class _NeutralSkillAddHost:
         if len(ids) != 1:
             raise CatalogConflict("ambiguous owned upload; no automatic duplicate upload")
         id_ = next(iter(ids))
-        native = await self.host.backend.skills.retrieve(self.host.scope, id_)
-        latest = native.latest_version
-        if latest is None or latest.id != id_ or latest.version in (None, "latest"):
-            raise CatalogConflict("native skill has no concrete latest version")
-        current = await self.host.catalog.get_skill(self.host.scope, id_, latest.version)
+        latest = await self.host.latest_version(id_)
+        current = await self.host.catalog.get_skill(self.host.scope, id_, latest)
         if current is None or current not in rows:
             raise CatalogConflict("native skill version was not retained; reconcile before upload")
         return StoredSkillUpload(
@@ -554,22 +693,7 @@ class _NeutralSkillAddHost:
 
     async def refuse_mount_clash(self, agent: Agent, name: str, own_id: str | None) -> None:
         for pin in agent.spec.skills or ():
-            if pin.id == own_id:
-                continue
-            if pin.version is None:
-                # This read consumes only a mount name. Do not demand a native
-                # version when all retained versions have that same name.
-                rows = [
-                    row
-                    for row in await self.host.catalog.list_skills(self.host.scope)
-                    if row.skill_id == pin.id
-                ]
-                names = {row.bundle.preview.name for row in rows}
-                if len(names) != 1:
-                    names = {(await self.host.retained(pin)).bundle.preview.name}
-            else:
-                names = {(await self.host.retained(pin)).bundle.preview.name}
-            if name in names:
+            if pin.id != own_id and name in await self.host.mount_names(agent, pin):
                 raise SkillIngestError(
                     f"{self.agent_name} already has a skill that loads as '{name}'. "
                     "Rename this one."
@@ -599,23 +723,10 @@ class _NeutralSkillAddHost:
         )
 
     async def create_skill(self, bundle: SkillBundle) -> UploadedSkill:
-        native = await self.host.backend.skills.create(
-            self.host.scope, skill_upload(bundle), key=self.host.operation_key + ":skill:create"
-        )
-        latest = native.latest_version
-        if latest is None or latest.id != native.id or latest.version in (None, "latest"):
-            raise CatalogConflict("created skill has no concrete version")
-        return UploadedSkill(native.id, latest.version)
+        return await self.host.create_skill(bundle)
 
     async def publish_skill(self, skill_id: str, bundle: SkillBundle) -> UploadedSkill:
-        native = await self.host.backend.skills.publish_version(
-            self.host.scope,
-            skill_id,
-            skill_upload(bundle),
-            key=self.host.operation_key + ":skill:publish",
-        )
-        LATEST_VERSIONS.forget(skill_id)
-        return UploadedSkill(native.ref.id, native.version)
+        return await self.host.publish_skill(skill_id, bundle)
 
     async def save_upload(self, bundle: SkillBundle, uploaded: UploadedSkill) -> None:
         if uploaded.version in (None, "latest"):
@@ -633,17 +744,25 @@ class _NeutralSkillAddHost:
             bundle=bundle,
         )
         self.uploaded = uploaded
+        self.bundle = bundle
 
     async def attach(self, skill_id: str) -> bool:
-        uploaded = self.uploaded
-        if uploaded is None or uploaded.id != skill_id or uploaded.version is None:
+        uploaded, bundle = self.uploaded, self.bundle
+        if not self._attach_on_add:
+            return False
+        if (
+            bundle is None
+            or uploaded is None
+            or uploaded.id != skill_id
+            or uploaded.version is None
+        ):
             raise CatalogConflict("upload must be retained before attachment")
         row = await self.host.read(self.catalog_id)
         await self.recheck(row.agent)
         pins = row.agent.spec.skills or ()
         present = skill_id in self.attached_ids(row.agent)
         replacement: dict[str, object] = {"version": uploaded.version}
-        if self.host.profile.skill_digest == "version":
+        if self.host.digest_pins:
             replacement["digest"] = uploaded.version
         wanted = tuple(
             pin.model_copy(update=replacement) if pin.id == skill_id else pin for pin in pins
@@ -653,17 +772,14 @@ class _NeutralSkillAddHost:
                 SkillRef(
                     id=skill_id,
                     version=uploaded.version,
-                    digest=uploaded.version
-                    if self.host.profile.skill_digest == "version"
-                    else None,
+                    digest=uploaded.version if self.host.digest_pins else None,
                 ),
             )
         if len(wanted) > AGENT_SKILL_CAP:
             raise SkillIngestError(
                 "Uploaded, but not attached: remove a skill, then add this again."
             )
-        retained = await self.host.retained(SkillRef(id=skill_id, version=uploaded.version))
-        await self.refuse_mount_clash(row.agent, retained.bundle.preview.name, skill_id)
+        await self.refuse_mount_clash(row.agent, bundle.preview.name, skill_id)
         if wanted == pins:
             return False
         await self.host.publish(

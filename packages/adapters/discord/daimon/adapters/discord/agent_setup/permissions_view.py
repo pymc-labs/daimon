@@ -34,6 +34,7 @@ from daimon.core.channel_rules import (
     as_readers,
     as_writers,
     channel_rule_status,
+    rule_failure_message,
     set_channel_rule,
 )
 from daimon.core.errors import DaimonError
@@ -266,10 +267,10 @@ class PermissionsView(PanelViewBase):
             )
         except ChannelRuleRefused as exc:
             await audit(outcome="denied", reason=f"rule:{exc.reason}")
-            notice = f"-# {exc} Nothing was changed."
+            notice = f"-# {rule_failure_message(exc)}"
         except DaimonError as exc:  # a copy that can't be made
             await audit(outcome="error", reason="failed")
-            notice = f"-# {exc} Nothing was changed."
+            notice = f"-# {rule_failure_message(exc)}"
         else:
             await audit(outcome="allowed", reason="completed")
             log.info(

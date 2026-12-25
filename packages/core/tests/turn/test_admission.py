@@ -63,6 +63,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from daimon.testing.factories import (  # isort: skip
+    make_account,
     make_channel_budget,
     make_ledger_entry,
     make_platform_principal,
@@ -176,6 +177,144 @@ async def test_admission_names_a_pinned_channels_backend_before_it_refuses(
     assert observation.backend == "gemini/gemini.inline_reuse", (
         "the backend should be named before any admission refusal"
     )
+
+
+async def test_a_turn_no_person_pays_for_skips_only_the_spend_gate(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """An over-balance tenant still admits an exempt turn, and its helpers inherit it."""
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id="chan-1",
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+    )
+    assert admission.billing_exempt == "mcp-internal-caller", "the exemption is admitted"
+    assert admission.request is not None, "admit keeps what it was called with"
+    assert admission.request.billing_exempt == "mcp-internal-caller", "a helper inherits it"
+
+
+async def test_a_claude_turn_keeps_its_anthropic_environment_after_selfhosted_init(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """`daimon selfhosted init` names its environment record after the default one: a turn
+    answered on Claude still runs in the Anthropic environment of that name."""
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+
+    from ..stores.test_selfhosted_resources import environment_spec, scope
+
+    tenant = await make_tenant(db_session)
+    operator = await make_account(db_session, tenant=tenant)
+    await _tenant_config(db_session, tenant=tenant)
+    await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
+    await db_session.commit()
+    await SelfHostedEnvironments(db_session_factory).create(
+        scope(str(tenant.id), str(operator.id)), environment_spec("default"), key="init"
+    )
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="chat",
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id="chan-1",
+        now=_NOW,
+    )
+    assert (admission.agent.id, admission.environment.id) == ("ag_1", "env_1")
+
+
+async def test_a_caller_with_no_person_runs_under_its_own_account_and_records_none(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform="cli",
+        external_user_id="operator",
+        channel_id="chan-1",
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+        personless_account_id=account.id,
+    )
+    assert admission.account_id == account.id, "the turn runs under the caller's own account"
+    assert admission.request is not None, "admit keeps what it was called with"
+    assert admission.request.personless_account_id == account.id, "a helper runs under it too"
+    async with db_session_factory() as s:
+        made = await s.scalar(
+            text("SELECT count(*) FROM platform_principals WHERE tenant_id = :t"), {"t": tenant.id}
+        )
+    assert made == 0, "no person record is made for a caller with no person"
+
+
+@pytest.mark.parametrize(
+    ("channel_id", "budgeted"), [("ch:conversation", None), ("chan-1", "chan-1")]
+)
+async def test_an_agent_chat_outside_a_channel_counts_toward_no_channel_budget(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    channel_id: str,
+    budgeted: str | None,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id=channel_id,
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+    )
+    assert admission.budget_channel_id == budgeted, "the key's channel, else none as on Claude"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
@@ -1544,21 +1683,18 @@ async def test_admit_adds_the_default_agents_microsoft_365_skill_on_teams_only(
     [
         (None, True),
         ("anthropic.managed_agents", True),
-        ("openai.persistent_workspace", False),
-        ("gemini.inline_reuse", False),
+        ("openai.persistent_workspace", True),
+        ("gemini.inline_reuse", True),
+        ("selfhosted.loop", False),
     ],
 )
-def test_only_the_managed_agents_backend_gets_a_platforms_skills(
+def test_a_backend_that_reaches_the_loader_gets_a_platforms_skills(
     profile: str | None, kept: bool
 ) -> None:
-    """Another backend has no Anthropic built-ins, so a Teams turn there adds none."""
-    from anthropic.types.beta import BetaManagedAgentsAnthropicSkill
-    from daimon.core.turn.admission import backend_platform_skills
+    """Self-hosted adds its own (`selfhosted_deployment`), so its turn adds none here."""
+    from daimon.core.turn.admission import carries_platform_skills
 
-    office = (BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="docx", version="latest"),)
-    assert backend_platform_skills(office, profile) == (office if kept else ()), (
-        "only the default backend and Managed Agents run the platform's skills"
-    )
+    assert carries_platform_skills(profile) == kept, profile
 
 
 async def test_admit_refuses_an_invoker_outside_the_allowlist_before_any_ma_call(
@@ -2164,6 +2300,99 @@ async def test_admit_with_an_unresolved_category(
 
 
 _PIN_DAIMON = TenantAccessPolicy(agent_channel_pins={"daimon": ("rx-chan",)})
+
+
+async def test_hub_admin_can_admit_a_pinned_gemini_agent(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.agent_chat_turns import ChatCaller, _admit_as
+    from daimon.core.authz import Surface
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.provider_keys import DEFAULT_KEY_ENV
+    from daimon.core.stores import agent_backends
+    from daimon.core.turn import admission as admission_module
+
+    tenant = await _seed_admittable_tenant(
+        db_session,
+        policy=_PIN_DAIMON.model_copy(update={"enabled_backends": ("anthropic", "gemini")}),
+    )
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_1"),
+        local=1,
+        backend="gemini",
+        model="gemini-3.8-flash",
+        profile="gemini.inline_reuse",
+        digest="d" * 64,
+        previous_local=None,
+        agent_name="daimon",
+        preview_digest="p" * 64,
+    )
+    await db_session.commit()
+    deps = replace(
+        _deps(
+            sessionmaker=db_session_factory,
+            defaults_root=tmp_path,
+            router=_admittable_router(tenant),
+        ),
+        channel_backends=True,
+        agent_backends=True,
+    )
+    monkeypatch.setenv(DEFAULT_KEY_ENV["gemini"], "test-key")
+    # Provider preparation is outside this admission test.
+    monkeypatch.setattr(admission_module, "counterpart_pin", AsyncMock(return_value=None))
+    caller = ChatCaller(
+        tenant_id=tenant.id,
+        platform=tenant.platform,
+        external_user_id="admin",
+        surface=Surface.HUB,
+        role=Role.ADMIN,
+    )
+    admission = await _admit_as(deps, caller, "daimon", agent_id=None, channel_id="hub", now=_NOW)
+    assert admission.backend_revision is not None
+    assert admission.backend_revision.backend == "gemini"
+
+
+async def test_admin_in_an_agent_chat_can_ask_a_helper(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    from daimon.core.agent_chat_turns import ChatCaller, _admit_as
+    from daimon.core.helpers import person_asked
+    from daimon.core.scope import HelperTarget
+    from daimon.core.turn.admission import HelperCall, admit_helper
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    router = _admittable_router(tenant)
+    router.add_agent(ma_agent(id="ag_2", name="helper", tenant_id=tenant.id))
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    caller = ChatCaller(
+        tenant_id=tenant.id,
+        platform=tenant.platform,
+        external_user_id="admin",
+        role=Role.ADMIN,
+        signed_in_person=True,
+    )
+    parent = await _admit_as(
+        deps, caller, "daimon", agent_id=None, channel_id="agent-chat", now=_NOW
+    )
+    assert parent.request is not None
+    request = replace(parent.request, signed_in_person=caller.signed_in_person)
+    assert person_asked(replace(parent, request=request))
+    call = HelperCall(
+        target=HelperTarget(ma_agent_id="ag_2", name="helper"),
+        thread_key="helper",
+        asked_by=parent.agent.id,
+    )
+    helper = await admit_helper(deps, request, call, now=_NOW)
+    assert helper.agent.id == "ag_2"
+    assert helper.grant is not None
+    assert helper.grant.subject.is_admin and not helper.grant.helper_here
 
 
 @pytest.mark.parametrize(

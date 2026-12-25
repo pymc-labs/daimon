@@ -54,6 +54,7 @@ from daimon.core.turn.state import TurnState
 from daimon.testing.discord_builders import discord_runtime
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import make_bot
@@ -94,7 +95,7 @@ def _make_guild(
     else:
         guild.fetch_member = AsyncMock(
             side_effect=fetch_error
-            or discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Member")
+            or discord.NotFound(MagicMock(status=404, reason="Not Found"), {"code": 10007})
         )
     return guild
 
@@ -376,6 +377,7 @@ async def _run_continuation(
     guild: MagicMock | None = None,
     prior_role: Role | None = None,
     target_ma_agent_id: str = "ag_test",
+    membership_refusal_at: str | None = None,
 ) -> tuple[str, uuid.UUID]:
     """Run one continuation turn; return its `user_message` and the tenant id.
 
@@ -420,6 +422,9 @@ async def _run_continuation(
     decision = ContinuationDecision(action="dispatch", seed_user_message="finish the migration")
 
     row = row.model_copy(update={"attended": attended})
+    replacement = MagicMock(spec=discord.Message)
+    replacement.id = 43
+    replacement.delete = AsyncMock()
 
     with (
         patch(
@@ -436,6 +441,18 @@ async def _run_continuation(
         resolve_agent.return_value = "ag_test"
         resolve_env.return_value = "env_test"
         bind.return_value = _make_prepared_turn(account_id=account.id)
+
+        async def refuse_membership(*_args, send_attempted: bool = False, **_kwargs):
+            from daimon.core.turn.errors import AdmissionDenied
+
+            thread.send.assert_awaited_once()
+            thread.send.return_value.delete.assert_not_awaited()
+            denial = AdmissionDenied(reason="membership_unavailable")
+            denial.send_attempted = send_attempted
+            raise denial
+
+        if membership_refusal_at == "bind":
+            bind.side_effect = refuse_membership
         run_turn.return_value = RunOutcome(
             state=TurnState(),
             ma_session_id="sess_test",
@@ -466,9 +483,67 @@ async def _run_continuation(
                 )
             assert origin is not None
             assert origin.attended is kwargs["attended"]
+            async with db_session_factory() as evidence_db:
+                assert (
+                    await evidence_db.scalar(
+                        text(
+                            "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                            "FROM turn_origins WHERE id = :id"
+                        ),
+                        {"id": origin.id},
+                    )
+                    is True
+                )
+            assert (origin.direct_mention_message_id, origin.lease_holder) == (None, None), (
+                "a continuation has no gateway evidence or lease holder for a read"
+            )
+            if membership_refusal_at == "send":
+                await refuse_membership()
+            if membership_refusal_at == "sent":
+                await refuse_membership(send_attempted=True)
+            if membership_refusal_at == "ended":
+                await kwargs["lifecycle"].end_card("Already finished.")
+                await refuse_membership()
+            if membership_refusal_at == "replaced":
+                kwargs["lifecycle"]._message_ref = replacement
+                await refuse_membership()
             return run_turn.return_value
 
         run_turn.side_effect = check_origin
+        if membership_refusal_at is not None:
+            from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
+            from daimon.core.turn.errors import AdmissionDenied
+
+            with pytest.raises(AdmissionDenied, match="membership_unavailable"):
+                await bot._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
+                    row, decision, thread=thread, tenant_id=tenant.id, guild_id=workspace_id
+                )
+            thread.send.assert_awaited_once()
+            initial = thread.send.return_value
+            if membership_refusal_at in ("bind", "send"):
+                initial.edit.assert_not_awaited()
+                initial.delete.assert_awaited_once()
+            else:
+                initial.delete.assert_not_awaited()
+            if membership_refusal_at in ("sent", "ended"):
+                initial.edit.assert_awaited_once()
+                contents = component_text(initial.edit.await_args.kwargs["view"].to_components())
+                expected = (
+                    "Try again in a minute."
+                    if membership_refusal_at == "sent"
+                    else "Already finished."
+                )
+                assert expected in "\n".join(contents)
+            if membership_refusal_at == "replaced":
+                replacement.delete.assert_awaited_once()
+            async with db_session_factory() as session:
+                intents = await list_recoverable_turn_card_intents(session, platform="discord")
+            if membership_refusal_at in ("ended", "replaced"):
+                (intent,) = intents
+                assert intent.message_id == "42"
+            else:
+                assert not intents
+            return "", tenant.id
         await bot._run_continuation_turn(  # pyright: ignore[reportPrivateUsage]
             row, decision, thread=thread, tenant_id=tenant.id, guild_id=workspace_id
         )
@@ -495,6 +570,33 @@ async def _run_continuation(
     user_message = run_turn.await_args.kwargs["user_message"]
     assert isinstance(user_message, str), "user_message should be the rendered controls + seed"
     return user_message, tenant.id
+
+
+@pytest.mark.parametrize("phase", ["bind", "send"])
+async def test_continuation_posts_progress_immediately_and_discards_it_on_membership_retry(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    phase: str,
+) -> None:
+    await _run_continuation(
+        db_session_factory,
+        workspace_id="710000178",
+        reason="task_handoff",
+        guild=_make_guild(member=_make_member(admin=False)),
+        membership_refusal_at=phase,
+    )
+
+
+@pytest.mark.parametrize("phase", ["sent", "ended", "replaced"])
+async def test_continuation_keeps_sent_or_ended_cards_and_can_recover_the_original(
+    db_session_factory: async_sessionmaker[AsyncSession], phase: str
+) -> None:
+    await _run_continuation(
+        db_session_factory,
+        workspace_id="710000179",
+        reason="task_handoff",
+        guild=_make_guild(member=_make_member(admin=False)),
+        membership_refusal_at=phase,
+    )
 
 
 async def test_continuation_turn_omits_handoff_notice_for_private_input(
@@ -575,28 +677,30 @@ async def test_continuation_turn_runs_as_admin_when_requester_is_a_guild_admin(
 
 
 @pytest.mark.parametrize(
-    ("workspace_id", "guild", "member_present"),
+    ("workspace_id", "guild", "refusal"),
     [
         pytest.param(
-            "710000020", _make_guild(member=_make_member(admin=False)), True, id="non-admin-member"
+            "710000020", _make_guild(member=_make_member(admin=False)), None, id="non-admin-member"
         ),
-        pytest.param("710000021", _make_guild(), False, id="requester-left-the-guild"),
+        pytest.param(
+            "710000021", _make_guild(), "invoker_not_allowed", id="requester-left-the-guild"
+        ),
         pytest.param(
             "710000023",
             _make_guild(member=_make_member(admin=False), cached_member=_make_member(admin=True)),
-            True,
+            None,
             id="stale-cached-admin-lost-the-role",
         ),
         pytest.param(
             "710000024",
             _make_guild(cached_member=_make_member(admin=True)),
-            False,
+            "invoker_not_allowed",
             id="stale-cached-admin-left-the-guild",
         ),
         pytest.param(
             "710000022",
             _make_guild(fetch_error=discord.HTTPException(MagicMock(status=503), "unavailable")),
-            False,
+            "membership_unavailable",
             id="discord-lookup-failed",
         ),
     ],
@@ -605,15 +709,15 @@ async def test_continuation_turn_never_runs_as_admin_without_a_live_admin_reques
     db_session_factory: async_sessionmaker[AsyncSession],
     workspace_id: str,
     guild: MagicMock,
-    member_present: bool,
+    refusal: str | None,
 ) -> None:
     """A non-admin's form never produces an admin continuation -- even when
     the requester's account was admin on an earlier turn."""
-    if not member_present:
+    if refusal is not None:
         from daimon.core.ma_identity import derive_tenant_uuid
         from daimon.core.turn.errors import AdmissionDenied
 
-        with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+        with pytest.raises(AdmissionDenied, match=refusal):
             await _run_continuation(
                 db_session_factory,
                 workspace_id=workspace_id,
@@ -1061,7 +1165,9 @@ async def test_job_wake_refuses_revoked_private_thread_before_preparation(
         bot = original(runtime)
         rest = WatchDiscordRest(bot)
         rest.private = True
-        rest.membership_error = discord.NotFound(MagicMock(status=404, reason="gone"), "gone")
+        rest.membership_error = discord.NotFound(
+            MagicMock(status=404, reason="gone"), {"code": 10007}
+        )
         rests.append(rest)
         return bot
 

@@ -28,6 +28,7 @@ from mux.contracts.ids import PageRequest, ResourceRef, Revision, ThreadRef
 from mux.contracts.resources import ProviderBinding, SessionSpec
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import OpenAIDriver
+from mux.drivers.openai.artifacts import artifact_identity
 from mux.drivers.openai.session_controls import SessionControls
 from mux.drivers.openai.transport import SDKTransport
 from mux.errors import ContinuityLost, OperationConflict, ScopeViolation, UnsupportedCapability
@@ -368,6 +369,101 @@ def test_explicit_luna_registration_and_unchanged_default():
     assert resolve_default(BackendConfig()).profile == "anthropic.managed_agents"
     with pytest.raises(channel_backend.BackendUnsupported):
         channel_backend.check_backend(REVISION.model_copy(update={"model": "gpt-6-uncatalogued"}))
+
+
+async def test_host_authorizes_only_the_bound_sessions_output_files() -> None:
+    content = b"report contents"
+    session_path = f"/v1/agents/sessions/{SESSION_ID}"
+    artifact_path = f"{session_path}/artifacts/report"
+    requests: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        route = request.method, request.url.path
+        requests.append(route)
+        if route == ("GET", session_path):
+            return httpx.Response(
+                200, json={"id": SESSION_ID, "metadata": {"mux_tenant": str(TENANT)}}
+            )
+        if route == ("GET", artifact_path):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "report",
+                    "session_id": SESSION_ID,
+                    "turn_id": "turn",
+                    "path": "/mnt/data/report.txt",
+                    "size_bytes": len(content),
+                    "created_at": 0,
+                },
+            )
+        if route == ("GET", f"{artifact_path}/content"):
+            return httpx.Response(200, content=content)
+        if route == ("DELETE", artifact_path):
+            return httpx.Response(200, json={"id": "report", "deleted": True})
+        return httpx.Response(404)
+
+    async def unused_plan(_: ProviderPreparationRequest) -> SessionSpec:
+        pytest.fail("artifact access does not prepare a session")
+
+    binding = ProviderBinding(
+        id="binding",
+        thread=ThreadRef(channel=REVISION.channel, thread_id="thread"),
+        provider="openai",
+        profile=PROFILE,
+        native_refs={"session": SESSION_ID},
+        generation=1,
+        config_revision=REVISION.local,
+        legacy_account_id=SCOPE.account_id,
+    )
+    own = ResourceRef(
+        provider="openai",
+        kind="artifact",
+        id=artifact_identity(SESSION_ID, "report"),
+        account_scope_id="project",
+        tenant_id=SCOPE.tenant_id,
+        account_id=SCOPE.account_id,
+    )
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    ) as sdk:
+        runtime = OpenAIHostRuntime(
+            lambda revision, scope: SDKTransport(sdk),
+            OpenAIRecoveryJournal(),
+            OpenAIUsageRevisions(),
+            account_scope_id="project",
+            session_plan=unused_plan,
+            authorization=lambda scope, kind, id_: scope == SCOPE and kind == "session",
+            controls=SessionControls(model="gpt-6-luna"),
+        )
+        bound = openai_host.driver(runtime, REVISION, SCOPE, binding).artifacts
+        unbound = openai_host.driver(runtime, REVISION, SCOPE).artifacts
+
+        assert (await bound.retrieve(SCOPE, own)).ref == own
+        assert b"".join([chunk async for chunk in bound.download(SCOPE, own)]) == content
+        assert (await bound.delete(SCOPE, own, key="delete-report")).deleted == (own,)
+        assert requests[-1] == ("DELETE", artifact_path)
+        requests.clear()
+
+        foreign = own.model_copy(update={"id": artifact_identity("other-session", "report")})
+        uploaded = own.model_copy(update={"id": "file:input-1"})
+        foreign_scope = SCOPE.model_copy(update={"principal_id": "other-principal"})
+        malformed = own.model_copy(update={"id": "session:malformed"})
+        for port, scope, ref in (
+            (bound, SCOPE, foreign),
+            (bound, SCOPE, uploaded),
+            (bound, foreign_scope, own),
+            (unbound, SCOPE, own),
+            (bound, SCOPE, malformed),
+        ):
+            with pytest.raises(ScopeViolation):
+                await port.retrieve(scope, ref)
+            with pytest.raises(ScopeViolation):
+                _ = [chunk async for chunk in port.download(scope, ref)]
+            with pytest.raises(ScopeViolation):
+                await port.delete(scope, ref, key="refused")
+            assert requests == []
 
 
 async def test_native_preparation_binding_and_reuse(composed):
@@ -723,6 +819,102 @@ async def test_restart_replays_same_claim_without_second_post(composed):
         == 1
     )
     assert all(source.closed for source in wire.sources)
+
+
+@pytest.mark.parametrize("reuse_existing", [True, False], ids=["paused", "concurrent-replacement"])
+async def test_next_preparation_replaces_a_session_still_waiting_for_an_action(
+    composed, reuse_existing
+):
+    from daimon.core.turn.run import run_prepared_turn
+
+    request, wire, _, _, runtime = composed
+    first = await prepare_openai(request)
+    original = wire.handle
+    retirement_reads = 0
+
+    def serve(req: httpx.Request) -> httpx.Response:
+        nonlocal retirement_reads
+        path = req.url.path.removeprefix("/v1")
+        if path == f"/agents/sessions/{SESSION_ID}":
+            assert req.method == "GET", "an unanswered action prevents deletion"
+            if wire.session_id == "successor":
+                retirement_reads += 1
+                assert retirement_reads == 1, "retirement must not poll the paused session"
+            value = wire.session()
+            value.update(
+                id=SESSION_ID,
+                status="requires_action",
+                required_actions=[
+                    {
+                        "type": "computer_use_approval_request",
+                        "request_id": "approval",
+                        "turn_id": "paused",
+                        "request": {
+                            "type": "browser_origin_access",
+                            "origin": "https://example.com",
+                        },
+                    }
+                ],
+            )
+            return httpx.Response(200, json=value)
+        if path == f"/agents/sessions/{SESSION_ID}/turns":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "paused",
+                            "session_id": SESSION_ID,
+                            "agent_id": "native-agent",
+                            "subagent_id": None,
+                            "status": "waiting",
+                            "created_at": 0,
+                        }
+                    ],
+                    "has_more": False,
+                    "last_id": "paused",
+                },
+            )
+        if path == f"/agents/sessions/{SESSION_ID}/items":
+            return httpx.Response(200, json={"data": [], "has_more": False})
+        if path == "/agents/sessions" and req.method == "POST":
+            wire.session_id = "successor"
+        return original(req)
+
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+    ) as sdk:
+        runtime = replace(runtime, transport_factory=lambda revision, scope: SDKTransport(sdk))
+        next_request = replace(
+            request, deps=replace(request.deps, turn_runtimes={PROFILE: runtime})
+        )
+        successor = await prepare_openai(replace(next_request, reuse_existing=reuse_existing))
+        assert not successor.reused and successor.ma_session_id != first.ma_session_id
+
+        async def reseed() -> str:
+            raise AssertionError("OpenAI must finish the new question in its replacement")
+
+        outcome = await run_prepared_turn(
+            next_request.deps,
+            successor,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="next question",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            operation_key="after-paused-openai",
+        )
+        assert outcome.state.error is None
+        assert "answer turn-1" in str(outcome.state.content)
+        again = await prepare_openai(next_request)
+        assert again.reused and again.session_ref == successor.session_ref
+        assert retirement_reads == 1
 
 
 async def test_actual_cancel_ack_waits_and_completes_claim(composed):
@@ -1437,17 +1629,12 @@ async def test_final_host_outcome_preserves_observed_root(
     )
     assert sum(r.method == "POST" and r.url.path.endswith("/events") for r in wire.requests) == 1
     assert all(source.closed for source in wire.sources)
-    assert outcome.state.termination == (
-        TerminationReason.UPSTREAM if native_status == "failed" else TerminationReason.INTERRUPTED
-    )
-    assert (
-        lifecycle.terminal_success == []
-        if native_status == "failed" or mode == "replay"
-        else len(lifecycle.terminal_success) == 1
-    )
-    if native_status == "failed" or mode == "replay":
-        assert outcome.state.error is not None
-        assert len(lifecycle.terminal_failures) == 1
+    # A root the backend ended unasked, cancelled or failed, fails the reply on both paths;
+    # the journal still records what the backend reported.
+    assert outcome.state.termination == TerminationReason.UPSTREAM
+    assert lifecycle.terminal_success == []
+    assert outcome.state.error is not None
+    assert len(lifecycle.terminal_failures) == 1
 
 
 @pytest.mark.parametrize("append_mode", ["record", "record_many"])

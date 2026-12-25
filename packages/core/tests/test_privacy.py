@@ -10,8 +10,11 @@ fails CI if `PurgeReport` grows a category that `PurgePreview` does not mirror
 from __future__ import annotations
 
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from daimon.core import privacy as privacy_module
 from daimon.core._models import (
     Account,
     AccountGitHubLink,
@@ -22,6 +25,7 @@ from daimon.core._models import (
     MessageFeedback,
     PlatformPrincipal,
     Routine,
+    Tenant,
     UserConfig,
 )
 from daimon.core.access_policy import TenantAccessPolicy
@@ -29,8 +33,10 @@ from daimon.core.channel_environments import (
     build_limited_channels_confirm,
     build_limited_network_confirm,
 )
+from daimon.core.config import DoorServer
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.erasure import ERASABLE
+from daimon.core.errors import StoreError
 from daimon.core.privacy import (
     DELETE_PAUSED,
     MONITORED_LINE,
@@ -39,10 +45,13 @@ from daimon.core.privacy import (
     account_other_providers,
     collect_purge_preview,
     delete_scope_lines,
+    deletion_scope,
+    held_lines,
     privacy_lines,
     summary_line,
 )
 from daimon.core.purge import PurgeReport, purge_account
+from daimon.core.stores import accounts, erasure_capture, erasure_work
 from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores import credential_requests as credential_requests_store
 from daimon.core.stores import github_connect as github_connect_store
@@ -62,8 +71,8 @@ from daimon.testing.factories import (
     make_tenant,
     make_wizard_session,
 )
-from sqlalchemy import Uuid, func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import Uuid, func, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 def test_plain_privacy_summary_plural_and_pause_spacing() -> None:
@@ -80,6 +89,12 @@ def test_plain_privacy_summary_plural_and_pause_spacing() -> None:
         summary_line(preview.model_copy(update={"watches": PurgePreviewRow(count=2, example=None)}))
         == "1 linked account, 2 routines, 2 page watches, saved settings"
     )
+    changes = {"company_data_changes": PurgePreviewRow(count=2, example=None)}
+    assert "2 company data changes from your app" in summary_line(
+        preview.model_copy(update=changes)
+    )
+    permissions = {"file_grants": PurgePreviewRow(count=2, example=None)}
+    assert "2 permissions to edit a file" in summary_line(preview.model_copy(update=permissions))
     assert summary_line(PurgePreview(**{name: empty for name in values})) == "nothing listed here"
     assert DELETE_PAUSED == (
         "Deleting your account is paused during the event.\n\n"
@@ -169,7 +184,9 @@ async def test_account_purge_deletes_github_user_after_last_link(
 
     first_preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
     assert first_preview.github_user_links.count == 0
-    first_report = await purge_account(sm=db_session_factory, account_id=first.id)
+    first_report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=first.id
+    )
     assert first_report.db.github_user_links == 0
     async with db_session_factory() as session:
         first_token = await session.get(GitHubIssuedToken, token_ids[0])
@@ -181,7 +198,9 @@ async def test_account_purge_deletes_github_user_after_last_link(
 
     second_preview = await collect_purge_preview(sm=db_session_factory, account_id=second.id)
     assert second_preview.github_user_links.count == 1
-    second_report = await purge_account(sm=db_session_factory, account_id=second.id)
+    second_report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=second.id
+    )
     assert second_report.db.github_user_links == 1
     async with db_session_factory() as session:
         assert await session.get(GitHubUserLink, 101) is None
@@ -502,7 +521,9 @@ async def test_collect_purge_preview_counts_slack_user_tokens_and_turn_contexts(
     await db_session.commit()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert preview.slack_user_tokens.count == 1, "must count the Slack principal's token row"
     assert preview.slack_user_tokens.count == report.db.slack_user_tokens, (
@@ -539,7 +560,9 @@ async def test_preview_and_purge_agree_on_microsoft_user_tokens(
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
     assert preview.microsoft_user_tokens.count == 1, "must count the Teams person's connection"
     assert "1 saved Microsoft account" in summary_line(preview), "the privacy card must list it"
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
     assert report.db.microsoft_user_tokens == 1, "purge must delete the connection it previewed"
     async with db_session_factory() as session:
         left = await microsoft_tokens_store.count_microsoft_user_tokens(
@@ -578,7 +601,9 @@ async def test_preview_and_purge_agree_on_connector_tokens(
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
     assert preview.connector_tokens.count == 1, "must count only the person's own sign-in"
     assert "1 saved connector sign-in" in summary_line(preview), "the privacy card must list it"
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
     assert report.db.connector_tokens == 1, "purge must delete the sign-in it previewed"
     async with db_session_factory() as session:
         left = await connector_tokens_store.count_connector_tokens_for_account(
@@ -602,7 +627,9 @@ async def test_preview_and_purge_agree_on_workflows(
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
     assert preview.workflows.count == 1, "the person's private workflow is counted"
     assert "1 workflow record" in summary_line(preview), "the privacy card must list it"
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
     assert report.db.workflows == 1, "purge must erase the workflow it previewed"
     async with db_session_factory() as session:
         left = await workflows_store.count_for_account(session, account_id=account.id)
@@ -666,7 +693,9 @@ async def test_preview_and_purge_agree_on_web_people_and_their_sessions(
     assert preview.web_people.count == 1, "must count the web profile"
     assert preview.web_admin_grants.count == 1, "must count the admin grant"
     assert "1 web app profile" in summary_line(preview), "the privacy card must list it"
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
     assert report.db.web_people == 1, "purge must delete the profile it previewed"
     assert report.db.web_admin_grants == 1, "purge must delete the grant it previewed"
     async with db_session_factory() as session:
@@ -721,7 +750,7 @@ async def test_purge_leaves_no_name_or_email_in_the_web_audit_trail(
         )
     await db_session.commit()
 
-    await purge_account(sm=db_session_factory, account_id=account.id)
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=account.id)
 
     async with db_session_factory() as session:
         rows = await audit_store.list_recent(session, tenant_id=tenant.id)
@@ -771,7 +800,9 @@ async def test_collect_purge_preview_credential_requests_matches_purge_account(
     await db_session.commit()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert preview.credential_requests.count == 1, (
         "must count the platform principal's credential-request row"
@@ -805,7 +836,9 @@ async def test_collect_purge_preview_wizard_sessions_matches_purge_account(
     await db_session.commit()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert preview.wizard_sessions.count == 1, (
         "must count the platform principal's wizard_session row"
@@ -841,7 +874,9 @@ async def test_purge_erases_submitted_and_abandoned_wizard_sessions(
         )
     await db_session.commit()
 
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert report.db.wizard_sessions == 3, (
         "purge must delete open, submitted, AND abandoned wizard_session rows"
@@ -889,7 +924,9 @@ async def test_collect_purge_preview_message_feedback_matches_purge_account_incl
     await db_session.commit()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert preview.message_feedback.count == 2, (
         "preview must count both the account-keyed vote and the null-account "
@@ -948,7 +985,9 @@ async def test_a_vote_in_a_tenant_without_a_principal_is_erased_by_a_purge_run_t
     )
     await db_session.commit()
 
-    from_guild_a = await purge_account(sm=db_session_factory, account_id=account.id)
+    from_guild_a = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
 
     assert from_guild_a.db.message_feedback == 0, (
         "a purge invoked from guild A cannot reach a guild-B vote with no principal there"
@@ -967,7 +1006,9 @@ async def test_a_vote_in_a_tenant_without_a_principal_is_erased_by_a_purge_run_t
     await db_session.commit()
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=remediation_account.id)
-    from_guild_b = await purge_account(sm=db_session_factory, account_id=remediation_account.id)
+    from_guild_b = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=remediation_account.id
+    )
 
     assert preview.message_feedback.count == 1, (
         "the guild-local preview must show the residual vote the person can now erase"
@@ -1014,7 +1055,9 @@ async def test_github_connect_request_is_previewed_and_purged(
     preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
     assert preview.github_connect_requests.count == 1
     assert preview.github_connect_click_intents.count == 1
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
     assert report.db.github_connect_requests == 1
     assert report.db.github_connect_click_intents == 1
 
@@ -1047,6 +1090,9 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "github_user_links": "github_user_links",
         "mcp_tokens": "mcp_tokens",
         "tag_opt_outs": "tag_opt_outs",
+        "door_offers": "door_offers",
+        "company_data_changes": "company_data_changes",
+        "file_grants": "file_grants",
         "dm_picks": "dm_picks",
         "dm_rules": "dm_rules",
         "dm_grant_users": "dm_grant_users",
@@ -1085,6 +1131,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "monitored_events": "monitored_events",
         "workflows": "workflows",
         "ops_events": "ops_events",
+        "selfhosted_memories": "selfhosted_memories",
         "mux_slots": "mux_slots",
         "mux_binding_generations": "mux_binding_generations",
         "mux_journal_sessions": "mux_journal_sessions",
@@ -1093,6 +1140,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "write_proofs": "write_proofs",
         "account_external_ids": "account_external_ids",
         "pending_identity_links": "pending_identity_links",
         "access_policy_notes": "access_policy_notes",
@@ -1135,6 +1183,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
     """
     # Tables the orchestrator deletes, keyed by why they are in scope.
     purged: dict[str, str] = {
+        "file_grants": "account_id FK -> accounts.id; file_grants.delete_for_account",
         "tag_opt_outs": "account_id PK/FK -> accounts.id; tag_opt_outs.delete_for_account",
         "dm_agent_picks": "account_id FK -> accounts.id; dm_access.delete_picks_for_account",
         "watches": "owner_account_id FK; explicit erasure also deletes evidence and pending wakes",
@@ -1142,6 +1191,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "watch_credentials": "owner_account_id FK cascade; watches.delete_for_account deletes keys",
         "selfhosted_resource_operations": "account UUID stored as account_id text",
         "long_job": "accounts.id FK cascade; cancellation audit cascades from the job",
+        "agent_chat_conversation": "accounts.id FK cascade; its charts are swept once no conversation holds them",
         "neutral_agent_revisions": "accounts.delete_account deletes rows (no FK)",
         "neutral_skill_versions": "accounts.delete_account deletes rows (no FK)",
         # Keyed to the asker: a shared thread's framing quoting another participant
@@ -1163,8 +1213,8 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "direct_message_conversations": "account_id FK -> accounts.id",
         # The web app: a person, with their identities, tokens and browser sessions, and
         # the admin grants of the account.
-        "artifacts": "owner_account_id FK cascade; artifact_pages.delete_owned drops page watches",
-        "artifact_documents": "updated_by_account_id SET NULL; artifact_pages.scrub_account",
+        "artifacts": "owner_account_id FK cascade; erasure drops page watches",
+        "artifact_documents": "updated_by_account_id SET NULL; artifact_pages.erase_account_pages",
         "web_people": "account_id FK -> accounts.id",
         "monitored_events": "account_id FK -> accounts.id; monitoring.delete_for_account",
         # workflows.erase_for_account: private workflows (with runs) deleted, shared ones
@@ -1186,6 +1236,8 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             ),
             "accounts.id FKs; workflows.erase_for_account",
         ),
+        "company_data_calls": "account_id FK -> accounts.id, SET NULL: usage counts keep the row",
+        "company_data_changes": "account_id FK -> accounts.id",
         "ops_events": "account_id FK -> accounts.id; ops_events.delete_for_account",
         "gemini_records": "account_id with no FK; gemini.delete_records_for_account",
         "workspace_admins": "account_id FK -> accounts.id",
@@ -1204,6 +1256,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "gemini_runtime_state": "account_id; gemini_runtime_state.delete_records_for_account",
         "security_audit_events": "account_id erased by security_audit.erase_account_for_privacy",
         "agent_personal_memory_store": "account_id; deleted with the person's memory stores",
+        "selfhosted_memory_stores": "account_id, no FK; selfhosted_memory.delete_for_account",
         "long_job_cancel_audit": "owner_account_id and requested_by (account_records)",
         "mcp_oauth_flows": "cascades from its credential request",
         # An agent-chat session's record of where it came from: erasure clears its grant,
@@ -1358,6 +1411,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # tombstone that refuses a stale writer naming an erased account.
             "privacy_session_deletes",
             "erased_account",
+            # A receiver relationship survives account and tenant deletion. Confirmation
+            # removes it. An unconfirmed closure clears account_id and keeps the restricted
+            # request ID, receiver, operator and time under security_audit_days.
+            "erasure_work",
             # An imported timer's note waits for an operator to confirm it and is emptied
             # when settled; account_id is ON DELETE CASCADE, so erasing the account removes it.
             "held_timers",
@@ -1508,7 +1565,9 @@ async def test_account_purge_removes_selfhosted_receipts_and_keeps_shared_resour
         )
     preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
     assert preview.selfhosted_operations.count == 1
-    report = await purge_account(sm=db_session_factory, account_id=first.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=first.id
+    )
     assert report.db.selfhosted_operations == 1
     remaining = await collect_purge_preview(sm=db_session_factory, account_id=other.id)
     assert remaining.selfhosted_operations.count == 1
@@ -1520,8 +1579,54 @@ async def test_account_purge_removes_selfhosted_receipts_and_keeps_shared_resour
     )
     assert len((await agents.list(caller, filters=AgentFilter(), page=PageRequest())).data) == 2
     assert (
-        await purge_account(sm=db_session_factory, account_id=first.id)
+        await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=first.id)
     ).db.selfhosted_operations == 0
+
+
+async def test_erasure_previews_and_deletes_self_hosted_personal_memory_even_archived(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A person's self-hosted personal memory is shown before erasure and erased, archived
+    stores included; another person's stays."""
+    from daimon.core.memory_store import selfhosted_store
+    from daimon.core.stores import selfhosted_memory
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, personal_scope
+
+    tenant = await make_tenant(db_session)
+    first = await make_account(db_session, tenant=tenant)
+    other = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    for scope, owner in (
+        (personal_scope(first.id), first.id),
+        (personal_scope(other.id), other.id),
+        (SHARED_SCOPE, None),
+    ):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=scope,
+            create=True,
+            account_id=owner,
+        )
+        assert store is not None and await store.create("/a.md", "x"), f"seeded {scope}"
+    async with db_session_factory() as session, session.begin():
+        await selfhosted_memory.archive_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=agent_id
+        )
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
+    assert preview.selfhosted_memories.count == 1, "the archived personal memory is counted"
+    assert "1 personal memory file" in held_lines(preview), "and named to the person"
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=first.id
+    )
+    assert report.db.selfhosted_memories == 1, "erased"
+    async with db_session_factory() as session:
+        assert await selfhosted_memory.count_for_account(session, account_id=other.id) == 1, (
+            "another person's memory stays"
+        )
 
 
 async def test_collect_purge_preview_linked_principals_example_omits_platform_names(
@@ -1568,3 +1673,213 @@ def test_legal_links_hide_terms_until_the_operator_sets_one() -> None:
         "https://example.com/privacy",
         "https://example.com/terms",
     ), "both links come from the operator's settings"
+
+
+async def test_account_erasure_counts_and_removes_live_revoked_and_expired_personal_keys(
+    db_session,
+    db_session_factory,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from daimon.core.stores import mcp_tokens, security_audit, web_audit
+
+    tenant = await make_tenant(db_session, workspace_id="123")
+    account = await make_account(db_session, tenant=tenant)
+    other_tenant = await make_tenant(db_session, workspace_id="456")
+    other = await make_account(db_session, tenant=other_tenant)
+    await db_session.commit()
+    baseline = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    now = datetime.now(UTC).replace(microsecond=0)
+    ids = [uuid.uuid4() for _ in range(4)]
+    for jti, actor, home, issued in (
+        (ids[0], account, tenant, now),
+        (ids[1], account, tenant, now),
+        (ids[2], account, tenant, now - timedelta(days=31)),
+        (ids[3], other, other_tenant, now),
+    ):
+        await mcp_tokens.create_mcp_token_row(
+            db_session,
+            jti=jti,
+            account_id=actor.id,
+            tenant_id=home.id,
+            agent_id=None,
+            kind="cli",
+            purpose="internal",
+            label="company-data-read",
+            created_at=issued,
+            expires_at=issued + timedelta(days=30),
+        )
+    await mcp_tokens.revoke_mcp_token(db_session, jti=ids[1], now=now)
+    await security_audit.append_event(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        agent_id=None,
+        platform="discord",
+        platform_user_id="1001",
+        tool_name="auth/verify",
+        operation=None,
+        outcome="denied",
+        reason="personal_read_credential",
+        token_jti=ids[0],
+        token_kind="cli",
+        content_hmac="content-digest",
+    )
+    await web_audit.record(
+        db_session,
+        tenant_id=tenant.id,
+        actor_account_id=account.id,
+        at=now,
+        action="Created a company-data key",
+        target="Profile",
+    )
+    await db_session.commit()
+    inventory = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    assert inventory.mcp_tokens.count == baseline.mcp_tokens.count + 3
+    deleted = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
+    assert deleted.db.mcp_tokens == baseline.mcp_tokens.count + 3
+    async with db_session_factory() as db:
+        assert all([await mcp_tokens.get_mcp_token(db, jti=jti) is None for jti in ids[:3]])
+        assert await mcp_tokens.get_mcp_token(db, jti=ids[3]) is not None
+        [security] = [
+            row
+            for row in await security_audit.list_events(db, tenant_id=tenant.id)
+            if row.token_jti == ids[0]
+        ]
+        assert (
+            security.account_id,
+            security.platform_user_id,
+            security.content_hmac,
+            security.token_kind,
+            security.token_jti,
+        ) == (None, None, None, "cli", ids[0])
+        [entry] = await web_audit.list_recent(db, tenant_id=tenant.id)
+        assert (entry.actor_account_id, entry.action, entry.target, entry.detail) == (
+            None,
+            "Created a company-data key",
+            "Profile",
+            None,
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "home",
+        "cli",
+        "platform",
+        "preserved",
+        "opted-out",
+        "unrelated",
+        "non-chat",
+        "unreadable",
+        "disappeared",
+    ],
+)
+async def test_deletion_scope_uses_home_linked_and_preserved_receivers(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sm.begin() as session:
+        home = await make_tenant(
+            session, platform="web" if case == "non-chat" else "discord", workspace_id="home"
+        )
+        account = await make_account(session, tenant=home)
+        foreign = await make_tenant(session, workspace_id="foreign")
+        if case == "cli":
+            await make_cli_principal(session, tenant=foreign, account=account)
+        elif case == "platform":
+            await make_platform_principal(
+                session, tenant=foreign, account=account, platform="discord", external_id="user-1"
+            )
+        elif case == "unreadable":
+            await session.execute(
+                update(Tenant).where(Tenant.id == home.id).values(external_id=" bad")
+            )
+        before = (
+            (
+                await erasure_work.ensure_work(
+                    session,
+                    account_id=account.id,
+                    workspace="discord:foreign",
+                    server="records",
+                    issuer="example",
+                    origin="https://records.example:443",
+                ),
+            )
+            if case == "preserved"
+            else ()
+        )
+
+    workspace = {"cli": "foreign", "platform": "foreign", "unrelated": "unrelated"}.get(
+        case, "home"
+    )
+    door = DoorServer.model_validate(
+        {
+            "name": "records",
+            "url": "https://records.example/mcp",
+            "issuer": "example",
+            "audience": "records",
+            "workspaces": [f"discord:{workspace}"],
+            "door": {"tools": [], "erasure": case != "opted-out"},
+        }
+    )
+    if case == "disappeared":
+        read = privacy_module.read_only_snapshot
+
+        @asynccontextmanager
+        async def disappeared(sessions):
+            async with sessions.begin() as session:
+                assert await accounts.get_account(session, account.id) is not None
+                await accounts.delete_account(session, account_id=account.id)
+            async with read(sessions) as session:
+                yield session
+
+        async def should_not_read(*_args, **_kwargs):
+            pytest.fail("the missing account has no receiver relationships to read")
+
+        monkeypatch.setattr(privacy_module, "read_only_snapshot", disappeared)
+        monkeypatch.setattr(privacy_module, "subject_of", should_not_read)
+        monkeypatch.setattr(erasure_capture, "routes_for_tenants", should_not_read)
+        with monkeypatch.context() as reads:
+            reads.setattr(erasure_work, "for_account", should_not_read)
+            got = await deletion_scope(
+                sm, account_id=account.id, doors=(door,), display_name="Example"
+            )
+    elif case == "unreadable":
+        with pytest.raises(StoreError) as error:
+            await deletion_scope(sm, account_id=account.id, doors=(), display_name="Example")
+        assert str(error.value) == (
+            "I couldn't check which connected servers would receive deletion requests. "
+            "Please try again."
+        )
+        return
+    else:
+        got = await deletion_scope(
+            sm,
+            account_id=account.id,
+            doors=() if case == "preserved" else (door,),
+            display_name="Example",
+        )
+
+    expected = (
+        "This deletes Example's records about you and tries to delete your conversations stored at Anthropic.",
+        "Shared agents and their memory stay, and other people may keep using them.",
+    )
+    if case in ("home", "cli", "platform", "preserved"):
+        expected = (
+            *expected,
+            (
+                "Connected servers may also have records about your account, such as sign-ins, links "
+                "and search receipts. Deletion requests to those servers may finish later. "
+                "Copied messages and files follow their original sources."
+            ),
+        )
+    assert got == expected
+    async with sm() as session:
+        assert await erasure_work.for_account(session, account_id=account.id) == before

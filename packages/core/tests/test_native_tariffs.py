@@ -291,6 +291,47 @@ def test_a_successor_row_takes_over_on_its_start_date(
 
 
 @pytest.mark.parametrize("model", OPT_IN_MODELS)
+def test_gemini_4_cache_writes_are_billed_from_their_start_date(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """From 2027-01-12 a write costs 1.25x input. Google reports no count, so it is an estimate."""
+
+    def cost(row: pricing.ProviderPrice, day: int, written: int | None) -> Decimal | None:
+        turn = usage(
+            row,
+            input_cache_write_tokens=written,
+            observed_at=datetime(2027, 1, day, tzinfo=UTC),
+        )
+        assert pricing.unreported_cache_writes(turn, row) is (day == 12 and written is None)
+        return pricing.provider_cost_of(turn, row, infrastructure_usd=Decimal(0))
+
+    _clock(monkeypatch, date(2027, 1, 11))
+    before = pricing.provider_prices("gemini.inline_reuse")[("gemini", model)]
+    assert before.cache_write is None
+    _clock(monkeypatch, date(2027, 1, 12))
+    price = pricing.provider_prices("gemini.inline_reuse")[("gemini", model)]
+    assert price == replace(
+        before, checked_on=date(2027, 1, 12), cache_write=before.input * Decimal("1.25")
+    ), "no other rate changes"
+    assert pricing.provider_price_on(model, date(2027, 1, 12)) is price, "settlement picks it too"
+
+    unreported = cost(price, 12, None)
+    assert unreported is not None, "the turn settles"
+    assert unreported == cost(before, 11, None), "priced as if nothing was written"
+    counted = cost(price, 12, 40)
+    assert counted is not None
+    assert counted - unreported == 40 * before.input * Decimal("0.25") / 1_000_000, (
+        "a count is billed if Google ever reports one"
+    )
+
+
+def test_gemini_3_cache_writes_stay_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clock(monkeypatch, date(2027, 1, 12))
+    prices = pricing.provider_prices("gemini.inline_reuse")
+    assert prices[("gemini", "gemini-3.8-flash")].cache_write is None
+
+
+@pytest.mark.parametrize("model", OPT_IN_MODELS)
 def test_an_opt_in_model_never_lapses(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
     for day in (date(2026, 12, 1), date(2027, 1, 1), date(2035, 1, 1)):
         _clock(monkeypatch, day)

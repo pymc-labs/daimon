@@ -26,52 +26,27 @@ from daimon.core.errors import StoreError
 from daimon.core.logging_setup import configure_log_level
 from daimon.core.observability import (
     capture_exception_with_scope,
-    init_sentry,
     install_log_redaction,
 )
 from daimon.testing.secret_shapes import FIELD_SHAPES, TEXT_SHAPES, new_canary, plain
+from daimon.testing.sentry_capture import CapturingTransport, capture_sentry
 from rich.console import Console
 from rich.logging import RichHandler
-from sentry_sdk.transport import Transport
 
 TextSink = Callable[[str], str]
 
 
-class _Transport(Transport):
-    def __init__(self) -> None:
-        super().__init__()
-        self.payloads: list[object] = []
-
-    def capture_envelope(self, envelope: object) -> None:
-        for item in envelope.items:  # type: ignore[attr-defined]
-            self.payloads.append(item.payload.json or item.payload.bytes)
-
-
 @pytest.fixture
-def sentry_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Transport]:
-    transport = _Transport()
-    real_init = sentry_sdk.init
-    monkeypatch.setattr(sentry_sdk, "init", lambda *a, **k: real_init(*a, transport=transport, **k))
-    init_sentry(
-        dsn="https://public@o0.ingest.sentry.io/0",
-        environment="test",
-        process="mcp",
-        release=None,
-        traces_sample_rate=1.0,
-        integrations=[],
-    )
-    try:
+def sentry_transport() -> Iterator[CapturingTransport]:
+    with capture_sentry() as transport:
         yield transport
-    finally:
-        sentry_sdk.flush()
-        sentry_sdk.init()
 
 
 def _raise(text: str) -> None:
     raise RuntimeError(text)
 
 
-def _sink_sentry(transport: _Transport, text: str) -> str:
+def _sink_sentry(transport: CapturingTransport, text: str) -> str:
     transport.payloads.clear()
     try:
         _raise(text)
@@ -338,7 +313,7 @@ def _assert_clean(rendered: str, canary: str, sink: str) -> None:
 @pytest.mark.parametrize("shape", sorted(TEXT_SHAPES))
 def test_text_shape_leaks_through_no_sink(
     shape: str,
-    sentry_transport: _Transport,
+    sentry_transport: CapturingTransport,
     capfd: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -403,7 +378,7 @@ def test_field_shape_leaks_through_no_log_chain(
 
 
 def test_ordinary_text_survives_every_sink(
-    sentry_transport: _Transport,
+    sentry_transport: CapturingTransport,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -415,7 +390,7 @@ def test_ordinary_text_survives_every_sink(
 
 
 def test_sentry_logging_integration_keeps_the_exception_but_not_the_secret(
-    sentry_transport: _Transport,
+    sentry_transport: CapturingTransport,
 ) -> None:
     """Output handlers get a redacted copy; Sentry's own handler keeps exc_info."""
     canary = new_canary()

@@ -10,6 +10,7 @@ import pytest
 from anthropic import AsyncAnthropic, ConflictError
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsMemoryStore
 from daimon.core import mcp_attach, memory_view
+from daimon.core.memory_store import AnthropicMemoryStore
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_memory_store, create_memory_store
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -79,7 +80,9 @@ async def test_memory_view_keeps_prefixes_order_and_selected_read(
         page = await before.beta.memory_stores.memories.list("store", path_prefix="/")
         if operation == "paths":
             expected = sorted([item.path async for item in page if item.type == "memory"])
-            actual = await memory_view.list_memory_paths(after, "store", scope=SCOPE)
+            actual = await memory_view.list_memory_paths(
+                AnthropicMemoryStore(after, "store", SCOPE)
+            )
         else:
             expected = None
             async for item in page:
@@ -89,7 +92,9 @@ async def test_memory_view_keeps_prefixes_order_and_selected_read(
                     )
                     expected = value.content or ""
                     break
-            actual = await memory_view.get_memory_content(after, "store", selected, scope=SCOPE)
+            actual = await memory_view.get_memory_content(
+                AnthropicMemoryStore(after, "store", SCOPE), selected
+            )
         assert actual == expected
     equal_requests(old, new)
 
@@ -178,6 +183,7 @@ async def test_memory_archive_keeps_request_and_clears_binding_after_404(
 ) -> None:
     from anthropic import NotFoundError
     from daimon.core import memory_resource as host
+    from daimon.core.stores import selfhosted_memory
 
     agent_id = uuid.UUID(int=2)
     body = (
@@ -212,6 +218,7 @@ async def test_memory_archive_keeps_request_and_clears_binding_after_404(
     monkeypatch.setattr(host, "list_personal_memory_stores_for_agent", no_personal)
     monkeypatch.setattr(host, "list_channel_memory_stores_for_agent", no_personal)
     monkeypatch.setattr(host, "clear_memory_store", clear)
+    monkeypatch.setattr(selfhosted_memory, "archive_stores_for_agent", no_personal)
     original_archive = archive_memory_store
 
     async def scoped_archive(client: AsyncAnthropic, store_id: str, *, scope: Scope) -> None:
@@ -370,6 +377,7 @@ async def test_mcp_attachment_recomputes_version_and_access_check_after_conflict
             after,
             "agent",
             server_name="external",
+            door_names=frozenset(),
             url="https://example.test/mcp",
             replace_allowed=True,
             before_update=authorize,

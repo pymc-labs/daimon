@@ -915,7 +915,7 @@ async def test_queued_followup_drains_even_when_originating_turn_fails(
     thread_id = 77777777
     entered = asyncio.Event()
     release = asyncio.Event()
-    orchestrate_calls: list[str | None] = []
+    orchestrate_calls: list[tuple[str | None, bool]] = []
 
     async def fake_orchestrate(
         message: discord.Message,
@@ -928,9 +928,10 @@ async def test_queued_followup_drains_even_when_originating_turn_fails(
         admitted_message_ids: tuple[str, ...] = (),
         query_messages: tuple[discord.Message, ...] = (),
         unprompted: bool = False,
+        live_typed_mention: bool = False,
         failure_surface: object = None,
     ) -> None:
-        orchestrate_calls.append(content_override)
+        orchestrate_calls.append((content_override, live_typed_mention))
         if created_thread_ids is not None:
             # Mirrors real _orchestrate: register immediately, report back.
             queued_bot._processing.add(thread_id)  # pyright: ignore[reportPrivateUsage]
@@ -945,21 +946,16 @@ async def test_queued_followup_drains_even_when_originating_turn_fails(
     thread_followup = _make_thread_message(content="queued-during-failure", thread_id=thread_id)
 
     task = asyncio.create_task(queued_bot.on_message(channel_msg))
-    await entered.wait()
-    entered.clear()
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        await asyncio.wait_for(queued_bot.on_message(thread_followup), timeout=2.0)
+        assert queued_bot._pending[thread_id] == [thread_followup]  # pyright: ignore[reportPrivateUsage]
+    finally:
+        release.set()
+        # Two failure renders and database cleanup run before the drain ends.
+        await asyncio.wait_for(task, timeout=10.0)
 
-    # Bounded, not indefinite: on pre-fix code the follow-up dives straight
-    # into the handler and blocks on `release.wait()` instead of queueing.
-    await asyncio.wait_for(queued_bot.on_message(thread_followup), timeout=2.0)
-    assert queued_bot._pending[thread_id] == [thread_followup]  # pyright: ignore[reportPrivateUsage]
-
-    release.set()
-    # must not raise -- _handle_mention's own boundary absorbs the failure
-    # The drain includes two failure renderings and database cleanup; bound the
-    # whole operation without making a shared host's SQL latency the assertion.
-    await asyncio.wait_for(task, timeout=10.0)
-
-    assert orchestrate_calls == [None, "queued-during-failure"], (
+    assert orchestrate_calls == [(None, False), ("queued-during-failure", False)], (
         "the queued follow-up must still run its drain turn after the "
         "originating turn failed, never be silently discarded"
     )

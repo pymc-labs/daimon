@@ -65,7 +65,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_unknown_error import (
     BetaManagedAgentsUnknownError,
 )
 from daimon.core import headless_runner, usage_sweep
-from daimon.core.config import McpSettings
+from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_BILLING_EXEMPT,
     MA_METADATA_KEY_WORKFLOW_RUN,
@@ -74,6 +74,8 @@ from daimon.core.defaults.metadata import (
 from daimon.core.errors import TurnError
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.rule_views import RoutineOrigin
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
 from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import StepTools
@@ -89,7 +91,7 @@ from mux.testing.drivers.anthropic.ma import (
     sse_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
-from pydantic import HttpUrl, SecretStr
+from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .turn_io_support import HeadlessIdentity, TurnIOSpy
@@ -1738,9 +1740,9 @@ async def test_headless_result_callback_only_receives_completed_turns(reason):
     assert seen == ([state] if reason == "completed" else [])
 
 
-@pytest.mark.parametrize("answers_only_owner", [True, False])
+@pytest.mark.parametrize("case", ["private", "posted", "routine-off", "workflow-off"])
 async def test_a_routines_owner_memory_is_mounted_read_only_only_when_asked(
-    answers_only_owner: bool,
+    case: str,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     run_turn: RunTurn,
@@ -1765,9 +1767,39 @@ async def test_a_routines_owner_memory_is_mounted_read_only_only_when_asked(
         account_id=owner.id,
         memory_store_id="memstore_owner",
     )
+    memory_off = case.endswith("-off")
+    settings = None
+    if memory_off:
+        settings = Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://offline/db")),
+            anthropic=AnthropicSettings(api_key=SecretStr("offline")),
+        )
+        for key in ("memory_shared", "memory_personal", "memory_channel"):
+            await set_feature_value(
+                db_session,
+                tenant_id=tenant.id,
+                target=FeatureTarget("workspace"),
+                key=key,
+                value="off",
+                locked=True,
+                set_by=None,
+                surface="cli",
+            )
     await db_session.commit()
     bodies: list[dict[str, Any]] = []
     client = _build_client(_idle_events(), session_create_capture=bodies)
+    step = (
+        headless_runner.StepTurn(
+            tools=StepTools(),
+            decide=lambda base: base,
+            workflow_run_id=uuid.uuid4(),
+            workflow_step_id=uuid.uuid4(),
+            on_session=AsyncMock(return_value=None),
+        )
+        if case == "workflow-off"
+        else None
+    )
+    answers_only_owner = case != "posted"
     await run_turn(
         anthropic=client,
         agent_id="agent_x",
@@ -1780,16 +1812,23 @@ async def test_a_routines_owner_memory_is_mounted_read_only_only_when_asked(
         origin="routine",
         tool_safety=OPEN_TOOL_SAFETY,
         personal_memory=answers_only_owner,
+        feature_settings=settings,
+        step=step,
+        origin_place=(
+            None
+            if answers_only_owner
+            else RoutineOrigin("room", None, frozenset(), "routine:r1", reads_inside=True)
+        ),
     )
     mounts = {
         r["memory_store_id"]: r["access"]
-        for r in bodies[0]["resources"]
+        for r in bodies[0].get("resources", [])
         if r["type"] == "memory_store"
     }
     expected = {"memstore_shared": "read_only"}
     if answers_only_owner:
         expected["memstore_owner"] = "read_only"
-    assert mounts == expected
+    assert mounts == ({} if memory_off else expected)
 
 
 async def test_a_held_routine_fire_reads_only_its_channels_store_read_only(
@@ -1930,8 +1969,9 @@ async def test_headless_role_gated_target_refuses_an_owner_without_the_role(
     created: list[dict[str, Any]] = []
     sent: list[dict[str, Any]] = []
     client = _build_client([], session_create_capture=created, send_capture=sent)
+    reason = "membership_unavailable" if facts == "unreadable" else "invoker_not_allowed"
     try:
-        with pytest.raises(AdmissionDenied, match="invoker_not_allowed"):
+        with pytest.raises(AdmissionDenied, match=reason):
             await run_turn(
                 anthropic=client,
                 agent_id="agent_x",
@@ -1997,14 +2037,13 @@ async def test_routine_receives_shared_repo_memory_only(
 @pytest.mark.parametrize(
     ("auth", "requester_meta"), [("bearer", True), ("bearer", False), ("signed", False)]
 )
-async def test_routine_relay_claim_only_when_a_server_names_the_requester_or_the_routine(
+async def test_routine_relay_claim_names_the_fire_for_each_identity_server(
     auth: Literal["signed", "bearer"],
     requester_meta: bool,
     run_turn: RunTurn,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An older MCP image rejects the routine claim keys, so only a deployment with a server
-    that reads them sends them."""
+    """Placement is part of the credential even when the upstream gets a bearer."""
     from daimon.core.config import (
         AnthropicSettings,
         DatabaseSettings,
@@ -2059,16 +2098,10 @@ async def test_routine_relay_claim_only_when_a_server_names_the_requester_or_the
             )
     finally:
         current_intake_execution.reset(fire)
-    signed = auth == "signed"
-    named = requester_meta or signed
-    assert seen["relay_routine_id"] == (routine_id if named else None)
-    assert seen["relay_owner"] == ("42" if named else None)
-    assert seen["relay_destination"] == ("channel:9:" if signed else None), (
-        "only a signed deployment adds the destination an older image would refuse"
-    )
-    assert seen["relay_execution"] == (execution if signed else None), (
-        "the fire the run is in, beside its destination: the relay signs only while it runs"
-    )
+    assert seen["relay_routine_id"] == routine_id
+    assert seen["relay_owner"] == "42"
+    assert seen["relay_destination"] == "channel:9:"
+    assert seen["relay_execution"] == execution
 
 
 @pytest.mark.parametrize(

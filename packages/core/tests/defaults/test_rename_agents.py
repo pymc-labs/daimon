@@ -7,13 +7,17 @@ import datetime as dt
 import re
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 from anthropic import APIStatusError, AsyncAnthropic
-from daimon.core import agent_rename
+from daimon.core import agent_lifecycle, agent_rename
 from daimon.core._models import TenantAccessPolicyRecord
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
+from daimon.core.agent_lifecycle import archive_agent_and_cleanup
 from daimon.core.agent_rename import AgentRenameRefused, AgentRenameResult, rename_user_agent
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.defaults import _reconcile, apply_defaults
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
@@ -23,23 +27,27 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.rename_agents import (
     SeededRename,
+    agent_scope,
     move_seeded_rename,
     rename_seeded_agent,
 )
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ModelRef
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     build_fake_anthropic,
     list_response,
     make_fake_ma_handler,
 )
-from sqlalchemy import bindparam, text
+from sqlalchemy import bindparam, select, text
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..stores.test_selfhosted_resources import agent_spec, scope
@@ -130,7 +138,9 @@ async def _apply(
         return agents(request)
 
     client = build_fake_anthropic(handler)
-    return await apply_defaults(factory, client, root, dry_run=dry_run, run_preflight=False)
+    return await apply_defaults(
+        factory, client, root, dry_run=dry_run, run_preflight=False, door_names=frozenset()
+    )
 
 
 async def test_apply_when_fresh_tenant_then_creates_default_without_rename(
@@ -321,7 +331,7 @@ async def test_apply_when_selfhosted_rename_unsafe_then_defers_and_moves_nothing
         db_session,
         "SELECT name FROM selfhosted_agents WHERE tenant_id = :t AND archived_at IS NULL ORDER BY 1",
     )
-    assert records == sorted(names), "both self-hosted records keep their names"
+    assert sorted(records) == sorted(names), "both self-hosted records keep their names"
 
 
 async def test_rename_when_nothing_pending_then_returns_without_taking_the_lock(
@@ -803,7 +813,7 @@ async def test_rename_user_agent_when_update_lands_but_errors_then_undo_still_re
     assert names == [_OWN], "the database rolled back"
 
 
-async def test_rename_user_agent_when_undoing_then_still_holds_the_tenant_lock(
+async def test_rename_user_agent_when_undoing_then_still_holds_its_locks(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     db_engine: AsyncEngine,
@@ -811,28 +821,45 @@ async def test_rename_user_agent_when_undoing_then_still_holds_the_tenant_lock(
 ) -> None:
     await _tenant_with_routines(db_session, _OWN)
     state = FakeMAState()
-    _seed(state, _own_agent())
+    _seed(
+        state,
+        ma_agent(
+            id="ag_internal",
+            name="provider-name",
+            tenant_id=_TENANT,
+            metadata={MA_METADATA_KEY_NAME: _OWN},
+        ),
+        _seeded_default(),
+    )
     free: list[bool] = []
     real = agent_rename._move_back  # pyright: ignore[reportPrivateUsage]
-    key = {"k": _reconcile.reconcile_lock_key(_TENANT)}
+    keys = [
+        _reconcile.reconcile_lock_key(_TENANT),
+        f"agent_name:{_TENANT}:{_OWN}",
+        f"agent_name:{_TENANT}:default",
+        f"agent_name:{_TENANT}:provider-name",
+        f"agent_name:{_TENANT}:daimon",
+        f"agent_name:{_TENANT}:default-seeded-retired-20261121",
+    ]
 
     async def probe(*args: object, **kwargs: object) -> None:
         # The test factory shares one connection, so ask from another one.
         async with db_engine.connect() as other:
-            got = await other.scalar(
-                text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))"), key
-            )
-            if got:
-                await other.execute(text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), key)
-        free.append(bool(got))
+            for key in keys:
+                got = await other.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k, 0))"), {"k": key}
+                )
+                free.append(bool(got))
         await real(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(agent_rename, "_move_back", probe)
 
     with pytest.raises(APIStatusError):
-        await _rename_own(db_session_factory, state, refuse_update="ag_internal")
+        await _rename_own(
+            db_session_factory, state, refuse_update="ag_internal", replace_seeded=True
+        )
 
-    assert free == [False], "an apply cannot take the lock while the undo runs"
+    assert free == [False] * len(keys), "apply, archive and create must wait for the undo"
 
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
@@ -865,3 +892,189 @@ async def test_rename_user_agent_when_both_names_have_entries_then_refuses_namin
     assert not [r for r in requests if r.startswith("POST")], "nothing was written"
     names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
     assert names == [_OWN], "the database is unchanged"
+
+
+async def _record_tenant(
+    db_session: AsyncSession, factory: async_sessionmaker[AsyncSession], *names: str, provider: str
+) -> dict[str, str]:
+    """The cli tenant with a routine and a policy rule on `daimon-internal`, and one
+    record per name that Daimon keeps (its ids by name)."""
+    tenant = await make_tenant(db_session, platform="cli", workspace_id="local")
+    account = await make_account(db_session, tenant=tenant)
+    await make_routine(db_session, tenant=tenant, agent_name=_OWN)
+    db_session.add(
+        TenantAccessPolicyRecord(tenant_id=tenant.id, policy={"agent_rules": {_OWN: {"x": 1}}})
+    )
+    await db_session.commit()
+    agents = SelfHostedAgents(factory)
+    ids: dict[str, str] = {}
+    for name in names:
+        spec = agent_spec(name).model_copy(update={"model": ModelRef(provider=provider, id="m")})
+        created = await agents.create(scope(str(_TENANT), str(account.id)), spec, key=name)
+        ids[name] = created.ref.id
+    return ids
+
+
+def _client_for_records(keyed: bool) -> AsyncAnthropic:
+    """No Claude agent: a keyed install lists none, a keyless one never reaches Anthropic."""
+    if keyed:
+        return build_fake_anthropic(make_fake_ma_handler(FakeMAState()))
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"a keyless install reached Anthropic: {request.url.path}")
+
+    client = build_fake_anthropic(refuse)
+    client.api_key = ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    return client
+
+
+@pytest.mark.parametrize("keyed", [False, True], ids=["keyless", "keyed"])
+@pytest.mark.parametrize(
+    ("provider", "prefix"), [("selfhosted", "sh_agent_"), ("openai", "dm_agent_")]
+)
+async def test_rename_user_agent_when_daimon_keeps_the_record_then_renames_it_and_its_names(
+    keyed: bool,
+    provider: str,
+    prefix: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    ids = await _record_tenant(db_session, db_session_factory, _OWN, provider=provider)
+    assert ids[_OWN].startswith(prefix)
+
+    result = await rename_user_agent(
+        _client_for_records(keyed),
+        db_session_factory,
+        tenant_id=_TENANT,
+        old=_OWN,
+        new="helper",
+    )
+
+    assert result.plan.agent.id == ids[_OWN]
+    row = (
+        await db_session.execute(
+            text("SELECT id, name, spec->'metadata'->>'daimon_name' FROM selfhosted_agents")
+        )
+    ).one()
+    assert tuple(row) == (ids[_OWN], "helper", "helper"), "the record keeps its id under the name"
+    names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
+    assert names == ["helper"], "what is keyed by the name follows"
+    policy = await db_session.scalar(
+        text("SELECT policy->'agent_rules' FROM tenant_access_policies WHERE tenant_id = :t"),
+        {"t": _TENANT},
+    )
+    assert policy == {"helper": {"x": 1}}
+
+
+async def test_rename_and_archive_take_records_before_the_policy_row(
+    db_session: AsyncSession,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    ids = await _record_tenant(db_session, sessions, "a", "b", provider="selfhosted")
+    await set_access_policy(
+        db_session,
+        tenant_id=_TENANT,
+        policy=TenantAccessPolicy(
+            agent_rules={"a": AgentRule(runs_in=("c1",)), "b": AgentRule(runs_in=("c2",))}
+        ),
+    )
+    await db_session.commit()
+    archive_has_records = asyncio.Event()
+    rename_entered_move = asyncio.Event()
+    move = agent_rename.rename_on_provider
+    cleanup = agent_lifecycle._forget_archived_agent  # pyright: ignore[reportPrivateUsage]
+
+    async def move_agent(*args: Any, **kwargs: Any) -> None:
+        rename_entered_move.set()
+        await move(*args, **kwargs)
+
+    async def clean_up_after_archive(session: AsyncSession, **kwargs: Any) -> None:
+        archive_has_records.set()
+        await rename_entered_move.wait()
+        blocked = text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = 'advisory' "
+            "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        )
+        while not await session.scalar(blocked):
+            await asyncio.sleep(0)
+        # The rename is waiting for the archive's record lock. Probe the policy
+        # row without waiting so an inversion fails before forming a deadlock.
+        await session.execute(
+            select(TenantAccessPolicyRecord.tenant_id)
+            .where(TenantAccessPolicyRecord.tenant_id == _TENANT)
+            .with_for_update(nowait=True)
+        )
+        await cleanup(session, **kwargs)
+
+    monkeypatch.setattr(agent_rename, "rename_on_provider", move_agent)
+    monkeypatch.setattr(agent_lifecycle, "_forget_archived_agent", clean_up_after_archive)
+    async with (
+        _client_for_records(False) as client,
+        asyncio.timeout(30),
+        asyncio.TaskGroup() as tasks,
+    ):
+        tasks.create_task(
+            archive_agent_and_cleanup(
+                client,
+                sessions,
+                tenant_id=_TENANT,
+                name="b",
+                agent=ma_agent(id=ids["b"], name="b", tenant_id=_TENANT),
+                scope=agent_scope(ids["b"], _TENANT),
+            )
+        )
+        await archive_has_records.wait()
+        rename = tasks.create_task(
+            rename_user_agent(client, sessions, tenant_id=_TENANT, old="a", new="a2")
+        )
+
+    assert rename.result().plan.agent.id == ids["a"]
+    assert await _names(
+        db_session,
+        "SELECT name FROM selfhosted_agents WHERE tenant_id = :t AND archived_at IS NULL",
+    ) == ["a2"]
+    policy = await load_access_policy(db_session, tenant_id=_TENANT)
+    assert policy.agent_rules == {"a2": AgentRule(runs_in=("c1",))}
+
+
+async def test_rename_undoes_the_provider_move_if_the_policy_write_fails(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _tenant_with_routines(db_session, _OWN)
+    state = FakeMAState()
+    _seed(state, _own_agent())
+
+    async def fail_policy_write(session: AsyncSession, **_kwargs: Any) -> None:
+        assert list(_live(state)) == ["helper"], "the provider move comes before the policy write"
+        await session.execute(text("SELECT 1 / 0"))
+
+    monkeypatch.setattr(agent_rename, "rename_policy_keys", fail_policy_write)
+    with pytest.raises(DBAPIError, match="division by zero"):
+        await _rename_own(db_session_factory, state, new="helper")
+
+    assert list(_live(state)) == [_OWN]
+    assert await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t") == [
+        _OWN
+    ]
+
+
+async def test_rename_user_agent_when_a_record_holds_the_new_name_then_refuses(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    await _record_tenant(db_session, db_session_factory, _OWN, "helper", provider="selfhosted")
+
+    with pytest.raises(AgentRenameRefused, match="its own agent named 'helper'"):
+        await rename_user_agent(
+            _client_for_records(False),
+            db_session_factory,
+            tenant_id=_TENANT,
+            old=_OWN,
+            new="helper",
+        )
+
+    names = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
+    assert names == [_OWN], "nothing moved"

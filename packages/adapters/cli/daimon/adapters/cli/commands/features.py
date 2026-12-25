@@ -108,6 +108,7 @@ def _edit_deps(rt: CliRuntime) -> AgentEditDeps:
         client=rt.anthropic,
         session_factory=rt.sessionmaker,
         public_url=str(url) if url is not None else None,
+        door_names=rt.settings.mcp_identity.door_names,
         denied_tools=rt.settings.tool_safety.denied,
         resolver_cache=rt.resolver_cache,
         deployment_default=rt.deployment_default,
@@ -537,7 +538,11 @@ def features_import_env_command() -> None:
 
     async def run() -> None:
         settings = load_settings()
-        async with build_runtime(settings) as rt, rt.sessionmaker() as session, session.begin():
+        async with (
+            build_runtime(settings, role="migrate") as rt,
+            rt.sessionmaker() as session,
+            session.begin(),
+        ):
             count = await import_env(session, settings)
         console.print(f"wrote {count} setting(s)")
 

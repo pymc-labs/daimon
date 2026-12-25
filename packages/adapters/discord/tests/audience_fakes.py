@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import httpx
-from daimon.adapters.discord.audience_rest import DiscordRestReader
+from daimon.core.discord_rest import DiscordRestReader
 from pydantic import SecretStr
 
 GUILD = 4000
@@ -148,12 +148,25 @@ class RestServer:
                 "id": "1",
                 "type": 0,
                 "name": "planning",
+                "parent_id": None,
                 "permission_overwrites": rest_internal_only(),
             },
-            {"id": "2", "type": 0, "name": "guest", "permission_overwrites": guest},
+            {
+                "id": "2",
+                "type": 0,
+                "name": "guest",
+                "parent_id": None,
+                "permission_overwrites": guest,
+            },
         ]
         self.threads: list[dict[str, Any]] = [
-            {"id": "3", "type": 12, "name": "thread", "parent_id": "1"}
+            {
+                "id": "3",
+                "type": 12,
+                "name": "thread",
+                "parent_id": "1",
+                "thread_metadata": {"archived": False},
+            }
         ]
         self.members: list[dict[str, Any]] = [
             *(rest_member(10 + n, CORE) for n in range(5)),
@@ -171,6 +184,7 @@ class RestServer:
             return {
                 "id": str(self.guild_id),
                 "owner_id": str(self.owner_id),
+                "features": [],
                 "roles": [{"id": str(i), "permissions": str(p)} for i, p in self.roles.items()],
             }
         if route == "channels":
@@ -200,7 +214,7 @@ class RestDiscord:
         return httpx.Response(200, json=server.payload(route, request.url.params))
 
     def reader(self, **kwargs: Any) -> DiscordRestReader:
-        options: dict[str, Any] = {"retry_backoff_s": 0.001, **kwargs}
+        options: dict[str, Any] = {"retry_backoff_s": 0, **kwargs}
         return DiscordRestReader(
             SecretStr("fictional-token"),
             api=API,

@@ -1,11 +1,11 @@
 name: Contract
 
 # Dispatch-only by construction (D-14): no push/pull_request/schedule trigger
-# exists anywhere in this file. The 16 `contract`-marked test files run real
-# Managed Agents API calls against the staging Anthropic workspace, and the
-# shared conftest destructively wipes that entire workspace before and after
-# each module (delete_entire_workspace_for_testing) — that must never fire
-# from an automatic trigger.
+# exists anywhere in this file. The `contract`-marked tests make real, paid
+# Managed Agents calls in the staging Anthropic workspace. Each module deletes
+# only what it created. The CLI's contract_flows and test_default_mcp_wiring.py are
+# left out: applying the defaults changes what it finds, so they need a workspace
+# of their own, marked disposable.
 #
 # The dedicated contract service account and its single-secret IAM grant are
 # defined in the operator's own cloud configuration, outside this repository:
@@ -75,20 +75,12 @@ jobs:
           printf 'DAIMON_TEST_ANTHROPIC_API_KEY=%s\n' "$KEY" >> "$GITHUB_ENV"
 
       - name: pytest (contract, staging)
-        run: uv run pytest -m contract -n auto --durations=50
-
-      # Best-effort immediate re-seed of the just-wiped staging Anthropic
-      # workspace so it isn't left empty between this run and the mandatory
-      # manual heal: this step alone does NOT update the real staging
-      # deployment's database, only this job's own throwaway Postgres, so an
-      # operator still has to repair the running deployment's now-stale agent
-      # references by hand.
-      - name: Best-effort workspace re-seed (deployment scope)
-        if: always()
-        env:
-          DAIMON_ANTHROPIC__API_KEY: ${{ env.DAIMON_TEST_ANTHROPIC_API_KEY }}
-          # Point at the migrated test DB — the job-level DAIMON_DATABASE__URL
-          # names the service container's default `daimon` database, which
-          # never receives migrations in this job.
-          DAIMON_DATABASE__URL: ${{ env.DAIMON_DATABASE__TEST_URL }}
-        run: uv run daimon defaults apply
+        # The folders are named because several packages' conftest.py cannot load together.
+        # One worker keeps a whole file, so its paid sessions are made once.
+        run: >-
+          uv run pytest -m contract -n 2 --dist loadfile --durations=50
+          packages/core/tests/contracts packages/core/tests/test_pricing.py
+          --ignore packages/core/tests/contracts/test_default_mcp_wiring.py
+          packages/adapters/discord/tests/contracts packages/adapters/mcp/tests/integration
+          packages/adapters/mcp/tests/services/test_gemini_contract.py
+          tests/integration/test_report_flow.py

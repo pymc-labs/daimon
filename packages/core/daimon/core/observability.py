@@ -54,6 +54,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+import regex
 import sentry_sdk
 import structlog
 from daimon.core.release import current_release
@@ -104,18 +105,44 @@ _SECRET_NAME_EXACT: frozenset[str] = frozenset(
         "accountkey",
     }
 )
-_SECRET_NAME_PATTERN = re.compile(
+_SECRET_NAME_STEMS = (
     r"token|secret|passw|pass[_-]?phrase|pwd|api[_-]?key|apikey|auth|cookie|session|signature|"
     r"credential|"
-    r"private[_-]?key|verifier|bearer|(?:^|[_.-])(?:keys?|sig|dsn)$"
+    r"private[_-]?key|verifier|bearer"
 )
+_SECRET_NAME_SUFFIXES = r"keys?|sig|dsn"
+_SECRET_NAME_PATTERN = re.compile(rf"{_SECRET_NAME_STEMS}|(?:^|[_.-])(?:{_SECRET_NAME_SUFFIXES})$")
+_TOKEN_COUNT_PREFIXES = r"input|output|prompt|completion|total|num|max|min|reasoning"
+_TOKEN_COUNT_NAME = rf"(?:{_TOKEN_COUNT_PREFIXES}|cache(?:_[a-z]+)*)_tokens?"
 # Names that contain a secret-looking word but carry counts, ids or labels.
 _SECRET_NAME_ALLOW = re.compile(
     r"^(?:author|authors|authored|authority|author_id|key_name|key_names|idempotency_key)$"
-    r"|^(?:input|output|prompt|completion|total|num|max|min|reasoning|cache(?:_[a-z]+)*)_tokens?$"
+    rf"|^{_TOKEN_COUNT_NAME}$"
     # Ids, counts and flags: `ma_session_id`, `sessions_deleted`,
     # `exempt_sessions`, `token_present`, `key_count`.
     r"|session_id$|^sessions_[a-z_]+$|^[a-z_]+_sessions$|_present$|_count$"
+)
+_APPROVAL_WEAK = frozenset({"auth", "session", "key", "sig", "dsn"})
+_APPROVAL_STRONG = frozenset(
+    stem
+    for stem in _SECRET_NAME_STEMS.replace("[_-]?", "").split("|")
+    if stem not in _APPROVAL_WEAK
+) | {"signingkey", "accesskey", "oauthcode", "oauthstate"}
+_APPROVAL_EXACT = frozenset(
+    re.sub(r"[\W_]+", "", name) for name in _SECRET_NAME_EXACT if len(name) > 1
+)
+_APPROVAL_WORDS = frozenset(
+    word
+    for name in _APPROVAL_WEAK | _APPROVAL_EXACT
+    for word in (name, name.removesuffix("s") + "s")
+)
+_APPROVAL_WORD_BOUNDARY = regex.compile(
+    r"[^\p{L}\p{N}]+|(?<=[\p{Lowercase}\p{Nd}\p{Numeric_Type=Digit}])(?=\p{Uppercase})"
+    r"|(?<=\p{Uppercase})(?=\p{Uppercase}\p{Lowercase})"
+)
+_APPROVAL_TOKEN_COUNTS = re.compile(
+    rf"(?:{_TOKEN_COUNT_PREFIXES}|cache(?:[\W_]*(?:creation[\W_]*input|"
+    r"(?:read|write)(?:[\W_]*input)?))?)[\W_]*tokens"
 )
 # OAuth's `code` and `state` are bearer material, but common words in prose, so
 # they are secret only in a query string (handled there) or an OAuth context.
@@ -204,13 +231,29 @@ _UNESCAPED_QUOTE = re.compile(r"""(?<!\\)((?:\\\\)*)(["'])""")
 _ESCAPED_QUOTE = re.compile(r"""(?<!\\)(?:\\\\)*\\(["'])""")
 
 
-def _is_secret_name(name: str, *, oauth: bool = False) -> bool:
+def is_secret_name(name: str, *, oauth: bool = False) -> bool:
     lowered = name.strip().lower()
     if oauth and lowered in _OAUTH_NAMES:
         return True
     if _SECRET_NAME_ALLOW.search(lowered):
         return False
     return lowered in _SECRET_NAME_EXACT or _SECRET_NAME_PATTERN.search(lowered) is not None
+
+
+def is_approval_secret_name(name: str) -> bool:
+    """Refuse secret material before preparing any part of an approval."""
+    lowered = name.strip().lower()
+    if lowered in _SECRET_NAME_EXACT:
+        return True
+    if _APPROVAL_TOKEN_COUNTS.fullmatch(lowered):
+        return False
+    words = [word.lower() for word in _APPROVAL_WORD_BOUNDARY.split(name) if word]
+    compact = "".join(words)
+    return (
+        compact in _APPROVAL_EXACT
+        or not _APPROVAL_WORDS.isdisjoint(words)
+        or any(stem in compact for stem in _APPROVAL_STRONG)
+    )
 
 
 def _redact_value(value: object, *, oauth: bool = False, depth: int = 0) -> object:
@@ -220,7 +263,7 @@ def _redact_value(value: object, *, oauth: bool = False, depth: int = 0) -> obje
     if isinstance(value, dict):
         out: dict[object, object] = {}
         for key, item in cast("dict[object, object]", value).items():
-            if isinstance(key, str) and _is_secret_name(key, oauth=oauth):
+            if isinstance(key, str) and is_secret_name(key, oauth=oauth):
                 out[key] = _REDACTED
             else:
                 out[key] = _redact_value(item, oauth=oauth, depth=depth + 1)
@@ -235,7 +278,7 @@ def _redact_value(value: object, *, oauth: bool = False, depth: int = 0) -> obje
                 continue
             # argv lists (CalledProcessError): `--password`, then its value.
             flag = _FLAG_NAME.match(item) if isinstance(item, str) else None
-            redact_next = flag is not None and _is_secret_name(flag.group(1), oauth=oauth)
+            redact_next = flag is not None and is_secret_name(flag.group(1), oauth=oauth)
             items.append(_redact_value(item, oauth=oauth, depth=depth + 1))
         return tuple(items) if isinstance(value, tuple) else items
     if isinstance(value, str):
@@ -424,14 +467,14 @@ def _secret_value_spans(text: str, *, oauth: bool) -> list[tuple[int, int]]:
     starts: list[int] = []
     if "'" in text or '"' in text:
         starts.extend(
-            m.end() for m in _QUOTED_KEY.finditer(text) if _is_secret_name(m.group(2), oauth=oauth)
+            m.end() for m in _QUOTED_KEY.finditer(text) if is_secret_name(m.group(2), oauth=oauth)
         )
     starts.extend(
-        m.end() for m in _NAME_VALUE.finditer(text) if _is_secret_name(m.group(1), oauth=oauth)
+        m.end() for m in _NAME_VALUE.finditer(text) if is_secret_name(m.group(1), oauth=oauth)
     )
     if "-" in text:
         starts.extend(
-            m.end() for m in _FLAG_VALUE.finditer(text) if _is_secret_name(m.group(1), oauth=oauth)
+            m.end() for m in _FLAG_VALUE.finditer(text) if is_secret_name(m.group(1), oauth=oauth)
         )
     if not starts:
         return []
@@ -552,7 +595,7 @@ def _redact_plain_text(text: str) -> str:
 def _redact_secret_keys(mapping: dict[str, object], *, oauth: bool = False) -> None:
     """Redact secret-named values in place, at any depth, including list items."""
     for key in list(mapping.keys()):
-        if _is_secret_name(key, oauth=oauth):
+        if is_secret_name(key, oauth=oauth):
             mapping[key] = _REDACTED
         else:
             mapping[key] = _redact_value(mapping[key], oauth=oauth)
@@ -563,7 +606,7 @@ def _redact_secret_keys(mapping: dict[str, object], *, oauth: bool = False) -> N
 # that report to Sentry (MCP uploads and Slack file proxy, Discord webhooks)
 # and the hosts' token routes.
 _CAPABILITY_PATHS = re.compile(
-    r"(/(?:uploads|upload|helper-files|publish|slack/file|recipients)/|/api/webhooks/\d{1,25}/)"
+    r"(/(?:uploads|upload|helper-files|skill-files|publish|slack/file|recipients)/|/api/webhooks/\d{1,25}/)"
     r"([^/?#\s'\"<>]{1,4096})"
 )
 # Defence in depth for routes not listed: a long path segment that looks like
@@ -697,7 +740,7 @@ def _scrub_request(request: dict[str, object]) -> None:
         typed = cast("dict[str, object]", headers)
         for name in list(typed.keys()):
             lowered = name.lower()
-            if _is_secret_name(lowered) or (
+            if is_secret_name(lowered) or (
                 lowered.startswith("x-") and ("token" in lowered or "key" in lowered)
             ):
                 typed[name] = _REDACTED
@@ -850,7 +893,7 @@ def _scrub_event_fields(event: Event, hint: Hint) -> Event | None:
     if isinstance(tags, dict):
         for key in list(tags.keys()):
             value = cast("object", tags[key])
-            if _is_secret_name(key):
+            if is_secret_name(key):
                 tags[key] = _REDACTED
             elif isinstance(value, str):
                 tags[key] = _redact_secret_text(value)
@@ -1136,7 +1179,7 @@ def _redact_log_field(key: str, value: object) -> object:
     """
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    if key not in _LOG_EXEMPT_FIELDS and key not in _LOG_NAME_FIELDS and _is_secret_name(key):
+    if key not in _LOG_EXEMPT_FIELDS and key not in _LOG_NAME_FIELDS and is_secret_name(key):
         return _REDACTED
     if isinstance(value, str):
         return _redact_secret_text(value)

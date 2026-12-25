@@ -8,7 +8,7 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { api } from "@/lib/api"
 import { Canvas } from "./Canvas"
 import type { AgentGithub } from "./setup/github"
-import type { Agent } from "./types"
+import type { Agent, Catalog } from "./types"
 
 vi.mock("@/lib/api", () => ({ api: { get: vi.fn() } }))
 
@@ -21,12 +21,12 @@ const github: AgentGithub = {
 const config = {
   name: "Analyst", purpose: "", avatar: "", model: { id: "claude-sonnet-5-5", effort: null }, system: "", skills: [], tools: [], mcp_servers: [], places: [],
 }
-const show = (details: boolean, extra: object = {}, select = () => {}, selected = "") => {
+const show = (details: boolean, extra: object = {}, select = () => {}, selected = "", catalog?: Catalog) => {
   const agent = { ...config, ...extra, id: "ag_w", can_view_details: details, nodes: [], owner: { id: "p_ada", name: "Ada" }, co_owners: [] } as unknown as Agent
   render(
     <QueryClientProvider client={new QueryClient()}>
       <MemoryRouter><TooltipProvider><ReactFlowProvider>
-        <Canvas agent={agent} config={agent} changed={new Set()} changedNodes={new Set()} selected={selected} select={select} ro={false} />
+        <Canvas agent={agent} config={agent} catalog={catalog} changed={new Set()} changedNodes={new Set()} selected={selected} select={select} ro={false} />
       </ReactFlowProvider></TooltipProvider></MemoryRouter>
     </QueryClientProvider>,
   )
@@ -36,6 +36,14 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
   vi.mocked(api.get).mockImplementation(async (path: string) => (path.endsWith("/github") ? github : path === "/api/agents" ? [] : path.includes("/knowledge") ? { shared: false, channels: [] } : []) as never)
+})
+
+describe("Canvas model card", () => {
+  it("states the price as the model list does, web search included", async () => {
+    const model = { id: "claude-sonnet-5-5", label: "Sonnet 5.5", backend: "anthropic", group: "Anthropic", in_usd: 3, out_usd: 15, web_search: true }
+    show(true, { model: { id: model.id, backend: "anthropic", effort: null } }, () => {}, "", { models: [model], tools: [] } as unknown as Catalog)
+    expect(await screen.findByLabelText("Model")).toHaveTextContent("Anthropic, $3 / $15 per M, with web search")
+  })
 })
 
 describe("Canvas GitHub card", () => {

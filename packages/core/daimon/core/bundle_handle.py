@@ -20,7 +20,11 @@ from datetime import datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-__all__ = ["BundleHandleClaims", "mint", "verify"]
+__all__ = ["HELD_PREFIX", "BundleHandleClaims", "held_bundle_id", "mint", "verify"]
+
+#: Starts the `file_id` of a handle for a bundle Daimon keeps itself, for an agent on a
+#: provider other than Claude: the rest is the id of its `agent_chat_bundle` row.
+HELD_PREFIX = "held_"
 
 
 class BundleHandleClaims(BaseModel):
@@ -31,6 +35,16 @@ class BundleHandleClaims(BaseModel):
     agent_id: uuid.UUID
     sha256: str
     exp: int
+
+
+def held_bundle_id(file_id: str) -> uuid.UUID | None:
+    """The kept bundle a handle's `file_id` names, or None for a Files API object."""
+    if not file_id.startswith(HELD_PREFIX):
+        return None
+    try:
+        return uuid.UUID(file_id[len(HELD_PREFIX) :])
+    except ValueError:
+        return None
 
 
 def _b64(raw: bytes) -> str:

@@ -13,9 +13,12 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from daimon.adapters.slack import app as app_module
 from daimon.adapters.slack.admin import SlackRequester
+from daimon.adapters.slack.external_access import TRY_AGAIN_NOTICE
 from daimon.adapters.slack.requester_org import decide_requester_org
 from daimon.core.turn_hold import RequesterOrg
+from daimon.testing.stopped_clock import stopped_clock
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.request import SocketModeRequest
 
@@ -137,29 +140,90 @@ def _submission(callback_id: str, *, user_team: str | None) -> SocketModeRequest
     )
 
 
-@pytest.mark.parametrize(("verdict", "allowed"), _VERDICTS)
+@pytest.mark.parametrize(
+    ("form", "verdict", "allowed", "unavailable"),
+    [
+        *(
+            pytest.param(form, *case.values, False, id=f"{form}-{case.id}")
+            for form in ("routines", "wrong-name", "matching-name", "paused")
+            for case in _VERDICTS
+        ),
+        pytest.param("wrong-name", None, False, True, id="unavailable"),
+    ],
+)
 async def test_a_submission_that_does_not_prove_membership_is_checked_before_it_runs(
-    verdict: SlackRequester | None, allowed: bool
+    verdict: SlackRequester | None,
+    allowed: bool,
+    form: str,
+    unavailable: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = _make_app()
     app._workspace_names[_HOST] = _HOST_NAME  # pyright: ignore[reportPrivateUsage]
     socket = _FakeSocketClient()
+    client = _slack_client()
+    client.views_update = AsyncMock()
+    app.runtime.settings.privacy.delete_enabled = form != "paused"
+    if unavailable:
+        monkeypatch.setattr(app, "_host_check", AsyncMock(return_value="unavailable"))
+    submission = _submission(
+        "routines__delete_confirm" if form == "routines" else "privacy_delete",
+        user_team=None,
+    )
+    if form != "routines":
+        view = submission.payload["view"]
+        view["private_metadata"] = json.dumps(
+            {
+                "account_id": "00000000-0000-0000-0000-000000000001",
+                "user_name": "user-1",
+                "view_id": "V_TEST",
+            }
+        )
+        view["state"]["values"] = {
+            "confirm_name_block": {
+                "confirm_name": {"value": "wrong-user" if form == "wrong-name" else "user-1"}
+            }
+        }
     with (
         _lookup(verdict),
-        patch(
-            "daimon.adapters.slack.app.resolve_web_client",
-            new=AsyncMock(return_value=_slack_client()),
-        ),
+        patch("daimon.adapters.slack.app.resolve_web_client", new=AsyncMock(return_value=client)),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
         ) as ran,
+        patch("daimon.adapters.slack.app.run_purge_and_update", new_callable=AsyncMock) as purge,
+        patch.object(
+            app_module, "evaluate_delete_submission", wraps=app_module.evaluate_delete_submission
+        ) as evaluate,
     ):
-        await app.on_request(socket, _submission("routines__delete_confirm", user_team=None))  # type: ignore[arg-type]
-        await asyncio.gather(*list(app._bg_tasks), return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
-    assert ran.await_count == int(allowed)
+        await app.on_request(socket, submission)  # type: ignore[arg-type]
+        results = await asyncio.gather(*list(app._bg_tasks), return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
+
+    assert not any(isinstance(result, BaseException) for result in results)
+    assert ran.await_count == int(allowed and form == "routines")
+    assert evaluate.call_count == int(allowed and form != "routines")
+    assert purge.await_count == int(allowed and form == "matching-name")
+    client.views_update.assert_not_awaited()
+    (response,) = socket.sent_responses
+    body = response.payload or {}
     if not allowed:
-        view = (socket.sent_responses[0].payload or {})["view"]
-        assert view["blocks"][0]["text"]["text"] == _HOST_COPY
+        assert body["view"]["blocks"][0]["text"]["text"] == (
+            "I couldn't verify you just now. Try again." if unavailable else _HOST_COPY
+        )
+    elif form == "wrong-name":
+        assert body == {
+            "response_action": "errors",
+            "errors": {"confirm_name_block": "That doesn't match your username."},
+        }
+    elif form == "paused":
+        assert body["response_action"] == "update"
+        assert body["view"]["blocks"][0]["text"]["text"] == (
+            "Deleting your account is paused during the event.\n\n"
+            "Ask the team running Daimon if you need it deleted now."
+        )
+    elif form == "matching-name":
+        assert body["response_action"] == "update"
+        assert body["view"]["blocks"][0]["text"]["text"] == "⏳ Deleting… this may take a moment."
+        assert purge.await_args.kwargs["view_id"] == "V_TEST"
 
 
 async def test_an_unplaced_user_cannot_create_an_agent_from_an_open_form() -> None:
@@ -292,103 +356,105 @@ async def test_a_mention_with_an_empty_user_team_writes_no_foreign_marker(
 
 # --- the lookup never holds an acknowledgement ------------------------------------
 
-_BUDGET_S = 0.05
-_SLOW_S = 0.3
+
+class _HeldUsersInfo:
+    """`users.info` that answers only once the test sets `answer`."""
+
+    def __init__(self, team_id: str) -> None:
+        self.asked = asyncio.Event()
+        self.answer = asyncio.Event()
+        self._team_id = team_id
+        self.client = _slack_client()
+        self.client.users_info = AsyncMock(side_effect=self._respond)
+
+    async def _respond(self, *, user: str) -> dict[str, Any]:
+        self.asked.set()
+        await self.answer.wait()
+        return {"user": {"id": user, "team_id": self._team_id, "deleted": False, "is_bot": False}}
 
 
-@pytest.fixture
-def short_budget(monkeypatch: pytest.MonkeyPatch) -> None:
-    from daimon.adapters.slack import app as app_module
-
-    monkeypatch.setattr(app_module, "_HOST_CHECK_TIMEOUT_S", _BUDGET_S)
+def _web_client(client: Any) -> Any:
+    return patch("daimon.adapters.slack.app.resolve_web_client", new=AsyncMock(return_value=client))
 
 
-def _slow_lookup(verdict: SlackRequester | None, calls: list[str]) -> Any:
-    async def lookup(*args: Any, **kwargs: Any) -> SlackRequester | None:
-        calls.append(kwargs["user_id"])
-        await asyncio.sleep(_SLOW_S)
-        return verdict
-
-    return patch("daimon.adapters.slack.app.resolve_requester", new=lookup)
-
-
-async def _settle(app: Any) -> None:
-    await asyncio.sleep(_SLOW_S + 0.1)
+async def _drain(app: Any) -> None:
     await asyncio.gather(*list(app._bg_tasks), return_exceptions=True)  # pyright: ignore[reportPrivateUsage]
 
 
-async def _submit(app: Any, socket: _FakeSocketClient) -> float:
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    with patch(
-        "daimon.adapters.slack.app.resolve_web_client", new=AsyncMock(return_value=_slack_client())
-    ):
-        await app.on_request(socket, _submission("routines__delete_confirm", user_team=None))
-    return loop.time() - started
+def _submit(app: Any, socket: _FakeSocketClient) -> asyncio.Task[None]:
+    """Deliver a delete confirmation whose sender only `users.info` can place."""
+    submission = _submission("routines__delete_confirm", user_team=None)
+    return asyncio.create_task(app.on_request(socket, submission))
 
 
-@pytest.mark.parametrize(
-    "verdict", [_requester(_HOST), _requester(_OTHER)], ids=["member", "other"]
-)
-async def test_a_slow_lookup_still_acks_within_budget_and_runs_nothing(
-    short_budget: None, verdict: SlackRequester
-) -> None:
-    from daimon.adapters.slack.external_access import TRY_AGAIN_NOTICE
-
+@pytest.mark.parametrize("team_id", [_HOST, _OTHER], ids=["member", "other"])
+async def test_a_slow_lookup_still_acks_within_budget_and_runs_nothing(team_id: str) -> None:
     app = _make_app()
     socket = _FakeSocketClient()
-    calls: list[str] = []
+    lookup = _HeldUsersInfo(team_id)
     with (
-        _slow_lookup(verdict, calls),
+        stopped_clock() as clock,
+        _web_client(lookup.client),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
         ) as ran,
     ):
-        took = await _submit(app, socket)
-        await _settle(app)
-    assert took < _SLOW_S, "the ack must not wait for Slack"
-    view = (socket.sent_responses[0].payload or {})["view"]
-    assert view["blocks"][0]["text"]["text"] == TRY_AGAIN_NOTICE
+        request = _submit(app, socket)
+        await lookup.asked.wait()
+        await clock.advance(app_module._HOST_CHECK_TIMEOUT_S)  # pyright: ignore[reportPrivateUsage]
+        assert len(socket.sent_responses) == 1, "the ack must not wait for Slack"
+        view = (socket.sent_responses[0].payload or {})["view"]
+        assert view["blocks"][0]["text"]["text"] == TRY_AGAIN_NOTICE
+        lookup.answer.set()
+        await request
+        await _drain(app)
     ran.assert_not_awaited()
+    assert len(socket.sent_responses) == 1
 
 
 async def test_after_a_timeout_a_member_retry_succeeds_from_the_finished_lookup() -> None:
     app = _make_app()
-    calls: list[str] = []
+    lookup = _HeldUsersInfo(_HOST)
     with (
-        _slow_lookup(_requester(_HOST), calls),
+        stopped_clock() as clock,
+        _web_client(lookup.client),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
         ) as ran,
-        patch("daimon.adapters.slack.app._HOST_CHECK_TIMEOUT_S", _BUDGET_S),
-        patch(
-            "daimon.adapters.slack.app.resolve_web_client",
-            new=AsyncMock(return_value=_slack_client()),
-        ),
     ):
-        await _submit(app, _FakeSocketClient())
-        await _settle(app)
+        first = _submit(app, _FakeSocketClient())
+        await lookup.asked.wait()
+        await clock.advance(app_module._HOST_CHECK_TIMEOUT_S)  # pyright: ignore[reportPrivateUsage]
+        assert first.done(), "the first try times out while the lookup is still pending"
+        lookup.answer.set()
+        await _drain(app)
         socket = _FakeSocketClient()
-        took = await _submit(app, socket)
-        await _settle(app)
-    assert calls == ["U_UNPLACED"], "the retry reuses the verdict the first lookup finished"
-    assert took < _BUDGET_S
+        await _submit(app, socket)
+        await _drain(app)
+    assert lookup.client.users_info.await_count == 1, (
+        "the retry reuses the verdict the first lookup finished"
+    )
     assert socket.sent_responses[0].payload is None
     ran.assert_awaited_once()
 
 
-async def test_a_non_member_is_refused_after_a_timeout_and_is_never_cached() -> None:
+async def test_a_non_member_is_refused_by_a_slow_lookup_and_is_never_cached() -> None:
     app = _make_app()
-    calls: list[str] = []
+    socket = _FakeSocketClient()
+    lookup = _HeldUsersInfo(_OTHER)
     with (
-        _slow_lookup(_requester(_OTHER), calls),
+        stopped_clock(),
+        _web_client(lookup.client),
         patch(
             "daimon.adapters.slack.app.run_routines_delete_submission", new_callable=AsyncMock
         ) as ran,
-        patch("daimon.adapters.slack.app._HOST_CHECK_TIMEOUT_S", 1.0),
     ):
-        socket = _FakeSocketClient()
-        await _submit(app, socket)
+        request = _submit(app, socket)
+        await lookup.asked.wait()
+        assert socket.sent_responses == [], "within budget the ack carries the verdict"
+        lookup.answer.set()
+        await request
+        await _drain(app)
     view = (socket.sent_responses[0].payload or {})["view"]
     assert view["blocks"][0]["text"]["text"].startswith("That's only for people at")
     ran.assert_not_awaited()
@@ -435,38 +501,40 @@ async def test_a_cached_member_skips_the_lookup_until_the_verdict_expires() -> N
         assert calls == ["U1", "U1"]
 
 
-async def test_a_slow_lookup_gets_a_try_again_for_a_slash_command_and_opens_nothing(
-    short_budget: None,
+@pytest.mark.parametrize(
+    ("request_", "handler"),
+    [
+        pytest.param(_slash("/agent-setup"), "handle_agent_setup_command", id="slash-command"),
+        pytest.param(
+            SocketModeRequest(
+                type="interactive",
+                envelope_id="env_ext",
+                payload=_unproven_click("agent_setup__open"),
+            ),
+            "handle_agent_setup_action",
+            id="click",
+        ),
+    ],
+)
+async def test_a_slow_lookup_is_acked_first_then_gets_a_try_again_and_opens_nothing(
+    request_: SocketModeRequest, handler: str
 ) -> None:
-    from daimon.adapters.slack.external_access import TRY_AGAIN_NOTICE
-
     app = _make_app()
-    client = _slack_client()
-    calls: list[str] = []
+    socket = _FakeSocketClient()
+    lookup = _HeldUsersInfo(_HOST)
     with (
-        _slow_lookup(_requester(_HOST), calls),
-        patch(
-            "daimon.adapters.slack.app.handle_agent_setup_command", new_callable=AsyncMock
-        ) as ran,
+        stopped_clock() as clock,
+        _web_client(lookup.client),
+        patch(f"daimon.adapters.slack.app.{handler}", new_callable=AsyncMock) as ran,
     ):
-        await _run_slash(app, _slash("/agent-setup"), client)
-        await _settle(app)
+        request = asyncio.create_task(app.on_request(socket, request_))  # type: ignore[arg-type]
+        await lookup.asked.wait()
+        assert len(socket.sent_responses) == 1, "the ack must not wait for Slack"
+        await clock.advance(app_module._HOST_CHECK_TIMEOUT_S)  # pyright: ignore[reportPrivateUsage]
+        lookup.client.chat_postEphemeral.assert_awaited_once()
+        assert shown_text(lookup.client.chat_postEphemeral.await_args.kwargs) == TRY_AGAIN_NOTICE
+        lookup.answer.set()
+        await request
+        await _drain(app)
     ran.assert_not_awaited()
-    assert shown_text(client.chat_postEphemeral.await_args.kwargs) == TRY_AGAIN_NOTICE
-
-
-async def test_a_slow_click_lookup_gets_a_try_again() -> None:
-    from daimon.adapters.slack.external_access import TRY_AGAIN_NOTICE
-
-    app = _make_app()
-    client = _slack_client()
-    calls: list[str] = []
-    with (
-        _slow_lookup(_requester(_HOST), calls),
-        patch("daimon.adapters.slack.app.handle_agent_setup_action", new_callable=AsyncMock) as ran,
-        patch("daimon.adapters.slack.app._HOST_CHECK_TIMEOUT_S", _BUDGET_S),
-    ):
-        await _deliver(app, _unproven_click("agent_setup__open"), client)
-        await _settle(app)
-    ran.assert_not_awaited()
-    assert shown_text(client.chat_postEphemeral.await_args.kwargs) == TRY_AGAIN_NOTICE
+    lookup.client.chat_postEphemeral.assert_awaited_once()
