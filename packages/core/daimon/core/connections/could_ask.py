@@ -2,7 +2,8 @@
 
 Read from the rules that let a turn start and from what the chat platform says that day: the
 channels the agent is kept to, the roles that may ask it, and the workspace's own list. Only
-people on the team count. What cannot be read to its end is never guessed: an admin picks then.
+people on the team count. What cannot be read to its end is never guessed: the agent keeps its
+servers for the days the move has, and then an admin picks.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Final, Protocol
 from urllib.parse import quote
@@ -50,6 +51,7 @@ from daimon.core.permissions import (
 )
 from daimon.core.stores import workspace_members
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
+from daimon.core.stores.accounts import list_platform_user_ids
 from daimon.core.stores.audience_facts import list_channel_facts, settle_facts
 from daimon.core.stores.discord_raw_facts import RawFacts, raw_facts_in
 from daimon.core.stores.domain import TenantRow
@@ -75,13 +77,15 @@ class NotRead(Exception):
 
 @dataclass(frozen=True, slots=True)
 class CouldAsk:
-    """`people` (platform user ids) could ask the agent; None is everyone here. `known` False
-    says that nobody can tell, so an admin picks. `channels` are those the agent is kept to, each
-    with the people who read it (None: everyone here). People from outside read the answer in
-    some channel where it can be asked (`outside`), and ask it themselves in `guest_channels`."""
+    """`people` (platform user ids) could ask the agent; None is everyone here. `ready` False
+    says that this may still change: something could not be read, and then `people` is nobody, or
+    the member list that "everyone here" is read from was never loaded. `channels` are those the
+    agent is kept to, each with the people who read it (None: everyone here). People from outside
+    read the answer in some channel where it can be asked (`outside`), and ask it themselves in
+    `guest_channels`."""
 
     people: frozenset[str] | None = None
-    known: bool = True
+    ready: bool = True
     channels: Mapping[str, frozenset[str] | None] = field(
         default_factory=dict[str, frozenset[str] | None]
     )
@@ -137,7 +141,7 @@ async def who_could_ask(
         log.warning(
             "connections.askers_unread", agent_id=str(agent.id), error=f"{type(err).__name__}"
         )
-        return CouldAsk(frozenset(), known=False)
+        return CouldAsk(frozenset(), ready=False)
 
 
 async def _read(
@@ -147,8 +151,9 @@ async def _read(
     async with sessions() as session:
         tenant = await get_tenant(session, tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id, report_shadow=False)
-    if tenant is None:
-        raise NotRead("no workspace")
+        if tenant is None:
+            raise NotRead("no workspace")
+        ready = await _list_loaded(session, tenant, policy)
     names = agent_pin_names(agent.name, agent.metadata)
     rights, roles = agent_permissions(policy, names), agent_invoker_roles(policy, names)
     limited = bool(roles or policy.invoker_user_ids or policy.invoker_role_ids)
@@ -170,7 +175,8 @@ async def _read(
             channels[room.channel] = None if readers is None or had is None else had | readers
             people = None if readers is None or people is None else people | readers
         if people is not None and rights.home is None:  # an admin may ask it anywhere
-            people |= await _admins(sessions, tenant_id)
+            async with sessions() as session:
+                people |= await _admins(session, tenant)
     outsiders = await _with_outsiders(sessions, tenant, policy, rights, rooms if kept else None)
     guests = frozenset[str]() if limited or not kept else outsiders
     if limited or (guests and people is None):
@@ -179,6 +185,7 @@ async def _read(
         people = _within_limits(policy, roles, team, team.keys() if people is None else people)
     return CouldAsk(
         people,
+        ready,
         channels={
             channel: readers if people is None else people if readers is None else readers & people
             for channel, readers in channels.items()
@@ -222,11 +229,34 @@ def _within_limits(
     return frozenset(found)
 
 
-async def _admins(
-    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
-) -> frozenset[str]:
-    async with sessions() as session:
-        states = await workspace_members.list_states(session, tenant_id=tenant_id)
+async def _list_loaded(
+    session: AsyncSession, tenant: TenantRow, policy: TenantAccessPolicy
+) -> bool:
+    """Whether the member list was loaded once, with what tells the team apart in it: until then
+    "everyone here" reaches nobody (`access.on_the_team`)."""
+    synced = bool(await workspace_members.list_synced(session, tenant_ids=[tenant.id]))
+    match tenant.platform:
+        case "slack":
+            states = await workspace_members.list_states(session, tenant_id=tenant.id)
+            return synced and all(state.is_guest is not None for state in states.values())
+        case "teams":  # never loaded in full: people who are in no team are not in it
+            states = await workspace_members.list_states(session, tenant_id=tenant.id)
+            return any(state.is_guest is not None for state in states.values())
+        case "discord":
+            return synced or not policy.internal_role_ids
+        case _:
+            return True
+
+
+async def _admins(session: AsyncSession, tenant: TenantRow) -> frozenset[str]:
+    """The admins. Teams' member list names none, so there it is who has the stored role."""
+    if tenant.platform == "teams":
+        return frozenset(
+            await list_platform_user_ids(
+                session, tenant_id=tenant.id, platform="teams", limit=None, admins=True
+            )
+        )
+    states = await workspace_members.list_states(session, tenant_id=tenant.id)
     return frozenset(user_id for user_id, state in states.items() if state.is_admin)
 
 
@@ -423,6 +453,20 @@ class _Slack(_Listed):
 class _Teams(_Listed):
     settings: TeamsSettings | None
 
+    async def team(self) -> Mapping[str, MemberState]:
+        """Those in a team or a private chat with the bot, whom Teams calls no guest."""
+        async with self.deps.upstream.sessions() as session:
+            states = await workspace_members.list_states(session, tenant_id=self.tenant.id)
+            admins = await _admins(session, self.tenant)
+        found = {
+            user_id: replace(state, is_admin=user_id in admins)
+            for user_id, state in states.items()
+            if state.is_guest is False
+        }
+        if not found:
+            raise NotRead("nobody is listed yet")
+        return found
+
     async def room(self, place_id: str) -> _Room:
         channel, _, thread = place_id.partition(_TEAMS_THREAD)
         return _Room(place_id, channel) if thread else _Room(channel)
@@ -457,7 +501,8 @@ class _Teams(_Listed):
                 home = member.get("tenantId")
                 if not member.get("aadObjectId"):
                     raise NotRead("a member has no id")
-                if home is None or home == own.tenant_id:
+                guest = str(member.get("userRole") or "").lower() in ("guest", "anonymous")
+                if (home is None or home == own.tenant_id) and not guest:
                     found.add(str(member["aadObjectId"]))
             token = str(page.get("continuationToken") or "")
             if not token:

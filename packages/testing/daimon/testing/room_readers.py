@@ -13,6 +13,7 @@ from daimon.core._models import SharedChannel
 from daimon.core.channel_visibility import DISCORD_ADMINISTRATOR, DISCORD_VIEW_CHANNEL
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.member_reloads import MemberState
+from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import publish_facts
 from daimon.core.stores.discord_raw_facts import (
     Channel,
@@ -21,9 +22,10 @@ from daimon.core.stores.discord_raw_facts import (
     RawFacts,
     replace_raw_facts,
 )
-from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.domain import Role, TenantRow
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
-from daimon.core.stores.workspace_members import replace_members
+from daimon.core.stores.workspace_members import apply_changes, replace_members
 from sqlalchemy.ext.asyncio import AsyncSession
 
 HOME = "11111111-2222-3333-4444-555555555555"
@@ -58,16 +60,7 @@ class Rooms:
                     source="platform",
                 )
             )
-        await replace_members(
-            session,
-            tenant_id=self.tenant.id,
-            members={
-                person: MemberState(person in self.admins, None, is_guest=person in self.guests)
-                for person in (*self.team, *self.guests)
-            },
-            workspace_name="Example",
-            now=now,
-        )
+        await self.store_members(session, now)
         if self.tenant.platform == "slack":
             await upsert_slack_bot_token(
                 session,
@@ -76,6 +69,32 @@ class Rooms:
             )
         if self.tenant.platform == "discord":
             await self._store_facts(session, now)
+
+    async def store_members(self, session: AsyncSession, now: datetime) -> None:
+        """The member list as each platform's sync writes it. That of Teams is never the whole
+        list and names no admin: an admin is known by the role stored when they used Daimon."""
+        teams = self.tenant.platform == "teams"
+        members = {
+            person: MemberState(
+                person in self.admins and not teams, None, is_guest=person in self.guests
+            )
+            for person in (*self.team, *self.guests)
+        }
+        if not teams:
+            await replace_members(
+                session,
+                tenant_id=self.tenant.id,
+                members=members,
+                workspace_name="Example",
+                now=now,
+            )
+            return
+        await apply_changes(session, tenant_id=self.tenant.id, changes=members, now=now)
+        for person in self.admins:
+            admin = await get_or_create_platform_principal(
+                session, tenant_id=self.tenant.id, platform="teams", external_id=person
+            )
+            await set_role(session, admin.account_id, Role.ADMIN)
 
     async def _store_facts(self, session: AsyncSession, now: datetime) -> None:
         def channel(room: str, readers: Sequence[str] | None) -> Channel:
@@ -141,7 +160,8 @@ class Rooms:
             {
                 "id": f"29:{person}",
                 "aadObjectId": person,
-                "tenantId": "other" if person in self.guests else HOME,
+                "tenantId": HOME,
+                "userRole": "guest" if person in self.guests else "user",
             }
             for person in page
         ]

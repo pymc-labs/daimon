@@ -22,10 +22,12 @@ from daimon.core.connections.definitions import AgentGone, Server, outside_serve
 from daimon.core.connections.model import Person, SignIn, ToolKind
 from daimon.core.connections.move import (
     APPROVE_FOR,
+    NotYet,
     Place,
     keep_data_servers,
     move_agent,
     read_saved,
+    waits,
 )
 from daimon.core.connections.moved import over_https
 from daimon.core.connections.upstream import NeedsSignIn, Refused, open_upstream
@@ -198,16 +200,19 @@ async def list_moved(deps: CallDeps) -> bool:
     return all(look is None or look.listed is not None for look in looks)
 
 
-async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool:
+async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool | None:
     """Move the servers of every agent, then list them. Answers whether nothing is left, so the
-    caller can stop repeating it. One process at a time does it; `again` also moves what `undo`
-    put back, as the start of a new version does."""
+    caller can stop repeating it. One process at a time does it: None where another one is at it.
+    `again` also moves what `undo` put back, as the start of a new version does.
+
+    A workspace is closed once no agent of it is left, or its days are over: from then on nobody
+    waits, and what is found in a definition is reviewed by an admin."""
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     if deps.settings.mcp.public_url is None:
         log.warning("connections.move_skipped", reason="DAIMON_MCP__PUBLIC_URL is not set")
+        # The days count from when there is one, so this puts their end off every hour.
         async with sessions.begin() as session:
-            await moves.set_open_until(session, now + APPROVE_FOR)
-        return True
+            return not await moves.set_open_until(session, now + APPROVE_FOR)
     async with sessions() as lock, lock.begin():
         await allow_provider_transaction_idle(lock)
         alone = await lock.scalar(
@@ -218,35 +223,55 @@ async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool:
             {"key": "connections-move"},
         )
         if not alone:
-            return False
+            return None
         async with sessions() as session:
             tenants = list(await session.scalars(background_tenant_ids()))
         by_tenant = await list_agents_by_tenants(
             deps.changes.client, tenant_ids=tenants, records=sessions
         )
-        done, moved_all = True, list[uuid.UUID]()
+        done, over = True, list[uuid.UUID]()
         for tenant_id, agents in by_tenant.items():
-            await keep_data_servers(deps, tenant_id, agents)
-            failed = 0
-            for agent in agents:
-                if not outside_servers(agent, deps.settings):
-                    continue
-                try:
-                    await move_agent(deps, tenant_id, str(agent.id), again=again)
-                except Exception:  # named boundary: one agent must not stop the others
-                    log.warning("connections.move_failed", agent_id=str(agent.id), exc_info=True)
-                    failed += 1
-                await asyncio.sleep(pace_s)
-            if failed:
-                done = False
-            else:
-                moved_all.append(tenant_id)
+            until, left = None, 1
+            try:
+                async with sessions() as session:
+                    until = await moves.open_until(session, tenant_id=tenant_id)
+                await keep_data_servers(deps, tenant_id, agents)
+                left = await _move_all(deps, tenant_id, agents, again=again, pace_s=pace_s)
+            except Exception:  # named boundary: one workspace must not stop the others
+                log.warning("connections.move_failed", tenant_id=str(tenant_id), exc_info=True)
+            done = done and not left
+            if not left or (until is not None and until <= now):
+                over.append(tenant_id)
         # Listed first, so that what needs an admin is in the one message a workspace gets.
         listed = await list_moved(deps)
         async with sessions.begin() as session:
-            for tenant_id in moved_all:
+            for tenant_id in over:
                 await moves.set_open_until(session, None, tenant_id=tenant_id)
         return listed and done
+
+
+async def _move_all(
+    deps: CallDeps,
+    tenant_id: uuid.UUID,
+    agents: Sequence[BetaManagedAgentsAgent],
+    *,
+    again: bool,
+    pace_s: float,
+) -> int:
+    """Move the agents of one workspace; how many failed or wait."""
+    left = 0
+    for agent in agents:
+        if not outside_servers(agent, deps.settings):
+            continue
+        try:
+            await move_agent(deps, tenant_id, str(agent.id), again=again)
+        except NotYet:
+            left += 1
+        except Exception:  # named boundary: one agent must not stop the others
+            log.warning("connections.move_failed", agent_id=str(agent.id), exc_info=True)
+            left += 1
+        await asyncio.sleep(pace_s)
+    return left
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +289,8 @@ class Planned:
     people: frozenset[str] | None
     """Who may use it, by platform user id: those who could ask the agent. None is everyone
     here; nobody where it cannot be told, so an admin picks."""
+    waits: bool
+    """The agent keeps it for now: who could ask the agent cannot be said yet."""
     sign_in_again: tuple[str, ...]
     """The people, by platform user id, whose sign-in only the provider holds."""
     needs: Need | None
@@ -276,6 +303,8 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
     )
     slots = asyncio.Semaphore(_AT_ONCE)
 
+    now = deps.upstream.clock()
+
     async def one(tenant_id: uuid.UUID, agent_id: str) -> list[Planned]:
         async with slots:
             try:
@@ -283,7 +312,13 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
             except AgentGone:
                 return []
             asked = await who_could_ask(deps, tenant_id, agent)
-            return [await _planned(deps, tenant_id, agent, server, asked) for server in servers]
+            async with deps.upstream.sessions() as session:
+                until = await moves.open_until(session, tenant_id=tenant_id)
+            wait = waits(asked, until, now)
+            return [
+                await _planned(deps, tenant_id, agent, server, asked, wait=wait)
+                for server in servers
+            ]
 
     found = await asyncio.gather(
         *(
@@ -302,6 +337,8 @@ async def _planned(
     agent: BetaManagedAgentsAgent,
     server: Server,
     asked: CouldAsk,
+    *,
+    wait: bool,
 ) -> Planned:
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id))
     async with deps.upstream.sessions() as session:
@@ -345,6 +382,7 @@ async def _planned(
         own=bool(saved.holders) and look.sign_in not in ("person", "signed"),
         tools=tools,
         people=asked.people,
+        waits=wait,
         sign_in_again=tuple(
             sorted((row and row.platform_user_id) or str(each) for row, each in lost)
         ),

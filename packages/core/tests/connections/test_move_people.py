@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 
 import pytest
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.connections import chat_cards, inbox, move, move_sweep, requests
 from daimon.core.connections.model import Actor
-from daimon.core.stores import connection_consents, connection_requests, identity
+from daimon.core.stores import (
+    connection_consents,
+    connection_moves,
+    connection_requests,
+    identity,
+)
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.domain import Platform
 from daimon.testing.factories import make_routine
 from daimon.testing.room_readers import Rooms
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_move import AGENT_ID, FERNET, NOW, Install
@@ -91,6 +98,32 @@ async def test_anyone_here(install: Install) -> None:
     assert planned.people is None and await _who(install) == {None}
 
 
+@pytest.mark.parametrize("days", [1, 7])
+async def test_everyone_here_waits_for_the_member_list(install: Install, days: int) -> None:
+    """After an upgrade the list says of nobody whether they are a guest, so sharing with
+    everyone here would reach nobody."""
+    await _set(install)
+    async with install.sessions.begin() as session:
+        await session.execute(text("UPDATE workspace_members SET is_guest = NULL"))
+    waits = install.platform != "discord"
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert (planned.waits, planned.people) == (waits, None)
+    if waits:
+        assert await install.sweep() is False, "it is not done"
+        assert (await install.turn()).mcp_servers, "a turn goes on with the server"
+        assert install.servers() and not await install.held(), "and nothing is written"
+        async with install.sessions() as session:
+            assert await connection_moves.open_until(session, tenant_id=install.tenant_id)
+
+    install.now = NOW + timedelta(days=days)
+    if days < 7 and install.rooms is not None:
+        async with install.sessions.begin() as session:
+            await install.rooms.store_members(session, install.now)
+    assert await install.sweep() and await _who(install) == {None}, "no admin is asked"
+    [conn] = await install.held()
+    assert (await install.levels(conn))["search"] == "full", "with the tools as they were"
+
+
 async def test_a_channel_the_whole_team_can_open(install: Install) -> None:
     await _set(install, runs_in=(OPEN,))
     await install.sweep()
@@ -129,7 +162,14 @@ async def test_only_some_people(install: Install) -> None:
 async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
     await _set(install, cut=True, runs_in=(KEPT,))
     [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
-    assert planned.people == frozenset(), "an admin picks"
+    assert planned.people == frozenset() and planned.waits, "an admin picks, but not yet"
+    assert await install.sweep() is False
+    assert (await install.turn()).mcp_servers and not await install.held(), (
+        "it may be readable soon"
+    )
+    install.now = NOW + timedelta(days=7)
+    [planned] = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert not planned.waits
     await install.sweep()
     assert install.servers() == [] and await _who(install) == set(), "nobody is guessed"
 
@@ -141,7 +181,7 @@ async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
         entry, asker=None, who=None, owner=None, web=None, used_by=["Payroll helper"]
     )
     assert card.headline == "Payroll helper used docs. Who may use it?"
-    assert [button.label for button in card.buttons] == ["Everyone here"]
+    assert [button.label for button in card.buttons] == ["Not now", "Everyone here"]
     await requests.decide(
         install.deps.changes,
         Actor(install.people[0], admin=True),

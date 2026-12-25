@@ -293,8 +293,19 @@ class Install:
                 preview_digest="p",
             )
 
-    async def sweep(self) -> bool:
+    async def sweep(self) -> bool | None:
         return await move_sweep.sweep(self.deps, again=True, pace_s=0)
+
+    async def turn(self) -> BetaManagedAgentsAgent:
+        """The agent a message in chat begins its turn on."""
+        return await move.before_turn(
+            BetaManagedAgentsAgent.model_validate(self.state.agents[AGENT_ID]),
+            tenant_id=self.tenant_id,
+            settings=self.deps.settings,
+            sessions=self.sessions,
+            client=self.deps.changes.client,
+            fernet=FERNET,
+        )
 
     async def held(self, agent_id: str = AGENT_ID) -> list[ConnectionRow]:
         """The connections the agent's servers became, each before the one of own sign-ins."""
@@ -510,14 +521,7 @@ async def test_after_a_week_an_admin_reviews_the_tools(install: Install) -> None
 async def test_a_server_found_later_waits_for_an_admin(install: Install) -> None:
     await install.sweep()  # closes the workspace
     install.agent()
-    agent = await move.before_turn(
-        BetaManagedAgentsAgent.model_validate(install.state.agents[AGENT_ID]),
-        tenant_id=install.tenant_id,
-        settings=install.deps.settings,
-        sessions=install.sessions,
-        client=install.deps.changes.client,
-        fernet=FERNET,
-    )
+    agent = await install.turn()
 
     assert agent.mcp_servers == [] and install.servers() == []
     assert install.asked_with == [], "the turn does not wait for the server"
@@ -542,15 +546,48 @@ async def test_a_move_stopped_halfway_is_finished(install: Install) -> None:
 
 
 async def test_without_a_public_address_the_agent_keeps_its_server(install: Install) -> None:
-    """Nothing could reach a connection there, so the move leaves the agent and says why."""
+    """Nothing could reach a connection there, so the move leaves the agent and says why. Its
+    days count from when there is one."""
     install.agent()
-    nowhere = install.deps.settings.model_copy(update={"mcp": McpSettings()})
-    install.deps = dataclasses.replace(install.deps, settings=nowhere)
+    there = install.deps
+    nowhere = there.settings.model_copy(update={"mcp": McpSettings()})
+    install.deps = dataclasses.replace(there, settings=nowhere)
+    install.now = NOW + timedelta(days=6)
     with capture_logs() as logs:
-        assert await install.sweep(), "there is nothing to try again"
+        assert await install.sweep() is False, "its days are put off again next hour"
     [skipped] = [each for each in logs if each["event"] == "connections.move_skipped"]
     assert skipped["reason"] == "DAIMON_MCP__PUBLIC_URL is not set"
     assert install.servers() and not await install.held()
+
+    install.now, install.deps = NOW + timedelta(days=12), there
+    assert await install.sweep()
+    [conn] = await install.held()
+    assert (await install.levels(conn))["search"] == "full", "and its tools go on as they are"
+    install.deps = dataclasses.replace(there, settings=nowhere)
+    assert await install.sweep(), "a closed workspace has nothing to put off"
+
+
+async def test_one_workspace_s_trouble_stops_no_other(install: Install) -> None:
+    await _declare(install)
+    install.agent("agent_1")  # `ledger` lists it, so its workspace has that one to keep too
+    other = await Install(install.sessions).start()
+    other.deps = install.deps
+    other.state.agents = install.state.agents
+    other.agent("agent_other")
+    refused = f"tenant_id <> '{install.tenant_id}'"
+    async with install.sessions.begin() as session:
+        await session.execute(
+            text(f"ALTER TABLE connection_moves ADD CONSTRAINT trouble CHECK ({refused})")
+        )
+    try:
+        assert await install.sweep() is False
+    finally:
+        async with install.sessions.begin() as session:
+            await session.execute(text("ALTER TABLE connection_moves DROP CONSTRAINT trouble"))
+    assert install.servers("agent_1") and not other.servers("agent_other"), (
+        "the other one has moved"
+    )
+    assert await install.sweep() and not install.servers("agent_1"), "and it is tried again"
 
 
 async def test_an_isolated_agent_s_server_moves_too(install: Install) -> None:
@@ -567,14 +604,7 @@ async def test_a_turn_of_an_agent_not_moved_keeps_its_server_and_key(install: In
     install.agent()
     await install.key("k")
     install.on_update = lambda: httpx.Response(400, json={"error": {"type": "x", "message": "no"}})
-    agent = await move.before_turn(
-        BetaManagedAgentsAgent.model_validate(install.state.agents[AGENT_ID]),
-        tenant_id=install.tenant_id,
-        settings=install.deps.settings,
-        sessions=install.sessions,
-        client=install.deps.changes.client,
-        fernet=FERNET,
-    )
+    agent = await install.turn()
     keys = await resolve_agent_mcp_credentials(
         sessionmaker=install.sessions,
         fernet=FERNET,

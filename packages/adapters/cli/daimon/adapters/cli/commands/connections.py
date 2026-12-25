@@ -57,12 +57,14 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
         own = ", and people's own sign-ins" if each.own else ""
         how = _SIGN_IN[each.sign_in] + own
         lines.append(f"{each.agent_name}: {each.server} ({each.url}), {how}")
+        if each.waits:
+            lines.append("  waits: Daimon cannot tell yet who could ask it, and tries for 7 days")
         if each.people is None:
             lines.append("  who may use it: everyone here")
         elif each.people:
             lines.append(f"  who may use it: {', '.join(sorted(each.people))}")
         else:
-            lines.append("  who may use it: an admin picks")
+            lines.append(f"  who may use it: an admin picks{', after that' if each.waits else ''}")
         if each.sign_in == "signed":
             lines.append("  tools: listed when someone first uses it")
         elif each.tools is None:
@@ -95,7 +97,10 @@ async def move_servers(*, rt: CliRuntime, console: Console, dry_run: bool, undo_
     deps = _deps(rt)
     if not dry_run and not undo_move:
         done = await move_sweep.sweep(deps, again=True)
-        console.print("Moved." if done else "Some are left. Daimon tries again every hour.")
+        left = "Some are left. Daimon tries again every hour."
+        console.print(
+            "Moved." if done else left if done is False else "Another process is moving them now."
+        )
         return
     async with rt.sessionmaker() as session:
         tenants = list(await session.scalars(background_tenant_ids()))

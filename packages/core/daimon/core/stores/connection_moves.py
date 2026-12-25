@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from daimon.core._models import Connection, ConnectionMove, Tenant
@@ -109,8 +109,9 @@ async def set_needs(session: AsyncSession, *, connection_id: uuid.UUID, needs: N
 async def claim_untold(
     session: AsyncSession, *, platform: str, now: datetime
 ) -> dict[uuid.UUID, list[MoveRow]]:
-    """The moves admins on `platform` were not told of, by workspace, claimed. A workspace waits
-    until its first sweep is over (`open_until`), so its admins get one message."""
+    """The moves admins on `platform` were not told of, by workspace, claimed. Those of a sweep
+    are told together: once it closed the workspace (`open_until`), or an hour after it moved
+    them where other agents still wait."""
     rows = await session.scalars(
         update(ConnectionMove)
         .where(
@@ -120,7 +121,8 @@ async def claim_untold(
                 select(Tenant.id).where(
                     Tenant.platform == platform,
                     Tenant.archived_at.is_(None),
-                    Tenant.servers_open_until.is_(None) | (Tenant.servers_open_until <= now),
+                    Tenant.servers_open_until.is_(None)
+                    | (ConnectionMove.moved_at <= now - timedelta(hours=1)),
                 )
             ),
         )
@@ -155,15 +157,18 @@ async def unlisted(session: AsyncSession, *, now: datetime) -> list[tuple[uuid.U
 
 
 async def open_until(session: AsyncSession, *, tenant_id: uuid.UUID) -> datetime | None:
-    """Until when a server found in a definition of the workspace is approved as it is."""
+    """Until when an agent of the workspace may wait for its move. None: closed, and an admin
+    reviews the tools of a server found in a definition since."""
     return await session.scalar(select(Tenant.servers_open_until).where(Tenant.id == tenant_id))
 
 
 async def set_open_until(
     session: AsyncSession, until: datetime | None, *, tenant_id: uuid.UUID | None = None
-) -> None:
-    """Close one workspace (None), or put off the end for every workspace still open."""
+) -> bool:
+    """Close one workspace (None), or put off the end for every workspace still open. Answers
+    whether any was open."""
     stmt = update(Tenant).where(Tenant.servers_open_until.is_not(None))
     if tenant_id is not None:
         stmt = stmt.where(Tenant.id == tenant_id)
-    await session.execute(stmt.values(servers_open_until=until))
+    closed = await session.scalars(stmt.values(servers_open_until=until).returning(Tenant.id))
+    return bool(closed.all())

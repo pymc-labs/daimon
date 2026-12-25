@@ -4,7 +4,8 @@
 twice: one transaction makes the connections, copies the key and the sign-ins as they are stored,
 shares them, writes the yeses that keep things working and notes what the definition held
 (`connection_moves`), and only then does the server leave the definition. Nobody reaches a server
-because of it whose agent they could not ask that day (`could_ask`).
+because of it whose agent they could not ask that day (`could_ask`). While that cannot be said
+yet, and the workspace's days for it are not over, an agent keeps its servers (`NotYet`).
 
 `move_sweep` runs it for every agent when Daimon starts. `before_turn` runs it for an agent that
 still holds one when a turn begins, without asking the server anything. `undo` puts all of it back.
@@ -75,6 +76,11 @@ log = structlog.get_logger(__name__)
 APPROVE_FOR: Final = timedelta(days=7)
 
 
+class NotYet(Exception):
+    """Who could ask the agent cannot be said yet, and may be before the workspace's days are over
+    (`tenants.servers_open_until`). Nothing was done."""
+
+
 async def before_turn(
     agent: BetaManagedAgentsAgent,
     *,
@@ -94,6 +100,8 @@ async def before_turn(
     deps = build(sessions=sessions, client=client, fernet=fernet, settings=settings)
     try:
         moved_agent = await move_agent(deps, tenant_id, agent_id)
+    except NotYet:
+        return agent
     except Exception:  # named boundary: a move that fails must not cost the person their turn
         log.warning("connections.move_failed", agent_id=agent_id, exc_info=True)
         return agent
@@ -106,7 +114,7 @@ async def move_agent(
     deps: CallDeps, tenant_id: uuid.UUID, agent_id: str, *, again: bool = False
 ) -> BetaManagedAgentsAgent | None:
     """Move every outside server of one agent, and answer with the agent as it is then; None when
-    it is gone. One that `undo` put back is moved again only with `again`."""
+    it is gone. One that `undo` put back is moved again only with `again`. Raises `NotYet`."""
     sessions = deps.upstream.sessions
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
 
@@ -120,9 +128,12 @@ async def move_agent(
         agent, servers = await definitions.read(deps, tenant_id, agent_id)
         async with sessions() as session:
             servers = await left(session, servers)
+            until = await moves.open_until(session, tenant_id=tenant_id)
         if not servers:
             return agent
         asked = await who_could_ask(deps, tenant_id, agent)
+        if waits(asked, until, deps.upstream.clock()):
+            raise NotYet
         async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
             if not (servers := await left(session, servers)):
                 return agent
@@ -143,6 +154,11 @@ async def move_agent(
         return None
     log.info("connections.moved", agent_id=agent_id, servers=len(servers))
     return updated
+
+
+def waits(asked: CouldAsk, until: datetime | None, now: datetime) -> bool:
+    """Whether the move of an agent is put off: only a workspace still open at `until` waits."""
+    return not asked.ready and until is not None and now < until
 
 
 async def keep_data_servers(
@@ -234,7 +250,7 @@ class Place:
     manager: uuid.UUID | None
     """Who managed the agent's servers and so manages the connections; None for the admins."""
     late: bool
-    """Found after the workspace's first sweep: an admin reviews the tools."""
+    """Found once the workspace was closed (`move_sweep.sweep`): an admin reviews the tools."""
     on_claude: bool
     rules: Sequence[agent_tool_rules.AgentToolRule]
     fernet: MultiFernet | None
@@ -275,7 +291,7 @@ class Place:
             agent.name,
             ours,
             manager,
-            until is None or until <= now,
+            until is None,
             provider is None and not is_record(agent_id),
             await agent_tool_rules.list_rules(session, tenant_id=tenant_id, agent_id=agent_id),
             deps.upstream.fernet,
