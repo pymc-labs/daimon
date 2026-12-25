@@ -37,7 +37,7 @@ async def test_audience_facts_migration_down_up_matches_the_models(
     connection = await db_session.connection()
     module = migration()
     # It adds a column to workspace_members after this one, so it is cycled too.
-    later = migration("0295_connections")
+    later = migration("0296_connections")
 
     def cycle(sync: Connection) -> None:
         here = sync.scalar(text("SELECT current_schema()"))

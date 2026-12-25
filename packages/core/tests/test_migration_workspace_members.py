@@ -35,7 +35,7 @@ async def test_workspace_members_migration_down_up_matches_the_model(
     engine = db_session.bind.engine  # the session's schema, on a connection outside its transaction
     module = migration()
     # It adds a column to workspace_members after this one, so it is cycled too.
-    later_one = migration("0295_connections")
+    later_one = migration("0296_connections")
 
     def cycle(sync: Connection) -> None:
         # The index is built concurrently, which needs alembic to own each transaction.

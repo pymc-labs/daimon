@@ -3402,23 +3402,6 @@ class TurnOrigin(Base):
     )
 
 
-class AgentHelper(Base):
-    """An agent's old helper list, read only so a listed copy's switch keeps this
-    conversation (`awaits_its_switch`). Kept until a later migration drops the table."""
-
-    __tablename__ = "agent_helpers"
-    __table_args__ = (
-        PrimaryKeyConstraint("tenant_id", "agent_id", "helper_agent_id", name="pk_agent_helpers"),
-        ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
-        CheckConstraint("agent_id <> helper_agent_id", name="ck_agent_helpers_not_self"),
-    )
-
-    tenant_id: Mapped[uuid.UUID]
-    agent_id: Mapped[str]
-    helper_agent_id: Mapped[str]
-    created_at: Mapped[TsNow]
-
-
 class HelperAsk(Base):
     """One message from a running turn to one of its helpers, and the helper's reply.
 
