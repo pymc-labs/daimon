@@ -94,6 +94,14 @@ async def test_web_fetch_when_routine_then_follows_the_runs_own_match(
     )
     if allowed:
         await check_web_fetch_allowed(_runtime(sessionmaker), auth, None)
+        # The place still decides, as it does for a turn that names no routine.
+        await set_feature_value(
+            db_session, tenant_id=tenant.id, key="tool.web_fetch", value="off", set_by=None,
+            target=FeatureTarget("workspace"), surface="chat",
+        )  # fmt: skip
+        await db_session.commit()
+        with pytest.raises(ToolError, match="off here"):
+            await check_web_fetch_allowed(_runtime(sessionmaker), auth, None)
     else:
         with pytest.raises(ToolError, match="off for this routine"):
             await check_web_fetch_allowed(_runtime(sessionmaker), auth, None)

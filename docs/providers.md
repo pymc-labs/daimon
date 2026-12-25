@@ -156,6 +156,10 @@ OpenAI and Gemini memory shows as needing setup.
   except one made before this release for an agent on Claude, which needs one
   last Reconnect. `github` reaches the agent's repositories with App tokens for
   that reply. Self-hosted agents get them too.
+  A server that checks [who is calling](mcp-servers.md#let-a-server-verify-who-is-calling)
+  works on OpenAI and Gemini when it names the agent, and never when self-hosted.
+  OpenAI holds only so many connection names: those that do not fit are left out, and the
+  agent says so once.
   The provider receives what the connectors return, their briefing included;
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
