@@ -2607,15 +2607,19 @@ async def record_born_backend(
     agent_name: str,
     provider: Provider,
     model: str,
+    follow: bool = False,
 ) -> AgentBackendRevision:
     """Give a Daimon record created on `provider` its first backend revision.
 
     It has no Claude source to switch from, so there is no preview; the revision
-    only states where it runs. Idempotent per record.
+    only states where it runs. Idempotent per record; `follow` moves it to the record's
+    new model, unless somebody has chosen the agent's backend since.
     """
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=record_id)
     existing = await agent_backends.current(session, tenant_id, agent_id)
-    if existing is not None:
+    if existing is not None and (
+        not follow or not existing.born or (existing.backend, existing.model) == (provider, model)
+    ):
         return existing
     digest = _digest(
         {"tenant_id": tenant_id, "agent_id": agent_id, "backend": provider, "model": model}
@@ -2624,10 +2628,10 @@ async def record_born_backend(
         session,
         tenant_id=tenant_id,
         agent_id=agent_id,
-        local=1,
+        local=existing.local + 1 if existing is not None else 1,
         backend=provider,
         digest=digest,
-        previous_local=None,
+        previous_local=existing.local if existing is not None else None,
         agent_name=agent_name,
         preview_digest=digest,
         model=model,

@@ -627,13 +627,14 @@ def selfhosted_init_command(
             )
             async with sessions() as session, session.begin():
                 # A record nothing says where to run is refused as one Claude can't run.
-                await record_born_backend(
+                backend = await record_born_backend(
                     session,
                     tenant_id=tenant,
                     record_id=agent_id,
                     agent_name=record.spec.name,
                     provider=LOOP.provider,
                     model=chosen,
+                    follow=True,
                 )
                 await selfhosted_catalog.upsert_setup(session, setup)
                 await selfhosted_catalog.replace_models(
@@ -663,6 +664,12 @@ def selfhosted_init_command(
             )
             if replaces is not None:
                 outcome.repaired = replaces
+            if default_model and (backend.backend, backend.model) != (LOOP.provider, chosen):
+                outcome.todo.append(
+                    f"Agent {record_name} keeps the model somebody chose for it. To move it: "
+                    f"daimon agents backend set {shlex.quote(record_name)} {LOOP.provider} "
+                    f"--model {shlex.quote(chosen)}."
+                )
             if policy.explicit and LOOP.provider not in policy.enabled_backends:
                 outcome.todo.append(
                     "An admin must add selfhosted to this team's provider list "

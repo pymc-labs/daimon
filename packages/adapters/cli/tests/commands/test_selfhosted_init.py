@@ -667,6 +667,48 @@ def test_init_on_a_keyed_team_leaves_its_own_default_agent_answering(
     assert _records(cli_db, tenant) == ["self-hosted"]
 
 
+@pytest.mark.parametrize("keyed", [False, True])
+def test_a_rerun_moves_its_agent_to_the_new_default_unless_somebody_chose_its_model(
+    cli_db, harness, request, keyed
+):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    if keyed:
+        request.getfixturevalue("keyed_install").tenant = tenant
+    name, runner = "self-hosted" if keyed else "daimon", CliRunner()
+    runner.invoke(app, _args("--default-model", FLASH))
+    moved = runner.invoke(app, _args("--default-model", ASTRA))
+    assert moved.exit_code == 0 and "somebody chose" not in moved.stdout, moved.output
+    if keyed:
+        assert _admitted_backend(cli_db, tenant, name) == ("selfhosted", ASTRA)
+
+    setup, _ = _stored(cli_db, tenant)
+    assert setup is not None
+    current = _agent_backend(cli_db, tenant, setup.agent_id)
+    assert current is not None and (current.local, current.model) == (2, ASTRA)
+
+    async def choose():
+        async with cli_db.begin() as db:
+            await agent_backends.put_revision(
+                db,
+                tenant_id=tenant,
+                agent_id=current.agent_id,
+                local=3,
+                backend="selfhosted",
+                model=ASTRA,
+                digest="a" * 64,
+                previous_local=2,
+                agent_name=name,
+                preview_digest="b" * 64,
+            )
+
+    asyncio.run(choose())
+    kept = runner.invoke(app, _args("--default-model", FLASH))
+    assert kept.exit_code == 0, kept.output
+    assert f"Agent {name} keeps the model somebody chose for it" in kept.stdout
+    chosen = _agent_backend(cli_db, tenant, setup.agent_id)
+    assert chosen is not None and (chosen.local, chosen.model) == (3, ASTRA)
+
+
 def test_a_rerun_repairs_an_agent_an_earlier_run_left_nowhere_to_run(
     cli_db, harness, keyed_install
 ):
