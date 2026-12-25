@@ -5,12 +5,13 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta
 
+import pytest
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.connections.move_notices import card, tell_admins
 from daimon.core.posted_controls import PostedCard, card_text
 from daimon.core.stores import CLAIM_LAPSES, connection_moves, connections
 from daimon.core.stores.accounts import set_role
-from daimon.core.stores.connections import ShareState
+from daimon.core.stores.connections import Audience, ShareState
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.web_links import TenantLinks
@@ -19,6 +20,7 @@ from daimon.testing.workflows import make_settings
 from sqlalchemy import update
 
 from .conftest import NOW, World
+from .support import connection, share
 
 
 async def _moved(
@@ -155,6 +157,25 @@ async def test_the_next_step_is_in_the_web_app_where_there_is_one(world: World) 
             "Enter its key again under Connections.",
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("audiences", "who"),
+    [
+        (("person",), "1 person"),
+        (("space",), "1 Space"),
+        (("person", "person", "space"), "2 people and 1 Space"),
+        (("space", "space", "everyone"), "everyone here"),
+    ],
+)
+def test_the_notice_counts_people_and_spaces_apart(
+    audiences: tuple[Audience, ...], who: str
+) -> None:
+    conn = connection()
+    row = moved_row(connection_id=conn.id)
+    shares = [share(each).model_copy(update={"connection_id": conn.id}) for each in audiences]
+    told = card([row], {conn.id: "Docs"}, shares, platform="discord", url=None)
+    assert told.facts[1] == f"Docs, used by helper. Who may use it: {who}."
 
 
 async def test_a_claim_the_process_never_finished_is_claimed_again(world: World) -> None:

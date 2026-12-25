@@ -47,9 +47,10 @@ def _who(shares: Sequence[ShareRow]) -> str | None:
     approved = [share for share in shares if share.state == "approved"]
     if any(share.audience == "everyone" for share in approved):
         return "everyone here"
-    if not approved:
-        return None
-    return "1 person" if len(approved) == 1 else f"{len(approved)} people"
+    spaces = sum(share.audience == "space" for share in approved)
+    people = len(approved) - spaces
+    counts = ((people, "person", "people"), (spaces, "Space", "Spaces"))
+    return " and ".join(f"{n} {one if n == 1 else many}" for n, one, many in counts if n) or None
 
 
 def card(
