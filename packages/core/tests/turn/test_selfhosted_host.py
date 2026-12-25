@@ -468,7 +468,9 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
 async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
     request, _, store, _ = composed
     north = replace(request, space_binding="north")
+    unlabelled = await prepare_selfhosted(request)
     first = await prepare_selfhosted(north)
+    assert first.session_ref == unlabelled.session_ref
     slot = Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=str(ACCOUNT))
     recorded = await store.get_binding(slot)
     assert recorded is not None and recorded.native_refs.get("space_binding") == "north"
@@ -485,6 +487,24 @@ async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
     assert not south.continuity.files
     recorded = await store.get_binding(slot)
     assert recorded is not None and recorded.native_refs.get("space_binding") == "south"
+
+
+async def test_selfhosted_successor_inherits_space_when_room_facts_are_unknown(composed):
+    from mux.state.store import released_successor
+
+    request, _, store, _ = composed
+    await prepare_selfhosted(replace(request, space_binding="north"))
+    slot = Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=str(ACCOUNT))
+    old = await store.get_binding(slot)
+    assert old is not None
+    await store.put_binding(
+        released_successor(old, released_at=datetime.now(UTC)),
+        expected_generation=old.generation,
+    )
+    successor = await prepare_selfhosted(request)
+    binding = await store.get_binding(slot)
+    assert binding is not None and binding.native_refs["space_binding"] == "north"
+    assert successor.space_binding == "north"
 
 
 @pytest.mark.parametrize("prior_observations", [0, 501])

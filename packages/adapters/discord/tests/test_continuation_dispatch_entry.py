@@ -380,7 +380,6 @@ async def _run_continuation(
     membership_refusal_at: str | None = None,
     source_space: str | None = None,
     session_space: str | None = None,
-    room_space: str | None = None,
 ) -> tuple[str, uuid.UUID]:
     """Run one continuation turn; return its `user_message` and the tenant id.
 
@@ -439,11 +438,6 @@ async def _run_continuation(
         ) as resolve_env,
         patch("daimon.adapters.discord.bot.bind_session", new_callable=AsyncMock) as bind,
         patch("daimon.adapters.discord.bot.run_prepared_turn", new_callable=AsyncMock) as run_turn,
-        patch(
-            "daimon.adapters.discord.bot.room_space_for_turn",
-            new_callable=AsyncMock,
-            return_value=room_space,
-        ),
     ):
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_test"
@@ -639,22 +633,20 @@ async def test_continuation_turn_omits_handoff_notice_for_private_input(
 
 
 @pytest.mark.parametrize(
-    ("source", "session", "room", "crosses"),
+    ("source", "session", "crosses"),
     [
-        ("north", "north", "north", True),
-        ("north", "south", "south", False),
-        ("north", "", "", False),
-        (None, "south", "south", True),
-        (None, "north", "south", False),
-        (None, None, None, True),
+        ("north", "north", True),
+        ("north", "south", False),
+        ("north", "", False),
+        (None, "south", False),
+        (None, None, True),
     ],
-    ids=["same", "other", "room-lost-its-space", "old-row", "old-row-stale-session", "no-spaces"],
+    ids=["same", "other", "room-lost-its-space", "old-row-room-unread", "no-spaces"],
 )
 async def test_queued_handoff_words_reach_only_a_session_of_their_own_space(
     db_session_factory: async_sessionmaker[AsyncSession],
     source: str | None,
     session: str | None,
-    room: str | None,
     crosses: bool,
 ) -> None:
     sent, _ = await _run_continuation(
@@ -663,7 +655,6 @@ async def test_queued_handoff_words_reach_only_a_session_of_their_own_space(
         reason="task_handoff",
         source_space=source,
         session_space=session,
-        room_space=room,
     )
     assert ("finish the migration" in sent) is crosses, sent
     assert ("earlier hand-off details" in sent) is not crosses, sent

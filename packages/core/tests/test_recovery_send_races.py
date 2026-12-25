@@ -109,6 +109,7 @@ async def _dead_session_turn(
     vault: bool,
     replay: bool = False,
     dead: bool = True,
+    refused: bool = False,
 ):
     """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -129,6 +130,7 @@ async def _dead_session_turn(
         dead_session_ids={"sess_old"} if dead else set(),
         sent_batches=batches,
         events_by_session={"sess_old": _archived_session_log()} if replay else None,
+        refused_session_ids=frozenset({"sess_old"} if refused else ()),
     )
     deps = _deps(sessionmaker=db_session_factory, router=router)
     agent = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
@@ -332,10 +334,13 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     )
 
 
-@pytest.mark.parametrize("recorded", ["north", None])
+@pytest.mark.parametrize(
+    ("recorded", "refused"), [("north", False), (None, False), ("north", True)]
+)
 async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
-    db_session, db_committing_engine, recorded
+    db_session, db_committing_engine, recorded, refused
 ) -> None:
+    from daimon.core.stores.agent_notices import take_agent_notices
     from daimon.core.stores.domain import Role
     from daimon.core.stores.thread_agent_bindings import (
         set_handoff_summary,
@@ -344,7 +349,12 @@ async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
     from daimon.core.turn_origin import render_turn_origin, turn_origin
 
     tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
-        db_session, db_committing_engine, thread_id="thread-omitted-summary", vault=True, dead=False
+        db_session,
+        db_committing_engine,
+        thread_id="thread-omitted-summary",
+        vault=True,
+        dead=False,
+        refused=refused,
     )
     async with factory.begin() as db:
         await upsert_responder_binding(
@@ -392,6 +402,19 @@ async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
             user_message=render_turn_origin(origin, effective_is_admin=False) + "\nhello",
             request_text="hello",
         )
+    async with factory.begin() as db:
+        kept = await take_agent_notices(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-omitted-summary",
+            agent_id=prepared.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(hours=1),
+        )
+    assert kept == ([run_module.OMITTED_SUMMARY_NOTICE] if refused else [])
+    if refused:
+        assert outcome.state.error is not None
+        return
     assert outcome.state.error is None
     (sent,) = _texts(batches, "sess_old")
     assert "Private details from north Space" not in sent
