@@ -61,6 +61,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon.core.turn.unattended import refuse_ungated_confirmation
 from daimon.core.turn.unattended_capabilities import (
     ServerTool,
     StepTools,
@@ -725,6 +726,17 @@ async def test_the_grant_refuses_other_people_and_finished_steps(db_session: Asy
 
 async def _allow(call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(allow=True)
+
+
+@pytest.mark.parametrize("only", [DECIDE_TOOL, RESEARCH_SUBJECT_TOOL])
+async def test_a_refused_built_in_tool_is_named_without_a_server(only: str) -> None:
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "x", "tools": [only]})
+    decide = step_decider(
+        node, attempt_id=uuid.uuid4(), policy=ToolSafetyPolicy(), writes="refuse", propose=None
+    )(PolicyApproval(decide=_allow)).decide
+    bash = ToolCall(tool_use_id="t", server_name=None, tool_name="bash")
+    for refused in (await decide(bash), await refuse_ungated_confirmation(bash)):
+        assert (refused.deny_message or "").startswith("Refused bash: ")
 
 
 async def test_the_decider_holds_the_step_to_its_grant_tools_and_writes() -> None:
