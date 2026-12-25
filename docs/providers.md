@@ -301,7 +301,7 @@ message. Each conversation continues in a fresh session that starts from Daimon'
 transcript.
 
 Gemini sends new files under `outputs/` when the run put any there. Otherwise
-it can send new work files outside hidden, dependency, build and cloned
+it can send new, visible work files outside dependency, build and cloned
 repository folders. A chat reply sends at most ten files.
 
 Add a row to the runtime file, which can hold both providers, only to override

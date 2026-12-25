@@ -269,7 +269,8 @@ class MountedFiles:
     """What Daimon placed in a session's workspace; none of it is the agent's output.
 
     An installed skill's own files stay out even when edited; new files beside them
-    are the agent's. An inline input stays out while its bytes are the mounted ones.
+    are in a hidden folder, which a listing leaves out by itself. An inline input stays
+    out while its bytes are the mounted ones.
     Anything under a mounted directory whose files are unknown (a clone) stays out.
     """
 

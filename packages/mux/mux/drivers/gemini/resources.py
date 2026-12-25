@@ -6,7 +6,8 @@ import hashlib
 import io
 import tarfile
 import zlib
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from dataclasses import dataclass
 from uuid import uuid4
 
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope, SkillRef
@@ -71,12 +72,13 @@ def _tool_roots(paths: Iterable[str]) -> set[str]:
 
 def _workspace_path(path: str, roots: set[str]) -> bool:
     """Outputs paths keep their contents but for caches and git's own files; other
-    paths exclude workspace clutter too."""
+    paths exclude hidden files and workspace clutter too."""
     parts = path.split("/")
     if not {"__pycache__", ".git"}.isdisjoint(parts):
         return False
     return in_outputs_folder(path) or not (
-        any(part.startswith(".") or part in _NON_OUTPUT_FOLDERS for part in parts[:-1])
+        any(part.startswith(".") for part in parts)
+        or not _NON_OUTPUT_FOLDERS.isdisjoint(parts[:-1])
         or any(path.startswith(root + "/") for root in roots)
     )
 
@@ -170,6 +172,34 @@ def parse_snapshot(
         return files
     except (tarfile.TarError, OSError, EOFError, ValueError, zlib.error):
         raise ProviderError("upstream", retryable=False, native_code="invalid_snapshot") from None
+
+
+@dataclass(frozen=True)
+class _WorkspaceFile:
+    """A listed file by its id, which any change of its bytes changes."""
+
+    id: str
+    sha256: str
+    size: int
+
+
+def _read_workspace(
+    body: bytes, *, session: str, environment: str
+) -> tuple[dict[str, _WorkspaceFile], tuple[tuple[str, str], ...]]:
+    """The files and skipped entries a listing may offer. Thousands of files take most of a
+    second to unpack and hash: run it in a thread."""
+    skipped: list[tuple[str, str]] = []
+    files = parse_snapshot(body, skipped=skipped)
+    roots = _tool_roots((*files, *(path for path, _ in skipped)))
+    kept: dict[str, _WorkspaceFile] = {}
+    # The outputs folder first: a caller that stops early still gets what was put there.
+    for path in sorted(files, key=lambda path: (not in_outputs_folder(path), path)):
+        if _workspace_path(path, roots):
+            sha = hashlib.sha256(files[path]).hexdigest()
+            # Not the turn: an unchanged file keeps its id on every later turn.
+            key: Object = {"session": session, "environment": environment, "path": path, "sha": sha}
+            kept[path] = _WorkspaceFile(request_digest(key), sha, len(files[path]))
+    return kept, tuple(entry for entry in skipped if _workspace_path(entry[0], roots))
 
 
 def delete_replay(records: Records, scope: Scope, key: str, digest: str) -> DeletionReceipt | None:
@@ -401,15 +431,17 @@ class GeminiArtifacts(Base):
         async with self._storage.read(Keys(read=(("artifact", ref.id),))) as records:
             return self._artifact(records, scope, ref).artifact
 
-    async def _snapshot(
-        self, scope: Scope, session: ResourceRef
-    ) -> tuple[str | None, str | None, dict[str, bytes], tuple[tuple[str, str], ...]]:
+    async def _snapshot[T](
+        self, scope: Scope, session: ResourceRef, read: Callable[[bytes, str], T]
+    ) -> tuple[str | None, str | None, T | None]:
+        """The workspace archive as `read` takes it in a thread, given its bytes and its
+        environment; None before the first turn made a workspace."""
         async with self._storage.read(session_keys(session.id)) as records:
             record = self._record(records, scope, session)
             env, root, binding = record.environment_id, record.root, record.session.binding.id
             if env is None:
                 if record.current is None:
-                    return None, None, {}, ()
+                    return None, None, None
                 raise ContinuityLost(binding, ("Gemini did not identify the existing workspace.",))
         try:
             data = await self._transport.download_snapshot(env)
@@ -419,8 +451,7 @@ class GeminiArtifacts(Base):
                     binding, ("Gemini workspace snapshot is unavailable.",)
                 ) from None
             raise
-        skipped: list[tuple[str, str]] = []
-        files = await asyncio.to_thread(parse_snapshot, data, skipped=skipped)
+        result = await asyncio.to_thread(read, data, env)
         async with self._storage.read(session_keys(session.id)) as records:
             current = self._record(records, scope, session)
             if current.environment_id != env:
@@ -429,7 +460,7 @@ class GeminiArtifacts(Base):
                 raise ProviderError(
                     "conflict", retryable=False, native_code="snapshot_turn_changed"
                 )
-        return env, root, files, tuple(skipped)
+        return env, root, result
 
     async def list(
         self, scope: Scope, session: ResourceRef, *, page: PageRequest, turn_id: str | None = None
@@ -437,33 +468,24 @@ class GeminiArtifacts(Base):
         order = page.order or "asc"
         skipped: tuple[tuple[str, str], ...] = ()
         if page.cursor is None:
-            env, root, files, skipped = await self._snapshot(scope, session)
+            env, root, workspace = await self._snapshot(
+                scope,
+                session,
+                lambda body, env: _read_workspace(body, session=session.id, environment=env),
+            )
+            candidates, skipped = workspace or ({}, ())
             if turn_id is not None and turn_id != root:
                 refuse("historical_workspace_snapshot")
             ids: list[str] = []
             async with self._storage.read(session_keys(session.id)) as records:
                 request = self._record(records, scope, session).request
-            roots = _tool_roots((*files, *(path for path, _ in skipped)))
-            # Not the turn: an unchanged file keeps its id on every later turn.
-            candidates = {
-                path: (
-                    request_digest(
-                        {
-                            "session": session.id,
-                            "environment": env,
-                            "path": path,
-                            "sha": hashlib.sha256(data).hexdigest(),
-                        }
-                    ),
-                    data,
-                )
-                for path, data in files.items()
-                if _workspace_path(path, roots)
-            }
+                # Thousands of delivered files need no lookup of their own below.
+                delivered = frozenset(records.delivered_artifacts)
+            candidates = {p: file for p, file in candidates.items() if file.id not in delivered}
             keys = Keys(
                 lock=(session_key(session.id),),
                 read=(
-                    *(("artifact", id_) for id_, _ in candidates.values()),
+                    *(("artifact", file.id) for file in candidates.values()),
                     *(("skill", id_) for id_ in mounted_skill_ids(request.get("environment"))),
                 ),
                 create=("artifact",),
@@ -475,42 +497,39 @@ class GeminiArtifacts(Base):
                         "conflict", retryable=False, native_code="snapshot_turn_changed"
                     )
                 mounted = mounted_files(current.request.get("environment"), records.skills)
-                candidates = {
-                    path: (id_, data)
-                    for path, (id_, data) in candidates.items()
+                new = [
+                    (path, file)
+                    for path, file in candidates.items()
                     if path not in current.placed
-                    and not mounted.covers(path, hashlib.sha256(data).hexdigest())
-                    and id_ not in records.delivered_artifacts
-                }
+                    and not mounted.covers(path, file.sha256)
+                    and file.id not in records.delivered_artifacts
+                ]
                 skipped = tuple(
                     (path, kind)
                     for path, kind in skipped
-                    if _workspace_path(path, roots)
-                    and path not in current.placed
-                    and not mounted.covers_skipped(path)
+                    if path not in current.placed and not mounted.covers_skipped(path)
                 )
                 # A file first seen now is this turn's, unless an earlier turn could have left it.
                 made_in = None if _earlier_turn_unlisted(current) else root
                 if current.session.active_root_turn is None:
                     current.listed_root = root
-                for path, (id_, data) in sorted(candidates.items(), reverse=order == "desc"):
-                    sha = hashlib.sha256(data).hexdigest()
+                for path, file in new if order == "asc" else reversed(new):
                     artifact = Artifact(
-                        ref=self._ref(scope, id_, "artifact"),
+                        ref=self._ref(scope, file.id, "artifact"),
                         filename=path,
                         media_type="application/octet-stream",
-                        size_bytes=len(data),
+                        size_bytes=file.size,
                         session=session,
                         turn_id=made_in,
                         created_at=now(),
                         native={
                             "storage": "environment_snapshot",
                             "environment_id": env,
-                            "sha256": sha,
+                            "sha256": file.sha256,
                         },
                     )
-                    records.artifacts.setdefault(id_, ArtifactRecord(artifact, sha))
-                    ids.append(id_)
+                    records.artifacts.setdefault(file.id, ArtifactRecord(artifact, file.sha256))
+                    ids.append(file.id)
                 query: Object = {
                     "session": session.id,
                     "turn_id": turn_id,
@@ -518,6 +537,9 @@ class GeminiArtifacts(Base):
                     "order": order,
                 }
                 snapshot = request_digest(query)
+                # A listing holds every id, so the session's row keeps only the newest one.
+                for old in [k for k, v in records.artifact_pages.items() if v[0] == session.id]:
+                    del records.artifact_pages[old]
                 records.artifact_pages[snapshot] = session.id, turn_id, order, tuple(ids)
                 start = 0
         else:
@@ -559,14 +581,16 @@ class GeminiArtifacts(Base):
                 raise ProviderError(
                     "upstream", retryable=False, native_code="missing_artifact_session"
                 )
-            env, _, files, _ = await self._snapshot(scope, artifact.session)
+            env, _, files = await self._snapshot(
+                scope, artifact.session, lambda body, _: parse_snapshot(body)
+            )
             if artifact.native is None or not isinstance(artifact.native, dict):
                 raise ProviderError(
                     "upstream", retryable=False, native_code="invalid_artifact_metadata"
                 )
             if env != artifact.native.get("environment_id"):
                 raise ContinuityLost(binding, ("Snapshot workspace identity changed.",))
-            body = files.get(artifact.filename)
+            body = (files or {}).get(artifact.filename)
             if body is None:
                 raise ProviderError(
                     "not_found", retryable=False, native_code="artifact_unavailable"

@@ -65,6 +65,8 @@ class NewWork:
     """The ids that held the rest back: once one arrives, the rest is not news."""
     pictures: Mapping[str, str | None]
     """Each preview's id, and its document's: it follows that one in `files`."""
+    beside: frozenset[str]
+    """The ids in `files` that are work files, with no part in the outputs folder."""
 
 
 def _basename(path: str) -> str:
@@ -91,8 +93,8 @@ def choose_new_work(
     `made_now` tells what this delivery's own turns made. Only such a file holds others
     back or is held back: one carried over from an earlier delivery is sent, whatever is new.
     Names with one of `exclude_prefixes` are nobody's to send: they take no part.
-    `previews` tells which files are only a picture of another: such a file decides
-    nothing, and it goes or stays with its document.
+    `previews` tells which files are only a picture of another. Beside a document that can
+    be sent, such a file decides nothing: it goes or stays with that document.
     """
     kept: list[SessionOutput] = []
     for output in listed:
@@ -117,15 +119,14 @@ def choose_new_work(
         and in_outputs_folder(m.filename)
         and made_now(m)
         and can_send(m)
-        and m.id not in pictures
+        and pictures.get(m.id) not in sendable
     )
 
     def unit(m: SessionOutput) -> str:
         return pictures.get(m.id) or m.id
 
-    going = {
-        unit(m) for m in kept if not deciding or in_outputs_folder(m.filename) or not made_now(m)
-    }
+    shared = {unit(m) for m in kept if in_outputs_folder(m.filename)}
+    going = shared | {unit(m) for m in kept if not deciding or not made_now(m)}
     files = [m for m in kept if unit(m) in going]
     place = {m.id: index for index, m in enumerate(files)}
     files.sort(key=lambda m: (place[unit(m)], m.id in pictures))
@@ -136,6 +137,7 @@ def choose_new_work(
         tuple(entry for entry in skipped if deciding and not in_outputs_folder(entry[0])),
         deciding,
         pictures,
+        frozenset(m.id for m in files if unit(m) not in shared),
     )
 
 

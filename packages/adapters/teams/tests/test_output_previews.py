@@ -73,6 +73,8 @@ def workspaces(draw: st.DrawFn) -> list[Made]:
     ]
     fillers = draw(st.sampled_from((0, 1, 8, 9, 10, 11)))
     made += [Made("outputs/", f"t{n}.csv", 100 + n) for n in range(fillers)]
+    work = draw(st.sampled_from((0, 0, 1, 25)))
+    made += [Made("aa/", f"w{n}.csv", 200 + n, old=True) for n in range(work)]
     return list({m.path: m for m in made}.values())
 
 
@@ -87,7 +89,7 @@ async def _listed(chat: GeminiChat, made: dict[str, Made]) -> list[Made]:
     return [made[output.filename] for output in await chat.runtime.list_outputs()]
 
 
-# About 5 s: each example runs whole turns through the real driver, hence the fixed count.
+# About 6 s: each example runs whole turns through the real driver, hence the fixed count.
 @settings(max_examples=40, deadline=None)
 @given(workspace=workspaces(), shuffle=st.randoms(use_true_random=False))
 async def test_a_picture_goes_with_its_document_whatever_the_listing(
@@ -100,8 +102,12 @@ async def test_a_picture_goes_with_its_document_whatever_the_listing(
         await chat.runtime.list_outputs()
     await chat.turn({m.path: b"x" * m.size for m in workspace})
 
+    def shared(m: Made) -> bool:
+        subject = (other for other in workspace if other.subject == m.subject)
+        return any(other.folder.startswith("outputs/") for other in subject)
+
     noticed, sent = NoticedFiles(), list[list[Made]]()
-    more_promised = True
+    more_promised, limit_reached = True, False
     while more_promised or sent[-1]:
         listed = await _listed(chat, made)
         reply, skipped = list[Made](), list[SkippedFile]()
@@ -130,14 +136,16 @@ async def test_a_picture_goes_with_its_document_whatever_the_listing(
         alone = [m for m in reply if m.picture and not set(_documents_of(m, listed)) & set(reply)]
         assert len(alone) <= 10
         if sent:
-            assert more_promised == bool(reply), "more is promised exactly when more can go"
+            assert more_promised or not reply, "nothing more goes unless it was announced"
+            assert all(shared(m) for m in reply), "a work file goes in the first reply or never"
         more_promised = any(file.reason == "count" for file in skipped)
+        limit_reached = limit_reached or more_promised
         sent.append(reply)
 
     arrived = Counter(m for reply in sent for m in reply)
     assert not arrived or max(arrived.values()) == 1, "each file once"
     for m in workspace:
-        meant = m.old or m.folder.startswith("outputs/")
+        meant = m.folder.startswith("outputs/") or (m.old and not limit_reached)
         if meant and not m.picture:
             assert arrived[m] == (0 < m.size <= MAX_BYTES), f"{m.path} was meant for the person"
         if meant and m.picture and not _documents_of(m, workspace):

@@ -1,7 +1,9 @@
 """Offline binary snapshot and immutable inline bundle proofs."""
 
+import hashlib
 import io
 import tarfile
+import threading
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
@@ -298,11 +300,9 @@ async def test_output_snapshot_pagination_is_stable_and_download_revalidates_byt
     await send(ma, transport, s)
     data = b"\x00\xff" + bytes(range(256)) * 300
     transport.snapshots["e1"] = snapshot({"a.bin": data, "nested/b.txt": b"B"})
+    filtered = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1), turn_id="i1")
     first = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
     assert first.has_more and first.next_cursor is not None
-    filtered = await ma.artifacts.list(
-        SCOPE, s.ref, page=PageRequest(limit=1), turn_id=first.data[0].turn_id
-    )
     assert filtered.next_cursor != first.next_cursor
     ma = GeminiManagedAgents(
         transport, storage=storage, state_store=state.restart(), account_scope_id="project"
@@ -563,9 +563,11 @@ async def test_listing_leaves_out_tool_folders_but_keeps_the_outputs_folder_whol
         {
             ".git/config": b"the workspace root is not a clone",
             ".hidden/data.csv": b"no",
+            ".netrc": b"no",
             "build/site.zip": b"no",
             "env/pyvenv.cfg": b"no",
             "env/notes.txt": b"no",
+            "outputs/.env": b"ok",
             "outputs/.hidden/report.csv": b"ok",
             "outputs/build/site.zip": b"ok",
             "outputs/repo/.git/config": b"no",
@@ -573,17 +575,71 @@ async def test_listing_leaves_out_tool_folders_but_keeps_the_outputs_folder_whol
             "repo/.git": b"gitdir: elsewhere",
             "repo/other.csv": b"no",
             "report.csv": b"ok",
+            "src/.secret": b"no",
         },
-        ("env/bin/python", "linked.csv", "outputs/dist/linked.zip", "repo/linked.csv"),
+        (".profile", "env/bin/python", "linked.csv", "outputs/dist/linked.zip", "repo/linked.csv"),
     )
     page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     assert [a.filename for a in page.data] == [
+        "outputs/.env",
         "outputs/.hidden/report.csv",
         "outputs/build/site.zip",
         "outputs/repo/report.csv",
         "report.csv",
     ]
     assert page.skipped_entries == (("linked.csv", "link"), ("outputs/dist/linked.zip", "link"))
+
+
+@pytest.mark.asyncio
+async def test_a_session_saves_only_its_newest_listing(resources: Resources) -> None:
+    """Its row is read and written on every turn. One that already holds many shrinks."""
+    ma, transport, storage, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    async with storage.transaction() as records:
+        for n in range(6):
+            records.artifact_pages[f"old-{n}"] = s.ref.id, None, "asc", ("a", "b")
+    files = {"a.csv": b"1", "b.csv": b"1"}
+    for n in range(3):
+        files[f"new-{n}.csv"] = b"1"
+        transport.snapshots["e1"] = snapshot(files)
+        page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
+        async with storage.transaction() as records:
+            assert [len(saved[3]) for saved in records.artifact_pages.values()] == [len(files)]
+        assert page.next_cursor is not None
+        rest = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(cursor=page.next_cursor))
+        assert len(rest.data) == len(files) - 1
+
+
+@pytest.mark.asyncio
+async def test_a_listing_hashes_each_file_once_and_off_the_event_loop(
+    resources: Resources, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Thousands of files hashed on the loop hold up every other chat."""
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    files = {f"{n}.csv": b"file %d" % n for n in range(3)}
+    transport.snapshots["e1"] = snapshot(files)
+    hashed: list[tuple[bytes, bool]] = []
+    sha256 = hashlib.sha256
+
+    def spy(data: bytes = b"") -> object:
+        if data in files.values():
+            hashed.append((data, threading.current_thread() is threading.main_thread()))
+        return sha256(data)
+
+    monkeypatch.setattr(hashlib, "sha256", spy)
+    await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert sorted(hashed) == [(data, False) for data in files.values()]
 
 
 @pytest.mark.asyncio

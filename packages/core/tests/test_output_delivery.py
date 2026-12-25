@@ -58,7 +58,7 @@ def test_chat_skip_notice_names_one_link_and_the_gemini_file_cap() -> None:
         == "`linked.csv` could not be sent because it was a link. Ask me to save it as a regular file."
     )
     assert render_skip_notice(SkippedFile("cap", "", 0, reason="count")) == (
-        "This reply can send at most 10 files. Ask me for the rest."
+        "This reply can send at most 10 files. Ask me to put any others you need in `outputs/`."
     )
 
 

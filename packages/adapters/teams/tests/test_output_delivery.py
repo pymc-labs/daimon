@@ -28,7 +28,7 @@ from daimon.adapters.teams.output_delivery import (
 )
 from daimon.core import delivery_records
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.output_delivery import DeliverableFile
+from daimon.core.output_delivery import MAX_BYTES_PER_FILE, DeliverableFile
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.teams_file_offers import UploadOffer, sign_offer
@@ -567,6 +567,20 @@ async def test_pictures_alone_are_capped_too(
     assert cards == [] and len(shown) == 10
 
 
+@pytest.mark.parametrize("too_large", [False, True], ids=["no document", "document too large"])
+async def test_a_picture_that_stands_alone_leaves_the_work_files_out(
+    db_session_factory: async_sessionmaker[AsyncSession], too_large: bool
+) -> None:
+    """As on Discord and Slack, where a picture is a file like any other."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    deck = {"outputs/chart.pdf": b"x" * (MAX_BYTES_PER_FILE + 1)} if too_large else {}
+    await chat.turn({**deck, "outputs/chart.pdf.preview.png": picture, "scratch.csv": b"x"})
+    cards, shown = await _offered(harness, chat)
+    assert cards == [] and len(shown) == 1
+    assert await _offered(harness, chat) == ([], []), "nor are they the next reply's news"
+
+
 @pytest.mark.parametrize("beside", [False, True], ids=["picture alone", "beside a report"])
 async def test_a_picture_in_the_outputs_folder_brings_its_document_from_the_work_folder(
     db_session_factory: async_sessionmaker[AsyncSession], beside: bool
@@ -952,8 +966,6 @@ async def test_a_workflow_dm_offer_without_a_host_is_accepted_on_the_regional_on
 async def test_neutral_offer_memory_is_bounded_and_expired_bytes_are_released(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    from daimon.core.output_delivery import MAX_BYTES_PER_FILE
-
     harness = _harness(db_session_factory, listing=[])
     now = [0.0]
     harness.delivery._clock = lambda: now[0]
@@ -976,8 +988,6 @@ async def test_neutral_offer_memory_is_bounded_and_expired_bytes_are_released(
 async def test_neutral_inflight_consent_bytes_still_count_toward_memory_cap(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    from daimon.core.output_delivery import MAX_BYTES_PER_FILE
-
     harness = _harness(db_session_factory, listing=[])
     started, release = asyncio.Event(), asyncio.Event()
 

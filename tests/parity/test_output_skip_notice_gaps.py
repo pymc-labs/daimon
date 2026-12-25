@@ -13,6 +13,7 @@ CARD_ROUTES = (
 
 # These callbacks have only a log route for file skips. Adding a person-facing
 # card on either platform needs its own delivery path and a replacement test.
+# Until then, work files past the limit of ten stay out there without a word.
 LOG_ONLY_GAPS = {
     "teams": (
         "packages/adapters/teams/daimon/adapters/teams/output_delivery.py",

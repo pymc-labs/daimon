@@ -25,6 +25,7 @@ from daimon.core.output_delivery import (
     SkippedFile,
     download_output_file,
     file_label,
+    listing_limit_notice,
     poll_output_files,
     render_oversize_notice,
     skipped_entries_notice,
@@ -76,10 +77,6 @@ def too_large_to_keep(filename: str, size_bytes: int) -> str:
 def files_cut_note(made: int, kept: int) -> str:
     """The run's warning for files a workflow step made past the most it keeps."""
     return f"Kept {kept} of the {made} files this step made, the most a step keeps."
-
-
-def listing_limit_note(limit: int) -> str:
-    return f"I could check only the first {limit:,} files; ask me to check the rest."
 
 
 class RoutineFile(BaseModel):
@@ -242,7 +239,7 @@ async def stage_files(
         )
         listed = work.files
         if isinstance(outputs, ArtifactOutputRuntime) and outputs.listing_limit is not None:
-            notices.append(listing_limit_note(outputs.listing_limit))
+            notices.append(listing_limit_notice(outputs.listing_limit))
         if work.skipped:
             notices.append(skipped_entries_notice(work.skipped))
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send

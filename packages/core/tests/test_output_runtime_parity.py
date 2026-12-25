@@ -299,25 +299,86 @@ async def test_a_file_over_the_cap_never_hides_the_next_turns_work_file() -> Non
     assert await _reply(chat.runtime) == (["analysis.csv", "outputs/f10.csv"], [])
 
 
+async def _refuse(file: DeliverableFile) -> None:
+    raise RuntimeError("upload failed")
+
+
+@pytest.mark.parametrize(
+    "seen_late", [False, True], ids=["listed at once", "first seen a turn late"]
+)
+async def test_work_files_past_the_limit_never_reach_a_later_reply(seen_late: bool) -> None:
+    chat = await gemini_chat()
+    work = {f"f{n:02}.csv": b"x" for n in range(35)}
+    await chat.turn(work)
+    if seen_late:
+        await chat.turn(work)
+    posted, skipped = await _reply(chat.runtime)
+    assert len(posted) == 10 and [file.reason for file in skipped] == ["count"]
+    await chat.turn(work, tools=False)
+    assert await _reply(chat.runtime) == ([], [])
+    await chat.turn({**work, "outputs/report.csv": b"ok"})
+    assert await _reply(chat.runtime) == (["outputs/report.csv"], [])
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["no sweep between", "a sweep between"])
+@pytest.mark.parametrize("moved", [False, True], ids=["copied", "moved"])
+async def test_a_file_the_limit_left_out_arrives_once_it_is_put_in_the_outputs_folder(
+    moved: bool, swept: bool
+) -> None:
+    """What the notice of ten says to ask for, also after a turn that ran no tool."""
+    chat = await gemini_chat()
+    work = {f"f{n:02}.csv": b"x" for n in range(35)}
+    await chat.turn(work)
+    assert "f20.csv" not in (await _reply(chat.runtime))[0]
+    await chat.turn(work, tools=False)
+    if swept:
+        assert await _reply(chat.runtime) == ([], [])
+    kept = {name: data for name, data in work.items() if not moved or name != "f20.csv"}
+    await chat.turn({**kept, "outputs/f20.csv": b"x"})
+    assert await _reply(chat.runtime) == (["outputs/f20.csv"], [])
+
+
+async def test_work_files_past_the_limit_stay_when_the_notice_of_them_failed() -> None:
+    chat = await gemini_chat()
+    await chat.turn({f"f{n:02}.csv": b"x" for n in range(13)})
+
+    async def post(file: DeliverableFile) -> None:
+        pass
+
+    async def fails(file: SkippedFile) -> None:
+        raise RuntimeError("notice failed")
+
+    assert await sweep_outputs(chat.runtime, post=post, on_skip=fails, sleep=_no_sleep) == 10
+    assert await _reply(chat.runtime) == (["f10.csv", "f11.csv", "f12.csv"], [])
+
+
+async def test_a_file_put_in_the_outputs_folder_is_checked_before_any_work_file(
+    db_session: AsyncSession,
+) -> None:
+    """What the listing-limit notice says to ask for works, whatever the folders are called."""
+    chat = await gemini_chat(page_limit=2, max_pages=2)
+    work = {f"a/{n}.csv": b"x" for n in range(9)}
+    await chat.turn({**work, "outputs/8.csv": b"x"})
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    staged, _ = await stage_files(world.sm, chat.runtime, tenant_id=world.tenant_id)
+    assert [file.filename for file in staged] == ["outputs/8.csv"]
+    assert (await _reply(chat.runtime))[0] == ["outputs/8.csv"]
+
+
 async def test_a_failed_upload_never_hides_the_next_turns_work_file() -> None:
     chat = await gemini_chat()
     await chat.turn({"outputs/report.csv": b"ok"})
-
-    async def refuse(file: DeliverableFile) -> None:
-        raise RuntimeError("upload failed")
-
-    assert await sweep_outputs(chat.runtime, post=refuse, sleep=_no_sleep) == 0
+    assert await sweep_outputs(chat.runtime, post=_refuse, sleep=_no_sleep) == 0
     await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
     assert await _reply(chat.runtime) == (["analysis.csv", "outputs/report.csv"], [])
 
 
 async def test_a_carried_over_work_file_is_not_hidden_by_a_newer_outputs_file() -> None:
     chat = await gemini_chat()
-    old = {f"f{n:02}.csv": b"x" for n in range(11)}
-    await chat.turn(old)
-    assert len((await _reply(chat.runtime))[0]) == 10
-    await chat.turn({**old, "outputs/report.csv": b"ok", "scratch.py": b"x"})
-    assert await _reply(chat.runtime) == (["outputs/report.csv", "f10.csv"], [])
+    await chat.turn({"old.csv": b"x"})
+    await sweep_outputs(chat.runtime, post=_refuse, sleep=_no_sleep)
+    await chat.turn({"old.csv": b"x", "outputs/report.csv": b"ok", "scratch.py": b"x"})
+    assert await _reply(chat.runtime) == (["outputs/report.csv", "old.csv"], [])
     assert await _reply(chat.runtime) == ([], []), "this turn's own scratch file stays out"
 
 
@@ -337,11 +398,11 @@ async def test_a_turn_that_was_never_listed_hides_nothing_and_is_not_hidden() ->
     chat = await gemini_chat()
     await chat.turn({"outputs/report.csv": b"ok"})
     await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
-    assert await _reply(chat.runtime) == (["analysis.csv", "outputs/report.csv"], [])
+    assert await _reply(chat.runtime) == (["outputs/report.csv", "analysis.csv"], [])
     chat = await gemini_chat()
     await chat.turn({"data.csv": b"1"})
     await chat.turn({"data.csv": b"1", "outputs/report.csv": b"ok"})
-    assert await _reply(chat.runtime) == (["data.csv", "outputs/report.csv"], [])
+    assert await _reply(chat.runtime) == (["outputs/report.csv", "data.csv"], [])
 
 
 async def test_a_turn_without_tools_leaves_the_next_turns_choice_alone() -> None:
@@ -355,10 +416,9 @@ async def test_a_turn_without_tools_leaves_the_next_turns_choice_alone() -> None
 async def test_only_a_file_of_the_outputs_folder_that_arrived_settles_the_rest() -> None:
     """An older file goes out while this turn's own report fails: the work files stay listed."""
     chat = await gemini_chat()
-    old = {f"f{n:02}.csv": b"x" for n in range(11)}
-    await chat.turn(old)
-    await _reply(chat.runtime)
-    await chat.turn({**old, "outputs/report.csv": b"ok", "analysis.csv": b"new"})
+    await chat.turn({"old.csv": b"x"})
+    await sweep_outputs(chat.runtime, post=_refuse, sleep=_no_sleep)
+    await chat.turn({"old.csv": b"x", "outputs/report.csv": b"ok", "analysis.csv": b"new"})
 
     async def fails_report(file: DeliverableFile) -> None:
         if file.filename == "outputs/report.csv":
@@ -499,7 +559,9 @@ async def test_artifact_listing_names_its_page_bound(db_session: AsyncSession) -
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
     assert len(staged) == 4
-    assert "I could check only the first 4 files; ask me to check the rest." in notes
+    assert (
+        "I could check only the first 4 files. If one is missing, ask me to put it in `outputs/`."
+    ) in notes
     skipped: list[SkippedFile] = []
 
     async def on_skip(file: SkippedFile) -> None:

@@ -164,6 +164,14 @@ def render_oversize_notice(
     )
 
 
+def listing_limit_notice(checked: int) -> str:
+    """A listing gives the outputs folder first, so a file put there is always checked."""
+    return (
+        f"I could check only the first {checked:,} files. "
+        "If one is missing, ask me to put it in `outputs/`."
+    )
+
+
 def render_skip_notice(
     skipped: SkippedFile, *, max_bytes: int = MAX_BYTES_PER_FILE, for_whom: str | None = None
 ) -> str:
@@ -172,12 +180,12 @@ def render_skip_notice(
         return render_oversize_notice(skipped, max_bytes=max_bytes, for_whom=for_whom)
     prefix = f"For {for_whom}: " if for_whom else ""
     if skipped.reason == "count":
-        return f"{prefix}This reply can send at most 10 files. Ask me for the rest."
-    if skipped.reason == "listing_limit":
         return (
-            f"{prefix}I could check only the first {skipped.size_bytes:,} files; "
-            "ask me to check the rest."
+            f"{prefix}This reply can send at most 10 files. "
+            "Ask me to put any others you need in `outputs/`."
         )
+    if skipped.reason == "listing_limit":
+        return prefix + listing_limit_notice(skipped.size_bytes)
     return prefix + skipped_entries_notice(skipped.entries)
 
 
@@ -515,7 +523,9 @@ async def sweep_outputs(
     """The files sent or offered: documents, and previews."""
     too_large: set[str] = set()
     chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
-    count_noticed = False
+    count_noticed = notice_failed = False
+    left_out: list[str] = []
+    """Work files past the limit. The notice says how to get one: later replies do not."""
     for meta in listed:
         if meta.size_bytes == 0:
             # Snapshot-at-first-write means a 0-byte entry can never gain
@@ -527,6 +537,8 @@ async def sweep_outputs(
         limit = limit_of(meta)
         is_preview = meta.id in work.pictures
         if is_preview and work.pictures[meta.id] not in {None, *went[False], *too_large}:
+            if work.pictures[meta.id] in left_out:
+                left_out.append(meta.id)
             continue  # its document did not go: both wait
         try:
             if meta.size_bytes > limit:
@@ -562,7 +574,7 @@ async def sweep_outputs(
             with_document = is_preview and work.pictures[meta.id] in went[False]
             if chat_limit is not None and len(went[is_preview]) >= chat_limit and not with_document:
                 if on_skip is not None and not count_noticed:
-                    count_noticed = True
+                    count_noticed = notice_failed = True
                     await on_skip(
                         SkippedFile(
                             file_id=f"count:{session_id}",
@@ -571,6 +583,9 @@ async def sweep_outputs(
                             reason="count",
                         )
                     )
+                    notice_failed = False
+                if meta.id in work.beside:
+                    left_out.append(meta.id)
                 continue
             await post(
                 DeliverableFile(
@@ -641,4 +656,6 @@ async def sweep_outputs(
             size_bytes=meta.size_bytes,
         )
 
+    if isinstance(runtime, ArtifactOutputRuntime) and not notice_failed:
+        await runtime.dismiss_outputs(left_out)
     return posted
