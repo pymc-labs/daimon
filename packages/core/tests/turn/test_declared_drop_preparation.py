@@ -66,7 +66,10 @@ async def _as_record(native, sessions, tenant_id, provider="gemini"):
     spec = source_agent_record(native, resource_scope(tenant_id=str(tenant_id))).spec
     record = spec.model_copy(
         update={
-            "model": ModelRef(provider=provider, id=selectable_models(provider)[0]),
+            # A self-hosted model is whatever the team's server lists.
+            "model": ModelRef(
+                provider=provider, id=(*selectable_models(provider), "openrouter/m")[0]
+            ),
             "tools": None,
             "skills": None,
             "extensions": None,

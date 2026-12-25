@@ -83,6 +83,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FAKE_PI = ROOT / "apps" / "harness" / "tests" / "fake_pi.py"
 MODEL = "openrouter/m"
 """The model Daimon admits: model `m` of the harness's gateway preset, at the fake gateway."""
+OTHER_MODEL = "openrouter/m2"
+"""Another model the harness lists, at the same gateway and price."""
 INPUT_USD, OUTPUT_USD = Decimal(2), Decimal(10)
 """What the harness lists the model at, USD per million tokens."""
 MARKUP = Decimal("1.5")
@@ -98,6 +100,10 @@ key_env = "E2E_GATEWAY_KEY"
 price = "table"
 [[provider.model]]
 id = "m"
+supports = ["tools"]
+price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
+[[provider.model]]
+id = "m2"
 supports = ["tools"]
 price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
 """

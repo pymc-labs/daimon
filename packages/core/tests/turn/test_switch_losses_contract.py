@@ -233,3 +233,51 @@ async def test_a_record_names_its_connector_as_a_managed_agents_agent_would(
         finer=("installed_packages",),
         built_ins=False,
     )
+
+
+def _self_hosted(base, *servers):
+    """`base`'s agent as a self-hosted record. `servers`: as the defaults seed one; `init` and
+    `agents convert` list none, and its host mounts Daimon's all the same."""
+    return {**base, "record": True, "record_provider": "selfhosted", "mcp_servers": list(servers)}
+
+
+DAIMON = RECORD["mcp_servers"][0]
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [_self_hosted(OPENAI_AGENT, DAIMON), _self_hosted(OPENAI_AGENT)],
+    ids=["seeded", "init"],
+    indirect=True,
+)
+async def test_a_self_hosted_agent_moved_to_openai_keeps_its_tools_and_memory(
+    openai_template,  # noqa: F811
+    switched_request,
+):
+    """A self-hosted agent is a source like any other: a switch names what the provider can't
+    carry, never its tools, memory or Daimon's server whole."""
+    request, quote, *_ = openai_template
+    assert request.admission.agent.id.startswith("sh_agent_")
+    await _one_reading(
+        request,
+        quote,
+        switched_request,
+        relay=True,
+        finer=("installed_packages",),
+        built_ins=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [_self_hosted(GEMINI_CONNECTOR, DAIMON), _self_hosted(GEMINI_CONNECTOR)],
+    ids=["seeded", "init"],
+    indirect=True,
+)
+async def test_a_self_hosted_agent_moved_to_gemini_keeps_its_tools_and_memory(
+    gemini_template,  # noqa: F811
+    switched_request,
+):
+    request, quote, *_ = gemini_template
+    assert request.admission.agent.id.startswith("sh_agent_")
+    await _one_reading(request, quote, switched_request, relay=True, built_ins=False)

@@ -32,6 +32,7 @@ from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losse
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mcp_hold import step_tools_for
+from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
@@ -697,12 +698,14 @@ def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationR
 
 
 async def _selfhosted_template_models(
-    request: ProviderPreparationRequest, capability_preview: bool
+    request: ProviderPreparationRequest, source: BackendAgent, capability_preview: bool
 ) -> tuple[str, ...]:
     """The self-hosted models a capture represents: the turn's own, or every offered one for
-    a preview."""
+    a preview. None for the loop's own record, which needs no representation there."""
     from daimon.core.selfhosted_models import load_model_offer, pickable_models
 
+    if _loop_record(source):
+        return ()
     revision = request.admission.backend_revision
     if not capability_preview:
         if revision is None or revision.profile != LOOP.profile_id or revision.model is None:
@@ -778,7 +781,9 @@ async def _capture_source_capabilities(
             for row in capture_template_rows(
                 tenant,
                 openai_project=request.deps.openai_project,
-                selfhosted_models=await _selfhosted_template_models(request, capability_preview),
+                selfhosted_models=await _selfhosted_template_models(
+                    request, source, capability_preview
+                ),
             )
             if str(row.get("profile")) not in operator_profiles
         ),
@@ -843,7 +848,10 @@ async def _capture_source_capabilities(
         spec, scope = source.effective_spec, source.resource_scope
         if spec is None or scope is None or scope != request.scope:
             raise ValueError("missing captured source")
-        if _host_supplies_tools(source) and request.deps.mcp.public_url is not None:
+        loop_record = _loop_record(source)
+        if (loop_record or _host_supplies_tools(source)) and (
+            request.deps.mcp.public_url is not None
+        ):
             from daimon.core.defaults.owned import host_tools_spec
 
             spec = host_tools_spec(
@@ -851,6 +859,7 @@ async def _capture_source_capabilities(
                 str(request.deps.mcp.public_url),
                 tool_safety=request.deps.tool_safety,
                 asks_before_publishing=bool(source.asks_before_publishing),
+                daimon_mounted=loop_record,
             )
         pin = source_preservation_pin(source)
         represented: list[SourceRepresentation] = []
@@ -1974,6 +1983,11 @@ def _host_supplies_tools(source: BackendAgent) -> bool:
     return source.source is not None and source.source.ref.id.startswith("dm_agent_")
 
 
+def _loop_record(source: BackendAgent) -> bool:
+    """A record of the self-hosted loop's own: on any of its models it runs as it is."""
+    return source.source is not None and keeps_daimon_memory(source.source.ref.id)
+
+
 def kept_description(spec: AgentSpec, model: ModelRef) -> str | None:
     """The description a target carries: OpenAI agents have no description field, so the driver
     refuses one; no target of theirs carries it."""
@@ -1999,6 +2013,8 @@ def preview_source_drops(
         or model.options
     ):
         raise UnsupportedCapability(("source_context",), profile)
+    if model.provider == LOOP.provider and _loop_record(source):
+        return spec.model_copy(update={"model": model})
     if profile == backend_profile(spec.model.provider) and not _host_supplies_tools(source):
         target = spec.model_copy(
             update={"model": model, "description": kept_description(spec, model)}
@@ -2277,13 +2293,11 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         request = await with_recorded(request)
     timeout = remaining_s(request.deadline, now=request.now(), refuse_expired=True)
     owned = request.admission.agent.id.startswith("dm_agent_")
-    # A Daimon record on the self-hosted loop with no setting of its own (born there, or
-    # behind a channel's pin) runs its admitted version on the loop's model, its skills
-    # loading from its own pins: nothing is translated, so there is nothing to prove.
-    runs_itself = (
-        setting is None
-        and request.admission.agent.id.startswith(("sh_agent_", "dm_agent_"))
-        and revision.backend == LOOP.provider
+    # The loop's own record on any of its models, and another Daimon record with no setting of
+    # its own (behind a channel's pin), runs its admitted version on the turn's model, its
+    # skills loading from its own pins: nothing is translated, so there is nothing to prove.
+    runs_itself = revision.backend == LOOP.provider and (
+        keeps_daimon_memory(request.admission.agent.id) or owned and setting is None
     )
     source = await asyncio.wait_for(
         capture_preparation_source(request, fresh=True)
@@ -2334,11 +2348,11 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             ModelRef(provider=revision.backend, id=revision.model or spec.model.id),
             effort=revision.effort,
         )
-    if setting is not None:
-        if setting.backend != revision.backend:
-            # The agent's setting moved to another provider than this turn's
-            # revision: not a race a retry clears, so `preparation_failed`.
-            raise UnsupportedCapability(("source_drift",), revision.profile)
+    if setting is not None and setting.backend != revision.backend:
+        # The agent's setting moved to another provider than this turn's
+        # revision: not a race a retry clears, so `preparation_failed`.
+        raise UnsupportedCapability(("source_drift",), revision.profile)
+    if setting is not None and not runs_itself:
         model = revision.model
         if model is None and revision.backend != spec.model.provider:
             # Only Claude names no model: a source born elsewhere runs Claude's default.

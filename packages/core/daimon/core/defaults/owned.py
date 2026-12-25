@@ -343,6 +343,7 @@ def host_tools_spec(
     *,
     tool_safety: ToolSafetyPolicy,
     asks_before_publishing: bool = False,
+    daimon_mounted: bool = False,
 ) -> RecordAgentSpec:
     """A record as its provider host runs it, as a Claude default agent switched there.
 
@@ -352,6 +353,7 @@ def host_tools_spec(
     allowed). Daimon's server is this deployment's; its connectors stay, so a switch
     names or relays each as for a Managed Agents agent. Built-ins whoever runs Daimon
     forbids are off and tool safety applies, so a record never widens its template.
+    `daimon_mounted`: its host mounts Daimon's server listed or not (a self-hosted record).
     """
     from daimon.core.agent_editing import denied_builtins
     from daimon.core.features.model_input import builtin_enabled, with_builtin
@@ -360,7 +362,7 @@ def host_tools_spec(
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE
 
     connectors = tuple(s for s in spec.mcp_servers or () if s.name != DAIMON_SERVER_NAME)
-    listed = len(connectors) < len(spec.mcp_servers or ())
+    listed = daimon_mounted or len(connectors) < len(spec.mcp_servers or ())
     daimon = (MCPConnection(name=DAIMON_SERVER_NAME, url=public_url),) if listed else ()
     servers = (*daimon, *connectors)
     own = [
@@ -369,6 +371,8 @@ def host_tools_spec(
         if extension.namespace == AGENT_TOOLS_NAMESPACE
         for tool in cast(list[JsonValue], extension.value.get("tools") or [])
     ]
+    if daimon_mounted and own and all(t.get("mcp_server_name") != DAIMON_SERVER_NAME for t in own):
+        own.append(_template_tools(public_url, listed=True)[-1])
     # A toolset of a server it doesn't list is not callable on Managed Agents either.
     names = {server.name for server in servers}
     tools = [
