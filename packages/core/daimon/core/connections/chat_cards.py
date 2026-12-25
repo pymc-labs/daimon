@@ -34,21 +34,17 @@ from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connection_run_asks import RunAskRow
-from daimon.core.stores.connections import ShareRow, SkillsMode
+from daimon.core.stores.connections import ConnectionToolRow, ShareRow
 from daimon.core.web_links import TenantLinks, WebAt
 from daimon.core.workflows import publish_asks, views
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-#: A card button: `cnr:<request id>:<action>`. `review` and `free` approve a first share and
-#: set what skills do; `approve` approves any other request.
-CUSTOM_ID_PATTERN: Final[str] = (
-    r"cnr:(?P<id>[0-9a-f-]{36}):(?P<action>approve|review|free|decline|allow|later)"
-)
+#: A card button: `cnr:<request id>:<action>`.
+CUSTOM_ID_PATTERN: Final[str] = r"cnr:(?P<id>[0-9a-f-]{36}):(?P<action>approve|decline|allow|later)"
 _CUSTOM_ID = re.compile(CUSTOM_ID_PATTERN)
-Action = Literal["approve", "review", "free", "decline", "allow", "later"]
-_SKILLS: Final[dict[Action, SkillsMode]] = {"review": "review", "free": "free"}
+Action = Literal["approve", "decline", "allow", "later"]
 
 OFF: Final = "Connections are off here. An admin can turn them on."
 UNAVAILABLE: Final = "This card is unavailable. Open the connection requests in the web app."
@@ -68,8 +64,13 @@ _ASKS: Final[dict[str, str]] = {
     "tools": "Review new tools",
     "skills": "Review new skills",
 }
-#: A chat message holds about 4,000 characters; a longer card is never sent.
+#: A chat message holds about 4,000 characters; a longer card is never sent. A list on a card is
+#: cut to `_LIST_CHARS`, and a card split in parts holds `_PART_CHARS` of facts each.
 _LIST_CHARS: Final = 1000
+_PART_CHARS: Final = 3000
+CANNOT_SHOW_ALL: Final = (
+    "Some tools that would get full access are not shown here. Approve it in the web app."
+)
 
 
 def parse_custom_id(custom_id: str) -> tuple[uuid.UUID, Action] | None:
@@ -97,7 +98,24 @@ def _ask(entry: Asked) -> str:
     return _ASKS[entry.request.kind]
 
 
-def _facts(entry: Asked, *, asker: str | None, who: str | None, owner: str | None) -> list[str]:
+def _more(count: int, what: str) -> str:
+    return f"And {count} more {what}{'' if count == 1 else 's'}."
+
+
+def _tools(tools: Sequence[ConnectionToolRow], label: str, whole: bool) -> tuple[list[str], bool]:
+    """The tool lines of a card and whether it left out a tool that would get full access."""
+    if whole:
+        return inbox.tool_line_parts(label, tools, _LIST_CHARS), False
+    shown = inbox.tools_shown(label, tools, _LIST_CHARS)
+    more = [_more(shown.more, "tool")] if shown.more else []
+    return [*shown.lines, *more], shown.full_cut
+
+
+def _facts(
+    entry: Asked, *, asker: str | None, who: str | None, owner: str | None, whole: bool = False
+) -> tuple[list[str], bool]:
+    """What a card says and whether it left out a tool that would get full access. `whole`
+    leaves nothing out: a list goes on over several facts."""
     conn = entry.connection
     facts = [f"Asked by {asker}"] if asker else []
     if conn is None:
@@ -112,22 +130,38 @@ def _facts(entry: Asked, *, asker: str | None, who: str | None, owner: str | Non
             facts.append(
                 f"Others would use {owner}'s key" if owner else "Others would use the saved key"
             )
-    if entry.request.kind == "share":
+    kind = entry.request.kind
+    if kind == "share":
         facts.append(f"Share with: {inbox.audience(entry, who=who)}")
-        facts += map(_fit, inbox.tool_lines(inbox.TOOLS_IT_APPROVES, entry.tools))
-    elif entry.request.kind == "tools":
-        facts += map(_fit, inbox.tool_lines("New tools", entry.tools))
-    elif what := inbox.detail(entry, who=who):
-        facts.append(f"New skills: {_fit(what)}")
-    return facts
+    if kind in ("share", "tools"):
+        listed, cut = _tools(
+            entry.tools, inbox.TOOLS_IT_APPROVES if kind == "share" else "New tools", whole
+        )
+        return facts + listed, cut
+    if kind == "skills":
+        first, *rest = inbox.whole_names([s.name for s in entry.skills], _LIST_CHARS) or [[]]
+        facts.append(f"New skills: {', '.join(first)}")
+        if left := sum(map(len, rest)):
+            facts.append(_more(left, "skill"))
+    return facts, False
 
 
-def _fit(names: str) -> str:
-    """A list of tools or skills cut to what a card can carry; the web app shows the rest."""
-    return names if len(names) <= _LIST_CHARS else names[: _LIST_CHARS - 1].rstrip() + "…"
+def _in_parts(headline: str, facts: list[str], buttons: tuple[CardButton, ...]) -> list[PostedCard]:
+    """A card too long for one message as several; the buttons are on the last."""
+    parts: list[list[str]] = [[]]
+    for fact in facts:
+        if parts[-1] and sum(map(len, parts[-1])) + len(fact) > _PART_CHARS:
+            parts.append([])
+        parts[-1].append(fact)
+    if len(parts) == 1:
+        return [_card(headline, tuple(facts), buttons)]
+    return [
+        _card(f"{headline} ({i} of {len(parts)})", tuple(part), buttons if i == len(parts) else ())
+        for i, part in enumerate(parts, 1)
+    ]
 
 
-def request_card(
+def request_cards(
     entry: Asked,
     *,
     asker: str | None,
@@ -135,44 +169,38 @@ def request_card(
     owner: str | None,
     web: TenantLinks | None,
     used_by: Sequence[str] = (),
-) -> PostedCard:
+) -> list[PostedCard]:
     """An admin's card: what is asked and the facts a decision needs. `asker` is None for a
     review Daimon raised, `who` names the person a share is for, `owner` is whose key a `key`
-    connection holds. A first share offers both approvals; they differ in what skills do.
-    `used_by` are the agents that used a server nobody can say who could use
-    (`connections.move`): the admin lets everyone here use it, or picks people in the web app."""
+    connection holds. A card never hides a tool that would get full access behind its approval:
+    with one left out, Approve is only in the web app, and with no web app the card is several
+    messages that show all, the buttons on the last. `used_by` are the agents that used a server
+    nobody can say who could use (`connections.move`): the admin lets everyone here use it, or
+    picks people in the web app."""
     rid = entry.request.id
-    if used_by:
-        url = None if web is None else web.connections()
-        choose = () if url is None else (CardButton(label="Choose", style="link", url=url),)
-        everyone = CardButton(label="Everyone here", style="primary", custom_id=_id(rid, "approve"))
-        return _card(
-            f"{' and '.join(used_by)} used {entry.name}. Who may use it?",
-            tuple(map(_fit, inbox.tool_lines(inbox.TOOLS_IT_APPROVES, entry.tools))),
-            (*choose, everyone),
-        )
-    approve = (
-        tuple(
-            CardButton(
-                label=f"Approve, skills: {words.SKILLS[mode].lower()}",
-                style="primary" if mode == "review" else "secondary",
-                custom_id=_id(rid, action),
-            )
-            for action, mode in _SKILLS.items()
-        )
-        if entry.first_share
-        else (CardButton(label="Approve", style="primary", custom_id=_id(rid, "approve")),)
-    )
     url = None if web is None else web.connections()
-    return _card(
-        f"🔐 {_ask(entry)}",
-        tuple(_facts(entry, asker=asker, who=who, owner=owner)),
-        (
-            *(() if url is None else (CardButton(label="Open in web", style="link", url=url),)),
-            CardButton(label="Decline", style="secondary", custom_id=_id(rid, "decline")),
-            *approve,
-        ),
+    if used_by:
+        headline = f"{' and '.join(used_by)} used {entry.name}. Who may use it?"
+        make = partial(_tools, entry.tools, inbox.TOOLS_IT_APPROVES)
+        approve = CardButton(label="Everyone here", style="primary", custom_id=_id(rid, "approve"))
+        lead = () if url is None else (CardButton(label="Choose", style="link", url=url),)
+    else:
+        headline = f"🔐 {_ask(entry)}"
+        make = partial(_facts, entry, asker=asker, who=who, owner=owner)
+        approve = CardButton(label="Approve", style="primary", custom_id=_id(rid, "approve"))
+        lead = () if url is None else (CardButton(label="Open in web", style="link", url=url),)
+    facts, cut = make(whole=False)
+    decline = (
+        ()
+        if used_by
+        else (CardButton(label="Decline", style="secondary", custom_id=_id(rid, "decline")),)
     )
+    if not cut:
+        return [_card(headline, tuple(facts), (*lead, *decline, approve))]
+    if url is not None:
+        return [_card(headline, (*facts, CANNOT_SHOW_ALL), (*lead, *decline))]
+    facts, _ = make(whole=True)
+    return _in_parts(headline, facts, (*decline, approve))
 
 
 def outcome_card(
@@ -180,14 +208,11 @@ def outcome_card(
     decider: str,
     *,
     approved: bool,
-    skills: SkillsMode | None,
     who: str | None = None,
 ) -> PostedCard:
     """What the pressed card shows once decided: who decided, and what."""
-    facts = _facts(entry, asker=None, who=who, owner=None)
+    facts, _ = _facts(entry, asker=None, who=who, owner=None)
     facts.append(f"{'Approved' if approved else 'Declined'} by {decider}.")
-    if approved and skills is not None:
-        facts.append(f"Skills: {words.SKILLS[skills].lower()}")
     return _card(f"{'✅' if approved else '🚫'} {_ask(entry)}", tuple(facts))
 
 
@@ -223,22 +248,13 @@ async def press(
     entry = await inbox.asked(deps.sessions, tenant_id, request_id)
     if entry is None:
         return Refused(GONE)
-    skills = _SKILLS.get(action)
-    decided = await requests.decide(
-        deps, actor, request_id, approve=action != "decline", skills=skills
-    )
+    decided = await requests.decide(deps, actor, request_id, approve=action != "decline")
     if isinstance(decided, Refused):
         return decided
     async with deps.sessions() as session:
         who = await _who(session, entry)
         (decider,) = await publish_asks.names_of(session, tenant_id, [actor.person.account_id])
-    return outcome_card(
-        entry,
-        decider,
-        approved=action != "decline",
-        skills=skills,
-        who=who,
-    )
+    return outcome_card(entry, decider, approved=action != "decline", who=who)
 
 
 async def _who(session: AsyncSession, entry: Asked) -> str | None:
@@ -366,7 +382,7 @@ async def _send_request(
             )
         who = await _who(session, entry)
         used_by = await _used_by(session, request)
-    card = request_card(
+    cards = request_cards(
         entry,
         asker=asker,
         who=who,
@@ -377,7 +393,8 @@ async def _send_request(
     sent = 0
     for admin in admins:
         try:
-            await send(request.tenant_id, admin.platform_user_id, card)
+            for card in cards:
+                await send(request.tenant_id, admin.platform_user_id, card)
         except Exception as err:
             # Boundary: a chat API call; the request still waits in the web app.
             log.warning("connection.request_card_failed", error=type(err).__name__)
@@ -522,6 +539,6 @@ __all__ = [
     "outcome_card",
     "parse_custom_id",
     "press",
-    "request_card",
+    "request_cards",
     "shared_card",
 ]

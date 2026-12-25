@@ -137,7 +137,7 @@ async def test_a_list_that_cannot_be_read_to_its_end(install: Install) -> None:
         [asked] = await connection_requests.list_open(session, tenant_id=install.tenant_id)
     entry = await inbox.asked(install.sessions, install.tenant_id, asked.id)
     assert entry is not None
-    card = chat_cards.request_card(
+    [card] = chat_cards.request_cards(
         entry, asker=None, who=None, owner=None, web=None, used_by=["Payroll helper"]
     )
     assert card.headline == "Payroll helper used docs. Who may use it?"

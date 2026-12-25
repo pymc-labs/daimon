@@ -6,13 +6,13 @@ import dataclasses
 import uuid
 from datetime import datetime
 
-import pytest
 from daimon.core._models import ConnectionRequest, PlatformPrincipal
 from daimon.core.connections import chat_cards, inbox, requests
 from daimon.core.connections.model import Decided, Done, Waiting
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores import connection_moves
 from daimon.core.stores.accounts import set_role
+from daimon.core.stores.connections import ConnectionToolRow, Level, ToolKind
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -110,11 +110,7 @@ async def test_a_new_request_sends_each_admin_one_card_and_is_not_sent_again(wor
     assert await chat.round() == 2
     assert sorted(user for user, _ in chat.sent) == ["u0", "u1"], "each admin, not the asker"
     card = chat.sent[0][1]
-    assert [b.label for b in card.buttons] == [
-        "Decline",
-        "Approve, skills: wait for review",
-        "Approve, skills: flow freely",
-    ]
+    assert [b.label for b in card.buttons] == ["Decline", "Approve"]
     assert all(str(request_id) in (b.custom_id or "") for b in card.buttons)
 
     assert await chat.round() == 0
@@ -179,7 +175,7 @@ async def test_the_card_of_an_operators_server_never_shows_its_address(world: Wo
         update={"signed_server": "records", "url": "https://records.example.com/mcp?key=secret"}
     )
 
-    card = chat_cards.request_card(
+    [card] = chat_cards.request_cards(
         dataclasses.replace(entry, connection=conn), asker=None, who=None, owner=None, web=None
     )
 
@@ -187,18 +183,67 @@ async def test_the_card_of_an_operators_server_never_shows_its_address(world: Wo
     assert not any("secret" in fact or "example.com" in fact for fact in card.facts)
 
 
-async def test_a_card_cuts_a_list_too_long_to_send(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _tool(name: str, level: Level = "ask", kind: ToolKind = "read") -> ConnectionToolRow:
+    return ConnectionToolRow(
+        tenant_id=uuid.uuid4(), connection_id=uuid.uuid4(), name=name, digest=name, kind=kind,
+        level=level, snapshot={}, reviewed_by=None, reviewed_at=None, noted_at=NOW,
+    )  # fmt: skip
+
+
+async def _asked_with(world: World, tools: list[ConnectionToolRow]) -> inbox.Asked:
     request_id = await _share_request(world)
     entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
     assert entry is not None
-    entry = dataclasses.replace(entry, request=entry.request.model_copy(update={"kind": "skills"}))
-    monkeypatch.setattr(inbox, "detail", lambda *_, **__: "search, " * 400)
+    return dataclasses.replace(entry, tools=tuple(tools))
 
-    card = chat_cards.request_card(entry, asker=None, who=None, owner=None, web=None)
 
-    assert sum(map(len, card.facts)) < 4000 and card.facts[-1].endswith("…")
+def _card_text(card: PostedCard) -> str:
+    return "\n".join(card.facts)
+
+
+async def test_a_card_cuts_a_list_too_long_to_send_and_says_how_many_are_left(
+    world: World,
+) -> None:
+    long = [_tool(f"read_item_{i:03d}_" + "x" * 20) for i in range(60)]
+    entry = await _asked_with(world, long)
+
+    [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
+
+    shown = _card_text(card)
+    assert sum(map(len, card.facts)) < 4000 and "…" not in shown
+    left = 60 - shown.count("read_item_")
+    assert left > 0 and f"And {left} more tools." in card.facts
+    assert [b.label for b in card.buttons] == ["Decline", "Approve"], (
+        "none of them gets full access"
+    )
+
+
+async def test_a_card_that_cannot_show_a_tool_with_full_access_offers_approval_only_on_the_web(
+    world: World,
+) -> None:
+    safe = [_tool(f"read_item_{i:03d}_" + "x" * 20, "ask") for i in range(60)]
+    full = [_tool(f"write_item_{i:03d}_" + "x" * 20, "full", "change") for i in range(60)]
+    entry = await _asked_with(world, [*safe, *full])
+    web = TenantLinks(
+        base="https://app.example.com",
+        tenant_id=world.tenant_id,
+        modules=frozenset({"integrations"}),
+        admin=True,
+    )
+
+    [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=web)
+
+    assert chat_cards.CANNOT_SHOW_ALL in card.facts
+    assert [b.label for b in card.buttons] == ["Open in web", "Decline"], "no Approve"
+
+    cards = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
+
+    assert len(cards) > 1 and all(len(_card_text(c)) < 4000 for c in cards)
+    assert [b.label for c in cards for b in c.buttons] == ["Decline", "Approve"]
+    assert cards[-1].buttons and not any(c.buttons for c in cards[:-1]), "on the last"
+    every = "\n".join(map(_card_text, cards))
+    assert all(tool.name in every for tool in [*safe, *full]), "all of them are shown"
+    assert "more tool" not in every
 
 
 async def test_with_no_admin_to_reach_the_request_waits_and_its_requester_is_told_once(
