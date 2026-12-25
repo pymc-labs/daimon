@@ -25,11 +25,13 @@ _NAME_WIDTH: Final = 80
 class Here:
     """`readers` is the line that says who can read the answers, None in a private chat.
     `space` is the room's one Space, where its people can be shared with. `conversation` is
-    what a press is also a yes for: empty where the person's own message did not begin the turn."""
+    what a press is also a yes for: empty where the person's own message did not begin the turn.
+    `stands`: it is one for all their private chats with the agent, until they stop it."""
 
     conversation: str | None = None
     readers: str | None = None
     space: tuple[uuid.UUID, str] | None = None
+    stands: bool = False
 
 
 async def here(sessions: Sessions, turn: AgentTurn, *, now: datetime) -> Here | Refused:
@@ -49,6 +51,7 @@ async def here(sessions: Sessions, turn: AgentTurn, *, now: datetime) -> Here | 
         turn.conversation if turn.own else None,
         await readers(sessions, turn.place, room),
         space,
+        stands=turn.own and room.kind == "private",
     )
 
 

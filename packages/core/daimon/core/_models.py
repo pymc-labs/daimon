@@ -9084,18 +9084,18 @@ class ConnectionRequest(Base):
     created_at: Mapped[TsNow]
 
 
-#: Where a yes holds: one conversation, or a task or channel it stands for.
-CONSENT_PLACES: Final = ("conversation", "routine", "watch", "workflow", "channel")
+#: Where a yes holds: one conversation, a task or channel it stands for, or every private chat.
+CONSENT_PLACES: Final = ("conversation", "routine", "watch", "workflow", "channel", "private")
 
 
 class ConnectionConsent(Base):
     """A person's yes to an agent using their connections in one place, at `allowed_at`.
-    `agent_id` is the Managed Agents id; `connection_id` is the one connection it covers, empty
-    for all that need only the question. `kind` and `place_id` name the place: a conversation
-    (`platform` and the turn's session thread), a routine, a watch, a workflow (their ids) or a
-    channel (`platform` and its id). A conversation's yes lasts a day, the others stand. Only a
-    channel's may have no person: it covers people from outside and names its connection. The
-    person's erasure deletes theirs."""
+    `agent_id` is the Managed Agents id; `connection_id` is the one connection it covers. `kind`
+    and `place_id` name the place: a conversation (`platform` and the turn's session thread), a
+    routine, a watch, a workflow (their ids), a channel (`platform` and its id), or `private`,
+    all of the person's private chats with the agent (no platform and no id). A conversation's
+    yes lasts a day, the others stand. Only a channel's may have no person: it covers people
+    from outside. The person's erasure deletes theirs."""
 
     __tablename__ = "connection_consents"
     __table_args__ = (
@@ -9112,12 +9112,14 @@ class ConnectionConsent(Base):
         ),
         _one_of("kind", CONSENT_PLACES, "connection_consents"),
         CheckConstraint(
-            "account_id IS NOT NULL OR (kind = 'channel' AND connection_id IS NOT NULL)",
-            name="ck_connection_consents_person",
+            "account_id IS NOT NULL OR kind = 'channel'", name="ck_connection_consents_person"
         ),
         CheckConstraint(
             "(kind IN ('conversation', 'channel')) = (platform <> '')",
             name="ck_connection_consents_platform",
+        ),
+        CheckConstraint(
+            "(kind = 'private') = (place_id = '')", name="ck_connection_consents_place"
         ),
     )
 
@@ -9127,7 +9129,7 @@ class ConnectionConsent(Base):
         ForeignKey("accounts.id", ondelete="CASCADE")
     )
     agent_id: Mapped[str]
-    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+    connection_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("connections.id", ondelete="CASCADE")
     )
     kind: Mapped[str]

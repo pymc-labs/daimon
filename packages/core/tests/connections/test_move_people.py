@@ -79,7 +79,7 @@ async def _yes(install: Install, person: str | None, channel: str) -> bool:
             )
             account_id = found.account_id
         key = ConsentKey(
-            install.tenant_id, account_id, AGENT_ID, install.platform, channel, "channel", conn.id
+            install.tenant_id, account_id, AGENT_ID, install.platform, channel, "channel"
         )
         return conn.id in await connection_consents.held(session, key, now=install.now)
 

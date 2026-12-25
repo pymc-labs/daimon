@@ -70,6 +70,7 @@ from daimon.core.connections.people import (
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.platform_words import space_for
+from daimon.core.stores import connection_consents as consents
 from daimon.core.stores import connections as store
 from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
@@ -89,6 +90,11 @@ _NOT_HERE = "Connections can only be managed from a chat by a person."
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _NOBODY_LISTED = "The chat app did not say who is here, so nothing was done. Try again in a moment."
 _CALLS_SHOWN = 30
+_NO_YES = (
+    "{agent} has no yes from you to use {name} in your private chats. show_connection lists the "
+    "agents that do, when you ask in a private chat."
+)
+_STOPPED = "Stopped. {agent} asks you again before it uses {name} in a private chat."
 
 
 Handle = Annotated[
@@ -174,6 +180,7 @@ class ConnectionDetail(BaseModel):
     tools: list[ToolLine]
     skills: list[SkillLine]
     knowledge: list[str]
+    your_agents: list[str]
 
 
 class CallLine(BaseModel):
@@ -530,6 +537,47 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
     )
 
 
+async def _your_agents(
+    runtime: McpRuntime, person: Person, connection_id: uuid.UUID
+) -> dict[str, str]:
+    """The agents the person let use the connection in every private chat, by id, with the name
+    people call each."""
+    async with runtime.session_factory() as session:
+        allowed = await consents.private_agents(
+            session,
+            tenant_id=person.tenant_id,
+            account_id=person.account_id,
+            connection_id=connection_id,
+        )
+    if not allowed:
+        return {}
+    listed = await list_agents_by_tenant(
+        runtime.client, tenant_id=person.tenant_id, records=runtime.session_factory
+    )
+    return {agent.id: agent_name_of(agent) for agent in listed if agent.id in allowed}
+
+
+async def _stop_agent(
+    runtime: McpRuntime, person: Person, conn: ConnectionRow, name: str
+) -> Outcome:
+    """The person takes back their own yes to the agent of this name, in all private chats."""
+    wanted = name.strip().casefold()
+    named_so = [
+        agent_id
+        for agent_id, its_name in (await _your_agents(runtime, person, conn.id)).items()
+        if its_name.casefold() == wanted
+    ]
+    if not named_so:
+        return Refused(_NO_YES.format(agent=name.strip(), name=conn.name))
+    async with runtime.session_factory.begin() as session:
+        for agent_id in named_so:
+            key = consents.private_key(
+                tenant_id=person.tenant_id, account_id=person.account_id, agent_id=agent_id
+            )
+            await consents.end_private(session, key, conn.id)
+    return Done(_STOPPED.format(agent=name.strip(), name=conn.name))
+
+
 async def show_connection_impl(
     runtime: McpRuntime, auth: AuthIdentity, connection: str
 ) -> ConnectionDetail:
@@ -576,6 +624,9 @@ async def show_connection_impl(
         ],
         skills=[SkillLine(name=s.name, state=s.state) for s in detail.skills],
         knowledge=[name for name, _ in detail.knowledge],
+        your_agents=[]
+        if in_room
+        else sorted({*(await _your_agents(runtime, actor.person, conn.id)).values()}),
     )
 
 
@@ -718,11 +769,17 @@ async def unshare_connection_impl(
     people: Sequence[str],
     everyone: bool,
     space: str | None,
+    agent: str | None = None,
 ) -> str:
-    deps, actor, _ = await _asker(runtime, auth)
-    entry = await _entry(deps, actor, connection)
-    targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
+    deps, actor, asking = await _asker(runtime, auth)
+    only, _ = await _shown(deps, actor, asking)
+    entry = await _entry(deps, actor, connection, only=only)
     done: list[tuple[str, Outcome]] = []
+    if agent is not None:
+        done.append((agent, await _stop_agent(runtime, actor.person, entry.connection, agent)))
+        if not (people or everyone or space):
+            return _said(done)
+    targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
     for t in targets:
         share = t.held_in(entry.shares)
         if share is not None:
@@ -930,8 +987,16 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         people: People = (),
         everyone: Everyone = False,
         space: SpaceName = None,
+        agent: Annotated[
+            str | None,
+            Field(
+                description="The name of an agent this person let use the connection in their "
+                "private chats, which they now stop. Only their own yes ends."
+            ),
+        ] = None,
     ) -> str:
-        """Stop sharing a connection with people, everyone or a Space. It applies at once."""
+        """Stop sharing a connection with people, everyone or a Space, or stop an agent using it
+        in this person's private chats. It applies at once."""
         return await unshare_connection_impl(
             runtime,
             await _auth(ctx),
@@ -939,6 +1004,7 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             people=people,
             everyone=everyone,
             space=space,
+            agent=agent,
         )
 
     @mcp.tool()

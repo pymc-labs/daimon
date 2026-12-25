@@ -40,7 +40,8 @@ class CardAction(NamedTuple):
 class Shown(BaseModel):
     """What one card says. `connects` is False for a card that only asks for a new shared key.
     `needs` is what the person enters or does, None when a press is enough. `conversation` is
-    the one the press is also a yes for, None where the person's own message did not ask.
+    the one the press is also a yes for, None where the person's own message did not ask;
+    `stands`, asked in a private chat: for all of theirs with the agent, until they stop it.
     `readers` says who can read the answers there. `space_id` and `space` are what "everyone"
     is in a room of one Space.
 
@@ -56,6 +57,7 @@ class Shown(BaseModel):
     needs: Literal["key", "sign_in"] | None = None
     connects: bool = True
     conversation: str | None = None
+    stands: bool = False
     readers: str | None = None
     space_id: uuid.UUID | None = None
     space: str = ""
@@ -80,6 +82,8 @@ def _where(shown: Shown | None, agent: str) -> str:
     """Where the agent may use it after the press."""
     if shown is None or shown.conversation is None:
         return f"{agent} asks you before it uses it."
+    if shown.stands:
+        return f"{agent} can use it in your private chats until you stop it."
     return f"{agent} can use it here until tomorrow."
 
 
@@ -113,7 +117,7 @@ def requested(
         facts = (*address, "Everyone who uses it through Daimon uses this key.")
         return f"🔑 The shared key for {name}", facts, buttons
     approves = (card.approves or (_APPROVES,)) if card.admin and card.choice != "me" else ()
-    return f"🔌 Connect {name}?", (*address, *readers, *approves), buttons
+    return f"🔌 Connect {name}?", (*address, _where(card, agent), *readers, *approves), buttons
 
 
 def applied(

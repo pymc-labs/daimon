@@ -107,7 +107,7 @@ async def allow(
         tenant_id=tenant_id, account_id=account_id, agent_id=agent_id, kind=kind, place_id=place_id
     )
     for connection_id in connection_ids:
-        await connection_consents.allow(session, _with(base, connection_id))
+        await connection_consents.allow(session, base, connection_id)
         await connection_run_asks.settle(
             session,
             tenant_id=tenant_id,
@@ -118,12 +118,6 @@ async def allow(
             connection_id=connection_id,
             state="allowed",
         )
-
-
-def _with(base: ConsentKey, connection_id: uuid.UUID) -> ConsentKey:
-    return ConsentKey(
-        base.tenant_id, base.account_id, base.agent_id, "", base.place_id, base.kind, connection_id
-    )
 
 
 async def stop(

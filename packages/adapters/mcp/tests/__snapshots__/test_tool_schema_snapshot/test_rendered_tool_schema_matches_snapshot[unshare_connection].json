@@ -1,10 +1,23 @@
 {
   "description": [
-    "Stop sharing a connection with people, everyone or a Space. It applies at once."
+    "Stop sharing a connection with people, everyone or a Space, or stop an agent using it",
+    "in this person's private chats. It applies at once."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
+      "agent": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The name of an agent this person let use the connection in their private chats, which they now stop. Only their own yes ends."
+      },
       "connection": {
         "description": "The connection's handle from list_connections, or its name.",
         "type": "string"

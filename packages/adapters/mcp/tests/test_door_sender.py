@@ -464,9 +464,9 @@ async def test_a_routine_reads_by_connection_once_its_owner_allowed_it(
     assert (await both.connection(reply=_reply(RESULT, connection=True)))["isError"]
     assert both.sent() == []
     yes = ConsentKey(
-        routine.tenant_id, setup.origin.account_id, AGENT, "", str(routine.id), "routine", both.id
+        routine.tenant_id, setup.origin.account_id, AGENT, "", str(routine.id), "routine"
     )
     async with setup.sessions.begin() as db:
-        await connection_consents.allow(db, yes)
+        await connection_consents.allow(db, yes, both.id)
     assert await both.connection(reply=_reply(RESULT, connection=True)) == old
     assert both.sent() == ["read"]

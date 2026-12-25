@@ -15,7 +15,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Final, Protocol
+from typing import Annotated, Any, Final
 
 from daimon.core.capability_tools import CONNECTION_USE_TOOLS
 from daimon.core.connections import calls
@@ -69,30 +69,17 @@ _CHANGE_AGENT: Final = (
 _FOUND_AT_MOST: Final = 10
 
 
-class Lacked(Protocol):
-    """A connection a run would use with its owner's yes, which it does not have. A search that
-    matches it asks the owner; the agent never sees it."""
-
-    async def words(self) -> str:
-        """What a search matches it by."""
-        ...
-
-    async def note(self) -> None:
-        """Leave the note that the owner is to be asked."""
-        ...
-
-
 @dataclass(frozen=True, slots=True)
 class Found:
     """What the caller may use here. `missing` answers a name that is not among `sources`, the
     same for one hidden here and one that does not exist; `empty` is said where there are none,
-    `notes` end every list, whatever was found, and `lacking` is what a search may ask for."""
+    `notes` end every list, whatever was found, and `unmet` hears each name a call gave in vain."""
 
     sources: Sequence[Connection]
     missing: str = UNKNOWN
     empty: str = NONE
     notes: tuple[str, ...] = ()
-    lacking: Sequence[Lacked] = ()
+    unmet: Callable[[str], Awaitable[None]] | None = None
 
 
 Look = Callable[[Context], Awaitable[Found]]
@@ -203,9 +190,11 @@ def _skill_line(name: str, frontmatter: Mapping[str, JsonValue]) -> str:
     return f"{name} ({description})" if isinstance(description, str) and description else name
 
 
-def _pick(found: Found, wanted: str) -> Connection:
+async def _pick(found: Found, wanted: str) -> Connection:
     picked = pick(found.sources, wanted, missing=found.missing)
     if isinstance(picked, NotPicked):
+        if found.unmet is not None:
+            await found.unmet(wanted)
         raise ToolError(picked.text)
     return picked
 
@@ -280,7 +269,6 @@ def register_connection_tools(
         index = _BM25Index()
         index.build([f"{' '.join(s.names)} {t.name} {t.description}" for s, t in entries])
         hits = [_described(*entries[i]) for i in index.query(query, _FOUND_AT_MOST)]
-        await _ask_for_matches(found.lacking, query)
         return "\n\n".join([*(hits or ["No tool matches. Try other words."]), *found.notes])
 
     @mcp.tool(
@@ -291,13 +279,13 @@ def register_connection_tools(
     async def use_tool(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        return await run(_pick(await look(ctx), connection), tool, arguments, "use_tool")
+        return await run(await _pick(await look(ctx), connection), tool, arguments, "use_tool")
 
     @mcp.tool(annotations=CHANGES, description=_CHANGE_APP if app else _CHANGE_AGENT, tags=tags)
     async def make_change(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
-        return await run(_pick(await look(ctx), connection), tool, arguments, "make_change")
+        return await run(await _pick(await look(ctx), connection), tool, arguments, "make_change")
 
     @mcp.tool(annotations=READS, tags=tags)
     async def read_skill(  # pyright: ignore[reportUnusedFunction]
@@ -309,7 +297,7 @@ def register_connection_tools(
         ] = None,
     ) -> str:
         """Read a skill of a connection: its main file, or another file by its path."""
-        return await _pick(await look(ctx), connection).read_skill(skill, path)
+        return await (await _pick(await look(ctx), connection)).read_skill(skill, path)
 
     @mcp.tool(annotations=READS, tags=tags)
     async def read_knowledge(  # pyright: ignore[reportUnusedFunction]
@@ -318,17 +306,7 @@ def register_connection_tools(
         uri: Annotated[str, Field(description="The address of the knowledge, as listed")],
     ) -> str:
         """Read a piece of a connection's knowledge by its address."""
-        return await _pick(await look(ctx), connection).read_knowledge(uri)
-
-
-async def _ask_for_matches(lacking: Sequence[Lacked], query: str) -> None:
-    """The search's own matching, over what a run lacks: each match leaves its note."""
-    if not lacking:
-        return
-    index = _BM25Index()
-    index.build(list(await asyncio.gather(*(item.words() for item in lacking))))
-    for i in index.query(query, _FOUND_AT_MOST):
-        await lacking[i].note()
+        return await (await _pick(await look(ctx), connection)).read_knowledge(uri)
 
 
 def _described(source: Connection, tool: Offered) -> str:
@@ -347,7 +325,6 @@ __all__ = [
     "READS",
     "Connection",
     "Found",
-    "Lacked",
     "Look",
     "overview",
     "register_connection_tools",

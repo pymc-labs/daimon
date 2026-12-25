@@ -65,7 +65,7 @@ from daimon.core.posted_controls.cards import (
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connections as store
 from daimon.core.stores import credential_requests as forms
-from daimon.core.stores.connection_consents import ConsentKey
+from daimon.core.stores.connection_consents import ConsentKey, private_key
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import CredentialRequestRow, McpOAuthFlowRow
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -194,6 +194,7 @@ async def propose(
             address=url,
             needs={"key": "key", "person": "sign_in"}.get(found.sign_in),  # pyright: ignore[reportArgumentType]
             conversation=here.conversation,
+            stands=here.stands,
             readers=here.readers,
             space_id=None if here.space is None else here.space[0],
             space="" if here.space is None else here.space[1],
@@ -265,6 +266,7 @@ async def sign_in_card(
         address=shown_host(conn),
         needs="sign_in",
         conversation=here.conversation,
+        stands=here.stands,
         readers=here.readers,
     )
     return Proposed(conn.name, conn.url, conn.id, shown, "connection_sign_in")
@@ -555,17 +557,19 @@ async def _finish(
         outcome="applied",
     )
     if shown.conversation is not None:
-        await connection_consents.allow(
-            session,
-            ConsentKey(
+        agent_id = row.target_ma_agent_id or ""
+        key = (
+            private_key(tenant_id=conn.tenant_id, account_id=person.account_id, agent_id=agent_id)
+            if shown.stands
+            else ConsentKey(
                 conn.tenant_id,
                 person.account_id,
-                row.target_ma_agent_id or "",
+                agent_id,
                 row.platform or person.platform,
                 shown.conversation,
-                connection_id=conn.id,
-            ),
+            )
         )
+        await connection_consents.allow(session, key, conn.id)
     await requests.go_on(session, row, deps.upstream.clock())
     return row
 

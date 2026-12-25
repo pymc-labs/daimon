@@ -23,7 +23,7 @@ from daimon.core.config import McpContextSettings
 from daimon.core.connections import calls, model, upstream
 from daimon.core.connections.access import reachable
 from daimon.core.connections.agent_safety import connection_card
-from daimon.core.connections.agent_use import AgentTurn, AgentUse, agent_use
+from daimon.core.connections.agent_use import AgentTurn, AgentUse, Room, agent_use
 from daimon.core.connections.decide import decide_call
 from daimon.core.connections.given_context import GivenContext
 from daimon.core.connections.model import Person
@@ -351,10 +351,11 @@ class World:
         agent_id = derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT)
         async with self.sessions.begin() as s:
             await connection_consents.end_for_agent(s, agent_id=AGENT, **ids)
-            key = turn.channel if yes == "channel" else turn.consent
+            room = Room("private" if where == "private" else "open")
+            key = turn.channel if yes == "channel" else turn.consent(room)
             if yes != "none" and key is not None:
                 for each in self.ids.values():
-                    await connection_consents.allow(s, replace(key, connection_id=each))
+                    await connection_consents.allow(s, key, each)
             for each in self.ids.values():
                 await store.set_outside(s, connection_id=each, outside=switch, **ids)
             if changers != "admins":

@@ -159,6 +159,7 @@ from daimon.core.posted_controls import (
 from daimon.core.skills.pipeline import run_skill_sync
 from daimon.core.skills.sync import summarize_failed_imports
 from daimon.core.stores import credential_requests
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
 from mux.errors import ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -912,6 +913,8 @@ class SkillRepoModal(discord.ui.Modal):
                 records=self._runtime.sessionmaker,
             )
 
+        async with self._runtime.sessionmaker.begin() as session:
+            await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=None)
         try:
             await update_agent_with_version_retry(
                 self._runtime.anthropic,

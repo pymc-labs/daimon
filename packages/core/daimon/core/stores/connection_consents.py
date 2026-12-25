@@ -1,13 +1,15 @@
 """Consents: a person's yes to an agent using their connections in one place.
 
-A place is a conversation, a routine, a watch, a workflow or a channel. A conversation's yes
-lasts 24 hours (and ends with the session it was given in); the others stand until taken back.
-A yes names one connection and is never one for another. Only a channel's yes may have no
-person: it is read only for a person from outside, never as a team member's.
+A place is a conversation, a routine, a watch, a workflow, a channel, or `private`: all of the
+person's private chats with the agent, on any app. A conversation's yes lasts 24 hours (and ends
+with the session it was given in); the others stand until taken back. A yes names one connection
+and is never one for another. Only a channel's yes may have no person: it is read only for a
+person from outside, never as a team member's.
 
 Each yes ends when the person, the agent, the connection, their share of it or the task goes,
 when the agent is blocked, and for a channel's with no person when the connection's outside
-switch goes off. Nothing here decides whether a yes is asked for or counts in a room.
+switch goes off. A `private` one also ends when another member changes the agent
+(`end_for_change`). Nothing here decides whether a yes is asked for or counts in a room.
 """
 
 from __future__ import annotations
@@ -18,13 +20,14 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Literal, cast
 
 from daimon.core._models import Connection, ConnectionConsent, ConnectionRunAsk
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import connection_run_asks as asks
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-PlaceKind = Literal["conversation", "routine", "watch", "workflow", "channel"]
+PlaceKind = Literal["conversation", "routine", "watch", "workflow", "channel", "private"]
 
 LASTS: Final = timedelta(hours=24)
 #: The kinds whose place is on a chat platform, which they name.
@@ -36,7 +39,7 @@ class ConsentKey:
     """Whose connections, for which agent (its Managed Agents id), in which place.
     All of it comes from the running turn or the task, never from what a tool was given.
     `place_id` is the turn's session thread, the id of a routine, watch or workflow, or a
-    channel's id; `platform` is empty for a task. A yes also names its connection."""
+    channel's id, empty for `private`; `platform` is empty for a task and for `private`."""
 
     tenant_id: uuid.UUID
     account_id: uuid.UUID | None
@@ -44,24 +47,29 @@ class ConsentKey:
     platform: str
     place_id: str
     kind: PlaceKind = "conversation"
-    connection_id: uuid.UUID | None = None
 
     def __post_init__(self) -> None:
-        if not (self.agent_id and self.place_id) or (self.kind in _ON_A_PLATFORM) != bool(
-            self.platform
+        if (
+            not self.agent_id
+            or bool(self.place_id) == (self.kind == "private")
+            or (self.kind in _ON_A_PLATFORM) != bool(self.platform)
         ):
             raise ValueError(
-                "a consent names its agent and place, and a conversation or channel its platform"
+                "a consent names its agent, its place unless it is for every private chat, "
+                "and a conversation or channel its platform"
             )
         if self.account_id is None and self.kind != "channel":
             raise ValueError("only a channel's consent has no person")
 
 
-async def allow(session: AsyncSession, key: ConsentKey) -> None:
-    """The person said yes, now (or an admin's move wrote a channel's). The person's
-    conversation yeses that ran out go."""
-    if key.connection_id is None:
-        raise ValueError("a consent names its connection")
+def private_key(*, tenant_id: uuid.UUID, account_id: uuid.UUID, agent_id: str) -> ConsentKey:
+    """Where the person's yes for all their private chats with one agent is kept."""
+    return ConsentKey(tenant_id, account_id, agent_id, "", "", "private")
+
+
+async def allow(session: AsyncSession, key: ConsentKey, connection_id: uuid.UUID) -> None:
+    """The person said yes to one connection, now (or an admin's move wrote a channel's). The
+    person's conversation yeses that ran out go."""
     if key.account_id is not None:
         await session.execute(
             delete(ConnectionConsent).where(
@@ -70,7 +78,7 @@ async def allow(session: AsyncSession, key: ConsentKey) -> None:
                 ConnectionConsent.allowed_at < func.now() - LASTS,
             )
         )
-    stmt = insert(ConnectionConsent).values(**asdict(key))
+    stmt = insert(ConnectionConsent).values(**asdict(key), connection_id=connection_id)
     await session.execute(
         stmt.on_conflict_do_update(
             constraint="uq_connection_consents_place", set_={"allowed_at": func.now()}
@@ -82,10 +90,9 @@ async def held(
     session: AsyncSession, key: ConsentKey, *, now: datetime
 ) -> dict[uuid.UUID, datetime]:
     """Every yes that stands at `now` for the person, agent and place of `key`, and when it was
-    given, by the connection it names. Which connection `key` names does not matter. A yes of
-    another person, agent or place is never among them, and a key with no person finds only
-    yeses with none. A conversation with no live session keeps its yes until it runs out; one
-    whose session began after it asks again."""
+    given, by the connection it names. A yes of another person, agent or place is never among
+    them, and a key with no person finds only yeses with none. A conversation with no live
+    session keeps its yes until it runs out; one whose session began after it asks again."""
     rows = await session.scalars(
         select(ConnectionConsent).where(
             ConnectionConsent.tenant_id == key.tenant_id,
@@ -96,7 +103,7 @@ async def held(
             ConnectionConsent.place_id == key.place_id,
         )
     )
-    found = {row.connection_id: row.allowed_at for row in rows if row.connection_id}
+    found = {row.connection_id: row.allowed_at for row in rows}
     if key.kind != "conversation" or not found:
         return found
     assert key.account_id is not None, "a conversation's yes has a person"
@@ -122,6 +129,35 @@ async def end_for_agent(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id
     await session.execute(
         delete(ConnectionRunAsk).filter_by(tenant_id=tenant_id, agent_id=agent_id)
     )
+
+
+async def end_for_change(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str | uuid.UUID, by: uuid.UUID | None
+) -> None:
+    """Somebody changes what the agent is told or can do (its Managed Agents id, or the id its
+    own rows have): the yes others gave it for their private chats is no yes to what it is now.
+    A change by an admin ends none; `by` is None where nobody can say who made it. Call it
+    before the change is written, or in its transaction."""
+    rows = await session.scalars(
+        select(ConnectionConsent).filter_by(tenant_id=tenant_id, kind="private")
+    )
+    ended = [
+        row.id
+        for row in rows
+        if row.account_id != by
+        and agent_id
+        in (row.agent_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id))
+    ]
+    if not ended:
+        return
+    if by is not None:
+        # Imported here: the rules import stores that import this one.
+        from daimon.core.web_roles_rules import is_admin, role_of_account
+
+        role = await role_of_account(session, tenant_id=tenant_id, account_id=by, chat_admin=False)
+        if role is not None and is_admin(role):
+            return
+    await session.execute(delete(ConnectionConsent).where(ConnectionConsent.id.in_(ended)))
 
 
 async def end_for_place(session: AsyncSession, *, kind: PlaceKind, place_id: str) -> None:
@@ -158,6 +194,30 @@ async def end_for_task_connection(
         delete(ConnectionConsent).filter_by(
             account_id=account_id, kind=kind, place_id=place_id, connection_id=connection_id
         )
+    )
+
+
+async def private_agents(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, connection_id: uuid.UUID
+) -> list[str]:
+    """The agents (Managed Agents ids) the person let use the connection in every private chat,
+    the newest yes first."""
+    rows = await session.scalars(
+        select(ConnectionConsent.agent_id)
+        .filter_by(
+            tenant_id=tenant_id, account_id=account_id, connection_id=connection_id, kind="private"
+        )
+        .order_by(ConnectionConsent.allowed_at.desc())
+    )
+    return list(rows)
+
+
+async def end_private(session: AsyncSession, key: ConsentKey, connection_id: uuid.UUID) -> None:
+    """The person stops one agent using one connection in their private chats with it."""
+    if key.kind != "private":
+        raise ValueError("only a yes for every private chat is stopped here")
+    await session.execute(
+        delete(ConnectionConsent).filter_by(**asdict(key), connection_id=connection_id)
     )
 
 

@@ -40,6 +40,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
 from daimon.core.operation_policy import decide_operation
 from daimon.core.stores.agent_files import delete_agent_file, list_agent_files
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.user_skills import delete_uploaded_user_skills
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -110,6 +111,10 @@ async def _remove_skill_impl(
             f"Currently attached: {_listing([sk.skill_id for sk in agent.skills])}"
         )
     target_id = matches[0]
+    async with runtime.session_factory.begin() as session:
+        await end_for_change(
+            session, tenant_id=auth.tenant_id, agent_id=agent.id, by=auth.account_id
+        )
 
     # Version-retry closure: only `skills` is recomputed from `fresh` and
     # patched. `tools` is left untouched — the base toolset must stay whether
@@ -232,7 +237,13 @@ async def _remove_agent_key_impl(
         # unconditional success.
         rows = await list_agent_files(session, tenant_id=auth.tenant_id, agent_id=agent_id)
         was_present = any(row.key == key for row in rows)
-        await delete_agent_file(session, tenant_id=auth.tenant_id, agent_id=agent_id, key=key)
+        await delete_agent_file(
+            session,
+            tenant_id=auth.tenant_id,
+            agent_id=agent_id,
+            key=key,
+            deleted_by_account_id=auth.account_id,
+        )
     return RemoveEnvCredentialResult(agent_name=agent_name, key=key, removed=was_present)
 
 

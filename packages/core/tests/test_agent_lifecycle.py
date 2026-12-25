@@ -308,13 +308,11 @@ async def test_archive_ends_the_yeses_people_gave_the_agent(
         url="https://docs.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
     )  # fmt: skip
     keys = [
-        connection_consents.ConsentKey(
-            tenant.id, person.id, agent_id, "discord", "dm:1", connection_id=docs.id
-        )
+        connection_consents.ConsentKey(tenant.id, person.id, agent_id, "discord", "dm:1")
         for agent_id in ("ag_doomed", "ag_kept")
     ]
     for key in keys:
-        await connection_consents.allow(db_session, key)
+        await connection_consents.allow(db_session, key, docs.id)
     await db_session.commit()
     agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
 
