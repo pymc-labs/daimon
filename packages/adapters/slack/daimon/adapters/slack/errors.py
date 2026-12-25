@@ -29,7 +29,7 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, SessionAgentMismatch
-from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, short_ref
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, provider_busy_copy, short_ref
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from ulid import ULID
@@ -86,7 +86,6 @@ _USAGE_LIMIT = (
     "Daimon has reached its usage limit.",
     "Ask the team running it to check the limit.",
 )
-_AI_BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
 # Daimon's own short-lived contention (an admin's settings write held the policy
 # fence past the wait): nothing is wrong, and the same message works in a moment.
 _DAIMON_BUSY = ("Daimon is busy right now.", "Try again in a moment.")
@@ -155,9 +154,9 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         return _DAIMON_BUSY
     if spend_limit_error(exc) is not None:
         return _USAGE_LIMIT
+    if (busy := provider_busy_copy(exc)) is not None:
+        return busy
     if isinstance(exc, anthropic.APIStatusError):
-        if exc.status_code in {429, 529}:
-            return _AI_BUSY
         if 400 <= exc.status_code < 500:
             return _AI_REFUSED
         return _AI_UNREACHABLE

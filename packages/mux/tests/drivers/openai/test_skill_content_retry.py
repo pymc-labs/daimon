@@ -1,6 +1,7 @@
 """Post-publish version-metadata and content reads tolerate the provider's
 brief read-after-write 404 — confirmed live against the QA OpenAI key: both
-endpoints 404 immediately after publish, then succeed within seconds."""
+endpoints 404 immediately after publish, then succeed within seconds. An upload
+answered "busy" is sent again on the same backoff."""
 
 import io
 import zipfile
@@ -12,7 +13,7 @@ from mux.contracts.ids import Scope, SkillRef
 from mux.contracts.resources import SkillUpload, SkillUploadFile
 from mux.drivers.openai._common import Context
 from mux.drivers.openai.skill_bindings import resolve_pins
-from mux.drivers.openai.skills import bundle_digest
+from mux.drivers.openai.skills import OpenAISkills, bundle_digest
 from mux.drivers.openai.transport import SDKTransport
 from mux.testing.isolated_sdk import build_async_openai
 
@@ -168,3 +169,83 @@ async def test_create_when_the_new_version_404s_then_returns_once_it_is_readable
         )
         skill = await OpenAISkills(context).create(SCOPE, BUNDLE, key="k")
     assert (skill.id, reads) == ("sk", 3), "create returns only after the version reads 200"
+
+
+def _refused(status: int, code: str, headers: dict[str, str] | None = None) -> httpx.Response:
+    return httpx.Response(status, headers=headers, json={"error": {"message": "no", "code": code}})
+
+
+ARCHIVE_BUSY = "skill_archive_concurrency_limit_exceeded"
+
+
+async def _upload(monkeypatch, refusals, *, publish=False):
+    """Upload BUNDLE to a provider that answers `refusals` first: (error or None, keys sent, waits)."""
+    left, keys, waits = list(refusals), [], []
+
+    async def waited(delay):
+        waits.append(delay)
+
+    def handle(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"skill_id": "native", "version": "1"})
+        keys.append(request.headers["Idempotency-Key"])
+        if left:
+            return left.pop(0)
+        native = {"id": "native", "name": "s", "latest_version": "1", "created_at": 1}
+        return httpx.Response(200, json={**native, "skill_id": "native", "version": "1"})
+
+    monkeypatch.setattr("mux.drivers.openai.skills.asyncio.sleep", waited)
+    async with build_async_openai(transport=httpx.MockTransport(handle)) as sdk:
+        skills = OpenAISkills(
+            Context(SDKTransport(sdk), "project", "openai.persistent_workspace", lambda *_: True)
+        )
+        try:
+            if publish:
+                await skills.publish_version(SCOPE, "native", BUNDLE, key="copy-1")
+            else:
+                await skills.create(SCOPE, BUNDLE, key="copy-1")
+        except ProviderError as error:
+            return error, keys, waits
+    return None, keys, waits
+
+
+@pytest.mark.parametrize("publish", [False, True])
+async def test_a_busy_upload_is_sent_again_under_its_own_key(monkeypatch, publish):
+    """Seen live: 429 `skill_archive_concurrency_limit_exceeded`, and a later try worked."""
+    busy = [_refused(429, ARCHIVE_BUSY) for _ in range(2)]
+    error, keys, waits = await _upload(monkeypatch, busy, publish=publish)
+    assert error is None and keys == ["copy-1"] * 3, "the same upload, not a new one"
+    assert waits == [0.5, 1.0], "a short wait that grows"
+
+
+async def test_an_upload_that_stays_busy_ends_as_a_busy_provider(monkeypatch):
+    error, keys, waits = await _upload(monkeypatch, [_refused(429, ARCHIVE_BUSY)] * 20)
+    assert error is not None and (error.category, error.retryable) == ("overloaded", True)
+    assert len(keys) == 6 and sum(waits) == 15.5, "a few tries, never an open wait"
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "waits"),
+    [("3", [3.0]), ("0", [0.5]), ("60", [])],
+    ids=["asked", "none", "long"],
+)
+async def test_a_busy_upload_waits_as_long_as_asked_or_not_at_all(monkeypatch, retry_after, waits):
+    busy = _refused(429, ARCHIVE_BUSY, {"retry-after": retry_after})
+    error, _, waited = await _upload(monkeypatch, [busy])
+    assert waited == waits and (error is None) == bool(waits)
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (400, "invalid_request"),
+        (401, "invalid_api_key"),
+        (403, "permission_denied"),
+        (422, "invalid_request"),
+        (429, "insufficient_quota"),
+        (429, "rate_limit_exceeded"),
+    ],
+)
+async def test_an_upload_refused_for_another_reason_is_sent_once(monkeypatch, status, code):
+    error, keys, waits = await _upload(monkeypatch, [_refused(status, code)] * 20)
+    assert error is not None and keys == ["copy-1"] and waits == []

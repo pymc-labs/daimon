@@ -30,7 +30,7 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed, SessionAgentMismatch
-from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, provider_quota_copy, short_ref
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, provider_busy_copy, short_ref
 from mux.errors import ProviderError
 from ulid import ULID
 
@@ -75,7 +75,6 @@ USAGE_LIMIT_LINES = (
     "Ask the team running it to check the limit.",
 )
 
-_AI_BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
 # Daimon's own short-lived contention (an admin's settings write held the policy
 # fence past the wait): nothing is wrong, and the same message works in a moment.
 _DAIMON_BUSY = ("Daimon is busy right now.", "Try again in a moment.")
@@ -157,9 +156,9 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         return AUDIENCE_UNCONFIRMED_LINES
     if spend_limit_error(exc) is not None:
         return USAGE_LIMIT_LINES
+    if (busy := provider_busy_copy(exc)) is not None:
+        return busy
     if isinstance(exc, anthropic.APIStatusError):
-        if exc.status_code in {429, 529}:
-            return _AI_BUSY
         if 400 <= exc.status_code < 500:
             return _AI_REFUSED
         return _AI_UNREACHABLE
@@ -167,11 +166,7 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         # Connection failures, timeouts and errors with no status.
         return _AI_UNREACHABLE
     if isinstance(exc, ProviderError):
-        if (quota := provider_quota_copy(exc)) is not None:
-            return quota  # a model the plan gives no quota names that, not "busy"
         # Any provider behind the neutral driver layer (Gemini, OpenAI...).
-        if exc.category in {"rate_limited", "overloaded"}:
-            return _AI_BUSY
         if exc.category == "transient_network" or (exc.category == "upstream" and exc.retryable):
             return _AI_UNREACHABLE
         return _AI_REFUSED

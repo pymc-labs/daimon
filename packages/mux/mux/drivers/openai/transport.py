@@ -61,6 +61,9 @@ class Transport(Protocol):
     async def download(self, path: str) -> AsyncIterator[bytes]: ...
 
 
+SKILL_ARCHIVE_BUSY = "skill_archive_concurrency_limit_exceeded"
+"""A skill upload refused, not taken, while OpenAI checks as many archives as it does at once."""
+
 NATIVE_ERROR_CATEGORIES: dict[str, ProviderErrorCategory] = {
     "authentication_error": "auth",
     "permission_denied": "permission",
@@ -69,6 +72,8 @@ NATIVE_ERROR_CATEGORIES: dict[str, ProviderErrorCategory] = {
     "rate_limit_exceeded": "rate_limited",
     "server_overloaded": "overloaded",
     "flex_unavailable": "overloaded",
+    # A 429 for how many uploads OpenAI checks at once, not a rate limit on the key.
+    SKILL_ARCHIVE_BUSY: "overloaded",
     "connection_failed": "transient_network",
     "request_timeout": "transient_network",
     "server_error": "upstream",
@@ -197,14 +202,18 @@ def provider_error(error: APIError | httpx.HTTPError) -> ProviderError:
     category = categories.get(status, "upstream")
     # Keep only bounded/redacted diagnostic fields; never retain the raw body.
     details = _native_error_details(error)
+    code, asked = details.get("native_error_code"), _retry_after(error)
+    archive_busy = code == SKILL_ARCHIVE_BUSY
+    if archive_busy:
+        category = error_category(code)
+    # A spent billing quota never refills, so it names no wait; a busy archive check is
+    # over in seconds, so it names only a wait OpenAI asked for.
+    waits = status == 429 and code != "insufficient_quota" and not (archive_busy and asked is None)
     return ProviderError(
         category,
         retryable=status in (408, 429) or status >= 500,
         native_code=str(status),
-        # A spent billing quota never refills, so it names no wait.
-        retry_after_s=bounded_retry_after(_retry_after(error))
-        if status == 429 and details.get("native_error_code") != "insufficient_quota"
-        else None,
+        retry_after_s=bounded_retry_after(asked) if waits else None,
         **details,
     )
 

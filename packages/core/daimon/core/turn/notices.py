@@ -16,7 +16,7 @@ from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
-from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn.termination import TerminationReason, termination_reason
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.drivers.selfhosted.wire import ACTION_NOT_PENDING, CLEANUP_EXHAUSTED, SANDBOX_LOST
 from mux.errors import ProviderError
@@ -30,6 +30,7 @@ __all__ = [
     "fit_notice",
     "is_stuck_session",
     "lost_files_copy",
+    "provider_busy_copy",
     "render_termination_notice",
     "short_ref",
     "stale_approval_copy",
@@ -728,6 +729,23 @@ def provider_quota_copy(error: BaseException | None) -> tuple[str, str] | None:
                 "Try again in a minute.",
             )
     return None
+
+
+def provider_busy_copy(error: BaseException | None) -> tuple[str, str] | None:
+    """Plain words for an AI service too busy to answer (`error`, or a `TurnError`'s cause),
+    else None: the words of a rate-limited answer, whichever app shows them and however
+    far the turn got."""
+    cause = error.cause if isinstance(error, TurnError) else error
+    if spend_limit_error(cause) is not None:
+        return None  # A spending limit does not clear with a wait.
+    if isinstance(cause, ProviderError):
+        if (quota := provider_quota_copy(cause)) is not None:
+            return quota  # A model the plan gives no quota names that, not "busy".
+        busy = termination_reason(cause) is TerminationReason.RATE_LIMITED
+    else:
+        busy = isinstance(cause, anthropic.APIStatusError) and cause.status_code in (429, 529)
+    copy = _COPY[TerminationReason.RATE_LIMITED]
+    return (copy.title, copy.next_step) if busy else None
 
 
 def _model_words(model_id: str | None) -> str:

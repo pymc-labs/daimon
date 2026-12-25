@@ -14,6 +14,7 @@ from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_lines,
     lost_files_copy,
+    provider_busy_copy,
     provider_name,
     stale_approval_copy,
 )
@@ -145,8 +146,9 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
 
 
 def failed(error: BaseException | None = None) -> WebRefusalCard:
-    if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
-        return _refusal(lost[0], _NO_ANSWER, lost[1])
+    known = lost_files_copy(error) or stale_approval_copy(error) or provider_busy_copy(error)
+    if known is not None:
+        return _refusal(known[0], _NO_ANSWER, known[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")
 
 
@@ -187,4 +189,4 @@ def refusal_for(err: Exception, *, agent: str | None = None, admin: bool = False
         return _refusal(
             "This chat is still busy.", "No answer was given.", "Try again in a moment."
         )
-    return failed()
+    return failed(err)

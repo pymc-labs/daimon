@@ -101,12 +101,16 @@ async def test_errors_are_owned_redacted_and_mutations_never_retry(
         ({"retry-after": "100000"}, "rate_limit_exceeded", 600.0),
         ({}, "rate_limit_exceeded", 30.0),
         ({"retry-after": "5"}, "insufficient_quota", None),
+        ({"retry-after": "5"}, "skill_archive_concurrency_limit_exceeded", 5.0),
+        ({}, "skill_archive_concurrency_limit_exceeded", None),
     ],
 )
 async def test_a_429_carries_its_bounded_wait_unless_the_quota_never_refills(
     headers: dict[str, str], code: str, wait: float | None
 ) -> None:
-    """`retry-after-ms`, then `retry-after`, else 30 s, at most 10 minutes; billing quota none."""
+    """`retry-after-ms`, then `retry-after`, else 30 s, at most 10 minutes; billing quota none.
+
+    A busy archive check waits only as long as it asks: it is over in seconds."""
 
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, headers=headers, json={"error": {"code": code}})
