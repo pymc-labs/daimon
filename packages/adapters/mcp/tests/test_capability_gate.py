@@ -235,6 +235,23 @@ async def test_a_proxied_call_when_the_feature_is_off_is_refused(
     assert message.endswith("Ask an admin or an owner to turn it on."), "an owner may turn it on"
 
 
+@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
+async def test_a_proxied_call_to_a_tool_that_waits_for_approval_says_when_it_is_off(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, on: bool
+) -> None:
+    """The proxy's own refusal sends the caller to the tool's listed name, which a feature
+    that is Off here does not list."""
+    mcp = await _app(sessionmaker)
+    tenant_id = await _tenant(sessionmaker)
+    await _set(sessionmaker, tenant_id, "artifacts", "on" if on else "off")
+    _as(monkeypatch, tenant_id, platform="cli")
+    call = {"name": "artifact_publish", "arguments": {}}
+    async with Client(mcp) as client:
+        message = await _error(client, "call_tool", call)
+    assert (OFF in message) is not on, message
+    assert ("directly, not through call_tool" in message) is on, message
+
+
 async def test_an_agent_key_when_its_channel_turns_the_feature_off_is_refused(
     sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:

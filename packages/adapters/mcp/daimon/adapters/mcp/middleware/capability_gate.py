@@ -24,10 +24,11 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
+from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
@@ -61,7 +62,13 @@ from daimon.core.stores.session_settle_state import (
     has_read_company_data,
 )
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolCall
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    PROXY_TOOL_NAME,
+    RENAMED_DAIMON_TOOLS,
+    ToolCall,
+    proxy_refusal,
+)
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
@@ -463,6 +470,8 @@ class CapabilityGateMiddleware(Middleware):
         ):
             raise NotFoundError(f"Unknown tool: {tool!r}")
         arguments = context.message.arguments or {}
+        if tool == PROXY_TOOL_NAME:
+            await self._refuse_unlisted_approval(auth, arguments)
         if refused := await _after_company_data(self._runtime, auth, tool, arguments):
             raise ToolError(refused)
         origin_context_id = arguments.get("origin_context_id")
@@ -479,6 +488,21 @@ class CapabilityGateMiddleware(Middleware):
             record_denial(reason)
             raise ToolError(text)
         return await call_next(context)
+
+    async def _refuse_unlisted_approval(
+        self, auth: AuthIdentity, arguments: Mapping[str, Any]
+    ) -> None:
+        """The proxy refuses a tool that waits for approval by sending the caller to its listed
+        name (`proxy_refusal`). One that is Off here is not listed: say that it is Off."""
+        name = arguments.get("name")
+        inner = cast(object, arguments.get("arguments"))
+        if not isinstance(name, str) or proxy_refusal(name) is None or hidden_from(auth, name):
+            return
+        sent = cast("dict[str, object]", inner) if isinstance(inner, dict) else {}
+        refusal = await _refusal_for(self._runtime, auth, name, sent.get("origin_context_id"))
+        if refusal is not None:
+            record_denial(refusal[1])
+            raise ToolError(refusal[0])
 
     async def on_list_tools(
         self,
