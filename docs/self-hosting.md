@@ -195,15 +195,27 @@ copied rows do not come back.
 
 ### Move agents' servers to connections
 
-An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. The scheduler does this when it starts, then each hour until every server has listed its tools. An agent whose definition still holds one is moved before its next turn. The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url); without it nothing moves and the log says so once.
+An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. The scheduler does this when it starts, then each hour until nothing is left. An agent's next turn moves its servers too. The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url). Without it agents keep their servers, and the log says `connections.move_skipped` each hour.
+
+An agent waits until Daimon can tell who could ask it and has loaded the workspace's member list. That takes minutes, and at most 7 days. Until then the agent works as before.
+
+To see what moves before it does, stop every process first. An older one does not know the connections, and a started scheduler moves the servers at once. Use the same Compose profiles in each command:
+
+1. Stop Daimon with the version you have: `docker compose stop --timeout 95`.
+2. Check out the release, then build and migrate: `docker compose build && docker compose run --rm init`. With published images, use `docker compose pull` instead of `build`.
+3. Read what would move and who has to do something. A server marked `waits` stays with its agent until Daimon can tell:
+
+    ```bash
+    docker compose run --rm init "daimon connections move --dry-run"
+    ```
+
+4. Start Daimon: `docker compose up -d`. It moves the servers by itself. `daimon connections move` does it by hand.
+
+To go back to an older version, stop Daimon, run the command below and start the older version. This version moves the servers again when it starts. A sign-in or key changed after the move may have to be entered again.
 
 ```bash
-uv run daimon connections move --dry-run   # what would move and who has to do something
-uv run daimon connections move             # do it now
-uv run daimon connections move --undo      # before going back to an older version
+docker compose run --rm init "daimon connections move --undo"
 ```
-
-Replace every process at once: an older one does not know the connections. After `--undo`, start the older version right away, because this version moves the servers again when it starts. A sign-in or key changed after the move may have to be entered again.
 
 Who may use the connection follows from who could ask the agent on that day:
 
@@ -211,15 +223,17 @@ Who may use the connection follows from who could ask the agent on that day:
 | --- | --- |
 | Everyone here | Everyone here |
 | Named people, a role, or the readers of a channel it is kept to | The team members among them on that day, by name |
-| Nobody can tell, as where a list of people cannot be read to its end | Nobody until an admin picks |
+| Nobody can tell after 7 days, as where a list of people cannot be read to its end | Nobody until an admin picks |
 
-Admins get one message that lists what went where, and a card for each connection where they pick.
+Admins get a message that lists what went where and what is left to do, and a card for each connection where they pick. Where agents wait, a second message can follow. People can use a connection from any agent and, except on Teams, from their coding tools.
 
 <!-- knowledge: web -->
 In the web app, admins also decide on the Connections tab.
 <!-- /knowledge -->
 
-Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins. Routines, watches and workflows need no new yes, nor does an agent in the channels it is kept to. Elsewhere it may ask a person once in each conversation.
+Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
+
+Routines, watches and workflows need no new yes from the person they run for, nor does an agent in the channels it is kept to. When someone else starts a workflow by a mention, their first run is refused and they are asked once. Elsewhere an agent may ask a person once in each conversation.
 
 Tools a server lists within 7 days are approved with what each could do before, and a tool that was off stays off. After that an admin reviews them. A tool that changes something then asks first in chat, and goes on in routines and workflows where `unattended_writes` or an admin's grant let it.
 
@@ -227,7 +241,7 @@ A [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `conne
 
 These need a person:
 
-- **A server on plain `http` that does not answer on `https`:** an admin changes the server.
+- **A server on plain `http` that does not answer on `https`:** an admin adds it again once it has an `https` address.
 - **A key Daimon holds no copy of:** an admin enters it again.
 - **A sign-in Daimon holds no copy of:** the person signs in when the agent next needs it. The owner of a routine hears before its next run.
 
