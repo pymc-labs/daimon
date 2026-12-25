@@ -1219,7 +1219,7 @@ async def _seed_watch(db, tenant_id, external_id, *, thread_id="5252", channel_i
         ),
         instructions=f"secret instructions of {external_id}",
         tool="read_channel",
-        arguments={"channel_id": "6161"},
+        arguments={"channel_id": "616161616161616161"},
         projection=".rows",
         rule="change",
         interval=60,
@@ -1271,7 +1271,7 @@ async def test_admin_lists_every_watch_in_own_tenant_only(runtime_watch):
     assert by_id[watch.id].fires_today == 1 and by_id[watch.id].last_fired_at is not None
     dumped = str([entry.model_dump() for entry in listed])
     assert "secret instructions" not in dumped and "Report changes." not in dumped
-    assert "'content'" not in dumped and "6161" not in dumped
+    assert "'content'" not in dumped and "616161616161616161" not in dumped
 
     mine = await list_watches_impl(runtime, auth)
     assert [entry.watch_id for entry in mine] == [watch.id]
