@@ -612,9 +612,6 @@
   "PUT /api/integrations/connections/{connection_id}/tools": {
    "tool": "review_connection"
   },
-  "PUT /api/integrations/connections/{connection_id}/tools/{name:path}": {
-   "tool": "review_connection"
-  },
   "PUT /api/support/channel": {
    "tool": "support_channel_set"
   },
