@@ -29,11 +29,11 @@ DENIAL_REASON: Final = "own_tool_set"
 
 _NO_WINDOW: Final = (
     "Only a scheduled routine or a workflow's Action step can read everything said in a room "
-    "over a period of time. Here, read the room a page at a time instead. Nothing was read."
+    "over a period of time. Here, read the room a page at a time instead. Nothing was done."
 )
 _NO_WINDOW_HELD: Final = (
     "This routine is kept to the room it posts in, so it can't read everything said in a room "
-    "over a period of time. Read its own room a page at a time instead. Nothing was read."
+    "over a period of time. Read its own room a page at a time instead. Nothing was done."
 )
 
 

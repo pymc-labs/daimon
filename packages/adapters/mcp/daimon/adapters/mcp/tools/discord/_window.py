@@ -39,7 +39,7 @@ MAX_CHANNELS: Final = 20
 MAX_MESSAGES: Final = 5000
 MAX_BYTES: Final = 4 << 20
 NO_INTENT: Final = "Daimon's bot has no message content access, so it can't read a window."
-RUN_ENDED: Final = "This routine's run has ended, so it reads nothing more. Nothing was read."
+RUN_ENDED: Final = "This routine's run has ended, so it reads nothing more. Nothing was done."
 #: A private thread is never read: a window holds what its channels' readers all see.
 _PUBLIC_THREADS: Final = (discord.ChannelType.public_thread, discord.ChannelType.news_thread)
 TOO_MUCH: Final = (
