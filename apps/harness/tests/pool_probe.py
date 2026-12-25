@@ -66,6 +66,13 @@ CLONE_URL = "https://github.com/octocat/Hello-World"  # small, public and long-l
 GIT_PORT = 18093  # the private-style repository's host, allowlisted
 PRIVATE_URL = f"https://{FAKE_HOST}:{GIT_PORT}/owner/private"
 REPOSITORY_TOKEN = f"ghs_probe{secrets.token_hex(12)}"
+# Modules the service loads with no bytecode in the image, which every start would compile.
+UNCOMPILED = """
+import os, sys
+import daimon_harness.service
+cached = {name: getattr(module, "__cached__", None) for name, module in sys.modules.items()}
+print([name for name, path in cached.items() if path and not os.path.exists(path)])
+"""
 WORK = Path(tempfile.mkdtemp(prefix="pool-probe-"))
 
 OVERRIDE = f"""\
@@ -473,6 +480,8 @@ async def lifecycle(fake: FakeModelServer) -> str:
         need(first.outcome == "completed", f"the first turn ended {first.outcome}")
         started = await containers(key, running=True)
         need(len(started) == 1, f"expected one running container after a turn, found {started}")
+        compiled = await run("docker", "exec", started[0], "python", "-B", "-c", UNCOMPILED)
+        need(compiled.strip() == "[]", f"the image lacks bytecode for {compiled[:600]}")
         saved = f"/v0/sessions/{session}/outputs"
         listed = await ctx.client.request("GET", f"{saved}?session_id={session}")
         need(listed.status_code == 200, f"listing saved files answered {listed.status_code}")

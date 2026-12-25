@@ -20,7 +20,6 @@ from typing import BinaryIO, Protocol, cast
 from urllib.parse import urlsplit
 
 import zstandard
-from azure.storage.blob import ContainerClient
 from mux.drivers.selfhosted.transport import sandbox_id
 from mux.drivers.selfhosted.wire import Event, TurnRequest
 from pydantic import BaseModel, ConfigDict, Field
@@ -74,6 +73,9 @@ class AzureCheckpointStore:
         validate_credential_sources()
         if not (os.environ.get("IDENTITY_ENDPOINT") and os.environ.get("IDENTITY_HEADER")):
             raise RuntimeError("checkpoint managed identity requires a header-protected endpoint")
+        # Only this store needs it, and a pool conversation starts without its import time.
+        from azure.storage.blob import ContainerClient
+
         self.credential = identity or CapturedIdentity()
         self.client = ContainerClient(
             account_url,
