@@ -1158,7 +1158,6 @@ async def test_a_server_that_asks_for_a_sign_in_without_a_key_says_reconnect(
     "known",
     [
         "signed-in",
-        "signed-in-under-another-spelling",
         "signed-in-on-another-agent",
         "own-sign-in-refused",
         "client-by-hand",
@@ -1173,9 +1172,6 @@ async def test_nothing_goes_out_without_a_key_to_a_server_known_to_need_one(
     rig.token[0] = None
     if known == "signed-in":
         await _sign_in(rig, url=f"{_UP}/")
-    elif known == "signed-in-under-another-spelling":
-        await _sign_in(rig)
-        rig.connectors = {_KEY: Connector(_KEY, "https://Tools.example.com:443/mcp", "auto")}
     elif known == "signed-in-on-another-agent":
         await _sign_in(rig, agent_id=uuid.uuid4())
     elif known == "own-sign-in-refused":

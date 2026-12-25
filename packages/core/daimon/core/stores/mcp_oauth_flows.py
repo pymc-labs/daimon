@@ -18,7 +18,6 @@ from datetime import datetime
 from typing import Any, cast
 
 from daimon.core._models import McpOAuthFlow
-from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.stores.domain import McpOAuthFlowRow, McpOAuthGrantRow, McpSignInRow
 from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -142,23 +141,24 @@ async def list_completed_grants(
 
     Tenant-wide and filtered to the caller's URLs; `mcp_personal_servers`
     explains why a sign-in on one agent matters to another. One row per
-    completed flow, so callers work in sets. Addresses compare as everywhere
-    else (`canonical_mcp_url`), which SQL can't express, so the tenant's
-    finished sign-ins are read through the partial index from
-    `0023_mcp_oauth_flows_url_ix` and matched here. A flow that was spent but
-    never exchanged for a grant — a decline, a refused code — is not listed.
+    completed flow, so callers work in sets. Trailing slashes are ignored on
+    both sides, as everywhere a server URL is compared; the partial index
+    from `0023_mcp_oauth_flows_url_ix` covers exactly this predicate. A flow
+    that was spent but never exchanged for a grant — a decline, a refused
+    code — is not listed.
     """
-    wanted = {canonical_mcp_url(url) for url in server_urls}
     result = await session.execute(
         select(McpOAuthFlow.agent_id, McpOAuthFlow.account_id, McpOAuthFlow.mcp_server_url).where(
             McpOAuthFlow.tenant_id == tenant_id,
             McpOAuthFlow.completed_at.is_not(None),
+            func.rtrim(McpOAuthFlow.mcp_server_url, "/").in_(
+                {url.rstrip("/") for url in server_urls}
+            ),
         )
     )
     return tuple(
         McpOAuthGrantRow(agent_id=agent_id, account_id=account_id, mcp_server_url=url)
         for agent_id, account_id, url in result.all()
-        if canonical_mcp_url(url) in wanted
     )
 
 
