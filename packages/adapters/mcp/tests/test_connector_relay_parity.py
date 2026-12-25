@@ -29,6 +29,7 @@ from daimon.adapters.mcp import connector_relay
 from daimon.adapters.mcp.auth import verifier as auth_verifier
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
+    FOREIGN_HOME_CLAIM,
     TOKEN_JTI_CLAIM,
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
@@ -643,10 +644,12 @@ async def _approved_credential(
 
 
 @pytest.mark.parametrize(
-    ("platform", "place", "posted_in"),
+    ("platform", "place", "posted_in", "outside"),
     [
-        ("discord", ("11", "22", "33"), ("11", "33")),
-        ("slack", ("T11", "C22", "1700.1"), ("T11", "1700.1")),
+        ("discord", ("11", "22", "33"), ["11", "33"], None),
+        ("slack", ("T11", "C22", "1700.1"), ["T11", "C22", "1700.1"], None),
+        # Marked as another organisation's while the turn runs, and not in the channel.
+        ("slack", ("T11", "C22", "1700.1"), None, "T99"),
     ],
 )
 async def test_the_approve_card_reaches_the_thread_it_was_asked_in(
@@ -654,15 +657,17 @@ async def test_the_approve_card_reaches_the_thread_it_was_asked_in(
     monkeypatch: pytest.MonkeyPatch,
     platform: Literal["discord", "slack"],
     place: tuple[str, str, str],
-    posted_in: tuple[str, str],
+    posted_in: list[str] | None,
+    outside: str | None,
 ) -> None:
     """The platform's own poster runs, up to its network client."""
     rig = await _make_rig(committing_sessionmaker, attended=True, platform=platform, place=place)
-    posts: list[tuple[str, str]] = []
+    posts: list[list[str]] = []
 
     @asynccontextmanager
     async def discord_client(_token: str) -> AsyncIterator[MagicMock]:
-        guild = MagicMock(id=int(place[0]), fetch_member=AsyncMock())
+        member = MagicMock(guild_permissions=discord.Permissions.none())
+        guild = MagicMock(id=int(place[0]), fetch_member=AsyncMock(return_value=member))
 
         async def fetch_channel(channel_id: int) -> MagicMock:
             channel = MagicMock(spec=discord.TextChannel, id=channel_id, guild=guild)
@@ -670,7 +675,7 @@ async def test_the_approve_card_reaches_the_thread_it_was_asked_in(
             channel.permissions_for.return_value = discord.Permissions.all()
 
             async def send(**_: object) -> MagicMock:
-                posts.append((str(guild.id), str(channel_id)))
+                posts.append([str(guild.id), str(channel_id)])
                 return MagicMock(id=99)
 
             channel.send = send
@@ -680,13 +685,14 @@ async def test_the_approve_card_reaches_the_thread_it_was_asked_in(
 
     async def slack_client(_runtime: object, *, team_id: str) -> MagicMock:
         async def post_message(**message: Any) -> dict[str, str]:
-            posts.append((team_id, message["thread_ts"]))
+            posts.append([team_id, message["channel"], message["thread_ts"]])
             return {"ts": "99"}
 
         info = {"channel": {"id": place[1], "is_channel": True}}
         return MagicMock(
             users_info=AsyncMock(return_value={"user": {"id": _USER}}),
             conversations_info=AsyncMock(return_value=info),
+            conversations_members=AsyncMock(return_value={"members": []}),
             chat_postMessage=post_message,
         )
 
@@ -704,11 +710,12 @@ async def test_the_approve_card_reaches_the_thread_it_was_asked_in(
         "tools/call",
         {"name": "write", "arguments": {}},
         relay=relay,
-        claims=rig.claims(platform=platform, external_id=place[0]),
+        claims=rig.claims(platform=platform, external_id=place[0], **{FOREIGN_HOME_CLAIM: outside}),
     )
 
-    assert posts == [posted_in], "one card, in the workspace and thread the person asked in"
-    assert _text(_result(answer)) == host_calls.waiting_text("the person who asked")
+    assert posts == ([posted_in] if posted_in else []), "one card, in the asker's own thread"
+    waiting = host_calls.waiting_text("the person who asked")
+    assert _text(_result(answer)) == (waiting if posted_in else host_calls.NOT_RUN_TEXT)
 
 
 async def test_an_approved_card_runs_once_under_its_one_shot_credential(rig: Rig) -> None:

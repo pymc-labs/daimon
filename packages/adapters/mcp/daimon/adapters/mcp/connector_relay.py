@@ -24,6 +24,7 @@ import httpx
 import structlog
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
+    FOREIGN_HOME_CLAIM,
     TOKEN_JTI_CLAIM,
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
@@ -172,6 +173,8 @@ class RelayTurn:
     workflow_run_id: uuid.UUID | None = None
     #: Its lane's grant (`lane_grant`): which of the run's running steps this turn is.
     execution_id: uuid.UUID | None = None
+    #: Set while the person belongs to another organisation, as the verifier reads it live.
+    foreign_home_id: str | None = None
 
     @property
     def requester(self) -> uuid.UUID:
@@ -244,7 +247,7 @@ def _chat_turn(claims: Mapping[str, object]) -> RelayTurn | None:
         )
     ):
         return None
-    external_id = claims.get("external_id")
+    external_id, foreign = claims.get("external_id"), claims.get(FOREIGN_HOME_CLAIM)
     return RelayTurn(
         tenant_id=tenant,
         account_id=account,
@@ -260,6 +263,7 @@ def _chat_turn(claims: Mapping[str, object]) -> RelayTurn | None:
         expires_at=datetime.fromtimestamp(exp, UTC) if isinstance(exp, int) else None,
         workflow_run_id=_uuid(claims.get("workflow_run_id")),
         execution_id=_uuid(claims.get("execution_id")),
+        foreign_home_id=foreign if isinstance(foreign, str) else None,
     )
 
 
@@ -1399,6 +1403,7 @@ async def post_connector_card(
         chat_session_id=turn.chat_session_id,
         requester_account_id=turn.requester_account_id,
         no_confirmation_surface=True,
+        foreign_home_id=turn.foreign_home_id,
     )
     return await host_calls.post_call_card(
         runtime.session_factory,
