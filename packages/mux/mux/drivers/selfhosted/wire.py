@@ -150,6 +150,8 @@ THREAD_TOO_LONG = "thread_too_long"
 MODEL_INCOMPLETE = "model_incomplete"
 # Error kind for a turn that ended because Daimon's own MCP server did not answer.
 DAIMON_UNREACHABLE = "daimon_unreachable"
+# The pool manager's refusal of a request while every container it may run is mid-reply.
+POOL_FULL = "pool_full"
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"

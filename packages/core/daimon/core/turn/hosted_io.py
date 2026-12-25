@@ -70,6 +70,7 @@ from mux.drivers.selfhosted.wire import (
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
+    POOL_FULL,
     SANDBOX_LOST,
     THREAD_TOO_LONG,
 )
@@ -82,6 +83,9 @@ _INPUTS = TypeAdapter(list[dict[str, JsonValue]])
 # The OpenAI journal keeps 100,000 events (`openai_state`); a page is the largest allowed.
 _HISTORY_PAGE = 1000
 _PAGE_BOUND = 100
+#: How long a decided approval waits for a place in a full pool: other replies end within it.
+_ROOM_WAIT_S = 600.0
+_ROOM_POLL_S = 3.0
 _BUFFER_BOUND = 1000
 
 
@@ -1102,6 +1106,20 @@ class SelfHostedTurnIO(HostedTurnIO):
             await super().send(events)
         if (reply := steering.current.get()) is not None:
             reply.open(self._session.id, self._steer, self._end)
+
+    async def wait_for_room(self) -> None:
+        """A reply waiting on an approval holds no place in the harness's pool: once decided, it
+        starts again when a place is free. Any other failure is the send's to report."""
+        clock = asyncio.get_running_loop().time
+        until = clock() + _ROOM_WAIT_S
+        while clock() < until:
+            try:
+                await self._backend.events.reconcile(self._scope, self._session)
+                return
+            except ProviderError as error:
+                if error.native_error_code != POOL_FULL:
+                    return
+            await asyncio.sleep(_ROOM_POLL_S)
 
     async def _end(self) -> None:
         """End this reply's turn, which nobody reads any more, unless it ended or its own

@@ -17,7 +17,7 @@ import httpx
 from pydantic import JsonValue, TypeAdapter
 
 from mux.contracts.errors import ProviderErrorCategory
-from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED
+from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, POOL_FULL
 from mux.errors import ProviderError
 
 _JSON = TypeAdapter[JsonValue](JsonValue)
@@ -97,9 +97,7 @@ def checked(response: httpx.Response) -> None:
     detail = error_detail(response)
     raise ProviderError(
         # Every container of the pool is mid-reply: the harness is busy, not broken.
-        "rate_limited"
-        if detail == "pool_full"
-        else categories.get(response.status_code, "upstream"),
+        "rate_limited" if detail == POOL_FULL else categories.get(response.status_code, "upstream"),
         retryable=response.status_code in (429, 502, 503, 504),
         native_code=str(response.status_code),
         native_error_code=detail,

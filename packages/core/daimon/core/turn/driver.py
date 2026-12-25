@@ -94,6 +94,7 @@ from daimon.core.turn.io import (
     TurnConnectionLost,
     TurnIO,
     TurnStream,
+    WaitsForRoom,
     turn_io,
 )
 from daimon.core.turn.lifecycle import (
@@ -548,10 +549,14 @@ async def _send_decision_batch(
     try:
         if cancel.is_set():
             raise _InterruptInConsume()
-        if (gate := unattended_gate.get()) is not None:
+        gate, room = unattended_gate.get(), io if isinstance(io, WaitsForRoom) else None
+        if gate is not None or room is not None:
 
             async def run_gate() -> None:
-                await gate()
+                if room is not None:
+                    await room.wait_for_room()
+                if gate is not None:
+                    await gate()
 
             cancel_task = asyncio.create_task(cancel.wait(), name="turn.gate_cancel_waiter")
             try:

@@ -59,7 +59,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.turn_usage import list_turn_usage
-from daimon.core.turn import selfhosted_records, steering
+from daimon.core.turn import hosted_io, selfhosted_records, steering
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import render_termination_notice, selfhosted_copy
 from daimon.core.turn.state import extract_final_response
@@ -68,10 +68,13 @@ from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_harness import relay, workspace_archive
 from mux.contracts.config import BackendConfig
+from mux.contracts.errors import ProviderError
 from mux.contracts.events import Event
 from mux.contracts.ids import ModelRef, SkillRef
 from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
+from mux.drivers.selfhosted.transport import DirectTransport
 from mux.testing.fake_model_server import Usage, fail, say
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from .selfhosted_e2e import (
@@ -83,6 +86,7 @@ from .selfhosted_e2e import (
     PERSON,
     PLATFORM,
     PROMPT,
+    asking,
     cost,
     replying,
     selfhosted_e2e,
@@ -547,6 +551,46 @@ async def test_a_replaced_conversation_keeps_its_working_files(
     else:
         assert [path.read_text() for path in e2e.home.rglob("work/notes.txt")] == ["plan"] * 2
         assert TOO_LARGE_TO_CARRY not in framed
+
+
+async def test_an_approval_decided_after_its_container_made_room_continues_the_reply(
+    e2e: E2E, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pool removes an idle conversation's container for another one and keeps its files."""
+    monkeypatch.setenv("HARNESS_CHECKPOINT_DIR", str(tmp_path / "checkpoints"))
+    await e2e.start_harness()
+    call = {"call_id": "c1", "name": "write", "arguments": {"path": "a.txt", "content": "x"}}
+    e2e.pi.script([PROMPT, ASK, asking(call), {"tool": call}, *replying("Done")[2:]])
+    e2e.gateway.script([say("Writing"), say("Done")])
+
+    full = 0
+    send = DirectTransport.request
+
+    async def request(transport: DirectTransport, *args: Any, **kwargs: Any) -> JsonValue:
+        nonlocal full
+        if full:  # the replies that took its place are not done yet
+            full -= 1
+            code = "pool_full"
+            raise ProviderError(
+                "rate_limited", retryable=True, native_code="503", native_error_code=code
+            )
+        return await send(transport, *args, **kwargs)
+
+    monkeypatch.setattr(DirectTransport, "request", request)
+    monkeypatch.setattr(hosted_io, "_ROOM_POLL_S", 0.01)
+
+    async def make_room_then_approve(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        nonlocal full
+        await e2e.start_harness()
+        e2e.pi.script(replying("Done"))
+        full = 3
+        return "approved"
+
+    reply = await e2e.reply("Write a file", confirm=make_room_then_approve)
+
+    assert reply.outcome.state.error is None and not reply.lifecycle.terminal_failures
+    assert [path.read_text() for path in e2e.home.rglob("work/a.txt")] == ["x"]
+    assert "Done" in reply.text
 
 
 async def test_an_approval_decided_after_the_files_are_gone_says_so_and_the_next_message_runs(

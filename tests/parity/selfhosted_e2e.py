@@ -134,6 +134,15 @@ def answer(text: str) -> list[Step]:
     ]
 
 
+def asking(call: Entry) -> Step:
+    """pi's session as it stands when `call` asks: the prompt and the call."""
+    header: JsonValue = {"type": "session", "version": 3, "id": "s1", "cwd": "/work"}
+    asked: Entry = {"role": "user", "content": [{"type": "text", "text": "{prompt}"}]}
+    part = {"type": "toolCall", **call, "id": call["call_id"]}
+    entries = append_message([header], asked)
+    return {"write_session": append_message(entries, {"role": "assistant", "content": [part]})}
+
+
 def replying(text: str, *, stream: bool = False) -> list[Step]:
     """pi's whole run for a plain reply: the prompt, one gateway request, the answer."""
     ask = {"request": {"body": {**ASK["request"]["body"], "stream": True}}} if stream else ASK

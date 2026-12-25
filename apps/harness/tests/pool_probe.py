@@ -34,6 +34,7 @@ from uuid import uuid4
 import httpx
 import uvicorn
 from mux.drivers.selfhosted.transport import sandbox_id
+from mux.drivers.selfhosted.wire import ActionRequest
 from mux.testing.fake_model_server import FakeModelServer, call_tool, say
 from mux.testing.harness_conformance import (
     CASES,
@@ -796,15 +797,17 @@ async def cut_upload(fake: FakeModelServer) -> None:
 
 async def eviction(fake: FakeModelServer) -> None:
     """With room for one container, an idle one makes way for a new conversation; a busy one
-    does not, and the new conversation is refused until it ends."""
+    does not, and the new conversation is refused until it ends. A reply waiting on an approval
+    makes way too, and continues once decided."""
     await compose("stop", "-t", "60", "harness")
     await start_manager(settings={"HARNESS_POOL_MAX_RUNNING": "1"})
-    sessions = [f"pool-{uuid4().hex[:10]}" for _ in range(3)]
+    sessions = [f"pool-{uuid4().hex[:10]}" for _ in range(4)]
     keys = [sandbox_id(session) for session in sessions]
     async with (
         conversation(fake, "evict-idle", sessions[0]) as idle,
         conversation(fake, "evict-busy", sessions[1]) as busy,
         conversation(fake, "evict-wait", sessions[2]) as waiting,
+        conversation(fake, "evict-asking", sessions[3]) as asking,
     ):
         idle.script(say("idle"))
         need((await idle.run_turn()).outcome == "completed", "the first conversation's turn failed")
@@ -824,6 +827,24 @@ async def eviction(fake: FakeModelServer) -> None:
         waiting.script(say("waited"))
         need((await waiting.run_turn()).outcome == "completed", "the waiting turn failed")
         need(not await containers(keys[1]), "the container idle after its turn was not evicted")
+
+        call = {"path": "asked.txt", "content": "x"}
+        asking.script(call_tool(asking.tool("write"), call, call_id="ask"), say("written"))
+        asked = asking.turn_request(tool_policy={"write": "ask"})
+        await asking.start(asked)
+        events = await asking.client.wait_event(sessions[3], asked.turn_id, "requires_action")
+        waiting.script(say("again"))
+        need((await waiting.run_turn()).outcome == "completed", "the turn beside a question failed")
+        need(not await containers(keys[3]), "the container waiting on a question was not evicted")
+        [action] = [event for event in events if event.type == "requires_action"]
+        allow = ActionRequest(action_id=str(action.data["action_id"]), decision="allow")
+        decided = await asking.client.act(asked.turn_id, allow)
+        need(decided.status_code == 200, f"the late decision answered {decided.status_code}")
+        events = await asking.client.wait_ended(sessions[3], asked.turn_id)
+        need(events[-1].data["outcome"] == "completed", f"the asking turn ended {events[-1].data}")
+        need(
+            asking.tool_result(events, "ask").data["is_error"] is False, "the approved call failed"
+        )
     await compose("stop", "-t", "60", "harness")
     await start_manager(IDLE_S)
 
