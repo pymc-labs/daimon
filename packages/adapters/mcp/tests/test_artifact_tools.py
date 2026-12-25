@@ -45,14 +45,8 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
-from daimon.core.stores import (
-    watches,
-    web_identities,
-    web_people,
-    web_roles,
-    workflow_runs,
-    workflows,
-)
+from daimon.core.stores import watches, web_identities, web_people, workflow_runs, workflows
+from daimon.core.stores import web_roles as roles_store
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.domain import (
     AccountRow,
@@ -395,7 +389,7 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
         ):
             shut = await decide(slug=slug, agent=named, asker="mate", **change)
             assert shut.needs_card and (shut.title, shut.audience) == (slug, audience)
-        await web_roles.set_workspace_role(
+        await roles_store.set_workspace_role(
             db,
             tenant_id=world.tenant.id,
             account_id=mate.id,
