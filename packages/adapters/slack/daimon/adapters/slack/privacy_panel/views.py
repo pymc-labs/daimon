@@ -327,20 +327,8 @@ def build_post_delete_view(
         rows.append(
             f"• ✓ {result.sessions.deleted} conversation transcript(s) deleted from Anthropic"
         )
-    if result.sessions.upstream_error:
-        rows.append("• We could not confirm deletion of all chat transcripts from Anthropic.")
-        rows.append(
-            f"• Ask the person who runs {escape_mrkdwn(display_name)} "
-            "to check and help remove them."
-        )
-    elif result.sessions.failed > 0:
-        count = result.sessions.failed
-        noun = "chat transcript" if count == 1 else "chat transcripts"
-        rows.append(f"• We could not delete {count} {noun} from Anthropic.")
-        rows.append(f"• You do not need to retry while {escape_mrkdwn(display_name)} keeps trying.")
-    memory_warning = result.personal_memory_warning(escape_mrkdwn(display_name))
-    if memory_warning is not None:
-        rows.append(f"• {memory_warning}")
+    warnings = result.cleanup_warnings(escape_mrkdwn(display_name))
+    rows += [f"• {warning}" for warning in warnings]
     if result.receiver_cleanup_queued:
         rows.append(f"• {RECEIVER_DELETE_RECEIPT}")
     # Carve-out disclosures — always shown.
@@ -352,11 +340,7 @@ def build_post_delete_view(
         " — revoke it at github.com/settings/applications.",
     ]
     incomplete = result.sessions.failed > 0 or result.sessions.upstream_error
-    title = (
-        "⚠ Deletion incomplete"
-        if incomplete or memory_warning is not None
-        else "✅ Account deleted"
-    )
+    title = "⚠ Deletion incomplete" if warnings else "✅ Account deleted"
     if incomplete:
         introduction = (
             f"*{title}*\n"

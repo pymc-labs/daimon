@@ -43,6 +43,7 @@ class Vaults:
             ("POST", "/v1/vaults", self._create),
             ("GET", one, lambda r, m: httpx.Response(200, json=self.vaults[m[1]])),
             ("POST", one + "/archive", self._archive),
+            ("DELETE", one, self._delete_vault),
             ("GET", creds, self._credentials),
             ("POST", creds, self._add),
             ("POST", creds + "/([^/]+)", self._update),
@@ -74,10 +75,23 @@ class Vaults:
         self.vaults[match[1]]["archived_at"] = datetime.now(UTC).isoformat()
         return httpx.Response(200, json=self.vaults[match[1]])
 
+    def _delete_vault(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if self.vaults.pop(match[1], None) is None:
+            return self._missing()
+        for credential in [k for k, c in self.credentials.items() if c["vault_id"] == match[1]]:
+            del self.credentials[credential]
+        # documented: the SDK's `BetaManagedAgentsDeletedVault`
+        return httpx.Response(200, json={"id": match[1], "type": "vault_deleted"})
+
+    @staticmethod
+    def _missing() -> httpx.Response:
+        # synthetic: a vault deleted since it was listed
+        error = {"type": "not_found_error", "message": "Vault not found."}
+        return httpx.Response(404, json={"type": "error", "error": error})
+
     def _credentials(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        if match[1] not in self.vaults:  # synthetic: a vault deleted since it was listed
-            error = {"type": "not_found_error", "message": "Vault not found."}
-            return httpx.Response(404, json={"type": "error", "error": error})
+        if match[1] not in self.vaults:
+            return self._missing()
         rows = [c for c in self.credentials.values() if c["vault_id"] == match[1]]
         return list_response([self._public(c) for c in rows])
 

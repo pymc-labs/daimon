@@ -89,6 +89,9 @@ log = structlog.get_logger(__name__)
 # lock keys distinct from any other advisory-lock user in the same database.
 LOCK_NAMESPACE = "mcp_vault"
 
+#: An account's own vaults: `daimon-mcp:<account>[:<agent>[:<suffix>]]`.
+ACCOUNT_VAULT_PREFIX = "daimon-mcp:"
+
 # A shared thread's vault: `daimon-shared:<shared_owner>:<agent_uuid>`. Its own
 # prefix keeps it out of everything that walks `daimon-mcp:` vaults (the orphan
 # janitor, the credential sweep, `ensure_agent_mcp_vault`), none of which knows

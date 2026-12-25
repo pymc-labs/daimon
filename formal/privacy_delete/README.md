@@ -21,4 +21,6 @@ Run through `formal/check.sh`; CI pins these counts in `formal/expected.tsv`. Th
 | `Acknowledge` | `purge.py:644-648` removes a confirmed deleted ID in its own transaction. |
 | `Finish` | `purge.py:669-674` clears the work row only after all tenant scans succeed with no failed or pending IDs. |
 
+Deleting the account's vaults is not modelled. The row also holds a "vaults owed" mark in the same JSON map, set in the local transaction and cleared once no vault is left, and `Finish` waits for it as it does for a pending session ID. `packages/core/tests/test_purge_vaults.py` covers that part.
+
 The old commit counterexample is replayed by `test_privacy_delete_can_retry_upstream_after_transient_failure`. Crash and partial-failure cases are replayed by `test_privacy_delete_crash_before_upstream_is_recovered_by_sweep`, `test_privacy_delete_recovers_after_upstream_success_crash`, and `test_privacy_delete_failed_session_stays_queued`. Those tests use an HTTP transport fake; they do not establish that MA always enumerates every relevant session. The model assumes a successful API enumeration is complete, 404 means gone, and a live scheduler eventually runs another tick. Those upstream and scheduling assumptions have not been checked against staging traces.

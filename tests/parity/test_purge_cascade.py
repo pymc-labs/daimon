@@ -58,6 +58,7 @@ def _build_populated_router(*, tenant_id: Any, account_id: Any) -> MARouter:
 
     router = MARouter()
     router.add("GET", r"/v1/agents", lambda req, _m: list_response([agent_dict]))
+    router.add("GET", r"/v1/vaults", lambda req, _m: list_response([]))
     router.add("GET", r"/v1/sessions", lambda req, _m: list_response(session_dicts))
     router.add(
         "DELETE",
@@ -106,6 +107,7 @@ async def test_purge_account_full_cascade(
         "empty-MARouter blind spot (Pitfall 2) could never make"
     )
     assert result.sessions.failed == 0, f"{driver.param_id}: no upstream failures expected"
+    assert not result.sessions.vaults_left, f"{driver.param_id}: no vault may be left"
 
     async with db_session_factory() as s:
         assert await get_account(s, account.id) is None, (
