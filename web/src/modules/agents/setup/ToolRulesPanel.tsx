@@ -4,7 +4,6 @@ import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Mono } from "@/components/common"
 import { Pill } from "../bits"
-import { DAIMON } from "../lib"
 import { Section, type Props } from "../inspector/parts"
 import type { AgentToolRule } from "../types"
 import { useAgentToolRules, useGoogleBinding, useSetAgentToolRule } from "./api"
@@ -12,6 +11,7 @@ import { useAgentToolRules, useGoogleBinding, useSetAgentToolRule } from "./api"
 type Rule = NonNullable<AgentToolRule["rule"]>
 const RULES: Record<Rule, string> = { allow: "Allow", ask: "Ask", deny: "Deny" }
 const SCOPES: Record<AgentToolRule["scope"], string> = { chat: "Chat", chat_and_routines: "Chat and routines" }
+const DAIMON = "daimon-mcp"
 
 function Pick<T extends string>({ value, options, label, onChange, disabled, className }: {
   value: T | ""; options: [T, string][]; label: string; onChange: (v: T) => void; disabled?: boolean; className?: string

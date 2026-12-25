@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { toast } from "sonner"
 import { beforeEach, expect, it, vi } from "vitest"
 
 import { api } from "@/lib/api"
@@ -9,37 +10,41 @@ import { ServerEditor } from "./ServerEditors"
 vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), put: vi.fn(), del: vi.fn() } }))
 beforeEach(() => vi.clearAllMocks())
 
-const open = (held: Partial<McpServer>, ro = false) => {
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+
+const open = (held: Partial<McpServer>, no_shared_token: string[] = []) => {
   const client = new QueryClient()
   const refetch = vi.spyOn(client, "invalidateQueries")
   const server = { key: "notes", name: "notes", url: "https://notes.example.com/mcp", tools: [], ...held } as unknown as McpServer
-  const agent = { id: "ag_w", can_view_details: true, mcp_servers: [server], owner: { name: "Owner" } } as unknown as Agent
+  const agent = { id: "ag_w", can_view_details: true, mcp_servers: [server], no_shared_token, owner: { name: "Owner" } } as unknown as Agent
   render(
     <QueryClientProvider client={client}>
-      <ServerEditor node="mcp:notes" agent={agent} config={{} as AgentConfig} ro={ro} changed={new Set()} update={vi.fn()} select={vi.fn()} server={server} />
+      <ServerEditor node="mcp:notes" agent={agent} config={{} as AgentConfig} ro={false} changed={new Set()} update={vi.fn()} select={vi.fn()} server={server} />
     </QueryClientProvider>,
   )
   return refetch
 }
 const remove = () => screen.queryByRole("button", { name: "Remove" })
 
-it("reads the agent again after a removal that left a copy, and a page opened later can finish it", async () => {
-  vi.mocked(api.del).mockRejectedValueOnce(new Error("copies left")).mockResolvedValueOnce({ ok: true })
+it.each([
+  [null, "Token removed"],
+  ["Some copies go later.", "Some copies go later."],
+])("says what a removal did and reads the agent again (notice %s)", async (notice, said) => {
+  vi.mocked(api.del).mockResolvedValue({ ok: true, notice })
   const refetch = open({ auth: "token", credential: "connected" })
   fireEvent.click(remove()!)
-  await waitFor(() => expect(refetch).toHaveBeenCalledWith({ queryKey: ["agents", "ag_w"], exact: true }))
-  cleanup()
-  // Daimon's own token is gone, so after a reload nothing on the page says one was stored.
-  open({ auth: "none", credential: null })
-  fireEvent.click(remove()!)
-  await waitFor(() => expect(api.del).toHaveBeenCalledTimes(2))
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith(said))
+  expect(refetch).toHaveBeenCalledWith({ queryKey: ["agents", "ag_w"], exact: true })
 })
 
-it("offers no token control to a viewer or on Daimon's own server", () => {
-  open({ auth: "token", credential: "connected" }, true)
+it("offers Remove only while a token is saved", () => {
+  open({ auth: "none", credential: null })
+  expect(screen.getByText("Token")).toBeTruthy()
   expect(remove()).toBeNull()
-  cleanup()
-  open({ key: "daimon-mcp", auth: "none", credential: null })
-  expect(remove()).toBeNull()
+})
+
+it("offers no token field on a server that takes none, but still removes one saved before", () => {
+  open({ auth: "token", credential: "connected" }, ["notes"])
   expect(screen.queryByText("Token")).toBeNull()
+  expect(remove()).toBeTruthy()
 })

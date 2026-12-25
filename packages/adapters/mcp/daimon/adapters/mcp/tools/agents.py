@@ -168,6 +168,9 @@ class AgentInfo(BaseModel):
     """Set only by ``fork_agent``: the source's own skills, uploaded again under the
     copy's name. The copy has them even when ``skills`` does not list them yet; do
     not add them again."""
+    saved_token: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    """Set only by ``detach_mcp_server``, when some copies of the server's saved token
+    could not be deleted yet: tell the person. Nobody has to do anything."""
     web_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
     """Set by ``get_agent``, ``create_agent``, ``update_agent`` and ``fork_agent`` when the
     workspace has a web app and the caller may open the page: the agent's page there.

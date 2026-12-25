@@ -1613,10 +1613,14 @@ async def add_external_mcp_credential(
     mcp_server_url: str,
     token: str,
     session_factory: async_sessionmaker[AsyncSession],
+    metadata: Mapping[str, str] | None = None,
     scope: Scope | None = None,
 ) -> None:
     """Create or replace a `static_bearer` credential in the caller's
     per-agent vault for an external (user-supplied) MCP server.
+
+    ``metadata`` carries the stamp of the agent's stored token this one was saved as
+    (`agent_mcp_credentials.METADATA_VERSION_KEY`), so that it is known for a copy of it.
 
     Looks up the vault by ``display_name == f"daimon-mcp:{account_id}:{agent_id}"``.
     Bootstraps the per-agent vault (creates it + mints the daimon-mcp JWT) when
@@ -1680,7 +1684,8 @@ async def add_external_mcp_credential(
                     "type": "static_bearer",
                     "mcp_server_url": mcp_server_url,
                     "token": token,
-                }
+                },
+                "metadata": dict(metadata or {}),
             },
             scope=scope,
         )

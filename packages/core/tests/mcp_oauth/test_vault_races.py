@@ -296,6 +296,7 @@ async def test_a_grant_mirror_writes_the_slot_by_what_holds_it(
         vault.client(),
         vault_id=_VAULT,
         grants=(grant,),
+        shared_urls=(),
         fernet=fernet,
         scope=Scope.legacy_host_authorized(call_site="test"),
     )
@@ -327,6 +328,7 @@ async def test_a_grant_mirror_deletes_a_copy_whose_grant_is_gone() -> None:
         vault.client(),
         vault_id=_VAULT,
         grants=(),
+        shared_urls=(),
         fernet=make_fernet(),
         scope=Scope.legacy_host_authorized(call_site="test"),
     )

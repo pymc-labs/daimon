@@ -14,7 +14,8 @@ every agent-wide token write also holds:
    be, unless replacement was authorized;
 3. publish the agent-wide token, refusing if one for the URL exists (unless
    replacement was authorized); it becomes visible only at commit;
-4. after commit, write the submitter's own vault copy.
+4. after commit, write the submitter's own vault copy, stamped as a copy of
+   that token, so that removing the token removes it too.
 
 A refusal in 1-3 rolls back and publishes nothing. A brand-new server attached
 in 1 stays declared without a token, which only makes its calls fail.
@@ -28,7 +29,11 @@ from typing import Protocol
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
-from daimon.core.agent_mcp_credentials import agent_mcp_write_lock, store_agent_mcp_token
+from daimon.core.agent_mcp_credentials import (
+    METADATA_VERSION_KEY,
+    agent_mcp_write_lock,
+    store_agent_mcp_token,
+)
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.errors import DaimonError
 from daimon.core.mcp_attach import McpServerReplaceRefusedError, attach_mcp_server_to_agent
@@ -107,6 +112,7 @@ async def connect_mcp_server_with_token(
     )
     if agent is None:
         raise McpAgentGoneError("The agent this request was for no longer exists.")
+    version: str | None = None
     try:
         async with agent_mcp_write_lock(
             sessionmaker, tenant_id=tenant_id, agent_id=agent_id
@@ -134,7 +140,7 @@ async def connect_mcp_server_with_token(
             ):
                 raise McpServerReplaceRefusedError(server_name=server_name)
             if fernet is not None:
-                await store_agent_mcp_token(
+                version = await store_agent_mcp_token(
                     session,
                     fernet=fernet,
                     tenant_id=tenant_id,
@@ -158,6 +164,7 @@ async def connect_mcp_server_with_token(
             token=token,
             now=now,
             session_factory=sessionmaker,
+            metadata=None if version is None else {METADATA_VERSION_KEY: version},
             scope=resource_scope(tenant_id=str(tenant_id), account_id=str(account_id)),
         )
     except Exception as err:

@@ -34,7 +34,7 @@ from daimon.core.agent_changes import AgentChangeDeps, Change, Draft
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_mcp_credentials import (
-    SharedTokenCopiesLeftError,
+    SHARED_TOKEN_COPIES_LEFT,
     remove_agent_mcp_token,
     save_agent_mcp_credential,
     shared_token_refusal,
@@ -82,12 +82,6 @@ class Catalog(BaseModel):
     tools: list[ToolLabel]
 
 
-COPIES_LEFT = (
-    "Daimon no longer uses this token, but copies of it at Anthropic could not all be deleted, "
-    "so Claude agents may still use it. Choose Remove again to finish."
-)
-
-
 class Template(BaseModel):
     id: str
     name: str
@@ -110,6 +104,7 @@ class AgentDetail(AgentView):
     """An agent with the connection nodes it has, or can add."""
 
     nodes: list[AgentNode]
+    no_shared_token: list[str]  # servers nobody may save a token for (`shared_token_refusal`)
 
 
 class CreateBody(BaseModel):
@@ -143,6 +138,11 @@ class SkillFilesBody(BaseModel):
 
 class TokenBody(BaseModel):
     token: str = Field(min_length=1, max_length=4096)
+
+
+class TokenRemoved(BaseModel):
+    ok: bool = True
+    notice: str | None = None  # what to tell the person when copies wait for a later turn
 
 
 _BLANK = Template(
@@ -213,8 +213,9 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
 
     async def view_of(caller: WebCaller, ma_agent_id: str) -> AgentDetail:
         tenant_id = caller.person.tenant_id
+        d = deps()
         view = await agent_view.load_agent_view(
-            deps().view,
+            d.view,
             tenant_id=tenant_id,
             ma_agent_id=ma_agent_id,
             viewer=viewer_of(caller),
@@ -235,7 +236,17 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             if view.can_view_details
             else []
         )
-        return AgentDetail(**dict(view), nodes=found)
+        no_token = [
+            server.key
+            for server in view.mcp_servers
+            if shared_token_refusal(
+                server_name=server.key,
+                url=server.url,
+                public_url=d.edit.public_url,
+                door_names=d.edit.door_names,
+            )
+        ]
+        return AgentDetail(**dict(view), nodes=found, no_shared_token=no_token)
 
     @router.get("")
     async def list_agents(caller: Viewer) -> list[AgentSummary]:  # pyright: ignore[reportUnusedFunction]
@@ -549,26 +560,21 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
     @router.delete("/{agent_id}/mcp/{key}/token")
     async def remove_token(  # pyright: ignore[reportUnusedFunction]
         caller: Editor, agent_id: str, key: str
-    ) -> dict[str, bool]:
+    ) -> TokenRemoved:
         try:
             owner_id, url = await server_url(caller, agent_id, key)
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
         edit = deps().edit
-        try:
-            await remove_agent_mcp_token(
-                edit.client,
-                sessionmaker=runtime.sessionmaker,
-                tenant_id=caller.person.tenant_id,
-                agent_id=owner_id,
-                server_name=key,
-                mcp_server_url=url,
-                public_url=edit.public_url,
-                door_names=edit.door_names,
-            )
-        except SharedTokenCopiesLeftError as exc:
-            raise HTTPException(status_code=502, detail=COPIES_LEFT) from exc
-        return {"ok": True}
+        copies_left = await remove_agent_mcp_token(
+            edit.client,
+            sessionmaker=runtime.sessionmaker,
+            tenant_id=caller.person.tenant_id,
+            agent_id=owner_id,
+            mcp_server_url=url,
+            public_url=edit.public_url,
+        )
+        return TokenRemoved(notice=SHARED_TOKEN_COPIES_LEFT if copies_left else None)
 
     @router.get("/{agent_id}/versions")
     async def versions(caller: Viewer, agent_id: str) -> list[AgentVersionDoc]:  # pyright: ignore[reportUnusedFunction]

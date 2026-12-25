@@ -85,6 +85,8 @@ export type Agent = AgentConfig & {
   /** Prompt, credentials and reach detail: owners, co-owners and admins. */
   can_view_details: boolean
   nodes: AgentNode[]
+  /** Keys of the servers nobody may save a shared token for. */
+  no_shared_token: string[]
 }
 
 export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "version" | "owner" | "updated_at" | "updated_by" | "last_used_at" | "spend_usd" | "spend_estimated" | "can_edit" | "co_owners"> & {

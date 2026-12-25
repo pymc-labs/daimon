@@ -40,7 +40,7 @@ from daimon.adapters.mcp.tools.setup_target import (
     resolve_setup_agent,
 )
 from daimon.adapters.mcp.tools.skill_uploads import require_skill_change
-from daimon.core.agent_mcp_credentials import SharedTokenCopiesLeftError, remove_agent_mcp_token
+from daimon.core.agent_mcp_credentials import SHARED_TOKEN_COPIES_LEFT, remove_agent_mcp_token
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.skills import resolve_custom_skill_titles
@@ -167,29 +167,22 @@ async def _detach_mcp_server_impl(
         )
     except anthropic.ConflictError as exc:
         raise ToolError("the agent was modified concurrently — please retry the operation") from exc
-    # The shared token the form stored for this URL is mirrored into every
-    # caller's vault at session create; without these deletes a re-attach at
-    # the same URL would silently reuse the token that was just rejected.
+    # The shared token stored for this URL goes too, or a re-attach at the same
+    # URL would silently reuse the token that was just rejected.
     agent_id: uuid.UUID = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     public_url = runtime.settings.mcp.public_url
-    try:
-        await remove_agent_mcp_token(
-            runtime.client,
-            sessionmaker=runtime.session_factory,
-            tenant_id=auth.tenant_id,
-            agent_id=agent_id,
-            server_name=target_server.name,
-            mcp_server_url=target_server.url,
-            public_url=None if public_url is None else str(public_url),
-            door_names=runtime.settings.mcp_identity.door_names,
-        )
-    except SharedTokenCopiesLeftError as err:
-        raise ToolError(
-            f"'{server_name}' is disconnected from '{agent_name}' and its saved token is deleted, "
-            "but some saved copies of that token could not be removed. "
-            "Tell them an operator needs to remove those copies. Do not retry."
-        ) from err
-    return await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
+    copies_left = await remove_agent_mcp_token(
+        runtime.client,
+        sessionmaker=runtime.session_factory,
+        tenant_id=auth.tenant_id,
+        agent_id=agent_id,
+        mcp_server_url=target_server.url,
+        public_url=None if public_url is None else str(public_url),
+    )
+    info = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
+    if copies_left:
+        return info.model_copy(update={"saved_token": SHARED_TOKEN_COPIES_LEFT})
+    return info
 
 
 async def _remove_skill_impl(

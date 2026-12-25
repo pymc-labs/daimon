@@ -100,8 +100,7 @@ export function useServerToken(agentId: string, key: string) {
   const path = `/api/agents/${agentId}/mcp/${encodeURIComponent(key)}/token`
   return {
     save: useMutation({ mutationFn: (token: string) => api.put(path, { token }), onSuccess: done, onError: fail }),
-    // A removal that failed can have removed Daimon's own token already, so the agent is read again.
-    remove: useMutation({ mutationFn: () => api.del(path), onSuccess: () => toast.success("Token removed"), onError: fail, onSettled: done }),
+    remove: useMutation({ mutationFn: () => api.del<{ notice: string | null }>(path), onSuccess: (r) => { toast.success(r.notice ?? "Token removed"); done() }, onError: fail }),
   }
 }
 

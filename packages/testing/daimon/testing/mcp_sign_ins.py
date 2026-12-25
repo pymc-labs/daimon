@@ -45,15 +45,15 @@ class SignInVaults(Vaults):
         *,
         kind: str = "mcp_oauth",
         suffix: str = "",
+        metadata: dict[str, str] | None = None,
     ) -> str:
         """Keep a credential in the person's vault for the agent; its id."""
         name = f"daimon-mcp:{account_id}:{agent_id}{suffix}"
         vault = next((v for v in self.vaults.values() if v["display_name"] == name), None)
         if vault is None:
             vault = self.add_vault({"display_name": name})
-        return self.add_credential(vault["id"], {"auth": {"type": kind, "mcp_server_url": url}})[
-            "id"
-        ]
+        fields = {"auth": {"type": kind, "mcp_server_url": url}, "metadata": metadata or {}}
+        return self.add_credential(vault["id"], fields)["id"]
 
     def _serve(
         self,
