@@ -25,7 +25,8 @@ Choice = Literal["everyone", "me", "cancel"]
 Space), for the presser alone, or nothing."""
 
 _NAME_CHARS: Final = 64
-_APPROVES: Final = "Sharing it approves its tools: reads with full access, changes that ask first."
+_WAITS: Final = "Its tools wait for your approval."
+_WAITS_IF: Final = "Sharing it leaves its tools for you to approve."
 
 
 class CardAction(NamedTuple):
@@ -46,7 +47,8 @@ class Shown(BaseModel):
 
     `admin` is whether its person is an admin, for whom a share stands at once and approves
     tools: `approves` names them in lines, `named` holds the wordings those are. Both are empty
-    until the server lists them. `choice` is what they pressed, kept while they enter a key or
+    where the server lists no tool before a key or a sign-in: its tools then wait for their
+    approval. `choice` is what they pressed, kept while they enter a key or
     sign in. `pressed` and `pressed_at` are a press that is being answered (`connect.hold`)."""
 
     model_config = ConfigDict(frozen=True)
@@ -112,7 +114,7 @@ def requested(
     if not card.connects:
         facts = (*address, "Everyone who uses it through Daimon uses this key.")
         return f"🔑 The shared key for {name}", facts, buttons
-    approves = (card.approves or (_APPROVES,)) if card.admin and card.choice != "me" else ()
+    approves = (card.approves or (_WAITS_IF,)) if card.admin and card.choice != "me" else ()
     return f"🔌 Connect {name}?", (*address, *readers, *approves), buttons
 
 
@@ -132,7 +134,7 @@ def applied(
         asked = "An admin was asked to share it."
         return f"✅ {name} is connected.", asked, _where(card, agent)
     who = f"People in {plain(card.space)}" if card.space_id else "Everyone here"
-    return f"✅ {name} is connected.", f"{who} can use it.", *card.approves
+    return f"✅ {name} is connected.", f"{who} can use it.", *(card.approves or (_WAITS,))
 
 
 __all__ = [

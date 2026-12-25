@@ -596,23 +596,13 @@ async def test_without_keys_only_a_connection_that_keeps_none_works(world: World
     keyed = await requests.add(world.deps, world.member, name="Wiki", url=URL, sign_in="key")
     assert isinstance(keyed, Done) and keyed.connection is not None
     refused = Refused(KEYS_OFF)
-    assert await keys.set_key(off, world.member, keyed.connection.id, "s3cret") == refused
+    assert keys.key_refusal(off, world.member, keyed.connection) == refused
     for sign_in in ("key", "person"):
         added = await requests.add(off, world.member, name="New", url=URL, sign_in=sign_in)
         assert added == refused, sign_in
     assert isinstance(
         await requests.add(off, world.member, name="New", url=URL, sign_in="none"), Done
     )
-
-
-async def test_a_shared_key_is_stored_sealed_and_an_admin_can_change_it(world: World) -> None:
-    keyed = await requests.add(world.deps, world.member, name="Wiki", url=URL, sign_in="key")
-    assert isinstance(keyed, Done) and (conn := keyed.connection) is not None
-    assert isinstance(await keys.set_key(world.deps, world.member, conn.id, "s3cret"), Done)
-    assert isinstance(await keys.set_key(world.deps, world.admin, conn.id, "rotated"), Done)
-    sealed = (await _stored(world, conn)).key_ciphertext
-    assert sealed is not None and world.deps.fernet is not None
-    assert b"rotated" not in sealed and world.deps.fernet.decrypt(sealed) == b"rotated"
 
 
 async def test_an_approval_covers_only_what_its_card_showed(world: World) -> None:

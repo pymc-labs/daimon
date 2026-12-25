@@ -47,9 +47,7 @@ from daimon.core.connections.model import (
 )
 from daimon.core.connections.review import Listed
 from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
-from daimon.core.constants import MAX_SECRET_VALUE_BYTES
 from daimon.core.dm_access import private_chat_over
-from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow, start_url
 from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.mcp_tool_call import McpCallError
@@ -72,7 +70,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
 
-ELSEWHERE: Final = "This server is already added to Daimon. Ask an admin to share it with you."
 HAVE_IT: Final = (
     "They have this server already. If what_can_i_use does not list it, call use_my_connections "
     "with its address."
@@ -140,21 +137,21 @@ class _Stop(Exception):
 # What the card says
 
 
-async def _known(deps: CallDeps, actor: Actor, url: str) -> tuple[bool, ConnectionRow | None, bool]:
-    """Whether the address is added already, the connection the asker may use, and whether they
-    manage it."""
+async def _known(deps: CallDeps, actor: Actor, url: str) -> tuple[ConnectionRow | None, bool]:
+    """The connection at this address the asker may use, and whether they manage it. One that
+    somebody else added for themselves is not theirs to find: they connect their own."""
     person, sessions = actor.person, deps.upstream.sessions
     async with sessions() as session:
         rows = await store.list_connections(session, tenant_id=person.tenant_id)
     same = [c for c in rows if c.signed_server is None and same_mcp_url(c.url, url)]
     if not same:
-        return False, None, False
+        return None, False
     if mine := next((c for c in same if manages(actor, c)), None):
-        return True, mine, True
+        return mine, True
     reached = {
         r.connection.id for r in await reachable(sessions, person, now=deps.upstream.clock())
     }
-    return True, next((c for c in same if c.id in reached), None), False
+    return next((c for c in same if c.id in reached), None), False
 
 
 async def propose(
@@ -165,7 +162,7 @@ async def propose(
     wanted = plain(name or "") or look.name_for(url)
     if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
         return refusal
-    added, conn, managed = await _known(deps, actor, url)
+    conn, managed = await _known(deps, actor, url)
     if conn is not None:
         needs = await _needs(deps, actor.person, conn)
         if needs is None:
@@ -173,8 +170,6 @@ async def propose(
         if needs == "sign_in":
             return await sign_in_card(deps, actor, conn, here=here)
         return key_card(conn) if managed else Refused(_NO_KEY)
-    if added:
-        return Refused(ELSEWHERE)
     found = await look.look(deps, url)
     if isinstance(found, Refused):
         return found
@@ -183,8 +178,8 @@ async def propose(
     if found.sign_in == "person" and deps.app_root_url is None:
         return Refused(calls.SIGN_IN_NOT_SET_UP)
     # An admin's share approves tools, so their card says which where the server lists them.
-    seen = actor.admin and found.sign_in == "none"
-    notes = review.tool_notes(found.listed) if seen else []
+    # A server that lists none before a key or a sign-in has none to name: they wait.
+    notes = review.tool_notes(found.listed) if actor.admin and found.sign_in == "none" else []
     return Proposed(
         wanted,
         url,
@@ -199,7 +194,7 @@ async def propose(
             space="" if here.space is None else here.space[1],
             admin=actor.admin,
             approves=_approved((note.name, note.kind == "read") for note in notes),
-            named=tuple(note.digest for note in notes) if seen else None,
+            named=tuple(note.digest for note in notes),
         ),
     )
 
@@ -224,8 +219,8 @@ def _some(names: Sequence[str]) -> str:
 
 
 async def add_alone(deps: CallDeps, actor: Actor, *, url: str, name: str | None) -> Outcome:
-    """Add the server at `url` for the person alone, from their coding tool: no agent asks and
-    there is no card."""
+    """Add the server at `url` for the person alone, from the web app: no agent asks and there
+    is no card. A server that does not answer adds nothing; the server says how people sign in."""
     wanted = plain(name or "") or look.name_for(url)
     if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
         return refusal
@@ -414,7 +409,8 @@ async def _answer(
     conn = await _still(deps, actor, row, shown)
     if (missing := keys_missing(deps.upstream.fernet, shown.sign_in)) is not None:
         raise _Stop(missing)
-    listed = await _heard(deps, row, conn, shown, key)
+    keyed = None if key is None else await _tried(deps, row, conn, key)
+    listed = keyed.listed if keyed is not None else await _heard(deps, row, conn, shown)
     signs_in = shown.sign_in == "person" and (
         conn is None or await _needs(deps, person, conn) == "sign_in"
     )
@@ -436,14 +432,8 @@ async def _answer(
             if isinstance(made, Refused):
                 raise _Stop(made.text)
             conn = made
-        if key is not None:
-            assert deps.upstream.fernet is not None, "refused above"
-            await store.set_key(
-                session,
-                tenant_id=conn.tenant_id,
-                connection_id=conn.id,
-                ciphertext=encrypt_token(deps.upstream.fernet, key.strip()),
-            )
+        if keyed is not None:
+            await keys.keep(session, deps.upstream, conn, keyed)
         if signs_in:
             assert deps.app_root_url is not None, "refused above"
             row = await forms.record_press(
@@ -480,8 +470,7 @@ async def _still(
 ) -> ConnectionRow | None:
     """The connection the card is for, as it is now: None for a new one."""
     if row.connection_id is None:
-        added, _, _ = await _known(deps, actor, row.mcp_server_url or "")
-        if added:
+        if (await _known(deps, actor, row.mcp_server_url or ""))[0] is not None:
             raise _Stop(_ADDED)
         return None
     async with deps.upstream.sessions() as session:
@@ -500,34 +489,29 @@ async def _still(
     return conn
 
 
-async def _heard(
-    deps: CallDeps,
-    row: CredentialRequestRow,
-    conn: ConnectionRow | None,
-    shown: Shown,
-    key: str | None,
-) -> tuple[Listed, ...]:
-    """What the server lists at the press, for the key just entered or a new server that wants
-    none. A server that is down or slow holds nothing up: its tools are read later."""
-    if key is not None:
-        if not key.strip():
-            raise _Stop("The key cannot be empty. Try again.", settle=False)
-        if len(key.strip().encode()) > MAX_SECRET_VALUE_BYTES:
-            raise _Stop(
-                f"That key is too long. The most is {MAX_SECRET_VALUE_BYTES} bytes.", settle=False
-            )
-    elif conn is not None or shown.sign_in != "none":
-        return ()
+async def _tried(
+    deps: CallDeps, row: CredentialRequestRow, conn: ConnectionRow | None, key: str
+) -> keys.Keyed:
+    """The key just entered, tried at the server (`keys.check`). A refused one leaves the card
+    to be pressed again."""
     url = (conn.url if conn is not None else row.mcp_server_url) or ""
+    checked = await keys.check(deps.upstream, plain(row.target), url, key)
+    if isinstance(checked, Refused):
+        raise _Stop(checked.text, settle=False)
+    return checked
+
+
+async def _heard(
+    deps: CallDeps, row: CredentialRequestRow, conn: ConnectionRow | None, shown: Shown
+) -> tuple[Listed, ...]:
+    """What a new server that wants no sign-in lists at the press. A server that is down or slow
+    holds nothing up: its tools are read later."""
+    if conn is not None or shown.sign_in != "none":
+        return ()
     try:
-        return await look.listing(deps.upstream, url, None if key is None else key.strip())
+        return await look.listing(deps.upstream, row.mcp_server_url or "", None)
     except McpCallError as err:
         if err.kind == "refused" and err.status in (401, 403):
-            if key is not None:
-                raise _Stop(
-                    f"{plain(row.target)} did not accept this key. Press the button to try again.",
-                    settle=False,
-                ) from None
             raise _Stop(f"{plain(row.target)} asks for a sign-in now. {_ASK_AGAIN}") from None
         log.info("connections.connect.not_listed", failure=err.kind)
         return ()
@@ -574,22 +558,23 @@ async def _share(
     session: AsyncSession, deps: CallDeps, person: Person, shown: Shown, conn: ConnectionRow
 ) -> Shown:
     """Share the new connection as the press said, and what the card says of it then. An admin's
-    share stands at once and approves the tools the card named, or all of them where the server
-    lists none before a key or a sign-in: the card names them then. A Space that is gone leaves
-    the connection theirs alone."""
+    share stands at once and approves the tools the card named. Any other tool, such as all of
+    them where the server lists none before a key or a sign-in, waits as one request to the
+    admins. A Space that is gone leaves the connection theirs alone."""
     waiting = await requests.waiting_tools(session, conn)
+    named = shown.named or ()
     shared = await requests.share_in(
         session,
         Actor(person, shown.admin),
         conn.id,
         audience="space" if shown.space_id else "everyone",
         space_id=shown.space_id,
-        named=shown.named,
+        named=named,
         now=deps.upstream.clock(),
     )
     if isinstance(shared, Refused):
         return shown.model_copy(update={"choice": "me"})
-    approved = [t for t in waiting if shown.named is None or t.digest in shown.named]
+    approved = [t for t in waiting if t.digest in named]
     lines = _approved([(tool.name, tool.level == "full") for tool in approved])
     return shown.model_copy(update={"approves": lines if shown.admin else ()})
 
@@ -644,7 +629,6 @@ async def signed_in(
 
 
 __all__ = [
-    "ELSEWHERE",
     "FAILED",
     "HAVE_IT",
     "LINK_FOR",
