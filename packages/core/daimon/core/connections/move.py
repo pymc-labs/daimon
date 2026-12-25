@@ -804,8 +804,8 @@ async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Un
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     # The provider is asked under the lock here, as the move does not. Marked first, an agent would
     # lose the server to a crash; changed first, a turn would move it out again before the mark.
-    # An agent gone at the provider rolls it all back: its rows stay as they are, so a connection
-    # still shared by another agent keeps the move's shares, and nobody's sign-in goes to it.
+    # An agent gone at the provider rolls all of it back, so no sign-in goes to it. It has nothing
+    # to put back: its rows are then marked undone in a transaction of their own.
     try:
         async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
             found = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
@@ -825,17 +825,27 @@ async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Un
                 row.name for row in rows if await _hand_back(session, fernet, ours, row, now)
             ]
             await definitions.change(deps, tenant_id, agent_id, put_back)
-            names = [row.name for row in rows]
-            await moves.mark_undone(
-                session, tenant_id=tenant_id, agent_id=agent_id, names=names, now=now
-            )
-            for connection_id in {c for r in rows for c in (r.connection_id, r.own_connection_id)}:
-                if connection_id is not None:
-                    await _take_back(session, tenant_id, connection_id)
+            await _mark_undone(session, tenant_id, agent_id, rows, now)
     except definitions.AgentGone:
+        async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
+            found = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
+            rows = [row for row in found if _in_place(row)]
+            await _mark_undone(session, tenant_id, agent_id, rows, now)
         return None
     back = tuple(row.name for row in rows if row.name not in left)
     return Undone(rows[-1].agent_name, back, tuple(sorted(left)), tuple(new_keys))
+
+
+async def _mark_undone(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_id: str, rows: list[MoveRow], now: datetime
+) -> None:
+    """Mark an agent's rows undone, then end what the move shared where none is left."""
+    await moves.mark_undone(
+        session, tenant_id=tenant_id, agent_id=agent_id, names=[row.name for row in rows], now=now
+    )
+    for connection_id in {c for r in rows for c in (r.connection_id, r.own_connection_id)}:
+        if connection_id is not None:
+            await _take_back(session, tenant_id, connection_id)
 
 
 async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> None:

@@ -435,8 +435,10 @@ async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
 
 
 @pytest.mark.parametrize("gone_id", [AGENT_ID, "agent_2"])
-async def test_undo_leaves_an_agent_that_is_gone_as_it_is(install: Install, gone_id: str) -> None:
-    ana, _ = install.people
+async def test_undo_of_an_agent_that_is_gone_ends_what_the_move_shared(
+    install: Install, gone_id: str
+) -> None:
+    ana, ben = install.people
     agents = (AGENT_ID, "agent_2")
     kept = next(each for each in agents if each != gone_id)
     for agent_id in agents:
@@ -444,6 +446,17 @@ async def test_undo_leaves_an_agent_that_is_gone_as_it_is(install: Install, gone
         await install.own(ana, agent_id)
     await install.sweep()
     [conn, *_] = await install.held()
+    async with install.sessions.begin() as session:
+        await store.add_share(
+            session,
+            tenant_id=install.tenant_id,
+            connection_id=conn.id,
+            audience="person",
+            person_id=ben.account_id,
+            state="approved",
+            requested_by=ben.account_id,
+            decided_by=None,
+        )
     del install.state.agents[gone_id]
 
     [undone] = await move.undo(install.deps, install.tenant_id)
@@ -451,12 +464,19 @@ async def test_undo_leaves_an_agent_that_is_gone_as_it_is(install: Install, gone
 
     async with install.sessions() as session:
         rows = await connection_moves.list_moves(session, tenant_id=install.tenant_id)
-        gone = await connector_tokens.list_holders(
-            session, tenant_id=install.tenant_id, agent_id=install.ours(gone_id), server_url=URL
-        )
-    assert {r.agent_id: r.undone_at is None for r in rows} == {kept: False, gone_id: True}
-    assert not gone, "nobody's sign-in goes to an agent that is gone"
-    assert ("approved", None) in await install.shared(conn), "the move's shares stay for it"
+        holders = {
+            each: await connector_tokens.list_holders(
+                session, tenant_id=install.tenant_id, agent_id=install.ours(each), server_url=URL
+            )
+            for each in agents
+        }
+    assert all(r.undone_at is not None for r in rows), "nothing is left to put back"
+    assert not holders[gone_id], "nobody's sign-in goes to an agent that is gone"
+    assert holders[kept], "the agent that is there has the sign-in"
+    assert await install.shared(conn) == {("approved", ben.account_id)}, (
+        "the move's shares end with the last agent; a share a person asked for stays"
+    )
+    assert await move.undo(install.deps, install.tenant_id) == [], "nothing is left to undo"
 
 
 async def test_own_sign_ins_move_beside_a_shared_key(install: Install, provider: str) -> None:
