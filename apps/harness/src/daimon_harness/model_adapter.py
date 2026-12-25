@@ -35,11 +35,10 @@ from .credentials import (
 from .errors import HarnessError
 from .identity import AsyncIdentity, CapturedIdentity
 from .isolation import validate_credential_sources
-from .outputs import outputs_note
 from .providers import upstream_model
 from .relay import failed_ending, input_estimate, unseen_ending
 from .runtime import TurnContext
-from .tools import HarnessTool, harness_tools
+from .tools import HarnessTool, harness_tools, system_prompt
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
@@ -382,9 +381,7 @@ class AzureModelAdapter:
                         }
                     )
             items = cast(list[TResponseInputItem], history + [{"role": "user", "content": parts}])
-            instructions = "\n\n".join(
-                (context.request.instructions, outputs_note(context.work), await context.skills())
-            )
+            instructions = await system_prompt(context)
             agent = Agent[TurnContext](
                 name="Daimon",
                 instructions=instructions,

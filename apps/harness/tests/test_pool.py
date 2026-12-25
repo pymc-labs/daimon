@@ -721,12 +721,15 @@ async def test_a_container_asks_only_for_what_its_conversations_requests_named(
         assert (reply.status_code, reply.json()) == (403, {"detail": "model_not_requested"})
     assert setup.upstream.seen == [], "nothing refused reached a provider"
     setup.upstream.answer = lambda _: httpx.Response(
-        200, json={**CHAT_REPLY, "id": "gen-body"}, headers={"x-generation-id": "gen-head"}
+        200,
+        json={**CHAT_REPLY, "id": "gen-body"},
+        headers={"x-generation-id": "gen-head", "retry-after": "2"},
     )
     reply = await setup.conversations.post(
         f"/p/{key(1)}/local/{chat}", json={"model": "tiny"}, headers=own
     )
     assert reply.status_code == 200 and reply.headers["x-generation-id"] == "gen-head"
+    assert reply.headers["retry-after"] == "2", "the container waits as the provider asked"
     record = {"total_cost": 0.5}
     setup.upstream.answer = lambda _: httpx.Response(200, json={"data": record})
     other = {"Authorization": f"Bearer {setup.token(key(2), 'pool')}"}

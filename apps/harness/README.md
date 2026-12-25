@@ -4,7 +4,8 @@ A standalone `daimon-harness/0` service. It runs each turn on pi, the OpenAI
 Agents SDK (through `ModelAdapter`, against Azure OpenAI) or an opt-in Codex
 app-server loop, chosen by `HARNESS_LOOP`; the pool manager runs pi. It never
 imports the Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
-model request has one usage observation.
+model request has one usage observation. The pi loop's relay sends a request refused with
+429, 502 or 503 again, twice at most and before the loop sees anything, each a request of its own.
 
 ## Run locally
 
@@ -187,8 +188,9 @@ Its generated request ID is reused by exactly one measured usage or
 `usage_unavailable` error record, including cancellation and restart recovery,
 which only a late usage (below) may follow.
 The driver can hold unmatched starts as unknown usage if the process crashes.
-Successful model responses must include usage; one event is recorded immediately
-per response. Missing usage fails the turn with `usage_missing`. A request the provider
+One usage event is recorded immediately per response. On the pi loop, a whole answer whose
+usage is missing or adds up wrong is recorded with its estimate; on the other loops missing
+usage fails the turn with `usage_missing`. A request the provider
 refused (an error status) or never received is a zero usage, on every loop. A
 timed-out, cut or cancelled request with no measurement emits `usage_unavailable` with its request identifier, its generation
 and an estimate from the bytes sent and received. When its provider has a usage

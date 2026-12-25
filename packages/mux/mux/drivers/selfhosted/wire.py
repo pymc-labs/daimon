@@ -46,6 +46,9 @@ __all__ = [
     "DATA_MODELS",
     "FILE_PARTS_MAX_BYTES",
     "FILE_PART_MAX_BYTES",
+    "MODEL_KEY_REFUSED",
+    "MODEL_NO_CREDIT",
+    "MODEL_RATE_LIMITED",
     "OPEN_EVENT_TYPES",
     "OUTPUT_DIRECTORY",
     "OUTPUT_FILES_MAX",
@@ -132,6 +135,11 @@ CLEANUP_EXHAUSTED = "cleanup_exhausted"
 # Error kind for a turn the harness ended because the conversation's working files are gone
 # (its volume was lost): the turn cannot continue, and the next message starts fresh.
 SANDBOX_LOST = "sandbox_lost"
+# Error kinds for a turn whose model request the provider refused: too many requests just now,
+# no credit left on the account, or a key it does not accept.
+MODEL_RATE_LIMITED = "model_rate_limited"
+MODEL_NO_CREDIT = "model_no_credit"
+MODEL_KEY_REFUSED = "model_key_refused"
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"
