@@ -291,6 +291,7 @@ async def follow_connection_requests(
             sm,
             _tell_run(deps, settings, ask, platform, send),
             partial(run_asks.unclaim, ask_id=ask.id),
+            partial(run_asks.sent, ask_id=ask.id),
             now,
         )
     for request in fresh:
@@ -298,6 +299,7 @@ async def follow_connection_requests(
             sm,
             _send_request(sm, settings, request, platform, send, links, now),
             partial(queue.unclaim, request_id=request.id, claim="carded_at"),
+            partial(queue.sent, request_id=request.id),
             now,
         )
     for request in decided:
@@ -305,6 +307,7 @@ async def follow_connection_requests(
             sm,
             _tell_outcome(sm, settings, request, platform, send),
             partial(queue.unclaim, request_id=request.id, claim="told_at"),
+            partial(queue.sent, request_id=request.id),
             now,
         )
     for share in shares:
@@ -312,6 +315,7 @@ async def follow_connection_requests(
             sm,
             _tell_share(deps, settings, share, platform, send),
             partial(store.unclaim_share, share_id=share.id),
+            partial(store.share_sent, share_id=share.id),
             now,
         )
     return moved + await tell_admins(sm, settings, platform=platform, send=send, now=now)
@@ -330,14 +334,21 @@ class _GiveBack(Protocol):
     def __call__(self, session: AsyncSession, *, retry_at: datetime | None) -> Awaitable[None]: ...
 
 
+class _Sent(Protocol):
+    def __call__(self, session: AsyncSession) -> Awaitable[None]: ...
+
+
 async def _isolated(
     sm: async_sessionmaker[AsyncSession],
     work: Awaitable[int | None],
     give_back: _GiveBack,
+    sent: _Sent,
     now: datetime,
 ) -> int:
     """One item's round. A failure gives its claim back for the next round, and None (it
-    cannot go out yet) for a try after `RETRY_AFTER`; neither stops the others."""
+    cannot go out yet) for a try after `RETRY_AFTER`; neither stops the others. Done, the claim
+    is marked sent: one never marked, as the process ended, is claimed again after
+    `CLAIM_LAPSES`."""
     try:
         done = await work
     except Exception as err:
@@ -346,6 +357,8 @@ async def _isolated(
         retry_at = None
     else:
         if done is not None:
+            async with sm.begin() as session:
+                await sent(session)
             return done
         retry_at = now + RETRY_AFTER
     async with sm.begin() as session:

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
+from daimon.core import stores
 from daimon.core._models import ConnectionRequest, PlatformPrincipal
 from daimon.core.connections import chat_cards, inbox, requests
 from daimon.core.connections.model import Decided, Done, Waiting
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores import connection_moves
+from daimon.core.stores import connection_requests as queue
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.connections import ConnectionToolRow, Level, ToolKind
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -148,6 +150,22 @@ async def test_a_failed_round_is_tried_again(world: World) -> None:
 
     assert await chat.round() == 0 and not chat.sent
     assert await chat.round() == 2, "the request got its claim back"
+
+
+async def test_a_card_claimed_before_the_process_ended_is_sent_after_a_while_and_only_once(
+    world: World,
+) -> None:
+    chat = await _chat(world)
+    await _share_request(world)
+    async with world.deps.sessions.begin() as session:
+        claimed = await queue.claim_uncarded(session, platform="discord", now=NOW)
+    assert len(claimed) == 1, "claimed, and the process ended before it sent"
+
+    assert await chat.round(NOW + stores.CLAIM_LAPSES - timedelta(seconds=1)) == 0, "not yet"
+    assert await chat.round(NOW + stores.CLAIM_LAPSES) == 2
+    assert len(chat.sent) == 2
+    assert await chat.round(NOW + 3 * stores.CLAIM_LAPSES) == 0, "sent, so never again"
+    assert len(chat.sent) == 2
 
 
 async def test_a_decision_tells_the_requester_once(world: World) -> None:
