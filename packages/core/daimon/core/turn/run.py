@@ -1523,7 +1523,7 @@ OMITTED_SUMMARY_NOTICE = (
 )
 #: Read here as the losses of a Space change, for the same reason.
 CROSSED_SPACE_NOTICE = (
-    "This room's data access changed, so this is a clean session. The earlier conversation, "
+    "This room's data access changed, so you start fresh here. The earlier conversation, "
     "tool results, files, hand-off summary and carried context were left behind."
 )
 _LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
