@@ -2133,7 +2133,7 @@ async def test_door_handler_bounds_the_entire_request(
 
 @pytest.mark.parametrize(
     ("read_setup", "expected", "released"),
-    [(None, _tool_error(CALL_FAILED), 0), ("private", _tool_error(CALL_FAILED), 0)],
+    [(None, RESULT, 1), ("private", _tool_error(CALL_FAILED), 0)],
     indirect=["read_setup"],
     ids=["room", "private"],
 )

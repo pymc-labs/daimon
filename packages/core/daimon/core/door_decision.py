@@ -651,7 +651,9 @@ async def decide_read(
                     operation: Operation = operation,
                     saved: BetaManagedAgentsAgent = saved,
                 ) -> float:
-                    deadline = min(by, decision.deadline)
+                    # Nothing from the dispatch is trusted here: the turn, its credential and the
+                    # room's readers are all read again under the lock, so its deadline is over.
+                    deadline = by
                     fresh_live = await discord.read_for_room(
                         tenant_id=execution.tenant_id,
                         guild_id=guild_id,

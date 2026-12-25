@@ -39,7 +39,7 @@ from daimon.core.door_comparison import (
     private_session_matches,
     relay_scope_clear,
 )
-from daimon.core.door_decision import ReadRefused
+from daimon.core.door_decision import ReadRefused, read_readiness
 from daimon.core.door_execution import (
     LEASE_MARGIN,
     ExecutionRefused,
@@ -624,7 +624,9 @@ async def decide_private_read(
     deadline = await confirm(ready_by)
 
     async def confirm_release(by: float) -> float:
-        return await confirm(min(deadline, by))
+        release_by = min(deadline, by)
+        async with read_readiness(release_by):
+            return await confirm(release_by)
 
     attempt = recorded[0] if recorded else None
     signing_at = None
@@ -824,7 +826,7 @@ async def _decide_room_routine_read(
         document = room_read_document(scope)
 
         async def confirm_release(by: float) -> float:
-            release_by = min(by, deadline)
+            release_by = by
             fresh_live = await discord.read_for_room(
                 tenant_id=tenant_id,
                 guild_id=guild_id,

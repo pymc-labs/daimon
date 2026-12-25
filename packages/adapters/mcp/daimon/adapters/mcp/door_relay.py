@@ -59,6 +59,7 @@ from daimon.core.mcp_auth import (
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.stores import door_offers
+from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.file_grants import Conversation, forget_offer, save_offer, settle
 from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
 from daimon_door import FileFacts, FileGrantWrite, JsonValue, Placed, needs_exact_card
@@ -680,7 +681,10 @@ def build_door_handler(
                 if dispatch.confirm_release is not None:
                     try:
                         authority_deadline = await confirm_private_read_release(
-                            dispatch.confirm_release, ready_by=sign_by
+                            dispatch.confirm_release,
+                            # The reply may take longer than the signing window. A room read
+                            # checks its access anew from here; a private one keeps its window.
+                            ready_by=min(request_deadline, monotonic() + FACTS_WAIT_S),
                         )
                     except ReadRefused as refusal:
                         return refuse_read(
