@@ -9,7 +9,7 @@ what they say.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -27,6 +27,7 @@ __all__ = [
     "LEAD_INTAKE_STEP_TOOLS",
     "hidden_for_set",
     "hidden_own_tools",
+    "list_reads_rooms",
     "reads_room_windows",
     "replacement_of",
 ]
@@ -80,6 +81,8 @@ ACTION_STEP_TOOLS: Final[Mapping[str, Literal["read", "write"]]] = MappingProxyT
 #: Tools that read a whole time range of a room at once, for `reads_room_windows` callers
 #: alone on either set. Not in `ROUTINE_RUN_TOOLS`: the older set's chats see those.
 ROOM_WINDOW_TOOLS: Final[frozenset[str]] = frozenset({"read_window"})
+#: A tool list that names one of these already lets its agent read a room.
+_ROOM_READERS: Final = ROOM_WINDOW_TOOLS | {"read_channel", "call_tool"}
 
 _REPLACEMENT: Final[Mapping[str, str]] = MappingProxyType(
     {old: new for new, olds in REPLACED_BY.items() for old in olds}
@@ -102,6 +105,13 @@ def reads_room_windows(
     step, or a routine's run that is not `held` to the room it posts in. A chat and any
     other workflow step may not."""
     return action_step or (in_routine_run and not in_workflow_step and not held)
+
+
+def list_reads_rooms(names: Collection[str]) -> bool:
+    """Whether an agent with only `names` of Daimon's tools can read a room, so that its
+    routine's run is offered `ROOM_WINDOW_TOOLS` beside them. An agent whose list leaves
+    out every reader is given none."""
+    return not _ROOM_READERS.isdisjoint(names)
 
 
 def hidden_own_tools(

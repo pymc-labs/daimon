@@ -209,7 +209,7 @@ _WINDOW_CALLERS: dict[str, tuple[dict[str, object], str | None]] = {
 @pytest.mark.parametrize("caller", _WINDOW_CALLERS)
 @pytest.mark.parametrize(
     "daimon_tools",
-    [_NEW_SET, frozenset({"post"}), None, _NEW_SET | {"read_window"}],
+    [_NEW_SET, frozenset({"post", "read_channel"}), None, _NEW_SET | {"read_window"}],
     ids=["new set", "new set without search", "older set", "a list naming it"],
 )
 async def test_only_a_routine_run_or_an_action_step_lists_finds_or_calls_read_window(
@@ -237,9 +237,12 @@ async def test_only_a_routine_run_or_an_action_step_lists_finds_or_calls_read_wi
     assert mcp.calls == ran, "a refused call never reaches the tool"  # pyright: ignore[reportAttributeAccessIssue]
 
 
-async def test_a_run_whose_agent_has_every_daimon_tool_off_is_listed_no_read_window() -> None:
-    listed, found = await _seen(_agent(frozenset(), **_run()))
-    assert (listed, found) == (set(), set()), "as its session shows it none"
+@pytest.mark.parametrize("daimon_tools", [frozenset[str](), frozenset({"post"})])
+async def test_a_run_whose_agents_list_reads_no_room_is_listed_no_read_window(
+    daimon_tools: frozenset[str],
+) -> None:
+    listed, found = await _seen(_agent(daimon_tools, **_run()))
+    assert (listed, found) == (daimon_tools, set()), "as its session shows it none"
 
 
 async def test_an_actions_page_tools_stay_a_chats() -> None:

@@ -168,12 +168,12 @@ hub.
 
 ### Read a whole period
 
-A Discord run can read everything said in rooms between two times, with
+A Discord run whose agent can read rooms can read all they said between two times, with
 [`read_window`](workflows-advanced.md#read-a-chat-window). Chats, held routines and OpenAI,
-Gemini or self-hosted agents don't have this tool.
+Gemini or self-hosted agents can't. A large answer reaches the agent as a file: ask for a week
+or two.
 
-Where the run posts decides which rooms it reads, as for other reads. A run into its owner's
-private messages reads limited rooms its owner can open, but none sealed by hand.
+A run into its owner's private messages also reads limited rooms its owner can open.
 
 ## Delivery
 

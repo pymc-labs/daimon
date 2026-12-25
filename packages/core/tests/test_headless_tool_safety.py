@@ -344,23 +344,25 @@ def _daimon_names(*configs: dict[str, object]) -> dict[str, object]:
 
 
 _POST: dict[str, object] = {"name": "post", "enabled": True, **_POLICY}
+_READ: dict[str, object] = {"name": "read_channel", "enabled": True, **_POLICY}
 _DAIMON = {"name": "daimon-mcp", "type": "url", "url": _PUBLIC_URL}
 
 
 @pytest.mark.parametrize(
     ("toolset", "fire", "on"),
     [
-        pytest.param(_daimon_names(_POST), {}, True, id="routine run"),
-        pytest.param(_daimon_names(_POST), {"held": True}, False, id="held run"),
-        pytest.param(_daimon_names(_POST), {"marked": False}, False, id="no routine fire"),
-        pytest.param(_daimon_names(_POST), {"platform": "slack"}, False, id="another platform"),
+        pytest.param(_daimon_names(_POST, _READ), {}, True, id="routine run"),
+        pytest.param(_daimon_names(_READ), {"held": True}, False, id="held run"),
+        pytest.param(_daimon_names(_READ), {"marked": False}, False, id="no routine fire"),
+        pytest.param(_daimon_names(_READ), {"platform": "slack"}, False, id="another platform"),
         pytest.param(
-            _daimon_names(_POST, {"name": "read_window", "enabled": False, **_POLICY}),
+            _daimon_names(_READ, {"name": "read_window", "enabled": False, **_POLICY}),
             {},
             False,
             id="switched off by name",
         ),
         pytest.param(_daimon_names(), {}, False, id="every Daimon tool off"),
+        pytest.param(_daimon_names(_POST), {}, False, id="a list that reads no room"),
         pytest.param(_LINEAR_TOOLSET, {}, False, id="agent without Daimon's tools"),
     ],
 )

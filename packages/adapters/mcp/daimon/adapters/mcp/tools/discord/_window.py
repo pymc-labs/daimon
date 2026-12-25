@@ -4,7 +4,7 @@ or not at all, for a routine or a workflow that reads what happened since its la
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Final, Literal
 
 import discord
@@ -148,6 +148,8 @@ async def walk_window(
         and may_read(t)
     ]
     messages: list[WindowMessage] = []
+    # discord.py asks for messages after the whole millisecond, so `since` itself is asked for.
+    after = since - timedelta(milliseconds=1)
     size = 0
     count = 0
     places = [(p, None) for p in parents if str(p.id) not in exclude]
@@ -156,7 +158,7 @@ async def walk_window(
         saw_message = False
         parent_room = parents_by_id[parent] if parent is not None else None
         try:
-            async for m in place.history(limit=None, after=since, before=until, oldest_first=True):
+            async for m in place.history(limit=None, after=after, before=until, oldest_first=True):
                 saw_message = True
                 if m.created_at < since or m.created_at >= until:
                     continue

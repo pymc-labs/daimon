@@ -34,7 +34,9 @@ class _Place(SimpleNamespace):
     """A channel or thread: its messages, and pages that fail when `fail` is set. Each walk
     stops at `limit`, as discord.py's does."""
 
-    async def history(self, *, limit: int | None, **_: object) -> AsyncIterator[SimpleNamespace]:
+    async def history(
+        self, *, limit: int | None, after: datetime, **_: object
+    ) -> AsyncIterator[SimpleNamespace]:
         # synthetic: Discord documents an empty history, not a refusal, without this permission.
         if getattr(self, "history_forbidden", False):
             raise discord.Forbidden(
@@ -45,7 +47,9 @@ class _Place(SimpleNamespace):
             for message in self.messages[:limit]:
                 yield message
             return
-        for at in self.times[:limit]:
+        # As discord.py asks: only messages after the whole millisecond of `after`.
+        later = [at for at in self.times if time_snowflake(at) > time_snowflake(after, high=True)]
+        for at in later[:limit]:
             if self.fail:
                 raise discord.HTTPException(cast(Any, SimpleNamespace(status=500, reason="x")), "x")
             yield _message(self, at)
@@ -94,6 +98,11 @@ async def _walk(
         read_policy=read_policy,
         bot_read_status=bot_read_status or readable,
     )
+
+
+async def test_a_message_at_the_very_start_is_in_the_window() -> None:
+    read = await _walk([_place(1, SINCE - timedelta(milliseconds=1), SINCE)])
+    assert [m.at for m in read.messages] == [SINCE.isoformat()]
 
 
 async def test_a_mixed_window_withholds_only_sealed_thread_notices() -> None:

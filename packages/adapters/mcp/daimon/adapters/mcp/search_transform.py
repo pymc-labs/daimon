@@ -57,7 +57,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
-from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS
+from daimon.core.own_tools import ACTION_STEP_TOOLS, ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -88,9 +88,9 @@ class RunningStep(Protocol):
 def _run_tools(auth: AuthIdentity) -> frozenset[str]:
     """What a run nobody watches is listed by name beside its agent's own tools: a workflow
     step its step tools, a routine's run the tools that read a whole period of a room
-    (`own_tool_set`), unless its agent has every Daimon tool off."""
+    (`own_tool_set`), unless its agent's list reads no room."""
     names = WORKFLOW_STEP_TOOLS if auth.workflow_run_id is not None else frozenset[str]()
-    if auth.daimon_tools == frozenset():
+    if auth.daimon_tools is not None and not list_reads_rooms(auth.daimon_tools):
         return names
     return names | {name for name in ROOM_WINDOW_TOOLS if not hidden_from(auth, name)}
 
