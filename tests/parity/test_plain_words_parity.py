@@ -25,7 +25,7 @@ from daimon.adapters.web.refusals import refusal_for as web_refusal_for
 from daimon.core.errors import TurnError
 from daimon.core.turn import TerminationReason, render_termination_notice
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_failure_copy
 from daimon.core.turn.state import TurnState
 from mux.contracts.errors import ProviderErrorCategory
 from mux.errors import ProviderError
@@ -212,3 +212,5 @@ def test_slack_and_discord_word_a_provider_failure_alike(
 ) -> None:
     assert discord_error_lines(error) == lines
     assert slack_error_text(error, request_id="") == "\n\n".join(lines)
+    for raised in (error, TurnError(kind="upstream", cause=error)):
+        assert ai_failure_copy(raised) == lines

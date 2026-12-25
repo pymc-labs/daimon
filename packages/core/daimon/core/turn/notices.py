@@ -823,6 +823,8 @@ def ai_failure_copy(error: BaseException) -> tuple[str, str] | None:
     turn that raised with these words."""
     if (told := ai_service_copy(error)) is not None:
         return told
+    if isinstance(error, TurnError):
+        return ai_failure_copy(error.cause) if isinstance(error.cause, BaseException) else None
     if isinstance(error, anthropic.APIStatusError):
         return _REFUSED if 400 <= error.status_code < 500 else _UNREACHABLE
     if isinstance(error, anthropic.APIError):

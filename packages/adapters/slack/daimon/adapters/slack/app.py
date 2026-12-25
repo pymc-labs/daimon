@@ -3440,8 +3440,8 @@ class SlackApp:
         except TURN_ERRORS as exc:
             failure = failure or TurnFailure()
             if lifecycle_holder[0].ended:
-                # The card already says how the turn ended, or holds the answer: whoever
-                # started the turn logs this and posts nothing under it.
+                # Once the person has the answer or a notice, whoever started the turn only
+                # logs this. A card that ended without either still gets the notice.
                 failure.shown = lifecycle_holder[0].told
             else:
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):

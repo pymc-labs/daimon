@@ -66,6 +66,7 @@ from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_inte
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.ceiling import TURN_CEILING_S, ceiling_error
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.posture import Billed, BillingPosture
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
@@ -4412,6 +4413,52 @@ async def test_a_failed_bind_posts_its_notice_when_the_card_cannot_be_edited(
     assert [intent.status for intent in intents] == ["posted"], "the restart sweep ends the card"
 
 
+async def _turn_ending(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    end: Any,
+    *,
+    pings: bool = False,
+) -> tuple[AsyncMock, list[str]]:
+    """Send one mention whose turn runs `end` on its card, with the watermark write and the
+    replacement of a dead session broken: the break, and the log events."""
+    team_id, channel, thread_ts = "T_ENDED", "C_TEST", "9000000042.000001"
+    fernet_key = Fernet.generate_key().decode()
+    await provision_workspace(
+        db_session_factory, team_id, platform="slack", signup_credit=Decimal("10")
+    )
+    await upsert_slack_bot_token(
+        db_session,
+        team_id=team_id,
+        encrypted_token=encrypt_token(build_multifernet((fernet_key,)), "xoxb-ended"),
+    )
+    await db_session.flush()
+    if not pings:
+        await _pings_off(
+            db_session_factory, derive_tenant_uuid(platform="slack", workspace_id=team_id)
+        )
+    app, _ = make_orchestrate_app(db_session_factory, crypto_key=fernet_key)
+    broken = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception("pool gone")))
+    session = ma_session(
+        id="sess-ended", agent=ma_session_agent(id="agent_test_id"), environment_id="env_test_id"
+    )
+    event = _mention(ts=thread_ts, user="U_ENDED", text="<@U_BOT> hello", channel=channel)
+    with (
+        patch("daimon.core.turn.admission.resolve_agent", AsyncMock(return_value="agent_test_id")),
+        patch(
+            "daimon.core.turn.admission.resolve_environment", AsyncMock(return_value="env_test_id")
+        ),
+        patch("daimon.core.turn.prepare.create_session", AsyncMock(return_value=session)),
+        patch("daimon.core.turn.run.run_turn", end),
+        patch("daimon.core.turn.run._replace_dead_session", broken),
+        patch("daimon.adapters.slack.app.update_watermark", broken),
+        structlog.testing.capture_logs() as logs,
+    ):
+        await app._handle_app_mention(event, team_id=team_id)
+    return broken, [entry["event"] for entry in logs]
+
+
 @pytest.mark.parametrize(
     ("ending", "card_edits", "posts"),
     [("answered", True, 1), ("failed", True, 1), ("failed", False, 2)],
@@ -4428,21 +4475,8 @@ async def test_a_failure_after_the_card_had_its_last_words_is_only_logged(
     """Bookkeeping that breaks after the answer, or a dead session that cannot be replaced, adds
     no second notice under a card that already told the person how the turn ended. A card Slack
     would not edit told them nothing, so then the notice is posted."""
-    team_id, channel, thread_ts = f"T_ENDED_{ending}_{card_edits}", "C_TEST", "9000000042.000001"
-    fernet_key = Fernet.generate_key().decode()
-    await provision_workspace(
-        db_session_factory, team_id, platform="slack", signup_credit=Decimal("10")
-    )
-    await upsert_slack_bot_token(
-        db_session,
-        team_id=team_id,
-        encrypted_token=encrypt_token(build_multifernet((fernet_key,)), "xoxb-ended"),
-    )
-    await db_session.flush()
-    await _pings_off(db_session_factory, derive_tenant_uuid(platform="slack", workspace_id=team_id))
     if not card_edits:
         _refuse_card_edits(fake_slack_web_client)
-    app, _ = make_orchestrate_app(db_session_factory, crypto_key=fernet_key)
     gone = anthropic.APIStatusError(
         "Session not found",
         response=httpx.Response(404, request=httpx.Request("POST", "https://api.anthropic.com")),
@@ -4458,30 +4492,51 @@ async def test_a_failure_after_the_card_had_its_last_words_is_only_logged(
             await lifecycle.on_terminal_failure(state, gone)
         return state
 
-    broken = AsyncMock(side_effect=OperationalError("UPDATE", {}, Exception("pool gone")))
-    session = ma_session(
-        id="sess-ended", agent=ma_session_agent(id="agent_test_id"), environment_id="env_test_id"
-    )
-    event = _mention(ts=thread_ts, user="U_ENDED", text="<@U_BOT> hello", channel=channel)
-    with (
-        patch("daimon.core.turn.admission.resolve_agent", AsyncMock(return_value="agent_test_id")),
-        patch(
-            "daimon.core.turn.admission.resolve_environment", AsyncMock(return_value="env_test_id")
-        ),
-        patch("daimon.core.turn.prepare.create_session", AsyncMock(return_value=session)),
-        patch("daimon.core.turn.run.run_turn", _end),
-        patch("daimon.core.turn.run._replace_dead_session", broken),
-        patch("daimon.adapters.slack.app.update_watermark", broken),
-        structlog.testing.capture_logs() as logs,
-    ):
-        await app._handle_app_mention(event, team_id=team_id)
+    broken, logged = await _turn_ending(db_session, db_session_factory, fake_slack_web_client, _end)
 
     broken.assert_awaited_once()
-    assert "slack.handle_app_mention_failed" in [entry["event"] for entry in logs]
+    assert "slack.handle_app_mention_failed" in logged
     assert len(_sent(fake_slack_web_client, "chat.postMessage")) == posts
     if ending == "answered":
         card = _sent(fake_slack_web_client, "chat.update")[-1]
         assert "The answer." in json.dumps(card["blocks"]), "the answer stays on the card"
+
+
+@pytest.mark.parametrize(
+    ("pings", "answer", "edits"),
+    [(True, "The answer.", 1), (False, "The answer. " * 2000, 1), (False, "The answer.", 0)],
+    ids=["after-the-summary", "after-its-first-part", "at-once"],
+)
+async def test_an_answer_refused_on_its_way_out_is_followed_by_a_notice(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    pings: bool,
+    answer: str,
+    edits: int,
+) -> None:
+    """Access is taken away after `edits` of the card. With completion pings the card has by
+    then shrunk to its summary, which tells the person nothing about the missing answer."""
+
+    async def _may_write() -> None:
+        if len(_sent(fake_slack_web_client, "chat.update")) >= edits:
+            raise AdmissionDenied(reason="invoker_not_allowed")
+
+    async def _end(*, lifecycle: Any, **_kwargs: Any) -> TurnState:
+        lifecycle.inner.set_output_authorization(OutputAuthorization(_may_write))
+        state = TurnState(content=[TextBlock(kind="text", text=answer)])
+        await lifecycle.on_terminal_success(state)
+        return state
+
+    _, logged = await _turn_ending(
+        db_session, db_session_factory, fake_slack_web_client, _end, pings=pings
+    )
+
+    assert "slack.handle_app_mention_failed" in logged
+    assert len(_sent(fake_slack_web_client, "chat.update")) == edits
+    _card, notice = _sent(fake_slack_web_client, "chat.postMessage")
+    assert (notice["channel"], notice["thread_ts"]) == ("C_TEST", "9000000042.000001")
+    assert "Ref " in shown_text(notice)
 
 
 async def test_run_thread_turn_pump_phase_ceiling_renders_terminal_error_in_thread(
