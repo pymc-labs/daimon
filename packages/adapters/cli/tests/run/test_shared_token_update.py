@@ -182,14 +182,20 @@ async def test_run_sends_nothing_while_the_copy_cannot_be_cleared(
     assert last["error"]["kind"] == "upstream"
 
 
-async def test_run_makes_no_vault_for_a_deleted_account(
+@pytest.mark.parametrize("elsewhere", [False, True], ids=["deleted", "in-another-workspace"])
+async def test_run_makes_no_vault_for_an_account_that_is_not_here(
+    elsewhere: bool,
     db_session_factory: async_sessionmaker[AsyncSession],
     make_rt: RuntimeFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     world = _World()
     gone = world.vaults.add_vault({"display_name": "kept only so the session names one"})
-    world.metadata = {MA_METADATA_KEY_ACCOUNT: str(uuid.uuid4())}
+    account_id = uuid.uuid4()
+    if elsewhere:
+        async with db_session_factory.begin() as db:
+            await make_account(db, id=account_id)
+    world.metadata = {MA_METADATA_KEY_ACCOUNT: str(account_id)}
 
     assert await _run(world, db_session_factory, make_rt, monkeypatch) == 0
 
