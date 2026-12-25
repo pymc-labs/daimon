@@ -114,11 +114,10 @@ async def task_of(session: AsyncSession, ask: RunAskRow, platform: str) -> Task 
 
 
 async def press(
-    deps: Deps, settings: Settings | None, actor: Actor, ask_id: uuid.UUID, action: RunAction
+    deps: Deps, actor: Actor, ask_id: uuid.UUID, action: RunAction
 ) -> PostedCard | Refused:
     """Answer the card of an ask, as `actor`: only the person it runs for may. Allowing it
     again, or after saying not now, writes the yes; a second press only shows the answer."""
-    del settings
     sm, person = deps.sessions, actor.person
     async with sm() as session:
         ask = await asks.get_ask(session, ask_id)

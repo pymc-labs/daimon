@@ -20,7 +20,7 @@ from daimon.core._models import WorkflowRun
 from daimon.core.config import Settings
 from daimon.core.connections import standing
 from daimon.core.features.service import set_workspace_feature
-from daimon.core.stores import accounts, connection_consents, tenants, workflow_runs
+from daimon.core.stores import accounts, tenants, workflow_runs
 from daimon.core.stores import web_roles as roles_store
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.file_uploads import (
@@ -30,6 +30,7 @@ from daimon.core.stores.file_uploads import (
 )
 from daimon.testing import ma_agent
 from daimon.testing.factories import make_platform_principal
+from daimon.testing.stored_rows import list_for_place
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from daimon.testing.workflows import ma_agents_with
 from fastapi.routing import APIRoute
@@ -556,7 +557,7 @@ async def test_a_workflow_page_shows_what_it_uses_to_the_person_who_said_yes(rig
         await r.sign_in("owner")
         stopped = await r.client.post(f"/api/workflows/{place}/uses/{conn}/stop")
         async with r.factory() as db:
-            kept = await connection_consents.list_for_place(db, kind="workflow", place_id=place)
+            kept = await list_for_place(db, kind="workflow", place_id=place)
 
     assert shown == [{"id": str(conn), "name": "Linear", "state": "allowed"}]
     assert (theirs.status_code, refused.status_code) == (404, 404), "another person has no part"

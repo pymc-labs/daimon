@@ -8,7 +8,6 @@ from typing import Any
 
 from daimon.core._models import Workflow
 from daimon.core.connections import standing
-from daimon.core.stores import connection_consents
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.accounts import get_account
@@ -18,6 +17,7 @@ from daimon.core.workflows.access import Who
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
+from daimon.testing.stored_rows import list_for_place
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -76,9 +76,7 @@ async def _scene(
 
 async def _yeses(world: World) -> set[tuple[uuid.UUID, uuid.UUID | None, str]]:
     async with world.sm() as session:
-        rows = await connection_consents.list_for_place(
-            session, kind="workflow", place_id=str(world.workflow_id)
-        )
+        rows = await list_for_place(session, kind="workflow", place_id=str(world.workflow_id))
     return {(r.account_id, r.connection_id, r.agent_id) for r in rows}
 
 

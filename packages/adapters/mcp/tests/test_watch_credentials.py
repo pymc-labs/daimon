@@ -36,12 +36,13 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.continuity.watch_notices import notice_text
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_tool_call import mcp_tool_session
-from daimon.core.stores import watch_credentials, watches
+from daimon.core.stores import watches
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.asgi import asgi_lifespan
 from daimon.testing.factories import make_tenant
 from daimon.testing.mcp_fixture_server import build_fixture_server
+from daimon.testing.stored_rows import save_watch_credential
 from fastmcp.exceptions import ToolError
 from sqlalchemy import text
 
@@ -99,7 +100,7 @@ async def owner_server(
 
     async def save(account_id: uuid.UUID, key: str, tenant_id: uuid.UUID = native.tenant_id):
         async with runtime.session_factory.begin() as db:
-            await watch_credentials.save_watch_credential(
+            await save_watch_credential(
                 db,
                 tenant_id=tenant_id,
                 owner_account_id=account_id,

@@ -185,16 +185,18 @@ async def test_only_an_admin_sets_a_tool_s_level(
 
         waiting = await tools()
         for level in ("none", "ask", "full"):
-            refused = await member.put(f"{path}/tools/get_page", json={"level": level}, headers=OWN)
+            refused = await member.put(
+                f"{path}/tools", json={"levels": {"get_page": level}}, headers=OWN
+            )
             assert refused.status_code == 403, f"{level}: who added it is no admin"
         assert await tools() == waiting
         for name, level in (("get_page", "ask"), ("delete_page", "full"), ("get_page", "none")):
             saved = await admin.put(
-                f"{path}/tools/{name}", json={"level": level, "seen": ["d1", "d2"]}, headers=OWN
+                f"{path}/tools", json={"levels": {name: level}, "seen": ["d1", "d2"]}, headers=OWN
             )
-            assert (saved.status_code, saved.json()["level"]) == (200, level), saved.text
+            assert (saved.status_code, saved.json()[0]["level"]) == (200, level), saved.text
         odd = await admin.put(
-            f"{path}/tools/get_page", json={"level": "allowed", "seen": ["d1"]}, headers=OWN
+            f"{path}/tools", json={"levels": {"get_page": "allowed"}, "seen": ["d1"]}, headers=OWN
         )
         after = await tools()
     assert waiting == {

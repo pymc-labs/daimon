@@ -7,9 +7,10 @@ import uuid
 from daimon.core._models import ConnectionRunAsk
 from daimon.core.connections import chat_cards, requests, run_cards, standing
 from daimon.core.connections.model import Actor, Done, Refused
-from daimon.core.stores import connection_consents, connection_run_asks
+from daimon.core.stores import connection_run_asks
 from daimon.core.stores.connection_run_asks import AskState
 from daimon.core.stores.routines import create_routine
+from daimon.testing.stored_rows import list_for_place
 from sqlalchemy import select, update
 
 from .conftest import AGENT_ID, World
@@ -48,9 +49,7 @@ async def _ask(world: World, place: str) -> connection_run_asks.RunAskRow:
 
 async def _yes(world: World, place: str) -> int:
     async with world.deps.sessions() as session:
-        return len(
-            await connection_consents.list_for_place(session, kind="routine", place_id=place)
-        )
+        return len(await list_for_place(session, kind="routine", place_id=place))
 
 
 async def _state(world: World, place: str, state: AskState, *, owner: Actor | None) -> None:

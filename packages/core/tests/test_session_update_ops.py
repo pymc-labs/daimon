@@ -65,6 +65,7 @@ from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.stored_rows import mark_flow_completed
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     NotHandled,
@@ -580,7 +581,7 @@ async def test_tools_update_leaves_off_a_server_only_another_member_signed_in_to
         expires_at=_NOW + timedelta(minutes=10),
     )
     await flows_store.consume_flow(db_session, state=flow.state, now=_NOW)
-    await flows_store.mark_flow_completed(db_session, state=flow.state, now=_NOW)
+    await mark_flow_completed(db_session, state=flow.state, now=_NOW)
     await db_session.commit()
 
     state = FakeSessionsState(ma=FakeMAState())

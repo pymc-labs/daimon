@@ -66,7 +66,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
-from daimon.core.stores.mcp_oauth_flows import create_flow, mark_flow_completed
+from daimon.core.stores.mcp_oauth_flows import create_flow
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.tenant_ledger import get_channel_spend
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -78,6 +78,7 @@ from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant, make_tenant_config
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
+from daimon.testing.stored_rows import mark_flow_completed
 from daimon.testing.turn_router import turn_events
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,

@@ -282,14 +282,6 @@ async def end_for_outside(session: AsyncSession, *, connection_id: uuid.UUID) ->
     )
 
 
-async def list_for_place(
-    session: AsyncSession, *, kind: PlaceKind, place_id: str
-) -> list[ConnectionConsent]:
-    """Who said yes, to which connection, in the routine, watch or workflow."""
-    rows = await session.scalars(select(ConnectionConsent).filter_by(kind=kind, place_id=place_id))
-    return list(rows)
-
-
 async def list_people(session: AsyncSession, *, tenant_id: uuid.UUID) -> set[uuid.UUID]:
     """Everyone with a yes in the workspace."""
     rows = await session.scalars(

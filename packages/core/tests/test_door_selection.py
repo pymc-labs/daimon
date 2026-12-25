@@ -19,7 +19,6 @@ from daimon.core.door_selection import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import (
-    agent_mcp_credentials,
     connector_tokens,
     credential_requests,
     mcp_oauth_flows,
@@ -32,6 +31,7 @@ from daimon.testing.factories import (
     make_tenant,
 )
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from sqlalchemy import update
 
 NOW = datetime(2026, 12, 19, tzinfo=UTC)
@@ -254,7 +254,7 @@ async def test_selection_checks_applicable_database_connections(
     other_agent = uuid.UUID(int=5)
     await put_named_spaces(db_session, tenant_id=TENANT, rooms={"room": ()})
     room_id = named_space_id(TENANT, "room")
-    await agent_mcp_credentials.upsert_credential(
+    await upsert_credential(
         db_session,
         tenant_id=TENANT,
         agent_id=agent_id,
@@ -302,7 +302,7 @@ async def test_selection_checks_applicable_database_connections(
             expires_at=NOW,
         )
         if completed:
-            await mcp_oauth_flows.mark_flow_completed(db_session, state=name, now=NOW)
+            await mark_flow_completed(db_session, state=name, now=NOW)
     for name, account, agent, owner in (
         ("personal", ACCOUNT, agent_id, "ma"),
         ("personal-room", ACCOUNT, agent_id, "daimon"),

@@ -32,7 +32,6 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import (
     agent_backends,
-    agent_mcp_credentials,
     agent_owners,
     agent_tool_rules,
     connection_consents,
@@ -56,6 +55,7 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.room_readers import HOME, Rooms
 from daimon.testing.shared_helpers import settings as make_settings
+from daimon.testing.stored_rows import list_for_place, mark_flow_completed, upsert_credential
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec as RecordSpec
 from mux.contracts.resources import MCPConnection, ToolSpec
@@ -204,7 +204,7 @@ class Install:
 
     async def key(self, plaintext: str, agent_id: str = AGENT_ID, url: str = URL) -> None:
         async with self.sessions.begin() as session:
-            await agent_mcp_credentials.upsert_credential(
+            await upsert_credential(
                 session,
                 tenant_id=self.tenant_id,
                 agent_id=self.ours(agent_id),
@@ -267,7 +267,7 @@ class Install:
                 code_verifier="v",
                 expires_at=self.now,
             )
-            await mcp_oauth_flows.mark_flow_completed(session, state=state, now=self.now)
+            await mark_flow_completed(session, state=state, now=self.now)
 
     async def owns(self, person: Person, agent_id: str = AGENT_ID) -> None:
         async with self.sessions.begin() as session:
@@ -804,9 +804,7 @@ async def test_runs_keep_the_server_and_admins_hear_which_do_not(install: Instal
     [conn] = await install.held()
     async with install.sessions() as session:
         [row] = await connection_moves.list_moves(session, tenant_id=install.tenant_id)
-        yes = await connection_consents.list_for_place(
-            session, kind="routine", place_id=str(kept.id)
-        )
+        yes = await list_for_place(session, kind="routine", place_id=str(kept.id))
     assert [(each.account_id, each.connection_id) for each in yes] == [(ana.account_id, conn.id)], (
         "it runs on with no press"
     )

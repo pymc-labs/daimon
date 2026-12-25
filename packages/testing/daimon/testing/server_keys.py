@@ -6,7 +6,7 @@ import uuid
 
 from cryptography.fernet import MultiFernet
 from daimon.core.github_credentials import encrypt_token
-from daimon.core.stores.agent_mcp_credentials import upsert_credential
+from daimon.testing.stored_rows import upsert_credential
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 

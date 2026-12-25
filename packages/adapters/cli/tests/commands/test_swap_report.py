@@ -57,12 +57,11 @@ from daimon.core.spaces import WORKSPACE
 from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores import long_jobs, mux_state
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.agent_mcp_credentials import upsert_credential
 from daimon.core.stores.connector_tokens import upsert_connector_token
 from daimon.core.stores.credential_requests import create_credential_request
 from daimon.core.stores.domain import FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.mcp_oauth_flows import create_flow, mark_flow_completed
+from daimon.core.stores.mcp_oauth_flows import create_flow
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.spaces import (
@@ -82,6 +81,7 @@ from daimon.testing.db import statements
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from mux.contracts.ids import ChannelRef, ModelRef, Provider, ResourceRef, Revision, ThreadRef

@@ -63,6 +63,7 @@ from daimon.testing.factories import (
 )
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.stored_rows import mark_flow_completed
 from mux.contracts.config import BackendConfig, CapabilityRequirement, ConfigRevision
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.resources import ProviderBinding
@@ -1266,7 +1267,7 @@ async def _record_personal_sign_in(
         expires_at=now + timedelta(minutes=10),
     )
     await flows_store.consume_flow(session, state=flow.state, now=now)
-    await flows_store.mark_flow_completed(session, state=flow.state, now=now)
+    await mark_flow_completed(session, state=flow.state, now=now)
 
 
 async def test_shared_app_repo_session_reuse_never_refreshes_a_caller_identity(

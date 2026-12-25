@@ -15,6 +15,7 @@ from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as store
 from daimon.core.stores.domain import McpOAuthFlowRow
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.stored_rows import mark_flow_completed
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _NOW = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
@@ -174,7 +175,7 @@ async def test_list_completed_grants_lists_only_stored_grants(db_session: AsyncS
     declined = await flow_for(decliner.id, "requester-decliner")
     await flow_for(abandoned.id, "requester-abandoned")
     await store.consume_flow(db_session, state=signed_in.state, now=_NOW)
-    await store.mark_flow_completed(db_session, state=signed_in.state, now=_NOW)
+    await mark_flow_completed(db_session, state=signed_in.state, now=_NOW)
     # The decline path spends the row and stops: `used_at` alone is not a grant.
     await store.consume_flow(db_session, state=declined.state, now=_NOW)
 
@@ -207,7 +208,7 @@ async def test_account_sign_ins_list_once_per_server(
     db_session: AsyncSession,
 ) -> None:
     flow = await _seed(db_session)
-    await store.mark_flow_completed(db_session, state=flow.state, now=_NOW)
+    await mark_flow_completed(db_session, state=flow.state, now=_NOW)
     mine = {"tenant_id": flow.tenant_id, "account_id": flow.account_id}
 
     listed = await store.list_account_sign_ins(db_session, **mine)

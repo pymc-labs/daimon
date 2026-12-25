@@ -38,7 +38,6 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_cli_mcp_token
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import connection_consents
 from daimon.core.stores import connections as connection_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, RoutineRow
@@ -48,6 +47,7 @@ from daimon.core.teams_graph import GraphUnavailable
 from daimon.testing.asgi import INIT_BODY, INIT_HEADERS, asgi_lifespan, call_mcp_tool
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
+from daimon.testing.stored_rows import list_for_place
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
@@ -384,9 +384,7 @@ async def test_a_routine_s_owner_takes_back_their_own_yes_for_a_connection_in_ch
 
     async def kept() -> set[uuid.UUID | None]:
         async with committing_sessionmaker() as db:
-            rows = await connection_consents.list_for_place(
-                db, kind="routine", place_id=str(made.id)
-            )
+            rows = await list_for_place(db, kind="routine", place_id=str(made.id))
         return {r.account_id for r in rows}
 
     stop = _stop_connection_impl

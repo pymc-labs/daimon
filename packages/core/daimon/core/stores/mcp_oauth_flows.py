@@ -3,10 +3,10 @@
 The click mints the row (`create_flow`), `/oauth/mcp/start` fills in the
 registered client (`save_flow_client`), and the callback spends it
 (`consume_flow`), which is the single-use gate: one UPDATE whose WHERE
-clause only matches an unused, unexpired row. `mark_flow_completed` then
-stamps the row whose grant actually reached a vault, and it outlives the
-handshake as the record of who connected what: `list_completed_grants` reads
-those rows so a session mounts only the servers its caller can authenticate.
+clause only matches an unused, unexpired row. A row whose grant actually reached a
+vault carries `completed_at`, and it outlives the handshake as the record of who connected
+what: `list_completed_grants` reads those rows so a session mounts only the servers its
+caller can authenticate.
 No try/except — DB exceptions propagate.
 """
 
@@ -117,19 +117,6 @@ async def consume_flow(
     orm = (await session.execute(stmt)).scalar_one_or_none()
     await session.flush()
     return None if orm is None else McpOAuthFlowRow.model_validate(orm)
-
-
-async def mark_flow_completed(session: AsyncSession, *, state: str, now: datetime) -> None:
-    """Record that this flow's grant reached the person's vault.
-
-    Separate from `consume_flow`, which spends the row before the callback
-    knows whether the person approved: only a stored credential makes them
-    connected.
-    """
-    await session.execute(
-        update(McpOAuthFlow).where(McpOAuthFlow.state == state).values(completed_at=now)
-    )
-    await session.flush()
 
 
 async def list_completed_grants(

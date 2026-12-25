@@ -116,22 +116,6 @@ async def tenant_of(session: AsyncSession, request_id: uuid.UUID) -> uuid.UUID |
     )
 
 
-async def inbox_requests(
-    session: AsyncSession, *, tenant_id: uuid.UUID, decided_since: datetime
-) -> list[ConnectionRequestRow]:
-    """Open requests, and those decided since `decided_since`, newest first."""
-    rows = await session.scalars(
-        select(ConnectionRequest)
-        .where(
-            ConnectionRequest.tenant_id == tenant_id,
-            (ConnectionRequest.state == "open") | (ConnectionRequest.decided_at >= decided_since),
-        )
-        .order_by(ConnectionRequest.created_at.desc())
-        .limit(100)
-    )
-    return [ConnectionRequestRow.model_validate(r) for r in rows]
-
-
 async def count_pending(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
     return (
         await session.scalar(

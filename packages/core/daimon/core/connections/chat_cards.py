@@ -249,7 +249,7 @@ async def press(
     if not await enabled(deps.sessions, settings, tenant_id, actor.person.platform):
         return Refused(OFF)
     if action in ("allow", "later"):
-        return await run_cards.press(deps, settings, actor, request_id, action)
+        return await run_cards.press(deps, actor, request_id, action)
     entry = await inbox.asked(deps.sessions, tenant_id, request_id)
     if entry is None:
         return Refused(GONE)

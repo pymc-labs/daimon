@@ -59,7 +59,6 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.watch_credentials import save_watch_credential
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import ma_agent
 from daimon.testing.asgi import INIT_BODY, asgi_lifespan
@@ -68,6 +67,7 @@ from daimon.testing.mcp_fixture_server import build_fixture_server
 from daimon.testing.server_keys import save_agent_mcp_credential
 from daimon.testing.shared_connections import FakeServer, SharedConnection, share_connection, tool
 from daimon.testing.shared_helpers import settings as make_settings
+from daimon.testing.stored_rows import list_for_place, save_watch_credential
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
@@ -1268,9 +1268,7 @@ async def test_making_a_watch_on_a_connection_is_its_owner_s_yes_for_that_watch_
 
     async def yeses(watch_id):
         async with bridge.runtime.session_factory() as db:
-            rows = await connection_consents.list_for_place(
-                db, kind="watch", place_id=str(watch_id)
-            )
+            rows = await list_for_place(db, kind="watch", place_id=str(watch_id))
         return [(r.account_id, r.agent_id, r.connection_id) for r in rows]
 
     me = bridge.native.owner_account_id

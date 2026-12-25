@@ -55,9 +55,7 @@ async def test_tools_waiting_on_a_shared_connection_are_one_request_for_an_admin
     await note_listing(db_session, shared, [_tool("b"), _tool("a"), _tool("c")])
     await note_listing(db_session, alone, [_tool("a")])
 
-    open_ = [
-        r for r in await requests.inbox_requests(db_session, tenant_id=tenant.id, decided_since=NOW)
-    ]
+    open_ = await requests.list_open(db_session, tenant_id=tenant.id)
     assert [(r.kind, r.connection_id, r.payload, r.requested_by) for r in open_] == [
         ("tools", shared.id, {"tools": {digest(_tool(n)): n for n in "abc"}}, None)
     ], "one request, every waiting tool, none for a connection nobody else reaches"
@@ -92,7 +90,7 @@ async def test_each_wording_of_a_tool_is_reviewed_once_and_stays_offered_once_ap
 
     assert await note_listing(db_session, conn, [ana]) == ["a"]
     assert await note_listing(db_session, conn, [ben]) == ["a"]
-    (asked,) = await requests.inbox_requests(db_session, tenant_id=tenant.id, decided_since=NOW)
+    (asked,) = await requests.list_open(db_session, tenant_id=tenant.id)
     assert asked.payload == {"tools": {digest(ana): "a", digest(ben): "a"}}, "one request"
     for wording in (ana, ben):
         await store.set_tool(

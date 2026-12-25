@@ -25,9 +25,9 @@ from daimon.core.agent_mcp_credentials import (
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.mcp_vault import chat_mcp_credential
 from daimon.core.stores import agent_mcp_credentials as cred_store
-from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.server_keys import save_agent_mcp_credential
+from daimon.testing.stored_rows import upsert_credential
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -37,64 +37,19 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
-async def test_upsert_credential_returns_pydantic_row(db_session: AsyncSession) -> None:
-    tenant = await make_tenant(db_session)
-    agent_id = uuid.uuid4()
-
-    row = await cred_store.upsert_credential(
-        db_session,
-        tenant_id=tenant.id,
-        agent_id=agent_id,
-        mcp_server_url="https://example.com/mcp",
-        encrypted_token=b"ciphertext",
-    )
-
-    assert isinstance(row, AgentMcpCredentialRow), "store should return Pydantic, not ORM"
-    assert row.mcp_server_url == "https://example.com/mcp"
-    assert row.encrypted_token == b"ciphertext"
-
-
-async def test_upsert_credential_replaces_token_for_the_same_url(
-    db_session: AsyncSession,
-) -> None:
-    """Re-entering a token for a server the agent already has must replace it,
-    not accumulate rows MA would then race over."""
-    tenant = await make_tenant(db_session)
-    agent_id = uuid.uuid4()
-
-    await cred_store.upsert_credential(
-        db_session,
-        tenant_id=tenant.id,
-        agent_id=agent_id,
-        mcp_server_url="https://example.com/mcp",
-        encrypted_token=b"old",
-    )
-    await cred_store.upsert_credential(
-        db_session,
-        tenant_id=tenant.id,
-        agent_id=agent_id,
-        mcp_server_url="https://example.com/mcp",
-        encrypted_token=b"new",
-    )
-
-    rows = await cred_store.list_credentials(db_session, tenant_id=tenant.id, agent_id=agent_id)
-    assert len(rows) == 1, "one row per (tenant, agent, url)"
-    assert rows[0].encrypted_token == b"new", "the newer token wins"
-
-
 async def test_list_credentials_scopes_to_the_requested_agent(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     mine = uuid.uuid4()
     theirs = uuid.uuid4()
 
-    await cred_store.upsert_credential(
+    await upsert_credential(
         db_session,
         tenant_id=tenant.id,
         agent_id=mine,
         mcp_server_url="https://mine.example.com/mcp",
         encrypted_token=b"a",
     )
-    await cred_store.upsert_credential(
+    await upsert_credential(
         db_session,
         tenant_id=tenant.id,
         agent_id=theirs,
@@ -113,7 +68,7 @@ async def test_delete_credential_reports_whether_a_row_was_removed(
 ) -> None:
     tenant = await make_tenant(db_session)
     agent_id = uuid.uuid4()
-    await cred_store.upsert_credential(
+    await upsert_credential(
         db_session,
         tenant_id=tenant.id,
         agent_id=agent_id,
@@ -571,7 +526,7 @@ async def test_delete_credential_matches_a_row_stored_with_a_trailing_slash(
     """The setup panel stored URLs as typed; detach strips the slash before asking."""
     tenant = await make_tenant(db_session)
     agent_id = uuid.uuid4()
-    await cred_store.upsert_credential(
+    await upsert_credential(
         db_session,
         tenant_id=tenant.id,
         agent_id=agent_id,

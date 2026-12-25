@@ -242,22 +242,19 @@ async def overview(found: Found, *, app: bool) -> str:
     return "\n\n".join([*parts, f"{_HOW_APP if app else _HOW_AGENT} {_FIND}", *found.notes])
 
 
-def register_connection_tools(
-    mcp: FastMCP, look: Look, *, app: bool, tags: set[str] | None = None
-) -> None:
-    """The one set of tools, for whoever `look` finds. `tags` name the chat apps that have
-    them, where that matters. A coding tool (`app`) asks its person by how a tool is marked, so
-    its `use_tool` is marked as a read and never runs a change; an agent's runs whatever has
-    full access, so it is not."""
+def register_connection_tools(mcp: FastMCP, look: Look, *, app: bool) -> None:
+    """The one set of tools, for whoever `look` finds. A coding tool (`app`) asks its person by
+    how a tool is marked, so its `use_tool` is marked as a read and never runs a change; an
+    agent's runs whatever has full access, so it is not."""
 
-    @mcp.tool(annotations=READS, tags=tags)
+    @mcp.tool(annotations=READS)
     async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         """Show the connections that can be used here: their tools (which change things, and
         which ask first), skills, knowledge and server instructions, and where a sign-in is
         needed first."""
         return await overview(await look(ctx), app=app)
 
-    @mcp.tool(annotations=READS, tags=tags)
+    @mcp.tool(annotations=READS)
     async def find_tools(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, query: Annotated[str, Field(description="What you want to do")]
     ) -> str:
@@ -274,20 +271,19 @@ def register_connection_tools(
     @mcp.tool(
         annotations=READS if app else None,
         description=_USE_APP if app else _USE_AGENT,
-        tags=tags,
     )
     async def use_tool(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
         return await run(await _pick(await look(ctx), connection), tool, arguments, "use_tool")
 
-    @mcp.tool(annotations=CHANGES, description=_CHANGE_APP if app else _CHANGE_AGENT, tags=tags)
+    @mcp.tool(annotations=CHANGES, description=_CHANGE_APP if app else _CHANGE_AGENT)
     async def make_change(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, connection: _ConnectionName, tool: _ToolName, arguments: _Arguments
     ) -> ToolResult:
         return await run(await _pick(await look(ctx), connection), tool, arguments, "make_change")
 
-    @mcp.tool(annotations=READS, tags=tags)
+    @mcp.tool(annotations=READS)
     async def read_skill(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: _ConnectionName,
@@ -299,7 +295,7 @@ def register_connection_tools(
         """Read a skill of a connection: its main file, or another file by its path."""
         return await (await _pick(await look(ctx), connection)).read_skill(skill, path)
 
-    @mcp.tool(annotations=READS, tags=tags)
+    @mcp.tool(annotations=READS)
     async def read_knowledge(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: _ConnectionName,

@@ -52,6 +52,7 @@ from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.server_keys import save_agent_mcp_credential
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     NotHandled,
@@ -2135,7 +2136,7 @@ async def _record_personal_sign_in(
         expires_at=now + timedelta(minutes=10),
     )
     await flows_store.consume_flow(session, state=flow.state, now=now)
-    await flows_store.mark_flow_completed(session, state=flow.state, now=now)
+    await mark_flow_completed(session, state=flow.state, now=now)
     await session.commit()
 
 
@@ -2663,7 +2664,6 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mux_backend import resource_scope
     from daimon.core.sessions import project_session_resources
-    from daimon.core.stores import agent_mcp_credentials as credentials
     from daimon.testing.db import require_owned_sessionmaker
     from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 
@@ -2677,7 +2677,7 @@ async def test_projection_reads_bound_resource_intent_without_resolving_secrets(
         await new_agent_file(
             db, tenant, agent_id=identity, key="SOURCE_KEY", content="private-env-value"
         )
-        credential = await credentials.upsert_credential(
+        credential = await upsert_credential(
             db,
             tenant_id=tenant.id,
             agent_id=identity,
@@ -2734,7 +2734,6 @@ async def test_shared_projection_lists_agent_tokens_but_no_caller_vault(
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mux_backend import resource_scope
     from daimon.core.sessions import project_session_resources
-    from daimon.core.stores import agent_mcp_credentials as credentials
     from daimon.testing.db import require_owned_sessionmaker
     from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 
@@ -2745,7 +2744,7 @@ async def test_shared_projection_lists_agent_tokens_but_no_caller_vault(
         tenant = await make_tenant(db)
         agent = ma_agent(id="agent-resources", tenant_id=str(tenant.id), name="source")
         identity = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id)
-        credential = await credentials.upsert_credential(
+        credential = await upsert_credential(
             db,
             tenant_id=tenant.id,
             agent_id=identity,

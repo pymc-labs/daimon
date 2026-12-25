@@ -21,6 +21,7 @@ from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.server_keys import save_agent_mcp_credential
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 9, 16, 9, 0, tzinfo=UTC)
@@ -69,7 +70,7 @@ async def _record_sign_in(
         expires_at=_NOW + timedelta(minutes=10),
     )
     await flows_store.consume_flow(session, state=flow.state, now=_NOW)
-    await flows_store.mark_flow_completed(session, state=flow.state, now=_NOW)
+    await mark_flow_completed(session, state=flow.state, now=_NOW)
     await session.commit()
 
 
@@ -216,14 +217,14 @@ async def test_owned_credential_metadata_omits_token_columns_and_foreign_refs(
     async with sessions.begin() as db:
         tenant = await make_tenant(db)
         foreign = await make_tenant(db)
-        owned = await credentials.upsert_credential(
+        owned = await upsert_credential(
             db,
             tenant_id=tenant.id,
             agent_id=agent_id,
             mcp_server_url=_SERVER_URL,
             encrypted_token=b"ciphertext-owned",
         )
-        await credentials.upsert_credential(
+        await upsert_credential(
             db,
             tenant_id=foreign.id,
             agent_id=agent_id,

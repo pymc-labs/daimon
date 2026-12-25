@@ -15,10 +15,9 @@ from datetime import UTC, datetime
 
 import pytest
 from daimon.core import key_home, space_access
-from daimon.core._models import AgentMcpCredential, FeatureValue
+from daimon.core._models import FeatureValue
 from daimon.core.features.staged import STAGED_SWITCHES, StagedSwitch, switch_on
 from daimon.core.key_home import KeyHome
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.agent_tool_rules import AgentToolRule
 from daimon.testing.factories import make_tenant
 from daimon.testing.source_scan import (
@@ -118,33 +117,8 @@ async def test_a_staged_switch_counts_as_on_only_at_on(db_session: AsyncSession)
     assert not await switch_on(db_session, uuid.uuid4(), "github_user_access"), "no workspace"
 
 
-async def test_today_s_key_home_keeps_servers_keys_by_agent(db_session: AsyncSession) -> None:
-    """Before Spaces a server's key belongs to an agent, whoever asks and wherever."""
-    tenant = (await make_tenant(db_session)).id
-    agent = derive_agent_uuid(tenant_id=tenant, ma_agent_id="agent_a")
-    for url in ("https://one.example/mcp", "https://elsewhere.example/mcp"):
-        db_session.add(
-            AgentMcpCredential(
-                id=uuid.uuid4(),
-                tenant_id=tenant,
-                agent_id=agent,
-                mcp_server_url=url,
-                encrypted_token=b"k",
-            )
-        )
-    await db_session.flush()
-    assert await key_home.key_home(db_session, tenant) is key_home.AGENT_KEY_HOME
-    got = await key_home.AGENT_KEY_HOME.credential_urls(db_session, tenant, {agent: ()})
-    assert got[agent] == {"https://one.example/mcp", "https://elsewhere.example/mcp"}
-
-
 class _SpacesHome:
-    """A Spaces key home in miniature: it holds a key for a server nobody else has."""
-
-    async def credential_urls(
-        self, session: AsyncSession, tenant_id: uuid.UUID, agents: Mapping[uuid.UUID, object]
-    ) -> dict[uuid.UUID, frozenset[str]]:
-        return {agent: frozenset({"https://spaces.example/mcp"}) for agent in agents}
+    """A Spaces key home in miniature: it shows no rules."""
 
     async def tool_rules(
         self, session: AsyncSession, tenant_id: uuid.UUID, agents: Mapping[str, str]

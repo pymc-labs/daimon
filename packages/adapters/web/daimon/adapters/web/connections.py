@@ -265,11 +265,6 @@ class DecisionBody(BaseModel):
     seen: list[str] = []
 
 
-class ToolBody(BaseModel):
-    level: Level
-    seen: list[str] = []
-
-
 class ToolsBody(BaseModel):
     levels: dict[str, Level]
     seen: list[str] = []
@@ -820,18 +815,6 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         connection_id: uuid.UUID, body: ToolsBody, caller: Manager
     ) -> list[Tool]:
         return await levels_set(await asker(caller), connection_id, body.levels, body.seen)
-
-    @router.put(f"{base}/{{connection_id}}/tools/{{name:path}}")
-    async def review_tool(  # pyright: ignore[reportUnusedFunction]
-        connection_id: uuid.UUID,
-        name: str,
-        body: ToolBody,
-        caller: Manager,
-    ) -> Tool:
-        done = await levels_set(await asker(caller), connection_id, {name: body.level}, body.seen)
-        if not done:
-            raise HTTPException(status_code=404, detail=GONE)
-        return done[0]
 
     @router.put(f"{base}/{{connection_id}}/outside")
     async def set_outside(  # pyright: ignore[reportUnusedFunction]

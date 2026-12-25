@@ -345,12 +345,11 @@ async def share(
     audience: Audience,
     person_id: uuid.UUID | None = None,
     space_id: uuid.UUID | None = None,
-    skills: SkillsMode | None = None,
     seen: Collection[str] | None = None,
 ) -> Outcome:
     """Share a connection with one person, everyone or a Space. An admin's own share applies
     at once; while no tool of the connection was reviewed, it also approves the waiting tools
-    (a read with full access, a change that asks first), says which, and sets `skills`. From
+    (a read with full access, a change that asks first) and says which. From
     anyone else it opens a request, which names those tools then. An admin who saw a list of
     the waiting wordings (`seen`, by digest) is refused where another waits (`CHANGED`)."""
     async with deps.sessions.begin() as session:
@@ -361,7 +360,6 @@ async def share(
             audience=audience,
             person_id=person_id,
             space_id=space_id,
-            skills=skills,
             seen=seen,
             now=deps.clock(),
         )
@@ -375,7 +373,6 @@ async def share_in(
     audience: Audience,
     person_id: uuid.UUID | None = None,
     space_id: uuid.UUID | None = None,
-    skills: SkillsMode | None = None,
     named: Collection[str] | None = None,
     seen: Collection[str] | None = None,
     now: datetime,
@@ -387,8 +384,6 @@ async def share_in(
     )
     if problem is not None:
         return Refused(problem)
-    if skills is not None and not actor.admin:
-        return Refused(ADMIN_ONLY)
     me = actor.person.account_id
     conn = await _connection(session, actor, connection_id)
     if conn is None:
@@ -454,7 +449,7 @@ async def share_in(
             now=now,
         )
     approved = (
-        await _first_share_effects(session, conn, named=named, skills=skills, by=me, now=now)
+        await _first_share_effects(session, conn, named=named, skills=None, by=me, now=now)
         if first
         else []
     )

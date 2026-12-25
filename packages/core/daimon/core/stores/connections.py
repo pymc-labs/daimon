@@ -154,7 +154,6 @@ async def create_connection(
     url: str,
     sign_in: SignIn,
     signed_server: str | None,
-    skills: SkillsMode = "review",
     added_by: uuid.UUID | None,
     approve_until: datetime | None = None,
 ) -> ConnectionRow:
@@ -167,7 +166,6 @@ async def create_connection(
         url=url,
         sign_in=sign_in,
         signed_server=signed_server,
-        skills=skills,
         added_by=added_by,
         approve_until=approve_until,
     )

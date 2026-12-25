@@ -518,19 +518,6 @@ export const connectionsHandlers: HttpHandler[] = [
     r.outside = outside
     return HttpResponse.json(detail(r))
   }),
-  http.put(`${BASE}/:id/tools/:name`, async ({ params, request }) => {
-    await wait(200)
-    const r = find(params.id)
-    if (off() || !r) return off() ? forbidden() : gone()
-    if (!writer()) return forbidden()
-    const t = r.tools.find((x) => x.name === params.name)
-    if (!t) return invalid("This connection does not list that tool. Check its tools again.")
-    const b = (await request.json()) as { level: Level; seen?: string[] }
-    if (!b.seen?.includes(t.digest)) return changed()
-    Object.assign(t, { level: b.level, suggested: null })
-    if (!waits(r)) dropRequests(r, "tools")
-    return HttpResponse.json(t)
-  }),
   http.put(`${BASE}/:id/skills/:uri`, async ({ params, request }) => {
     await wait(200)
     const r = find(params.id)

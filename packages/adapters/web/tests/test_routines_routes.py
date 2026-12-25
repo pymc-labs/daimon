@@ -20,8 +20,8 @@ from daimon.core.features.service import FeatureActor
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.routine_sandbox import change_sandbox
 from daimon.core.stores import accounts as accounts_store
-from daimon.core.stores import connection_consents, platform_names
 from daimon.core.stores import connections as connection_store
+from daimon.core.stores import platform_names
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_roles as roles_store_alias
@@ -31,6 +31,7 @@ from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.routines import list_routines_for_tenant
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_account, make_platform_principal
+from daimon.testing.stored_rows import list_for_place
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME
 from pydantic import SecretStr
@@ -452,7 +453,7 @@ async def _yes(
 
 async def _kept(factory: async_sessionmaker[AsyncSession], place: str) -> int:
     async with factory() as db:
-        return len(await connection_consents.list_for_place(db, kind="routine", place_id=place))
+        return len(await list_for_place(db, kind="routine", place_id=place))
 
 
 async def test_a_routine_page_shows_what_it_uses_and_its_owner_can_stop_it(rig: Rig) -> None:

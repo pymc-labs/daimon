@@ -60,6 +60,7 @@ from daimon.testing.builders import new_thread_session
 from daimon.testing.db import build_test_engine, statements
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.stored_rows import mark_flow_completed
 from daimon_door import read_document
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -1083,7 +1084,7 @@ async def test_read_compares_the_original_mapping_after_provider_retrieval(
 async def test_read_rechecks_ordinary_connections_and_operator_permission(api, read_setup, case):
     from daimon.core._models import AgentMcpCredential, ConnectorToken
     from daimon.core.stores.credential_requests import create_credential_request
-    from daimon.core.stores.mcp_oauth_flows import consume_flow, create_flow, mark_flow_completed
+    from daimon.core.stores.mcp_oauth_flows import consume_flow, create_flow
 
     setup = read_setup
     dispatch = await _dispatch(setup, api)
