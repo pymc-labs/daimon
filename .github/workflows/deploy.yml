@@ -1190,24 +1190,27 @@ jobs:
             # The first boot starts no harness, so compare with what runs, not with the plan.
             running=$(for id in $(compose ps -q); do sudo docker inspect --format "{{.Config.Image}}" "$id"; done)
             after=$(config)
+            allowed=0
             if [ "$running" = "$HARNESS_IMAGE" ] && [ "$after" = "$before" ]; then
+              # Still gated below: an earlier run may have failed after starting this one.
               echo "harness config unchanged: nothing to recreate"
-              exit 0
-            fi
-            compose pull
-            # A changed env or compose file recreates even where compose sees no change.
-            if [ "$after" = "$before" ]; then
-              compose up -d --remove-orphans
+              allowed=$(sudo docker inspect --format "{{.RestartCount}}" "$(compose ps -q)")
             else
-              compose up -d --remove-orphans --force-recreate
+              compose pull
+              # A changed env or compose file recreates even where compose sees no change.
+              if [ "$after" = "$before" ]; then
+                compose up -d --remove-orphans
+              else
+                compose up -d --remove-orphans --force-recreate
+              fi
             fi
-            # Gate: up, never restarted, and ready to start conversations.
+            # Gate: up, not restarted since, and ready to start conversations.
             for i in $(seq 1 20); do
               sleep 6
               id=$(compose ps -a -q | head -n 1)
               running=$(sudo docker inspect --format "{{.State.Running}}" "$id")
               restarts=$(sudo docker inspect --format "{{.RestartCount}}" "$id")
-              if [ "$running" = "true" ] && [ "$restarts" = "0" ] \
+              if [ "$running" = "true" ] && [ "$restarts" = "$allowed" ] \
                 && sudo docker exec "$id" python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/readiness\", timeout=3)" 2>/dev/null; then
                 echo "harness healthy (attempt $i)"
                 break

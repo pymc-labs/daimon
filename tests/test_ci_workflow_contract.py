@@ -1053,7 +1053,7 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     assert "for i in $(seq 1 60); do" in remote.split("config()")[0]
     assert run.index("before=$(config)") < run.index("daimon-refresh-env") < skip
     assert skip < run.index("compose pull") < run.index("/readiness") < run.index("image prune")
-    # The gate wants a container that never restarted, so a changed config always recreates it.
+    # The gate wants a container that has not restarted, so a changed config always recreates it.
     assert 'if [ "$after" = "$before" ]; then\n' in run
     assert run.index("compose up -d --remove-orphans --force-recreate") < run.index("/readiness")
     assert "--env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml" in run
@@ -1065,6 +1065,51 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     promotable = by_name["Mark tested staging images promotable"]
     assert promotable["env"]["HARNESS_IMAGE"] == "${{ steps.record_harness.outputs.harness }}"
     assert 'if [ -n "$HARNESS_IMAGE" ]; then' in promotable["run"]
+
+
+@pytest.mark.parametrize(
+    ("ready", "restarts", "code"),
+    [(False, "0", 1), (True, "0", 0), (True, "$(cat $S/tries)", 1), (True, "3", 0)],
+    ids=["not_ready", "ready", "crash_loop", "restarted_long_ago"],
+)
+def test_a_rerun_with_the_harness_already_running_still_checks_it(
+    tmp_path: Path, ready: bool, restarts: str, code: int
+) -> None:
+    """A deploy that failed at the readiness gate left its image running, so the rerun
+    recreates nothing; it must not record that harness as deployed unless it works."""
+    run = next(step for step in _deploy_steps() if step.get("name") == "Refresh harness VM")["run"]
+    start = run.rindex("--command '\n") + len("--command '\n")
+    remote = run[start : run.rindex("\n'")]
+    remote = remote.replace("${{ steps.images.outputs.harness }}", "image@sha256:1")
+    remote = remote.replace("${{ vars.GCP_AR_REPO }}", "vm")
+    fakes = {
+        "sudo": '[ "$1" = -E ] && shift; [ "$1" = docker ] || exit 0; exec "$@"',
+        "docker": f"""case "$*" in
+  *" ps "*) echo id ;;
+  *" up "*|*" pull"*) echo "$*" >> $S/recreated ;;
+  *Config.Image*) echo image@sha256:1 ;;
+  *State.Running*) echo true ;;
+  *RestartCount*) echo x >> $S/n; wc -l < $S/n | tr -d " " > $S/tries; echo {restarts} ;;
+  "exec "*) exit {0 if ready else 1} ;;
+esac""",
+        "systemctl": "echo inactive",
+        "sleep": ":",
+        "sha256sum": "cat",
+    }
+    for name, body in fakes.items():
+        path = tmp_path / name
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o700)
+    done = subprocess.run(
+        ["bash", "-c", remote],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "S": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "nothing to recreate" in done.stdout, done.stderr
+    assert not (tmp_path / "recreated").exists()
+    assert done.returncode == code, done.stdout + done.stderr
 
 
 _RECORD_STEP = "Record deployed image digests for VM boot"
