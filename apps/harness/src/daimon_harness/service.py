@@ -547,7 +547,7 @@ class Supervisor:
     async def report_unsettled(self, session_id: str | None = None) -> None:
         """Take up again each request the journal shows closed as `usage_unavailable` and not
         yet reported, as a stop, restart or eviction left it (`relay.report`), and each one
-        billed by its estimate whose record may still appear (`keep_looking`)."""
+        billed by its estimate whose record may still appear, asked at once (`keep_looking`)."""
         now = datetime.now(UTC)
         for request, usage in await self.io(self.journal.estimated, session_id):
             age = (now - usage.at).total_seconds()
@@ -582,7 +582,7 @@ class Supervisor:
         request: TurnRequest,
         usage: dict[str, JsonValue],
         thread_id: str | None,
-        age: float = 0.0,
+        age: float | None = None,
     ) -> None:
         """Ask on, for about a day, for the provider's record of a request billed by an
         estimate that names its generation (`relay.keep_looking`)."""

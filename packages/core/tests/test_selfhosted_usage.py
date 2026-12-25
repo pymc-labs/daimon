@@ -1898,6 +1898,42 @@ async def test_an_estimate_is_read_past_the_harnesss_last_lookup_then_no_more(
     assert await balance(sessions) == Decimal("-0.005550")
 
 
+async def test_a_billed_estimate_is_read_a_few_times_a_day_and_never_from_a_full_pool(
+    sessions, monkeypatch
+):
+    """Each read may start the conversation's container, so an estimate is read in a few pairs
+    over the day, only in a free slot, and a full pool's refusal uses up none of them."""
+    from daimon.core import selfhosted_models
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+    from mux.errors import ProviderError
+
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    assert await _replay(sessions, _estimate_then_record()[:3], after=0, person="person-a") == 3
+    _harness(monkeypatch, [])
+    paths, read, full = [], [], range(30, 100)
+
+    class Harness:
+        async def request(self, method, path, **_):
+            paths.append(path)
+            if minute in full:
+                raise ProviderError("rate_limited", retryable=True, native_error_code="pool_full")
+            read.append(minute)
+            return {"events": [], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    rereads = SelfhostedRereads()
+    for minute in range(1, 26 * 60):
+        await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minute))
+        await rereads.wait()
+    assert len(read) == 8 and read[:2] == [1, 3] and read[2] >= 100, read
+    assert len([a for a, b in zip([-60, *read], read, strict=False) if b - a > 15]) == 4
+    assert len(paths) - len(read) <= 8, "a full pool is asked every ten minutes"
+    assert all(path.endswith("&if_room=true") for path in paths)
+
+
 @pytest.mark.timeout(5)
 async def test_waiting_for_rereads_yields_to_a_finished_reads_removal(sessions):
     """A read can be done while the callback that forgets it is still queued."""

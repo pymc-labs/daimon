@@ -344,6 +344,25 @@ MESSAGES_EXPECTED = Usage(50, 4, 9, 3, 6, 1, "0.01", "Anthropic", "gen-m")
             ),
             id="chat-own-key-adds-the-upstream-cost",
         ),
+        pytest.param(  # DeepInfra behind OpenRouter counts more reasoning than output
+            "chat_completions",
+            "application/json",
+            json.dumps(
+                {
+                    "id": "gen-c",
+                    "provider": "DeepInfra",
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 238,
+                        "cost": 0.0002,
+                        "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 400},
+                        "completion_tokens_details": {"reasoning_tokens": 274},
+                    },
+                }
+            ).encode(),
+            Usage(1200, 900, 238, 238, 300, 0, "0.0002", "DeepInfra", "gen-c"),
+            id="chat-subsets-larger-than-their-totals",
+        ),
         pytest.param(
             "responses",
             "text/event-stream",
@@ -657,6 +676,10 @@ RECORD: dict[str, JsonValue] = {
             {**RECORD, "num_search_results": 5, "is_byok": True, "upstream_inference_cost": 0.01},
             Usage(40, 8, 11, 3, None, 1, "0.010123", "Upstream", "gen-1"),
         ),
+        (
+            {**RECORD, "native_tokens_completion": 150, "native_tokens_reasoning": 161},
+            Usage(40, 8, 150, 150, None, 0, "0.000123", "Upstream", "gen-1"),
+        ),
         ({**RECORD, "native_tokens_completion": None}, None),
     ],
 )
@@ -750,7 +773,7 @@ async def test_an_estimate_is_replaced_by_the_record_that_appears_later(
     gateway = replace(provider("chat_completions"), usage_lookup="generation")
     relay_module.keep_looking(provider("chat_completions"), {}, emit, "r1", "m", "gen-1")
     assert "r1" not in relay_module.settling, "a provider without a lookup is never asked"
-    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1", age=0.0015)
+    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1", age=0.0015)  # a start
     relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1")  # once per request
     await relay_module.settling["r1"]
     assert "r1" not in relay_module.settling
@@ -764,7 +787,36 @@ async def test_an_estimate_is_replaced_by_the_record_that_appears_later(
             }
         ]
     else:
-        assert (len(asks), events) == (2, []), "only the marks past its age are asked"
+        assert (len(asks), events) == (3, []), "at once, then at the marks past its age"
+
+
+async def test_an_unusable_record_ends_the_asking_with_one_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A record that is whole but whose count is none is not asked for again: not by the quick
+    lookups, not at a settle mark, and its estimate names no generation to wait for."""
+    asks: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        asks.append(request)
+        return httpx.Response(200, json={"data": {**RECORD, "native_tokens_reasoning": -1}})
+
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: httpx.MockTransport(upstream))
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0, 0, 0))
+    monkeypatch.setattr(relay_module, "SETTLE_AT_S", (0.001, 0.002, 0.003))
+    events: list[dict[str, JsonValue]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append(data)
+
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    estimate = Usage(50, 0, 9, 0, generation_id="gen-1", estimated=True)
+    await relay_module.report(gateway, {}, emit, "r1", "m", estimate)
+    assert events == [relay_module.usage_record("r1", "m", replace(estimate, generation_id=None))]
+    assert (len(asks), len(caplog.records)) == (1, 1)
+    relay_module.keep_looking(gateway, {}, emit, "r2", "m", "gen-2")
+    await relay_module.settling["r2"]
+    assert (len(asks), len(caplog.records), len(events)) == (2, 2, 1)
 
 
 async def test_a_failed_lookup_still_reports_the_estimate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1197,14 +1249,14 @@ def ending(style: ApiStyle, usage: dict[str, JsonValue] | None) -> list[JsonValu
 async def test_a_whole_answer_whose_usage_is_missing_or_odd_is_billed_its_estimate(
     style: ApiStyle, odd: bool
 ) -> None:
-    """More reasoning than output is no usage to bill by; the answer still reaches the loop."""
+    """A negative count is no usage to bill by; the answer still reaches the loop."""
     counts: dict[str, JsonValue] = {
         "prompt_tokens": 9,
         "completion_tokens": 1,
-        "completion_tokens_details": {"reasoning_tokens": 2},
+        "completion_tokens_details": {"reasoning_tokens": -1},
         "input_tokens": 9,
         "output_tokens": 1,
-        "output_tokens_details": {"reasoning_tokens": 2, "thinking_tokens": 2},
+        "output_tokens_details": {"reasoning_tokens": -1, "thinking_tokens": -1},
     }
     answer = b"".join(sse(event) for event in ending(style, counts if odd else None))
     stream = {"content-type": "text/event-stream"}

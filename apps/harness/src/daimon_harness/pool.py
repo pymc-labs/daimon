@@ -53,6 +53,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.transport import sandbox_id
 from mux.drivers.selfhosted.wire import (
+    IF_ROOM,
     CompleteRequest,
     CompleteResponse,
     HealthResponse,
@@ -93,7 +94,7 @@ from .relay import (
     LOOP_HEADERS,
     MAX_BODY_BYTES,
     ROUTES,
-    SETTLE_AT_S,
+    SETTLE_FOR_S,
     USAGE_UNKNOWN,
     VIDEO_BODY_BYTES,
     fields,
@@ -121,8 +122,8 @@ REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization"
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
 REGISTRY_NAME: Final = "providers.json"
 GENERATIONS_KEPT: Final = 50_000  # the most generation ids one conversation keeps
-# A generation stays askable past the relay's last lookup of it, a day after it (`SETTLE_AT_S`).
-GENERATION_KEEP_S: Final = 2 * SETTLE_AT_S[-1]
+# A generation stays askable as long as the relay looks it up (`SETTLE_FOR_S`).
+GENERATION_KEEP_S: Final = SETTLE_FOR_S
 MODEL_REQUESTS: Final = 16  # one conversation's open model requests: its loop and its workers
 BUSY_GRACE_S: Final = 900.0  # past a turn's deadline, for its stop, cleanup and upload
 
@@ -495,15 +496,18 @@ class Pool:
         )
         conversation.last_seen = self.clock()
 
-    async def acquire(self, key: str, *, start: bool = True) -> Conversation | None:
-        """The key's conversation with one more request in flight, started first if `start`.
-        None when it has no container and `start` is false."""
+    async def acquire(
+        self, key: str, *, start: bool = True, if_room: bool = False
+    ) -> Conversation | None:
+        """The key's conversation with one more request in flight, started first if `start`
+        (with `if_room`, only in a free slot). None when it has no container and `start` is
+        false."""
         conversation = self.conversation(key)
         async with conversation.lock:
             if conversation.nonce is None:
                 if not start:
                     return None
-                await self.start(conversation)
+                await self.start(conversation, if_room=if_room)
             conversation.in_flight += 1
             conversation.last_seen = self.clock()
             return conversation
@@ -512,12 +516,13 @@ class Pool:
         conversation.in_flight -= 1
         conversation.last_seen = self.clock()
 
-    async def start(self, conversation: Conversation) -> None:
-        """Start a container and wait until it is ready. The caller holds the key's lock."""
+    async def start(self, conversation: Conversation, *, if_room: bool = False) -> None:
+        """Start a container and wait until it is ready, removing another one from a full pool
+        unless `if_room`. The caller holds the key's lock."""
         key = conversation.key
         async with self.capacity:
             if len(self.running()) + len(self.starting) >= self.config.max_running:
-                await self.evict(key)
+                await self.evict(key, if_room=if_room)
             self.starting.add(key)
         try:
             for directory in self.directories(key):
@@ -581,11 +586,11 @@ class Pool:
         stuck."""
         return self.clock() > self.named(conversation).busy_until
 
-    async def evict(self, key: str) -> None:
-        """Remove the least recently used container that is idle or overdue, else refuse `key`
-        with `pool_full`.
+    async def evict(self, key: str, *, if_room: bool = False) -> None:
+        """Remove the least recently used container that is idle or overdue, else (always with
+        `if_room`) refuse `key` with `pool_full`.
         The caller holds the capacity lock."""
-        candidates = [c for c in self.running() if not c.in_flight]
+        candidates = [c for c in self.running() if not c.in_flight and not if_room]
         for victim in sorted(candidates, key=lambda c: c.last_seen):
             if victim.lock.locked():
                 continue  # its holder may be a start waiting for the capacity lock held here
@@ -965,7 +970,8 @@ def create_pool_apps(
         key = key_of(request)
         if request.method == "POST" and request.url.path == "/v0/turns":
             pool.name_turn(key, await request.body())  # before any model request of the turn
-        conversation = await pool.acquire(key)
+        if_room = request.query_params.get(IF_ROOM) == "true"
+        conversation = await pool.acquire(key, if_room=if_room)
         assert conversation is not None
         return await pool.forward(conversation, request)
 

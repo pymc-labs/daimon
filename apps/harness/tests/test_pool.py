@@ -48,7 +48,7 @@ from daimon_harness.relay import MAX_BODY_BYTES, USAGE_UNKNOWN, VIDEO_BODY_BYTES
 from daimon_harness.service import capabilities, create_app
 from fastapi import HTTPException
 from mux.drivers.selfhosted.transport import sandbox_id
-from mux.drivers.selfhosted.wire import ModelEntry
+from mux.drivers.selfhosted.wire import IF_ROOM, ModelEntry
 from mux.testing.fake_model_server import say
 from mux.testing.fake_model_server.runner import serve
 from starlette.requests import ClientDisconnect, Request
@@ -1065,6 +1065,21 @@ async def test_the_cap_evicts_the_least_recently_used_idle_container(
         assert set(setup.runtime.containers) == {key(2), key(3)}
         for n in (2, 3):
             await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+
+
+async def test_a_read_nobody_waits_for_starts_only_in_a_free_slot(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=2) as setup:
+        background = {n: events(n) + f"&{IF_ROOM}=true" for n in (1, 2, 3)}
+        for n in (1, 2):
+            assert (await setup.client.get(background[n])).status_code == 200
+        reply = await setup.client.get(background[3])
+        assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
+        assert set(setup.runtime.containers) == {key(1), key(2)}, "no idle one makes room"
+        assert (await setup.client.get(background[1])).status_code == 200, "a running one answers"
+        assert (await setup.client.get(events(3))).status_code == 200, "a person's read makes room"
 
 
 async def test_eviction_passes_over_a_conversation_locked_while_it_probes(

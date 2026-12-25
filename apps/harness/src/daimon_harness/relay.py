@@ -140,14 +140,16 @@ def gateway_cost(usage: Mapping[str, object], cost: str = "cost") -> str | None:
 
 
 def checked(usage: Usage) -> Usage:
-    """Refuse counts the driver would reject: subsets larger than their total."""
-    if (
-        usage.cached_input_tokens > usage.input_tokens
-        or (usage.cache_write_tokens or 0) > usage.input_tokens
-        or usage.reasoning_tokens > usage.output_tokens
-    ):
-        raise ValueError("usage subset exceeds its total")
-    return usage
+    """Each subset cut to its total: some upstreams count more reasoning than output, and the
+    totals and the cost still bill the request. The driver takes no larger subset."""
+    cached = min(usage.cached_input_tokens, usage.input_tokens)
+    written = usage.cache_write_tokens
+    return replace(
+        usage,
+        cached_input_tokens=cached,
+        cache_write_tokens=None if written is None else min(written, usage.input_tokens - cached),
+        reasoning_tokens=min(usage.reasoning_tokens, usage.output_tokens),
+    )
 
 
 class Meter(ABC):
@@ -589,6 +591,8 @@ lookups: dict[str, asyncio.Task[None]] = {}
 # A request billed by its estimate is asked about again 1, 2, 4 ... 1024 minutes after it, and
 # a day after it: the gateway's record replaces the estimate when it appears (`keep_looking`).
 SETTLE_AT_S = (*(60.0 * 2**n for n in range(11)), 86_400.0)
+# A harness that starts asks at once about each estimate up to this old, whatever the mark.
+SETTLE_FOR_S = 2 * SETTLE_AT_S[-1]
 # Those estimates still asked about, by request id. The journal keeps them (an estimated `usage`
 # naming its generation), so a restart asks on; they never hold the harness busy.
 settling: dict[str, asyncio.Task[None]] = {}
@@ -699,9 +703,15 @@ def recorded_estimate(error: Mapping[str, object]) -> Usage | None:
         return None
 
 
+class UnusableRecord(ValueError):
+    """A gateway's record is whole, but a count in it is none: asking again changes nothing."""
+
+
 def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage | None:
-    """A gateway's record of one generation as usage, or None when a count is missing. It
+    """A gateway's record of one generation as usage, or None while a count is missing. It
     counts search results, not searches: any result is at least one search."""
+    if None in (record.get("native_tokens_prompt"), record.get("native_tokens_completion")):
+        return None
     results = record.get("num_search_results")
     try:
         return checked(
@@ -716,8 +726,8 @@ def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage 
                 generation_id=generation_id,
             )
         )
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise UnusableRecord(str(exc)) from None
 
 
 async def look_up(
@@ -727,7 +737,7 @@ async def look_up(
     delays: Sequence[float] | None = None,
 ) -> Usage | None:
     """Ask the provider what one request cost, after each delay (`LOOKUP_DELAYS_S`) until it
-    has recorded it in full."""
+    has recorded it in full. Raises `UnusableRecord` for a record that no later ask mends."""
     assert provider.usage_lookup is not None
     url = provider.base_url.rstrip("/") + "/" + provider.usage_lookup
     async with httpx.AsyncClient(
@@ -819,7 +829,8 @@ async def report_late(
 ) -> None:
     """The `usage` of a request already closed as `usage_unavailable`: the provider's record of
     it when the provider keeps one, else the estimate. It may land after the turn ended; the
-    host bills it then. A lookup that fails reports the estimate. A cancelled report emits
+    host bills it then. A lookup that fails reports the estimate, which names its generation
+    unless the record is unusable, so nothing asks for it again. A cancelled report emits
     nothing: the journal still shows the request open, and the next start reports it
     (`Supervisor.report_unsettled`)."""
     found = None
@@ -830,6 +841,8 @@ async def report_late(
             logger.warning(
                 "relay.lookup_failed request_id=%s error=%s", request_id, type(exc).__name__
             )
+            if isinstance(exc, UnusableRecord):
+                estimate = replace(estimate, generation_id=None)
     try:
         await emit("usage", usage_event(provider, request_id, model, found or estimate))
     except Exception as exc:
@@ -861,15 +874,20 @@ def keep_looking(
     request_id: str,
     model: str,
     generation_id: str,
-    age: float = 0.0,
+    age: float | None = None,
 ) -> None:
-    """Ask again, at each `SETTLE_AT_S` mark past `age` seconds since a request was billed by
-    its estimate, for the provider's record of it, and emit it as the request's usage when
-    found. Once per request, in its own task; a provider with no lookup is never asked."""
+    """Ask again, at each `SETTLE_AT_S` mark since a request was billed by its estimate, for the
+    provider's record of it, and emit it as the request's usage when found. A harness that
+    starts gives the estimate's `age` in seconds: it asks at once, as it may stop before the
+    next mark, then at the marks left. Once per request, in its own task; a provider with no
+    lookup is never asked."""
     if provider.usage_lookup is None or request_id in settling:
         return
-    marks = [at for at in SETTLE_AT_S if at > age]
-    delays = [mark - before for before, mark in zip((age, *marks), marks, strict=False)]
+    since = age or 0.0
+    marks = [at for at in SETTLE_AT_S if at > since]
+    delays = [mark - before for before, mark in zip((since, *marks), marks, strict=False)]
+    if age is not None and age < SETTLE_FOR_S:
+        delays.insert(0, 0.0)
 
     async def ask() -> None:
         try:
@@ -880,7 +898,7 @@ def keep_looking(
                 "relay.settle_failed request_id=%s error=%s", request_id, type(exc).__name__
             )
 
-    if marks:
+    if delays:
         settling[request_id] = task = asyncio.create_task(ask())
         task.add_done_callback(lambda _: settling.pop(request_id, None))
 
@@ -968,7 +986,7 @@ async def forward(
     `web_search` adds the provider's search tool to the body (see `with_extras`); a refused
     search raises before anything is recorded. On exit exactly one usage outcome is emitted: a
     request that never connected is a zero `usage`, a whole answer whose usage is missing or
-    adds up wrong is its estimate, and one cut before its end is `usage_unavailable`, followed
+    malformed is its estimate, and one cut before its end is `usage_unavailable`, followed
     by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """

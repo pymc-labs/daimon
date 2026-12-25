@@ -394,7 +394,8 @@ async def test_a_restart_between_an_estimate_and_its_record_asks_on(
         await asyncio.gather(*settling.values())
     ((generation, delays),) = gateway
     assert generation == "gen-1" and delays is not None
-    assert len(delays) == len(SETTLE_AT_S) and 0 < sum(delays) <= SETTLE_AT_S[-1]
+    assert delays[0] == 0, "asked at once: the container may stop before the next mark"
+    assert len(delays) == 1 + len(SETTLE_AT_S) and 0 < sum(delays) <= SETTLE_AT_S[-1]
     assert usages(tmp_path) == [(0, True), (9, False)]
 
 

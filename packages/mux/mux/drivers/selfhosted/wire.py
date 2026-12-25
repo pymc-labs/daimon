@@ -152,6 +152,9 @@ MODEL_INCOMPLETE = "model_incomplete"
 DAIMON_UNREACHABLE = "daimon_unreachable"
 # The pool manager's refusal of a request while every container it may run is mid-reply.
 POOL_FULL = "pool_full"
+# The query key, `true`, of an events read nobody waits for: the pool manager starts a container
+# for it only while a slot is free, else refuses it with `POOL_FULL`. A lone harness ignores it.
+IF_ROOM = "if_room"
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"
