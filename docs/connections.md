@@ -28,7 +28,7 @@ If the server needs a key or a sign-in, the form or the link follows. The same p
 
 A server they can already use needs no card. A server someone else added for themselves alone gets a card of its own.
 
-A coding tool at Daimon's address lists and uses connections but adds none. Add one in chat.
+A coding tool adds a connection for the person alone, without a card, if the server answers.
 
 <!-- knowledge: web -->
 In the web app, open Integrations, then Connections, press **Add connection** and give a name and an address. If the server wants a key, the panel that opens asks for it. A server that does not answer is not added.
@@ -83,7 +83,7 @@ Each tool of a connection has one level, for agents and coding tools alike:
 | Ask first | An agent asks the person on a card before each use. A coding tool is told to ask the person. |
 | Full access | The tool runs without a question. |
 
-Only an admin sets a level. Nobody can use a tool before that. A tool that reads starts with Full access, one that changes things with Ask first. Daimon goes by what the server says, else by the tool's name.
+Only an admin sets a level. The person who added a connection uses its tools meanwhile, until an admin reviews them. A tool that reads starts with Full access, one that changes things with Ask first, by what its server says, else its name.
 
 A tool whose text changes waits again, with its old level proposed, or a stricter one if a read became a change. No access holds for every wording. The first approved share approves the tools its card names, with the levels it shows. A later share approves none.
 
