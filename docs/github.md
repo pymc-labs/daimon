@@ -153,7 +153,7 @@ never runs it.
 
 DeepSeek V4.1 Flash writes the reviews, on the paying workspace's harness. OpenRouter
 sends the code only to hosts that keep none of it. Gemini answers the questions
-when a Gemini key is set, and DeepSeek does otherwise.
+when `DAIMON_CHANNEL_GEMINI_KEY` is set, and DeepSeek does otherwise.
 
 Each review takes one of the harness's containers while it runs, and waits when
 all are busy. If conversations use the same harness, keep
