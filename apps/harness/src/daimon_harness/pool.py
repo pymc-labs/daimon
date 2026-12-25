@@ -700,9 +700,18 @@ class Pool:
     async def stop(self) -> None:
         await asyncio.gather(*(self.remove(c.key) for c in self.running()))
 
-    async def forward(self, conversation: Conversation, request: Request) -> Response:
-        """Send the request to the conversation's container with its bearer, and stream the
-        answer back unchanged. Releases the conversation when the answer ends."""
+    async def restart(self, conversation: Conversation, nonce: str | None) -> None:
+        """Start the container again if the one `nonce` names is gone: killed from outside,
+        crashed, or out of memory."""
+        async with conversation.lock:
+            if conversation.nonce is not None:
+                if conversation.nonce != nonce or await self.state(conversation) != "broken":
+                    return  # another request started it, or it answers again
+                with contextlib.suppress(PoolRuntimeError, httpx.HTTPError):
+                    await self.drop(conversation)  # `start` removes it again, or reports why not
+            await self.start(conversation)
+
+    async def send(self, conversation: Conversation, request: Request) -> httpx.Response:
         assert conversation.client is not None
         headers = {n: v for n in REQUEST_HEADERS if (v := request.headers.get(n)) is not None}
         query = f"?{request.url.query}" if request.url.query else ""
@@ -712,8 +721,18 @@ class Pool:
             headers=headers,
             content=request.stream() if request.method == "POST" else None,
         )
+        return await conversation.client.send(upstream, stream=True)
+
+    async def forward(self, conversation: Conversation, request: Request) -> Response:
+        """Send the request to the conversation's container with its bearer, and stream the
+        answer back unchanged. Releases the conversation when the answer ends."""
+        nonce = conversation.nonce
         try:
-            reply = await conversation.client.send(upstream, stream=True)
+            try:
+                reply = await self.send(conversation, request)
+            except httpx.ConnectError:  # nothing was sent, so sending it again runs it once
+                await self.restart(conversation, nonce)
+                reply = await self.send(conversation, request)
         except BaseException as exc:  # a cut upload too, or its slot is never given back
             self.release(conversation)
             if not isinstance(exc, httpx.TransportError):

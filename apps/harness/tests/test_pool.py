@@ -958,6 +958,36 @@ async def test_a_busy_container_is_kept_and_a_crashed_one_removed(setup: Setup) 
     assert KEY not in setup.runtime.containers and setup.pool.running() == []
 
 
+async def test_a_container_that_died_is_started_again_for_the_next_message(setup: Setup) -> None:
+    """The message that finds it gone runs, once, and requests beside it share the start."""
+    url = "/v0/turns?session_id=session-1"
+    await setup.client.post(url, json=turn("hello"), headers=SSE)
+    await until_state(setup, KEY, "idle")
+    await setup.runtime.crash(KEY)
+    reply, listed = await asyncio.gather(
+        setup.client.post(url, json=turn("hello", turn_id="turn-2", key="key-2"), headers=SSE),
+        setup.client.get(events()),
+    )
+    assert (reply.status_code, listed.status_code) == (200, 200)
+    assert "turn_ended" in reply.text
+    assert setup.containers.started == [KEY, KEY], "started again once"
+    after = (await setup.client.get(events())).json()["events"]
+    ended = [e["turn_id"] for e in after if e["type"] == "turn_ended"]
+    assert ended == ["turn-1", "turn-2"], "each message ran once, with the first still there"
+    assert setup.pool.conversations[KEY].in_flight == 0
+
+
+async def test_a_container_that_does_not_come_back_gives_the_slot_back(setup: Setup) -> None:
+    await setup.client.get(events())
+    await setup.runtime.crash(KEY)
+    setup.pool.config = replace(setup.pool.config, start_timeout_s=0.3)
+    setup.containers.broken = True
+    reply = await setup.client.get(events())
+    assert (reply.status_code, reply.json()["detail"]) == (503, "pool_start_failed")
+    assert setup.containers.started == [KEY, KEY], "tried once"
+    assert setup.pool.conversations[KEY].in_flight == 0
+
+
 async def test_a_container_busy_past_every_deadline_is_reaped_and_evicted(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

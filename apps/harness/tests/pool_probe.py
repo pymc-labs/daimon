@@ -501,6 +501,12 @@ async def lifecycle(fake: FakeModelServer) -> str:
         need(marker in shown, f"the resumed conversation lost its file: {shown}")
         resumed = await containers(key, running=True)
         need(len(resumed) == 1 and resumed != started, "a resume did not start a fresh container")
+
+        await run("docker", "kill", resumed[0])
+        ctx.script(say("back"))
+        third = await ctx.run_turn()
+        need(third.outcome == "completed", f"the turn after a kill ended {third.outcome}")
+        need(await containers(key, running=True) != resumed, "the killed container still runs")
     return key
 
 
