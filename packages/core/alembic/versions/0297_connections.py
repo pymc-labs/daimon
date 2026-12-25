@@ -14,17 +14,18 @@ its server (`answers_per_person`, `kept_to_spaces`, `withdrawn`). `workspace_mem
 records whether Slack or Teams lists a member as a guest (empty: not recorded), so "everyone here"
 can leave out a guest of the same workspace. `connection_moves` keeps each server an agent had that
 became a connection, exact enough to put back, and `connections.approve_until` lets the first
-listing of one in. `tenants.servers_open_until` is until when a server found in a definition is
-moved with its tools approved as they are: a week for the workspaces that exist now, never for
-later ones. `agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
-without an owner instead of an admin-only one. The credential form gains the `connect` and
-`connection_sign_in` kinds, the `connection_id` they are for and what a `connect` card showed. It
-and `task_continuations` record whether the person's own turn began them (`own_turn`).
-`write_proofs.allowed_by` marks a write an admin's full access allowed, with no card;
-`company_data_changes` and `file_grants` leave out the agent and conversation of what a person's
-own app does itself. Contract only for the replaced checks on `credential_requests.kind` and
-`write_proofs`, which accept everything the release still running writes, and the columns that may
-now be empty, which that release reads as no owner or never looks for.
+listing of one in. `tenants.servers_held` keeps the servers of the workspaces that exist now where
+they are until an operator starts the move, and `tenants.servers_open_until` is until when, from
+then on, one is moved with its tools approved as they are. `agent_owner.owner_account_id` may be
+empty, so a deleted owner leaves a member's agent without an owner instead of an admin-only one.
+The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id` they
+are for and what a `connect` card showed. It and `task_continuations` record whether the person's
+own turn began them (`own_turn`). `write_proofs.allowed_by` marks a write an admin's full access
+allowed, with no card; `company_data_changes` and `file_grants` leave out the agent and
+conversation of what a person's own app does itself. Contract only for the replaced checks on
+`credential_requests.kind` and `write_proofs`, which accept everything the release still running
+writes, and the columns that may now be empty, which that release reads as no owner or never looks
+for.
 
 downgrade: destructive
 schema: contract
@@ -394,12 +395,10 @@ def upgrade() -> None:
         ),
         _one_of("connection_moves", "needs", "'https', 'key'", nullable=True),
     )
-    # The default fills only the workspaces that exist now, without rewriting the table.
-    op.execute(
-        "ALTER TABLE tenants ADD COLUMN servers_open_until timestamptz "
-        "DEFAULT (now() + interval '7 days')"
-    )
-    op.execute("ALTER TABLE tenants ALTER COLUMN servers_open_until DROP DEFAULT")
+    # The first default fills only the workspaces that exist now, without rewriting the table.
+    op.execute("ALTER TABLE tenants ADD COLUMN servers_held boolean NOT NULL DEFAULT true")
+    op.execute("ALTER TABLE tenants ALTER COLUMN servers_held SET DEFAULT false")
+    op.add_column("tenants", sa.Column("servers_open_until", sa.DateTime(timezone=True)))
 
     op.alter_column("agent_owner", "owner_account_id", nullable=True)
     op.drop_constraint("fk_agent_owner_accounts", "agent_owner", type_="foreignkey")
@@ -453,6 +452,7 @@ def downgrade() -> None:
         f"CHECK (kind IN ({_KINDS}))"
     )
     op.drop_column("tenants", "servers_open_until")
+    op.drop_column("tenants", "servers_held")
     op.drop_table("connection_moves")
     op.drop_table("connection_run_asks")
     op.drop_table("connection_consents")

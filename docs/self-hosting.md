@@ -195,23 +195,26 @@ copied rows do not come back.
 
 ### Move agents' servers to connections
 
-An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. The scheduler does this when it starts, then each hour until nothing is left. An agent's next turn moves its servers too. The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url). Without it agents keep their servers, and the log says `connection.move_skipped` each hour.
+An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. An upgrade moves nothing: agents keep their servers until you start the move. Start it within days, and before the next release. Until then nobody can replace such a server's key or sign in to it again on the agent. Whoever has to can add the server as a connection of their own.
 
-An agent waits until Daimon can tell who could ask it and has loaded the workspace's member list. That takes minutes, and at most 7 days. Until then the agent works as before.
+The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url).
 
-To see what moves before it does, stop every process first. An older one does not know the connections, and a started scheduler moves the servers at once. Use the same Compose profiles in each command:
-
-1. Stop Daimon with the version you have: `docker compose stop --timeout 95`.
-2. Check out the release, then build and migrate: `docker compose build && docker compose run --rm init`. With published images, use `docker compose pull` instead of `build`.
-3. Read what would move and who has to do something. A server marked `waits` stays with its agent until Daimon can tell:
+1. Upgrade as usual.
+2. Read what would move and who has to do something. This changes nothing. A server marked `waits` stays with its agent until Daimon can tell who could ask it, at most 7 days:
 
     ```bash
     docker compose run --rm init "daimon connections move --dry-run"
     ```
 
-4. Start Daimon: `docker compose up -d`. It moves the servers by itself. `daimon connections move` does it by hand.
+3. Start the move, for one workspace with the `--tenant` the last step printed, or for all:
 
-To go back to an older version, stop Daimon, run the command below and start the older version. This version moves the servers again when it starts. A sign-in or key changed after the move may have to be entered again.
+    ```bash
+    docker compose run --rm init "daimon connections move"
+    ```
+
+The scheduler goes on each hour until nothing is left. An agent's next turn moves its servers too.
+
+To go back to an older version after the move started, run the command below first. It puts the servers back, and they stay until you start the move again. A sign-in or key changed after the move may have to be entered again.
 
 ```bash
 docker compose run --rm init "daimon connections move --undo"
@@ -233,7 +236,7 @@ In the web app, admins also decide on the Connections tab.
 
 Two agents that had one server with the same key and the same tool rules share one connection. The agent goes on using the server's old name. A tool rule, a workflow step or an entry in [`unattended_writes`](configuration.md#daimon_tool_safety__unattended_writes) for that name still counts, and the strictest rule wins.
 
-Routines, watches and workflows need no new yes from the person they run for, nor does an agent in the channels it is kept to. When someone else starts a workflow by a mention, their first run is refused and they are asked once. Elsewhere an agent may ask a person once in each conversation.
+Routines, watches and workflows need no new yes from the person they run for, nor does an agent in the channels it is kept to, or in a private chat with someone named or signed in. When someone else starts a workflow by a mention, their first run is refused and they are asked once. Elsewhere an agent may ask a person once in each conversation.
 
 Tools a server lists within 7 days are approved with what each could do before, and a tool that was off stays off. After that an admin reviews them. A tool that changes something then asks first in chat, and goes on in routines and workflows where `unattended_writes` or an admin's grant let it.
 

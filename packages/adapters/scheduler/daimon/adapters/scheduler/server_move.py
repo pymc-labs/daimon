@@ -1,5 +1,5 @@
-"""Moves the outside servers in agents' definitions to connections (`connections.move_sweep`) when
-the scheduler starts, then every hour until none is left."""
+"""Moves the outside servers in agents' definitions to connections (`connections.move_sweep`), every
+hour from when an operator started it until none is left."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from daimon.core.connections.move_sweep import sweep
 log = structlog.get_logger(__name__)
 
 _AGAIN: Final = timedelta(hours=1)
+_AFTER_TROUBLE: Final = timedelta(minutes=5)
 
 
 @dataclass
@@ -22,8 +23,6 @@ class ServerMove:
     deps: CallDeps
     due: datetime | None
     """When to look next; None once nothing is left."""
-    started: bool = False
-    """A sweep ran to its end, so what `undo` puts back from then on stays."""
 
 
 @scheduler_step
@@ -33,10 +32,10 @@ async def move_servers(state: ServerMove) -> None:
         return
     state.due = now + _AGAIN
     try:
-        done = await sweep(state.deps, again=not state.started)
+        swept = await sweep(state.deps)
     except Exception:  # named boundary: nothing in the move may end the scheduler's other loops
         log.exception("connection.sweep_failed")
+        state.due = now + _AFTER_TROUBLE
         return
-    state.started = state.started or done is not None
-    if done:
+    if swept is not None and not swept.left and not swept.held:
         state.due = None

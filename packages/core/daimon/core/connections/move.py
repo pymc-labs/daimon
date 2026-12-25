@@ -7,11 +7,15 @@ shares them, writes the yeses that keep things working and notes what the defini
 because of it whose agent they could not ask that day (`could_ask`). While that cannot be said
 yet, and the workspace's days for it are not over, an agent keeps its servers (`NotYet`).
 
-`move_sweep` runs it for every agent when Daimon starts. `before_turn` runs it for an agent that
-still holds one when a turn begins, without asking the server anything. `undo` puts all of it back.
+A new version moves nothing by itself: the workspaces it finds are held (`tenants.servers_held`)
+and their agents go on as before, until an operator who read what would move starts it with
+`daimon connections move`. Then `move_sweep` runs it for every agent, and `before_turn` for one that
+still holds a server when a turn begins, without asking the server anything. `undo` puts all of it
+back and holds the workspace again.
 
-**Goes with the next release.** An install passes through this one, so by then no definition holds
-an outside server and no agent waits (`tenants.servers_open_until` is empty everywhere):
+**Goes with the next release.** An install passes through this one and starts the move, so by then
+no definition holds an outside server and no agent waits (`tenants.servers_held` is false and
+`tenants.servers_open_until` empty everywhere):
 
 - the move: this module, `move_sweep`, `move_runs`, `could_ask`, `definitions` and `move_notices`
   with `chat_cards.follow_connection_requests`' last line, the calls of `before_turn` (chat turns,
@@ -22,7 +26,7 @@ an outside server and no agent waits (`tenants.servers_open_until` is empty ever
 - the tools as they were: `review._approve_as_found` and `connections.approve_until`, with
   `moved.said`, `Safety`, `level`, `same_terms` and `rules_for`;
 - the turns that were running that day: `moved.still_served` and `Connector.moved_to`;
-- `tenants.servers_open_until`, and of `connection_moves` all but the names below.
+- those two columns, and of `connection_moves` all but the names below.
 
 **Stays:** the name an agent had for a server, which its instructions, rules and steps still say.
 `agent_use` and `agent_servers` read it for a turn (`moved.handles`, `signed_in`), `agent_safety`
@@ -113,9 +117,9 @@ async def before_turn(
     fernet: MultiFernet | None,
     cache: ResolverCache | None = None,
 ) -> BetaManagedAgentsAgent:
-    """The agent a turn begins on: moved first where its definition still holds an outside server.
-    The server is not asked, so a slow one holds up no turn. What cannot be moved now stays as
-    it is and the turn goes on."""
+    """The agent a turn begins on: moved first where its definition still holds an outside server
+    and the move was started. The server is not asked, so a slow one holds up no turn. What cannot
+    be moved now stays as it is and the turn goes on."""
     if settings is None or not outside_servers(agent, settings):
         return agent
     agent_id = str(agent.id)
@@ -133,31 +137,26 @@ async def before_turn(
 
 
 async def move_agent(
-    deps: CallDeps, tenant_id: uuid.UUID, agent_id: str, *, again: bool = False
+    deps: CallDeps, tenant_id: uuid.UUID, agent_id: str
 ) -> BetaManagedAgentsAgent | None:
     """Move every outside server of one agent, and answer with the agent as it is then; None when
-    it is gone. One that `undo` put back is moved again only with `again`. Raises `NotYet`."""
+    it is gone, or its workspace is held. Raises `NotYet`."""
     sessions = deps.upstream.sessions
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
-
-    async def left(session: AsyncSession, servers: Sequence[Server]) -> list[Server]:
-        rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
-        back = {row.name for row in rows if row.undone_at is not None and not again}
-        return [server for server in servers if server.name not in back]
-
+    async with sessions() as session:
+        if await moves.held(session, tenant_id=tenant_id):
+            return None
+        until = await moves.open_until(session, tenant_id=tenant_id)
     try:
         # Read before the lock, which holds a database connection this may need too.
         agent, servers = await definitions.read(deps, tenant_id, agent_id)
-        async with sessions() as session:
-            servers = await left(session, servers)
-            until = await moves.open_until(session, tenant_id=tenant_id)
         if not servers:
             return agent
         asked = await who_could_ask(deps, tenant_id, agent)
         if waits(asked, until, deps.upstream.clock()):
             raise NotYet
         async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
-            if not (servers := await left(session, servers)):
+            if await moves.held(session, tenant_id=tenant_id):  # an `undo` came between
                 return agent
             place = await Place.read(session, deps, tenant_id, agent)
             place = await place.asked_by(asked, agent)
@@ -310,7 +309,9 @@ class Place:
                 session, tenant_id=tenant_id, account_id=manager, chat_admin=False
             )
             manager = None if role is None or is_admin(role) else manager
-        until = await moves.open_until(session, tenant_id=tenant_id)
+        late = await moves.open_until(
+            session, tenant_id=tenant_id
+        ) is None and not await moves.held(session, tenant_id=tenant_id)
         provider = await agent_native_provider(
             session, tenant_id=tenant_id, agent_id=agent_id, agent_name=agent.name
         )
@@ -322,7 +323,7 @@ class Place:
             agent.name,
             ours,
             manager,
-            until is None,
+            late,
             provider is None and not is_record(agent_id),
             await agent_tool_rules.list_rules(session, tenant_id=tenant_id, agent_id=agent_id),
             deps.upstream.fernet,
@@ -716,8 +717,9 @@ class Place:
 
     async def _allow(self, conn: ConnectionRow, signed_in: Collection[uuid.UUID]) -> None:
         """The channel yeses of an agent kept to channels, for its people and with no person for
-        those from outside, and the standing yes of its routines, watches and workflows. What
-        uses a person's own sign-in is allowed only for who had one."""
+        those from outside, each known person's for their private chats, and the standing yes of
+        its routines, watches and workflows. What uses a person's own sign-in is allowed only for
+        who had one."""
         own, askers = conn.sign_in == "person", self.askers
 
         async def allow(channel: str, account_id: uuid.UUID | None) -> None:
@@ -737,6 +739,11 @@ class Place:
                 await allow(channel, None)
         # A yes opens nothing its person does not reach, so it also waits for the admin's pick.
         owners = signed_in if own else askers.people or None
+        for account_id in sorted(owners or ()):
+            key = connection_consents.private_key(
+                tenant_id=self.tenant_id, account_id=account_id, agent_id=self.agent_id
+            )
+            await connection_consents.allow(self.session, key, conn.id)
         await move_runs.allow(
             self.session, self.tenant_id, self.agent_id, askers.tasks, conn.id, owners
         )
@@ -788,9 +795,10 @@ class Undone:
 
 async def undo(deps: CallDeps, tenant_id: uuid.UUID) -> list[Undone]:
     """Put every moved server of a workspace back into its agent's definition, with each
-    person's sign-in, for going back to a version that knows no connections of agents. The
-    connections stay. Safe to repeat."""
-    async with deps.upstream.sessions() as session:
+    person's sign-in, for going back to a version that knows no connections of agents, and hold
+    the workspace, so nothing moves again by itself. The connections stay. Safe to repeat."""
+    async with deps.upstream.sessions.begin() as session:
+        await moves.hold(session, tenant_id=tenant_id)
         rows = await moves.list_moves(session, tenant_id=tenant_id)
     done: list[Undone] = []
     for agent_id, name in {r.agent_id: r.agent_name for r in rows if _in_place(r)}.items():
@@ -812,8 +820,8 @@ def _in_place(row: MoveRow) -> bool:
 async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Undone | None:
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
-    # The provider is asked under the lock here, as the move does not. Marked first, an agent would
-    # lose the server to a crash; changed first, a turn would move it out again before the mark.
+    # The provider is asked under the lock here, as the move does not: marked first, an agent would
+    # lose the server to a crash.
     # An agent gone at the provider rolls all of it back, so no sign-in goes to it. It has nothing
     # to put back: its rows are then marked undone in a transaction of their own.
     try:

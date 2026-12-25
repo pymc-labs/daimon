@@ -171,19 +171,59 @@ async def unlisted(session: AsyncSession, *, now: datetime) -> list[tuple[uuid.U
     return [(tenant_id, connection_id) for tenant_id, connection_id in rows]
 
 
+async def held(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
+    """Whether the workspace's agents keep their servers until an operator starts the move."""
+    return bool(await session.scalar(select(Tenant.servers_held).where(Tenant.id == tenant_id)))
+
+
 async def open_until(session: AsyncSession, *, tenant_id: uuid.UUID) -> datetime | None:
-    """Until when an agent of the workspace may wait for its move. None: closed, and an admin
-    reviews the tools of a server found in a definition since."""
+    """Until when an agent of a workspace that was started may wait for its move. None: held, or
+    closed, and then an admin reviews the tools of a server found in a definition since."""
     return await session.scalar(select(Tenant.servers_open_until).where(Tenant.id == tenant_id))
 
 
-async def set_open_until(
-    session: AsyncSession, until: datetime | None, *, tenant_id: uuid.UUID | None = None
-) -> bool:
-    """Close one workspace (None), or put off the end for every workspace still open. Answers
-    whether any was open."""
-    stmt = update(Tenant).where(Tenant.servers_open_until.is_not(None))
-    if tenant_id is not None:
-        stmt = stmt.where(Tenant.id == tenant_id)
-    closed = await session.scalars(stmt.values(servers_open_until=until).returning(Tenant.id))
-    return bool(closed.all())
+async def any_left(session: AsyncSession) -> bool:
+    """Whether any workspace is held or not closed yet."""
+    left = select(Tenant.id).where(Tenant.servers_held | Tenant.servers_open_until.is_not(None))
+    return await session.scalar(left.limit(1)) is not None
+
+
+async def unopened(session: AsyncSession) -> list[uuid.UUID]:
+    """The held workspaces with a data server whose tools nothing let in yet."""
+    rows = await session.scalars(
+        select(Connection.tenant_id)
+        .join(Tenant, Tenant.id == Connection.tenant_id)
+        .where(
+            Tenant.servers_held,
+            Tenant.archived_at.is_(None),
+            Connection.kept_to_spaces,
+            Connection.reviewed.is_(False),
+            Connection.approve_until.is_(None),
+        )
+        .distinct()
+    )
+    return list(rows)
+
+
+async def hold(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+    await session.execute(
+        update(Tenant)
+        .where(Tenant.id == tenant_id)
+        .values(servers_held=True, servers_open_until=None)
+    )
+
+
+async def start(session: AsyncSession, until: datetime, tenants: Collection[uuid.UUID]) -> None:
+    """Let go those of the workspaces that are held; one started before keeps its days."""
+    await session.execute(
+        update(Tenant)
+        .where(Tenant.id.in_(tenants), Tenant.servers_held)
+        .values(servers_held=False, servers_open_until=until)
+    )
+
+
+async def close(session: AsyncSession, *, tenant_id: uuid.UUID) -> None:
+    """No agent of the workspace is left, or its days are over."""
+    await session.execute(
+        update(Tenant).where(Tenant.id == tenant_id).values(servers_open_until=None)
+    )

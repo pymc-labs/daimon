@@ -163,6 +163,7 @@ from daimon.core.company_data_calls import CallLog
 from daimon.core.config import Settings, load_settings
 from daimon.core.connections import declared
 from daimon.core.connections.deps import build as build_connection_deps
+from daimon.core.connections.move_sweep import open_data_servers
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory, build_writer_engine
 from daimon.core.defaults.loader import parse_deployment_default
@@ -529,6 +530,7 @@ def create_mcp_app(
                 else nullcontext()
             ):
                 await declared.refresh(effective_sessionmaker, effective_settings.mcp_identity)
+                await open_data_servers(runtime.connections)
                 yield
         finally:
             mark_shutting_down()

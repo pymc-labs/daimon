@@ -298,8 +298,15 @@ class Install:
                 preview_digest="p",
             )
 
+    async def start_move(self) -> None:
+        """What the operator's command does before it sweeps."""
+        async with self.sessions.begin() as session:
+            await connection_moves.start(session, self.now + move.APPROVE_FOR, [self.tenant_id])
+
     async def sweep(self) -> bool | None:
-        return await move_sweep.sweep(self.deps, again=True, pace_s=0)
+        """Whether nothing is left of what was started."""
+        swept = await move_sweep.sweep(self.deps, pace_s=0)
+        return None if swept is None else not swept.left
 
     async def turn(self) -> BetaManagedAgentsAgent:
         """The agent a message in chat begins its turn on."""
@@ -390,9 +397,37 @@ async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -
     assert await move.undo(install.deps, install.tenant_id) == [], "nothing is left to undo"
 
     await install.sweep()
+    await install.turn()
+    assert len(install.servers()) == 1, "it stays until an operator starts the move again"
+    await install.start_move()
+    await install.sweep()
     assert [c.id for c in await install.held()] == [conn.id], "the same connection again"
     assert await install.shared(conn) == {("approved", None)}
     assert install.servers() == []
+
+
+async def test_nothing_moves_until_an_operator_starts_it(install: Install) -> None:
+    """A release alone changes nothing for anyone, however long it waits, but for the data
+    servers, which this version reaches only as connections."""
+    await _declare(install)
+    install.agent("agent_1")
+    install.agent()
+    async with install.sessions.begin() as session:
+        await connection_moves.hold(session, tenant_id=install.tenant_id)
+    install.now = NOW + timedelta(days=30)
+    swept = await move_sweep.sweep(install.deps, pace_s=0)
+    assert swept == move_sweep.Swept(left=False, held=True), "looked at again next hour"
+    assert (await install.turn()).mcp_servers, "nor does a turn move it"
+    assert len(install.servers()) == len(install.servers("agent_1")) == 1
+    [ledger] = await install.held("agent_1")
+    assert ledger.signed_server == "ledger" and await install.held() == []
+    planned = await move_sweep.plan(install.deps, [install.tenant_id])
+    assert {each.agent_name for each in planned} == {"agent_1", AGENT_ID}
+
+    await install.start_move()
+    assert await install.sweep() and install.servers() == []
+    [conn] = await install.held()
+    assert (await install.levels(conn))["search"] == "full", "its week counts from the start"
 
 
 async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
@@ -521,6 +556,20 @@ async def test_own_sign_ins_move_beside_a_shared_key(install: Install, provider:
         {shared.id: "docs"},
     ], "the agent's word is their own where they signed in, else the shared one"
     assert "Bearer 101 access" in install.asked_with, "their sign-in still works"
+    async with install.sessions() as session:
+        yes = [
+            await connection_consents.held(
+                session,
+                connection_consents.private_key(
+                    tenant_id=install.tenant_id, account_id=person.account_id, agent_id=AGENT_ID
+                ),
+                now=install.now,
+            )
+            for person in (ana, ben)
+        ]
+    assert [set(each) for each in yes] == [{own.id}, set()], (
+        "in private chats it goes on with no question, for who signed in themselves"
+    )
 
     await move.undo(install.deps, install.tenant_id)
     async with install.sessions() as session:
@@ -653,25 +702,19 @@ async def test_a_move_stopped_halfway_is_finished(install: Install) -> None:
 
 
 async def test_without_a_public_address_the_agent_keeps_its_server(install: Install) -> None:
-    """Nothing could reach a connection there, so the move leaves the agent and says why. Its
-    days count from when there is one."""
+    """Nothing could reach a connection there, so the move leaves the agent and says why."""
     install.agent()
     there = install.deps
     nowhere = there.settings.model_copy(update={"mcp": McpSettings()})
     install.deps = dataclasses.replace(there, settings=nowhere)
-    install.now = NOW + timedelta(days=6)
     with capture_logs() as logs:
-        assert await install.sweep() is False, "its days are put off again next hour"
+        assert await install.sweep() is False, "it is looked at again next hour"
     [skipped] = [each for each in logs if each["event"] == "connection.move_skipped"]
     assert skipped["reason"] == "DAIMON_MCP__PUBLIC_URL is not set"
     assert install.servers() and not await install.held()
 
-    install.now, install.deps = NOW + timedelta(days=12), there
-    assert await install.sweep()
-    [conn] = await install.held()
-    assert (await install.levels(conn))["search"] == "full", "and its tools go on as they are"
-    install.deps = dataclasses.replace(there, settings=nowhere)
-    assert await install.sweep(), "a closed workspace has nothing to put off"
+    install.deps = there
+    assert await install.sweep() and install.servers() == []
 
 
 async def test_one_workspace_s_trouble_stops_no_other(install: Install) -> None:
@@ -924,6 +967,27 @@ async def test_an_operator_s_servers_go_to_who_could_ask_their_agents(install: I
     assert covered == {pack.id, ledger.id}, "each of them"
     assert await install.levels(pack) == {"summary": "ask", "book": "ask", "wipe": "none"}
     assert (await install.levels(ledger))["summary"] == "full", "a read of the declaration"
+
+
+async def test_company_data_works_before_the_first_sweep(install: Install) -> None:
+    """A release replaces the MCP service first, and people go on asking meanwhile."""
+    async with install.sessions.begin() as session:
+        await connection_moves.hold(session, tenant_id=install.tenant_id)
+    await _declare(install)
+    install.agent("agent_1", name="docs", url=URL)
+    before = install.servers("agent_1")
+
+    await move_sweep.open_data_servers(install.deps)
+
+    async with install.sessions.begin() as session:
+        rows = await store.list_connections(session, tenant_id=install.tenant_id)
+        [ledger] = [conn for conn in rows if conn.signed_server == "ledger"]
+        assert await connection_moves.unopened(session) == [], "a later start asks no provider"
+        listed = [{"name": name} for name in ("summary", "book")]
+        await review.note_listing(session, ledger, listed, now=install.now)
+        assert await connection_moves.unopened(session) == [], "nor once an app listed them"
+    assert await install.levels(ledger) == {"summary": "full", "book": "ask"}
+    assert install.servers("agent_1") == before, "nothing moved"
 
 
 async def test_an_address_of_daimon_s_own_is_no_connection(install: Install) -> None:

@@ -1,5 +1,5 @@
-"""Moving every agent's outside servers when Daimon starts, and showing beforehand what would move
-(`connections.move` moves one agent)."""
+"""Moving every agent's outside servers once an operator started it, and showing beforehand what
+would move (`connections.move` moves one agent)."""
 
 from __future__ import annotations
 
@@ -60,6 +60,8 @@ PACE_S: Final = 0.5
 _AT_ONCE: Final = 8
 _LIST_FOR_S: Final = 60.0
 _LISTERS: Final = 5
+#: How long the start of the MCP service may wait for `open_data_servers`.
+_OPEN_FOR_S: Final = 30.0
 
 
 def _plain(url: str) -> bool:
@@ -200,19 +202,47 @@ async def list_moved(deps: CallDeps) -> bool:
     return all(look is None or look.listed is not None for look in looks)
 
 
-async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool | None:
-    """Move the servers of every agent, then list them. Answers whether nothing is left, so the
-    caller can stop repeating it. One process at a time does it: None where another one is at it.
-    `again` also moves what `undo` put back, as the start of a new version does.
+async def open_data_servers(deps: CallDeps) -> None:
+    """`keep_data_servers` where nothing did it yet, before the MCP service takes its first call: a
+    release replaces that service minutes before the scheduler, and a tool nobody let in is
+    refused. Trouble leaves it to the scheduler and never stops the start."""
+    sessions = deps.upstream.sessions
+    try:
+        async with asyncio.timeout(_OPEN_FOR_S):
+            async with sessions() as session:
+                tenants = await moves.unopened(session)
+            if not tenants:
+                return
+            found = await list_agents_by_tenants(
+                deps.changes.client, tenant_ids=tenants, records=sessions
+            )
+            for tenant_id, agents in found.items():
+                await keep_data_servers(deps, tenant_id, agents)
+    except Exception:  # named boundary: every other tool of the service works without it
+        log.warning("connection.data_servers_not_opened", exc_info=True)
+
+
+@dataclass(frozen=True, slots=True)
+class Swept:
+    """What a sweep leaves: `left`, something of a workspace that was started, and `held`, a
+    workspace that waits for an operator to start it."""
+
+    left: bool
+    held: bool
+
+
+async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> Swept | None:
+    """Move the servers of every agent of the workspaces that were started, then list them. One
+    process at a time does it: None where another one is at it. In one that is held only the data
+    servers are let in, which this version reaches as connections alone.
 
     A workspace is closed once no agent of it is left, or its days are over: from then on nobody
     waits, and what is found in a definition is reviewed by an admin."""
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     if deps.settings.mcp.public_url is None:
         log.warning("connection.move_skipped", reason="DAIMON_MCP__PUBLIC_URL is not set")
-        # The days count from when there is one, so this puts their end off every hour.
-        async with sessions.begin() as session:
-            return not await moves.set_open_until(session, now + APPROVE_FOR)
+        async with sessions() as session:
+            return Swept(left=await moves.any_left(session), held=False)
     async with sessions() as lock, lock.begin():
         await allow_provider_transaction_idle(lock)
         alone = await lock.scalar(
@@ -229,25 +259,35 @@ async def sweep(deps: CallDeps, *, again: bool, pace_s: float = PACE_S) -> bool 
         by_tenant = await list_agents_by_tenants(
             deps.changes.client, tenant_ids=tenants, records=sessions
         )
-        done, over = True, list[uuid.UUID]()
+        any_left, waiting, over = False, dict[str, int](), list[uuid.UUID]()
         for tenant_id, agents in by_tenant.items():
             until, left = None, 1
             try:
                 async with sessions() as session:
+                    held = await moves.held(session, tenant_id=tenant_id)
                     until = await moves.open_until(session, tenant_id=tenant_id)
                 await keep_data_servers(deps, tenant_id, agents)
-                left = await _move_all(deps, tenant_id, agents, again=again, pace_s=pace_s)
+                if held:
+                    waiting[str(tenant_id)] = sum(
+                        bool(outside_servers(agent, deps.settings)) for agent in agents
+                    )
+                    continue
+                left = await _move_all(deps, tenant_id, agents, pace_s=pace_s)
             except Exception:  # named boundary: one workspace must not stop the others
                 log.warning("connection.move_failed", tenant_id=str(tenant_id), exc_info=True)
-            done = done and not left
+            any_left = any_left or bool(left)
             if not left or (until is not None and until <= now):
                 over.append(tenant_id)
         # Listed first, so that what needs an admin is in the one message a workspace gets.
         listed = await list_moved(deps)
         async with sessions.begin() as session:
             for tenant_id in over:
-                await moves.set_open_until(session, None, tenant_id=tenant_id)
-        return listed and done
+                await moves.close(session, tenant_id=tenant_id)
+        if agents_waiting := {each: count for each, count in waiting.items() if count}:
+            log.info(
+                "connection.move_waits", agents=agents_waiting, start="daimon connections move"
+            )
+        return Swept(left=any_left or not listed, held=bool(waiting))
 
 
 async def _move_all(
@@ -255,7 +295,6 @@ async def _move_all(
     tenant_id: uuid.UUID,
     agents: Sequence[BetaManagedAgentsAgent],
     *,
-    again: bool,
     pace_s: float,
 ) -> int:
     """Move the agents of one workspace; how many failed or wait."""
@@ -264,7 +303,7 @@ async def _move_all(
         if not outside_servers(agent, deps.settings):
             continue
         try:
-            await move_agent(deps, tenant_id, str(agent.id), again=again)
+            await move_agent(deps, tenant_id, str(agent.id))
         except NotYet:
             left += 1
         except Exception:  # named boundary: one agent must not stop the others
@@ -278,6 +317,7 @@ async def _move_all(
 class Planned:
     """What the move would do with one server, for `daimon connections move --dry-run`."""
 
+    tenant_id: uuid.UUID
     agent_name: str
     server: str
     url: str
@@ -297,7 +337,8 @@ class Planned:
 
 
 async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
-    """What `sweep` would move in these workspaces. Changes nothing."""
+    """What `sweep` would move in these workspaces, one that is held as if started now. Changes
+    nothing."""
     by_tenant = await list_agents_by_tenants(
         deps.changes.client, tenant_ids=tenants, records=deps.upstream.sessions
     )
@@ -313,8 +354,9 @@ async def plan(deps: CallDeps, tenants: Collection[uuid.UUID]) -> list[Planned]:
                 return []
             asked = await who_could_ask(deps, tenant_id, agent)
             async with deps.upstream.sessions() as session:
+                held = await moves.held(session, tenant_id=tenant_id)
                 until = await moves.open_until(session, tenant_id=tenant_id)
-            wait = waits(asked, until, now)
+            wait = waits(asked, now + APPROVE_FOR if held else until, now)
             return [
                 await _planned(deps, tenant_id, agent, server, asked, wait=wait)
                 for server in servers
@@ -375,6 +417,7 @@ async def _planned(
             for note in review.tool_notes(review.one_per_name(look.listed))
         )
     return Planned(
+        tenant_id=tenant_id,
         agent_name=agent.name,
         server=server.name,
         url=server.url,

@@ -114,7 +114,7 @@ async def test_each_admin_hears_once_what_went_where(world: World) -> None:
     assert await round_(NOW + timedelta(hours=1)) == 0
     assert sorted(failed) == ["u0", "u1"], "an agent that waits for days does not hold it back"
     async with world.deps.sessions.begin() as session:
-        await connection_moves.set_open_until(session, None)
+        await connection_moves.close(session, tenant_id=world.tenant_id)
     down = False
     assert (await round_(), await round_()) == (2, 0), "again after a failure, then never"
     assert sorted(user for user, _ in sent) == ["u0", "u1"], "the admins only"

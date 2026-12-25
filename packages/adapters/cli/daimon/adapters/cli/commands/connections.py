@@ -1,12 +1,14 @@
 """`daimon connections move`: the outside servers in agents' definitions become connections.
 
-Daimon does it by itself when its scheduler starts. This shows beforehand what would move and who
-has to do something, does it now, or puts everything back before going back to an older version.
+A new version leaves the servers where they are until this starts it. It shows beforehand what would
+move and who has to do something, and puts everything back before going back to an older version.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Annotated, Final
 
 import typer
@@ -16,10 +18,13 @@ from daimon.core.config import load_settings
 from daimon.core.connections import move_sweep
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import build
-from daimon.core.connections.move import Undone, undo
+from daimon.core.connections.move import APPROVE_FOR, Undone, undo
 from daimon.core.connections.move_sweep import Planned
+from daimon.core.errors import ConfigError
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.stores.tenants import background_tenant_ids
+from daimon.core.stores import connection_moves
+from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.tenants import background_tenant_ids, get_tenant
 from rich.console import Console
 
 connections_app = typer.Typer(help="Connections of a workspace.")
@@ -93,25 +98,54 @@ def _undo_lines(done: Sequence[Undone]) -> list[str]:
     return lines
 
 
-async def move_servers(*, rt: CliRuntime, console: Console, dry_run: bool, undo_move: bool) -> None:
+async def move_servers(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    dry_run: bool,
+    undo_move: bool,
+    tenant: uuid.UUID | None = None,
+) -> None:
     deps = _deps(rt)
-    if not dry_run and not undo_move:
-        done = await move_sweep.sweep(deps, again=True)
-        left = "Some are left. Daimon tries again every hour."
-        console.print(
-            "Moved." if done else left if done is False else "Another process is moving them now."
-        )
-        return
     async with rt.sessionmaker() as session:
-        tenants = list(await session.scalars(background_tenant_ids()))
-    if undo_move:
-        lines = [line for each in tenants for line in _undo_lines(await undo(deps, each))]
+        found = [
+            await get_tenant(session, each)
+            for each in await session.scalars(background_tenant_ids())
+        ]
+    chosen = [each for each in found if each is not None and tenant in (None, each.id)]
+    if not chosen and tenant is not None:
+        raise typer.BadParameter("No such tenant", param_hint="--tenant")
+    if dry_run:
+        lines = _plans(chosen, await move_sweep.plan(deps, [each.id for each in chosen]))
+    elif undo_move:
+        lines = [line for each in chosen for line in _undo_lines(await undo(deps, each.id))]
     else:
-        lines = _plan_lines(await move_sweep.plan(deps, tenants))
+        lines = [await _start(rt, deps, chosen)]
     for line in lines or ["Nothing to put back." if undo_move else "Nothing to move."]:
         console.print(line, markup=False, soft_wrap=True)
     if undo_move and lines:
-        console.print("Go back to the older version now: this one moves them again when it starts.")
+        console.print("They stay there until you run daimon connections move again.")
+
+
+def _plans(tenants: Sequence[TenantRow], planned: Sequence[Planned]) -> list[str]:
+    lines: list[str] = []
+    for tenant in tenants:
+        if theirs := [each for each in planned if each.tenant_id == tenant.id]:
+            lines.append(f"{tenant.platform} {tenant.external_id} (--tenant {tenant.id})")
+            lines += _plan_lines(theirs)
+    return lines
+
+
+async def _start(rt: CliRuntime, deps: CallDeps, tenants: Sequence[TenantRow]) -> str:
+    if rt.settings.mcp.public_url is None:
+        raise ConfigError("Set DAIMON_MCP__PUBLIC_URL first: agents reach a connection there.")
+    async with rt.sessionmaker.begin() as session:
+        until = datetime.now(UTC) + APPROVE_FOR
+        await connection_moves.start(session, until, [each.id for each in tenants])
+    swept = await move_sweep.sweep(deps)
+    if swept is None:
+        return "Started. Another process is moving servers now, and Daimon looks again every hour."
+    return "Some are left. Daimon tries again every hour." if swept.left else "Moved."
 
 
 @connections_app.command("move")
@@ -122,6 +156,9 @@ def move_command(
     undo_move: Annotated[
         bool, typer.Option("--undo", help="Put every server back into its agent's definition.")
     ] = False,
+    tenant: Annotated[
+        uuid.UUID | None, typer.Option("--tenant", help="Only this workspace.")
+    ] = None,
 ) -> None:
     """Move the outside servers of every agent to connections."""
     if dry_run and undo_move:
@@ -131,6 +168,8 @@ def move_command(
 
     async def _run() -> None:
         async with build_runtime(load_settings()) as rt:
-            await move_servers(rt=rt, console=console, dry_run=dry_run, undo_move=undo_move)
+            await move_servers(
+                rt=rt, console=console, dry_run=dry_run, undo_move=undo_move, tenant=tenant
+            )
 
     run_cli(_run(), console=console)

@@ -1,4 +1,4 @@
-"""The scheduler moves outside servers when it starts, then hourly until none is left."""
+"""Once an operator started it, the scheduler moves outside servers hourly until none is left."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from daimon.adapters.scheduler.server_move import ServerMove, move_servers
 from daimon.core.config import McpSettings
 from daimon.core.connections.deps import build
 from daimon.core.connections.move import undo
-from daimon.core.connections.move_sweep import sweep
+from daimon.core.stores import connection_moves
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
@@ -47,10 +47,7 @@ class Install:
     async def start(self) -> Install:
         async with self.sessions.begin() as session:
             self.tenant = await make_tenant(session)
-            await session.execute(
-                text("UPDATE tenants SET servers_open_until = :until"),
-                {"until": START + timedelta(days=7)},
-            )
+            await connection_moves.hold(session, tenant_id=self.tenant.id)
         self.agents.agents["agent_1"] = ma_agent(
             id="agent_1",
             name="helper",
@@ -71,6 +68,10 @@ class Install:
         ).model_dump(mode="json")
         return self
 
+    async def start_move(self) -> None:
+        async with self.sessions.begin() as session:
+            await connection_moves.start(session, self.now + timedelta(days=7), [self.tenant.id])
+
     def held(self) -> object:
         return self.agents.agents["agent_1"]["mcp_servers"]
 
@@ -80,29 +81,38 @@ async def install(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> 
     return await Install(committing_sessionmaker).start()
 
 
-async def test_servers_move_at_the_start_then_hourly_until_done(install: Install) -> None:
+async def test_servers_move_once_started_then_hourly_until_done(install: Install) -> None:
     state = ServerMove(install.deps, due=START)
+    before = install.held()
 
     await move_servers(state)
-    assert install.held() == [], "moved at the start"
-    assert state.due == START + timedelta(hours=1), "a server without an answer is asked again"
+    assert install.held() == before, "a new version moves nothing by itself"
+    assert state.due == START + timedelta(hours=1), "it looks whether the move was started"
 
-    await undo(install.deps, install.tenant.id)
-    back = install.held()
+    await install.start_move()
     install.now = START + timedelta(minutes=59)
     await move_servers(state)
-    assert state.due == START + timedelta(hours=1), "not looked at before the hour is over"
+    assert install.held() == before, "not looked at before the hour is over"
+
+    install.now = START + timedelta(hours=1)
+    await move_servers(state)
+    assert install.held() == []
+    assert state.due == START + timedelta(hours=2), "a server without an answer is asked again"
 
     install.now = START + timedelta(days=8)
     await move_servers(state)
-    assert install.held() == back != [], "what was put back stays until the next start"
     assert state.due is None, "nothing is left, so it stops looking"
 
-
-async def test_a_start_counts_once_its_sweep_ran(install: Install) -> None:
-    """Another process that moves servers at that moment, or trouble, leaves the start to do."""
-    await sweep(install.deps, again=True, pace_s=0)
+    state.due = install.now
     await undo(install.deps, install.tenant.id)
+    await move_servers(state)
+    assert install.held() == before, "what was put back stays"
+
+
+async def test_another_process_leaves_it_for_an_hour_and_trouble_for_minutes(
+    install: Install,
+) -> None:
+    await install.start_move()
     state = ServerMove(install.deps, due=START)
     async with install.sessions.begin() as other:
         lock = "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || :key, 0))"
@@ -112,8 +122,8 @@ async def test_a_start_counts_once_its_sweep_ran(install: Install) -> None:
 
     install.now, install.strange = START + timedelta(hours=1), True
     await move_servers(state)  # raises nothing: that would end the scheduler's other loops
-    assert state.due == START + timedelta(hours=2)
+    assert state.due == START + timedelta(hours=1, minutes=5)
 
-    install.now, install.strange = START + timedelta(hours=2), False
+    install.now, install.strange = state.due, False
     await move_servers(state)
-    assert install.held() == [], "what was put back moves again, as at a start"
+    assert install.held() == []

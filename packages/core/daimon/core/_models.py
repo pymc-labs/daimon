@@ -131,8 +131,10 @@ class Tenant(Base):
     archived_at: Mapped[datetime | None]
     # Data deleted, accounting kept (`stores.tenant_retirement`).
     retired_at: Mapped[datetime | None]
-    # Until then a server found in an agent's definition becomes a connection with its tools
-    # approved as they are; NULL or past, they wait for an admin (`connections.move`).
+    # No server leaves an agent's definition until an operator starts the move
+    # (`connections.move`). From then until `servers_open_until` one becomes a connection with its
+    # tools approved as they are; NULL or past, they wait for an admin.
+    servers_held: Mapped[FalseFlag]
     servers_open_until: Mapped[datetime | None]
     registered_at: Mapped[TsNow]
     created_at: Mapped[TsNow]
