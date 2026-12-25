@@ -62,8 +62,9 @@ def _fallback_path(path: str, repo_roots: set[str]) -> bool:
 
 
 def _workspace_path(path: str, repo_roots: set[str]) -> bool:
-    """Outputs paths keep their contents; fallback paths exclude workspace clutter."""
-    if "__pycache__" in path.split("/")[:-1]:
+    """Outputs paths keep their contents but for caches and git's own files; fallback
+    paths exclude workspace clutter too."""
+    if not {"__pycache__", ".git"}.isdisjoint(path.split("/")[:-1]):
         return False
     return _output_path(path) or _fallback_path(path, repo_roots)
 
@@ -72,8 +73,11 @@ def _workspace_outputs(
     files: dict[str, tuple[str, bytes]],
     skipped: tuple[tuple[str, str], ...],
 ) -> tuple[dict[str, tuple[str, bytes]], tuple[tuple[str, str], ...]]:
-    """Select after delivered files are removed, before any artifact row is stored."""
-    if any(_output_path(path) for path in files) or any(_output_path(path) for path, _ in skipped):
+    """Select after delivered files are removed, before any artifact row is stored.
+
+    Only a file decides: a link stays in `outputs/` on every later turn, and must not
+    hold back the files those turns make elsewhere."""
+    if any(_output_path(path) for path in files):
         files = {path: value for path, value in files.items() if _output_path(path)}
         skipped = tuple((path, kind) for path, kind in skipped if _output_path(path))
     return files, skipped

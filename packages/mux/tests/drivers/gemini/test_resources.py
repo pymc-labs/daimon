@@ -530,7 +530,6 @@ async def test_work_folder_fallback_excludes_a_cloned_repository(resources: Reso
                 "outputs/.hidden/report.csv",
                 "outputs/build/site.zip",
                 "outputs/dist/archive.zip",
-                "outputs/repo/.git/config",
                 "outputs/repo/report.csv",
             ],
             (("outputs/dist/linked.zip", "link"),),
@@ -547,6 +546,12 @@ async def test_work_folder_fallback_excludes_a_cloned_repository(resources: Reso
             ("linked.csv", ".hidden/linked.csv", "repo/linked.csv"),
             ["report.csv"],
             (("linked.csv", "link"),),
+        ),
+        (
+            {"analysis.csv": b"ok"},
+            ("outputs/linked.csv",),
+            ["analysis.csv"],
+            (("outputs/linked.csv", "link"),),
         ),
     ],
 )
