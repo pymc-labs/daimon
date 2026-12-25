@@ -494,6 +494,29 @@ def test_a_refused_submit_to_a_sealed_conversation_shows_the_same_words() -> Non
     assert notice is not None and notice.next_step == "Start a new conversation to carry on."
 
 
+@pytest.mark.parametrize(
+    ("reason", "title", "next_step"),
+    [
+        (
+            "thread_too_long",
+            "This thread is too long.",
+            "Start a new one, or send a shorter message.",
+        ),
+        ("daimon_unreachable", "Daimon's own tools didn't answer.", "Try again in a minute."),
+    ],
+)
+def test_a_selfhosted_reply_says_why_it_failed(reason: str, title: str, next_step: str) -> None:
+    from daimon.core.errors import TurnError
+    from daimon.core.turn.hosted_io import root_failed
+    from daimon.core.turn.termination import termination_reason
+
+    cause = root_failed(reason)
+    error = TurnError(kind="upstream", message=str(cause), cause=cause)
+    notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
+    assert notice is not None
+    assert (notice.title, notice.next_step) == (title, next_step)
+
+
 @pytest.mark.parametrize("failed_root", [True, False])
 def test_a_selfhosted_reply_that_lost_its_working_files_says_the_next_message_starts_fresh(
     failed_root: bool,
@@ -566,3 +589,25 @@ def test_a_failed_preparation_shows_the_reference_it_asks_for():
     )
     assert "reference" not in unreferenced and "Ref " not in unreferenced
     assert unreferenced.endswith("Try again; if it keeps happening, tell an admin.")
+
+
+def test_a_self_hosted_model_id_is_named_as_the_team_sees_it() -> None:
+    model = "openrouter/anthropic/claude-3.5-sonnet"
+    capped = admission_refusal_text("provider_daily_cap_reached", _NOUNS, provider=model)
+    unpriced = admission_refusal_text("provider_price_unavailable", _NOUNS, provider=model)
+    assert capped.startswith(f"Today's {model} budget for this server is used up.")
+    assert unpriced.startswith(f"Daimon can't price {model} right now")
+
+
+def test_self_hosted_ceiling_and_not_set_up_say_what_to_do() -> None:
+    ceiling = admission_refusal_text(
+        "provider_daily_ceiling_reached", _NOUNS, provider="selfhosted"
+    )
+    assert ceiling.startswith("Today's self-hosted budget for this Daimon install is used up.")
+    unset = admission_refusal_text(
+        "backend_unsupported", _NOUNS, cause="provider_not_configured", provider="selfhosted"
+    )
+    assert unset == (
+        "Self-hosted models aren't set up for this server.\n\n"
+        "Ask whoever runs Daimon to run `daimon selfhosted init`."
+    )

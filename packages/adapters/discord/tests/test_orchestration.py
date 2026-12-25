@@ -543,8 +543,8 @@ class TestNewThreadCreation:
                 ProviderError(
                     "rate_limited", retryable=True, native_error_code="insufficient_quota"
                 ),
-                "Daimon has reached its usage limit.\n\n"
-                "Ask the team running it to check the limit.",
+                "Daimon's account with its AI provider is out of credit.\n\n"
+                "Ask whoever runs Daimon to top it up.",
             ),
         ],
         ids=["unreachable", "busy", "no credit"],

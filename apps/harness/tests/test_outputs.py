@@ -5,6 +5,7 @@ import hashlib
 import os
 import stat
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
@@ -20,7 +21,7 @@ BASE = "/v0/sessions/session-1/outputs"
 async def outputs_dir(client: httpx.AsyncClient, home: Path) -> Path:
     (await client.post("/v0/turns", json=turn())).raise_for_status()
     work = home / "sessions" / hashlib.sha256(b"session-1").hexdigest()[:32] / "work"
-    (work / "outputs").mkdir()
+    (work / "outputs").mkdir(exist_ok=True)
     return work / "outputs"
 
 
@@ -44,6 +45,18 @@ async def test_outputs_when_saved_then_listed_read_and_deleted(harness: Harness)
     assert deleted.json() == {"deleted": True, "id": files[0].id}, deleted.text
     assert not (outputs / "nested" / "report.csv").exists(), "delete must unlink the file"
     assert (await client.get(f"{BASE}/{files[0].id}")).status_code == 404, "gone after delete"
+
+
+def test_outputs_when_home_may_only_be_entered_then_opened(tmp_path: Path) -> None:
+    """The tool identity enters the session home (0710) through its group and cannot list it."""
+    (tmp_path / "work" / "outputs").mkdir(parents=True)
+    (tmp_path / "work" / "outputs" / "a.txt").write_text("hi")
+    tmp_path.chmod(0o100)
+    try:
+        found = output_exec.operate(tmp_path, "list", "", "", 10)
+    finally:
+        tmp_path.chmod(0o700)
+    assert [file["path"] for file in cast(list[dict[str, object]], found["outputs"])] == ["a.txt"]
 
 
 async def test_outputs_when_no_workspace_then_empty(harness: Harness) -> None:

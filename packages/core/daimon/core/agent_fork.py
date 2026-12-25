@@ -63,7 +63,7 @@ from daimon.core.mux_compat import create_agent, retrieve_agent
 from daimon.core.neutral_resources import HostAgentCopy, NeutralResourceHost
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.skills.add import add_agent_skill
-from daimon.core.skills.ingest import bundle_from_upload
+from daimon.core.skills.ingest import bundle_from_stored, left_off_reason
 from daimon.core.skills.ownership import AttachedSkillOwnership, partition_copy_skills
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores import agent_backends, agent_owners, agent_tool_rules, thread_agent_bindings
@@ -211,7 +211,7 @@ async def _copy_own_skills(
                     records=sessionmaker,
                 ),
                 agent_name=new_name,
-                bundle=bundle_from_upload(data, filename="SKILL.zip"),
+                bundle=bundle_from_stored(data),
                 origin=skill.upload.origin if skill.upload else f"copied from {source_name}",
                 added_by_account_id=skill.upload.added_by_account_id if skill.upload else None,
                 recheck=_no_recheck,
@@ -221,10 +221,12 @@ async def _copy_own_skills(
                 "agent_fork.skill_copy_failed",
                 tenant_id=str(tenant_id),
                 skill_id=skill.skill_id,
+                skill=skill.body,
+                why=(why := left_off_reason(exc, "couldn't be copied")),
                 error=type(exc).__name__,
                 causes=backend_refusal_causes(exc),
             )
-            failed.append(skill.body)
+            failed.append(f"{skill.body} ({why})")
             continue
         copied.append(f"{new_name}/{added.name}")
     return copied, failed
@@ -568,10 +570,12 @@ async def _copy_owned_agent(
                 ),
             ),
             "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name in kept) or None,
-            "tools": tuple(
-                tool for tool in spec.tools or () if tool.kind != "mcp_toolset" or tool.name in kept
-            )
-            or None,
+            # An emptied list stays a list: no list at all would allow every built-in tool.
+            "tools": None
+            if spec.tools is None
+            else tuple(
+                tool for tool in spec.tools if tool.kind != "mcp_toolset" or tool.name in kept
+            ),
         }
     )
     write_scope = owned_scope(tenant_id, None)

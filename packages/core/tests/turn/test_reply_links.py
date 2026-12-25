@@ -10,6 +10,10 @@ from daimon.core.turn.reply_links import display_reply_links
         ("Created [quartz.txt](/workspace/outputs/quartz.txt).", "Created quartz.txt."),
         ("Created [`quartz.txt`](/workspace/outputs/quartz.txt).", "Created `quartz.txt`."),
         ("[source](/root/work/check.py)", "source"),
+        (
+            f"[report.pdf](/home/harness/sessions/{'0a' * 16}/work/outputs/report.pdf)",
+            "report.pdf",
+        ),
         ("[report](</mnt/session/outputs/weekly report.md>)", "report"),
         ("[in.csv](/mnt/session/uploads/in.csv) [notes](/tmp/work/notes.md)", "in.csv notes"),
         ("![chart](/workspace/outputs/chart.png)", "chart"),

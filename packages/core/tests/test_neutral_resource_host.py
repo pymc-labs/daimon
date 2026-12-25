@@ -753,7 +753,7 @@ async def test_failed_owned_skill_copy_is_reported_and_shared_pin_survives(setup
             default_agent_name=None,
         )
     case.trace.assert_consumed()
-    assert result.dropped_skills == ("notes",) and result.copied_skills == ()
+    assert result.dropped_skills == ("notes (couldn't be copied)",) and result.copied_skills == ()
     assert result.agent.revision.agent.spec.skills == copied.skills
 
 

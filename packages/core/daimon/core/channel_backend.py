@@ -26,9 +26,10 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from types import EllipsisType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol, cast, get_args
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -61,6 +62,7 @@ from daimon.core.pricing import (
     list_price_preview,
     provider_price_expired_on,
     provider_prices,
+    selfhosted_price_preview,
 )
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.stores import agent_backends, agent_owners, mux_state, security_audit
@@ -173,6 +175,93 @@ async def agent_native_provider(
     return None
 
 
+@dataclass(frozen=True)
+class ThreadFollow:
+    """How this conversation followed its agent's model-provider switch (M03)."""
+
+    kind: Literal["moved", "stays"]
+    #: The agent's current selection: what a new conversation runs on.
+    provider: Provider
+    model: str | None
+
+
+def effective_model(provider: Provider, model: str | None) -> str | None:
+    """A provider default stored as None is that provider's default model."""
+    return model or fixed_default_model(provider)
+
+
+async def thread_follow(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    channel: ChannelRef,
+    agent_id: uuid.UUID,
+    bound_provider: Provider,
+    bound_model: str | None,
+    shared: bool,
+    enabled_backends: tuple[Provider, ...],
+    thread: ThreadBackend | None = None,
+    retained_local: int | None = None,
+) -> ThreadFollow | None:
+    """Whether this conversation must follow its agent's switch (M03).
+
+    The person's own slot of a conversation keeps the provider it started on until
+    something moves it. A confirmed switch from chat moves it (`_move_this_thread`);
+    every other switch (set_agent_backend, a setup panel, the CLI, a hand-over) used
+    to leave it on the old provider while the agent said otherwise. So when the
+    answering agent's current selection differs from the provider (or, off
+    Anthropic, the effective model) this slot runs on, and that selection can run
+    here, the slot moves on this message. `agent_id` is the Anthropic source
+    agent's, never a provider's own agent. A shared conversation never moves
+    ("stays"). Nothing is written here. Admission moves the message by this rule and
+    `effective_thread_backend` answers by it, so a turn's guard matches the turn.
+
+    `thread`, the conversation's own model choice, stands in for the agent's.
+    A slot bound by an earlier choice (`retained_local`) that no longer holds
+    (cleared, changed, or its consent replaced) moves even to the same model.
+    """
+    preference = (
+        thread.consent
+        if thread is not None
+        else await current_agent_backend(session, tenant_id, agent_id)
+    )
+    provider: Provider = (
+        preference.backend
+        if preference is not None and preference.backend is not None
+        else MANAGED_AGENTS.provider
+    )
+    model = effective_model(provider, preference.model if preference is not None else None)
+    pin = (
+        await mux_state.config_thread_pin(session, channel, retained_local)
+        if retained_local
+        else None
+    )
+    still_chosen = pin is None or (
+        thread is not None
+        and thread.consent is not None
+        and pin == (thread.thread_id, thread.consent.digest)
+    )
+    if (
+        still_chosen
+        and bound_provider == provider
+        and (
+            provider == MANAGED_AGENTS.provider
+            or effective_model(bound_provider, bound_model) == model
+        )
+    ):
+        return None
+    # Only toward a provider that can run here: an unavailable preference never
+    # strands a conversation that still works where it is.
+    try:
+        check_backend(
+            ConfigRevision.create(channel, 0, backend_selection(provider, model)),
+            enabled_backends=enabled_backends,
+        )
+    except (BackendUnsupported, InvalidConfig):
+        return None
+    return ThreadFollow("stays" if shared else "moved", provider, model)
+
+
 async def effective_thread_backend(
     session: AsyncSession,
     *,
@@ -192,7 +281,8 @@ async def effective_thread_backend(
     another agent is passed over, as admission passes it (`resolve_preference`),
     and a channel nobody pinned runs the conversation's pick (`thread_backend`, a
     Claude pick only for a Managed Agents record, not a `daimon_record`), else
-    that agent's own choice of backend.
+    that agent's own choice of backend. A conversation kept for that agent runs where
+    its next message moves it (`thread_follow`).
     """
     channel = channel_ref(tenant_id, platform, channel_id)
     latest, ever_shared = await current_backend_and_sharing(session, channel)
@@ -205,15 +295,17 @@ async def effective_thread_backend(
         caller_id=caller_id,
         agent_id=agent_id,
     )
-    if kept is not None:
-        return kept
-    if latest is not None and (
+    pinned = latest is not None and (
         agent_id is None
         or await mux_state.config_origin(session, channel, latest.local) != "channel_clear"
-    ):
+    )
+    if kept is not None and (agent_id is None or pinned or kept.shared):
+        return kept.provider
+    if latest is not None and pinned:
         return latest.backend
     if agent_id is None:
         return DEFAULT_BACKEND
+    from daimon.core.stores.access_policy import allowed_providers
     from daimon.core.thread_models import thread_backend
 
     picked = await thread_backend(
@@ -224,6 +316,20 @@ async def effective_thread_backend(
         agent_id=agent_id,
         daimon_record=daimon_record,
     )
+    if kept is not None:
+        follow = await thread_follow(
+            session,
+            tenant_id=tenant_id,
+            channel=channel,
+            agent_id=agent_id,
+            bound_provider=kept.provider,
+            bound_model=kept.model,
+            shared=False,
+            enabled_backends=await allowed_providers(session, tenant_id=tenant_id),
+            thread=picked,
+            retained_local=kept.local,
+        )
+        return follow.provider if follow is not None else kept.provider
     revision = (
         picked.consent
         if picked is not None
@@ -260,12 +366,14 @@ async def answering_agent(
 ) -> AnsweringAgent | None:
     """The agent that answers here, read locally as admission picks it: the thread's
     private copy or responder, else a Daimon record the name holds, else the name's own
-    backend revision. None when no agent or no revision is found."""
+    backend revision, else its consent to this thread's own model. None when no agent or
+    none of these is found."""
     from daimon.core.defaults.owned import owned_scope
     from daimon.core.ma_resolver import named_record
     from daimon.core.scope import ScopeContext
     from daimon.core.stores.scoped_config_read import resolve
     from daimon.core.stores.thread_agent_bindings import get_binding
+    from daimon.core.stores.thread_models import named_thread_consent
 
     async with sessionmaker() as session:
         binding = (
@@ -301,6 +409,14 @@ async def answering_agent(
         named = await agent_backends.current_by_name(
             session, tenant_id=tenant_id, agent_name=config.agent_name
         )
+        if named is None and thread_id is not None:
+            named = await named_thread_consent(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                thread_id=thread_id,
+                agent_name=config.agent_name,
+            )
     record = await named_record(
         sessionmaker, owned_scope(tenant_id, None), "agent", config.agent_name
     )
@@ -319,10 +435,11 @@ async def kept_thread_backend(
     caller_id: str | None,
     agent_id: uuid.UUID | None = None,
 ) -> Provider | None:
-    """The provider the thread itself keeps (`effective_thread_backend`), else None."""
+    """The provider the thread itself is on, else None. A routine posting there runs on
+    it: only a message moves the thread (`thread_follow`)."""
     channel = channel_ref(tenant_id, platform, channel_id)
     latest, ever_shared = await current_backend_and_sharing(session, channel)
-    return await _kept_backend(
+    kept = await _kept_backend(
         session,
         channel,
         latest,
@@ -331,6 +448,17 @@ async def kept_thread_backend(
         caller_id=caller_id,
         agent_id=agent_id,
     )
+    return kept.provider if kept is not None else None
+
+
+class _KeptBackend(NamedTuple):
+    """What a thread's binding (or older Managed Agents session) keeps it on."""
+
+    provider: Provider
+    model: str | None = None
+    #: The channel revision it is bound to; 0 for the default backend.
+    local: int = 0
+    shared: bool = False
 
 
 async def _kept_backend(
@@ -342,7 +470,7 @@ async def _kept_backend(
     thread_id: str | None,
     caller_id: str | None,
     agent_id: uuid.UUID | None,
-) -> Provider | None:
+) -> _KeptBackend | None:
     tenant_id, platform, channel_id = (
         uuid.UUID(channel.tenant_id),
         channel.platform,
@@ -378,7 +506,7 @@ async def _kept_backend(
                 default = resolve_default(BackendConfig())
                 if (binding.provider, binding.profile) != (default.backend, default.profile):
                     raise BackendUnsupported("retained_default_mismatch")
-                return default.backend
+                return _KeptBackend(default.backend, shared=slot.account_id is None)
             if retained is None or (
                 retained.channel != channel
                 or retained.local != binding.config_revision
@@ -396,7 +524,9 @@ async def _kept_backend(
                 else None
             )
             if owner is None or owner == agent_id:
-                return retained.backend
+                return _KeptBackend(
+                    retained.backend, retained.model, retained.local, slot.account_id is None
+                )
             # Kept for another agent: the shared slot gives way to the caller's own,
             # and the caller's own to a fresh selection.
             passed_own = slot.account_id is not None
@@ -414,7 +544,7 @@ async def _kept_backend(
                     raise ScopeViolation(
                         previous.ma_session_id, "session history differs from authorized channel"
                     )
-                return MANAGED_AGENTS.provider
+                return _KeptBackend(MANAGED_AGENTS.provider)
     return None
 
 
@@ -1692,14 +1822,19 @@ class AgentBackendService:
                 raise AgentBackendRefused(
                     "source_unsupported", provider=target, missing=tuple(error.missing)
                 ) from error
+        cost = await _selfhosted_cost(session, agent, target, model, self._deployment)
+        if cost is None:
+            cost = (
+                self._cost_line(agent, target)
+                if model is None
+                else _default_cost(agent, target, model=model)
+            )
         return compatibility_preview(
             agent,
             target,
             await self._policy(session, agent.tenant_id),
             setting_revision=current.local if current else 0,
-            cost_line=self._cost_line(agent, target)
-            if model is None
-            else _default_cost(agent, target, model=model),
+            cost_line=cost,
             model=model,
             settings=settings,
             declared_drops=None if proposed is None else proposed.declared_drops,
@@ -2559,6 +2694,35 @@ async def _checked_effort(
     return replace(settings, effort=None)
 
 
+async def _selfhosted_cost(
+    session: AsyncSession,
+    agent: BackendAgent,
+    target: Provider,
+    model: str | None,
+    deployment: Settings | None,
+) -> str | None:
+    """What a model of the team's own harness costs, by its catalog and setup; None for any
+    other provider, or a model the harness does not offer now."""
+    if not open_models(target):
+        return None
+    from daimon.core.selfhosted_models import load_model_offer
+    from daimon.core.selfhosted_usage import SelfhostedTariff
+
+    loaded = await load_model_offer(
+        session, agent.tenant_id, settings=deployment, now=datetime.now(UTC)
+    )
+    if (offer := loaded.selfhosted) is None:
+        return None
+    if (listed := offer.get(model or offer.setup.default_model)) is None:
+        return None
+    price = SelfhostedTariff.offered(listed, offer.setup).price()
+    return selfhosted_price_preview(
+        price,
+        request_usd=price.request + offer.setup.infrastructure_usd,
+        limit=Decimal(offer.setup.reply_limit_cents) / 100,
+    )
+
+
 def _default_cost(
     agent: BackendAgent,
     target: Provider,
@@ -2607,15 +2771,19 @@ async def record_born_backend(
     agent_name: str,
     provider: Provider,
     model: str,
+    follow: bool = False,
 ) -> AgentBackendRevision:
     """Give a Daimon record created on `provider` its first backend revision.
 
     It has no Claude source to switch from, so there is no preview; the revision
-    only states where it runs. Idempotent per record.
+    only states where it runs. Idempotent per record; `follow` moves it to the record's
+    new model, unless somebody has chosen the agent's backend since.
     """
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=record_id)
     existing = await agent_backends.current(session, tenant_id, agent_id)
-    if existing is not None:
+    if existing is not None and (
+        not follow or not existing.born or (existing.backend, existing.model) == (provider, model)
+    ):
         return existing
     digest = _digest(
         {"tenant_id": tenant_id, "agent_id": agent_id, "backend": provider, "model": model}
@@ -2624,10 +2792,10 @@ async def record_born_backend(
         session,
         tenant_id=tenant_id,
         agent_id=agent_id,
-        local=1,
+        local=existing.local + 1 if existing is not None else 1,
         backend=provider,
         digest=digest,
-        previous_local=None,
+        previous_local=existing.local if existing is not None else None,
         agent_name=agent_name,
         preview_digest=digest,
         model=model,

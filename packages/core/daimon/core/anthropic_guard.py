@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -21,7 +22,18 @@ ANTHROPIC_UNCONFIGURED_PLACEHOLDER = "sk-ant-unconfigured-openai-only-deployment
 this when no real key is configured, so every `AsyncAnthropic` client keeps
 its non-optional constructor; `anthropic_configured` tells the two apart."""
 
-_disabled: ContextVar[bool] = ContextVar("anthropic_disabled", default=False)
+
+@dataclass
+class _Guard:
+    """One operation's prohibition, shared with its child tasks."""
+
+    disabled: bool
+    #: Set while `disabled` was read from local facts: the channel whose admitted turn
+    #: settles it (`settle_selfhosted_guard`). None: decided for the whole operation.
+    channel_id: str | None = None
+
+
+_guard: ContextVar[_Guard | None] = ContextVar("anthropic_guard", default=None)
 
 
 class AnthropicDisabled(DaimonError):
@@ -64,11 +76,12 @@ def require_anthropic(client: AsyncAnthropic | None) -> None:
 
 def anthropic_disabled() -> bool:
     """Whether the current operation forbids model calls at Anthropic (a self-hosted one)."""
-    return _disabled.get()
+    guard = _guard.get()
+    return guard is not None and guard.disabled
 
 
 def require_anthropic_allowed() -> None:
-    if _disabled.get():
+    if anthropic_disabled():
         raise AnthropicDisabled("This operation is unavailable during a self-hosted turn.")
 
 
@@ -77,11 +90,11 @@ def without_anthropic() -> Iterator[None]:
     """Forbid model calls and sessions at Anthropic; agent records stay reachable.
 
     Inherited by child tasks; restored independently for each concurrent request."""
-    token = _disabled.set(True)
+    token = _guard.set(_Guard(disabled=True))
     try:
         yield
     finally:
-        _disabled.reset(token)
+        _guard.reset(token)
 
 
 @asynccontextmanager
@@ -93,11 +106,23 @@ async def independent_wake_provider_context() -> AsyncIterator[None]:
     the helper roster lookup is the one exception.
     This changes only provider context, never the caller's thread lock.
     """
-    token = _disabled.set(False)
+    token = _guard.set(_Guard(disabled=False))
     try:
         yield
     finally:
-        _disabled.reset(token)
+        _guard.reset(token)
+
+
+def settle_selfhosted_guard(channel_id: str | None, backend: str | None) -> None:
+    """Make the guard opened for `channel_id` match the provider its admitted turn runs on.
+
+    Admission may still leave a conversation where it works when its agent's new model
+    can't run it. A guard decided for the whole operation, or for another channel (a
+    private reply sent during the turn), is left alone.
+    """
+    guard = _guard.get()
+    if guard is not None and guard.channel_id is not None and guard.channel_id == channel_id:
+        guard.disabled = backend == "selfhosted"
 
 
 @asynccontextmanager
@@ -116,12 +141,15 @@ async def guard_selfhosted_channel(
     """Forbid provider helpers for the whole adapter operation, including child tasks.
 
     The backend is the one `agent` gets here; without it, the agent `default` makes
-    answer here (`answering_agent`).
+    answer here (`answering_agent`). The turn admitted under it settles it
+    (`settle_selfhosted_guard`), unless `force` or the operation around it decided.
     """
     from daimon.core.channel_backend import answering_agent, effective_thread_backend
 
-    disabled = force or _disabled.get()
-    if not disabled:
+    guard = _guard.get()
+    if force:
+        guard = _Guard(disabled=True)
+    elif guard is None or not guard.disabled:
         if agent is None and default is not None:
             agent = await answering_agent(
                 sessionmaker,
@@ -142,6 +170,9 @@ async def guard_selfhosted_channel(
                 agent_id=agent.agent_id if agent is not None else None,
                 daimon_record=agent is not None and agent.daimon_record,
             )
-            disabled = backend == "selfhosted"
-    with without_anthropic() if disabled else nullcontext():
-        yield disabled
+        guard = _Guard(disabled=backend == "selfhosted", channel_id=channel_id)
+    token = _guard.set(guard)
+    try:
+        yield guard.disabled
+    finally:
+        _guard.reset(token)

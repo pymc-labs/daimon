@@ -1398,19 +1398,18 @@ async def test_early_eyes_precede_admission_and_clear_on_failure(queued_bot):
     message.remove_reaction.assert_awaited_once_with("👀", queued_bot.user)
 
 
-async def test_a_backend_refusal_is_logged_as_one_not_as_over_cap(queued_bot):
+@pytest.mark.parametrize("reason", ["backend_unsupported", "provider_price_unavailable"])
+async def test_a_backend_refusal_is_logged_as_one_not_as_over_cap(queued_bot, reason):
     """A turn refused for its backend logs why, never as a spend cap."""
     from daimon.core.turn.errors import AdmissionDenied
     from structlog.testing import capture_logs
 
     message = _make_thread_message()
-    refused = AdmissionDenied(
-        reason="backend_unsupported", cause="provider_not_configured", provider="gemini"
-    )
+    refused = AdmissionDenied(reason=reason, cause="provider_not_configured", provider="gemini")
     with capture_logs() as logs, patch("daimon.adapters.discord.bot.admit", side_effect=refused):
         await queued_bot._handle_mention(message, "123456", uuid.uuid4())
     events = [row for row in logs if row["event"].startswith("turn.skipped.")]
-    assert [row["event"] for row in events] == ["turn.skipped.backend_unsupported"], (
+    assert [row["event"] for row in events] == [f"turn.skipped.{reason}"], (
         "one event that names the refusal"
     )
     assert (events[0]["cause"], events[0]["provider"]) == ("provider_not_configured", "gemini"), (

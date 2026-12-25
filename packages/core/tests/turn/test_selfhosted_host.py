@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import uuid
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -17,10 +18,14 @@ from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
 from daimon.core.turn import selfhosted_host
-from daimon.core.turn.prepare import (
-    ProviderPreparationRequest,
-    bind_session_impl,
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.host_spend_cap import SpendGuard
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_text,
+    render_termination_notice,
 )
+from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime, prepare_selfhosted
 from daimon.core.turn_hold import TurnHold
@@ -468,6 +473,120 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
     assert wire.posts == 0
 
 
+AGENT_SERVER_BUSY = "Daimon's agent server is busy with other conversations."
+AGENT_SERVER_DOWN = "Daimon's agent server isn't available right now."
+CERTIFICATE_NOTICE = (
+    "Daimon can't verify the certificate of a server this agent needs.",
+    "Ask whoever runs Daimon to fix that certificate.",
+)
+
+
+@pytest.mark.parametrize(
+    ("reply", "cause", "title", "next_step"),
+    [
+        ("pool_full", "provider_busy", AGENT_SERVER_BUSY, "Try again in a minute."),
+        ("pool_start_failed", "harness_unreachable", AGENT_SERVER_DOWN, "Try again in a minute."),
+        ("down", "harness_unreachable", AGENT_SERVER_DOWN, "Try again in a minute."),
+        ("certificate", "certificate_unverified", *CERTIFICATE_NOTICE),
+    ],
+)
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_harness_that_cannot_serve_reads_the_same_in_a_new_and_an_old_thread(
+    composed, reply, cause, title, next_step
+):
+    """An old thread's session is read before the reply starts, a new one's as it starts."""
+    request, wire, _, _ = composed
+    calls = []
+
+    def refuse(call):
+        calls.append(call)
+        if reply == "down":
+            raise httpx.ConnectError("down", request=call)
+        if reply == "certificate":
+            raise httpx.ConnectError("tls", request=call) from ssl.SSLCertVerificationError("bad")
+        return httpx.Response(503, json={"detail": reply}, headers={"Retry-After": "0"})
+
+    wire.intercept = refuse
+    notice = await failed_reply(request)
+    assert (notice.title, notice.next_step) == (title, next_step)
+    assert wire.posts == 0
+    assert reply != "certificate" or len(calls) == 1, "no retry verifies a certificate"
+
+    wire.intercept = None
+    await prepare_selfhosted(request)
+    wire.intercept = refuse
+    with pytest.raises(AdmissionDenied) as denied:
+        await prepare_selfhosted(request)
+    assert (denied.value.cause, denied.value.provider) == (cause, "selfhosted")
+    text = admission_refusal_text(
+        denied.value.reason,
+        RefusalNouns.for_caller(None),
+        cause=denied.value.cause,
+        provider=denied.value.provider,
+    )
+    assert text == f"{title}\n\n{next_step}"
+
+
+async def failed_reply(request):
+    """The person's reply in a new thread, which fails: its notice, and why it ended."""
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    prepared = await bind_session_impl(
+        request.deps,
+        request.admission,
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        thread_id="thread",
+        session_account_id=ACCOUNT,
+        reuse_existing=True,
+    )
+
+    async def reseed():
+        return "question"
+
+    lifecycle = RecordingLifecycle()
+    await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="question",
+        lifecycle=lifecycle,
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+    )
+    await drain_outcomes()
+    [(state, error)] = lifecycle.terminal_failures
+    return render_termination_notice(state.termination, state=state, error=error)
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
+    request, _, _, _ = composed
+    # 15 tokens at $10,000/M is 15 cents, past the limit; the wire has the whole turn at once.
+    rate = Decimal(10_000)
+    price = ProviderPrice("selfhosted", "gpt-6-luna", date(2020, 1, 1), rate, rate, rate)
+    told: list[str] = []
+
+    async def notify():
+        told.append("notified")
+
+    guard = SpendGuard(limit_cents=5, price=price, notify=notify, provider="selfhosted")
+    runtime = replace(request.deps.turn_runtimes[PROFILE], spend_guard=guard)
+    deps = replace(request.deps, turn_runtimes={PROFILE: runtime})
+    notice = await failed_reply(replace(request, deps=deps))
+    assert notice.title == "This reply passed its $0.05 spend limit, so Daimon stopped it."
+    assert (
+        notice.next_step == "Ask whoever runs Daimon to raise the limit, or ask for less at once."
+    )
+    assert told == ["notified"], "the agent hears it too"
+
+
 async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
     request, _, store, _ = composed
     north = replace(request, space_binding="north")
@@ -731,6 +850,7 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "ask_accept"),
         (False, False, "restarted_decision"),
         (False, False, "ask_deny"),
+        (False, False, "ask_expired"),
         (False, False, "ask_disabled"),
         (False, False, "page_team"),
         (False, False, "page_team_safety"),
@@ -1045,6 +1165,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     ):
         monkeypatch.delenv(name, raising=False)
     requests, admitted_keys, token_ids, admitted_tariffs = [], [], [], []
+    wire.capabilities += ["deny_message"]
     if scenario == "revoke_failure":
 
         async def fail_revoke(*args, **kwargs):
@@ -1065,6 +1186,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         "ask_accept",
         "restarted_decision",
         "ask_deny",
+        "ask_expired",
         "ask_disabled",
         "mcp_ask_accept",
         "stored_deny",
@@ -1106,7 +1228,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
 
     async def confirm(prompt):
         cards.append(prompt)
-        return "denied" if scenario == "ask_deny" else "approved"
+        return {"ask_deny": "denied", "ask_expired": "expired"}.get(scenario, "approved")
 
     late = scenario in ("late_usage", "late_reconcile", "unread_tail")
     deferred = []
@@ -1174,6 +1296,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 # The price changes after admission, before the paid request runs.
                 await store_catalog({"input": "20", "output": "100"})
             turn_headers.append(call.headers["X-Daimon-MCP-Authorization"])
+            if not late:  # the setup row stores no limit of its own: its place's 45 minutes
+                assert 2600 < body["limits"]["deadline_s"] <= 2700
             if searching:
                 assert body.get("web_search", False) is (
                     scenario in ("proxy_default", "routine_sandbox_unattended")
@@ -1190,6 +1314,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 options={"verify_aud": False},
             )
             assert claims["anthropic_disabled"] is True
+            if not late:
+                assert claims["exp"] - datetime.now(UTC).timestamp() > 2600, "tools last as long"
             token_ids.append(uuid.UUID(claims["jti"]))
             if scenario == "anthropic_disabled":
                 # Exercise the exact credential received by daimon-mcp while
@@ -1457,19 +1583,21 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     )
     await drain_outcomes()
     if approval_case:
-        assert actions == [
-            dict(
-                action_id="approval",
-                decision="deny" if scenario in ("ask_deny", "stored_deny") else "allow",
-            )
-        ]
+        refused = scenario in ("ask_deny", "ask_expired", "stored_deny")
+        [action] = actions
+        why = action.pop("message", None)
+        assert action == dict(action_id="approval", decision="deny" if refused else "allow")
+        assert bool(why) == refused, "a refused call says why, an allowed one nothing"
+        if scenario in ("ask_deny", "ask_expired"):
+            said = "The user denied" if scenario == "ask_deny" else "Nobody approved"
+            assert why.startswith(said) and "Do not retry it." in why
         assert len(cards) == (
             0
             if scenario in ("stored_deny", "proxy_safety", "page_team", "page_team_safety")
             or scenario.startswith("inspection")
             else 1
         ), "the host's own pause on a team page is no card; the agent's own ask is"
-        assert bool(executions) == (scenario not in ("ask_deny", "stored_deny"))
+        assert bool(executions) == (not refused)
         assert action_headers == turn_headers, "a decision carries the reply's own credential"
     if scenario == "proxy_default":
         assert executions == ["neutral"] and cards == [] and actions == []

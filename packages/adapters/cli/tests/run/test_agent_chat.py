@@ -115,6 +115,9 @@ async def test_a_refused_agent_says_why_and_starts_nothing(
     state.deny = AdmissionDenied(reason="backend_unsupported", detail="its shell needs a person.")
     with pytest.raises(UserFacingError, match="cannot run here: its shell needs a person"):
         await _create(rt, capsys)
+    state.deny = AdmissionDenied(reason="backend_unsupported", cause="certificate_unverified")
+    with pytest.raises(UserFacingError, match="can't verify the certificate.*fix that certificate"):
+        await _create(rt, capsys)
     async with db_session_factory() as db:
         assert (
             await conversations.list_owned(

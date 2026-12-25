@@ -53,6 +53,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.transport import sandbox_id
 from mux.drivers.selfhosted.wire import (
+    IF_ROOM,
     CompleteRequest,
     CompleteResponse,
     HealthResponse,
@@ -93,7 +94,7 @@ from .relay import (
     LOOP_HEADERS,
     MAX_BODY_BYTES,
     ROUTES,
-    SETTLE_AT_S,
+    SETTLE_FOR_S,
     USAGE_UNKNOWN,
     VIDEO_BODY_BYTES,
     fields,
@@ -101,6 +102,7 @@ from .relay import (
     lookups,
     parse,
     provider_auth,
+    settle,
 )
 from .runtime import disk_limit
 from .service import COMPLETE_TIMEOUT, MODELS_TIMEOUT_S, capabilities
@@ -115,14 +117,14 @@ READY_TIMEOUT_S: Final = 5.0
 IDLE_CHECK_S: Final = 30.0
 SWEEP_S: Final = 3600.0
 RETAIN_S: Final = 86400.0
-RETRY_AFTER_S: Final = "30"
+RETRY_AFTER_S: Final = "3"  # a caller's few retries then answer its person in seconds
 PROXY: Final = f"http://127.0.0.1:{EGRESS_PORT}"
 REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization")
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
 REGISTRY_NAME: Final = "providers.json"
 GENERATIONS_KEPT: Final = 50_000  # the most generation ids one conversation keeps
-# A generation stays askable past the relay's last lookup of it, a day after it (`SETTLE_AT_S`).
-GENERATION_KEEP_S: Final = 2 * SETTLE_AT_S[-1]
+# A generation stays askable as long as the relay looks it up (`SETTLE_FOR_S`).
+GENERATION_KEEP_S: Final = SETTLE_FOR_S
 MODEL_REQUESTS: Final = 16  # one conversation's open model requests: its loop and its workers
 BUSY_GRACE_S: Final = 900.0  # past a turn's deadline, for its stop, cleanup and upload
 
@@ -173,9 +175,14 @@ class PoolConfig:
 
 
 def passed_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """The operator's MCP credentials and disk limit, which every conversation inherits. Read
-    once, before the manager clears its own environment; a bad limit stops the manager."""
-    passed = {n: v for n, v in environ.items() if n.startswith("HARNESS_MCP_CRED_")}
+    """The operator's MCP credentials, Daimon MCP address and disk limit, which every
+    conversation inherits. Read once, before the manager clears its own environment; a bad
+    limit stops the manager."""
+    passed = {
+        n: v
+        for n, v in environ.items()
+        if n.startswith("HARNESS_MCP_CRED_") or n == "HARNESS_DAIMON_MCP_URL"
+    }
     return passed | {"HARNESS_DISK_MB": str(disk_limit(environ) >> 20)}
 
 
@@ -376,6 +383,7 @@ class Pool:
         self.limits = Limits(config.memory_mb, config.cpus, config.pids)
         self.conversations: dict[str, Conversation] = {}
         self.starting: set[str] = set()
+        self.reread: asyncio.Task[Response] | None = None  # the last read nobody waits for
         self.capacity = asyncio.Lock()
 
     def completions(self, root: Path, client: httpx.AsyncClient) -> Completions:
@@ -397,6 +405,10 @@ class Pool:
 
     def running(self) -> list[Conversation]:
         return [c for c in self.conversations.values() if c.nonce is not None]
+
+    def used(self) -> int:
+        """Slots taken: containers running or being started."""
+        return len({c.key for c in self.running()} | self.starting)
 
     def active_keys(self) -> set[str]:
         """Keys with a tracked container, or being started or removed now."""
@@ -490,15 +502,18 @@ class Pool:
         )
         conversation.last_seen = self.clock()
 
-    async def acquire(self, key: str, *, start: bool = True) -> Conversation | None:
-        """The key's conversation with one more request in flight, started first if `start`.
-        None when it has no container and `start` is false."""
+    async def acquire(
+        self, key: str, *, start: bool = True, if_room: bool = False
+    ) -> Conversation | None:
+        """The key's conversation with one more request in flight, started first if `start`
+        (`if_room` as in `start`). None when it has no container and `start` is
+        false."""
         conversation = self.conversation(key)
         async with conversation.lock:
             if conversation.nonce is None:
                 if not start:
                     return None
-                await self.start(conversation)
+                await self.start(conversation, if_room=if_room)
             conversation.in_flight += 1
             conversation.last_seen = self.clock()
             return conversation
@@ -507,12 +522,16 @@ class Pool:
         conversation.in_flight -= 1
         conversation.last_seen = self.clock()
 
-    async def start(self, conversation: Conversation) -> None:
-        """Start a container and wait until it is ready. The caller holds the key's lock."""
+    async def start(self, conversation: Conversation, *, if_room: bool = False) -> None:
+        """Start a container and wait until it is ready, removing another one from a full pool.
+        With `if_room` it removes none and leaves the pool's last free slot to a person, if the
+        pool has more than one. The caller holds the key's lock."""
         key = conversation.key
         async with self.capacity:
-            if len(self.running()) + len(self.starting) >= self.config.max_running:
-                await self.evict()
+            if if_room and self.used() >= max(1, self.config.max_running - 1):
+                raise self.full(key)
+            if self.used() >= self.config.max_running:
+                await self.evict(key)
             self.starting.add(key)
         try:
             for directory in self.directories(key):
@@ -527,7 +546,7 @@ class Pool:
             env |= write_registry(self.directories(key)[0], key, self.registry, models)
             try:
                 await self.runtime.remove(key)  # one a failed removal left holds the name
-                await self.runtime.start(key, nonce, env, self.limits)
+                await settle(self.runtime.start(key, nonce, env, self.limits))
             except (PoolRuntimeError, httpx.HTTPError) as exc:
                 logger.warning("pool.start_failed key=%s error=%s", key, exc)
                 raise HTTPException(status_code=503, detail="pool_start_failed") from None
@@ -539,6 +558,10 @@ class Pool:
                 logger.warning("pool.start_failed key=%s error=not ready log=%r", key, tail)
                 await self.drop(conversation)
                 raise HTTPException(status_code=503, detail="pool_start_failed")
+        except asyncio.CancelledError:
+            with contextlib.suppress(PoolRuntimeError, httpx.HTTPError):  # a later start removes it
+                await self.drop(conversation)
+            raise
         finally:
             self.starting.discard(key)
 
@@ -576,10 +599,21 @@ class Pool:
         stuck."""
         return self.clock() > self.named(conversation).busy_until
 
-    async def evict(self) -> None:
-        """Remove the least recently used container that is idle or overdue, else refuse with
-        `pool_full`.
-        The caller holds the capacity lock."""
+    def full(self, key: str) -> HTTPException:
+        logger.warning("pool.start_refused key=%s error=pool_full", key)
+        return HTTPException(
+            status_code=503, detail="pool_full", headers={"Retry-After": RETRY_AFTER_S}
+        )
+
+    async def evict(self, key: str) -> None:
+        """Make room for a person's `key`: stop the read nobody waits for, if one runs, else
+        remove the least recently used container that is idle or overdue, else refuse with
+        `pool_full`. The caller holds the capacity lock."""
+        if self.reread is not None and not self.reread.done():
+            self.reread.cancel()
+            await asyncio.wait({self.reread})
+            if self.used() < self.config.max_running:
+                return
         candidates = [c for c in self.running() if not c.in_flight]
         for victim in sorted(candidates, key=lambda c: c.last_seen):
             if victim.lock.locked():
@@ -590,14 +624,12 @@ class Pool:
                 if await self.state(victim) != "busy" or self.overdue(victim):
                     await self.drop(victim)
                     return
-        raise HTTPException(
-            status_code=503, detail="pool_full", headers={"Retry-After": RETRY_AFTER_S}
-        )
+        raise self.full(key)
 
     async def drop(self, conversation: Conversation) -> None:
         """Remove the key's container; its volume stays. The caller holds the key's lock."""
         try:
-            await self.runtime.remove(conversation.key)
+            await settle(self.runtime.remove(conversation.key))
         finally:
             if conversation.client is not None:
                 await conversation.client.aclose()
@@ -694,9 +726,20 @@ class Pool:
     async def stop(self) -> None:
         await asyncio.gather(*(self.remove(c.key) for c in self.running()))
 
-    async def forward(self, conversation: Conversation, request: Request) -> Response:
-        """Send the request to the conversation's container with its bearer, and stream the
-        answer back unchanged. Releases the conversation when the answer ends."""
+    async def restart(
+        self, conversation: Conversation, nonce: str | None, *, if_room: bool = False
+    ) -> None:
+        """Start the container again if the one `nonce` names is gone: killed from outside,
+        crashed, or out of memory."""
+        async with conversation.lock:
+            if conversation.nonce is not None:
+                if conversation.nonce != nonce or await self.state(conversation) != "broken":
+                    return  # another request started it, or it answers again
+                with contextlib.suppress(PoolRuntimeError, httpx.HTTPError):
+                    await self.drop(conversation)  # `start` removes it again, or reports why not
+            await self.start(conversation, if_room=if_room)
+
+    async def send(self, conversation: Conversation, request: Request) -> httpx.Response:
         assert conversation.client is not None
         headers = {n: v for n in REQUEST_HEADERS if (v := request.headers.get(n)) is not None}
         query = f"?{request.url.query}" if request.url.query else ""
@@ -706,8 +749,20 @@ class Pool:
             headers=headers,
             content=request.stream() if request.method == "POST" else None,
         )
+        return await conversation.client.send(upstream, stream=True)
+
+    async def forward(
+        self, conversation: Conversation, request: Request, *, if_room: bool = False
+    ) -> _Relayed:
+        """Send the request to the conversation's container with its bearer, and stream the
+        answer back unchanged. Releases the conversation when the answer ends."""
+        nonce = conversation.nonce
         try:
-            reply = await conversation.client.send(upstream, stream=True)
+            try:
+                reply = await self.send(conversation, request)
+            except httpx.ConnectError:  # nothing was sent, so sending it again runs it once
+                await self.restart(conversation, nonce, if_room=if_room)
+                reply = await self.send(conversation, request)
         except BaseException as exc:  # a cut upload too, or its slot is never given back
             self.release(conversation)
             if not isinstance(exc, httpx.TransportError):
@@ -731,6 +786,28 @@ class Pool:
             status_code=reply.status_code,
             headers={n: v for n in RESPONSE_HEADERS if (v := reply.headers.get(n)) is not None},
         )
+
+    async def read_if_room(self, key: str, request: Request) -> Response:
+        """A read nobody waits for: one at a time in the pool, and `evict` may stop it. Its
+        answer is read whole, so a stopped one is refused and never cut."""
+
+        async def read() -> Response:
+            conversation = await self.acquire(key, if_room=True)
+            assert conversation is not None
+            reply = await self.forward(conversation, request, if_room=True)
+            try:
+                body = b"".join([cast(bytes, chunk) async for chunk in reply.body_iterator])
+            finally:
+                await reply.done()
+            return Response(body, reply.status_code, reply.headers)
+
+        if self.reread is not None and not self.reread.done():
+            raise self.full(key)
+        self.reread = task = asyncio.create_task(read())
+        await asyncio.wait({task})
+        if task.cancelled():
+            raise self.full(key)
+        return task.result()
 
     def provider_for(
         self, request: Request, key: str, provider: str
@@ -881,6 +958,8 @@ class Pool:
         headers = {"content-type": reply.content_type}
         if reply.generation_id:  # the container's own meter looks a cut request up by it
             headers["x-generation-id"] = reply.generation_id
+        if after := reply.upstream.headers.get("retry-after"):  # the container tries again
+            headers["retry-after"] = after
         return _Relayed(answer(), close, status_code=reply.status, headers=headers)
 
 
@@ -938,6 +1017,8 @@ def create_pool_apps(
         key = key_of(request)
         if request.method == "POST" and request.url.path == "/v0/turns":
             pool.name_turn(key, await request.body())  # before any model request of the turn
+        if request.query_params.get(IF_ROOM) == "true":
+            return await pool.read_if_room(key, request)
         conversation = await pool.acquire(key)
         assert conversation is not None
         return await pool.forward(conversation, request)

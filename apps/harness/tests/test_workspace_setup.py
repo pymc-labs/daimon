@@ -188,6 +188,13 @@ def test_a_continued_turn_reads_back_the_keys_file_and_follows_no_link(tmp_path:
     assert prepare(tmp_path, {"files": [], "read": True})["keys_file"] == ""
 
 
+def test_a_turn_finds_the_folder_its_files_go_out_from(tmp_path: Path) -> None:
+    prepare(tmp_path, {"files": []})
+    (tmp_path / "outputs" / "report.txt").write_text("kept")
+    prepare(tmp_path, {"files": []})
+    assert (tmp_path / "outputs" / "report.txt").read_text() == "kept"
+
+
 def test_clone_copies_a_local_repository_once_and_never_fetches_it_again(tmp_path: Path) -> None:
     origin = tmp_path / "origin"
     subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True)

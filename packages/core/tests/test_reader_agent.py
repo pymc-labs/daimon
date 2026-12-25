@@ -689,6 +689,10 @@ _NAMING_PATHS: dict[
         "packages/adapters/cli/tests/commands/test_agents.py"
         "::test_agents_create_rejects_when_name_exists_in_tenant"
     ),
+    "selfhosted._rename_record": (
+        "packages/adapters/cli/tests/commands/test_selfhosted_init.py"
+        "::test_init_refuses_to_rename_its_record_to_another_agents_reader_name"
+    ),
 }
 _CHECKS = {"refuse_reader_name", "refuse_reader_name_in_tenant", "reader_name_source"}
 

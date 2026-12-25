@@ -27,7 +27,12 @@ from daimon.core.defaults.metadata import (
     tenant_scoped_display_title,
 )
 from daimon.core.reader_agent import refuse_reader_name
-from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_upload
+from daimon.core.skills.ingest import (
+    SkillBundle,
+    SkillIngestError,
+    bundle_from_stored,
+    left_off_reason,
+)
 from daimon.core.skills.latest_versions import LATEST_VERSIONS
 from daimon.core.skills.service import (
     AddedSkill,
@@ -111,7 +116,7 @@ class HostAgentCopy:
 
 
 def skill_upload(bundle: SkillBundle) -> SkillUpload:
-    checked = bundle_from_upload(bundle.zip_bytes, filename="SKILL.zip")
+    checked = bundle_from_stored(bundle.zip_bytes)
     if checked != bundle:
         raise SkillIngestError("The skill preview doesn't match its checked upload.")
     with zipfile.ZipFile(io.BytesIO(bundle.zip_bytes)) as archive:
@@ -494,9 +499,12 @@ class NeutralResourceHost:
                 from daimon.core.channel_backend import backend_refusal_causes
 
                 _log.warning(
-                    "neutral_resources.skill_copy_failed", causes=backend_refusal_causes(error)
+                    "neutral_resources.skill_copy_failed",
+                    causes=backend_refusal_causes(error),
+                    skill=record.bundle.preview.name,
+                    why=(why := left_off_reason(error, "couldn't be copied")),
                 )
-                dropped.append(record.bundle.preview.name)
+                dropped.append(f"{record.bundle.preview.name} ({why})")
                 continue
             kept.append(concrete)
             copied.append(f"{new_name}/{record.bundle.preview.name}")

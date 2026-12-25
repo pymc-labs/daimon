@@ -32,6 +32,7 @@ from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losse
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mcp_hold import step_tools_for
+from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -53,7 +54,12 @@ from mux.contracts.resources import (
     ResourceBinding,
     ToolSpec,
 )
-from mux.errors import InvalidConfig, MuxError, UnsupportedCapability
+from mux.errors import (
+    InvalidConfig,
+    MuxError,
+    UnsupportedCapability,
+    certificate_unverified,
+)
 from mux.profiles import (
     DAIMON_RECORD_PROVIDERS,
     PROFILES,
@@ -125,6 +131,8 @@ _ADMISSION_FACTS = {
 _LEGACY_ADMISSION_FACTS = frozenset({"daimon_rule_tools"})
 
 log = structlog.get_logger(__name__)
+
+_UNREPRESENTED_MCP = "unrepresented connection tools"
 
 
 class ProviderRuntimeConfigurationError(RuntimeError):
@@ -701,12 +709,14 @@ def has_hosted_receiver(settings: Settings | None, request: ProviderPreparationR
 
 
 async def _selfhosted_template_models(
-    request: ProviderPreparationRequest, capability_preview: bool
+    request: ProviderPreparationRequest, source: BackendAgent, capability_preview: bool
 ) -> tuple[str, ...]:
     """The self-hosted models a capture represents: the turn's own, or every offered one for
-    a preview."""
+    a preview. None for the loop's own record, which needs no representation there."""
     from daimon.core.selfhosted_models import load_model_offer, pickable_models
 
+    if _loop_record(source):
+        return ()
     revision = request.admission.backend_revision
     if not capability_preview:
         if revision is None or revision.profile != LOOP.profile_id or revision.model is None:
@@ -782,7 +792,9 @@ async def _capture_source_capabilities(
             for row in capture_template_rows(
                 tenant,
                 openai_project=request.deps.openai_project,
-                selfhosted_models=await _selfhosted_template_models(request, capability_preview),
+                selfhosted_models=await _selfhosted_template_models(
+                    request, source, capability_preview
+                ),
             )
             if str(row.get("profile")) not in operator_profiles
         ),
@@ -847,7 +859,10 @@ async def _capture_source_capabilities(
         spec, scope = source.effective_spec, source.resource_scope
         if spec is None or scope is None or scope != request.scope:
             raise ValueError("missing captured source")
-        if _host_supplies_tools(source) and request.deps.mcp.public_url is not None:
+        loop_record = _loop_record(source)
+        if (loop_record or _host_supplies_tools(source)) and (
+            request.deps.mcp.public_url is not None
+        ):
             from daimon.core.defaults.owned import host_tools_spec
 
             spec = host_tools_spec(
@@ -855,6 +870,7 @@ async def _capture_source_capabilities(
                 str(request.deps.mcp.public_url),
                 tool_safety=request.deps.tool_safety,
                 asks_before_publishing=bool(source.asks_before_publishing),
+                daimon_mounted=loop_record,
             )
         pin = source_preservation_pin(source)
         represented: list[SourceRepresentation] = []
@@ -875,7 +891,8 @@ async def _capture_source_capabilities(
             )
         # Every candidate shares one source: read its catalogue and measure its
         # skills once, not once per model the preview offers.
-        source_catalogue: frozenset[str] | None = None
+        reader = (request.admission.account_id, source.agent_id)
+        source_catalogue = (request.tools_read or {}).get(reader)
         measured: tuple[tuple[SkillRef, ...], dict[tuple[str, str], SkillSizeRow]] | None = None
         env_refs = (
             tuple(
@@ -957,6 +974,8 @@ async def _capture_source_capabilities(
                     source_catalogue = await list_mcp_tools(
                         str(request.deps.mcp.public_url), catalogue_token
                     )
+                    if request.tools_read is not None:
+                        request.tools_read[reader] = source_catalogue
                 finally:
                     async with request.deps.sessionmaker.begin() as db:
                         await revoke_mcp_token(
@@ -1017,7 +1036,7 @@ async def _capture_source_capabilities(
                         if isinstance(tool, MCPToolset) and tool.mcp_server_name not in connectors
                     ]
                     if len(mcps) != 1 or mcps[0].mcp_server_name != DAIMON_SERVER_NAME:
-                        raise ValueError("unrepresented MCP toolset")
+                        raise ValueError(_UNREPRESENTED_MCP)
                     # Daimon's gating (tool safety, asking before publishing) adds an
                     # ask or off config per gated tool, listed or not. One the
                     # catalogue lacks restricts nothing; an unlisted grant still fails.
@@ -1185,7 +1204,7 @@ async def _capture_source_capabilities(
                 and (tool.name != DAIMON_SERVER_NAME or tool.permission != "auto")
                 for tool in tools
             ):
-                raise ValueError("unrepresented MCP toolset")
+                raise ValueError(_UNREPRESENTED_MCP)
             reference = f"caller-mcp:{source.tenant_id}:{scope.account_id}:{source.agent_id}"
             servers = tuple(s for s in spec.mcp_servers or () if s.name not in connectors)
             if not servers:
@@ -1471,10 +1490,11 @@ async def _capture_source_capabilities(
         busy.__cause__ = error
         if transient_failure(busy):
             raise busy from error
-        log.warning(
+        reason = _own_sentence(error)
+        _skip_log(revision, reason)(
             "source_capture.representation_skipped",
             error=type(error).__name__,
-            reason=_own_sentence(error),
+            reason=reason,
             site=exception_labels(error).get("frame"),
             tenant_id=str(source.tenant_id),
             agent_id=str(source.agent_id),
@@ -1484,6 +1504,14 @@ async def _capture_source_capabilities(
             causes=backend_refusal_causes(error),
         )
         return source
+
+
+def _skip_log(revision: ConfigRevision | None, reason: str | None) -> Callable[..., object]:
+    """How loudly a skipped representation is said. A self-hosted reply carries Daimon's
+    tools through its own path, so an agent with no Daimon toolset to represent is the
+    usual case there, not a loss."""
+    quiet = revision is not None and revision.profile == LOOP.profile_id
+    return log.debug if quiet and reason == _UNREPRESENTED_MCP else log.warning
 
 
 def _own_sentence(error: BaseException) -> str | None:
@@ -2014,6 +2042,11 @@ def _host_supplies_tools(source: BackendAgent) -> bool:
     return source.source is not None and source.source.ref.id.startswith("dm_agent_")
 
 
+def _loop_record(source: BackendAgent) -> bool:
+    """A record of the self-hosted loop's own: on any of its models it runs as it is."""
+    return source.source is not None and keeps_daimon_memory(source.source.ref.id)
+
+
 def kept_description(spec: AgentSpec, model: ModelRef) -> str | None:
     """The description a target carries: OpenAI agents have no description field, so the driver
     refuses one; no target of theirs carries it."""
@@ -2039,6 +2072,8 @@ def preview_source_drops(
         or model.options
     ):
         raise UnsupportedCapability(("source_context",), profile)
+    if model.provider == LOOP.provider and _loop_record(source):
+        return spec.model_copy(update={"model": model})
     if profile == backend_profile(spec.model.provider) and not _host_supplies_tools(source):
         target = spec.model_copy(
             update={"model": model, "description": kept_description(spec, model)}
@@ -2270,6 +2305,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             deadline=request.deadline,
             authority_deadline=None,
         ),
+        tools_read={},
     )
 
     agent_id = derive_agent_uuid(
@@ -2317,13 +2353,11 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         request = await with_recorded(request)
     timeout = remaining_s(request.deadline, now=request.now(), refuse_expired=True)
     owned = request.admission.agent.id.startswith("dm_agent_")
-    # A Daimon record on the self-hosted loop with no setting of its own (born there, or
-    # behind a channel's pin) runs its admitted version on the loop's model, its skills
-    # loading from its own pins: nothing is translated, so there is nothing to prove.
-    runs_itself = (
-        setting is None
-        and request.admission.agent.id.startswith(("sh_agent_", "dm_agent_"))
-        and revision.backend == LOOP.provider
+    # The loop's own record on any of its models, and another Daimon record with no setting of
+    # its own (behind a channel's pin), runs its admitted version on the turn's model, its
+    # skills loading from its own pins: nothing is translated, so there is nothing to prove.
+    runs_itself = revision.backend == LOOP.provider and (
+        keeps_daimon_memory(request.admission.agent.id) or owned and setting is None
     )
     source = await asyncio.wait_for(
         capture_preparation_source(request, fresh=True)
@@ -2374,11 +2408,11 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             ModelRef(provider=revision.backend, id=revision.model or spec.model.id),
             effort=revision.effort,
         )
-    if setting is not None:
-        if setting.backend != revision.backend:
-            # The agent's setting moved to another provider than this turn's
-            # revision: not a race a retry clears, so `preparation_failed`.
-            raise UnsupportedCapability(("source_drift",), revision.profile)
+    if setting is not None and setting.backend != revision.backend:
+        # The agent's setting moved to another provider than this turn's
+        # revision: not a race a retry clears, so `preparation_failed`.
+        raise UnsupportedCapability(("source_drift",), revision.profile)
+    if setting is not None and not runs_itself:
         model = revision.model
         if model is None and revision.backend != spec.model.provider:
             # Only Claude names no model: a source born elsewhere runs Claude's default.
@@ -2434,7 +2468,12 @@ async def read_preparation_counterpart(
     try:
         selected = await prepare_source(request)
         # The source is captured again below with what the conversation recorded.
-        request = replace(request, admission=selected.admission, deadline=selected.deadline)
+        request = replace(
+            request,
+            admission=selected.admission,
+            deadline=selected.deadline,
+            tools_read=selected.tools_read,
+        )
         source, revision = selected.source, selected.admission.backend_revision
         if source is None or revision is None:
             raise AdmissionDenied(reason="backend_unsupported")
@@ -2509,7 +2548,8 @@ async def read_preparation_counterpart(
         # with fixed labels only (class, our frame, SQLSTATE; never its text) so
         # its real cause is never lost (smoke dce44708 J2: four inner causes logged
         # as "redacted"), and say busy when a retry can clear it.
-        busy = transient_failure(error)
+        unverified = certificate_unverified(error)
+        busy = not unverified and transient_failure(error)
         log.warning(
             "turn.preparation_counterpart_error",
             causes=backend_refusal_causes(error),
@@ -2522,7 +2562,11 @@ async def read_preparation_counterpart(
         )
         raise AdmissionDenied(
             reason="backend_unsupported",
-            cause="preparation_busy" if busy else "preparation_failed",
+            cause="certificate_unverified"
+            if unverified
+            else "preparation_busy"
+            if busy
+            else "preparation_failed",
         ) from error
 
 

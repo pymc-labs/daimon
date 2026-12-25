@@ -12,6 +12,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.host_web_fetch import check_web_fetch_allowed
 from daimon.core.config import DatabaseSettings, Settings
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import SANDBOX_KEY, FeatureTarget, Role, SandboxPin, pin_json
 from daimon.core.stores.feature_values import set_feature_value
@@ -152,3 +153,42 @@ async def test_web_fetch_when_nobody_attends_then_needs_the_turns_signed_leave(
     else:
         with pytest.raises(ToolError, match="nobody is in the conversation"):
             await check_web_fetch_allowed(_runtime(sessionmaker), auth, str(origin.id))
+
+
+async def test_web_fetch_without_origin_context_id_uses_the_turns_own_conversation(
+    db_session: AsyncSession, sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """A model that leaves the argument out still means the reply it is answering."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    now = datetime.now(UTC)
+    await create_origin(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        platform="discord",
+        parent_channel_id="channel-1",
+        thread_id="thread-1",
+        responder_ma_agent_id="agent_x",
+        responder_name="Researcher",
+        configuration_target_ma_agent_id=None,
+        configuration_target_name=None,
+        role=Role.USER,
+        expires_at=now + timedelta(hours=1),
+        now=now,
+        sender_foreign=False,
+        shared_channel=False,
+        attended=True,
+        chat_session_id="chat-1",
+    )
+    await db_session.commit()
+    auth = auth_identity(
+        account.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        chat_session_id="chat-1",
+        chat_agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_x"),
+        no_confirmation_surface=True,
+    )
+    await check_web_fetch_allowed(_runtime(sessionmaker), auth, None)

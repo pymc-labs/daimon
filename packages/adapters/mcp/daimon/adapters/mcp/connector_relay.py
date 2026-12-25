@@ -24,6 +24,7 @@ import httpx
 import structlog
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
+    FOREIGN_HOME_CLAIM,
     TOKEN_JTI_CLAIM,
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
@@ -158,6 +159,8 @@ class RelayTurn:
     agent_id: uuid.UUID
     chat_session_id: str
     platform: str
+    external_id: str | None
+    """The Discord server, Slack workspace or Teams organisation, for posting there."""
     requester_account_id: uuid.UUID | None
     held: bool
     confirmed_call_id: uuid.UUID | None
@@ -170,6 +173,8 @@ class RelayTurn:
     workflow_run_id: uuid.UUID | None = None
     #: Its lane's grant (`lane_grant`): which of the run's running steps this turn is.
     execution_id: uuid.UUID | None = None
+    #: Set while the person belongs to another organisation, as the verifier reads it live.
+    foreign_home_id: str | None = None
 
     @property
     def requester(self) -> uuid.UUID:
@@ -242,12 +247,14 @@ def _chat_turn(claims: Mapping[str, object]) -> RelayTurn | None:
         )
     ):
         return None
+    external_id, foreign = claims.get("external_id"), claims.get(FOREIGN_HOME_CLAIM)
     return RelayTurn(
         tenant_id=tenant,
         account_id=account,
         agent_id=agent,
         chat_session_id=session,
         platform=platform,
+        external_id=external_id if isinstance(external_id, str) else None,
         requester_account_id=_uuid(claims.get("requester_account_id")),
         held=claims.get(HOLD_CLAIM) is not None,
         confirmed_call_id=_uuid(claims.get("confirmed_call")),
@@ -256,6 +263,7 @@ def _chat_turn(claims: Mapping[str, object]) -> RelayTurn | None:
         expires_at=datetime.fromtimestamp(exp, UTC) if isinstance(exp, int) else None,
         workflow_run_id=_uuid(claims.get("workflow_run_id")),
         execution_id=_uuid(claims.get("execution_id")),
+        foreign_home_id=foreign if isinstance(foreign, str) else None,
     )
 
 
@@ -1376,6 +1384,34 @@ async def record_connectors(
     return connectors_of(agent.spec) if turn.carded else harness_connectors(agent.spec)
 
 
+async def post_connector_card(
+    runtime: McpRuntime, turn: RelayTurn, origin: TurnOriginRow, row: HostCallCardRow
+) -> bool:
+    """Post the Approve card of a connector's call where the turn runs, as its requester."""
+    from daimon.adapters.mcp.auth.resolver import AuthIdentity
+    from daimon.adapters.mcp.tools._own_card import post_own_card
+    from daimon.core.stores.domain import Role
+
+    identity = AuthIdentity(
+        account_id=turn.account_id,
+        tenant_id=turn.tenant_id,
+        role=Role.USER,
+        platform=turn.platform,
+        external_id=turn.external_id,
+        chat_agent_id=turn.agent_id,
+        platform_user_id=row.requester_platform_user_id,
+        chat_session_id=turn.chat_session_id,
+        requester_account_id=turn.requester_account_id,
+        no_confirmation_surface=True,
+        foreign_home_id=turn.foreign_home_id,
+    )
+    return await host_calls.post_call_card(
+        runtime.session_factory,
+        row,
+        post=lambda card: post_own_card(runtime, identity, origin=origin, card=card),
+    )
+
+
 def build_connector_relay(
     runtime: McpRuntime,
     auth: TokenVerifier,
@@ -1386,12 +1422,9 @@ def build_connector_relay(
     calls: CallLog | None = None,
 ) -> ConnectorRelay:
     """The relay over this server's runtime: the agent's source spec, R1 tokens, own cards."""
-    from daimon.adapters.mcp.auth.resolver import AuthIdentity
-    from daimon.adapters.mcp.tools._own_card import post_own_card
     from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
     from daimon.core.channel_backend import AgentBackendRefused, load_backend_agent
     from daimon.core.connector_relay import connectors_of, harness_connectors
-    from daimon.core.stores.domain import Role
 
     sessionmaker = runtime.session_factory
     routers = TurnRouters(sessionmaker, runtime.settings)
@@ -1449,24 +1482,6 @@ def build_connector_relay(
             return await routers.bearer(turn, runtime.fernet)
         return await relay_token(sessionmaker, runtime.fernet, turn, connector)
 
-    async def post_card(turn: RelayTurn, origin: TurnOriginRow, row: HostCallCardRow) -> bool:
-        identity = AuthIdentity(
-            account_id=turn.account_id,
-            tenant_id=turn.tenant_id,
-            role=Role.USER,
-            platform=turn.platform,
-            chat_agent_id=turn.agent_id,
-            platform_user_id=row.requester_platform_user_id,
-            chat_session_id=turn.chat_session_id,
-            requester_account_id=turn.requester_account_id,
-            no_confirmation_surface=True,
-        )
-        return await host_calls.post_call_card(
-            sessionmaker,
-            row,
-            post=lambda card: post_own_card(runtime, identity, origin=origin, card=card),
-        )
-
     return ConnectorRelay(
         auth=auth,
         settings=runtime.settings,
@@ -1474,7 +1489,7 @@ def build_connector_relay(
         public_url=public_url,
         load_connectors=load_connectors,
         token_for=token_for,
-        post_card=post_card,
+        post_card=partial(post_connector_card, runtime),
         world=runtime.eval_world,
         signed_door=signed_door,
         signed=signed,

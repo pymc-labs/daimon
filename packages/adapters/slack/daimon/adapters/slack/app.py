@@ -2685,7 +2685,7 @@ class SlackApp:
                     channel_id=channel,
                     thread_id=thread_id,
                 )
-            else:
+            elif err.reason == "cap_exceeded":
                 log.info(
                     "turn.skipped.over_cap",
                     tenant_id=str(tenant_id),
@@ -2693,6 +2693,18 @@ class SlackApp:
                     team_id=team_id,
                     channel_id=channel,
                     thread_id=thread_id,
+                )
+            else:
+                log.info(
+                    f"turn.skipped.{err.reason}",
+                    tenant_id=str(tenant_id),
+                    user_id=str(event.get("user") or ""),
+                    team_id=team_id,
+                    channel_id=channel,
+                    thread_id=thread_id,
+                    cause=err.cause,
+                    provider=err.provider,
+                    site=err.site,
                 )
             if err.reason != "writers_none":
                 await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]

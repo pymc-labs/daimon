@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import functools
 import json
 import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs
 
+import discord
 import httpx
 import jwt
 import pytest
@@ -26,6 +30,7 @@ from daimon.adapters.mcp import connector_relay
 from daimon.adapters.mcp.auth import verifier as auth_verifier
 from daimon.adapters.mcp.auth.verifier import (
     CHAT_EXECUTION_CLAIM,
+    FOREIGN_HOME_CLAIM,
     TOKEN_JTI_CLAIM,
     TOKEN_LABEL_CLAIM,
     DaimonJWTVerifier,
@@ -38,7 +43,9 @@ from daimon.adapters.mcp.connector_relay import (
     REFUSED_TEXT,
     ConnectorRelay,
     LoadHostedAgent,
+    PostCard,
     RelayTurn,
+    post_connector_card,
     relay_token,
     relay_turn,
     route_github,
@@ -47,6 +54,9 @@ from daimon.adapters.mcp.connector_relay import (
 from daimon.adapters.mcp.door_relay import SessionRequest
 from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES, SignedServers
 from daimon.adapters.mcp.provider_signing import SELF_HOSTED_TEXT
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.discord import _switch_card
+from daimon.adapters.mcp.tools.slack import _credential_button
 from daimon.core import host_calls
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
@@ -54,6 +64,7 @@ from daimon.core.caller_proof import REFUSE_NO_ELIGIBLE_SPACE, REFUSE_WRITE_NEED
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
+    DiscordSettings,
     McpIdentitySettings,
     McpSettings,
     Settings,
@@ -89,6 +100,7 @@ from daimon.core.mcp_tool_call import (
     mcp_tool_session,
     pinned_http_client,
 )
+from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
@@ -132,7 +144,7 @@ _PUBLIC = "https://daimon.example.com/mcp"
 _UP = "https://tools.example.com/mcp"
 _TOKEN_URL = "https://auth.example.com/token"
 _PUBLIC_IP = "93.184.216.34"
-_USER = "user-1"
+_USER = "7001"
 _MA_AGENT = "agent_x"
 _MESSAGE = "msg-1"
 _KEY = "notes"
@@ -265,6 +277,7 @@ class Rig:
         *,
         load_hosted_agent: LoadHostedAgent | None = None,
         signed: SignedServers | None = None,
+        post: PostCard | None = None,
     ) -> ConnectorRelay:
         async def load(turn: RelayTurn, _origin: object) -> Mapping[str, Connector]:
             self.loads.append((turn.tenant_id, turn.agent_id))
@@ -299,7 +312,7 @@ class Rig:
             public_url=_PUBLIC,
             load_connectors=load,
             token_for=token_for,
-            post_card=post_card,
+            post_card=post or post_card,
             open_session=self.upstream.open,
             signed_door=signed_door,
             signed=signed,
@@ -338,23 +351,29 @@ class Rig:
 
 
 async def _make_rig(
-    sessions: async_sessionmaker[AsyncSession], *, attended: bool, private: bool = False
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    attended: bool,
+    private: bool = False,
+    platform: Literal["discord", "slack"] = "discord",
+    place: tuple[str, str, str] = ("guild-1", "channel-1", "thread-1"),
 ) -> Rig:
     now = dt.datetime.now(dt.UTC)
     grant = f"grant-{uuid.uuid4()}"
+    workspace, channel, thread = place
     async with sessions.begin() as session:
-        tenant = await make_tenant(session, platform="discord", workspace_id="guild-1")
+        tenant = await make_tenant(session, platform=platform, workspace_id=workspace)
         account = await make_account(session, tenant=tenant)
         await make_platform_principal(
-            session, platform="discord", external_id=_USER, tenant=tenant, account=account
+            session, platform=platform, external_id=_USER, tenant=tenant, account=account
         )
         await create_origin(
             session,
             tenant_id=tenant.id,
             account_id=account.id,
-            platform="discord",
-            parent_channel_id="channel-1",
-            thread_id="dm:private" if private else "thread-1",
+            platform=platform,
+            parent_channel_id=channel,
+            thread_id="dm:private" if private else thread,
             responder_ma_agent_id=_MA_AGENT,
             responder_name="Researcher",
             configuration_target_ma_agent_id=None,
@@ -623,6 +642,82 @@ async def _approved_credential(
             created_at=dt.datetime.now(dt.UTC),
         )
     return rig.claims(confirmed_call=str(card.id), **{TOKEN_JTI_CLAIM: str(jti)}), jti
+
+
+@pytest.mark.parametrize(
+    ("platform", "place", "posted_in", "outside"),
+    [
+        ("discord", ("11", "22", "33"), ["11", "33"], None),
+        ("slack", ("T11", "C22", "1700.1"), ["T11", "C22", "1700.1"], None),
+        # Marked as another organisation's while the turn runs, and not in the channel.
+        ("slack", ("T11", "C22", "1700.1"), None, "T99"),
+    ],
+)
+async def test_the_approve_card_reaches_the_thread_it_was_asked_in(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    platform: Literal["discord", "slack"],
+    place: tuple[str, str, str],
+    posted_in: list[str] | None,
+    outside: str | None,
+) -> None:
+    """The platform's own poster runs, up to its network client."""
+    rig = await _make_rig(committing_sessionmaker, attended=True, platform=platform, place=place)
+    posts: list[list[str]] = []
+
+    @asynccontextmanager
+    async def discord_client(_token: str) -> AsyncIterator[MagicMock]:
+        member = MagicMock(guild_permissions=discord.Permissions.none())
+        guild = MagicMock(fetch_member=AsyncMock(return_value=member))
+        guild.id = int(place[0])
+
+        async def fetch_channel(channel_id: int) -> MagicMock:
+            channel = MagicMock(spec=discord.TextChannel, guild=guild, category_id=None)
+            channel.id = channel_id
+            channel.permissions_for.return_value = discord.Permissions.all()
+
+            async def send(**_: object) -> SimpleNamespace:
+                posts.append([str(guild.id), str(channel_id)])
+                return SimpleNamespace(id=99)
+
+            channel.send = send
+            return channel
+
+        yield MagicMock(fetch_guild=AsyncMock(return_value=guild), fetch_channel=fetch_channel)
+
+    async def slack_client(_runtime: object, *, team_id: str) -> MagicMock:
+        async def post_message(**message: Any) -> dict[str, str]:
+            posts.append([team_id, message["channel"], message["thread_ts"]])
+            return {"ts": "99"}
+
+        info = {"channel": {"id": place[1], "is_channel": True}}
+        return MagicMock(
+            users_info=AsyncMock(return_value={"user": {"id": _USER}}),
+            conversations_info=AsyncMock(return_value=info),
+            conversations_members=AsyncMock(return_value={"members": []}),
+            chat_postMessage=post_message,
+        )
+
+    monkeypatch.setattr(_switch_card, "rest_client", discord_client)
+    monkeypatch.setattr(_credential_button, "slack_web_client", slack_client)
+    settings = _settings().model_copy(
+        update={"discord": DiscordSettings.model_validate({"bot_token": "bot"})}
+    )
+    runtime = McpRuntime(
+        rig.sessions, MagicMock(), settings, DeploymentDefault(agent_name="a", environment_name="e")
+    )
+    relay = rig.relay(post=functools.partial(post_connector_card, runtime))
+
+    answer = await rig.send(
+        "tools/call",
+        {"name": "write", "arguments": {}},
+        relay=relay,
+        claims=rig.claims(platform=platform, external_id=place[0], **{FOREIGN_HOME_CLAIM: outside}),
+    )
+
+    assert posts == ([posted_in] if posted_in else []), "one card, in the asker's own thread"
+    waiting = host_calls.waiting_text("the person who asked")
+    assert _text(_result(answer)) == (waiting if posted_in else host_calls.NOT_RUN_TEXT)
 
 
 async def test_an_approved_card_runs_once_under_its_one_shot_credential(rig: Rig) -> None:
@@ -1077,6 +1172,7 @@ def _turn(rig: Rig, requester: uuid.UUID | None) -> RelayTurn:
         agent_id=rig.agent_id,
         chat_session_id=rig.grant,
         platform="discord",
+        external_id="guild-1",
         requester_account_id=requester,
         held=False,
         confirmed_call_id=None,
@@ -1183,7 +1279,6 @@ async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
     serves that agent's own connectors, not the shared harness record's."""
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
     from daimon.adapters.mcp.connector_relay import record_connectors
-    from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._channel_policy import get_verified_origin
     from daimon.core.mux_backend import resource_scope
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents

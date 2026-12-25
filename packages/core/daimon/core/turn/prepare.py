@@ -40,6 +40,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resourc
     BetaManagedAgentsGitHubRepositoryResource,
 )
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.anthropic_guard import settle_selfhosted_guard
 from daimon.core.authz import Surface
 from daimon.core.channel_backend import BackendUnsupported, backend_refusal_causes
 from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
@@ -343,6 +344,11 @@ class ProviderPreparationRequest:
     openai_environment_id: str | None = field(default=None, kw_only=True, compare=False, repr=False)
     # The tenant's self-hosted setup and the turn's offered model (`prepare_selfhosted_turn`).
     selfhosted: SelfhostedTurnSetup | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
+    # Daimon's own tool names by caller, read once for the captures of one preparation: the
+    # credential the turn runs with is checked against them again.
+    tools_read: dict[tuple[uuid.UUID, uuid.UUID], frozenset[str]] | None = field(
         default=None, kw_only=True, compare=False, repr=False
     )
     # Set by `provider_gate.gated_turn`: where preparation enters its provider key's gate.
@@ -1681,6 +1687,7 @@ async def bind_session(
                     backend_revision=shared.revision,
                     backend_revision_origin=origin,
                 )
+                settle_selfhosted_guard(admission.origin_channel_id, shared.revision.backend)
                 session_account_id = shared.owner
             publish: Callable[[PreparedTurn], Awaitable[None]] | None = None
             if (

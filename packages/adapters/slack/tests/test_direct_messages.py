@@ -368,7 +368,7 @@ async def test_a_failed_dm_turn_never_shows_the_provider_text(
         ),
         (
             ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
-            "Daimon has reached its usage limit.\n\nAsk the team running it to check the limit.",
+            "Daimon's account with its AI provider is out of credit.\n\nAsk whoever runs Daimon to top it up.",
         ),
     ],
     ids=["busy", "no credit"],

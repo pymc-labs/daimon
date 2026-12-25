@@ -670,6 +670,7 @@ class SelfHostedEvents:
             if (
                 "DAIMON_MCP_AUTHORIZATION" in server.headers_env.values()
                 and server.name != "daimon-mcp"
+                and not wire.daimon_relayed(server, servers)
             ):
                 raise self._c.unsupported("reserved_mcp_credential")
             if (
@@ -860,7 +861,12 @@ class SelfHostedEvents:
             turn_id = requested.turn_id
             call = wire_id(str(requested.data.get("call_id"))), thread_of(requested)
             if isinstance(event, UserToolConfirmation):
-                body = wire.ActionRequest(action_id=event.action_id, decision=event.decision)
+                told = "deny_message" in await self.capabilities(session)
+                body = wire.ActionRequest(
+                    action_id=event.action_id,
+                    decision=event.decision,
+                    message=(event.deny_message or None) if told else None,
+                )
             else:
                 body = wire.ActionRequest(
                     action_id=event.action_id,
@@ -870,7 +876,9 @@ class SelfHostedEvents:
                         "is_error": event.is_error,
                     },
                 )
-            action_digest = request_digest(body.model_dump(mode="json", exclude_unset=True))
+            action_digest = request_digest(
+                body.model_dump(mode="json", exclude_unset=True, exclude={"message"})
+            )
             action_key = (session, turn_id, event.action_id)
             attempted = self._approvals.get(action_key)
             if attempted is not None and attempted[0] != action_digest:

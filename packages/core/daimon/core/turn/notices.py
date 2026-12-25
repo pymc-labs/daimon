@@ -13,28 +13,43 @@ from daimon.core.errors import TurnError
 from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
-from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
+from daimon.core.turn.errors import (
+    HARNESS_UNREACHABLE,
+    AdmissionDenialReason,
+    AdmissionDenied,
+    BackendRefusalCause,
+)
+from daimon.core.turn.host_spend_cap import SpendLimitPassed
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
-from daimon.core.turn.termination import TerminationReason, termination_reason
+from daimon.core.turn.termination import TerminationReason
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.drivers.selfhosted.wire import ACTION_NOT_PENDING, CLEANUP_EXHAUSTED, SANDBOX_LOST
-from mux.errors import ProviderError
+from mux.drivers.selfhosted.wire import (
+    ACTION_NOT_PENDING,
+    CLEANUP_EXHAUSTED,
+    DAIMON_UNREACHABLE,
+    MODEL_INCOMPLETE,
+    MODEL_KEY_REFUSED,
+    MODEL_NO_CREDIT,
+    MODEL_RATE_LIMITED,
+    POOL_FULL,
+    SANDBOX_LOST,
+    THREAD_TOO_LONG,
+)
+from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
-    "USAGE_LIMIT_LINES",
     "ai_service_copy",
     "RefusalNouns",
     "TerminationNotice",
     "admission_refusal_text",
     "fit_notice",
     "is_stuck_session",
-    "lost_files_copy",
+    "selfhosted_copy",
     "render_termination_notice",
     "short_ref",
-    "stale_approval_copy",
 ]
 
 _IN_FLIGHT_SHOWN = 5
@@ -69,11 +84,15 @@ _CARRY = "@mention Daimon to carry on."
 # `{Who}` is "An admin", or for a sender from another organisation, who to ask instead.
 _TOP_UP = "{Who} can top up with {billing}."
 
-USAGE_LIMIT_LINES = (
+_BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
+_NO_CREDIT = (
+    "Daimon's account with its AI provider is out of credit.",
+    "Ask whoever runs Daimon to top it up.",
+)
+_USAGE_LIMIT = (
     "Daimon has reached its usage limit.",
     "Ask the team running it to check the limit.",
 )
-"""The AI account's spending limit or credit is used up, on every platform."""
 
 _COPY: dict[TerminationReason, _Copy] = {
     TerminationReason.INTERRUPTED: _Copy(
@@ -97,7 +116,7 @@ _COPY: dict[TerminationReason, _Copy] = {
         "Rephrase it and @mention Daimon again.",
         "Rephrase it and send it again.",
     ),
-    TerminationReason.RATE_LIMITED: _Copy("Daimon's AI service is busy.", "Try again in a minute."),
+    TerminationReason.RATE_LIMITED: _Copy(*_BUSY),
     TerminationReason.SESSION_TERMINATED: _Copy(
         "Daimon stopped mid-reply. Its working files may be gone.",
         _CARRY,
@@ -270,6 +289,17 @@ _PREPARATION_FAILED_UNREFERENCED = _Copy(
     "Daimon couldn't get {agent_mid} ready on {provider}.",
     "Try again; if it keeps happening, tell {who}.",
 )
+# One notice each for a new thread's reply (`selfhosted_copy`) and an old one's refusal.
+_HARNESS_BUSY = _Copy(
+    "Daimon's agent server is busy with other conversations.", "Try again in a minute."
+)
+_HARNESS_UNREACHABLE = _Copy(
+    "Daimon's agent server isn't available right now.", "Try again in a minute."
+)
+_CERTIFICATE = _Copy(
+    "Daimon can't verify the certificate of a server this agent needs.",
+    "Ask whoever runs Daimon to fix that certificate.",
+)
 PUBLISHING_HOLD_LINES = (
     "This agent can't answer here with this model while publishing needs approval.",
     "Ask an admin to set up this model's tools and approval cards, or choose another model.",
@@ -307,6 +337,8 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "This channel is pinned to {provider}, which isn't set up for it yet.",
         'Ask whoever runs Daimon to set it up, or ask {who} to say "clear this channel\'s pin".',
     ),
+    "harness_unreachable": _HARNESS_UNREACHABLE,
+    "certificate_unverified": _CERTIFICATE,
     "provider_busy": _Copy(
         "{Provider} is busy with other conversations right now.",
         "Try again in a minute.",
@@ -343,6 +375,18 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         ' say "switch {agent_mid} to {default}".',
     ),
 }
+# A self-hosted turn's refusals that name the install, not a provider key.
+_SELFHOSTED_REFUSALS: dict[str, _Copy] = {
+    "provider_busy": _HARNESS_BUSY,
+    "provider_daily_ceiling_reached": _Copy(
+        "Today's self-hosted budget for this Daimon install is used up.",
+        "It resets at midnight UTC; use another provider until then.",
+    ),
+    "provider_not_configured": _Copy(
+        "Self-hosted models aren't set up for this {scope}.",
+        "Ask whoever runs Daimon to run `daimon selfhosted init`.",
+    ),
+}
 _PROVIDER_NAMES = {
     MANAGED_AGENTS.provider: "Anthropic",
     PERSISTENT_WORKSPACE.provider: "OpenAI",
@@ -357,6 +401,8 @@ def _model_label(model: str | None) -> str:
 
     if not model:
         return "model"
+    if "/" in model:
+        return model  # a self-hosted id, `<provider>/<model>`, as the pickers show it
     provider = (
         INLINE_REUSE.provider
         if model.startswith(INLINE_REUSE.provider)
@@ -488,6 +534,8 @@ def admission_refusal_lines(
             copy = _PREPARATION_FAILED_UNREFERENCED
     elif reason == "balance_depleted" and cause == "no_credit_yet":
         copy = _NO_CREDIT_YET
+    if provider == LOOP.provider:
+        copy = _SELFHOSTED_REFUSALS.get(cause if cause is not None else reason, copy)
     agent = agent_name or "This agent"
     named = provider_name(provider)
     # A daily model cap refusal carries the model id where `provider` would be.
@@ -595,7 +643,7 @@ def render_termination_notice(
         return None
     copy = _COPY.get(reason, _FALLBACK)
     failure = error or (state.error if state is not None else None)
-    if reason is TerminationReason.UPSTREAM and ai_service_copy(failure) is not None:
+    if reason is TerminationReason.UPSTREAM and _is_busy(failure):
         # An overload mid-reply keeps its reason (it is not a rate limit) but reads as busy.
         copy = _COPY[TerminationReason.RATE_LIMITED]
     quota = provider_quota_copy(failure)
@@ -621,19 +669,10 @@ def render_termination_notice(
             "Daimon couldn't answer that without tools.",
             "Ask again, a little more directly.",
         )
-    elif _usage_limit_reached(failure):
-        copy = _Copy(*USAGE_LIMIT_LINES)
-    elif any(
-        isinstance(cause, ProviderError) and cause.native_code == CLEANUP_EXHAUSTED
-        for cause in _error_chain(failure)
-    ):
-        # A self-hosted harness sealed this conversation: its tools would not stop.
-        copy = _Copy(
-            "This conversation's tools stopped responding.",
-            "Start a new conversation to carry on.",
-        )
-    elif (lost := lost_files_copy(failure) or stale_approval_copy(failure)) is not None:
-        copy = _Copy(*lost)
+    elif spend_limit_error(failure) is not None:
+        copy = _Copy(*_USAGE_LIMIT)
+    elif (told := selfhosted_copy(failure)) is not None:
+        copy = _Copy(*told)
     elif is_stuck_session(reason, error or (state.error if state is not None else None)):
         copy = _Copy(
             "This conversation is stuck on an earlier request.",
@@ -665,12 +704,11 @@ def render_termination_notice(
                 )
             else:
                 title = f"The connections to {names} failed, so there's no reply."
-        # A quota's or a usage limit's own words already say when to retry, or that
-        # waiting won't help.
+        # Any other words already say when to retry, or that waiting won't help.
         if (
             reason is TerminationReason.RATE_LIMITED
             and state.rate_limit_until is not None
-            and copy is _COPY[TerminationReason.RATE_LIMITED]
+            and copy == _COPY[TerminationReason.RATE_LIMITED]
         ):
             next_step = f"Try again after {_clock(state.rate_limit_until)}."
     return TerminationNotice(
@@ -683,31 +721,57 @@ def render_termination_notice(
     )
 
 
-def lost_files_copy(error: BaseException | None) -> tuple[str, str] | None:
-    """Plain words for a self-hosted reply whose working files are gone, else None.
+_SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
+    POOL_FULL: (_HARNESS_BUSY.title, _HARNESS_BUSY.next_step),
+    HARNESS_UNREACHABLE: (_HARNESS_UNREACHABLE.title, _HARNESS_UNREACHABLE.next_step),
+    CERTIFICATE_UNVERIFIED: (_CERTIFICATE.title, _CERTIFICATE.next_step),
+    # The harness sealed the conversation: its tools would not stop.
+    CLEANUP_EXHAUSTED: (
+        "This conversation's tools stopped responding.",
+        "Start a new conversation to carry on.",
+    ),
+    # A reply waiting on an approval loses its files when its volume goes; the next message
+    # starts a fresh reply in the same conversation.
+    SANDBOX_LOST: (
+        "This reply couldn't continue: its working files are gone.",
+        "Your next message starts a fresh reply.",
+    ),
+    # A stale or old card: the files are intact, but nothing waits for that decision.
+    ACTION_NOT_PENDING: (
+        "This approval is no longer waiting.",
+        "Send your request again to carry on.",
+    ),
+    MODEL_RATE_LIMITED: _BUSY,
+    MODEL_NO_CREDIT: _NO_CREDIT,
+    # OpenAI's own code for the same thing, from an agent it hosts.
+    "insufficient_quota": _NO_CREDIT,
+    MODEL_KEY_REFUSED: (
+        "Daimon's AI provider didn't accept its key.",
+        "Ask whoever runs Daimon to check the key.",
+    ),
+    THREAD_TOO_LONG: ("This thread is too long.", "Start a new one, or send a shorter message."),
+    MODEL_INCOMPLETE: (
+        "Daimon reached its length limit before it finished.",
+        "Ask it to carry on, or for a shorter answer.",
+    ),
+    DAIMON_UNREACHABLE: ("Daimon's own tools didn't answer.", "Try again in a minute."),
+}
 
-    A reply waiting on an approval loses them when its volume does; the next message starts
-    a fresh reply in the same conversation."""
-    if any(
-        isinstance(cause, ProviderError) and cause.native_code == SANDBOX_LOST
-        for cause in _error_chain(error)
-    ):
-        return (
-            "This reply couldn't continue: its working files are gone.",
-            "Your next message starts a fresh reply.",
-        )
-    return None
 
-
-def stale_approval_copy(error: BaseException | None) -> tuple[str, str] | None:
-    """Plain words for a self-hosted decision nothing waits for (a stale or old card), else None.
-
-    The working files are intact; only that approval no longer leads anywhere."""
-    if any(
-        isinstance(cause, ProviderError) and cause.native_code == ACTION_NOT_PENDING
-        for cause in _error_chain(error)
-    ):
-        return ("This approval is no longer waiting.", "Send your request again to carry on.")
+def selfhosted_copy(error: BaseException | None) -> tuple[str, str] | None:
+    """Plain words and the next step for a reply the host stopped at its spend limit, or one
+    whose provider or harness named a reason the person can act on, else None."""
+    for cause in _error_chain(error):
+        if isinstance(cause, SpendLimitPassed):
+            return (
+                f"This reply passed its ${cause.limit_cents / 100:.2f} spend limit, "
+                "so Daimon stopped it.",
+                "Ask whoever runs Daimon to raise the limit, or ask for less at once.",
+            )
+        if isinstance(cause, ProviderError):
+            for code in (cause.native_code, cause.native_error_code):
+                if code in _SELFHOSTED_COPY:
+                    return _SELFHOSTED_COPY[code]
     return None
 
 
@@ -739,29 +803,24 @@ def provider_quota_copy(error: BaseException | None) -> tuple[str, str] | None:
     return None
 
 
-def _usage_limit_reached(error: BaseException | None) -> bool:
-    """Whether the AI account's spending limit or credit is used up: no wait clears it."""
-    return spend_limit_error(error) is not None or any(
-        isinstance(cause, ProviderError) and cause.native_error_code == "insufficient_quota"
-        for cause in _error_chain(error)
-    )
-
-
 def ai_service_copy(error: BaseException | None) -> tuple[str, str] | None:
-    """Plain words for an AI service that is too busy to answer or out of its usage limit
-    (`error`, or a `TurnError`'s cause), else None: the same words whichever app shows them
-    and however far the turn got."""
-    if _usage_limit_reached(error):
-        return USAGE_LIMIT_LINES
+    """Plain words for a turn its AI service would not run or finish: busy, out of quota or
+    credit, or any reason `selfhosted_copy` names; else None. The one wording for every app,
+    whether the reply had started or not."""
+    if spend_limit_error(error) is not None:
+        return _USAGE_LIMIT
+    if (told := provider_quota_copy(error) or selfhosted_copy(error)) is not None:
+        return told
+    return _BUSY if _is_busy(error) else None
+
+
+def _is_busy(error: BaseException | None) -> bool:
+    """Whether the AI service itself (`error`, or a `TurnError`'s cause) is rate limited or
+    overloaded."""
     cause = error.cause if isinstance(error, TurnError) else error
     if isinstance(cause, ProviderError):
-        if (quota := provider_quota_copy(cause)) is not None:
-            return quota  # A model the plan gives no quota names that, not "busy".
-        busy = termination_reason(cause) is TerminationReason.RATE_LIMITED
-    else:
-        busy = isinstance(cause, anthropic.APIStatusError) and cause.status_code in (429, 529)
-    copy = _COPY[TerminationReason.RATE_LIMITED]
-    return (copy.title, copy.next_step) if busy else None
+        return cause.category in ("rate_limited", "overloaded")
+    return isinstance(cause, anthropic.APIStatusError) and cause.status_code in (429, 529)
 
 
 def _model_words(model_id: str | None) -> str:

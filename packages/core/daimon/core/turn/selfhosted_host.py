@@ -37,6 +37,7 @@ from daimon.core.shared_threads import shared_owner
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_answering import ANSWERS_REF
+from daimon.core.thread_release import settle_release
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
@@ -100,6 +101,7 @@ from mux.drivers.selfhosted import (
 )
 from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, Workers
 from mux.errors import (
+    CERTIFICATE_UNVERIFIED,
     BindingConflict,
     ContinuityLost,
     MuxError,
@@ -549,6 +551,19 @@ async def prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTur
         return await _prepare_selfhosted(request)
     except UnsupportedCapability as error:
         raise AdmissionDenied(reason="backend_unsupported") from error
+    except ProviderError as error:
+        # The harness could not serve the thread's saved session: nothing was sent.
+        if error.native_code == CERTIFICATE_UNVERIFIED:
+            cause = "certificate_unverified"
+        elif error.retryable:
+            cause = "provider_busy" if error.category == "rate_limited" else "harness_unreachable"
+        else:
+            raise
+        raise AdmissionDenied(
+            reason="backend_unsupported",
+            cause=cause,
+            provider=SELFHOSTED.provider,
+        ) from error
 
 
 async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTurn:
@@ -845,6 +860,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 binding, continuity = replacement.binding, replacement.continuity
             else:
                 binding = advanced
+    if current.settles_release is not None:
+        await settle_release(request.deps.sessionmaker, slot, generation=current.settles_release)
     if reused and not space_label.changed:
         binding = await adopt_space_binding(
             store, slot, binding, request.space_binding, now=request.now()

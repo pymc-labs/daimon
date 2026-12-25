@@ -58,8 +58,7 @@ from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_text,
-    lost_files_copy,
-    stale_approval_copy,
+    ai_service_copy,
 )
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.prepare import bind_session
@@ -391,13 +390,13 @@ def _exempt(value: str | None) -> ExemptReason | None:
 
 
 def _described(error: BaseException) -> str:
-    """What the conversation shows of a failure: plain words for a lost file or a stale
-    approval, a turn's own renderable message or authored guidance, else a fixed line (the
+    """What the conversation shows of a failure: a self-hosted reply's own words,
+    a turn's own renderable message or authored guidance, else a fixed line (the
     detail is logged)."""
     if isinstance(error, AdmissionDenied) and error.reason == "membership_unavailable":
         return admission_refusal_text(error.reason, RefusalNouns.for_caller(None))
-    if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
-        return " ".join(lost)
+    if (told := ai_service_copy(error)) is not None:
+        return " ".join(told)
     if isinstance(error, TurnError) and error.message:
         return error.message
     if isinstance(error, UserFacingError) and str(error):

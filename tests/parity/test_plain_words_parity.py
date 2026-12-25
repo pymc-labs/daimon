@@ -113,6 +113,14 @@ def _spent_anthropic_limit() -> anthropic.APIStatusError:
 
 _BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
 _LIMIT = ("Daimon has reached its usage limit.", "Ask the team running it to check the limit.")
+_NO_CREDIT = (
+    "Daimon's account with its AI provider is out of credit.",
+    "Ask whoever runs Daimon to top it up.",
+)
+_SERVER_BUSY = (
+    "Daimon's agent server is busy with other conversations.",
+    "Try again in a minute.",
+)
 
 
 @pytest.mark.parametrize(
@@ -124,11 +132,27 @@ _LIMIT = ("Daimon has reached its usage limit.", "Ask the team running it to che
         (_anthropic_error(529), _BUSY),
         (
             ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
-            _LIMIT,
+            _NO_CREDIT,
+        ),
+        (ProviderError("upstream", retryable=False, native_code="model_no_credit"), _NO_CREDIT),
+        (ProviderError("rate_limited", retryable=False, native_code="model_rate_limited"), _BUSY),
+        (
+            ProviderError("rate_limited", retryable=True, native_error_code="pool_full"),
+            _SERVER_BUSY,
         ),
         (_spent_anthropic_limit(), _LIMIT),
     ],
-    ids=["rate limited", "overloaded", "Claude 429", "Claude 529", "no credit", "Claude limit"],
+    ids=[
+        "rate limited",
+        "overloaded",
+        "Claude 429",
+        "Claude 529",
+        "no credit",
+        "self-hosted no credit",
+        "self-hosted busy",
+        "agent server full",
+        "Claude limit",
+    ],
 )
 def test_a_busy_or_spent_ai_service_reads_the_same_everywhere(
     refusal: Exception, lines: tuple[str, str]

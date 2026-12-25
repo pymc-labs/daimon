@@ -20,6 +20,7 @@ from daimon.core.models_catalog import (
     list_model_choices,
     option_value,
     other_provider_value,
+    priced_label,
 )
 from daimon.core.pricing import AGENT_MODEL_PRICING, ProviderPrice, WebSearchPrice
 from daimon.core.selfhosted_models import ModelOffer, OfferedModel, SelfhostedOffer
@@ -292,3 +293,10 @@ def test_a_create_names_another_providers_model_only_by_its_own_id() -> None:
     for posted in ("gemini:gemini-4-argon", "gemini-4-argon"):  # a page opened before it retired
         assert other_provider_value(posted) == "gemini:gemini-4-carbon"
     assert other_provider_value(None) is None
+
+
+def test_a_long_name_is_shortened_before_its_price_is_cut():
+    price = "~$3 input / $15 output per million tokens, with web search"
+    assert priced_label("Flash", price) == f"Flash ({price})"
+    label = priced_label("Mistral: " + "Very Long Name " * 8, price)
+    assert len(label) == 100 and label.endswith(f"… ({price})")

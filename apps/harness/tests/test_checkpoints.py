@@ -2033,7 +2033,7 @@ async def test_output_delete_when_answered_then_checkpointed_and_not_restored(tm
         assert (await client.post("/v0/turns", json=turn("tool"))).status_code == 202
         await supervisor.tasks["turn-1"]
         workspace, _ = await supervisor.io(supervisor.journal.sandbox, "session-1")
-        (workspace / "work/outputs").mkdir()
+        (workspace / "work/outputs").mkdir(exist_ok=True)
         (workspace / "work/outputs/report.txt").write_text("delivered")
         await supervisor.checkpoint("session-1")
         [output] = (await client.get("/v0/sessions/session-1/outputs")).json()["outputs"]
@@ -2057,7 +2057,7 @@ async def test_output_delete_when_checkpoint_fails_then_not_answered_as_done(tmp
         assert (await client.post("/v0/turns", json=turn("tool"))).status_code == 202
         await supervisor.tasks["turn-1"]
         workspace, _ = await supervisor.io(supervisor.journal.sandbox, "session-1")
-        (workspace / "work/outputs").mkdir()
+        (workspace / "work/outputs").mkdir(exist_ok=True)
         (workspace / "work/outputs/report.txt").write_text("delivered")
         await supervisor.checkpoint("session-1")
         [output] = (await client.get("/v0/sessions/session-1/outputs")).json()["outputs"]

@@ -32,7 +32,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
     OPEN_EVENT_TYPES,
+    THREAD_TOO_LONG,
     WORKSPACE_TOO_LARGE,
     ActionRequest,
     CancelResponse,
@@ -140,6 +142,7 @@ LOOPS = ("agents_sdk", "codex", "pi")
 CAPABILITIES = frozenset(
     {
         "command_limit",
+        "deny_message",
         "file_parts",
         "keys_file",
         "open_events",
@@ -235,6 +238,13 @@ class Waiting:
     decision: ActionRequest | None = None
     # Clips its steer inputs bring, shown to the model once it continues (`TurnContext.videos`).
     videos: dict[str, Video] = field(default_factory=dict[str, Video])
+
+
+def reason_of(error: ValueError) -> str:
+    """Why the harness refused, in its own words; a library's error can quote the input, so
+    one with more than plain words (a quote, a URL) is named by its type."""
+    plain = type(error) is ValueError and re.fullmatch(r"[\w .,;-]{1,100}", str(error))
+    return str(error) if plain else type(error).__name__
 
 
 def remaining(request: TurnRequest, started: datetime) -> float:
@@ -539,7 +549,7 @@ class Supervisor:
     async def report_unsettled(self, session_id: str | None = None) -> None:
         """Take up again each request the journal shows closed as `usage_unavailable` and not
         yet reported, as a stop, restart or eviction left it (`relay.report`), and each one
-        billed by its estimate whose record may still appear (`keep_looking`)."""
+        billed by its estimate whose record may still appear, asked at once (`keep_looking`)."""
         now = datetime.now(UTC)
         for request, usage in await self.io(self.journal.estimated, session_id):
             age = (now - usage.at).total_seconds()
@@ -574,15 +584,14 @@ class Supervisor:
         request: TurnRequest,
         usage: dict[str, JsonValue],
         thread_id: str | None,
-        age: float = 0.0,
+        age: float | None = None,
     ) -> None:
         """Ask on, for about a day, for the provider's record of a request billed by an
         estimate that names its generation (`relay.keep_looking`)."""
-        generation, model = usage.get("generation_id"), str(usage.get("model"))
-        if usage.get("estimated") is not True or not isinstance(generation, str):
+        if usage.get("estimated") is not True or not isinstance(usage.get("generation_id"), str):
             return
         try:
-            provider = self.registry.resolve(model).provider
+            provider = self.registry.resolve(str(usage.get("model"))).provider
         except UnknownModelError:
             return
 
@@ -590,9 +599,7 @@ class Supervisor:
             await self.io(self.durable_append, request, kind, data, thread_id)
             self.changed.set()
 
-        keys = self.provider_keys.get(provider.id, {})
-        request_id = str(usage.get("request_id"))
-        keep_looking(provider, keys, emit, request_id, model, generation, age)
+        keep_looking(provider, self.provider_keys.get(provider.id, {}), emit, usage, age)
 
     def refresh_unhealthy(self) -> None:
         self.unhealthy = any(
@@ -1005,7 +1012,7 @@ class Supervisor:
             if waiting is None or waiting.parked.action_id != action.action_id:
                 raise LookupError(turn_id)
             if waiting.decision is not None:
-                if waiting.decision != action:
+                if not waiting.decision.decides_as(action):
                     raise ConflictError("Action already decided differently")
                 return True
             request = waiting.request
@@ -1111,6 +1118,7 @@ class Supervisor:
         state_dir = self.state_dir(request.session_id)
         workers_stopped = False
         price: ModelPrice | None = None
+        previous: list[JsonValue] = []
         try:
             if request.limits.max_cost_usd is not None:
                 price = await self.price_of(request.model)
@@ -1177,6 +1185,8 @@ class Supervisor:
                 request.session_id,
                 cast(list[JsonValue], redact(history, credentials)),
             )
+            if context.cut_short:
+                raise HarnessError(MODEL_INCOMPLETE, "The model reached its output limit")
         except (asyncio.CancelledError, TimeoutError) as exc:
             outcome = "interrupted"
             if isinstance(exc, TimeoutError):
@@ -1188,6 +1198,9 @@ class Supervisor:
             kind = exc.kind if isinstance(exc, HarnessError) else type(exc).__name__
             if isinstance(exc, HarnessError):
                 failure = {"kind": kind, "message": str(exc)}
+            if kind == THREAD_TOO_LONG and context is not None and not context.tool_calls:
+                # The message itself was too long: kept, it would fail every later one too.
+                await self.io(self.journal.save_history, request.session_id, previous)
             if failure is None and outcome == "errored":
                 await emit(
                     "error",
@@ -1653,6 +1666,13 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown_request")
         return known
 
+    def refused(turn: str, reason: str) -> HTTPException:
+        """The 422 for a turn, its reason logged here and, from the answer, in Daimon's log;
+        `reason` holds nothing the caller wrote."""
+        event = {"event": "harness.turn_refused", "turn_id": turn, "reason": reason}
+        audit_logger.warning(json.dumps(event))
+        return HTTPException(status_code=422, detail=reason)
+
     async def turns(
         request: TurnRequest,
         caller: str = Depends(authenticate),
@@ -1673,18 +1693,18 @@ def create_app(
             try:
                 resolved = served.resolve(request.model)
             except UnknownModelError:
-                raise HTTPException(status_code=422, detail="unknown_model") from None
+                raise refused(request.turn_id, "unknown_model") from None
             try:
                 check_extras(resolved.provider, request.web_search)
             except HarnessError as exc:
-                raise HTTPException(status_code=422, detail=exc.kind) from None
+                raise refused(request.turn_id, exc.kind) from None
             if (
                 request.limits.max_cost_usd is not None
                 and resolved.provider.price == "table"
                 and await price_of(request.model) is None
             ):
                 # A limit nothing can measure would never stop the turn.
-                raise HTTPException(status_code=422, detail="unpriced_model")
+                raise refused(request.turn_id, "unpriced_model")
         audit_logger.info(
             json.dumps(
                 {
@@ -1698,7 +1718,7 @@ def create_app(
         try:
             await supervisor.submit(request, x_daimon_mcp_authorization, after_seq)
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail="Invalid turn configuration") from exc
+            raise refused(request.turn_id, reason_of(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if accept and "application/json" in accept and "text/event-stream" not in accept:
@@ -1725,6 +1745,9 @@ def create_app(
     async def invalid_request(_request: Request, exc: Exception) -> JSONResponse:
         # The default answer echoes the input, which can hold a keys file or a token.
         assert isinstance(exc, RequestValidationError)
+        # Logged by the field's own name alone: deeper ones can be a caller's keys.
+        fields = [f"{'.'.join(map(str, e['loc'][:2]))}: {e['type']}" for e in exc.errors()]
+        audit_logger.warning(json.dumps({"event": "harness.request_refused", "fields": fields}))
         return JSONResponse(
             status_code=422,
             content={
@@ -1785,12 +1808,12 @@ def create_app(
                 raise HTTPException(status_code=404, detail="No active turn") from None
             except ConflictError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
-            except ValueError:
-                raise HTTPException(status_code=422, detail="Invalid turn configuration") from None
+            except ValueError as exc:
+                raise refused(turn_id, reason_of(exc)) from None
             return {"accepted": accepted}
         prior = context.decisions.get(action.action_id)
         if prior is not None:
-            if prior != action:
+            if not prior.decides_as(action):
                 raise HTTPException(status_code=409, detail="Action already decided differently")
             return {"accepted": True}
         future = context.pending.get(action.action_id)
@@ -1816,7 +1839,7 @@ def create_app(
         after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
     ) -> JSONResponse:
         if required_capabilities(steer) - offered:
-            raise HTTPException(status_code=422, detail="unsupported_capability")
+            raise refused(turn_id, "unsupported_capability")
         await restore_for_turn(turn_id, session_id, after_seq)
         try:
             state = await supervisor.steer(turn_id, steer)
@@ -1824,8 +1847,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown_turn") from None
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        except ValueError:
-            raise HTTPException(status_code=422, detail="Invalid input") from None
+        except ValueError as exc:
+            raise refused(turn_id, reason_of(exc)) from None
         response = SteerResponse.model_validate({"input_id": steer.input_id, "state": state})
         return JSONResponse(response.model_dump(), status_code=202)
 

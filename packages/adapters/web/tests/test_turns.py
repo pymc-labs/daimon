@@ -971,7 +971,10 @@ async def test_a_turn_that_ends_in_an_error_is_recorded_as_failed(
         ),
         (
             ProviderError("rate_limited", retryable=True, native_error_code="insufficient_quota"),
-            ("Daimon has reached its usage limit.", "Ask the team running it to check the limit."),
+            (
+                "Daimon's account with its AI provider is out of credit.",
+                "Ask whoever runs Daimon to top it up.",
+            ),
         ),
     ],
     ids=["busy", "no credit"],

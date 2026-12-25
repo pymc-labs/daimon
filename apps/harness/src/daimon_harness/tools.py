@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+import logging
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from itertools import count
@@ -12,17 +13,23 @@ from typing import cast
 
 import httpx
 from agents.mcp import MCPServerStreamableHttp
-from mux.drivers.selfhosted.wire import CALL_META, CallRef
+from mcp.types import CallToolResult
+from mcp.types import Tool as MCPTool
+from mux.drivers.selfhosted.wire import CALL_META, DAIMON_UNREACHABLE, CallRef
 from pydantic import JsonValue, TypeAdapter
 
-from .credentials import mcp_headers
+from .credentials import RESERVED_SERVER, mcp_headers
 from .errors import HarnessError, ToolErrorResult
+from .outputs import outputs_note, own_paths
 from .relay import settle
 from .runtime import TurnContext, current_thread
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+logger = logging.getLogger("daimon_harness.tools")
 # Names a host tool may not take; `delegate` is reserved for the workers capability.
 RESERVED_TOOL_NAMES = frozenset({"bash", "read", "write", "edit", "glob", "grep", "delegate"})
+MCP_OPEN_S = 30.0  # for a server to connect and list its tools, all at once
+MCP_CLOSE_S = 5.0
 
 Args = Mapping[str, JsonValue]
 
@@ -268,6 +275,61 @@ def delegate_tool(
     )
 
 
+class Mounted:
+    """One MCP server, held open in a task of its own: its client cancels the task that opened it
+    when the server refuses or drops a request, which must not read as someone stopping the turn."""
+
+    def __init__(self, server: MCPServerStreamableHttp) -> None:
+        self.server = server
+        self.name = server.name
+        self.listed: asyncio.Future[list[MCPTool]] = asyncio.get_running_loop().create_future()
+        self.closing = asyncio.Event()
+        self.error = "refused"
+        self.task = asyncio.create_task(self.hold())
+
+    async def hold(self) -> None:
+        try:
+            async with self.server:
+                self.listed.set_result(await self.server.list_tools())
+                await self.closing.wait()
+        except (Exception, BaseExceptionGroup) as error:
+            self.error = type(error).__name__
+
+    async def tools(self) -> list[MCPTool] | None:
+        """The server's tools, or None when it gave none within `MCP_OPEN_S`."""
+        await asyncio.wait(
+            {self.listed, self.task}, timeout=MCP_OPEN_S, return_when=asyncio.FIRST_COMPLETED
+        )
+        if self.listed.done():
+            return self.listed.result()
+        if not self.task.done():
+            self.error = "timeout"
+            self.task.cancel()
+        return None
+
+    async def call(self, work: Coroutine[None, None, CallToolResult]) -> CallToolResult:
+        """`work`, a call to this server, unless the server is lost first."""
+        calling = asyncio.create_task(work)
+        try:
+            await asyncio.wait({calling, self.task}, return_when=asyncio.FIRST_COMPLETED)
+            lost = not calling.done() or calling.cancelled()
+            if lost or (self.task.done() and calling.exception()):
+                raise ToolErrorResult(
+                    f"{self.name} stopped answering. This call may still have happened. "
+                    "Its tools cannot be used for the rest of this reply."
+                )
+            return calling.result()
+        finally:
+            calling.cancel()
+
+    async def close(self) -> None:
+        self.closing.set()
+        try:
+            await asyncio.wait({self.task}, timeout=MCP_CLOSE_S)
+        finally:
+            self.task.cancel()
+
+
 async def harness_tools(
     context: TurnContext, stack: AsyncExitStack, *, include_denied: bool = False
 ) -> list[HarnessTool]:
@@ -296,35 +358,77 @@ async def harness_tools(
     names = {tool.name for tool in tools}
     if len(names) != len(tools):
         raise HarnessError("ambiguous_tool_name", "Host tool names collide")
+    mounts: list[Mounted] = []
     for config in context.request.mcp_servers:
-        headers = mcp_headers(config, context.credentials, context.credential_bindings)
-        server = await stack.enter_async_context(
-            MCPServerStreamableHttp(
-                name=config.name,
-                params={
-                    "url": config.url,
-                    "headers": headers,
-                    "httpx_client_factory": bound_mcp_http_client,
-                },
-                cache_tools_list=True,
+        headers = mcp_headers(
+            config,
+            context.credentials,
+            context.credential_bindings,
+            servers=context.request.mcp_servers,
+        )
+        # A call has no limit but the turn's: one cut short still happens on its server.
+        limit = context.request.limits.deadline_s
+        mounts.append(
+            Mounted(
+                MCPServerStreamableHttp(
+                    name=config.name,
+                    params={
+                        "url": config.url,
+                        "headers": headers,
+                        "timeout": 30,
+                        "sse_read_timeout": limit,
+                        "httpx_client_factory": bound_mcp_http_client,
+                    },
+                    cache_tools_list=True,
+                    client_session_timeout_seconds=limit,
+                )
             )
         )
-        for remote in await server.list_tools():
-            alias = f"{config.name}__{remote.name}"
+        stack.push_async_callback(mounts[-1].close)
+    listings = await asyncio.gather(*(mount.tools() for mount in mounts))
+    for mount, listed in zip(mounts, listings, strict=True):
+        if listed is None:
+            logger.warning("mcp.unavailable server=%s error=%s", mount.name, mount.error)
+            if mount.name == RESERVED_SERVER:
+                raise HarnessError(DAIMON_UNREACHABLE, "Daimon's own tools did not answer")
+            # A connector down or signed out takes its own tools away, never the reply.
+            context.unavailable.append(mount.name)
+            continue
+        for remote in listed:
+            alias = f"{mount.name}__{remote.name}"
             if alias in names:
                 raise HarnessError("ambiguous_tool_name", "MCP function aliases collide")
             names.add(alias)
             tools.append(
-                mcp_tool(context, server, remote.name, remote.description, remote.inputSchema)
+                mcp_tool(
+                    context,
+                    mount,
+                    remote.name,
+                    own_paths(remote.description or "", context.work),
+                    remote.inputSchema,
+                )
             )
     return [
         tool for tool in tools if include_denied or context.permission(tool.policy_name) != "deny"
     ]
 
 
+async def system_prompt(context: TurnContext) -> str:
+    """The turn's instructions with what this computer adds; `harness_tools` comes first."""
+    instructions = own_paths(context.request.instructions, context.work)
+    parts = [instructions, outputs_note(context.work), await context.skills()]
+    if context.unavailable:
+        parts.append(
+            "These connectors could not be used for this reply, so their tools are missing: "
+            f"{', '.join(context.unavailable)}. If the request needs one, say it did not answer "
+            "and may need signing in again."
+        )
+    return "\n\n".join(parts)
+
+
 def mcp_tool(
     context: TurnContext,
-    server: MCPServerStreamableHttp,
+    mount: Mounted,
     name: str,
     description: str | None,
     schema: dict[str, object],
@@ -336,20 +440,27 @@ def mcp_tool(
             # The call it runs, named the way its `tool_use` event names it, so Daimon checks
             # an approval against exactly this call.
             ref = CallRef(call_id=call_id, thread_id=current_thread.get())
-            result = await server.call_tool(name, dict(args), meta={CALL_META: ref.model_dump()})
-            content = without_images(JSON.validate_python(result.model_dump(mode="json")), images)
+            result = await mount.call(
+                mount.server.call_tool(name, dict(args), meta={CALL_META: ref.model_dump()})
+            )
+            # Its content blocks repeat `structuredContent`; the model reads the result once.
+            kept = {"content" if result.content else "structuredContent"}
+            if result.isError:
+                kept.add("isError")
+            shown = result.model_dump(mode="json", include=kept, exclude_none=True)
+            content = without_images(JSON.validate_python(shown), images)
             if result.isError:
                 # The server's error text tells the model how to recover.
                 raise ToolErrorResult(content)
             return content
 
         return await gated(
-            context, call_id, f"{server.name}/{name}", args, execute, images=images, mcp=True
+            context, call_id, f"{mount.name}/{name}", args, execute, images=images, mcp=True
         )
 
     return HarnessTool(
-        name=f"{server.name}__{name}",
-        policy_name=f"{server.name}/{name}",
+        name=f"{mount.name}__{name}",
+        policy_name=f"{mount.name}/{name}",
         description=description or "MCP tool",
         input_schema=cast(Mapping[str, JsonValue], schema),
         invoke=invoke,
