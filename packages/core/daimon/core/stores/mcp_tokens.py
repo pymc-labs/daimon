@@ -36,6 +36,7 @@ from decimal import Decimal
 from typing import Any, cast
 
 from daimon.core._models import (
+    DiscordMemberFacts,
     McpToken,
     PlatformPrincipal,
     Tenant,
@@ -137,13 +138,23 @@ async def renew_provider_turn_token(
 ) -> bool:
     """Renew a live turn, if its known chat member remains in the workspace.
 
-    An unloaded roster, a Teams tenant without one, and an account with no
-    principal for this chat platform have no membership fact to disqualify it.
+    An unloaded roster, a Teams tenant without one, a foreign Slack principal,
+    a known Discord bot, and an account with no principal for this chat platform
+    have no membership fact to disqualify them.
     Unattended turns act for an owner rather than a listed requester.
     """
     loaded = (
         select(WorkspaceMemberSync.tenant_id)
         .where(WorkspaceMemberSync.tenant_id == McpToken.tenant_id)
+        .exists()
+    )
+    known_bot = (
+        select(DiscordMemberFacts.user_id)
+        .where(
+            DiscordMemberFacts.tenant_id == PlatformPrincipal.tenant_id,
+            DiscordMemberFacts.user_id == PlatformPrincipal.external_id,
+            DiscordMemberFacts.is_bot.is_(True),
+        )
         .exists()
     )
     principal = (
@@ -153,6 +164,8 @@ async def renew_provider_turn_token(
             PlatformPrincipal.tenant_id == McpToken.tenant_id,
             PlatformPrincipal.account_id == McpToken.account_id,
             PlatformPrincipal.platform == Tenant.platform,
+            PlatformPrincipal.foreign_home_id.is_(None),
+            ~known_bot,
         )
         .exists()
     )

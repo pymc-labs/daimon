@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from daimon.core._models import DiscordMemberFacts, PlatformPrincipal
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token, token_jti
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.mcp_tokens import get_mcp_token, renew_provider_turn_token
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _NOW = datetime(2026, 5, 1, tzinfo=UTC)
@@ -250,6 +252,89 @@ async def test_renewal_needs_loaded_member_but_keeps_unknown_and_unattended(
     )
     assert await renew_provider_turn_token(
         db_session, jti=token_jti(teams_token), now=later, ttl=timedelta(seconds=150)
+    )
+
+
+async def test_foreign_slack_guest_and_known_discord_bot_have_no_roster_fact(
+    db_session: AsyncSession,
+) -> None:
+    slack = await make_tenant(db_session, platform="slack", workspace_id="foreign-renewal")
+    guest = await make_account(db_session, tenant=slack)
+    local = await make_account(db_session, tenant=slack)
+    principal = await make_platform_principal(
+        db_session, platform="slack", external_id="guest", tenant=slack, account=guest
+    )
+    await db_session.execute(
+        update(PlatformPrincipal)
+        .where(PlatformPrincipal.id == principal.id)
+        .values(foreign_home_id="another-workspace")
+    )
+    await make_platform_principal(
+        db_session, platform="slack", external_id="departed", tenant=slack, account=local
+    )
+    await members_store.replace_members(
+        db_session, tenant_id=slack.id, members={}, workspace_name="Slack", now=_NOW
+    )
+    for account, allowed in ((guest, True), (local, False)):
+        token = await mint_agent_mcp_token(
+            db_session,
+            account_id=account.id,
+            tenant_id=slack.id,
+            agent_id=account.id,
+            label="turn",
+            secret=b"s" * 32,
+            now=_NOW,
+            ttl_days=2460 / 86400,
+            chat_execution=True,
+            surface="provider_turn",
+        )
+        assert (
+            await renew_provider_turn_token(
+                db_session,
+                jti=token_jti(token),
+                now=_NOW + timedelta(minutes=20),
+                ttl=timedelta(seconds=150),
+            )
+            is allowed
+        )
+
+    discord = await make_tenant(db_session, workspace_id="known-bot-renewal")
+    bot = await make_account(db_session, tenant=discord)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="bot", tenant=discord, account=bot
+    )
+    await members_store.replace_members(
+        db_session, tenant_id=discord.id, members={}, workspace_name="Guild", now=_NOW
+    )
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=bot.id,
+        tenant_id=discord.id,
+        agent_id=bot.id,
+        label="bot turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    assert not await renew_provider_turn_token(
+        db_session,
+        jti=token_jti(token),
+        now=_NOW + timedelta(minutes=20),
+        ttl=timedelta(seconds=150),
+    ), "a local principal with no bot fact follows the loaded roster"
+    db_session.add(
+        DiscordMemberFacts(
+            tenant_id=discord.id, user_id="bot", role_ids=[], is_bot=True, timed_out_until=None
+        )
+    )
+    await db_session.flush()
+    assert await renew_provider_turn_token(
+        db_session,
+        jti=token_jti(token),
+        now=_NOW + timedelta(minutes=20),
+        ttl=timedelta(seconds=150),
     )
 
 

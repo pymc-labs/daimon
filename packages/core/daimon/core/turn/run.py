@@ -1655,7 +1655,10 @@ async def run_prepared_turn(
         start_renewal = getattr(prepared, "_start_credential_renewal", None)
         if start_renewal is not None:
             start_renewal(
-                origin not in _CHAT_RENDERED_ORIGINS
+                (
+                    origin not in _CHAT_RENDERED_ORIGINS
+                    and not (origin == "helper" and attended is True)
+                )
                 or attended is False
                 or watch_row is not None
                 or job_row is not None

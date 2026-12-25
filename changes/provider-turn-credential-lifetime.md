@@ -1,1 +1,4 @@
-- **OpenAI and Gemini tools stay available through long replies.** A prepared credential lasts 15 minutes unless its turn runs. The running turn renews it while the person remains on a loaded workspace member list; an unknown list does not interrupt the turn. A removal event revokes it at once. If a reload finds the person gone, the credential stops renewing and loses access at 15 minutes or within 150 seconds of its last renewal.
+- **OpenAI and Gemini agents keep their tools through long replies.** Their
+  tools used to stop working 15 minutes into a reply. They stay available until
+  the reply ends. When a person is removed from the workspace, the tools in
+  their running reply stop.

@@ -897,6 +897,64 @@ async def test_gemini_running_turn_is_renewed_at_minute_twenty(template, monkeyp
     assert seen == [True]
 
 
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_gemini_provider_routine_renews_without_member_roster(template, monkeypatch):
+    from daimon.core._models import Account, Tenant
+    from daimon.core.provider_routine import run_provider_routine
+    from daimon.core.stores import workspace_members
+    from daimon.core.turn import template_mcp
+    from daimon.testing.factories import make_platform_principal
+
+    request, *_ = template
+    await _prepared(request)
+    request = replace(
+        request,
+        admission=replace(request.admission, routine_sandbox_tools=True),
+        deps=replace(request.deps, settings=bare_settings()),
+    )
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    async with request.deps.sessionmaker.begin() as db:
+        tenant = await db.get(Tenant, request.tenant_id)
+        account = await db.get(Account, request.admission.account_id)
+        assert tenant is not None and account is not None
+        await make_platform_principal(
+            db,
+            platform=tenant.platform,
+            external_id="unlisted-owner",
+            tenant=tenant,
+            account=account,
+        )
+        await workspace_members.replace_members(
+            db, tenant_id=tenant.id, members={}, workspace_name="Guild", now=datetime.now(UTC)
+        )
+    renewed: list[bool] = []
+    original = httpx.MockTransport.handle_async_request
+
+    async def on_interaction(self, call):
+        if not renewed and call.method == "POST" and "interactions" in call.url.path:
+            await asyncio.sleep(0.06)
+            async with request.deps.sessionmaker() as db:
+                live = [
+                    row
+                    for row in await _tokens(db, request)
+                    if row.revoked_at is None and row.surface == "provider_turn"
+                ]
+            renewed.append(len(live) == 1 and live[0].renewed_until is not None)
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", on_interaction)
+    await run_provider_routine(
+        request.deps,
+        request.admission,
+        routine_id=uuid.uuid4(),
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        owner=request.external_user_id,
+        prompt="Use a Daimon tool",
+    )
+    assert renewed == [True]
+
+
 GATED = (
     "add_skill",
     "publish_report",
