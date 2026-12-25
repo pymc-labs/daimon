@@ -502,6 +502,8 @@ without relying on procfs visibility. It retries until `ESRCH` or a bounded
 retry deadline (Linux may return success when only inaccessible UIDs remain). Pipe draining and process waits are bounded.
 The container runs tini as PID 1 to reap orphaned descendants.
 
+A refused turn is logged as `harness.turn_refused` with its reason, never its text.
+
 Log redaction runs at handlers after SDK logger filters, preserving their header
 masking and interpolation arguments. It covers startup secrets (including Azure
 API keys and harness bearer tokens), operator MCP credentials, per-turn MCP
