@@ -146,7 +146,7 @@ from daimon.core.erasure import PURGE_ATTEMPTS as PURGE_ATTEMPTS
 from daimon.core.erasure import PURGE_LOCK_TIMEOUT as PURGE_LOCK_TIMEOUT
 from daimon.core.errors import StoreError, UserFacingError
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
-from daimon.core.mcp_vault import ACCOUNT_VAULT_PREFIX, RELAY_VAULT_PREFIX
+from daimon.core.mcp_vault import is_account_vault_name
 from daimon.core.memory_resource import (
     delete_personal_memory_stores_for_account,
     sweep_erased_personal_memory,
@@ -850,7 +850,7 @@ async def purge_account(
             log.warning(
                 "purge.provider_cleanup_failed", phase="sessions", error_type=type(error).__name__
             )
-            sessions = replace(sessions, upstream_error=True)
+            sessions = replace(sessions, upstream_error=True, vaults_left=True)
         try:
             if not await delete_personal_memory_stores_for_account(
                 anthropic, sm, account_id=account_id
@@ -870,27 +870,13 @@ async def purge_account(
     )
 
 
-def _is_account_vault(display_name: str, account_id: uuid.UUID) -> bool:
-    """Whether a vault that `names_owner` the account has a name only an account's vault gets:
-    `daimon-mcp:<account>`, or `daimon-mcp:` or `daimon-relay:` with `<account>:<agent>`."""
-    if display_name == f"{ACCOUNT_VAULT_PREFIX}{account_id}":
-        return True
-    if not display_name.startswith((ACCOUNT_VAULT_PREFIX, RELAY_VAULT_PREFIX)):
-        return False
-    try:
-        uuid.UUID("".join(display_name.split(":")[2:3]))
-    except ValueError:
-        return False
-    return True
-
-
 async def _delete_account_vaults(
     anthropic: AsyncAnthropic, *, account_id: uuid.UUID, legacy_anthropic: AsyncAnthropic | None
 ) -> bool:
     """Delete every vault of the account, here and in the previous Anthropic workspace.
 
-    False when one may be left. A name that has the account but not the shape of an
-    account's vault is left and logged. An archived vault is not listed, so it stays.
+    False when one may be left. Archived vaults go too: their names hold the account's id.
+    A name that has the account but not the shape of an account's vault is left and logged.
     """
     scope = platform_scope("purge.delete_account_vaults")
     clear = True
@@ -900,7 +886,7 @@ async def _delete_account_vaults(
         try:
             named = [
                 (vault.id, vault.display_name)
-                async for vault in list_vaults(client, scope=scope)
+                async for vault in list_vaults(client, scope=scope, include_archived=True)
                 if names_owner(vault.display_name, str(account_id))
             ]
         except APIError as err:
@@ -908,7 +894,7 @@ async def _delete_account_vaults(
             clear = False
             continue
         for vault_id, name in named:
-            if not _is_account_vault(name, account_id):
+            if not is_account_vault_name(name, account_id):
                 log.warning("purge.vault_left", account_id=str(account_id), vault_id=vault_id)
                 continue
             try:
@@ -1031,15 +1017,15 @@ async def sweep_privacy_session_deletes(
     (`sweep_erased_personal_memory`), whether or not a session work item is
     left for it. With no Anthropic key the queued work waits for one.
     """
-    configured = anthropic_configured(anthropic)
-    if configured:
-        try:
-            await sweep_erased_personal_memory(anthropic, sm)
-        except Exception:
-            log.exception("purge.personal_memory_sweep_failed")
+    if not anthropic_configured(anthropic):
+        return
+    try:
+        await sweep_erased_personal_memory(anthropic, sm)
+    except Exception:
+        log.exception("purge.personal_memory_sweep_failed")
     async with sm() as session:
         work = await privacy_deletes_store.list_work(session)
-    for item in work if configured else ():
+    for item in work:
         try:
             await retry_account_session_delete(
                 anthropic, sm, account_id=item.account_id, legacy_anthropic=legacy_anthropic

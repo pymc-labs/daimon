@@ -660,10 +660,14 @@ _PERSONAL_MEMORY_WARNING = (
     ("failure", "session_report", "memory_warning"),
     [
         ("clean", SessionDeletionReport(deleted=2), None),
-        ("sessions", SessionDeletionReport(upstream_error=True), None),
+        ("sessions", SessionDeletionReport(upstream_error=True, vaults_left=True), None),
         ("memory-exception", SessionDeletionReport(deleted=2), _PERSONAL_MEMORY_WARNING),
         ("memory-false", SessionDeletionReport(deleted=2), _PERSONAL_MEMORY_WARNING),
-        ("both", SessionDeletionReport(upstream_error=True), _PERSONAL_MEMORY_WARNING),
+        (
+            "both",
+            SessionDeletionReport(upstream_error=True, vaults_left=True),
+            _PERSONAL_MEMORY_WARNING,
+        ),
     ],
 )
 async def test_purge_post_commit_failure_keeps_receiver_receipt(
@@ -699,6 +703,9 @@ async def test_purge_post_commit_failure_keeps_receiver_receipt(
     warnings = result.cleanup_warnings("research-bot")
     assert [line for line in warnings if "memories" in line] == (
         [memory_warning] if memory_warning else []
+    )
+    assert ("We could not delete all your saved sign-ins from Anthropic." in warnings) is (
+        failure in ("sessions", "both")
     )
     assert set(type(result).model_fields) == {
         "db",

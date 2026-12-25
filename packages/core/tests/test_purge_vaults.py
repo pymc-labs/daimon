@@ -10,6 +10,7 @@ from anthropic import AsyncAnthropic
 from daimon.core._models import PrivacySessionDelete
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.ma import SessionDeletionReport
+from daimon.core.mcp_vault import account_vault_name
 from daimon.core.purge import (
     AccountPurgeResult,
     AccountPurgeWithPendingMemory,
@@ -18,6 +19,7 @@ from daimon.core.purge import (
     sweep_privacy_session_deletes,
 )
 from daimon.core.stores import privacy_session_deletes
+from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_cli_principal, make_tenant
 from daimon.testing.mcp_sign_ins import SignInVaults
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
@@ -85,12 +87,20 @@ async def world(
 
 async def test_deleting_an_account_deletes_its_own_vaults_and_no_other(world: World) -> None:
     me, other = world.account_id, uuid.uuid4()
-    mine = {
-        f"daimon-mcp:{me}",
-        f"daimon-mcp:{me}:{_AGENT}",
-        f"daimon-mcp:{me}:{_AGENT}:slack-turn:{uuid.uuid4()}",
-        f"daimon-mcp:{me}:{_AGENT}:hold:teams:abc:member",
-        f"daimon-relay:{me}:{_AGENT}",
+    session, turn = str(uuid.uuid4()), uuid.uuid4()
+    holds = {
+        TurnHold(platform, "C1", client=client, relay=relay)
+        for platform in ("discord", "slack", "teams", "web")
+        for client in (True, False)
+        for relay in (True, False)
+    }
+    mine = {f"daimon-mcp:{me}", f"daimon-relay:{me}:{_AGENT}"} | {
+        account_vault_name(
+            me, _AGENT, chat_session_id=in_session, slack_turn_context_id=in_turn, hold=hold
+        )
+        for in_session in (None, session)
+        for in_turn in (None, turn)
+        for hold in (None, *holds)
     }
     not_mine = {
         f"daimon-mcp:{other}:{_AGENT}",
@@ -105,7 +115,20 @@ async def test_deleting_an_account_deletes_its_own_vaults_and_no_other(world: Wo
         f"daimon-shared:{me}:{_AGENT}",
         f"daimon-mcp:{me}:notes",
         f"daimon-mcp:{me}:",
+        f"daimon-mcp:{me}:{_AGENT}:",
+        f"daimon-mcp:{me}:{_AGENT}:notes",
+        f"daimon-mcp:{me}:{_AGENT}\n",
+        f"daimon-mcp:{me}:{str(_AGENT).upper()}",
+        f"daimon-mcp:{me}:{{{_AGENT}}}",
+        f"daimon-mcp:{me}:{_AGENT.hex}",
+        f"daimon-mcp:{me}:{_AGENT}:session:1",
+        f"daimon-mcp:{me}:{_AGENT}:slack-turn:1",
+        f"daimon-mcp:{me}:{_AGENT}:slack-turn:{turn}:session:{session}",
+        f"daimon-mcp:{me}:{_AGENT}:hold:teams:abc:member",
+        account_vault_name(me, _AGENT, hold=TurnHold("slack", "C1", client=True)) + ":extra",
+        f"daimon-mcp:{me}:slack-turn:{turn}",
         f"daimon-relay:{me}",
+        f"daimon-relay:{me}:{_AGENT}:slack-turn:{turn}",
     }
     vaults = _vaults()
     ids = {name: vaults.add_vault({"display_name": name})["id"] for name in mine | not_mine}
@@ -128,7 +151,7 @@ async def test_a_vault_that_was_not_deleted_is_told_and_retried(world: World, re
         router.add("DELETE", "/v1/vaults/vlt_0001", lambda _r, _m: _refusal())
     vaults = _vaults(router)
     vaults.hold(world.account_id, _AGENT)
-    vaults.hold(world.account_id, _AGENT, suffix=":slack-turn:1")
+    vaults.hold(world.account_id, _AGENT, suffix=f":slack-turn:{uuid.uuid4()}")
     vaults.refusing = refused == "the listing"
 
     result = await world.delete(vaults.client())
@@ -154,6 +177,18 @@ async def test_a_vault_that_is_already_gone_counts_as_deleted(world: World) -> N
     vaults = _vaults(router)
     result = await world.delete(vaults.client())
     assert vaults.calls == 1, "it asked to delete it"
+    assert result.cleanup_warnings("Daimon") == [] and not await world.queued()
+
+
+async def test_an_archived_vault_goes_too(world: World) -> None:
+    """Daimon archives a vault it no longer uses; the archived record names the account."""
+    vaults, archived = _vaults(), {"archived_at": "2026-12-01T00:00:00Z"}
+    for name in (f"daimon-mcp:{world.account_id}", f"daimon-relay:{world.account_id}:{_AGENT}"):
+        vaults.add_vault({"display_name": name} | archived)
+    other = f"daimon-mcp:{uuid.uuid4()}"
+    vaults.add_vault({"display_name": other} | archived)
+    result = await world.delete(vaults.client())
+    assert _named(vaults) == {other}
     assert result.cleanup_warnings("Daimon") == [] and not await world.queued()
 
 
@@ -221,7 +256,7 @@ async def test_an_account_whose_sign_ins_are_all_gone_still_loses_its_vaults(
     keyless = client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
 
     await world.delete(keyless)
-    await sweep_privacy_session_deletes(keyless, world.sessions)
+    await sweep_privacy_session_deletes(keyless, async_sessionmaker())  # no database to ask
     assert await world.queued(), "without a key the work waits for one"
     assert vaults.calls == 0
 

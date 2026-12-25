@@ -1,0 +1,19 @@
+{
+  "a deleted archived vault is listed": {
+    "by default": false,
+    "with include_archived": false
+  },
+  "a deleted vault answers": {
+    "delete": 404,
+    "read": 404
+  },
+  "an archived vault is listed": {
+    "by default": false,
+    "with include_archived": true
+  },
+  "deleting a vault with a credential answers": {
+    "id": "the vault's id",
+    "type": "vault_deleted",
+    "vault_id": "the vault's id"
+  }
+}

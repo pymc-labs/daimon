@@ -13,11 +13,18 @@ reflects an actual upstream deletion, not a vacuous zero.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import httpx
-from daimon.core.purge import AccountPurgeResult
+import pytest
+from daimon.adapters.discord.privacy_panel.embeds import build_post_delete_container
+from daimon.adapters.slack.privacy_panel.views import build_post_delete_view
+from daimon.adapters.teams.privacy_card import post_delete_card
+from daimon.core.ma import SessionDeletionReport
+from daimon.core.purge import AccountPurgeResult, PurgeReport
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.domain import Platform
 from daimon.core.stores.identity import find_platform_principal
@@ -122,3 +129,26 @@ async def test_purge_account_full_cascade(
             )
             is None
         ), f"{driver.param_id}: platform principal must be gone after purge"
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        lambda result: build_post_delete_container(
+            result, bot_display_name="Daimon"
+        ).to_component_dict(),
+        lambda result: build_post_delete_view(result, display_name="Daimon"),
+        lambda result: post_delete_card(result, bot="Daimon").model_dump(mode="json"),
+    ],
+    ids=["discord", "slack", "teams"],
+)
+def test_the_receipt_says_when_only_saved_sign_ins_are_left(
+    receipt: Callable[[AccountPurgeResult], object],
+) -> None:
+    left = SessionDeletionReport(vaults_left=True)
+    shown = json.dumps(
+        receipt(AccountPurgeResult(db=PurgeReport(accounts=1), sessions=left)), ensure_ascii=False
+    )
+    assert "⚠ Deletion incomplete" in shown
+    assert "We could not delete all your saved sign-ins from Anthropic." in shown
+    assert "You do not need to retry while Daimon keeps trying." in shown

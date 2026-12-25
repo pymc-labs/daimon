@@ -164,7 +164,8 @@ account in this deployment. Daimon also tries to delete your conversations
 from Anthropic, and from OpenAI for conversations stored there. That can fail.
 If Daimon reports a failure, ask the operator to check and remove the rest.
 It also deletes the vaults Anthropic keeps for you, with your tool-server
-sign-ins and copies of agents' shared keys, and tries again until they are gone.
+sign-ins and copies of agents' shared keys, including vaults Daimon no longer
+uses, and tries again until they are gone.
 Google offers no delete for stored Gemini conversations, so Google keeps them
 for its own retention period.
 
@@ -186,9 +187,7 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 - **Shared agents.** Their memory may mention you. Records they own stay, with
   the link to your account cleared.
 - **Anthropic.** Uploaded skill files stay. Transcripts remain if deletion
-  fails. A vault an operator archived earlier stays as a record with your
-  account identifier in its name. Anthropic documents that
-  [archiving a vault removes the secrets in it](https://platform.claude.com/docs/en/managed-agents/vaults).
+  fails.
 - **Hosted artifacts.** Reports and notebooks expire on their own schedule.
   Blogs stay until deleted. Charts stay in the operator's object storage until
   its lifecycle rule removes them.
