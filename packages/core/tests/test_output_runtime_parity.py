@@ -24,6 +24,7 @@ from daimon.core.headless_runner import LaneFiles
 from daimon.core.output_delivery import (
     DeliverableFile,
     NoticedFiles,
+    NoticeWithheld,
     OutputDeliveryDeferred,
     SkippedFile,
     render_oversize_notice,
@@ -338,7 +339,10 @@ async def test_a_file_the_limit_left_out_arrives_once_it_is_put_in_the_outputs_f
     assert await _reply(chat.runtime) == (["outputs/f20.csv"], [])
 
 
-async def test_work_files_past_the_limit_stay_when_the_notice_of_them_failed() -> None:
+@pytest.mark.parametrize(
+    "error", [RuntimeError("failed"), NoticeWithheld(), None], ids=["failed", "withheld", "no way"]
+)
+async def test_work_files_past_the_limit_stay_when_nobody_was_told(error: Exception | None) -> None:
     chat = await gemini_chat()
     await chat.turn({f"f{n:02}.csv": b"x" for n in range(13)})
 
@@ -346,9 +350,10 @@ async def test_work_files_past_the_limit_stay_when_the_notice_of_them_failed() -
         pass
 
     async def fails(file: SkippedFile) -> None:
-        raise RuntimeError("notice failed")
+        raise error
 
-    assert await sweep_outputs(chat.runtime, post=post, on_skip=fails, sleep=_no_sleep) == 10
+    on_skip = None if error is None else fails
+    assert await sweep_outputs(chat.runtime, post=post, on_skip=on_skip, sleep=_no_sleep) == 10
     assert await _reply(chat.runtime) == (["f10.csv", "f11.csv", "f12.csv"], [])
 
 

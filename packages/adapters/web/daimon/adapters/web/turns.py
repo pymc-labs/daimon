@@ -42,6 +42,7 @@ from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.output_delivery import (
     DeliverableFile,
+    NoticeWithheld,
     OutputPostingUnavailable,
     SkippedFile,
     sweep_outputs,
@@ -743,6 +744,8 @@ class WebTurns:
         async def skip(file: SkippedFile) -> None:
             event = "web.output.too_large" if file.reason == "oversize" else "web.output.skipped"
             log.info(event, size=file.size_bytes, reason=file.reason)
+            if file.reason == "count":
+                raise NoticeWithheld("a web reply has no place for a notice")
 
         try:
             await sweep_outputs(

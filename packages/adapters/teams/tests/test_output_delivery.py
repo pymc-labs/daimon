@@ -28,7 +28,7 @@ from daimon.adapters.teams.output_delivery import (
 )
 from daimon.core import delivery_records
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.output_delivery import MAX_BYTES_PER_FILE, DeliverableFile
+from daimon.core.output_delivery import MAX_BYTES_PER_FILE, DeliverableFile, listing_limit_notice
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.teams_file_offers import UploadOffer, sign_offer
@@ -477,7 +477,7 @@ async def _offered(
     await harness.delivery.sweep(make_inbound(), chat.runtime, append=answer)
     sent = [_card(harness.sender, n) for n in range(before, len(harness.sender.activities))]
     cards = [card.name for card in sent if card.content_type == FILE_CONSENT_CONTENT_TYPE]
-    images = [card.name for card in sent if card.content_type != FILE_CONSENT_CONTENT_TYPE]
+    images = [card.name for card in sent if card.content_type.startswith("image/")]
     return cards, [name for edit in answer.previews for name in edit] + images
 
 
@@ -827,23 +827,99 @@ async def test_an_unprompted_turn_posts_no_links_message_when_the_answer_cannot_
     assert harness.deletes == ["file_csv"], "the file was still saved to the channel's Files"
 
 
-async def test_oversize_output_in_a_dm_is_only_logged(
+def _notices(harness: _Harness) -> list[str]:
+    """The words of each notice card, and of nothing else, that was sent."""
+    bodies = [a.model_dump_json(by_alias=True) for a in harness.sender.activities]
+    return [text for body in bodies for text in re.findall(r'"text":"([^"]*files?[^"]*)"', body)]
+
+
+_TEN = "This reply can send at most 10 files. Ask me to put any others you need in `outputs/`."
+_WORK = {f"f{n:02}.csv": b"x" for n in range(13)}
+
+
+def _place(kind: str) -> tuple[Any, ChannelFiles | None]:
+    return (make_inbound(), None) if kind == "dm" else (_in_channel(), _channel_files(_uploaded))
+
+
+@pytest.mark.parametrize("kind", ["dm", "channel"])
+async def test_the_limit_of_ten_is_said_in_a_message_of_its_own(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    """The files past it stay out of later replies, so the person must hear of them."""
+    inbound, files = _place(kind)
+    harness, chat, answer = (
+        _harness(db_session_factory, channel_files=files),
+        await gemini_chat(),
+        _Answer(),
+    )
+    await chat.turn(_WORK)
+    await harness.delivery.sweep(inbound, chat.runtime, append=answer)
+    assert _notices(harness) == [_TEN]
+    assert all(_TEN not in (text or "") for text, _ in answer.edits), "the answer is left alone"
+    assert await chat.runtime.list_outputs() == () or kind == "dm"
+    sent = len(harness.sender.sent)
+    await harness.delivery.sweep(inbound, chat.runtime, append=answer)
+    assert len(harness.sender.sent) == sent, "said once, and the old files do not follow"
+
+
+async def test_files_past_the_limit_stay_when_their_notice_cannot_be_sent(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The per-file cap is core's: no consent card, no note, a log line; the file is kept."""
-    harness = _harness(db_session_factory, [_csv(size=21 * 1024 * 1024)])
-    appended: list[str] = []
+    inbound, files = _place("channel")
+    harness, chat = _harness(db_session_factory, channel_files=files), await gemini_chat()
+    harness.sender.fail_on = {0}
+    await chat.turn(_WORK)
+    await harness.delivery.sweep(inbound, chat.runtime, append=_Answer())
+    left = [output.filename for output in await chat.runtime.list_outputs()]
+    assert left == ["f10.csv", "f11.csv", "f12.csv"]
 
-    async def append(text: str | None, *_: object) -> bool:
-        appended.append(text)
-        return True
 
+async def test_an_unprompted_turn_says_nothing_of_the_limit_and_keeps_the_files(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Nobody asked, so only the answer is posted: a later reply brings the files."""
+    inbound, files = _place("channel")
+    harness, chat = _harness(db_session_factory, channel_files=files), await gemini_chat()
+    big = {"outputs/big.bin": b"x" * (MAX_BYTES_PER_FILE + 1)}
+    await chat.turn({**_WORK, **big})
+    unprompted = dataclasses.replace(inbound, unprompted=True)
     with structlog.testing.capture_logs() as logs:
-        await harness.delivery.sweep(make_inbound(), harness.outputs, append=append)
+        await harness.delivery.sweep(unprompted, chat.runtime, append=_Answer())
+    assert harness.sender.sent == [] and len(await chat.runtime.list_outputs()) == 4
+    assert not any(e["event"] == "output_delivery.file_failed" for e in logs), "no failure"
+    answer = _Answer()
+    await harness.delivery.sweep(inbound, chat.runtime, append=answer)
+    [(links, _)] = answer.edits
+    assert links is not None and links.count("sharepoint.com") == 3
+    [too_large] = _notices(harness)
+    assert too_large.startswith("`outputs_big.bin` is ")
 
-    assert appended == [] and harness.sender.activities == [], "nothing posted"
-    assert any(e["event"] == "teams.output.oversize" for e in logs)
-    assert harness.deletes == [], "an oversize file stays listed rather than being lost"
+
+@pytest.mark.parametrize("kind", ["dm", "channel"])
+async def test_a_file_too_large_to_send_is_named_once_and_kept(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    inbound, files = _place(kind)
+    harness = _harness(db_session_factory, [_csv(size=21 * 1024 * 1024)], channel_files=files)
+    answer = _Answer()
+    for _ in range(2):
+        await harness.delivery.sweep(inbound, harness.outputs, append=answer)
+    [notice] = _notices(harness)
+    assert "over the 20 MB upload limit here" in notice and len(harness.sender.sent) == 1
+    assert answer.edits == [] and harness.deletes == [], "the file stays listed"
+
+
+@pytest.mark.parametrize("kind", ["dm", "channel"])
+async def test_a_listing_that_stopped_is_said_and_one_that_did_not_is_not(
+    db_session_factory: async_sessionmaker[AsyncSession], kind: str
+) -> None:
+    inbound, files = _place(kind)
+    for made, expected in ((5, [listing_limit_notice(4)]), (4, [])):
+        harness = _harness(db_session_factory, channel_files=files)
+        chat = await gemini_chat(page_limit=2, max_pages=2)
+        await chat.turn({f"outputs/{n}.csv": b"x" for n in range(made)})
+        await harness.delivery.sweep(inbound, chat.runtime, append=_Answer())
+        assert _notices(harness) == expected
 
 
 @pytest.mark.parametrize("action", ["accept", "decline"])
@@ -1054,6 +1130,7 @@ async def test_a_channel_with_file_access_keeps_an_oversize_output(
     await harness.delivery.sweep(_in_channel(), harness.outputs, append=append)
 
     assert harness.deletes == ["file_csv"], "the uploaded file leaves; the oversize one stays"
+    assert [notice[:15] for notice in _notices(harness)] == ["`render.mp4` is"]
 
 
 async def test_dm_image_output_is_previewed_in_the_answer_above_its_consent_card(

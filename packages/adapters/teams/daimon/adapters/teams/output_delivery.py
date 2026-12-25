@@ -11,8 +11,10 @@ signed token (`daimon.core.teams_file_offers`); its bytes are a staged upload.
 In a channel each file is uploaded to the channel's Files folder through
 Graph (`channel_files`), and the links are edited in below the answer, or
 sent as one message when they do not fit (never after an unprompted
-answer). A failed, oversize or declined file is only logged: status text
-around an answer is thread clutter. Without access a file goes down the
+answer). A failed or declined file is only logged: status text around an
+answer is thread clutter. A file too large, a link, or the limit of ten gets a
+notice of its own (`render_skip_notice`), as on Discord and Slack, but not after
+an unprompted answer: the files then stay listed. Without access a file goes down the
 skip path to be logged, and the agent guidance has the agent say so in its
 reply.
 Image outputs also travel as inline previews (`image_preview`), up to
@@ -70,8 +72,11 @@ from daimon.core.media.vision import sniff_image_media_type
 from daimon.core.output_delivery import (
     MAX_BYTES_PER_FILE,
     DeliverableFile,
+    NoticedFiles,
+    NoticeWithheld,
     OutputDeliveryDeferred,
     SkippedFile,
+    render_skip_notice,
     sweep_outputs,
 )
 from daimon.core.output_runtime import OutputRuntime
@@ -178,11 +183,6 @@ async def _log_channel_skip(file: SkippedFile) -> None:
     log.info("teams.channel_output.skipped", file_id=file.file_id, size_bytes=file.size_bytes)
 
 
-async def _log_skip(file: SkippedFile) -> None:
-    event = "teams.output.oversize" if file.reason == "oversize" else "teams.output.skipped"
-    log.info(event, file_id=file.file_id, size_bytes=file.size_bytes, reason=file.reason)
-
-
 def _tenant(inbound: TeamsInbound) -> uuid.UUID:
     return derive_tenant_uuid(platform="teams", workspace_id=inbound.entra_tenant_id)
 
@@ -263,12 +263,21 @@ class TeamsOutputDelivery:
         self._previewed: set[str] = set()
         self._neutral_claimed_bytes: dict[str, int] = {}
         self._sweeps: dict[str, asyncio.Task[Any]] = {}
+        self._noticed = NoticedFiles()
         # A decode can take hundreds of MB: at most two at once across all sweeps. Its own
         # pool, so queued decodes never fill the loop's default executor (to_thread, DNS).
         self._decoder = ThreadPoolExecutor(max_workers=2, thread_name_prefix="teams-preview")
 
     async def _say(self, conversation_id: str, service_url: str | None, text: str) -> None:
         await self._sender.send(conversation_id, notice_card(text), service_url=service_url)
+
+    async def _notice(self, inbound: TeamsInbound, file: SkippedFile) -> None:
+        """Tell the person what a reply could not send, in a message after the answer."""
+        event = "teams.output.oversize" if file.reason == "oversize" else "teams.output.skipped"
+        log.info(event, file_id=file.file_id, size_bytes=file.size_bytes, reason=file.reason)
+        if inbound.unprompted:
+            raise NoticeWithheld("an unprompted turn posts its answer and nothing else")
+        await self._say(inbound.conversation_id, inbound.service_url, render_skip_notice(file))
 
     def close(self) -> None:
         """Drop queued decodes; one already running finishes on its thread."""
@@ -345,7 +354,8 @@ class TeamsOutputDelivery:
             await sweep_outputs(
                 outputs,
                 post=functools.partial(self._post_direct, inbound, outputs, previews),
-                on_skip=_log_skip,
+                on_skip=functools.partial(self._notice, inbound),
+                noticed=self._noticed,
                 sleep=self._sleep,
                 previews=pictured_documents,
                 waiting=self._waiting,
@@ -456,7 +466,8 @@ class TeamsOutputDelivery:
             await sweep_outputs(
                 outputs,
                 post=upload,
-                on_skip=_log_skip,
+                on_skip=functools.partial(self._notice, inbound),
+                noticed=self._noticed,
                 sleep=self._sleep,
                 previews=pictured_documents,
                 quiet_s=quiet_s,

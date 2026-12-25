@@ -129,6 +129,10 @@ class OutputDeliveryDeferred(DaimonError):
     """
 
 
+class NoticeWithheld(DaimonError):
+    """``on_skip`` could not show its notice here. The files stay listed for a later reply."""
+
+
 def megabytes(size_bytes: int) -> str:
     # Binary megabytes labelled MB, as Discord and Slack quote their own limits.
     return f"{size_bytes / _MIB:.1f}".removesuffix(".0")
@@ -523,9 +527,9 @@ async def sweep_outputs(
     """The files sent or offered: documents, and previews."""
     too_large: set[str] = set()
     chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
-    count_noticed = notice_failed = False
+    count_noticed = told = False
     left_out: list[str] = []
-    """Work files past the limit. The notice says how to get one: later replies do not."""
+    """Work files past the limit: later replies leave them out once a notice told how to get one."""
     for meta in listed:
         if meta.size_bytes == 0:
             # Snapshot-at-first-write means a 0-byte entry can never gain
@@ -574,7 +578,7 @@ async def sweep_outputs(
             with_document = is_preview and work.pictures[meta.id] in went[False]
             if chat_limit is not None and len(went[is_preview]) >= chat_limit and not with_document:
                 if on_skip is not None and not count_noticed:
-                    count_noticed = notice_failed = True
+                    count_noticed = True
                     await on_skip(
                         SkippedFile(
                             file_id=f"count:{session_id}",
@@ -583,7 +587,7 @@ async def sweep_outputs(
                             reason="count",
                         )
                     )
-                    notice_failed = False
+                    told = True
                 if meta.id in work.beside:
                     left_out.append(meta.id)
                 continue
@@ -602,6 +606,8 @@ async def sweep_outputs(
             went[is_preview].add(meta.id)
             await leave_out_the_rest(meta)
             _log.info("output_delivery.deferred", session_id=session_id, file_id=meta.id)
+            continue
+        except NoticeWithheld:
             continue
         except OutputPostingUnavailable as exc:
             _log.warning(
@@ -656,6 +662,6 @@ async def sweep_outputs(
             size_bytes=meta.size_bytes,
         )
 
-    if isinstance(runtime, ArtifactOutputRuntime) and not notice_failed:
+    if isinstance(runtime, ArtifactOutputRuntime) and told:
         await runtime.dismiss_outputs(left_out)
     return posted

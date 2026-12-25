@@ -18,6 +18,7 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
+from daimon.testing.gemini_outputs import gemini_chat
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -162,6 +163,20 @@ async def test_an_upload_link_downloads_without_a_sign_in(
     assert got.headers["content-type"] == "application/octet-stream", "never rendered here"
     policies = got.headers.get_list("content-security-policy")
     assert "sandbox" in policies, f"and sandboxed if opened: {policies}"
+
+
+async def test_files_past_the_limit_stay_while_the_chat_cannot_say_so(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    ws = await funded_workspace(db_session_factory)
+    turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    chat = await gemini_chat()
+    await chat.turn({f"f{n:02}.csv": b"x" for n in range(13)})
+    replies = [
+        await turns._outputs(chat.runtime, ws.tenant_id, ws.person.id)  # pyright: ignore[reportPrivateUsage]
+        for _ in range(2)
+    ]
+    assert [len(files) for files in replies] == [10, 3]
 
 
 async def test_a_turns_files_come_back_on_its_reply_for_its_owner_only(
