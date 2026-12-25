@@ -110,7 +110,7 @@ async def test_each_admin_hears_once_what_went_where(world: World) -> None:
     assert await round_() == 0, "the first sweep is not over: one message, not one per agent"
     down = True
     assert await round_(NOW + timedelta(hours=1)) == 0
-    assert failed == ["u0", "u1"], "an agent that waits for days does not hold it back"
+    assert sorted(failed) == ["u0", "u1"], "an agent that waits for days does not hold it back"
     async with world.deps.sessions.begin() as session:
         await connection_moves.set_open_until(session, None)
     down = False
