@@ -1,9 +1,16 @@
 """The caller's own data tools: only a person, only their own, counts as data."""
 
 import uuid
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+from daimon.adapters.mcp.connector_relay import RelayTurn, relay_token
 from daimon.adapters.mcp.tools import my_data as tool
+from daimon.core.connector_relay import Connector
+from daimon.testing.crypto import make_fernet
+from daimon.testing.factories import make_account
+from daimon.testing.mcp_sign_ins import SIGN_IN_URL, SignInVaults, record_sign_in, store_token
 from fastmcp.exceptions import ToolError
 
 from .parity_fakes import fake_runtime, make_auth
@@ -76,3 +83,41 @@ async def test_disconnect_when_connected_then_counts(monkeypatch):
         fake_runtime(), make_auth(), kind="microsoft", agent_id=None, key=None
     )
     assert (out.action, out.removed) == ("disconnected", 1), "a disconnect reports what went"
+
+
+@pytest.mark.parametrize("carded", [True, False], ids=["openai-or-gemini", "self-hosted"])
+async def test_disconnect_an_mcp_sign_in_then_the_relay_has_no_key(
+    db_session, committing_sessionmaker, carded
+):
+    account = await make_account(db_session)
+    fernet, vaults, agent_id = make_fernet(), SignInVaults(), uuid.uuid4()
+    owner = {"tenant_id": account.tenant_id, "account_id": account.id, "agent_id": agent_id}
+    await record_sign_in(db_session, **owner)
+    await store_token(db_session, fernet, **owner)
+    await db_session.commit()
+    vaults.hold(account.id, agent_id)
+    turn = RelayTurn(
+        **owner,
+        chat_session_id="chat-1",
+        platform="discord",
+        external_id="guild-1",
+        requester_account_id=None,
+        held=False,
+        confirmed_call_id=None,
+        token_jti=None,
+        carded=carded,
+    )
+    connector = Connector("docs", SIGN_IN_URL, "auto")
+    assert await relay_token(committing_sessionmaker, fernet, turn, connector) == "own-at"
+
+    out = await tool._disconnect_impl(
+        SimpleNamespace(session_factory=committing_sessionmaker, client=vaults.client()),
+        replace(make_auth(admin=False), account_id=account.id, tenant_id=account.tenant_id),
+        kind="mcp",
+        agent_id=str(agent_id),
+        key=SIGN_IN_URL,
+    )
+
+    assert (out.action, out.removed) == ("disconnected", 1)
+    assert await relay_token(committing_sessionmaker, fernet, turn, connector) is None
+    assert vaults.credentials == {}, "the vault copy went too"

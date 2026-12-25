@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,6 +17,7 @@ from mux.testing.drivers.anthropic.ma import list_response
 
 _SECRETS = frozenset({"token", "access_token", "secret_value"})
 type Json = dict[str, Any]
+type Route = tuple[str, str, Callable[[httpx.Request, re.Match[str]], httpx.Response]]
 
 
 class Vaults:
@@ -28,44 +30,59 @@ class Vaults:
 
     def install(self, fake: StrictFake) -> None:
         """Serve /v1/vaults on `fake`."""
-        one, creds = "/v1/vaults/([^/]+)", "/v1/vaults/([^/]+)/credentials"
         fake.shape("POST", "/v1/vaults", VaultCreateParams)
-        fake.shape("POST", creds, CredentialCreateParams)
-        fake.route("GET", "/v1/vaults", self._list)
-        fake.route("POST", "/v1/vaults", self._create)
-        fake.route("GET", one, lambda r, m: httpx.Response(200, json=self.vaults[m[1]]))
-        fake.route("POST", one + "/archive", self._archive)
-        fake.route("GET", creds, self._credentials)
-        fake.route("POST", creds, self._add)
-        fake.route("POST", creds + "/([^/]+)", self._update)
-        fake.route("DELETE", creds + "/([^/]+)", self._delete)
+        fake.shape("POST", "/v1/vaults/([^/]+)/credentials", CredentialCreateParams)
+        for method, path, handler in self.routes():
+            fake.route(method, path, handler)
+
+    def routes(self) -> list[Route]:
+        """Each call this serves: method, path and handler."""
+        one, creds = "/v1/vaults/([^/]+)", "/v1/vaults/([^/]+)/credentials"
+        return [
+            ("GET", "/v1/vaults", self._list),
+            ("POST", "/v1/vaults", self._create),
+            ("GET", one, lambda r, m: httpx.Response(200, json=self.vaults[m[1]])),
+            ("POST", one + "/archive", self._archive),
+            ("GET", creds, self._credentials),
+            ("POST", creds, self._add),
+            ("POST", creds + "/([^/]+)", self._update),
+            ("DELETE", creds + "/([^/]+)", self._delete),
+        ]
 
     def _stamp(self, kind: str) -> Json:
         now = datetime.now(UTC).isoformat()
         return {"id": f"{kind}_{next(self._ids):04d}", "created_at": now, "updated_at": now}
+
+    def add_vault(self, fields: Json) -> Json:
+        vault = self._stamp("vlt") | {"type": "vault", "archived_at": None, "metadata": {}}
+        vault |= fields
+        return self.vaults.setdefault(vault["id"], vault)
+
+    def add_credential(self, vault_id: str, fields: Json) -> Json:
+        stored = self._stamp("vcrd") | {"type": "vault_credential", "vault_id": vault_id}
+        stored |= {"archived_at": None, "metadata": {}} | fields
+        return self.credentials.setdefault(stored["id"], stored)
 
     def _list(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
         archived = request.url.params.get("include_archived") == "true"
         return list_response([v for v in self.vaults.values() if archived or not v["archived_at"]])
 
     def _create(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
-        body = json.loads(request.content)
-        vault = self._stamp("vlt") | {"type": "vault", "archived_at": None, "metadata": {}} | body
-        self.vaults[vault["id"]] = vault
-        return httpx.Response(200, json=vault)
+        return httpx.Response(200, json=self.add_vault(json.loads(request.content)))
 
     def _archive(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         self.vaults[match[1]]["archived_at"] = datetime.now(UTC).isoformat()
         return httpx.Response(200, json=self.vaults[match[1]])
 
     def _credentials(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if match[1] not in self.vaults:  # synthetic: a vault deleted since it was listed
+            error = {"type": "not_found_error", "message": "Vault not found."}
+            return httpx.Response(404, json={"type": "error", "error": error})
         rows = [c for c in self.credentials.values() if c["vault_id"] == match[1]]
         return list_response([self._public(c) for c in rows])
 
     def _add(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
-        stored = self._stamp("vcrd") | {"type": "vault_credential", "vault_id": match[1]}
-        stored |= {"archived_at": None, "metadata": {}} | json.loads(request.content)
-        self.credentials[stored["id"]] = stored
+        stored = self.add_credential(match[1], json.loads(request.content))
         return httpx.Response(200, json=self._public(stored))
 
     def _update(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:

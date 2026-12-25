@@ -357,6 +357,8 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
         ("compute_output", keep.job_output_days, retention.clear_compute_output),
         ("routine_results", keep.job_output_days, retention.clear_routine_results),
         ("credential_requests", keep.access_requests_days, retention.delete_credential_requests),
+        # Not an operator's choice: a person ended these sign-ins, or they failed.
+        ("unfinished_sign_in_tokens", 1, retention.delete_unfinished_sign_in_tokens),
         (
             "github_access_requests",
             keep.access_requests_days,
