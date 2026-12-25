@@ -498,6 +498,53 @@ async def test_a_picture_takes_no_documents_place_in_a_reply(
     assert cards == ["outputs_r10.pdf"] and len(shown) == 1
 
 
+@pytest.mark.parametrize(
+    ("document", "picture", "card"),
+    [
+        ("work/My_Report.pdf", "outputs/My Report.pdf.preview.png", "work_My_Report.pdf"),
+        ("work/deck", "outputs/deck.pdf.preview.png", "work_deck.bin"),
+    ],
+)
+async def test_a_picture_brings_its_document_by_the_saved_name(
+    db_session_factory: async_sessionmaker[AsyncSession], document: str, picture: str, card: str
+) -> None:
+    _, content = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"x", picture: content, document: b"%PDF"})
+    cards, shown = await _offered(harness, chat)
+    assert sorted(map(str, cards)) == ["outputs_report.csv", card]
+    assert len(shown) == 1
+
+
+async def test_a_picture_waits_with_the_document_the_reply_had_no_place_for(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A work-folder copy of the document, which stays out, never takes its picture along."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    tables = {f"outputs/a{n:02}.csv": b"x" for n in range(10)}
+    deck = {"aa/deck.pdf": b"%PDF", "outputs/sub/deck.pdf": b"%PDF"}
+    await chat.turn({**tables, **deck, "outputs/deck.pdf.preview.png": picture})
+    cards, shown = await _offered(harness, chat)
+    assert cards == [f"outputs_a{n:02}.csv" for n in range(10)] and shown == []
+    cards, shown = await _offered(harness, chat)
+    assert cards == ["outputs_sub_deck.pdf"] and len(shown) == 1
+
+
+async def test_a_channel_document_in_another_folder_than_its_picture_gets_no_thumbnail(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, picture = _png("file_pic")
+    asked: list[httpx.Request] = []
+    files = _channel_files(_uploaded, _thumbnail_sets(THUMBNAIL_URL, asked=asked))
+    harness, chat = _harness(db_session_factory, channel_files=files), await gemini_chat()
+    await chat.turn({"outputs/deck.pdf.preview.png": picture, "zz/deck.pdf": b"%PDF"})
+    answer = _Answer()
+    await harness.delivery.sweep(_in_channel(), chat.runtime, append=answer)
+    assert [len(names) for names in answer.previews] == [1], "the agent's picture alone"
+    assert asked == []
+
+
 async def test_a_picture_brings_no_second_copy_of_a_document_already_shared(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1461,19 +1508,6 @@ async def test_channel_preview_output_is_shown_not_uploaded_and_stands_in_for_th
     assert answer.previews == [["deck.pptx"]], "the agent's picture is the one preview"
     assert asked == [], "a pictured document needs no Graph thumbnail"
     assert sorted(harness.deletes) == ["file_deck", "file_pic"], "both leave the listing"
-
-
-def test_previews_first_puts_each_picture_just_before_its_document() -> None:
-    """Unpaired files keep their places; a picture of no listed file stays where it was."""
-    names = ["a.csv", "Q3 report.pdf", "b.png", "Q3 report.pdf.preview.png", "x.preview.png"]
-    order = output_delivery.previews_first(names)
-    assert [names[i] for i in order] == [
-        "a.csv",
-        "Q3 report.pdf.preview.png",
-        "Q3 report.pdf",
-        "b.png",
-        "x.preview.png",
-    ], "the picture moves up to its document"
 
 
 @pytest.mark.parametrize(

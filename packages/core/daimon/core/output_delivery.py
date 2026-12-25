@@ -51,6 +51,7 @@ from daimon.core.output_runtime import (
     AnthropicOutputRuntime,
     ArtifactOutputRuntime,
     OutputRuntime,
+    Previews,
     SessionOutput,
     choose_new_work,
 )
@@ -90,6 +91,8 @@ class DeliverableFile:
     mime_type: str
     size_bytes: int
     content: bytes
+    previewed: bool = False
+    """The agent made its own preview of it, which follows."""
 
 
 @dataclass(frozen=True)
@@ -375,7 +378,7 @@ async def sweep_outputs(
     discard_skipped_up_to: int = 0,
     order: Callable[[Sequence[str]], Sequence[int]] | None = None,
     waiting: Callable[[], Collection[str]] | None = None,
-    pictured: Callable[[str], str | None] = lambda _: None,
+    previews: Previews = lambda _: {},
     quiet_s: float | None = None,
     tenant_id: uuid.UUID | None = None,
     platform: str | None = None,
@@ -391,10 +394,9 @@ async def sweep_outputs(
     ``waiting`` returns the ids of files an earlier reply already offered. They are
     not this reply's files: they use none of its limit and hold nothing back.
 
-    ``pictured`` names the document a listed file is only a preview of, None for any other
-    file. A preview takes no document's place in the reply's limit; as many previews go as
-    documents may, and none once the documents are cut. ``order`` puts one just before its
-    document, so neither goes without the other.
+    ``previews`` tells which listed files are only a picture of another. One goes after its
+    document, in the same reply or not at all, and takes no document's place in the reply's
+    limit; as many previews go as documents may.
 
     Raises :class:`OutputPostingUnavailable` when ``post`` signals that
     delivery is impossible for the whole workspace — nothing further is
@@ -437,7 +439,7 @@ async def sweep_outputs(
         can_send=lambda meta: 0 < meta.size_bytes <= limit_of(meta),
         made_now=lambda meta: not meta.carried_over,
         exclude_prefixes=exclude_filename_prefixes,
-        pictured=pictured,
+        previews=previews,
     )
     listed = list(work.files)
     held_back = [meta.id for meta in work.held_back]
@@ -509,7 +511,8 @@ async def sweep_outputs(
                     noticed.add(skip_id)
 
     posted = 0
-    documents = previews = 0
+    went: dict[bool, set[str]] = {False: set(), True: set()}
+    """The files sent or offered: documents, and previews."""
     chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
     count_noticed = False
     for meta in listed:
@@ -521,22 +524,10 @@ async def sweep_outputs(
             continue
 
         limit = limit_of(meta)
-        is_preview = pictured(meta.filename) is not None
+        is_preview = meta.id in work.pictures
+        if is_preview and work.pictures[meta.id] not in {None, *went[False]}:
+            continue  # its document did not go: both wait
         try:
-            if chat_limit is not None and (
-                documents >= chat_limit or (is_preview and previews >= chat_limit)
-            ):
-                if on_skip is not None and not count_noticed:
-                    count_noticed = True
-                    await on_skip(
-                        SkippedFile(
-                            file_id=f"count:{session_id}",
-                            filename="",
-                            size_bytes=0,
-                            reason="count",
-                        )
-                    )
-                continue
             if meta.size_bytes > limit:
                 _log.info(
                     "output_delivery.skipped_oversize",
@@ -566,6 +557,18 @@ async def sweep_outputs(
                 # agent can still compress or split the file it wrote.
                 continue
 
+            if chat_limit is not None and len(went[is_preview]) >= chat_limit:
+                if on_skip is not None and not count_noticed:
+                    count_noticed = True
+                    await on_skip(
+                        SkippedFile(
+                            file_id=f"count:{session_id}",
+                            filename="",
+                            size_bytes=0,
+                            reason="count",
+                        )
+                    )
+                continue
             await post(
                 DeliverableFile(
                     file_id=meta.id,
@@ -573,13 +576,12 @@ async def sweep_outputs(
                     mime_type=meta.mime_type,
                     size_bytes=meta.size_bytes,
                     content=await runtime.read_output(meta.id),
+                    previewed=meta.id in work.pictures.values(),
                 )
             )
-            previews += is_preview
-            documents += not is_preview
+            went[is_preview].add(meta.id)
         except OutputDeliveryDeferred:
-            previews += is_preview
-            documents += not is_preview
+            went[is_preview].add(meta.id)
             await leave_out_the_rest(meta)
             _log.info("output_delivery.deferred", session_id=session_id, file_id=meta.id)
             continue

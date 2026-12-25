@@ -69,12 +69,12 @@ def test_skipped_output_notice_names_three_links_and_counts_the_rest() -> None:
 @pytest.mark.parametrize("text", ["Result", ""], ids=["result", "quiet"])
 async def test_collection_bounds_and_references(text: str):
     """A run with no final text still sends its files and the notices about them."""
-    client = file_client([MAX_BYTES_CEILING + 1, *([4] * 11)])
+    client = file_client([MAX_BYTES_CEILING + 1, *([4] * 11), MAX_BYTES_CEILING + 1])
     payload = await collect_routine_files(client, session_id="ses_1", text=text, sleep=no_sleep)
     decoded = decode_payload(payload)
     assert len(decoded.files) == 10
-    assert "upload limit" in decoded.text
-    assert "at most 10" in decoded.text
+    assert decoded.text.count("upload limit") == 2, "one of them listed behind the ten"
+    assert decoded.text.count("at most 10") == 1
     assert "content" not in payload
 
 

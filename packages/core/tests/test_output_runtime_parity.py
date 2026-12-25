@@ -32,6 +32,7 @@ from daimon.core.output_delivery import (
 )
 from daimon.core.output_runtime import AnthropicOutputRuntime, ArtifactOutputRuntime, OutputRuntime
 from daimon.core.routine_files import stage_files
+from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 from daimon.testing.builders import file_meta
 from daimon.testing.gemini_outputs import gemini_chat, gemini_outputs, snapshot
 from daimon.testing.workflows import make_world
@@ -366,6 +367,30 @@ async def test_only_a_file_of_the_outputs_folder_that_arrived_settles_the_rest()
     assert await sweep_outputs(chat.runtime, post=fails_report, sleep=_no_sleep) == 1
     listed = {item.filename for item in await chat.runtime.list_outputs()}
     assert listed == {"outputs/report.csv", "analysis.csv"}
+
+
+async def test_only_a_file_the_reply_could_send_brings_the_notice_of_ten(
+    db_session: AsyncSession,
+) -> None:
+    """Behind ten files: one too large names itself; an empty one and a bundle say nothing."""
+    chat = await gemini_chat()
+    ten = {f"outputs/f{n:02}.csv": b"x" for n in range(10)}
+    behind = {"outputs/z.bin": b"x" * 20, "outputs/z.csv": b"", "outputs/daimon-handoff-1.gz": b"b"}
+    await chat.turn({**ten, **behind})
+    noticed = NoticedFiles()
+    posted, skipped = await _reply(chat.runtime, noticed, max_bytes=10)
+    assert len(posted) == 10
+    assert [(file.reason, file.filename) for file in skipped] == [("oversize", "outputs/z.bin")]
+    await chat.turn({**behind, **{f"outputs/g{n:02}.csv": b"x" for n in range(10)}})
+    posted, skipped = await _reply(chat.runtime, noticed, max_bytes=10)
+    assert len(posted) == 10 and skipped == [], "nor does it on a later reply"
+
+    chat = await gemini_chat()
+    await chat.turn({**ten, "outputs/x.csv": b"x", "outputs/z.bin": b"x" * (MAX_UPLOAD_BYTES + 1)})
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    staged, notes = await stage_files(world.sm, chat.runtime, tenant_id=world.tenant_id)
+    assert len(staged) == 10 and len(notes) == 2
+    assert any("`outputs_z.bin`" in note for note in notes), "a routine names it too"
 
 
 async def test_an_excluded_file_is_never_dismissed_and_holds_nothing_back(

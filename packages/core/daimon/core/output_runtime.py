@@ -8,7 +8,7 @@ whatever provider ran the session. The Anthropic runtime keeps the Files API
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -48,17 +48,23 @@ class SessionOutput:
     """In a workspace listing: an earlier turn made this file, or may have."""
 
 
+Previews = Callable[[Mapping[str, str]], Mapping[str, str | None]]
+"""From listed files, id to name: each that only pictures another, and that document's id."""
+
+
 @dataclass(frozen=True)
 class NewWork:
     """What one delivery offers, out of all the new files its session lists."""
 
     files: tuple[SessionOutput, ...]
     skipped: tuple[tuple[str, str], ...]
-    held_back: tuple[SessionOutput, ...] = ()
+    held_back: tuple[SessionOutput, ...]
     """Work files beside the outputs folder that this delivery leaves out."""
-    held_back_links: tuple[tuple[str, str], ...] = ()
-    deciding: frozenset[str] = frozenset()
+    held_back_links: tuple[tuple[str, str], ...]
+    deciding: frozenset[str]
     """The ids that held the rest back: once one arrives, the rest is not news."""
+    pictures: Mapping[str, str | None]
+    """Each preview's id, and its document's: it follows that one in `files`."""
 
 
 def _basename(path: str) -> str:
@@ -73,7 +79,7 @@ def choose_new_work(
     can_send: Callable[[SessionOutput], bool],
     made_now: Callable[[SessionOutput], bool],
     exclude_prefixes: tuple[str, ...],
-    pictured: Callable[[str], str | None] = lambda _: None,
+    previews: Previews = lambda _: {},
 ) -> NewWork:
     """The outputs folder comes first where a listing covers the whole workspace.
 
@@ -85,8 +91,8 @@ def choose_new_work(
     `made_now` tells what this delivery's own turns made. Only such a file holds others
     back or is held back: one carried over from an earlier delivery is sent, whatever is new.
     Names with one of `exclude_prefixes` are nobody's to send: they take no part.
-    `pictured` names the document a file is only a preview of: a preview decides nothing,
-    and brings its document along from wherever it sits.
+    `previews` tells which files are only a picture of another: such a file decides
+    nothing, and it goes or stays with its document.
     """
     kept: list[SessionOutput] = []
     for output in listed:
@@ -100,6 +106,7 @@ def choose_new_work(
             )
             continue
         kept.append(output)
+    pictures = previews({m.id: m.filename for m in kept if m.size_bytes})
     whole = isinstance(runtime, ArtifactOutputRuntime) and runtime.lists_workspace
     deciding = frozenset(
         m.id
@@ -108,30 +115,25 @@ def choose_new_work(
         and in_outputs_folder(m.filename)
         and made_now(m)
         and can_send(m)
-        and pictured(m.filename) is None
+        and m.id not in pictures
     )
-    if not deciding:
-        return NewWork(tuple(kept), tuple(skipped))
-    # Documents whose preview is in the outputs folder while they are not.
-    outside = {
-        _basename(name).lower()
-        for m in kept
-        if in_outputs_folder(m.filename) and (name := pictured(m.filename)) is not None
-    } - {_basename(m.filename).lower() for m in kept if in_outputs_folder(m.filename)}
 
-    def goes(m: SessionOutput) -> bool:
-        return (
-            in_outputs_folder(m.filename)
-            or not made_now(m)
-            or _basename(m.filename).lower() in outside
-        )
+    def unit(m: SessionOutput) -> str:
+        return pictures.get(m.id) or m.id
 
+    going = {
+        unit(m) for m in kept if not deciding or in_outputs_folder(m.filename) or not made_now(m)
+    }
+    files = [m for m in kept if unit(m) in going]
+    place = {m.id: index for index, m in enumerate(files)}
+    files.sort(key=lambda m: (place[unit(m)], m.id in pictures))
     return NewWork(
-        tuple(m for m in kept if goes(m)),
-        tuple(entry for entry in skipped if in_outputs_folder(entry[0])),
-        tuple(m for m in kept if not goes(m)),
-        tuple(entry for entry in skipped if not in_outputs_folder(entry[0])),
+        tuple(files),
+        tuple(entry for entry in skipped if not deciding or in_outputs_folder(entry[0])),
+        tuple(m for m in kept if unit(m) not in going),
+        tuple(entry for entry in skipped if deciding and not in_outputs_folder(entry[0])),
         deciding,
+        pictures,
     )
 
 

@@ -42,10 +42,11 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import posixpath
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -92,6 +93,7 @@ from microsoft_teams.api import (
     MessageActivityInput,
 )
 from microsoft_teams.apps import ActivityContext
+from mux.contracts.resources import in_outputs_folder
 from mux.errors import ProviderError
 
 log = structlog.get_logger()
@@ -134,48 +136,41 @@ def preview_label(filename: str) -> str:
     return filename[: -len(PREVIEW_SUFFIX)] or filename
 
 
-def pictured_document(filename: str) -> str | None:
-    """For `sweep_outputs`: the document a preview output pictures, None for any other file."""
-    return preview_label(filename) if is_preview_output(filename) else None
+def pictured_documents(listed: Mapping[str, str]) -> dict[str, str | None]:
+    """Each preview output among the listed files (id to name), and the id of the document
+    it pictures, None when that is not listed: for `sweep_outputs`.
 
-
-def picture_key(filename: str) -> str:
-    """Matches a preview output's label to its document, as saved (`sanitize_title`)."""
-    return sanitize_title(filename).lower()
-
-
-def previews_first(filenames: Sequence[str]) -> list[int]:
-    """A sweep's order: each preview output just before its document, else in place.
-
-    The agent renders a document before picturing it, so the listing may name
-    the picture second; the previews then keep the order of the cards below.
-    A picture of `report.pdf` also pairs with `report`, which a mime type saves so, and
-    with a `report.pdf` in another folder when its own has none.
+    Names match as they are saved (`sanitize_title`), whatever their folders. A picture of
+    `report.pdf` also fits `report`, which a mime type saves so. A document in the picture's
+    own folder comes first, then one in the outputs folder, then one of the exact name.
     """
-    documents = {
-        picture_key(name): picture_key(name) for name in filenames if not is_preview_output(name)
+
+    def saved(path: str) -> str:
+        return sanitize_title(posixpath.basename(path)).lower()
+
+    documents: dict[str, list[str]] = {}
+    for id_, name in listed.items():
+        if not is_preview_output(name):
+            documents.setdefault(saved(name), []).append(id_)
+
+    def pictured(label: str) -> str | None:
+        folder, name = posixpath.split(label)
+        names = (saved(label), saved(posixpath.splitext(label)[0]))
+        return min(
+            (id_ for key in names for id_ in documents.get(key, ())),
+            key=lambda id_: (
+                posixpath.dirname(listed[id_]) != folder,
+                not in_outputs_folder(listed[id_]),
+                posixpath.basename(listed[id_]) != name,
+            ),
+            default=None,
+        )
+
+    return {
+        id_: pictured(preview_label(name))
+        for id_, name in listed.items()
+        if is_preview_output(name)
     }
-    for name in filenames:
-        if not is_preview_output(name):
-            documents.setdefault(picture_key(name.rsplit("/", 1)[-1]), picture_key(name))
-
-    def pictured(name: str) -> str | None:
-        label = preview_label(name)
-        found = (label, label.rsplit(".", 1)[0], label.rsplit("/", 1)[-1])
-        return next((documents[k] for name in found if (k := picture_key(name)) in documents), None)
-
-    held: dict[str, list[int]] = {}
-    for index, name in enumerate(filenames):
-        if is_preview_output(name) and (key := pictured(name)) is not None:
-            held.setdefault(key, []).append(index)
-    order: list[int] = []
-    for index, name in enumerate(filenames):
-        if not is_preview_output(name):
-            order.extend(held.pop(picture_key(name), []))
-            order.append(index)
-        elif pictured(name) is None:
-            order.append(index)
-    return order
 
 
 async def _log_channel_skip(file: SkippedFile) -> None:
@@ -351,8 +346,7 @@ class TeamsOutputDelivery:
                 post=functools.partial(self._post_direct, inbound, outputs, previews),
                 on_skip=_log_skip,
                 sleep=self._sleep,
-                order=previews_first,
-                pictured=pictured_document,
+                previews=pictured_documents,
                 waiting=self._waiting,
                 quiet_s=quiet_s,
                 tenant_id=_tenant(inbound),
@@ -414,11 +408,9 @@ class TeamsOutputDelivery:
         # Uploaded documents, by the name asked for, each with its first-page lookup,
         # started at the upload; one the agent made a preview output of needs none.
         documents: list[asyncio.Task[Attachment | None]] = []
-        pictured: set[str] = set()
 
         async def upload(file: DeliverableFile) -> None:
             if is_preview_output(file.filename):
-                pictured.add(picture_key(preview_label(file.filename)))
                 if (
                     not inbound.unprompted
                     and len(previews) < MAX_PREVIEWS
@@ -453,13 +445,11 @@ class TeamsOutputDelivery:
                 previews.append(preview)
             elif (
                 not inbound.unprompted
+                and not file.previewed
                 and len(documents) < MAX_PREVIEWS
                 and (item.name or name).lower().endswith(THUMBNAIL_SUFFIXES)
             ):
-                # The name asked for, or as saved: a mime type may have added an extension.
-                keys = {picture_key(file.filename), picture_key(name)}
-                if not keys & pictured:  # Its preview output, if any, went first.
-                    documents.append(asyncio.create_task(self._thumbnail(files, item)))
+                documents.append(asyncio.create_task(self._thumbnail(files, item)))
 
         try:
             await sweep_outputs(
@@ -467,8 +457,7 @@ class TeamsOutputDelivery:
                 post=upload,
                 on_skip=_log_skip,
                 sleep=self._sleep,
-                order=previews_first,
-                pictured=pictured_document,
+                previews=pictured_documents,
                 quiet_s=quiet_s,
                 tenant_id=_tenant(inbound),
                 platform="teams",

@@ -1,0 +1,172 @@
+"""An agent's `<file>.preview.png` and its document reach a chat together, or neither does."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
+from random import Random
+
+from daimon.adapters.teams.output_delivery import is_preview_output, pictured_documents
+from daimon.core.output_delivery import (
+    DeliverableFile,
+    NoticedFiles,
+    SkippedFile,
+    sweep_outputs,
+)
+from daimon.testing.gemini_outputs import GeminiChat, gemini_chat
+from daimon.testing.session_outputs import SessionOutputs
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+MAX_BYTES = 8
+FOLDERS = ("", "aa/", "outputs/", "outputs/sub/", "zz/")
+# One saved name: a chat shows each of these as `Q<n>_plan`, whatever the case.
+SPELLINGS = ("Q{} plan", "Q{}_plan", "q{}(plan")
+
+
+@dataclass(frozen=True)
+class Made:
+    """A file the test put in the workspace, with what it is known to be."""
+
+    folder: str
+    name: str
+    subject: int
+    picture: bool = False
+    size: int = 1
+    old: bool = False
+
+    @property
+    def path(self) -> str:
+        return self.folder + self.name
+
+
+@st.composite
+def subjects(draw: st.DrawFn, number: int) -> list[Made]:
+    """Up to three copies of one document, and perhaps a picture of it."""
+
+    def spelled() -> str:
+        return draw(st.sampled_from(SPELLINGS)).format(number)
+
+    made = [
+        Made(
+            folder,
+            spelled() + draw(st.sampled_from((".pdf", ""))),
+            number,
+            size=draw(st.sampled_from((1, 1, 1, MAX_BYTES + 1, 0))),
+            old=draw(st.booleans()),
+        )
+        for folder in draw(st.lists(st.sampled_from(FOLDERS), max_size=3))
+    ]
+    if draw(st.booleans()):
+        folder = draw(st.sampled_from(FOLDERS))
+        name = spelled() + ".pdf.preview.png"
+        made.append(Made(folder, name, number, picture=True, old=draw(st.booleans())))
+    return made
+
+
+@st.composite
+def workspaces(draw: st.DrawFn) -> list[Made]:
+    made = [m for n in range(draw(st.integers(0, 6))) for m in draw(subjects(n))]
+    fillers = draw(st.sampled_from((0, 1, 8, 9, 10, 11)))
+    made += [Made("outputs/", f"t{n}.csv", 100 + n) for n in range(fillers)]
+    return list({m.path: m for m in made}.values())
+
+
+def _documents_of(picture: Made, listed: Sequence[Made]) -> list[Made]:
+    """The copies `picture` may stand for: in its own folder, else shared, else any."""
+    copies = [m for m in listed if m.subject == picture.subject and not m.picture and m.size]
+    own = [m for m in copies if m.folder == picture.folder]
+    return own or [m for m in copies if m.folder.startswith("outputs/")] or copies
+
+
+async def _listed(chat: GeminiChat, made: dict[str, Made]) -> list[Made]:
+    return [made[output.filename] for output in await chat.runtime.list_outputs()]
+
+
+@settings(max_examples=40, deadline=None)
+@given(workspace=workspaces(), shuffle=st.randoms(use_true_random=False))
+async def test_a_picture_goes_with_its_document_whatever_the_listing(
+    workspace: list[Made], shuffle: Random
+) -> None:
+    made = {m.path: m for m in workspace}
+    chat = await gemini_chat()
+    if any(m.old for m in workspace):
+        await chat.turn({m.path: b"x" * m.size for m in workspace if m.old})
+        await chat.runtime.list_outputs()
+    await chat.turn({m.path: b"x" * m.size for m in workspace})
+
+    noticed, sent = NoticedFiles(), list[list[Made]]()
+    more_promised = True
+    while more_promised or sent[-1]:
+        listed = await _listed(chat, made)
+        reply, skipped = list[Made](), list[SkippedFile]()
+
+        async def post(file: DeliverableFile, reply: list[Made] = reply) -> None:
+            reply.append(made[file.filename])
+
+        async def on_skip(file: SkippedFile, skipped: list[SkippedFile] = skipped) -> None:
+            skipped.append(file)
+
+        await sweep_outputs(
+            chat.runtime,
+            post=post,
+            on_skip=on_skip,
+            max_bytes=MAX_BYTES,
+            noticed=noticed,
+            order=lambda names: shuffle.sample(range(len(names)), len(names)),
+            previews=pictured_documents,
+        )
+        for picture in (m for m in reply if m.picture):
+            documents = _documents_of(picture, listed)
+            assert not documents or set(documents) & set(reply), "never without its document"
+        assert max(Counter(m.picture for m in reply).values(), default=0) <= 10
+        if sent:
+            assert more_promised == bool(reply), "more is promised exactly when more can go"
+        more_promised = any(file.reason == "count" for file in skipped)
+        sent.append(reply)
+
+    arrived = Counter(m for reply in sent for m in reply)
+    assert not arrived or max(arrived.values()) == 1, "each file once"
+    for m in workspace:
+        meant = m.old or m.folder.startswith("outputs/")
+        if meant and not m.picture:
+            assert arrived[m] == (0 < m.size <= MAX_BYTES), f"{m.path} was meant for the person"
+        if meant and m.picture and not _documents_of(m, workspace):
+            assert arrived[m] == 1, "a picture of no listed document is an ordinary picture"
+    left = await _listed(chat, made)
+    for m in left:
+        assert m.size > MAX_BYTES or (m.picture and _documents_of(m, left)), "only these wait"
+
+
+async def test_a_picture_follows_its_document_and_other_files_keep_their_places() -> None:
+    names = ["a.csv", "Q3 report.pdf.preview.png", "b.png", "Q3 report.pdf", "x.preview.png"]
+    posted: list[tuple[str, bool]] = []
+
+    async def post(file: DeliverableFile) -> None:
+        posted.append((file.filename, file.previewed))
+
+    outputs = SessionOutputs(dict.fromkeys(names, b"x"))
+    await sweep_outputs(outputs, post=post, previews=pictured_documents)
+    assert posted == [
+        ("a.csv", False),
+        ("b.png", False),
+        ("Q3 report.pdf", True),
+        ("Q3 report.pdf.preview.png", False),
+        ("x.preview.png", False),
+    ]
+
+
+async def test_a_picture_waits_when_its_document_failed_to_arrive() -> None:
+    outputs = SessionOutputs({"deck.pdf": b"x", "deck.pdf.preview.png": b"p"})
+    posted: list[str] = []
+
+    async def post(file: DeliverableFile) -> None:
+        if not posted and not is_preview_output(file.filename):
+            posted.append("failed")
+            raise RuntimeError("upload failed")
+        posted.append(file.filename)
+
+    for _ in range(2):
+        await sweep_outputs(outputs, post=post, previews=pictured_documents)
+    assert posted == ["failed", "deck.pdf", "deck.pdf.preview.png"]

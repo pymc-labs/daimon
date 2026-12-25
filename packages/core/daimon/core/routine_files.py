@@ -58,6 +58,9 @@ OUTBOX_FILES = "generated_files"
 #: A workflow step's files could not be listed: the run's warning.
 STEP_FILES_FAILED = "I couldn't check whether this step made files."
 ROUTINE_FILES_FAILED = "I couldn't check whether this run made files."
+MORE_FILES = (
+    "More generated files remain with the agent: this delivery can attach at most 10 files."
+)
 STEP_FILES_UNREADABLE = "This step's files could not be read, so it went without them."
 ROUTINE_FILES_UNREADABLE = "Generated files could not be attached."
 #: Among a step's `earlier` keys: what its lane held before the step is not known in full.
@@ -135,6 +138,7 @@ async def collect_routine_files(
         return plain_payload("\n\n".join(filter(None, [text, ROUTINE_FILES_FAILED]))) or ""
     files: list[RoutineFile] = []
     notices: list[str] = []
+    more = False
     for meta in listed.values():
         if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes == 0:
             continue
@@ -148,11 +152,7 @@ async def collect_routine_files(
                 )
             )
         elif len(files) == MAX_FILES:
-            notices.append(
-                "More generated files remain with the agent: "
-                "this delivery can attach at most 10 files."
-            )
-            break
+            more = True
         else:
             files.append(
                 RoutineFile(
@@ -162,7 +162,7 @@ async def collect_routine_files(
                     size_bytes=meta.size_bytes,
                 )
             )
-    return _envelope(text, files, notices)
+    return _envelope(text, files, [*notices, MORE_FILES] if more else notices)
 
 
 def _envelope(text: str, files: Sequence[RoutineFile], notices: Sequence[str]) -> str:
@@ -272,14 +272,8 @@ async def stage_files(
                 )
                 continue
             if len(files) == MAX_FILES:
-                if step:  # counted for the run's warning, never read
-                    more += 1
-                    continue
-                notices.append(
-                    "More generated files remain with the agent: "
-                    "this delivery can attach at most 10 files."
-                )
-                break
+                more += 1  # counted for the notice, never read
+                continue
             content = await outputs.read_output(meta.id)
             if not content:
                 continue
@@ -312,7 +306,7 @@ async def stage_files(
         )
         notices.append(STEP_FILES_UNREADABLE if step else ROUTINE_FILES_UNREADABLE)
     if more:
-        notices.append(files_cut_note(len(files) + more, len(files)))
+        notices.append(files_cut_note(len(files) + more, len(files)) if step else MORE_FILES)
     return files, notices
 
 
