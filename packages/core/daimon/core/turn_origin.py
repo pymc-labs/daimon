@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.platform_words import Place, turn_words, works_in_sentence
@@ -592,6 +592,36 @@ def render_turn_origin(
             "pending retry text, hand-off summary and carried context were left behind."
         )
     return rendered + "\n</turn_controls>"
+
+
+def with_session_loss(message: str, state: SessionState, lost: list[str]) -> str:
+    """Add a late hand-off loss to the controls already rendered for this turn."""
+    controls_start = "<turn_controls>\n"
+    guidance = (
+        "If session_state.lost includes hand-off summary, say the earlier details were "
+        "left out and ask the person for what you need to continue."
+    )
+    current: dict[str, object] = {}
+    tail = message
+    if message.startswith(controls_start):
+        encoded, separator, rest = message[len(controls_start) :].partition("\n")
+        if separator:
+            try:
+                parsed = json.loads(encoded)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                current = cast("dict[str, object]", parsed)
+                tail = rest
+    current["session_state"] = {
+        "state": state.state,
+        "applied": list(state.applied),
+        "lost": list(dict.fromkeys((*state.lost, *lost))),
+    }
+    if current and tail != message:
+        tail = tail.replace("\n</turn_controls>", f"\n{guidance}\n</turn_controls>", 1)
+        return controls_start + json.dumps(current) + "\n" + tail
+    return controls_start + json.dumps(current) + f"\n{guidance}\n</turn_controls>\n" + message
 
 
 REDACTED_ORIGIN_ID = "[redacted]"

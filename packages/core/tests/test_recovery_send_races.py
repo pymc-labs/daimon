@@ -330,6 +330,74 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     )
 
 
+@pytest.mark.parametrize("recorded", ["north", None])
+async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
+    db_session, db_committing_engine, recorded
+) -> None:
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.thread_agent_bindings import (
+        set_handoff_summary,
+        upsert_responder_binding,
+    )
+    from daimon.core.turn_origin import render_turn_origin, turn_origin
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-omitted-summary", vault=True, dead=False
+    )
+    async with factory.begin() as db:
+        await upsert_responder_binding(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-omitted-summary",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            responder_name="daimon",
+            created_by_account_id=None,
+            now=datetime.now(UTC),
+        )
+        await set_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-omitted-summary",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            account_id=prepared.admission.account_id,
+            from_name="previous agent",
+            summary="Private details from north Space.",
+            space_binding=recorded,
+        )
+    prepared = replace(prepared, space_binding="south")
+    async with turn_origin(
+        factory,
+        tenant_id=tenant.id,
+        account_id=prepared.admission.account_id,
+        platform="discord",
+        parent_channel_id="vault",
+        thread_id="thread-omitted-summary",
+        responder_ma_agent_id=prepared.admission.agent.id,
+        responder_name=prepared.admission.agent.name,
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ) as origin:
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id="thread-omitted-summary",
+            user_message=render_turn_origin(origin, effective_is_admin=False) + "\nhello",
+            request_text="hello",
+        )
+    assert outcome.state.error is None
+    (sent,) = _texts(batches, "sess_old")
+    assert "Private details from north Space" not in sent
+    assert '"lost": ["hand-off summary"]' in sent
+    assert f'"origin_context_id": "{origin.id}"' in sent
+    assert "ask the person for what you need to continue" in sent
+
+
 async def test_replacement_keeps_visible_room_history_without_old_session_context(
     db_session, db_committing_engine
 ) -> None:

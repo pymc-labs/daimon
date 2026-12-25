@@ -74,6 +74,7 @@ async def test_a_handoff_summary_stays_with_its_recorded_space(
     from daimon.core.turn.run import _with_handoff_summary  # pyright: ignore[reportPrivateUsage]
 
     tenant = await _handed(db_session_factory, space_binding=recorded)
+    omitted: list[str] = []
     message, taken = await _with_handoff_summary(
         SimpleNamespace(sessionmaker=db_session_factory),  # pyright: ignore[reportArgumentType]
         _prepared(COPY, space_binding=current),  # pyright: ignore[reportArgumentType]
@@ -81,10 +82,13 @@ async def test_a_handoff_summary_stays_with_its_recorded_space(
         platform="discord",
         thread_id="T_THREAD",
         user_message="hello",
+        omitted=omitted,
     )
     if current == "south" or (recorded is None and current is not None):
         assert message == "hello" and taken is None
+        assert omitted == ["hand-off summary"]
     else:
+        assert omitted == []
         assert "Plan agreed." in message and taken == ("daimon", INJECTION, recorded)
         if recorded == "north" and current is None:
             from daimon.core.turn.run import (

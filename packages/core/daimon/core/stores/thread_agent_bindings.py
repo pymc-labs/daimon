@@ -558,6 +558,7 @@ async def take_handoff_summary(
     responder_ma_agent_id: str,
     account_id: uuid.UUID,
     space_binding: str | None = None,
+    omitted: list[str] | None = None,
 ) -> tuple[str, str, str | None] | None:
     """(from, summary, recorded Space) waiting here, cleared as read.
 
@@ -592,10 +593,14 @@ async def take_handoff_summary(
     await session.flush()
     recorded_space = record.get("space_binding")
     if not isinstance(recorded_space, str) and space_binding is not None:
+        if omitted is not None:
+            omitted.append("hand-off summary")
         return None  # an unknown source cannot be delivered into a known room Space
     if space_binding_changed(
         recorded_space if isinstance(recorded_space, str) else None, space_binding
     ):
+        if omitted is not None:
+            omitted.append("hand-off summary")
         return None
     origin, summary = record.get("from"), record.get("summary")
     if not isinstance(origin, str) or not isinstance(summary, str) or not summary:

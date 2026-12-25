@@ -1293,6 +1293,7 @@ async def _with_handoff_summary(
     platform: str,
     thread_id: str,
     user_message: str,
+    omitted: list[str] | None = None,
 ) -> tuple[str, tuple[str, str, str | None] | None]:
     """The person's message, after the summary a cross-provider hand-off left here.
 
@@ -1317,6 +1318,7 @@ async def _with_handoff_summary(
             responder_ma_agent_id=prepared.admission.agent.id,
             account_id=prepared.admission.account_id,
             space_binding=getattr(prepared, "space_binding", None),
+            omitted=omitted,
         )
     if taken is None:
         return user_message, None
@@ -1639,6 +1641,7 @@ async def run_prepared_turn(
     # goes back only if this turn never sent it (`_restore_handoff_summary`).
     sent: list[bool] = []
     taken_notices: list[str] = []
+    omitted_summary: list[str] = []
     if origin in _CHAT_RENDERED_ORIGINS:
         user_message, seeded = await _with_handoff_summary(
             deps,
@@ -1647,7 +1650,14 @@ async def run_prepared_turn(
             platform=platform,
             thread_id=thread_id,
             user_message=user_message,
+            omitted=omitted_summary,
         )
+        if omitted_summary:
+            from daimon.core.turn_origin import with_session_loss
+
+            state = prepared.continuity.session_state()
+            user_message = with_session_loss(user_message, state, omitted_summary)
+            clean_user_message = with_session_loss(clean_user_message, state, omitted_summary)
         user_message, reseed_user_message, taken_notices = await _with_agent_notices(
             deps,
             prepared,

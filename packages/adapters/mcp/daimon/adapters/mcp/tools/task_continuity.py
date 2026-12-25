@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal, cast
@@ -191,6 +191,7 @@ async def _hand_off_task_impl(
     keep_provider: bool = False,
     switch: Literal["check", "commit"] | None = None,
     summary: str | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> TaskHandoffResult:
     """Bind this thread's responder to another agent, and queue its first turn when the
     person's own new message asked for the hand-off.
@@ -266,6 +267,7 @@ async def _hand_off_task_impl(
         )
 
     summary_space: str | None = None
+    source_found = False
     async with runtime.session_factory() as session:
         live_session = await get_live_thread_session(
             session,
@@ -281,13 +283,13 @@ async def _hand_off_task_impl(
                     tenant_id=auth.tenant_id,
                     platform=platform,
                     thread_id=origin.thread_id,
-                    account_id=auth.account_id,
                     grant=origin.chat_session_id,
                 )
                 if origin.chat_session_id is not None
                 else None
             )
             if source is not None:
+                source_found = True
                 summary_space = (
                     source.effective_config.space_binding
                     if source.effective_config is not None
@@ -295,31 +297,33 @@ async def _hand_off_task_impl(
                 )
             else:
                 from daimon.core.stores import mux_state
-                from daimon.core.thread_release import caller_slot
 
-                slot = caller_slot(
-                    tenant_id=auth.tenant_id,
-                    platform=platform,
-                    channel_id=origin.parent_channel_id,
-                    thread_id=origin.thread_id,
-                    account_id=auth.account_id,
-                )
-                binding = await mux_state.get_binding(session, slot)
+                binding = await mux_state.source_binding_for_origin(session, origin=origin)
                 if binding is not None:
-                    grant = binding.native_refs.get("daimon_chat_session_id")
-                    source_matches = origin.chat_session_id == str(origin.id) or (
-                        binding.provider == "openai" and grant == origin.chat_session_id
-                    )
-                    if origin.lease_holder is not None and origin.lease_fence is not None:
-                        active = await mux_state.current_lease(session, slot, lock=False)
-                        source_matches = (
-                            source_matches
-                            and not isinstance(active, str)
-                            and (active[0].holder, active[0].fence)
-                            == (origin.lease_holder, origin.lease_fence)
-                        )
-                    if source_matches:
-                        summary_space = binding.native_refs.get("space_binding")
+                    source_found = True
+                    summary_space = binding.native_refs.get("space_binding")
+        if source_found and summary_space is None and platform == "discord":
+            from daimon.core.access_policy import place_thread_id
+            from daimon.core.call_place import CallPlace
+            from daimon.core.room_space import room_space_binding
+
+            summary_space = await room_space_binding(
+                runtime.session_factory,
+                CallPlace(
+                    auth.tenant_id,
+                    "turn",
+                    "discord",
+                    "channel",
+                    auth.account_id,
+                    auth.platform_user_id,
+                    origin.parent_channel_id,
+                    place_thread_id(origin.thread_id),
+                    public_thread=origin.public_thread,
+                    held=auth.hold.channel_id if auth.hold is not None else None,
+                    attended=origin.attended,
+                ),
+                clock=clock,
+            )
 
     # We cannot know whether the checkout is dirty without spending a turn in
     # the session, so the rule is: ask only for a meaningful choice involving loss — when a

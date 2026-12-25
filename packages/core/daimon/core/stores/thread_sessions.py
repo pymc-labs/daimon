@@ -14,10 +14,12 @@ existing thread cold-creates a fresh per-caller session on the next turn.
 No unique constraint on thread identity — recreate intentionally inserts a
 second row while marking the old row 'dead'.
 
-Two read helpers exist for deliberately different purposes:
+The read helpers have deliberately different purposes:
 `get_live_thread_session` is the turn pipeline's caller-scoped lookup (see the
 security invariant above); `get_latest_thread_session` drops the account_id
 predicate and exists only to give message feedback an attribution hint.
+`get_thread_session_for_chat_grant` also crosses account ownership, but only to
+label a hand-off summary with the Space of the session that actually ran.
 """
 
 from __future__ import annotations
@@ -312,17 +314,19 @@ async def get_thread_session_for_chat_grant(
     session: AsyncSession,
     *,
     tenant_id: _uuid.UUID,
-    account_id: _uuid.UUID,
     platform: str,
     thread_id: str,
     grant: str,
 ) -> ThreadSessionRow | None:
-    """The Claude row whose recorded credential grant ran this origin, including retired rows."""
+    """The Claude row whose grant ran this origin, including shared and retired rows.
+
+    Used only to label a hand-off summary with the source Space. A grant is scoped to
+    this tenant, platform and thread; it grants no read of the row's conversation.
+    """
     row = await session.scalar(
         select(ThreadSession)
         .where(
             ThreadSession.tenant_id == tenant_id,
-            ThreadSession.account_id == account_id,
             ThreadSession.platform == platform,
             ThreadSession.thread_id == thread_id,
             ThreadSession.effective_config["chat_session_id"].astext == grant,

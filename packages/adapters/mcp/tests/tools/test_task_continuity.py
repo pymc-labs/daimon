@@ -52,6 +52,10 @@ from mux.testing.drivers.anthropic.ma_models import ma_model_config
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from packages.core.tests.test_signed_evidence import ASKER, GENERAL, THREAD, _at
+from packages.core.tests.test_signed_evidence import certified_room as certified_room
+from packages.core.tests.test_signed_evidence import sessions as sessions
+
 from ..harness import auth_identity, discord_turn_origin
 
 _DESTINATION_ID = "agt_research"
@@ -1571,30 +1575,45 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
     assert taken == (("daimon", _SUMMARY, "north") if next_space == "north" else None)
 
 
-@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize(
+    ("provider", "shared", "proof"),
+    [
+        ("openai", False, "lease"),
+        ("openai", False, "binding"),
+        ("gemini", False, "lease"),
+        ("openai", True, "lease"),
+        ("openai", True, "binding"),
+    ],
+)
 @pytest.mark.parametrize("current_space", ["north", "south"])
-@pytest.mark.parametrize("proof", ["lease", "binding"])
 async def test_hosted_handoff_summary_uses_the_source_sessions_space(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     provider: str,
+    shared: bool,
     current_space: str,
     proof: str,
 ) -> None:
     from daimon.core._models import TurnOrigin
-    from daimon.core.stores import mux_state
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.shared_threads import shared_slot
+    from daimon.core.stores import agent_backends, mux_state
     from daimon.core.thread_release import caller_slot
     from mux.contracts.resources import ProviderBinding
     from sqlalchemy import update
 
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    slot = caller_slot(
-        tenant_id=tenant.id,
-        platform="discord",
-        channel_id="C_PARENT",
-        thread_id="T_THREAD",
-        account_id=caller.id,
+    slot = (
+        shared_slot(tenant.id, "discord", "C_PARENT", "T_THREAD")
+        if shared
+        else caller_slot(
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id="C_PARENT",
+            thread_id="T_THREAD",
+            account_id=caller.id,
+        )
     )
     await mux_state.put_binding(
         db_session,
@@ -1610,10 +1629,22 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
             },
             generation=1,
             config_revision=0,
-            legacy_account_id=slot.account_id,
+            legacy_account_id=None if shared else slot.account_id,
         ),
         expected_generation=0,
     )
+    if shared:
+        await agent_backends.put_revision(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_DESTINATION_ID),
+            local=1,
+            backend="openai",
+            digest="d" * 64,
+            previous_local=None,
+            agent_name="research-bot",
+            preview_digest="p" * 64,
+        )
     lease = (
         await mux_state.acquire_lease(
             db_session,
@@ -1666,15 +1697,27 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
         ) == (("daimon", _SUMMARY, "north") if current_space == "north" else None)
 
 
+@pytest.mark.parametrize("shared", [False, True])
 async def test_claude_handoff_summary_uses_the_session_grant(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    shared: bool,
 ) -> None:
+    from daimon.core.shared_threads import shared_owner, shared_slot
     from daimon.core.stores.thread_sessions import record_snapshot
     from daimon.testing.factories import make_thread_session
 
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
+    owner = (
+        await make_account(
+            db_session,
+            tenant=tenant,
+            id=shared_owner(shared_slot(tenant.id, "discord", "C_PARENT", "T_THREAD")),
+        )
+        if shared
+        else caller
+    )
     await db_session.commit()
     runtime = _runtime(committing_sessionmaker, _client([_destination(tenant.id)]))
     async with discord_turn_origin(
@@ -1684,7 +1727,7 @@ async def test_claude_handoff_summary_uses_the_session_grant(
             row = await make_thread_session(
                 db,
                 tenant=tenant,
-                account=caller,
+                account=owner,
                 thread_id="T_THREAD",
                 channel_id="C_PARENT",
                 ma_session_id="claude-native-session",
@@ -1721,6 +1764,74 @@ async def test_claude_handoff_summary_uses_the_session_grant(
             platform="discord",
             parent_channel_id="C_PARENT",
             thread_id="T_THREAD",
+            responder_ma_agent_id=_DESTINATION_ID,
+            account_id=caller.id,
+            space_binding="north",
+        ) == ("daimon", _SUMMARY, "north")
+
+
+async def test_legacy_claude_handoff_adopts_the_known_room_space(certified_room) -> None:
+    from daimon.core.stores.accounts import get_account
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.stores.thread_sessions import record_snapshot
+    from daimon.testing.factories import make_thread_session
+
+    room = certified_room
+    async with room.sessions() as db:
+        tenant = await get_tenant(db, room.tenant_id)
+        caller = await get_account(db, room.caller.person)
+    assert tenant is not None and caller is not None
+    async with room.sessions.begin() as db:
+        row = await make_thread_session(
+            db,
+            tenant=tenant,
+            account=caller,
+            thread_id=THREAD,
+            channel_id=GENERAL,
+            ma_session_id="legacy-native-session",
+            ma_agent_id=_RESPONDER_ID,
+        )
+        await record_snapshot(
+            db,
+            id=row.id,
+            snapshot=_snapshot(repo_url=None).model_copy(
+                update={"chat_session_id": "legacy-grant", "space_binding": None}
+            ),
+            identity_fingerprint="identity",
+            mutable_fingerprint="mutable",
+        )
+        await _unsealed(db, "legacy-native-session")
+    runtime = _runtime(room.sessions, _client([_destination(tenant.id)]))
+    async with discord_turn_origin(
+        room.sessions,
+        tenant,
+        caller,
+        parent_channel_id=GENERAL,
+        thread_id=THREAD,
+        chat_session_id="legacy-grant",
+        public_thread=True,
+    ) as origin:
+        await _hand_off_task_impl(
+            runtime,
+            auth_identity(
+                caller.id,
+                tenant.id,
+                platform="discord",
+                platform_user_id=ASKER,
+                chat_session_id="legacy-grant",
+            ),
+            origin_context_id=str(origin.id),
+            agent_id=_DESTINATION_ID,
+            summary=_SUMMARY,
+            clock=lambda: _at(3),
+        )
+    async with room.sessions.begin() as db:
+        assert await take_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id=GENERAL,
+            thread_id=THREAD,
             responder_ma_agent_id=_DESTINATION_ID,
             account_id=caller.id,
             space_binding="north",
