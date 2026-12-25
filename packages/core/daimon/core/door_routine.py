@@ -151,6 +151,16 @@ class PrivateReadDecision:
     signing_at: datetime | None = None
 
 
+def _room_routine_release_by(
+    *, sampled_at: float, checked_at: datetime, expires_at: datetime, by: float, current: float
+) -> float:
+    """Keep the authority's original expiry while awaited release checks run."""
+    release_by = min(by, sampled_at + (expires_at - checked_at).total_seconds())
+    if current >= release_by:
+        raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+    return release_by
+
+
 async def gather_routine_evidence(
     session: AsyncSession,
     *,
@@ -845,6 +855,7 @@ async def _decide_room_routine_read(
                     expires_at=credential.expires_at,
                 ):
                     raise ReadRefused("access")
+                sampled_at = loop.time()
                 now = await database_clock(release_db)
                 current_proof, expires_at, _current = await room_proof(release_db, now, fresh_live)
                 if proof != current_proof:
@@ -868,13 +879,13 @@ async def _decide_room_routine_read(
                     release_db, tenant_id, deadline=release_by
                 ):
                     raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
-                release_by = min(
-                    release_by,
-                    current_scope.deadline,
-                    loop.time() + (min(expires_at, credential.expires_at) - now).total_seconds(),
+                release_by = _room_routine_release_by(
+                    sampled_at=sampled_at,
+                    checked_at=now,
+                    expires_at=min(expires_at, credential.expires_at),
+                    by=min(release_by, current_scope.deadline),
+                    current=loop.time(),
                 )
-                if loop.time() >= release_by:
-                    raise ReadRefused("expired", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
                 return release_by
 
         return PrivateReadDecision(

@@ -102,7 +102,13 @@ async def test_recovery_adopt_already_sealed_replacement_is_allowed(
 
 
 async def _dead_session_turn(
-    db_session, db_committing_engine, *, thread_id: str, vault: bool, replay: bool = False
+    db_session,
+    db_committing_engine,
+    *,
+    thread_id: str,
+    vault: bool,
+    replay: bool = False,
+    dead: bool = True,
 ):
     """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -120,7 +126,7 @@ async def _dead_session_turn(
     bodies, batches = [], []
     router = _router(
         session_bodies=bodies,
-        dead_session_ids={"sess_old"},
+        dead_session_ids={"sess_old"} if dead else set(),
         sent_batches=batches,
         events_by_session={"sess_old": _archived_session_log()} if replay else None,
     )
@@ -223,10 +229,12 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
 async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     db_session, db_committing_engine
 ) -> None:
+    from daimon.core.stores.domain import Role
     from daimon.core.stores.thread_agent_bindings import (
         set_handoff_summary,
         upsert_responder_binding,
     )
+    from daimon.core.turn_origin import turn_origin
 
     tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
         db_session, db_committing_engine, thread_id="thread-clean-recovery", vault=True
@@ -268,23 +276,114 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     async def current_space() -> str:
         return "south"
 
-    outcome = await run_prepared(
-        deps,
-        prepared,
+    async with turn_origin(
+        factory,
         tenant_id=tenant.id,
+        account_id=prepared.admission.account_id,
+        platform="discord",
+        parent_channel_id="vault",
         thread_id="thread-clean-recovery",
-        user_message="Earlier conversation context. Please continue my request",
-        request_text="Please continue my request",
-        recovery_space_check=current_space,
-    )
+        responder_ma_agent_id=prepared.admission.agent.id,
+        responder_name=prepared.admission.agent.name,
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ) as origin:
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id="thread-clean-recovery",
+            user_message="Earlier conversation context. Please continue my request",
+            request_text="Please continue my request",
+            recovery_space_check=current_space,
+        )
     assert outcome.recovered and outcome.state.error is None
     assert outcome.continuity.crossed_space
-    assert outcome.continuity.session_state().lost == ("earlier conversation", "working files")
+    assert outcome.continuity.session_state().lost == (
+        "old session conversation",
+        "tool results",
+        "files",
+        "pending retry text",
+        "hand-off summary",
+        "carried context",
+    )
     (sent,) = _texts(batches, "sess_1")
     assert "Please continue my request" in sent
     assert "Private details from north Space" not in sent
     assert "Earlier conversation context" not in sent
     assert "full history reseed" not in sent
+    assert f'"origin_context_id": "{origin.id}"' in sent
+    assert '"old session conversation"' in sent and '"files"' in sent
+    assert "Earlier messages posted in this room that its readers can open now" in sent
+
+
+async def test_replacement_keeps_visible_room_history_without_old_session_context(
+    db_session, db_committing_engine
+) -> None:
+    from daimon.core.stores.thread_agent_bindings import (
+        set_handoff_summary,
+        upsert_responder_binding,
+    )
+    from daimon.core.turn.prepare import ContinuityOutcome
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id="thread-visible-history",
+        vault=True,
+        dead=False,
+    )
+    async with factory.begin() as db:
+        await upsert_responder_binding(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-visible-history",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            responder_name="daimon",
+            created_by_account_id=None,
+            now=datetime.now(UTC),
+        )
+        await set_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-visible-history",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            account_id=prepared.admission.account_id,
+            from_name="previous agent",
+            summary="Old private summary",
+            space_binding="north",
+        )
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="old-predecessor",
+            account_id=None,
+            user_prefix="Old private tool result",
+            system_blocks=(),
+        )
+    prepared = replace(
+        prepared,
+        space_binding="south",
+        continuity=ContinuityOutcome(
+            state="replaced", crossed_space=True, predecessor_session_id="old-predecessor"
+        ),
+    )
+    await run_prepared(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        thread_id="thread-visible-history",
+        user_message="<thread><message>Visible earlier note</message></thread>\nContinue",
+    )
+    (sent,) = _texts(batches, "sess_old")
+    assert "Visible earlier note" in sent
+    assert "Old private summary" not in sent
+    assert "Old private tool result" not in sent
 
 
 async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(

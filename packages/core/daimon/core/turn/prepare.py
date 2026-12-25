@@ -215,7 +215,14 @@ class ContinuityOutcome:
         missing" instruction accurate.
         """
         lost = (
-            ("earlier conversation", "working files")
+            (
+                "old session conversation",
+                "tool results",
+                "files",
+                "pending retry text",
+                "hand-off summary",
+                "carried context",
+            )
             if self.crossed_space
             else _LOST_BY_TRANSFER.get(self.transfer_kind, ())
         )

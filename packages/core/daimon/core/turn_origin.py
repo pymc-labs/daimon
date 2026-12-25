@@ -575,14 +575,21 @@ def render_turn_origin(
         rendered += (
             "\nIf handoff is present, continue requested_work. The person already knows the "
             "work moved: don't announce the hand-over or list what came across. Never claim "
-            "a running process, notebook kernel or shell survived — only files and the "
-            "conversation did. If a file listed in handoff.files is missing, say which. If "
+            "a running process, notebook kernel or shell survived. Use handoff and "
+            "session_state to say which files or conversation came across. If a file listed "
+            "in handoff.files is missing, say which. If "
             "session_state.state is replaced_after_loss, say what is missing before "
             "continuing; do not claim a "
             "complete restore. If it is replaced and session_state.lost is not empty, tell "
             "the person in one line what did not come across. Configuration named in "
             "session_state.applied is live for this turn; anything else applies from the "
             "person's next message."
+        )
+    if session_state is not None and "pending retry text" in session_state.lost:
+        rendered += (
+            " Earlier messages posted in this room that its readers can open now may be "
+            "included in this session. The old session's conversation, tool results, files, "
+            "pending retry text, hand-off summary and carried context were left behind."
         )
     return rendered + "\n</turn_controls>"
 

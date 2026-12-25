@@ -102,7 +102,11 @@ from daimon.core.stores.thread_sessions import (
     mark_dead,
     transfer_active_turn,
 )
-from daimon.core.stores.turn_origins import bind_origin_session, revoke_origin_read_stamp
+from daimon.core.stores.turn_origins import (
+    bind_origin_session,
+    get_live_origin,
+    revoke_origin_read_stamp,
+)
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
 from daimon.core.tool_safety import ToolCall, daimon_endpoint, trusted_servers_for
 from daimon.core.turn import steering
@@ -243,6 +247,7 @@ from daimon.core.turn_origin import (
     current_execution_origin_id,
     current_origin_id,
     execution_origin,
+    render_turn_origin,
 )
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
@@ -3636,6 +3641,32 @@ async def run_prepared_turn_impl(
                     ),
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
+                    controls = ""
+                    if (
+                        recovery.crossed_space
+                        and (origin_id := current_origin_id.get()) is not None
+                    ):
+                        async with deps.sessionmaker() as db:
+                            current_origin = await get_live_origin(
+                                db,
+                                origin_id=origin_id,
+                                tenant_id=tenant_id,
+                                platform=platform,
+                                now=datetime.now(UTC),
+                            )
+                        if (
+                            current_origin is not None
+                            and current_origin.account_id == recovery_admission.account_id
+                            and current_origin.thread_id == thread_id
+                        ):
+                            controls = (
+                                render_turn_origin(
+                                    current_origin,
+                                    effective_is_admin=recovery_admission.is_admin,
+                                    session_state=continuity_cell[0].session_state(),
+                                )
+                                + "\n"
+                            )
                     reseeded_message = _frame_user_message(
                         prefix=(
                             await briefing(recovery_admission, fresh_cancel)
@@ -3646,7 +3677,7 @@ async def run_prepared_turn_impl(
                             + await briefing(recovery_admission, fresh_cancel)
                         ),
                         message=(
-                            reseed
+                            controls + reseed
                             if recovery.crossed_space
                             else with_memory_prefix(reseed, recovery_memory)
                         ),

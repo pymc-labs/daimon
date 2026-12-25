@@ -82,7 +82,7 @@ async def test_a_handoff_summary_stays_with_its_recorded_space(
         thread_id="T_THREAD",
         user_message="hello",
     )
-    if current == "south":
+    if current == "south" or (recorded is None and current is not None):
         assert message == "hello" and taken is None
     else:
         assert "Plan agreed." in message and taken == ("daimon", INJECTION, recorded)

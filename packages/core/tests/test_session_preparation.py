@@ -6363,7 +6363,14 @@ async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
 
 def test_clean_space_change_tells_the_agent_what_was_left_behind() -> None:
     state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
-    assert state.lost == ("earlier conversation", "working files")
+    assert state.lost == (
+        "old session conversation",
+        "tool results",
+        "files",
+        "pending retry text",
+        "hand-off summary",
+        "carried context",
+    )
 
 
 @pytest.mark.parametrize("management", [True, False], ids=["management", "receiver-only"])

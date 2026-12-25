@@ -308,6 +308,31 @@ async def thread_id_for_chat_grant(
     ).scalar_one_or_none()
 
 
+async def get_thread_session_for_chat_grant(
+    session: AsyncSession,
+    *,
+    tenant_id: _uuid.UUID,
+    account_id: _uuid.UUID,
+    platform: str,
+    thread_id: str,
+    grant: str,
+) -> ThreadSessionRow | None:
+    """The Claude row whose recorded credential grant ran this origin, including retired rows."""
+    row = await session.scalar(
+        select(ThreadSession)
+        .where(
+            ThreadSession.tenant_id == tenant_id,
+            ThreadSession.account_id == account_id,
+            ThreadSession.platform == platform,
+            ThreadSession.thread_id == thread_id,
+            ThreadSession.effective_config["chat_session_id"].astext == grant,
+        )
+        .order_by(ThreadSession.created_at.desc(), ThreadSession.id.desc())
+        .limit(1)
+    )
+    return ThreadSessionRow.model_validate(row) if row is not None else None
+
+
 async def thread_had_receiver(
     session: AsyncSession, *, tenant_id: _uuid.UUID, platform: str, thread_id: str
 ) -> bool:

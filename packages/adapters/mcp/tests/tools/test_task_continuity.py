@@ -1520,7 +1520,9 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
     await record_snapshot(
         db_session,
         id=row.id,
-        snapshot=_snapshot(repo_url=None).model_copy(update={"space_binding": "north"}),
+        snapshot=_snapshot(repo_url=None).model_copy(
+            update={"chat_session_id": "sess_old", "space_binding": "north"}
+        ),
         identity_fingerprint="identity",
         mutable_fingerprint="mutable",
     )
@@ -1570,14 +1572,18 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("current_space", ["north", "south"])
 async def test_hosted_handoff_summary_uses_the_source_sessions_space(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     provider: str,
+    current_space: str,
 ) -> None:
+    from daimon.core._models import TurnOrigin
     from daimon.core.stores import mux_state
     from daimon.core.thread_release import caller_slot
     from mux.contracts.resources import ProviderBinding
+    from sqlalchemy import update
 
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
@@ -1602,18 +1608,31 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
         ),
         expected_generation=0,
     )
+    lease = await mux_state.acquire_lease(
+        db_session,
+        slot,
+        holder="hosted-turn",
+        turn_id="hosted-turn",
+        clock=mux_state.fixed_clock(datetime.now(UTC)),
+        ttl=timedelta(minutes=10),
+    )
     await db_session.commit()
     runtime = _runtime(committing_sessionmaker, _client([_destination(tenant.id)]))
-    auth = auth_identity(
-        caller.id,
-        tenant.id,
-        platform="discord",
-        platform_user_id="42",
-        chat_session_id="hosted-source-session",
-    )
-    async with discord_turn_origin(
-        committing_sessionmaker, tenant, caller, chat_session_id="hosted-source-session"
-    ) as origin:
+    async with discord_turn_origin(committing_sessionmaker, tenant, caller) as origin:
+        grant = str(origin.id)
+        async with committing_sessionmaker.begin() as db:
+            await db.execute(
+                update(TurnOrigin)
+                .where(TurnOrigin.id == origin.id)
+                .values(chat_session_id=grant, lease_holder=lease.holder, lease_fence=lease.fence)
+            )
+        auth = auth_identity(
+            caller.id,
+            tenant.id,
+            platform="discord",
+            platform_user_id="42",
+            chat_session_id=grant,
+        )
         await _hand_off_task_impl(
             runtime,
             auth,
@@ -1622,19 +1641,77 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
             summary=_SUMMARY,
         )
     async with committing_sessionmaker.begin() as session:
-        assert (
-            await take_handoff_summary(
-                session,
-                tenant_id=tenant.id,
-                platform="discord",
-                parent_channel_id="C_PARENT",
+        assert await take_handoff_summary(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="C_PARENT",
+            thread_id="T_THREAD",
+            responder_ma_agent_id=_DESTINATION_ID,
+            account_id=caller.id,
+            space_binding=current_space,
+        ) == (("daimon", _SUMMARY, "north") if current_space == "north" else None)
+
+
+async def test_claude_handoff_summary_uses_the_session_grant(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.stores.thread_sessions import record_snapshot
+    from daimon.testing.factories import make_thread_session
+
+    tenant = await make_tenant(db_session)
+    caller = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    runtime = _runtime(committing_sessionmaker, _client([_destination(tenant.id)]))
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, caller, chat_session_id="claude-grant"
+    ) as origin:
+        async with committing_sessionmaker.begin() as db:
+            row = await make_thread_session(
+                db,
+                tenant=tenant,
+                account=caller,
                 thread_id="T_THREAD",
-                responder_ma_agent_id=_DESTINATION_ID,
-                account_id=caller.id,
-                space_binding="south",
+                channel_id="C_PARENT",
+                ma_session_id="claude-native-session",
+                ma_agent_id=_RESPONDER_ID,
             )
-            is None
+            await record_snapshot(
+                db,
+                id=row.id,
+                snapshot=_snapshot(repo_url=None).model_copy(
+                    update={"chat_session_id": "claude-grant", "space_binding": "north"}
+                ),
+                identity_fingerprint="identity",
+                mutable_fingerprint="mutable",
+            )
+            await _unsealed(db, "claude-native-session")
+        auth = auth_identity(
+            caller.id,
+            tenant.id,
+            platform="discord",
+            platform_user_id="42",
+            chat_session_id="claude-grant",
         )
+        await _hand_off_task_impl(
+            runtime,
+            auth,
+            origin_context_id=str(origin.id),
+            agent_id=_DESTINATION_ID,
+            summary=_SUMMARY,
+        )
+    async with committing_sessionmaker.begin() as db:
+        assert await take_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="C_PARENT",
+            thread_id="T_THREAD",
+            responder_ma_agent_id=_DESTINATION_ID,
+            account_id=caller.id,
+            space_binding="north",
+        ) == ("daimon", _SUMMARY, "north")
 
 
 @pytest.mark.parametrize("why", ["sealed_elsewhere", "another_participant"])

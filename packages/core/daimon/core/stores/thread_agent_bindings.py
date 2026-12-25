@@ -591,6 +591,8 @@ async def take_handoff_summary(
     row.handoff_summary = None
     await session.flush()
     recorded_space = record.get("space_binding")
+    if not isinstance(recorded_space, str) and space_binding is not None:
+        return None  # an unknown source cannot be delivered into a known room Space
     if space_binding_changed(
         recorded_space if isinstance(recorded_space, str) else None, space_binding
     ):
