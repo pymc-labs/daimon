@@ -56,8 +56,9 @@ needs the database and the harness token, read from the variable named by
 place. Outside Compose the harness URL must be HTTPS.
 
 On a team with no provider key it also seeds the default agents, so the
-first message is answered. On any other team it leaves every agent as it is and
-names its own `self-hosted`. It ends with one line for each thing left to do.
+first message is answered. On any other team, including one whose records show
+another provider, it leaves every agent as it is and names its own
+`self-hosted`. It ends by listing what is left to do.
 
 | Flag | Meaning |
 | --- | --- |
@@ -66,7 +67,7 @@ names its own `self-hosted`. It ends with one line for each thing left to do.
 | `--tenant-id` | The team's ID. Optional when there is only one; with none, init makes the CLI's local team. |
 | `--default-model` | The `<provider>/<model>` new selections get. Optional when the harness offers one model. |
 | `--side-call-model` | The model for thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
-| `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
+| `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, checked and audited like an admin's change. |
 | `--infrastructure-usd` | Your audited cost per model request, added to each bill. Default 0. |
 | `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
 | `--name` | Default `default`, or `self-hosted` on a team with a provider key. The environment takes the name `defaults/config.yaml` sets. |

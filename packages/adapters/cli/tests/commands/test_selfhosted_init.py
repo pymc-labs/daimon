@@ -23,10 +23,12 @@ from daimon.core.scope import ChannelScopeRef
 from daimon.core.selfhosted_models import TOKEN_PREFIX
 from daimon.core.stores import (
     agent_backends,
+    mux_state,
     scoped_config_write,
     security_audit,
     selfhosted_catalog,
 )
+from daimon.core.stores.seeded_skills import record_seeded_skill
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.tenants import background_tenant_ids, set_funding_mode
 from daimon.core.turn.admission import AdmissionDenied, admit
@@ -36,8 +38,8 @@ from daimon.core.turn.selfhosted_records import names_a_record
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
 from daimon.testing.turn_fakes import deps_for_pinned_mux
-from mux.contracts.ids import ModelRef, PageRequest, Scope
-from mux.contracts.resources import AgentFilter, AgentSpec
+from mux.contracts.ids import ChannelRef, ModelRef, PageRequest, Scope, ThreadRef
+from mux.contracts.resources import AgentFilter, AgentSpec, ProviderBinding
 from mux.drivers.selfhosted.config import HarnessConfig
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from sqlalchemy import text
@@ -722,15 +724,68 @@ def test_init_repairs_a_default_record_an_earlier_run_left_on_a_keyed_team(cli_d
     assert not _answers(cli_db, tenant, "default")
 
 
-def test_init_treats_a_team_that_used_another_provider_as_keyed_without_a_key_here(cli_db, harness):
+def test_init_refuses_to_rename_its_record_to_another_agents_reader_name(cli_db, harness, claude):
     (tenant,) = _seed_tenants(cli_db, 1)
-    _research_on_openai(cli_db, tenant)
-    _pin_to_openai(cli_db, tenant)
+    claude.tenant = tenant
+    claude.names = ["default", "research"]
+    runner = CliRunner()
+    assert runner.invoke(app, _args("--default-model", FLASH)).exit_code == 0
+    _unpin(cli_db)
+    claude.activate()
+    result = runner.invoke(app, _args("--name", "research-reader"))
+    assert result.exit_code == 2
+    assert "The name research-reader is kept" in " ".join(_plain(result.output).split())
+    assert _records(cli_db, tenant) == ["default"], "nothing was renamed"
+
+
+def _defaults_on_claude(sessions, tenant_id) -> None:
+    """What giving a team its default agents on Claude leaves here, before anyone uses one."""
+
+    async def put():
+        async with sessions.begin() as db:
+            await record_seeded_skill(
+                db, tenant_id=tenant_id, name="open-pdf", content_hash="h", anthropic_id="skill_1"
+            )
+
+    asyncio.run(put())
+
+
+def _ran_on_claude(sessions, tenant_id) -> None:
+    async def put():
+        async with sessions.begin() as db:
+            await mux_state.put_binding(
+                db,
+                ProviderBinding(
+                    id="binding",
+                    thread=ThreadRef(
+                        channel=ChannelRef(
+                            tenant_id=str(tenant_id), platform="discord", channel_id="room"
+                        ),
+                        thread_id="thread",
+                    ),
+                    provider="anthropic",
+                    profile="anthropic.managed_agents",
+                    generation=1,
+                    config_revision=0,
+                    native_refs={"session": "session"},
+                ),
+                expected_generation=0,
+            )
+
+    asyncio.run(put())
+
+
+@pytest.mark.parametrize(
+    "signs", [_research_on_openai, _pin_to_openai, _defaults_on_claude, _ran_on_claude]
+)
+def test_init_sees_a_teams_agents_on_another_provider_without_a_key_here(signs, cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    signs(cli_db, tenant)
     result = CliRunner().invoke(app, _args("--default-model", FLASH))
     assert result.exit_code == 0, result.output
     assert "default agents: seeded" not in result.stdout
     assert "to do: The default agents were not seeded" in result.stdout
-    assert sorted(_records(cli_db, tenant)) == ["research", "self-hosted"]
+    assert "self-hosted" in _records(cli_db, tenant)
     assert not _answers(cli_db, tenant, "default")
 
 

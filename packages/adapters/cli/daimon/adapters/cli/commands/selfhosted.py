@@ -22,7 +22,7 @@ from daimon.adapters.cli.commands.agents import agents_backend_change
 from daimon.adapters.cli.logging import configure_admin_logging
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import TenantSelector
-from daimon.core.anthropic_guard import anthropic_configured, anthropic_key_configured
+from daimon.core.anthropic_guard import anthropic_key_configured
 from daimon.core.channel_backend import record_born_backend
 from daimon.core.config import DatabaseSettings, Settings, load_database_role_timeouts
 from daimon.core.db import build_engine
@@ -32,10 +32,11 @@ from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME, BUILTIN_AGENT_NAMES
 from daimon.core.defaults.owned import builtin_record_name
 from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
-from daimon.core.errors import DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME
 from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
+from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.selfhosted_models import (
     TOKEN_PREFIX,
     CatalogRefreshFailed,
@@ -50,7 +51,6 @@ from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
 from daimon.core.stores.selfhosted_resources import (
     SelfHostedAgents,
     SelfHostedEnvironments,
-    list_live_agent_records,
 )
 from daimon.core.stores.tenants import background_tenant_ids, get_tenant
 from mux.contracts.extensions import ExtensionConfig
@@ -264,22 +264,19 @@ def _keyless(settings: Settings) -> bool:
 
 
 async def _taken_names(
-    sessions: async_sessionmaker[AsyncSession], tenant: UUID, rt: CliRuntime | None
+    sessions: async_sessionmaker[AsyncSession], tenant: UUID, rt: CliRuntime
 ) -> set[str]:
-    """Names of the team's agents: its Daimon records, and its Claude agents when this
+    """Names of the team's agents: those Daimon stores, and its Claude agents when this
     process holds a key to list them. A team that has agents also has the built-in names."""
-    async with sessions() as session:
-        records = await list_live_agent_records(session, tenant_id=tenant)
-    names = {record.spec.name for record in records} | set(BUILTIN_AGENT_NAMES)
-    if rt is not None and anthropic_configured(rt.anthropic):
-        try:
-            listed = await list_agents_by_tenant(rt.anthropic, tenant_id=tenant)
-        except APIError:
-            raise typer.BadParameter(
-                "The team's agents could not be listed, so nothing was changed. Try again."
-            ) from None
-        names |= {agent.metadata.get(MA_METADATA_KEY_NAME, agent.name) for agent in listed}
-    return names
+    try:
+        listed = await list_agents_by_tenant(rt.anthropic, tenant_id=tenant, records=sessions)
+    except APIError:
+        raise typer.BadParameter(
+            "The team's agents could not be listed, so nothing was changed. Try again."
+        ) from None
+    return {agent.metadata.get(MA_METADATA_KEY_NAME, agent.name) for agent in listed} | set(
+        BUILTIN_AGENT_NAMES
+    )
 
 
 async def _rename_record(
@@ -287,9 +284,11 @@ async def _rename_record(
     tenant: UUID,
     existing: SelfHostedSetupRow | None,
     name: str,
+    rt: CliRuntime,
 ) -> None:
     """The setup's own record under `name`, in place."""
     assert existing is not None
+    await refuse_reader_name_in_tenant(rt.anthropic, tenant_id=tenant, name=name, records=sessions)
     scope = _SCOPE.model_copy(update={"tenant_id": str(tenant)})
     agents = SelfHostedAgents(sessions)
     agent = await agents.resolve(scope, existing.agent_id)
@@ -307,7 +306,7 @@ async def _record_name(
     tenant: UUID,
     existing: SelfHostedSetupRow | None,
     name: str | None,
-    rt: CliRuntime | None,
+    rt: CliRuntime,
 ) -> tuple[str, str | None]:
     """The name of the record `init` makes on a team that has agents, and the name it
     replaces when an earlier run left a record that took the team's own agent's place.
@@ -574,8 +573,8 @@ def selfhosted_init_command(
                 other_provider = await selfhosted_catalog.uses_other_provider(
                     session, tenant_id=tenant
                 )
-            # A key in this process or the team's own history of another provider means
-            # agents that a record under their name would hide.
+            # A key in this process or the team's own signs of another provider mean agents
+            # that a record under their name would hide.
             keyless = _keyless(settings) and not other_provider
             if tenant == _LOCAL_TEAM:
                 await provision_tenant(sessions, platform="cli", workspace_id="local")
@@ -584,8 +583,8 @@ def selfhosted_init_command(
             if not keyless:
                 async with build_runtime(settings, engine=engine) as rt:
                     record_name, replaces = await _record_name(sessions, tenant, existing, name, rt)
-                if replaces is not None:
-                    await _rename_record(sessions, tenant, existing, record_name)
+                    if replaces is not None:
+                        await _rename_record(sessions, tenant, existing, record_name, rt)
             # The environment turns resolve by name: the deployment default's.
             environment_name = (
                 parse_deployment_default(settings.defaults_root).environment_name or "default"
@@ -671,7 +670,7 @@ def selfhosted_init_command(
                 )
             if _keyless(settings) and not keyless:
                 outcome.todo.append(
-                    "The default agents were not seeded: this team has used another provider "
+                    "The default agents were not seeded: this team has agents on another provider "
                     "but this process has no key. Run daimon defaults apply where the key is set."
                 )
             if keyless or agent_names:
@@ -692,6 +691,8 @@ def selfhosted_init_command(
         outcome = asyncio.run(run())
     except typer.BadParameter:
         raise
+    except AgentNameReserved as reserved:
+        raise typer.BadParameter(str(reserved), param_hint="--name") from None
     except (ProviderError, ValueError):
         raise typer.BadParameter(
             "Initialization refused; check resource names and existing configuration."

@@ -13,6 +13,7 @@ from datetime import datetime
 from daimon.core._models import (
     AgentBackendRevisionRecord,
     ProviderBinding,
+    SeededSkill,
     SelfHostedEnvironmentRecord,
     SelfHostedModel,
     SelfHostedSetup,
@@ -39,7 +40,8 @@ def setup_tenant_ids() -> Select[tuple[uuid.UUID]]:
 
 async def uses_other_provider(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
     """Whether the team ever ran a conversation, or pinned an agent, on a provider other than
-    self-hosted: the database's evidence that it has agents a self-hosted record could hide."""
+    self-hosted, or was given its default agents on Claude (used or not): the database's
+    evidence that it has agents a self-hosted record could hide."""
     bound = exists().where(
         ProviderBinding.tenant_id == tenant_id, ProviderBinding.provider != LOOP.provider
     )
@@ -48,7 +50,9 @@ async def uses_other_provider(session: AsyncSession, *, tenant_id: uuid.UUID) ->
         AgentBackendRevisionRecord.backend.is_not(None),
         AgentBackendRevisionRecord.backend != LOOP.provider,
     )
-    return bool(await session.scalar(select(bound | pinned)))
+    # Written with the default agents, and only through a Claude key.
+    seeded = exists().where(SeededSkill.tenant_id == tenant_id)
+    return bool(await session.scalar(select(bound | pinned | seeded)))
 
 
 async def upsert_setup(session: AsyncSession, setup: SelfHostedSetupRow) -> None:
