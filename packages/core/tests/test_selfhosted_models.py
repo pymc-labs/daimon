@@ -375,6 +375,21 @@ async def test_the_offer_follows_the_allowlist_and_the_provider_list(
     assert default_model(off, "selfhosted") is None, "and no self-hosted default"
 
 
+async def test_the_teams_default_model_leads_the_offer_whatever_its_name(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    setup = await selfhosted_setup(db_session)
+    async with FakeHarness([ASTRA, FLASH, LOCAL]).client() as http:
+        await refresh_catalog(db_session_factory, setup, http=http, environ=ENVIRON, now=NOW)
+    await selfhosted_catalog.upsert_setup(
+        db_session, setup.model_copy(update={"default_model": LOCAL["id"]})
+    )
+
+    offer = await load_model_offer(db_session, setup.tenant_id, settings=None, now=NOW)
+
+    assert pickable_models(offer, "selfhosted") == (LOCAL["id"], FLASH["id"], ASTRA["id"])
+
+
 async def test_a_turn_refuses_a_stale_or_missing_price(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

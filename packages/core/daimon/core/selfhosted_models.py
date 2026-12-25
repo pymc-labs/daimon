@@ -336,7 +336,7 @@ class OfferedModel:
 class SelfhostedOffer:
     setup: SelfHostedSetupRow
     models: tuple[OfferedModel, ...]
-    """In allowlist order, then by name."""
+    """The team's default model first, then in allowlist order, then by name."""
 
     def get(self, model_id: str) -> OfferedModel | None:
         return next((model for model in self.models if model.id == model_id), None)
@@ -440,7 +440,12 @@ async def load_model_offer(
     )
     kept = sorted(
         (row for row in rows if offered(row, patterns, now)),
-        key=lambda row: (_match(patterns, row.model_id), row.name.casefold(), row.model_id),
+        key=lambda row: (
+            row.model_id != setup.default_model,
+            _match(patterns, row.model_id),
+            row.name.casefold(),
+            row.model_id,
+        ),
     )
     return ModelOffer(
         policy=policy,
