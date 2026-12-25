@@ -7,8 +7,8 @@ import importlib.util
 import json
 import sys
 import uuid
-from dataclasses import replace
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
