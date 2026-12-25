@@ -496,7 +496,7 @@ async def test_a_crash_in_the_worker_is_charged_and_said(world: World) -> None:
 
 @pytest.mark.parametrize(
     ("outcome", "words"),
-    [("over_budget", "limit of $5"), ("timed_out", "45 minutes"), ("failed", "model run failed")],
+    [("over_budget", "limit of $5"), ("timed_out", "90 minutes"), ("failed", "model run failed")],
 )
 async def test_a_run_without_a_result_says_why(world: World, outcome: Outcome, words: str) -> None:
     ask_id = await world.ask()

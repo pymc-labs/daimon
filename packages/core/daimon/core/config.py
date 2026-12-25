@@ -1590,7 +1590,7 @@ class GithubReviewsSettings(BaseModel):
         ),
     )
     max_minutes: int = Field(
-        default=45, gt=0, description="Longest one GitHub review or question may run, in minutes."
+        default=90, gt=0, description="Longest one GitHub review or question may run, in minutes."
     )
 
     @field_validator("owners", "excluded_repos", mode="before")

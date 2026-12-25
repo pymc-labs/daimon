@@ -214,6 +214,7 @@ class DirectTransport:
                         headers=headers,
                         follow_redirects=False,
                     )
+                reached = True
                 if (
                     replay
                     and response.status_code in (429, 502, 503, 504)

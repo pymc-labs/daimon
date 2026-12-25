@@ -608,7 +608,7 @@ def _failed(ask: GithubAskRow, error: Exception | None = None) -> str:
     what = "review" if ask.kind == "review" else "answer"
     if isinstance(error, NotStarted):
         return (
-            f"No {what}: every place for one was taken for an hour. Ask again later."
+            f"No {what}: I could not start it for an hour. Ask again later."
             if error.later
             else f"No {what}: the model for it is not set up. Ask a Daimon admin to set it up, "
             "then ask again."
