@@ -1824,32 +1824,30 @@ async def test_legacy_claude_handoff_adopts_the_known_room_space(
     runtime = _runtime(
         async_sessionmaker(one, expire_on_commit=False), _client([_destination(tenant.id)])
     )
-    try:
-        async with discord_turn_origin(
-            room.sessions,
-            tenant,
-            caller,
-            parent_channel_id=GENERAL,
-            thread_id=THREAD,
-            chat_session_id="legacy-grant",
-            public_thread=True,
-        ) as origin:
-            await _hand_off_task_impl(
-                runtime,
-                auth_identity(
-                    caller.id,
-                    tenant.id,
-                    platform="discord",
-                    platform_user_id=ASKER,
-                    chat_session_id="legacy-grant",
-                ),
-                origin_context_id=str(origin.id),
-                agent_id=_DESTINATION_ID,
-                summary=_SUMMARY,
-                clock=lambda: _at(3),
-            )
-    finally:
-        await one.dispose()
+    async with discord_turn_origin(
+        room.sessions,
+        tenant,
+        caller,
+        parent_channel_id=GENERAL,
+        thread_id=THREAD,
+        chat_session_id="legacy-grant",
+        public_thread=True,
+    ) as origin:
+        await _hand_off_task_impl(
+            runtime,
+            auth_identity(
+                caller.id,
+                tenant.id,
+                platform="discord",
+                platform_user_id=ASKER,
+                chat_session_id="legacy-grant",
+            ),
+            origin_context_id=str(origin.id),
+            agent_id=_DESTINATION_ID,
+            summary=_SUMMARY,
+            clock=lambda: _at(3),
+        )
+    await one.dispose()
     async with room.sessions.begin() as db:
         assert await take_handoff_summary(
             db,

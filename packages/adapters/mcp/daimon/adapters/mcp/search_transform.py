@@ -95,6 +95,14 @@ def _run_tools(auth: AuthIdentity) -> frozenset[str]:
     return names | {name for name in ROOM_WINDOW_TOOLS if not hidden_from(auth, name)}
 
 
+class ProxiedApprovalRefused(ToolError):
+    """`call_tool` was asked for a tool that waits for approval (`proxy_refusal`)."""
+
+    def __init__(self, text: str, *, tool: str, arguments: dict[str, Any]) -> None:
+        super().__init__(text)
+        self.tool, self.arguments = tool, arguments
+
+
 class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
     """BM25 search collapse that yields to per-agent narrowing.
 
@@ -146,7 +154,7 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             auth = await ctx.get_state("auth")
             hidden = isinstance(auth, AuthIdentity) and hidden_from(auth, name)
             if not hidden and (refusal := proxy_refusal(name)) is not None:
-                raise ToolError(refusal)
+                raise ProxiedApprovalRefused(refusal, tool=name, arguments=arguments or {})
             if name in synthetic:
                 raise ValueError(
                     f"'{name}' is a synthetic search tool and cannot be called via the "
