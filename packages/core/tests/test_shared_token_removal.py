@@ -18,6 +18,7 @@ from daimon.core.agent_mcp_credentials import (
     METADATA_VERSION_KEY,
     SHARED_TOKEN_COPIES_WAIT,
     SHARED_TOKEN_COPY_MAY_REMAIN,
+    McpVaultIds,
     forget_mirrored_mcp_token,
     remove_agent_mcp_token,
     resolve_agent_mcp_credentials,
@@ -267,8 +268,11 @@ async def test_a_workflow_step_that_continues_a_session_clears_a_leftover_copy(
         "stop_reason": {"type": "end_turn"},
     }
     router.add("GET", "/v1/sessions/ses_1/events/stream", lambda _r, _m: sse_response([done]))
+    router.add("GET", "/v1/sessions/ses_1/events", lambda _r, _m: list_response([done]))
 
-    async def step(session_id: str | None) -> None:
+    vault_ids: McpVaultIds = {}
+
+    async def step(session_id: str | None, *, resume: bool = False) -> None:
         await run_turn(
             anthropic=setting.vaults.client(),
             agent_id="ag_docs",
@@ -284,12 +288,14 @@ async def test_a_workflow_step_that_continues_a_session_clears_a_leftover_copy(
             ),
             tool_safety=OPEN_TOOL_SAFETY,
             session_id=session_id,
+            mcp_vault_ids=vault_ids,
             step=StepTurn(
                 tools=StepTools(),
                 decide=lambda base: base,
                 workflow_run_id=uuid.uuid4(),
                 workflow_step_id=uuid.uuid4(),
                 on_session=AsyncMock(return_value=None),
+                resume=resume,
             ),
         )
 
@@ -298,6 +304,13 @@ async def test_a_workflow_step_that_continues_a_session_clears_a_leftover_copy(
     assert await setting.remove_refused() == SHARED_TOKEN_COPIES_WAIT
     await step("ses_1")
     assert sent == [1, 0], "the copy is gone before the second step's message is sent"
+    assert list(vault_ids.values()) == opened, "the vault is remembered for the next step"
+    setting.vaults.calls = 0
+    await step("ses_1", resume=True)
+    assert setting.vaults.calls == 0, "a turn already under way is only listened to again"
+    agent.mcp_servers.clear()
+    await step("ses_1")
+    assert (len(sent), setting.vaults.calls) == (3, 0), "no server of its own, so no vault work"
 
 
 async def test_a_token_pasted_in_a_chat_form_leaves_a_copy_that_a_turn_can_clear(

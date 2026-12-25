@@ -23,20 +23,21 @@ SIGN_IN_URL = "https://mcp.example.com/mcp"
 class SignInVaults(Vaults):
     """The simulated vaults, holding people's sign-ins.
 
-    While `refusing`, every vault call answers 403, and while `refusing_deletes`, every delete;
-    a call about a vault in `refused` always does."""
+    While `refusing`, every vault call answers `refusal` (a status, or None for a timeout), and
+    while `refusing_deletes`, every delete; a call about a vault in `refused` always does."""
 
     def __init__(self, router: MARouter | None = None) -> None:
         super().__init__()
         self.refusing = self.refusing_deletes = False
         self.refused: set[str] = set()
+        self.refusal: int | None = 403
         self.calls = 0
         self.router = router or MARouter()
         for method, path, handler in self.routes():
             self.router.add(method, path, partial(self._serve, handler))
 
     def client(self) -> AsyncAnthropic:
-        return build_fake_anthropic(self.router.dispatch)
+        return build_fake_anthropic(self.router.dispatch).copy(max_retries=0)
 
     def hold(
         self,
@@ -66,9 +67,15 @@ class SignInVaults(Vaults):
         refusing = self.refusing or (self.refusing_deletes and request.method == "DELETE")
         if not refusing and self.refused.isdisjoint(match.groups()):
             return handler(request, match)
-        # synthetic: any refusal will do, and the SDK does not retry this one
-        error = {"type": "permission_error", "message": "no"}
-        return httpx.Response(403, json={"type": "error", "error": error})
+        if self.refusal is None:
+            raise httpx.ReadTimeout("synthetic", request=request)
+        # synthetic: any refusal will do; the header stops the SDK's own waits and retries
+        error = {"type": "api_error", "message": "no"}
+        return httpx.Response(
+            self.refusal,
+            headers={"x-should-retry": "false"},
+            json={"type": "error", "error": error},
+        )
 
 
 async def record_sign_in(

@@ -33,6 +33,7 @@ from daimon.adapters.discord.credential_modals import (
 )
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import credential_submit
+from daimon.core.agent_mcp_credentials import OWN_SIGN_IN_REFUSAL
 from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
@@ -44,6 +45,7 @@ from daimon.core.env_file import MAX_ENV_FILE_BYTES
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.posted_controls import RECEIVED_FOOTER
 from daimon.core.scope import DeploymentDefault
@@ -838,14 +840,22 @@ async def test_mcp_modal_submit_consumes_token_and_writes_vault_credential(
     interaction.followup.send.assert_not_awaited()
 
 
-async def test_mcp_modal_issued_before_a_name_was_reserved_saves_nothing(
-    db_session_factory: async_sessionmaker[AsyncSession],
+@pytest.mark.parametrize(
+    ("url", "refusal"),
+    [
+        ("https://orchard.example/mcp", DOOR_CONNECTION_REFUSAL),
+        ("https://mcp.example.com/mcp-identity/ledger", OWN_SIGN_IN_REFUSAL),
+    ],
+)
+async def test_mcp_modal_for_a_server_that_takes_no_token_saves_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession], url: str, refusal: str
 ) -> None:
+    """A form can be older than the rule, so the rule is asked again when it is sent."""
     row = await _seed_mcp_request(
         db_session_factory,
         with_origin=True,
-        target="orchard-ledger",
-        mcp_server_url="https://orchard.example/mcp",
+        target="orchard-ledger" if refusal == DOOR_CONNECTION_REFUSAL else "ledger",
+        mcp_server_url=url,
     )
     created: list[dict[str, Any]] = []
     updated: list[dict[str, Any]] = []
@@ -879,7 +889,7 @@ async def test_mcp_modal_issued_before_a_name_was_reserved_saves_nothing(
     modal.token_input._value = _MCP_TOKEN  # pyright: ignore[reportPrivateUsage]
     interaction = _as_card_interaction(_admin_interaction())
     await modal.on_submit(interaction)
-    assert _sent_message(interaction) == "This connection isn’t ready yet. Nothing was changed."
+    assert _sent_message(interaction) == refusal
     assert created == [] and updated == []
     async with db_session_factory() as session:
         stored = await peek_credential_request(session, token=row.token)

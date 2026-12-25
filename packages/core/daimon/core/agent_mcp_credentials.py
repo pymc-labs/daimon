@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import AsyncIterator, Collection, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Mapping, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Final
@@ -50,6 +50,7 @@ from anthropic.types.beta.vaults import BetaManagedAgentsCredential
 from cryptography.fernet import MultiFernet
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.config import McpSettings
 from daimon.core.connector_relay import RELAY_PATH
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
@@ -505,6 +506,60 @@ async def sync_agent_mcp_credentials(
     await mirror(vault_id)
 
 
+def has_external_server(urls: Iterable[str], *, public_url: str) -> bool:
+    """Whether any server is neither Daimon's own nor one it signs people in to: with none,
+    there is nothing to copy into a person's vault, or to clean there."""
+    return any(
+        not same_mcp_endpoint(url, public_url)
+        and not is_under_mcp_endpoint(url, relay_base(public_url))
+        for url in urls
+    )
+
+
+async def sync_session_vault(
+    client: AsyncAnthropic,
+    *,
+    mcp: McpSettings | None,
+    sessionmaker: async_sessionmaker[AsyncSession] | None,
+    fernet: MultiFernet | None,
+    tenant_id: uuid.UUID | None,
+    agent_id: uuid.UUID | None,
+    account_id: uuid.UUID | None,
+    server_urls: Iterable[str],
+    vault_ids: McpVaultIds | None = None,
+    hold: TurnHold | None = None,
+) -> None:
+    """`sync_agent_mcp_credentials` for a session run outside a chat: a workflow step that
+    continues one, or an operator's new one. No call when there is nothing it could do.
+    """
+    if (
+        mcp is None
+        or mcp.public_url is None
+        or mcp.jwt_secret is None
+        or sessionmaker is None
+        or fernet is None
+        or tenant_id is None
+        or agent_id is None
+        or account_id is None
+        or not has_external_server(server_urls, public_url=str(mcp.public_url))
+    ):
+        return
+    await sync_agent_mcp_credentials(
+        client,
+        sessionmaker=sessionmaker,
+        fernet=fernet,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
+        public_url=str(mcp.public_url),
+        now=dt.datetime.now(dt.UTC),
+        exclude_github_copilot=True,
+        vault_ids=vault_ids,
+        hold=hold,
+    )
+
+
 async def sync_shared_mcp_credentials(
     client: AsyncAnthropic,
     *,
@@ -829,16 +884,19 @@ def shared_token_refusal(
 ) -> str | None:
     """Why nobody may save a shared token for this server, or None when they may.
 
-    The web app and the chat request for a token both ask it. It says nothing about what a
+    The web app asks it, and chat asks it when a token form is requested and again when it is
+    sent. It says nothing about what a
     vault holds: `is_shared_token_copy` tells that.
     """
     if server_name in door_names:
         return DOOR_CONNECTION_REFUSAL
     if _daimon_signs_in(url, public_url, server_name=server_name):
-        return "Daimon signs in to this server itself, so it takes no shared token."
+        return OWN_SIGN_IN_REFUSAL
     return None
 
 
+#: What a person reads when they offer a token for a server Daimon signs in to.
+OWN_SIGN_IN_REFUSAL: Final = "Daimon signs in to this server itself, so it takes no shared token."
 #: What a person reads after a removal that left copies which all go by themselves.
 SHARED_TOKEN_COPIES_WAIT: Final = (
     "Daimon stopped using this token. Some copies of it at Anthropic could not be deleted yet. "
