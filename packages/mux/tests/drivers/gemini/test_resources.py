@@ -4,7 +4,8 @@ import hashlib
 import io
 import tarfile
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -25,6 +26,7 @@ from mux.contracts.resources import (
 from mux.drivers.gemini import GeminiManagedAgents
 from mux.drivers.gemini.resources import parse_snapshot
 from mux.drivers.gemini.skill_deployment import GCSBundleDeployment, file_manifest
+from mux.drivers.gemini.storage import ALL, Keys, Records
 from mux.drivers.gemini.transport import Object
 from mux.errors import (
     ContinuityLost,
@@ -613,6 +615,46 @@ async def test_a_session_saves_only_its_newest_listing(resources: Resources) -> 
         assert page.next_cursor is not None
         rest = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(cursor=page.next_cursor))
         assert len(rest.data) == len(files) - 1
+
+
+@pytest.mark.asyncio
+async def test_a_listing_ends_an_older_ones_cursor_but_never_its_first_page() -> None:
+    class Overtaken(MemoryStorage):
+        """Runs `then` once, right after the next listing is saved."""
+
+        then: Callable[[], Awaitable[object]] | None = None
+
+        @asynccontextmanager
+        async def transaction(
+            self, keys: Keys = ALL, *, after_dispatch: bool = False
+        ) -> AsyncIterator[Records]:
+            async with super().transaction(keys, after_dispatch=after_dispatch) as records:
+                yield records
+            then, self.then = self.then, None
+            if then is not None:
+                await then()
+
+    transport, storage = FakeTransport(), Overtaken()
+    ma = GeminiManagedAgents(
+        transport, storage=storage, state_store=MemoryStateStore(), account_scope_id="project"
+    )
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.snapshots["e1"] = snapshot({"a.csv": b"1", "b.csv": b"1"})
+
+    async def list_again() -> None:
+        transport.snapshots["e1"] = snapshot({"a.csv": b"1", "b.csv": b"1", "c.csv": b"1"})
+        await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
+
+    storage.then = list_again
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
+    assert [a.filename for a in page.data] == ["a.csv"] and page.turn_id == "i1"
+    with pytest.raises(ScopeViolation, match="snapshot cursor"):
+        await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(cursor=page.next_cursor))
 
 
 @pytest.mark.asyncio

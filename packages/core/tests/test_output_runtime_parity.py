@@ -20,6 +20,7 @@ from typing import cast
 
 import httpx
 import pytest
+import structlog
 from daimon.core.headless_runner import LaneFiles
 from daimon.core.output_delivery import (
     DeliverableFile,
@@ -321,6 +322,44 @@ async def test_work_files_past_the_limit_never_reach_a_later_reply(seen_late: bo
     assert await _reply(chat.runtime) == (["outputs/report.csv"], [])
 
 
+async def test_files_of_the_outputs_folder_past_the_limit_come_when_the_person_asks_as_told() -> (
+    None
+):
+    """They are in the folder already, and a reply that runs no tool sends nothing."""
+    chat = await gemini_chat()
+    shared = {f"outputs/f{n:02}.csv": b"x" for n in range(12)}
+    await chat.turn(shared)
+    posted, [notice] = await _reply(chat.runtime)
+    assert render_skip_notice(notice) == (
+        "This reply can send at most 10 files. "
+        "The others are saved: ask me to list `outputs/`, and I'll send more with that reply."
+    )
+    await chat.turn(shared)
+    rest, notices = await _reply(chat.runtime)
+    assert sorted(posted + rest) == sorted(shared) and notices == []
+
+
+async def test_one_notice_covers_both_kinds_of_file_past_the_limit() -> None:
+    chat = await gemini_chat()
+    shared = {f"outputs/f{n:02}.csv": b"x" for n in range(12)}
+    await chat.turn(shared)
+    first, _ = await _reply(chat.runtime)
+    work = {f"w{n:02}.csv": b"x" for n in range(12)}
+    await chat.turn({**shared, **work})
+    second, [notice] = await _reply(chat.runtime)
+    assert render_skip_notice(notice) == (
+        "This reply can send at most 10 files. "
+        "Some others are saved: ask me to list `outputs/`, and I'll send more with that reply. "
+        "Ask me to put any other file you need there."
+    )
+    cut = [name for name in work if name not in second]
+    assert len(second) == 10 and len(cut) == 2, "this turn's files go first"
+    await chat.turn({**shared, **work, f"outputs/{cut[0]}": b"x"})
+    third, notices = await _reply(chat.runtime)
+    waited = [name for name in shared if name not in first]
+    assert sorted(third) == sorted([*waited, f"outputs/{cut[0]}"]) and notices == []
+
+
 @pytest.mark.parametrize("swept", [False, True], ids=["no sweep between", "a sweep between"])
 @pytest.mark.parametrize("moved", [False, True], ids=["copied", "moved"])
 async def test_a_file_the_limit_left_out_arrives_once_it_is_put_in_the_outputs_folder(
@@ -594,6 +633,26 @@ async def test_listing_limit_notice_failure_keeps_sending_files() -> None:
     assert posted == [f"outputs/file-{n}.csv" for n in range(4)]
 
 
+async def test_a_withheld_notice_is_no_failure_and_a_later_reply_shows_it() -> None:
+    runtime, transport = await gemini_outputs(page_limit=2, max_pages=1)
+    transport.snapshots["e1"] = snapshot(
+        {f"outputs/{n}.csv": b"x" for n in range(5)}, ("outputs/linked.csv",)
+    )
+    noticed = NoticedFiles()
+
+    async def post(file: DeliverableFile) -> None:
+        pass
+
+    async def withheld(file: SkippedFile) -> None:
+        raise NoticeWithheld
+
+    with structlog.testing.capture_logs() as logs:
+        await sweep_outputs(runtime, post=post, on_skip=withheld, noticed=noticed, sleep=_no_sleep)
+    assert not [entry for entry in logs if entry["log_level"] == "warning"]
+    _, skipped = await _reply(runtime, noticed)
+    assert [file.reason for file in skipped] == ["listing_limit", "link"]
+
+
 async def test_gemini_runtime_keeps_plain_output_and_reports_skipped_link() -> None:
     runtime, transport = await gemini_outputs()
     out = io.BytesIO()
@@ -772,6 +831,14 @@ async def test_openai_delivers_outputs_from_every_page_once() -> None:
         assert pages == [(100, None), (100, "report-99.txt")]
         assert live == {}
         assert await _deliver(runtime) == {}
+        live.update(expected)
+        first, [notice] = await _reply(short)
+        assert render_skip_notice(notice) == (
+            "I could check only the first 100 files. If one is still missing after these, "
+            "ask me to list `outputs/`, and I'll check for more."
+        ), "it lists that folder alone, so putting a file there changes nothing"
+        rest, notices = await _reply(short)
+        assert sorted(first + rest) == sorted(expected) and notices == []
 
 
 async def test_selfhosted_outputs_are_delivered_once_then_deleted() -> None:

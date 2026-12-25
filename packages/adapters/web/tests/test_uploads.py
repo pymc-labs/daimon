@@ -19,13 +19,18 @@ from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.adapters.web.stream import TurnStream
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.output_delivery import DeliverableFile
-from daimon.core.output_runtime import AnthropicOutputRuntime, OutputRuntime
+from daimon.core.output_runtime import (
+    AnthropicOutputRuntime,
+    ArtifactOutputRuntime,
+    OutputRuntime,
+)
 from daimon.core.stores.domain import WebMessageRow
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
-from daimon.testing.gemini_outputs import gemini_chat
+from daimon.testing.gemini_outputs import SCOPE, GeminiChat, gemini_chat, snapshot
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
-from mux.contracts.ids import Scope
+from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
+from mux.contracts.resources import Artifact
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .chat_support import build_turns, funded_workspace, one_session, signed_in, sse_frames
@@ -241,6 +246,50 @@ async def test_files_past_the_limit_stay_when_their_notice_is_not_saved(
     assert len(files) == 10 and lifecycle.notices == ()
     left = [output.filename for output in await chat.runtime.list_outputs()]
     assert left == ["f10.csv", "f11.csv", "f12.csv"]
+
+
+class _ListedTwice:
+    """The session's artifacts, which another reader lists between this one's two pages."""
+
+    def __init__(self, chat: GeminiChat, files: dict[str, bytes]) -> None:
+        self._chat, self._files, self._left = chat, files, 1
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._chat.driver.artifacts, name)
+
+    async def list(
+        self, scope: Scope, session: ResourceRef, *, page: PageRequest, turn_id: str | None = None
+    ) -> Page[Artifact]:
+        if page.cursor is not None and self._left:
+            self._left = 0
+            self._chat.transport.snapshots["e1"] = snapshot(self._files)
+            await self._chat.driver.artifacts.list(scope, session, page=PageRequest())
+        return await self._chat.driver.artifacts.list(scope, session, page=page, turn_id=turn_id)
+
+
+async def test_a_reply_is_shown_when_another_listing_ended_its_own_and_its_files_come_later(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    chat = await gemini_chat()
+    files = {f"outputs/{n}.csv": b"x" for n in range(3)}
+    await chat.turn(files)
+    artifacts: Any = _ListedTwice(chat, {**files, "outputs/3.csv": b"x"})
+    runtime = ArtifactOutputRuntime(artifacts, chat.session, scope=SCOPE, page_limit=2)
+
+    async def script(client: httpx.AsyncClient, sid: str, asked: list[str]) -> Any:
+        for text in ("make three files", "list them"):
+            await client.post(
+                f"/api/chat/sessions/{sid}/messages",
+                json={"id": str(uuid.uuid4()), "content": text},
+            )
+        return (await client.get(f"/api/chat/sessions/{sid}")).json()["messages"]
+
+    saved, _ = await _chat(web_client, db_session_factory, tmp_path, script, outputs=runtime)
+    first, second = (m for m in saved if m["role"] == "assistant")
+    assert first["content"] == "Here it is." and "card" not in first and "files" not in first
+    assert len(second["files"]) == 4
 
 
 async def test_a_turns_files_come_back_on_its_reply_for_its_owner_only(

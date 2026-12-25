@@ -1,6 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query"
 import { render, screen } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { newClient } from "@/test/render"
@@ -34,6 +34,14 @@ describe("AssistantMessage", () => {
     expect(screen.getByText("a.csv").compareDocumentPosition(line)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
     expect(screen.getByLabelText("Copy answer")).toBeInTheDocument()
     expect(screen.getByLabelText("Good answer")).toBeInTheDocument()
+  })
+
+  it("shows two notices with the same words", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {})
+    view(reply({ id: "m1", files, notices: [notice, notice] }))
+    expect(screen.getAllByText(/^This reply can send at most 10 files\./)).toHaveLength(2)
+    expect(errors).not.toHaveBeenCalled()
+    errors.mockRestore()
   })
 
   it("shows a reply saved without the list as before", () => {

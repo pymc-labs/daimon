@@ -914,7 +914,7 @@ async def test_a_listing_that_stopped_is_said_and_one_that_did_not_is_not(
     db_session_factory: async_sessionmaker[AsyncSession], kind: str
 ) -> None:
     inbound, files = _place(kind)
-    for made, expected in ((5, [listing_limit_notice(4)]), (4, [])):
+    for made, expected in ((5, [listing_limit_notice(4, lists_workspace=True)]), (4, [])):
         harness = _harness(db_session_factory, channel_files=files)
         chat = await gemini_chat(page_limit=2, max_pages=2)
         await chat.turn({f"outputs/{n}.csv": b"x" for n in range(made)})

@@ -300,9 +300,9 @@ another project replaces it, Daimon makes each template agent again on its next
 message. Each conversation continues in a fresh session that starts from Daimon's
 transcript.
 
-Gemini sends new files under `outputs/` when the run put any there. Otherwise
-it can send new, visible work files outside dependency, build and cloned
-repository folders. A chat reply sends at most ten files.
+Gemini sends a run's new files under `outputs/`, or else new visible
+work files outside dependency, build and cloned repository folders. A chat reply
+sends at most ten. Other work files never follow: ask for them in `outputs/`.
 
 Add a row to the runtime file, which can hold both providers, only to override
 project, spend holds or storage:

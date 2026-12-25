@@ -239,7 +239,9 @@ async def stage_files(
         )
         listed = work.files
         if isinstance(outputs, ArtifactOutputRuntime) and outputs.listing_limit is not None:
-            notices.append(listing_limit_notice(outputs.listing_limit))
+            notices.append(
+                listing_limit_notice(outputs.listing_limit, lists_workspace=outputs.lists_workspace)
+            )
         if work.skipped:
             notices.append(skipped_entries_notice(work.skipped))
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send

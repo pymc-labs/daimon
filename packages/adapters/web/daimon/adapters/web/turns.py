@@ -106,7 +106,7 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.context import WorkflowContext
 from daimon.core.workflows.service import Env
-from mux.errors import ProviderError
+from mux.errors import MuxError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -771,8 +771,9 @@ class WebTurns:
                 platform="web",
                 sessions=self.sessionmaker,
             )
-        except (anthropic.APIError, ProviderError, OutputPostingUnavailable) as err:
+        except (anthropic.APIError, MuxError, OutputPostingUnavailable) as err:
             # Files missed now stay listed; the session's next tool turn sweeps them.
+            # A MuxError is also a listing that another listing of the session ended.
             log.warning(
                 "web.output.sweep_failed",
                 err_type=type(err).__name__,

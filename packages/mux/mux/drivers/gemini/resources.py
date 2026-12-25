@@ -548,12 +548,12 @@ class GeminiArtifacts(Base):
                 start = int(offset)
             except ValueError:
                 raise ValueError("invalid snapshot cursor") from None
-        async with self._storage.read(session_keys(session.id)) as records:
-            latest = self._record(records, scope, session).root
-            listing = records.artifact_pages.get(snapshot)
-        if listing is None or listing[:3] != (session.id, turn_id, order):
-            raise ScopeViolation(session.id, "snapshot cursor does not belong to this query")
-        ids = list(listing[3])
+            async with self._storage.read(session_keys(session.id)) as records:
+                root = self._record(records, scope, session).root
+                listing = records.artifact_pages.get(snapshot)
+            if listing is None or listing[:3] != (session.id, turn_id, order):
+                raise ScopeViolation(session.id, "snapshot cursor does not belong to this query")
+            ids = list(listing[3])
         if start < 0 or start > len(ids):
             raise ValueError("invalid snapshot cursor offset")
         end = min(start + (page.limit or 100), len(ids))
@@ -564,7 +564,7 @@ class GeminiArtifacts(Base):
                 data=tuple(records.artifacts[id_].artifact for id_ in ids[start:end]),
                 has_more=end < len(ids),
                 next_cursor=f"{snapshot}:{end}" if end < len(ids) else None,
-                turn_id=latest,
+                turn_id=root,
                 skipped_entries=skipped if start == 0 and page.cursor is None else (),
             )
 
