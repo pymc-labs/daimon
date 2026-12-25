@@ -882,7 +882,7 @@ async def test_an_agent_tool_rule_decides_a_relayed_call_as_on_claude(
 
 async def test_a_held_turn_sees_only_allowlisted_connectors(rig: Rig) -> None:
     """A held turn reaches no connector outside the allowlist, and no token is read."""
-    rig.token[0] = None  # would answer Reconnect if the token were read
+    rig.token[0] = None  # nothing else would stop a call without a key
     body = (await rig.send("tools/list", claims=_harness(rig, **{HOLD_CLAIM: "h"}))).json()
     assert body["error"]["message"] == REFUSED_TEXT, f"a held turn is refused: {body}"
     assert rig.upstream.lists == 0, "the connector is never reached"
@@ -1158,6 +1158,7 @@ async def test_a_server_that_asks_for_a_sign_in_without_a_key_says_reconnect(
     "known",
     [
         "signed-in",
+        "signed-in-under-another-spelling",
         "signed-in-on-another-agent",
         "own-sign-in-refused",
         "client-by-hand",
@@ -1172,6 +1173,9 @@ async def test_nothing_goes_out_without_a_key_to_a_server_known_to_need_one(
     rig.token[0] = None
     if known == "signed-in":
         await _sign_in(rig, url=f"{_UP}/")
+    elif known == "signed-in-under-another-spelling":
+        await _sign_in(rig)
+        rig.connectors = {_KEY: Connector(_KEY, "https://Tools.example.com:443/mcp", "auto")}
     elif known == "signed-in-on-another-agent":
         await _sign_in(rig, agent_id=uuid.uuid4())
     elif known == "own-sign-in-refused":
@@ -2183,6 +2187,7 @@ _UNKNOWN_RESULT = "I couldn't confirm whether this finished. Check before asking
             "signed-wrong-id",
             "signed-raises",
             "token-raises",
+            "needs-sign-in-raises",
         )
         for method in ("tools/list", "tools/call")
     ]
@@ -2298,6 +2303,9 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
         rig.upstream.handle = lambda _request: httpx.Response(503)  # type: ignore[method-assign]
     if case == "token-raises":
         monkeypatch.setattr(relay, "_token_for", fail_discovery)
+    if case == "needs-sign-in-raises":
+        rig.token[0] = None
+        monkeypatch.setattr(relay, "_needs_sign_in", fail_discovery)
     if case == "confirmed-exception":
         upstream_handle = rig.upstream.handle
         finish = connector_relay.cards.finish
@@ -2366,6 +2374,8 @@ async def test_hosted_relay_failures_have_normal_mcp_answers(
         assert operation.code == "connector.call_failed"
     if case.endswith("-times-out"):
         assert error["error_type"] == "TimeoutError"
+    if case == "needs-sign-in-raises":
+        assert not rig.upstream.raw_requests, "nothing goes out while Daimon can't tell"
     if case.endswith("-rpc-error") and case != "upstream-rpc-error":
         assert error["status"] == 200 and isinstance(error["rpc_error_code"], int)
     if case == "confirmed-exception":
