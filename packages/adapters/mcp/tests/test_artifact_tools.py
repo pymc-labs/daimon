@@ -644,6 +644,12 @@ _ASKS: dict[str, tuple[str, str, dict[str, object], str | None]] = {
         {"people": ["new@example.com"]},
         "People are added by email",
     ),
+    "owner_emails_no_real_address_on_a_team_page": (
+        "owner",
+        "workspace",
+        {"people": ["new@nowhere"]},
+        "People are added by email",
+    ),
     "owner_emails_a_reader_of_a_new_team_page": (
         "owner",
         "none",

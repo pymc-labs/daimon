@@ -447,7 +447,7 @@ def page_opens_wider(now: Sequence[str], said: Collection[str]) -> bool:
     guest is named only as a guest, who may be a member by now."""
 
     def named(who: str) -> bool:
-        if who in said or who == "public" or who.startswith("guest "):
+        if who in said or who in ("public", "team") or who.startswith("guest "):
             return who in said
         return "team" in said or f"guest {who}" in said
 

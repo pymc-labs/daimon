@@ -36,11 +36,12 @@ from daimon.adapters.mcp.tools.setup_target import (
     refuse_helper,
     require_turn_origin,
 )
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.artifact_pages import access, content, documents, tickets
 from daimon.core.artifact_pages.events import MAX_WATCHES_PER_PAGE
 from daimon.core.artifact_pages.model import ArtifactError, page_url
 from daimon.core.artifact_pages.standing import outsider_accounts, visitor_accounts
-from daimon.core.authz import AgentRef, Place, TenantAccessPolicy
+from daimon.core.authz import AgentRef, Place
 from daimon.core.call_place import CallPlace
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.features.deployment import in_workspace
@@ -674,6 +675,8 @@ async def publish_impl(
                 "data_scale": data_scale,
                 "collection_rules": rules,
             }
+            by_email = any(map(page_ref_is_email, people or ()))
+            store.check_emailed(existing, access_mode, by_email=by_email)
             if people is not None:
                 fields["people"] = tuple(
                     [
@@ -698,7 +701,7 @@ async def publish_impl(
                 title=title,
                 upload=upload is not None,
                 new_link=new_link,
-                by_email=any(map(page_ref_is_email, people or ())),
+                by_email=by_email,
                 now=now,
             )
             if upload is not None:

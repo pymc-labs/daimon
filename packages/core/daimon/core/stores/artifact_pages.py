@@ -44,6 +44,7 @@ from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.stores import watches
 from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
 from daimon.core.stores.domain import (
+    ArtifactAccess,
     ArtifactCollectionRow,
     ArtifactDocumentRow,
     ArtifactRow,
@@ -507,6 +508,16 @@ async def checked_settings(
     return settings
 
 
+def check_emailed(
+    current: ArtifactRow | None, access_mode: ArtifactAccess | None, *, by_email: bool
+) -> None:
+    """Refuse people named by their address on a page that opens to no named people. The page
+    tool asks before it looks an address up, which can invite its owner."""
+    final = access_mode or ("workspace" if current is None else current.access)
+    if by_email and final != "people":
+        raise ArtifactError("invalid", 'People are added by email to a page with access "people".')
+
+
 async def check_publish(
     session: AsyncSession,
     current: ArtifactRow | None,
@@ -526,6 +537,7 @@ async def check_publish(
     """Refuse a page tool's publish for whatever its uploaded file cannot change: the one
     check for the tool itself and for the card that asks first. `current` is None for a new
     page; `upload`: the call brings a file; `by_email`: it adds people by their address."""
+    check_emailed(current, change.access, by_email=by_email)
     check_slug(slug)
     if title is not None:
         title = check_title(title)
@@ -552,8 +564,6 @@ async def check_publish(
         is_admin=is_admin,
         now=now,
     )
-    if by_email and settings.access != "people":
-        raise ArtifactError("invalid", 'People are added by email to a page with access "people".')
     if new_link and current is not None:
         # A new version of a page with no link just leaves it without one.
         _check_new_link(current, role, has_link=upload or settings.access == "public")

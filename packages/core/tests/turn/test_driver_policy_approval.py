@@ -505,6 +505,11 @@ async def test_with_safety_off_a_held_page_is_decided_only_where_publishing_asks
             PAGE_OPENS_WIDER,
         ),
         (("guest 1",), PagePublishDecision(False, "Votes", "", False, readers=("1",)), None),
+        (
+            ("guest team",),
+            PagePublishDecision(False, "Votes", "", False, readers=("team",)),
+            PAGE_OPENS_WIDER,
+        ),
     ],
     ids=[
         "public",
@@ -515,6 +520,7 @@ async def test_with_safety_off_a_held_page_is_decided_only_where_publishing_asks
         "a_member",
         "a_member_now_a_guest",
         "a_guest_now_a_member",
+        "the_team_for_a_guest_called_team",
     ],
 )
 async def test_a_page_opened_further_while_its_card_waited_does_not_publish(
