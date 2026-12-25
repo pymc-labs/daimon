@@ -13,12 +13,10 @@ from typing import Any
 
 import httpx
 import pytest
-import structlog
 from aioresponses.core import CallbackResult
 from cryptography.fernet import Fernet
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.connection_cards import (
-    follower,
     press_connection_card,
     press_request_card,
     run_connect_submission,
@@ -31,6 +29,7 @@ from daimon.adapters.slack.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings, SlackSettings
 from daimon.core.connections import connect, requests
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.chat_cards import follower
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -43,10 +42,10 @@ from daimon.core.credential_requests import (
     mint_request_token,
 )
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
-from daimon.core.github_credentials import build_multifernet, decrypt_token, encrypt_token
+from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.posted_controls import WRONG_REQUESTER_MESSAGE, card_for_request
+from daimon.core.posted_controls import card_for_request
 from daimon.core.posted_controls.slack_blocks import build_card_blocks
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners
@@ -253,7 +252,12 @@ class Scene:
             return None
 
         await follower(
-            self.runtime, send=card_sender(self.runtime), links=nowhere, workflow_round=no_round
+            lambda: self.runtime.connections,
+            self.runtime.settings,
+            platform="slack",
+            send=card_sender(self.runtime),
+            links=nowhere,
+            workflow_round=no_round,
         )()
         return self.posted()[before:]
 
@@ -386,6 +390,10 @@ class _Chat:
     @staticmethod
     def _posted(row: CredentialRequestRow) -> list[dict[str, Any]]:
         return build_card_blocks(card_for_request(row, state="requested"), token=row.token)
+
+    def sent(self) -> str:
+        scene = self.scene
+        return repr(scene.slack.mock) + scene.private() + scene.card_now()
 
     async def card(self, row: CredentialRequestRow) -> Card:
         updates = _chat_updates(self.scene.slack)
@@ -545,34 +553,6 @@ async def test_the_key_form_is_the_connect_form_of_this_card(scene: Scene) -> No
         target=row.target, agent_name="helper",
     )  # fmt: skip
     assert view == expected and view["callback_id"] == "credential_request__connect"
-
-
-async def test_a_key_is_stored_for_the_connection_and_shown_nowhere(scene: Scene) -> None:
-    scene.server.wants = "key"
-    row = await scene.card(OWNER)
-    with structlog.testing.capture_logs() as logs:
-        await scene.enter(OWNER, row, "sk-wrong-and-secret")
-        wrong = scene.private()
-        scene.clear()
-        await scene.enter(OWNER, row)
-    conn, fernet = await scene.connection(), scene.deps.upstream.fernet
-    assert conn is not None and conn.key_ciphertext is not None and fernet is not None
-    assert decrypt_token(fernet, conn.key_ciphertext) == KEY and await scene.used(row)
-    assert wrong, "a refused key is typed again"
-    everything = repr(logs) + wrong + scene.private() + scene.card_now() + repr(scene.slack.mock)
-    assert KEY not in everything and "sk-wrong-and-secret" not in everything
-
-
-async def test_someone_elses_press_changes_nothing(scene: Scene) -> None:
-    scene.server.wants = "key"
-    row = await scene.card(OWNER)
-    await scene.press(MEMBER, row)
-    assert scene.private() == WRONG_REQUESTER_MESSAGE or WRONG_REQUESTER_MESSAGE in scene.private()
-    assert not scene.forms() and not scene.card_now()
-    scene.clear()
-    await scene.enter(MEMBER, row)
-    assert scene.private() and KEY not in scene.private() and not scene.card_now()
-    assert await scene.connection() is None and not await scene.used(row), "the card still works"
 
 
 async def test_a_press_from_another_conversation_is_no_longer_valid(scene: Scene) -> None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 import httpx
 from cryptography.fernet import MultiFernet
@@ -23,12 +24,15 @@ from daimon.core.mcp_oauth import begin_mcp_oauth_flow, exchange_authorization_c
 from daimon.core.mcp_oauth.connector_tokens import store_connector_grant
 from daimon.core.mcp_oauth.flow import refresh_scope, registered_client
 from daimon.core.mcp_oauth.handshake import FLOW_TTL
+from daimon.core.platform_words import space_for, words_for
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connections as connections_store
 from daimon.core.stores import connector_tokens as token_store
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores.connections import ConnectionRow
-from daimon.core.stores.domain import CredentialRequestRow, McpOAuthFlowRow
+from daimon.core.stores.domain import CHAT_PLATFORMS, CredentialRequestRow, McpOAuthFlowRow
+from daimon.core.stores.platform_names import account_names
+from daimon.core.stores.workspace_members import list_synced
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -72,6 +76,37 @@ async def begin(
     assert spent is not None  # minted a line above, in this transaction
     flow = await begin_mcp_oauth_flow(session, request=spent, app_root_url=app_root_url, now=now)
     return start_url(app_root_url, state=flow.state)
+
+
+@dataclass(frozen=True, slots=True)
+class SignInFor:
+    """Whose Daimon a sign-in link connects to, as the chat names them."""
+
+    person: str
+    workspace: str
+
+
+async def whose(
+    session: AsyncSession, flow: McpOAuthFlowRow, request: CredentialRequestRow
+) -> SignInFor:
+    """The person and workspace a sign-in link belongs to, for the page its holder first sees.
+
+    Whoever opens the link gets the account they sign in with stored as this person's, so the
+    page says whose it is. A person with no stored name is "this account"; a workspace with no
+    stored name is the platform's word for it.
+    """
+    names = await account_names(session, tenant_id=flow.tenant_id, account_ids=[flow.account_id])
+    synced = await list_synced(session, tenant_ids=[flow.tenant_id])
+    platform = request.platform
+    place = (
+        f"{words_for(platform).label} {space_for(platform)}"
+        if platform in CHAT_PLATFORMS
+        else space_for(None)
+    )
+    return SignInFor(
+        person=names.get(flow.account_id, "this account"),
+        workspace=synced.get(flow.tenant_id, place),
+    )
 
 
 def is_connection_flow(request: CredentialRequestRow | None, flow: McpOAuthFlowRow) -> bool:

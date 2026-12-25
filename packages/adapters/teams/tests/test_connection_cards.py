@@ -15,7 +15,6 @@ from typing import Any, cast
 
 import httpx
 import pytest
-import structlog
 from cryptography.fernet import Fernet
 from daimon.adapters.teams.connection_cards import BUSY, WORKING
 from daimon.adapters.teams.http_service import TeamsHttpService
@@ -27,9 +26,9 @@ from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.continuity.wakes import poll_wakes_once
 from daimon.core.defaults.provisioning import provision_tenant
-from daimon.core.github_credentials import build_multifernet, decrypt_token
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
-from daimon.core.posted_controls import WRONG_REQUESTER_MESSAGE, card_for_request
+from daimon.core.posted_controls import card_for_request
 from daimon.core.posted_controls.teams_card import CREDENTIAL_DIALOG, build_adaptive_card
 from daimon.core.stores import agent_owners, connection_moves
 from daimon.core.stores import connection_requests as queue
@@ -196,6 +195,9 @@ class Scene:
     def told_alone(self) -> list[Any]:
         """Each message only the presser reads."""
         return self.teams.private_requests
+
+    def sent(self) -> str:
+        return repr(self.teams.requests)
 
     async def used(self, row: CredentialRequestRow) -> bool:
         async with self.deps.upstream.sessions() as session:
@@ -507,23 +509,6 @@ async def test_a_press_that_failed_says_so_and_can_be_made_again(scene: Scene) -
     assert await scene.used(row)
 
 
-async def test_a_key_is_stored_for_the_connection_and_shown_nowhere(scene: Scene) -> None:
-    scene.server.wants = "key"
-    row = await asked(scene, "member")
-    with structlog.testing.capture_logs() as logs:
-        form = await scene.click("member", row, ME)
-        wrong = await scene.enter("member", form, "sk-wrong-and-secret")
-        assert _asks(wrong), "a refused key is typed again"
-        done = await scene.enter("member", wrong, KEY)
-        await settle(scene.service.turns)
-    [conn] = await scene.connections()
-    fernet = scene.deps.upstream.fernet
-    assert conn.key_ciphertext is not None and fernet is not None
-    assert decrypt_token(fernet, conn.key_ciphertext) == KEY and await scene.used(row)
-    everything = repr(logs) + repr([wrong, done]) + repr(scene.teams.requests)
-    assert KEY not in everything and "sk-wrong-and-secret" not in everything
-
-
 async def test_the_key_form_is_the_dialog_of_this_card(scene: Scene) -> None:
     scene.server.wants = "key"
     row = await asked(scene, "member")
@@ -533,16 +518,6 @@ async def test_the_key_form_is_the_dialog_of_this_card(scene: Scene) -> None:
     assert (box["label"], box["style"]) == ("Key", "Password") and "value" not in box
     data = [a["data"]["dialog_id"] for a in _actions(scene.posted(row)) if "dialog_id" in a["data"]]
     assert set(data) == {CREDENTIAL_DIALOG}
-
-
-async def test_someone_elses_key_changes_nothing(scene: Scene) -> None:
-    scene.server.wants = "key"
-    row = await asked(scene, "member")
-    assert WRONG_REQUESTER_MESSAGE in (await scene.press("admin", row, EVERYONE)).words
-    form = await scene.click("member", row, EVERYONE)
-    assert _told(await scene.enter("admin", form, KEY)).words
-    assert not await scene.connections() and not await scene.used(row), "the card still works"
-    assert not scene.edits()
 
 
 async def test_a_press_from_another_conversation_is_no_longer_valid(scene: Scene) -> None:

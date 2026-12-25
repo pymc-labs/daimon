@@ -51,9 +51,11 @@ from daimon.core.stores.domain import (
     CredentialRequestRow,
     McpOAuthFlowRow,
 )
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.workspace_members import replace_members
 from daimon.testing.connection_server import public_address, ready_turns
 from daimon.testing.crypto import make_fernet
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
@@ -174,9 +176,26 @@ async def _seed_old_flow(session: AsyncSession) -> McpOAuthFlowRow:
     )
 
 
-async def _seed_connection_flow(session: AsyncSession) -> tuple[McpOAuthFlowRow, uuid.UUID]:
+async def _seed_connection_flow(
+    session: AsyncSession, *, person: str | None = None, workspace: str | None = None
+) -> tuple[McpOAuthFlowRow, uuid.UUID]:
+    """A sign-in link for a connection; `person` and `workspace` are the names chat has stored."""
     tenant = await make_tenant(session)
     account = await make_account(session, tenant=tenant)
+    if person is not None:
+        await make_platform_principal(
+            session, platform="discord", external_id="requester-1", tenant=tenant, account=account
+        )
+        await upsert_user_names(
+            session,
+            tenant_id=tenant.id,
+            platform="discord",
+            names={"requester-1": KnownName(display_name=person)},
+        )
+    if workspace is not None:
+        await replace_members(
+            session, tenant_id=tenant.id, members={}, workspace_name=workspace, now=_NOW
+        )
     conn = await connections_store.create_connection(
         session,
         tenant_id=tenant.id,
@@ -231,7 +250,7 @@ def _app(
     )
     return Starlette(
         routes=[
-            Route("/oauth/mcp/start", start, methods=["GET"]),
+            Route("/oauth/mcp/start", start, methods=["GET", "POST"]),
             Route("/oauth/mcp/callback", callback, methods=["GET"]),
         ]
     )
@@ -247,9 +266,9 @@ async def test_start_registers_a_client_and_redirects_to_the_authorization_serve
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        r = await client.get(f"/oauth/mcp/start?state={flow.state}")
+        r = await client.post(f"/oauth/mcp/start?state={flow.state}")
 
-    assert r.status_code == 302, f"start must redirect; got {r.status_code}: {r.text}"
+    assert r.status_code == 303, f"start must redirect; got {r.status_code}: {r.text}"
     location = urlparse(r.headers["location"])
     assert location.path == "/authorize" and location.netloc == "mcp.notion.com"
     query = parse_qs(location.query)
@@ -258,6 +277,116 @@ async def test_start_registers_a_client_and_redirects_to_the_authorization_serve
     async with db_session_factory() as session:
         saved = await flows_store.get_flow(session, state=flow.state)
     assert saved is not None and saved.client_id == "cid1", "the registered client is on the row"
+
+
+async def test_opening_the_start_link_shows_whose_it_is_and_changes_nothing(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A link passed to someone else, or fetched by a preview, must not sign in to anything."""
+    flow, _ = await _seed_connection_flow(db_session, person="Ada", workspace="Acme")
+    await db_session.commit()
+    registrations: list[str] = []
+    app = _app(
+        db_session_factory,
+        transport=_notion(
+            [],
+            registrations=registrations,
+            metadata={"authorization_endpoint": "https://login.notion.example/authorize"},
+        ),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for _ in range(2):
+            page = await client.get(f"/oauth/mcp/start?state={flow.state}")
+        started = await client.post(f"/oauth/mcp/start?state={flow.state}")
+
+    assert page.status_code == 200 and "location" not in page.headers, "it asks, it does not go"
+    for said in (
+        "Connect Docs",
+        "Ada's Daimon in Acme",
+        "Server: mcp.notion.com",
+        "sign in at: login.notion.example",
+        "Continue",
+        "Not you? Close this page.",
+    ):
+        assert said in page.text, f"{said!r} missing from {page.text}"
+    assert f'action="/oauth/mcp/start?state={flow.state}"' in page.text and "post" in page.text
+    assert registrations == ["cid1"], "only Continue registered a client, and only once"
+    assert started.status_code == 303 and "login.notion.example" in started.headers["location"]
+
+
+async def test_the_start_page_names_the_platform_when_chat_has_no_names_stored(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    flow, _ = await _seed_connection_flow(db_session)
+    await db_session.commit()
+    app = _app(db_session_factory, transport=_notion([]))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        page = await client.get(f"/oauth/mcp/start?state={flow.state}")
+
+    assert "this account's Daimon in Discord server" in page.text, page.text
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+async def test_a_start_link_that_is_spent_or_unknown_says_what_it_said_before(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], method: str
+) -> None:
+    flow, _ = await _seed_connection_flow(db_session)
+    await flows_store.consume_flow(db_session, state=flow.state, now=_NOW)
+    await db_session.commit()
+    app = _app(db_session_factory, transport=_notion([]))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        pages = [
+            await client.request(method.upper(), f"/oauth/mcp/start?state={state}")
+            for state in (flow.state, "nope")
+        ]
+
+    assert [(p.status_code, "expired" in p.text) for p in pages] == [(400, True)] * 2
+
+
+@pytest.mark.parametrize(
+    ("sender", "signed_in"),
+    [
+        ("https://mcp.notion.com", True),
+        ("https://honest.example.org", False),
+        ("https://mcp.notion.com/", False),
+        ("", False),
+    ],
+    ids=["its-own", "another-provider", "slash-added", "empty"],
+)
+async def test_a_callback_that_names_another_sender_is_refused(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    sender: str,
+    signed_in: bool,
+) -> None:
+    """RFC 9207: the answer's `iss` must be the issuer the person was sent to."""
+    flow, _ = await _seed_connection_flow(db_session)
+    await db_session.commit()
+    token_forms: list[dict[str, list[str]]] = []
+    app = _app(db_session_factory, transport=_notion(token_forms))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(f"/oauth/mcp/start?state={flow.state}")
+        r = await client.get(
+            "/oauth/mcp/callback", params={"code": "c", "state": flow.state, "iss": sender}
+        )
+
+    assert ("Signed in to" in r.text) is signed_in, r.text
+    assert bool(token_forms) is signed_in, "the code goes to the token endpoint only if it is ours"
+    assert bool(await _grants(db_session_factory, flow)) is signed_in
+    if not signed_in:
+        assert r.status_code == 400 and "another server" in r.text, r.text
 
 
 async def test_a_link_from_before_connections_answers_plainly_and_connects_nothing(
@@ -366,8 +495,8 @@ async def test_opening_the_start_link_twice_registers_one_client(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        first = await client.get(f"/oauth/mcp/start?state={flow.state}")
-        second = await client.get(f"/oauth/mcp/start?state={flow.state}")
+        first = await client.post(f"/oauth/mcp/start?state={flow.state}")
+        second = await client.post(f"/oauth/mcp/start?state={flow.state}")
 
     assert registrations == ["cid1"], "the second open registers nothing new"
     ids = [parse_qs(urlparse(r.headers["location"]).query)["client_id"] for r in (first, second)]
@@ -387,7 +516,7 @@ async def test_callback_with_an_unusable_token_body_answers_instead_of_crashing(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        await client.post(f"/oauth/mcp/start?state={flow.state}")
         r = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
 
     assert r.status_code == 502 and "did not complete" in r.text, r.text
@@ -421,7 +550,7 @@ async def test_only_a_configured_client_keeps_offline_access_in_the_refresh_scop
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        await client.post(f"/oauth/mcp/start?state={flow.state}")
         done = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
 
     assert done.status_code == 200, done.text
@@ -447,7 +576,7 @@ async def test_a_configured_client_with_a_wrong_secret_sends_the_person_to_the_o
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        await client.post(f"/oauth/mcp/start?state={flow.state}")
         r = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
 
     assert r.status_code == 502 and "not set up correctly" in r.text, r.text
@@ -473,7 +602,7 @@ async def test_an_authorization_server_error_names_the_configuration_only_for_a_
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        await client.post(f"/oauth/mcp/start?state={flow.state}")
         r = await client.get(f"/oauth/mcp/callback?error=invalid_request&state={flow.state}")
 
     assert page in r.text, f"expected the {page!r} page; got {r.text}"
@@ -493,7 +622,7 @@ async def test_start_names_the_configuration_when_a_configured_client_does_not_f
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        r = await client.get(f"/oauth/mcp/start?state={flow.state}")
+        r = await client.post(f"/oauth/mcp/start?state={flow.state}")
 
     assert r.status_code == 502 and "not set up correctly" in r.text, (
         "a token endpoint off the configured host is the operator's to fix, not a server "
@@ -522,7 +651,7 @@ async def test_a_connection_sign_in_finishes_under_an_agent_pin_and_touches_no_a
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        await client.post(f"/oauth/mcp/start?state={flow.state}")
         done = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
 
         replay = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
@@ -550,7 +679,7 @@ async def test_a_connection_removed_while_signing_in_stores_no_grant(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        await client.post(f"/oauth/mcp/start?state={flow.state}")
         done = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
 
     assert "Nothing was signed in" in done.text, done.text
@@ -619,7 +748,7 @@ async def test_the_card_that_connects_a_server_goes_on_after_the_sign_in(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        await client.get(f"/oauth/mcp/start?state={state}")
+        await client.post(f"/oauth/mcp/start?state={state}")
         page = await client.get(f"/oauth/mcp/callback?{answer}&state={state}")
 
     async with db_session_factory() as session:

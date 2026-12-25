@@ -461,6 +461,23 @@ async def test_nobody_adds_a_look_alike_of_a_server_the_operator_declared(
     ), "another name at another address is a person's to add"
 
 
+async def test_a_name_that_mixes_alphabets_is_refused(world: World) -> None:
+    """A Cyrillic letter in a Latin name reads like another server's name, and is not equal to
+    it, so no spelling comparison catches it."""
+    for name in ("rec\u043erds", "Rec\u03bfrds notes", "\u0430dmin Docs"):
+        refused = await requests.add(world.deps, world.admin, name=name, url=URL, sign_in="none")
+        assert refused == Refused(requests.MIXED_ALPHABETS), name
+    for name in (
+        "Records 2",
+        "Caf\u00e9 2",
+        "\u0417\u0430\u043f\u0438\u0441\u0438",
+        "\u6771\u4eac\u30c9\u30c3\u30af",
+        "Records \u65e5\u672c",
+    ):
+        added = await requests.add(world.deps, world.admin, name=name, url=URL, sign_in="none")
+        assert isinstance(added, Done), name
+
+
 async def test_a_name_that_is_taken_gets_a_number(world: World) -> None:
     first = await _add(world, world.member)
     second = await _add(world, world.member)

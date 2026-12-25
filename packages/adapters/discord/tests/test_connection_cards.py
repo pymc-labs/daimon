@@ -144,7 +144,7 @@ async def test_a_press_by_someone_who_is_not_an_admin_changes_nothing(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     card = await _card(db_session_factory)
-    await card.press(MEMBER, "review")
+    await card.press(MEMBER, "approve")
     assert card.said == ["Only an admin can do this. Ask an admin."] and not card.edited
     assert await card.state() == "open"
 
@@ -153,9 +153,9 @@ async def test_an_admins_press_decides_and_the_card_shows_it_and_a_second_press_
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     card = await _card(db_session_factory)
-    await card.press(ADMIN, "review")
+    await card.press(ADMIN, "approve")
     [shown] = card.edited
-    assert "Approved by" in shown and "Skills: wait for review" in shown, shown
+    assert "Approved by" in shown, shown
     assert await card.state() == "approved"
 
     await card.press(ADMIN, "decline")

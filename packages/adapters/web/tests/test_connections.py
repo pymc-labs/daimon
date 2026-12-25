@@ -431,6 +431,10 @@ class _Chat:
     server: ConnectionServer
     platform = "web"
     thread: str = field(default_factory=lambda: f"web:{uuid.uuid4()}")
+    answers: list[str] = field(default_factory=list[str])
+
+    def sent(self) -> str:
+        return "".join(self.answers)
 
     def person(self, who: Who) -> Person:
         return self.people[who]
@@ -461,6 +465,7 @@ class _Chat:
         body = {"choice": choice["choice"]} | ({} if key is None else {"key": key})
         address = f"{BASE}/asked/{row.idempotency_key}"
         pressed = (await self.clients[who].post(address, json=body, headers=OWN)).json()
+        self.answers.append(repr(pressed))
         return Told(pressed.get("detail", ""), pressed.get("link"))
 
 

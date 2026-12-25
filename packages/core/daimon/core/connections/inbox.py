@@ -137,18 +137,70 @@ async def _asked(
     return out
 
 
-def tool_lines(label: str, tools: Sequence[ConnectionToolRow]) -> list[str]:
-    """`label` with the tools of each level on a line of its own. A change that gets full access
-    comes first and says so, so no cut or long list hides it."""
-    lines: list[str] = []
+def _groups(tools: Sequence[ConnectionToolRow]) -> list[tuple[Level, str, list[str]]]:
+    """The tool names of each level that has any, a change that gets full access first."""
+    groups: list[tuple[Level, str, list[str]]] = []
     for level, words in _TOOLS_WITH:
         mine = [t for t in tools if t.level == level]
         alone = [t.name for t in mine if level == "full" and t.kind == "change"]
         names = [f"{name} (changes things)" for name in alone]
         names += [t.name for t in mine if t.name not in alone]
         if names:
-            lines.append(f"{label} {words}: {', '.join(dict.fromkeys(names))}")
+            groups.append((level, words, list(dict.fromkeys(names))))
+    return groups
+
+
+def tool_lines(label: str, tools: Sequence[ConnectionToolRow]) -> list[str]:
+    """`label` with the tools of each level on a line of its own. A change that gets full access
+    comes first and says so, so no cut or long list hides it."""
+    return [f"{label} {words}: {', '.join(names)}" for _, words, names in _groups(tools)]
+
+
+def whole_names(names: Sequence[str], room: int) -> list[list[str]]:
+    """`names` in lines of at most `room` characters, none cut; a name too long stands alone."""
+    lines: list[list[str]] = []
+    size = 0
+    for name in names:
+        if not lines or size + len(name) + 2 > room:
+            lines.append([])
+            size = 0
+        lines[-1].append(name)
+        size += len(name) + 2
     return lines
+
+
+@dataclass(frozen=True, slots=True)
+class ToolsShown:
+    """Tool lines cut to what a card carries: `more` tools are left out, `full_cut` when one of
+    them would get full access."""
+
+    lines: list[str]
+    more: int
+    full_cut: bool
+
+
+def tools_shown(label: str, tools: Sequence[ConnectionToolRow], room: int) -> ToolsShown:
+    """`tool_lines` with each line cut after the last whole name that fits in `room`."""
+    lines: list[str] = []
+    more, full_cut = 0, False
+    for level, words, names in _groups(tools):
+        head = f"{label} {words}: "
+        (first, *_) = whole_names(names, room - len(head))
+        lines.append(head + ", ".join(first))
+        left = len(names) - len(first)
+        more += left
+        full_cut = full_cut or (left > 0 and level == "full")
+    return ToolsShown(lines, more, full_cut)
+
+
+def tool_line_parts(label: str, tools: Sequence[ConnectionToolRow], room: int) -> list[str]:
+    """Every tool, in lines of at most `room` characters; a level longer than that goes on
+    over several."""
+    return [
+        f"{label} {words}: {', '.join(part)}"
+        for _, words, names in _groups(tools)
+        for part in whole_names(names, room - len(label) - len(words) - 3)
+    ]
 
 
 def audience(entry: Asked, *, who: str | None = None) -> str:

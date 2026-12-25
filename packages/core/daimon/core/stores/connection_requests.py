@@ -3,7 +3,8 @@
 A request is a share, tools that wait for review or skills that wait for approval. One is open per
 connection, kind and share (`open_request` refreshes it).
 Cards and the requester's notice follow the publish-request pattern: `claim_uncarded` and
-`claim_untold` hand each round's work to one worker, `unclaim` gives it back.
+`claim_untold` hand each round's work to one worker, `unclaim` gives it back and `sent` marks
+it out. A claim not marked sent within `CLAIM_LAPSES` (the process ended) is claimed again.
 
 Every function runs in the caller's session and transaction.
 """
@@ -15,7 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Literal, cast
 
 from daimon.core._models import ConnectionRequest, ConnectionRunAsk, Tenant
-from daimon.core.stores import locked_batch_ids
+from daimon.core.stores import CLAIM_LAPSES, claimable, locked_batch_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
@@ -85,6 +86,7 @@ async def open_request(
             "payload": stmt.excluded.payload,
             "id": case((changed, func.gen_random_uuid()), else_=ConnectionRequest.id),
             "carded_at": case((changed, None), else_=ConnectionRequest.carded_at),
+            "retry_at": case((changed, None), else_=ConnectionRequest.retry_at),
         },
     ).returning(ConnectionRequest)
     orm = await session.scalar(stmt)
@@ -219,6 +221,13 @@ async def unclaim(
     )
 
 
+async def sent(session: AsyncSession, request_id: uuid.UUID) -> None:
+    """A claimed card or answer went out: the claim is not claimed again."""
+    await session.execute(
+        update(ConnectionRequest).where(ConnectionRequest.id == request_id).values(retry_at=None)
+    )
+
+
 async def mark_no_admin(session: AsyncSession, request_id: uuid.UUID, now: datetime) -> bool:
     """Note that the requester is told no admin can get the card. False when they already were."""
     found = await session.scalar(
@@ -237,10 +246,6 @@ async def unmark_no_admin(session: AsyncSession, request_id: uuid.UUID) -> None:
     )
 
 
-def _due(now: datetime) -> ColumnElement[bool]:
-    return ConnectionRequest.retry_at.is_(None) | (ConnectionRequest.retry_at <= now)
-
-
 def _on(platform: str) -> ColumnElement[bool]:
     return ConnectionRequest.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform))
 
@@ -253,8 +258,7 @@ async def claim_uncarded(
         select(ConnectionRequest.id)
         .where(
             ConnectionRequest.state == "open",
-            ConnectionRequest.carded_at.is_(None),
-            _due(now),
+            claimable(ConnectionRequest.carded_at, ConnectionRequest.retry_at, now),
             _on(platform),
         )
         .order_by(ConnectionRequest.created_at),
@@ -263,7 +267,7 @@ async def claim_uncarded(
     rows = await session.scalars(
         update(ConnectionRequest)
         .where(ConnectionRequest.id.in_(ids))
-        .values(carded_at=now)
+        .values(carded_at=now, retry_at=now + CLAIM_LAPSES)
         .returning(ConnectionRequest)
     )
     return [ConnectionRequestRow.model_validate(r) for r in rows]
@@ -279,10 +283,9 @@ async def claim_untold(
         select(ConnectionRequest.id)
         .where(
             ConnectionRequest.state != "open",
-            ConnectionRequest.told_at.is_(None),
+            claimable(ConnectionRequest.told_at, ConnectionRequest.retry_at, now),
             ConnectionRequest.requester_platform_user_id.is_not(None),
             ConnectionRequest.decided_at >= now - TELL_FOR,
-            _due(now),
             _on(platform),
         )
         .order_by(ConnectionRequest.decided_at),
@@ -291,7 +294,7 @@ async def claim_untold(
     rows = await session.scalars(
         update(ConnectionRequest)
         .where(ConnectionRequest.id.in_(ids))
-        .values(told_at=now)
+        .values(told_at=now, retry_at=now + CLAIM_LAPSES)
         .returning(ConnectionRequest)
     )
     return [ConnectionRequestRow.model_validate(r) for r in rows]

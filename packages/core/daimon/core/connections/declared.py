@@ -138,6 +138,17 @@ def _plain(name: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKD", name).casefold())
 
 
+#: Alphabets with letters that look the same, by the first word of a letter's Unicode name.
+_ALIKE: Final = frozenset({"LATIN", "CYRILLIC", "GREEK", "ARMENIAN", "CHEROKEE", "COPTIC"})
+
+
+def mixes_alphabets(name: str) -> bool:
+    """Whether a name mixes alphabets whose letters look the same, as in a Latin name with one
+    Cyrillic letter, which reads like another server's name and is not equal to it."""
+    kinds = {unicodedata.name(c, "?").split()[0] for c in unicodedata.normalize("NFKC", name)}
+    return len(kinds & _ALIKE) > 1
+
+
 def looks_declared(
     identity: McpIdentitySettings, public_url: str | None, *, name: str, key: str, url: str
 ) -> bool:
@@ -241,6 +252,7 @@ __all__ = [
     "fit",
     "limits",
     "looks_declared",
+    "mixes_alphabets",
     "own_card_server",
     "reads_of",
     "refresh",

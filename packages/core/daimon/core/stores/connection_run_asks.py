@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Final, Literal
 
 from daimon.core._models import ConnectionRunAsk, Tenant
-from daimon.core.stores import locked_batch_ids
+from daimon.core.stores import CLAIM_LAPSES, claimable, locked_batch_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, delete, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -169,21 +169,17 @@ async def delete_one(
     )
 
 
-def _due(now: datetime) -> ColumnElement[bool]:
-    return ConnectionRunAsk.retry_at.is_(None) | (ConnectionRunAsk.retry_at <= now)
-
-
 async def claim_uncarded(
     session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
 ) -> list[RunAskRow]:
     """Asks on `platform` whose message has not gone out (to the owner for `pending`; for
-    `failed`, to the owner or, with none, the admins), claimed (`carded_at` set)."""
+    `failed`, to the owner or, with none, the admins), claimed (`carded_at` set; one not `sent`
+    within `CLAIM_LAPSES` is claimed again)."""
     ids = locked_batch_ids(
         select(ConnectionRunAsk.id)
         .where(
             ConnectionRunAsk.state.in_(("pending", "failed")),
-            ConnectionRunAsk.carded_at.is_(None),
-            _due(now),
+            claimable(ConnectionRunAsk.carded_at, ConnectionRunAsk.retry_at, now),
             ConnectionRunAsk.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform)),
         )
         .order_by(ConnectionRunAsk.created_at),
@@ -192,10 +188,17 @@ async def claim_uncarded(
     rows = await session.scalars(
         update(ConnectionRunAsk)
         .where(ConnectionRunAsk.id.in_(ids))
-        .values(carded_at=now)
+        .values(carded_at=now, retry_at=now + CLAIM_LAPSES)
         .returning(ConnectionRunAsk)
     )
     return [RunAskRow.model_validate(r) for r in rows]
+
+
+async def sent(session: AsyncSession, ask_id: uuid.UUID) -> None:
+    """A claimed message went out: the claim is not claimed again."""
+    await session.execute(
+        update(ConnectionRunAsk).where(ConnectionRunAsk.id == ask_id).values(retry_at=None)
+    )
 
 
 async def unclaim(
@@ -223,6 +226,7 @@ __all__ = [
     "get_ask",
     "list_for_task",
     "open_ask",
+    "sent",
     "settle",
     "tenant_of",
     "unclaim",

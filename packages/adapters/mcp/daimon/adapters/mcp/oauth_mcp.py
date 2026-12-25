@@ -1,8 +1,11 @@
 """`/oauth/mcp/start` and `/oauth/mcp/callback`: the browser half of a sign-in to a connection.
 
 A connection's card or page minted the flow row and handed the person a start link nobody else
-saw. `start` opens it: discovery, a configured or dynamically registered client, then a redirect
-to the authorization server. `callback` spends the flow (the atomic consume is the replay gate),
+saw, but a link can be passed on, and whoever opens it signs in to the account stored as that
+person's. Opening it (GET) therefore only shows whose it is and where it leads, and registers
+nothing, so a link preview changes nothing. Continue (POST) runs discovery, a configured or
+dynamically registered client, then redirects to the authorization server. `callback` checks the
+issuer the answer names, spends the flow (the atomic consume is the replay gate),
 exchanges the code, stores the person's grant and settles the card where there is one. Pages are
 static copy; nothing from the request or an upstream error body is interpolated into HTML.
 """
@@ -13,6 +16,7 @@ import html
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Literal
+from urllib.parse import quote, urlparse
 
 import httpx
 import structlog
@@ -35,8 +39,10 @@ from daimon.core.errors import DaimonError
 from daimon.core.mcp_oauth import (
     McpOAuthClientConfigError,
     McpOAuthTokenRefusedError,
+    discovered_issuer,
     flow_uses_configured_client,
     prepare_authorization,
+    sign_in_host,
 )
 from daimon.core.posted_controls import CardState, RefusalReason
 from daimon.core.stores import credential_requests as requests_store
@@ -58,6 +64,7 @@ _ErrorKind = Literal[
     "declined",
     "client_misconfigured",
     "connection_gone",
+    "wrong_server",
 ]
 _ERROR_COPY: dict[_ErrorKind, tuple[str, str, int]] = {
     "expired": (
@@ -99,6 +106,12 @@ _ERROR_COPY: dict[_ErrorKind, tuple[str, str, int]] = {
         "saved. Ask for a new sign-in link.",
         200,
     ),
+    "wrong_server": (
+        "The sign-in came from another server",
+        "It did not come from the server Daimon sent you to, so nothing was connected. "
+        "Ask Daimon to connect it again. If it keeps happening, ask an admin to check the server.",
+        400,
+    ),
 }
 
 
@@ -133,6 +146,31 @@ def _signed_in_page(*, name: str, back: str) -> HTMLResponse:
     return render_page(title=f"Signed in to {name}", context="Connection", body_html=body)
 
 
+def _continue_page(
+    *,
+    state: str,
+    name: str,
+    server_host: str,
+    sign_in_host: str,
+    whose: connection_sign_in.SignInFor,
+) -> HTMLResponse:
+    """What the holder of a sign-in link sees first: whose it is, where it leads, a Continue."""
+    action = html.escape(f"/oauth/mcp/start?state={quote(state, safe='')}", quote=True)
+    body = (
+        f'<div class="gh-status-icon">{icon("link")}</div>'
+        f"<h1>Connect {html.escape(name, quote=False)}</h1>"
+        f'<p class="gh-status-line">For {html.escape(whose.person, quote=False)}\'s Daimon in '
+        f"{html.escape(whose.workspace, quote=False)}</p>"
+        f'<p class="gh-action-line">Server: {html.escape(server_host, quote=False)}</p>'
+        f'<p class="gh-action-line">You will sign in at: '
+        f"{html.escape(sign_in_host, quote=False)}</p>"
+        f'<form class="gh-actions" method="post" action="{action}">'
+        f'<button class="gh-primary" type="submit">Continue{icon("chevron-right")}</button></form>'
+        '<p class="gh-action-line">Not you? Close this page.</p>'
+    )
+    return render_page(title=f"Connect {name}", context="Connection", body_html=body)
+
+
 def build_oauth_mcp_routes(
     *,
     runtime: McpRuntime,
@@ -156,17 +194,27 @@ def build_oauth_mcp_routes(
             flow = await flows_store.get_flow(session, state=state) if state else None
         if flow is None or flow.used_at is not None or flow.expires_at <= now():
             return _error_page("expired")
-        if await _connection_request(flow) is None:
+        connection_request = await _connection_request(flow)
+        if connection_request is None:
             return _error_page("retired")
+        shown = request.method != "POST"
         try:
-            async with (
-                http_client_factory() as http,
-                runtime.session_factory() as session,
-                session.begin(),
-            ):
-                prepared = await prepare_authorization(
-                    session, http, flow=flow, fernet=fernet, clients=clients
-                )
+            async with http_client_factory() as http:
+                if shown:
+                    host = await sign_in_host(http, flow=flow, clients=clients)
+                    async with runtime.session_factory() as session:
+                        whose = await connection_sign_in.whose(session, flow, connection_request)
+                    return _continue_page(
+                        state=state,
+                        name=flow.server_name,
+                        server_host=urlparse(flow.mcp_server_url).netloc,
+                        sign_in_host=host,
+                        whose=whose,
+                    )
+                async with runtime.session_factory() as session, session.begin():
+                    prepared = await prepare_authorization(
+                        session, http, flow=flow, fernet=fernet, clients=clients
+                    )
         except (DaimonError, httpx.HTTPError) as err:
             # Boundary: the browser needs an answer and the diagnostic belongs
             # in the operator log, not the page.
@@ -183,7 +231,8 @@ def build_oauth_mcp_routes(
         if prepared is None:
             return _error_page("expired")
         log.info("mcp_oauth.authorization_started", mcp_server_url=flow.mcp_server_url)
-        return RedirectResponse(prepared.authorize_url, status_code=302)
+        # 303: the browser follows a POST's answer with a GET, whatever the status.
+        return RedirectResponse(prepared.authorize_url, status_code=303)
 
     async def callback_handler(request: Request) -> Response:
         state = request.query_params.get("state", "")
@@ -201,6 +250,27 @@ def build_oauth_mcp_routes(
         # A sign-in begun on the connection's page has no card to settle.
         card = request_row if request_row.kind in CONNECT_KINDS else None
         configured = flow_uses_configured_client(clients, flow)
+        sender = request.query_params.get("iss")
+        if sender is not None:
+            # RFC 9207: an answer that names the server it came from must name the one the
+            # person was sent to, or it is another server's (the mix-up attack). The same goes
+            # for a refusal, which says nothing about who refused.
+            try:
+                async with http_client_factory() as http:
+                    expected = await discovered_issuer(http, flow=flow, clients=clients)
+            except (DaimonError, httpx.HTTPError) as err:
+                log.warning(
+                    "mcp_oauth.issuer_unchecked",
+                    mcp_server_url=flow.mcp_server_url,
+                    err_type=type(err).__name__,
+                    error=str(err)[:300],
+                )
+                await _settle(card, outcome="write_failed")
+                return _error_page("exchange_failed")
+            if sender != expected:
+                log.warning("mcp_oauth.issuer_mismatched", mcp_server_url=flow.mcp_server_url)
+                await _settle(card, outcome="write_failed")
+                return _error_page("wrong_server")
         authorize_error = request.query_params.get("error", "")
         if authorize_error or not code:
             log.info(

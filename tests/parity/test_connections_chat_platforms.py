@@ -38,12 +38,22 @@ def test_no_web_route_of_it_names_a_platform_it_is_not_on() -> None:
         assert "not_on" not in row, route
 
 
+#: The module of each port that starts its delivery poller.
+_POLLERS = {"discord": "bot", "slack": "app", "teams": "http_service"}
+
+
+def _source(module: str) -> str:
+    spec = importlib.util.find_spec(module)
+    assert spec is not None and spec.origin is not None, f"{module} exists"
+    return Path(spec.origin).read_text()
+
+
 def test_every_chat_platform_has_the_cards_of_it() -> None:
     """The request card, the card a task asks its owner with, and the notice that it lost the
-    connection go out and are pressed through each port's own cards."""
+    connection go out through the one round of the core and are pressed through each port's own
+    cards."""
     for platform in CHAT_PLATFORMS:
-        spec = importlib.util.find_spec(f"daimon.adapters.{platform}.connection_cards")
-        assert spec is not None and spec.origin is not None, f"{platform} has a port"
-        source = Path(spec.origin).read_text()
-        assert "follow_connection_requests" in source, f"{platform} sends them"
-        assert "chat_cards.press" in source, f"{platform} takes the press"
+        sends = _source(f"daimon.adapters.{platform}.{_POLLERS[platform]}")
+        assert "connection_chat_cards.follower(" in sends, f"{platform} sends them"
+        takes = _source(f"daimon.adapters.{platform}.connection_cards")
+        assert "chat_cards.press" in takes, f"{platform} takes the press"
