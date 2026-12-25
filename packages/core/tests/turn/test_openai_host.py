@@ -20,7 +20,7 @@ from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai, runt
 from daimon.core.turn.openai_late_usage import LateUsage
 from daimon.core.turn.openai_state import OpenAIRecoveryJournal, OpenAIUsageRevisions
 from daimon.core.turn.persistence import TurnPersistence, UncertainSend
-from daimon.core.turn.prepare import ProviderPreparationRequest
+from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -513,6 +513,14 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
     assert moved.continuity.crossed_space
+
+
+async def test_openai_carries_nothing_into_a_conversation_asked_to_start_clean(composed):
+    request, *_ = composed
+    first = await prepare_openai(request)
+    clean = await prepare_openai(replace(request, reuse_existing=False))
+    assert not clean.reused and clean.session_ref is not None and first.session_ref is not None
+    assert clean.continuity == ContinuityOutcome(state="replaced")
 
 
 async def test_openai_successor_inherits_space_when_room_facts_are_unknown(composed):

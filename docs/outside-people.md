@@ -85,8 +85,15 @@ If the fitting Space changes during an answer, Daimon stops posting it. The next
 request starts a clean conversation for the room's current Space. A conversation
 with no Space recorded keeps its earlier work and takes the room's current Space
 on its next turn. While room facts are unavailable, Daimon keeps that conversation;
-its usual checks still decide whether a read or post may finish. A room read is
-checked again before its result reaches the agent.
+its usual checks still decide whether a read or post may finish.
+
+Data that Daimon fetches from an attached server is checked twice: before the request
+and before the result reaches the agent. Daimon's own reads of Discord messages are
+checked once, before the read.
+
+A routine's result is posted only in a room of the Space it was made in. A result with
+no Space recorded is posted only while the room has no known Space facts. The same rule
+covers work that one agent hands to another. Workflow posts have no Space check.
 
 Contained rooms cannot use these servers. Data-server reads use the definition of narrow
 above when checking memory access.

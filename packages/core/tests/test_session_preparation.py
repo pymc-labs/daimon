@@ -6336,6 +6336,61 @@ async def test_open_room_session_adopts_space_then_stays_during_stale_facts_and_
         await deps.anthropic.close()
 
 
+@pytest.mark.parametrize("clean", [True, False])
+async def test_a_clean_claude_conversation_carries_nothing_from_another_provider(
+    committing_sessionmaker, monkeypatch, clean
+) -> None:
+    """The thread left OpenAI. The next Claude session takes its conversation over, unless
+    the caller asked for a clean one."""
+    from daimon.core.stores.mux_state import PostgresStateStore
+    from daimon.core.turn.carry_over import carry_over_channel
+    from daimon.core.turn.prepare import bind_session
+    from mux.contracts.ids import ThreadRef
+    from mux.contracts.resources import ProviderBinding
+    from mux.state.lease import Slot
+    from mux.state.store import released_successor
+
+    deps, create, _, _, _ = await _receiver_creation_world(committing_sessionmaker, monkeypatch)
+    admission, tenant_id = create.args[1], create.keywords["tenant_id"]
+    account_id = create.keywords["session_account_id"]
+    store = PostgresStateStore(committing_sessionmaker)
+    deps = replace(deps, channel_backends=True, state_store=store)
+    channel = carry_over_channel(admission, tenant_id=tenant_id, platform="discord")
+    assert channel is not None
+    slot = Slot(
+        thread=ThreadRef(channel=channel, thread_id=_RECEIVER_THREAD), account_id=str(account_id)
+    )
+    old = ProviderBinding(
+        id=str(uuid.uuid4()),
+        thread=slot.thread,
+        provider="openai",
+        profile="openai.persistent_workspace",
+        native_refs={"session": "old-session", "account_scope": "scope-1"},
+        generation=1,
+        config_revision=0,
+        legacy_account_id=str(account_id),
+    )
+    await store.put_binding(old, expected_generation=0)
+    await store.put_binding(released_successor(old, released_at=_NOW), expected_generation=1)
+    try:
+        prepared = await bind_session(
+            deps,
+            admission,
+            tenant_id=tenant_id,
+            platform="discord",
+            external_user_id=_RECEIVER_USER,
+            thread_id=_RECEIVER_THREAD,
+            session_account_id=account_id,
+            reuse_existing=not clean,
+            now=lambda: _NOW,
+        )
+    finally:
+        await deps.anthropic.close()
+    assert not prepared.reused
+    assert (prepared.continuity == ContinuityOutcome()) is clean, prepared.continuity
+    assert ("was lost" in prepared.continuity.user_prefix) is not clean
+
+
 async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
     committing_sessionmaker, monkeypatch
 ) -> None:

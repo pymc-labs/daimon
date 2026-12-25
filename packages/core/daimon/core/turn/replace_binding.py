@@ -586,7 +586,8 @@ async def replace_binding(
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
     `carry_workspace` puts the old working files in the successor; when it cannot, the
-    old session's output files are carried instead.
+    old session's output files are carried instead. Without `carry`, nothing of the old
+    session is read: the room changed Space, or the caller asked for a clean conversation.
     """
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
@@ -680,7 +681,8 @@ async def replace_binding(
         else ContinuityOutcome(
             state="replaced",
             applied=reasons,
-            predecessor_session_id=old.session_id,
+            # Named only so its unsent framing is dropped with it (`crossed_space`).
+            predecessor_session_id=old.session_id if crossed_space else None,
             crossed_space=crossed_space,
         ),
     )

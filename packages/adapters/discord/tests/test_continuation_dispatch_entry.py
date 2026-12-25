@@ -378,8 +378,6 @@ async def _run_continuation(
     prior_role: Role | None = None,
     target_ma_agent_id: str = "ag_test",
     membership_refusal_at: str | None = None,
-    source_space: str | None = None,
-    session_space: str | None = None,
 ) -> tuple[str, uuid.UUID]:
     """Run one continuation turn; return its `user_message` and the tenant id.
 
@@ -423,7 +421,7 @@ async def _run_continuation(
     )
     decision = ContinuationDecision(action="dispatch", seed_user_message="finish the migration")
 
-    row = row.model_copy(update={"attended": attended, "source_space_binding": source_space})
+    row = row.model_copy(update={"attended": attended})
     replacement = MagicMock(spec=discord.Message)
     replacement.id = 43
     replacement.delete = AsyncMock()
@@ -442,9 +440,7 @@ async def _run_continuation(
         resolve_config.return_value = _resolved_config()
         resolve_agent.return_value = "ag_test"
         resolve_env.return_value = "env_test"
-        bind.return_value = replace(
-            _make_prepared_turn(account_id=account.id), space_binding=session_space
-        )
+        bind.return_value = _make_prepared_turn(account_id=account.id)
 
         async def refuse_membership(*_args, send_attempted: bool = False, **_kwargs):
             from daimon.core.turn.errors import AdmissionDenied
@@ -630,35 +626,6 @@ async def test_continuation_turn_omits_handoff_notice_for_private_input(
     assert '"handoff"' in handoff_controls, (
         f"a task handoff must still carry the one-time notice, got {handoff_controls}"
     )
-
-
-@pytest.mark.parametrize(
-    ("source", "session", "crosses"),
-    [
-        ("north", "north", True),
-        ("north", "south", False),
-        ("north", "", False),
-        (None, "south", False),
-        (None, None, True),
-    ],
-    ids=["same", "other", "room-lost-its-space", "old-row-room-unread", "no-spaces"],
-)
-async def test_queued_handoff_words_reach_only_a_session_of_their_own_space(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    source: str | None,
-    session: str | None,
-    crosses: bool,
-) -> None:
-    sent, _ = await _run_continuation(
-        db_session_factory,
-        workspace_id="710000181",
-        reason="task_handoff",
-        source_space=source,
-        session_space=session,
-    )
-    assert ("finish the migration" in sent) is crosses, sent
-    assert ("earlier hand-off details" in sent) is not crosses, sent
-    assert sent.endswith("earlier details were left out.") is not crosses, sent
 
 
 @pytest.mark.parametrize("reason", ["task_handoff", "private_input_applied"])

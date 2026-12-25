@@ -347,13 +347,13 @@ def make_discord_poster(
                 return False
             if await creator_still_cleared(job) is not None:
                 return False
-            if gate is not None and await gate.space_changed(job):
-                return False
             if isinstance(destination, discord.TextChannel | discord.Thread):
                 placement = await channel_placement(destination, fetch_channel)
                 if placement is None or job.created_by_user_id is None:
                     return False
                 parent, category, _guild, permissions = placement
+                if gate is not None and await gate.space_changed(job, parent_channel_id=parent):
+                    return False
                 policy = await clear_creator(
                     sessionmaker, job, platform="discord", membership_resolver=membership_resolver
                 )
@@ -621,7 +621,7 @@ def make_discord_poster(
             # A result made outside a room that outsiders can now read stays out of it.
             log.info("routine.delivery_refused", routine_id=str(job.id), reason=decision.reason)
             return DeliveryOutcome(status="skipped", note=room_stop_words(AUDIENCE_CONTAINED))
-        if await gate.space_changed(job):
+        if await gate.space_changed(job, parent_channel_id=parent_channel_id):
             return DeliveryOutcome(status="skipped", note=room_stop_words(ROOM_ACCESS_CHANGED))
         if not decision:
             log.info("routine.delivery_refused", routine_id=str(job.id), reason="protected_channel")
@@ -633,7 +633,7 @@ def make_discord_poster(
             outsiders read while a long result is still going out."""
             # `shadow` logged its record at the first check; only `on` refuses a chunk.
             if gate.mode != "on" or not gate.stored.recorded:
-                if await gate.space_changed(job):
+                if await gate.space_changed(job, parent_channel_id=parent_channel_id):
                     return DeliveryOutcome(
                         status="skipped", note=room_stop_words(ROOM_ACCESS_CHANGED)
                     )
@@ -659,7 +659,7 @@ def make_discord_poster(
             if again.reason == AUDIENCE_CONTAINED:
                 log.info("routine.delivery_refused", routine_id=str(job.id), reason=again.reason)
                 return DeliveryOutcome(status="skipped", note=room_stop_words(AUDIENCE_CONTAINED))
-            if await gate.space_changed(job):
+            if await gate.space_changed(job, parent_channel_id=parent_channel_id):
                 return DeliveryOutcome(status="skipped", note=room_stop_words(ROOM_ACCESS_CHANGED))
             return None
 

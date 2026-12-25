@@ -755,7 +755,7 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
-            carry=not crossed_space,
+            carry=request.reuse_existing and not crossed_space,
             crossed_space=crossed_space,
             create=successor,
             now=request.now(),

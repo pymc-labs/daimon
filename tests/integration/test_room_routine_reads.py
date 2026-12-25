@@ -42,7 +42,9 @@ from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.agent_memory_stores import insert_memory_store
+from daimon.core.stores.audience_facts import publish_facts
 from daimon.core.stores.discord_admission_kv import mark_material_change
+from daimon.core.stores.discord_raw_facts import replace_raw_facts
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import create_routine, get_routine, update_routine
 from daimon.core.stores.shared_channels import mark_channel_shared
@@ -297,7 +299,8 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
     await _start(world)
     thread_case = scenario in ("archived thread", "locked thread", "unlisted thread")
     unlisted = scenario in ("archived thread", "unlisted thread")
-    if scenario in ("unpinned viewers change", "fitting space changes"):
+    spaces_change = scenario in ("unpinned viewers change", "fitting space changes")
+    if spaces_change:
         first = {**_ROOM_SPACE["member"], "rooms": []}
         spaces = {"member": first}
         if scenario == "fitting space changes":
@@ -312,6 +315,23 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
     if unlisted:
         (thread,) = [t for t in world.discord.server.threads if t["id"] == THREAD]
         world.discord.server.threads.remove(thread)
+        # The stored facts no longer list the thread either.
+        now, raw = datetime.now(UTC), world.room.raw
+        async with world.sessions.begin() as db:
+            generation = await publish_facts(
+                db,
+                tenant_id=world.room.tenant_id,
+                rooms={room: row for room, row in world.room.rows.items() if room != THREAD},
+                now=now,
+                fresh_until=now + timedelta(minutes=3),
+            )
+            await replace_raw_facts(
+                db,
+                tenant_id=world.room.tenant_id,
+                facts=replace(raw, channels=tuple(c for c in raw.channels if c.id != THREAD)),
+                generation=generation,
+                now=now,
+            )
 
         async def fetch_archived(request):
             if request.url.path == f"/api/v10/channels/{THREAD}":
@@ -433,6 +453,9 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
     assert finished.delivery_payload is not None
     assert "There are 28." in str(finished.delivery_payload)
     assert finished.destination_id == (THREAD if thread_case else GENERAL)
+    # The unpinned Spaces have no stored facts yet when the run starts.
+    space = {} if spaces_change else {"space_binding": "member"}
+    assert finished.delivery_hold == {"held": False} | space
     assert not any(
         f"insert into {table}" in stmt.lower()
         for table in ("thread_sessions", "turn_origins", "thread_lease")

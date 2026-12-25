@@ -33,6 +33,7 @@ from daimon.core.turn.gemini import (
     GeminiUsageRuntime,
 )
 from daimon.core.turn.prepare import (
+    ContinuityOutcome,
     PreparedTurn,
     ProviderPreparationRequest,
     admitted_session_scope,
@@ -277,8 +278,7 @@ async def test_fresh_preparation_creates_empty_slot_then_replaces_binding(host: 
     assert replaced is not None and not second.reused
     assert (replaced.id, replaced.generation) == (retained.id, retained.generation + 1)
     assert second.session_ref != first.session_ref
-    assert second.continuity.state in {"replaced", "replaced_after_loss"}
-    assert "summar" not in second.continuity.user_prefix
+    assert second.continuity == ContinuityOutcome(state="replaced"), "nothing is carried over"
 
 
 @pytest.mark.parametrize("failure", ["runtime", "deployment", "tenant", "revision"])

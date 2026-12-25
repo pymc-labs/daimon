@@ -67,7 +67,7 @@ from daimon.core.provider_routine import (
     refusal_text,
     run_provider_routine,
 )
-from daimon.core.room_space import room_space_binding
+from daimon.core.room_space import routine_space_binding
 from daimon.core.routine_delivery import (
     DirectPost,
     agent_delivered_itself,
@@ -585,14 +585,8 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         return
     assert subject.created_by_user_id is not None  # admission refuses an ownerless fire
     platform, account_id, fire_hold = verdict.platform, verdict.account_id, verdict.hold
-    space_binding = (
-        await room_space_binding(
-            sm,
-            of_routine(subject, platform=platform, owner=account_id),
-            clock=lambda: datetime.now(UTC),
-        )
-        if platform == "discord" and subject.destination_kind in ("channel", "thread")
-        else None
+    space_binding = await routine_space_binding(
+        sm, subject, platform=platform, clock=lambda: datetime.now(UTC)
     )
 
     # Admission gate: per-tenant balance — independent of Stripe config.

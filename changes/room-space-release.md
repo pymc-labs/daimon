@@ -4,4 +4,5 @@
   files, hand-off summary and queued hand-off work stay behind, and the agent is told so
   that it can ask. Earlier messages that the room's readers can open may still
   be given to it. Daimon keeps the conversation when it cannot read the room's
-  facts. Room reads are checked again before the agent uses them.
+  facts. Data from an attached server is checked again before the agent uses it.
+  A routine's result is not posted in a room of another Space.

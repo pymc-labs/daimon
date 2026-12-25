@@ -150,6 +150,8 @@ from daimon.core.channel_budget_notice import drain_budget_notices, run_budget_a
 from daimon.core.channel_listing import run_channel_listing
 from daimon.core.config import Settings, env_dm_policy, serves_discord_guild
 from daimon.core.continuity.continuation import (
+    HANDOFF_WORK_LEFT_OUT,
+    HANDOFF_WORK_LOSS,
     ContinuationDecision,
     check_wake_responder,
     continuation_attended,
@@ -293,7 +295,6 @@ from daimon.core.turn.prepare import (
     PreparedTurn,
     admitted_session_scope,
     bind_session,
-    room_space_for_turn,
 )
 from daimon.core.turn.protection import (
     ConfirmedProtection,
@@ -705,8 +706,18 @@ class _TurnFailureSurface:
     discard_card_for_retry: Callable[[], Awaitable[None]] | None = None
     #: The Private answer this turn may offer (`audience_hold` `on` or `shadow` only).
     private_offer: PrivateOffer | None = None
-    #: Whether gate A refused an output of this turn (its audience latch failed).
+    #: Whether gate A stopped this turn's answer for outside readers.
     audience_refused: Callable[[], bool] | None = None
+
+
+def stopped_for_outsiders(current: DiscordTurnLifecycle) -> bool:
+    """Whether gate A stopped this answer because people outside the team can read the room.
+
+    Only that stop offers the Private answer, which says so. A changed Space or facts that
+    could not be checked say nothing about outsiders."""
+    latch = current.audience_latch
+    refusal = latch.refusal if latch is not None and latch.failed else None
+    return refusal is not None and refusal.detail == AUDIENCE_CONTAINED
 
 
 async def end_card_refused_by_the_room(
@@ -5438,20 +5449,7 @@ class DaimonBot(commands.Bot):
 
         watch.session_id = prepared.ma_session_id
 
-        room_space = (
-            await room_space_for_turn(
-                self.runtime.turn_deps,
-                admission,
-                tenant_id=tenant_id,
-                platform="discord",
-                now=lambda: datetime.now(UTC),
-            )
-            if row.reason == "task_handoff" and row.source_space_binding is None
-            else prepared.space_binding
-        )
-        work_left_out = row.reason == "task_handoff" and not handoff_work_may_cross(
-            row, destination=prepared.space_binding, room=room_space
-        )
+        work_left_out = not handoff_work_may_cross(row, destination=prepared.space_binding)
 
         marked_message_id: str | None = None
         if prepared.mapping_id is not None and lifecycle.final_message_id is not None:
@@ -5493,15 +5491,11 @@ class DaimonBot(commands.Bot):
         session_state = prepared.continuity.session_state()
         if work_left_out:
             session_state = session_state.model_copy(
-                update={"lost": (*session_state.lost, "earlier hand-off details")}
+                update={"lost": (*session_state.lost, HANDOFF_WORK_LOSS)}
             )
         if session_state.state == "continued" and not session_state.lost:
             session_state = None
-        seed_message = (
-            "Ask the person what they wanted to continue; earlier details were left out."
-            if work_left_out
-            else decision.seed_user_message or ""
-        )
+        seed_message = HANDOFF_WORK_LEFT_OUT if work_left_out else decision.seed_user_message or ""
 
         async def _reseed_continuation_message() -> str:
             async with self.runtime.sessionmaker() as session:
@@ -6673,18 +6667,7 @@ class DaimonBot(commands.Bot):
         # fresh one, and the watermark write and error card must read THAT one.
         lifecycle_holder: list[DiscordTurnLifecycle] = [lifecycle]
         if surface.private_offer is not None:
-
-            def _audience_refused() -> bool:
-                # Only a room outsiders can read offers the Private answer: a room whose
-                # audience could not be confirmed may have none.
-                latch = lifecycle_holder[0].audience_latch
-                return (
-                    latch is not None
-                    and latch.failed
-                    and (latch.refusal is None or latch.refusal.detail != AUDIENCE_UNCONFIRMED)
-                )
-
-            surface.audience_refused = _audience_refused
+            surface.audience_refused = lambda: stopped_for_outsiders(lifecycle_holder[0])
 
         async def _end_card_with_error(text: str) -> None:
             """Turn the still-pending card into the error; raises only if nothing showed."""

@@ -102,13 +102,16 @@ async def test_queued_handoff_work_stays_in_its_source_space(
         requested_work="private facts from north",
         source_space_binding="north",
     )
-    assert handoff_work_may_cross(row, destination="north", room="north")
-    assert not handoff_work_may_cross(row, destination="south", room="south")
-    assert handoff_work_may_cross(row, destination=None, room=None)
+    assert handoff_work_may_cross(row, destination="north")
+    assert not handoff_work_may_cross(row, destination="south")
+    assert not handoff_work_may_cross(row, destination="")
+    assert handoff_work_may_cross(row, destination=None)
     legacy = row.model_copy(update={"source_space_binding": None})
-    assert handoff_work_may_cross(legacy, destination="north", room="north")
-    assert not handoff_work_may_cross(legacy, destination="south", room="north")
-    assert not handoff_work_may_cross(legacy, destination="north", room=None)
+    assert handoff_work_may_cross(legacy, destination=None)
+    assert not handoff_work_may_cross(legacy, destination="north")
+    assert not handoff_work_may_cross(legacy, destination="")
+    own_answer = legacy.model_copy(update={"reason": "private_input_applied"})
+    assert handoff_work_may_cross(own_answer, destination="north"), "no other agent's work"
 
 
 async def test_a_continuation_with_no_requested_work_is_recordable(

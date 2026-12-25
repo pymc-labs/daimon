@@ -1,6 +1,7 @@
 """Regression: recovery adopts only a session matching the current decision, and decides again before its send."""
 
 import asyncio
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -29,6 +30,7 @@ from daimon.core.turn.run import _replace_dead_session, _replace_dead_session_lo
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.room_spaces import put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
@@ -110,6 +112,8 @@ async def _dead_session_turn(
     replay: bool = False,
     dead: bool = True,
     refused: bool = False,
+    channel: str = "vault",
+    archived: bool = False,
 ):
     """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -127,7 +131,8 @@ async def _dead_session_turn(
     bodies, batches = [], []
     router = _router(
         session_bodies=bodies,
-        dead_session_ids={"sess_old"} if dead else set(),
+        dead_session_ids={"sess_old"} if dead and not archived else set(),
+        archived_session_ids={"sess_old"} if archived else None,
         sent_batches=batches,
         events_by_session={"sess_old": _archived_session_log()} if replay else None,
         refused_session_ids=frozenset({"sess_old"} if refused else ()),
@@ -137,7 +142,7 @@ async def _dead_session_turn(
     env = ma_environment(id="env_1", tenant_id=tenant.id)
     admission = _admission(account_id=account.id, agent=agent, env=env)
     if vault:
-        place = build_turn_place(channel_id="vault", thread_id=thread_id)
+        place = build_turn_place(channel_id=channel, thread_id=thread_id)
         grant = AdmissionGrant(
             tenant_id=tenant.id,
             subject=build_subject(is_admin=False, platform_user_id="user-1"),
@@ -145,13 +150,13 @@ async def _dead_session_turn(
             turn_place=place,
             agent=build_agent_ref(agent.name, agent.metadata, "daimon"),
             run_place=place,
-            channel_id="vault",
+            channel_id=channel,
             thread_id=thread_id,
             is_dm=False,
             human_invocation=True,
         )
         admission = replace(
-            admission, grant=grant, origin_channel_id="vault", origin_thread_id=thread_id
+            admission, grant=grant, origin_channel_id=channel, origin_thread_id=thread_id
         )
     prepared = _prepared_turn(
         deps=deps,
@@ -332,6 +337,157 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     assert any(
         block["type"] == "image" for event in recovered_events[0] for block in event["content"]
     )
+
+
+@pytest.mark.parametrize(
+    ("made_in", "session_space", "room_now", "resent"),
+    [
+        ("north", "north", "south", False),
+        ("north", None, "south", False),
+        (None, None, "south", False),
+        ("south", "south", "south", True),
+        ("north", "north", "facts unknown", True),
+        (None, None, "facts unknown", True),
+    ],
+)
+async def test_recovery_sends_queued_handoff_words_only_into_their_own_space(
+    db_session, db_committing_engine, made_in, session_space, room_now, resent
+) -> None:
+    """A wake's own message carries the queued words. The first send went to a session that
+    could take them; the room's facts, read again at recovery, decide the second."""
+    from daimon.core.continuity.continuation import HANDOFF_WORK_LEFT_OUT
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.task_continuations import record_continuation
+    from daimon.core.turn_origin import HandoffNotice, render_turn_origin, turn_origin
+
+    room, thread_id = "910000000000000002", "910000000000000003"
+    words = "summarize the north numbers"
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id=thread_id, vault=True, channel=room
+    )
+    grant = replace(prepared.admission.grant, platform="discord", public_thread=True)
+    prepared = replace(
+        prepared, admission=replace(prepared.admission, grant=grant), space_binding=session_space
+    )
+    unknown = room_now == "facts unknown"
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=make_snapshot(space_binding=session_space),
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        await put_room_in_space(
+            db,
+            tenant_id=tenant.id,
+            guild_id="910000000000000001",
+            room=room,
+            space="south" if unknown else room_now,
+            people=["user-1"],
+            threads=[thread_id],
+            now=datetime.now(UTC) - timedelta(hours=unknown),
+        )
+        row = await record_continuation(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id=room,
+            thread_id=thread_id,
+            requester_account_id=prepared.admission.account_id,
+            requester_external_user_id="user-1",
+            target_ma_agent_id=prepared.admission.agent.id,
+            target_name="daimon",
+            reason="task_handoff",
+            attended=True,
+            idempotency_key=uuid.uuid4(),
+            requested_work=words,
+            source_space_binding=made_in,
+        )
+    async with turn_origin(
+        factory,
+        tenant_id=tenant.id,
+        account_id=prepared.admission.account_id,
+        platform="discord",
+        parent_channel_id=room,
+        thread_id=thread_id,
+        responder_ma_agent_id=prepared.admission.agent.id,
+        responder_name="daimon",
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ) as origin:
+        notice = HandoffNotice(
+            from_name="north agent",
+            from_ma_agent_id="ag_0",
+            requested_by="<@user-1>",
+            requested_work=words,
+            workspace="history_only",
+        )
+        message = render_turn_origin(origin, handoff=notice, effective_is_admin=False)
+
+        async def reseed() -> str:
+            return f"{message}\n{words}"
+
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id=thread_id,
+            origin="handoff",
+            user_message=f"{message}\n{words}",
+            reseed_user_message=reseed,
+            continues=row,
+        )
+    assert outcome.recovered and outcome.state.error is None
+    (sent,) = _texts(batches, "sess_1")
+    assert (words in sent) is resent, sent
+    assert (HANDOFF_WORK_LEFT_OUT in sent) is not resent, sent
+    assert ("earlier hand-off details" in sent) is not resent, sent
+    assert sent.count("<turn_controls>") == 1
+    assert f'"origin_context_id": "{origin.id}"' in sent
+
+
+@pytest.mark.parametrize(("room_now", "resent"), [("south", False), ("north", True)])
+@pytest.mark.parametrize("results", ["The north total is 28.", ""], ids=["ran", "none-approved"])
+async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_space(
+    db_session, db_committing_engine, room_now, resent, results
+) -> None:
+    """A send can fail after the approved calls ran. They never run twice, and what they
+    returned in one Space is not sent into another."""
+    from daimon.core.turn.mutation_gate import send_prefix
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-calls", vault=True, archived=True
+    )
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=make_snapshot(space_binding="north"),
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+
+    async def space() -> str:
+        return room_now
+
+    async def ran() -> str:
+        return results
+
+    async with send_prefix(ran):
+        outcome = await run_prepared(
+            deps,
+            replace(prepared, space_binding="north"),
+            tenant_id=tenant.id,
+            thread_id="thread-calls",
+            request_text="hello",
+            recovery_space_check=space,
+        )
+    assert outcome.recovered and outcome.state.error is None
+    (sent,) = _texts(batches, "sess_1")
+    assert ("The north total is 28." in sent) is (resent and bool(results))
+    assert (run_module.CALL_RESULTS_LEFT_OUT in sent) is (not resent and bool(results))
 
 
 @pytest.mark.parametrize(

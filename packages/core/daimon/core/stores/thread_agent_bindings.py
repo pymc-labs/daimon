@@ -10,7 +10,7 @@ from typing import Literal, cast
 
 from daimon.core._models import ThreadAgentBinding
 from daimon.core.continuity.handoff import HandoffRefusedInSetupThread
-from daimon.core.session_compat import space_binding_changed
+from daimon.core.session_compat import work_may_enter
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import ThreadAgentBindingRow
 from sqlalchemy import func, or_, select, update
@@ -591,18 +591,13 @@ async def take_handoff_summary(
         return None  # someone else's conversation: theirs to take
     row.handoff_summary = None
     await session.flush()
-    recorded_space = record.get("space_binding")
-    if not isinstance(recorded_space, str) and space_binding is not None:
-        if omitted is not None:
-            omitted.append("hand-off summary")
-        return None  # an unknown source cannot be delivered into a known room Space
-    if space_binding_changed(
-        recorded_space if isinstance(recorded_space, str) else None, space_binding
-    ):
+    recorded = record.get("space_binding")
+    recorded_space = recorded if isinstance(recorded, str) else None
+    if not work_may_enter(recorded_space, space_binding):
         if omitted is not None:
             omitted.append("hand-off summary")
         return None
     origin, summary = record.get("from"), record.get("summary")
     if not isinstance(origin, str) or not isinstance(summary, str) or not summary:
         return None
-    return origin, summary, recorded_space if isinstance(recorded_space, str) else None
+    return origin, summary, recorded_space

@@ -767,7 +767,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
-            carry=not space_label.changed,
+            carry=request.reuse_existing and not space_label.changed,
             crossed_space=space_label.changed,
             create=successor,
             now=request.now(),

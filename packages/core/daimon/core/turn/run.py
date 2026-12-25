@@ -36,6 +36,11 @@ from daimon.core.confirmation import (
 )
 from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.context_provider import ContextHook, ContextRequest, LoadedProvider
+from daimon.core.continuity.continuation import (
+    HANDOFF_WORK_LEFT_OUT,
+    HANDOFF_WORK_LOSS,
+    handoff_work_may_cross,
+)
 from daimon.core.errors import TurnError
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.features.snapshot import deployment_on
@@ -173,6 +178,7 @@ from daimon.core.turn.lifecycle import (
     acknowledge,
 )
 from daimon.core.turn.mcp_context import mcp_context_prefix, tool_permission
+from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
 from daimon.core.turn.output import (
     OutputAuthorization,
@@ -1490,6 +1496,24 @@ async def _restore_handoff_summary(
         log.warning("turn.handoff_summary_restore_failed", error=type(error).__name__)
 
 
+#: Sent for what approved calls returned before the room changed Space.
+CALL_RESULTS_LEFT_OUT = (
+    "The approved calls ran before this room's data access changed, so their results were "
+    "left out. Do not run them again unless the person asks."
+)
+
+
+def _call_results_left_out(
+    results: Callable[[], Awaitable[str]],
+) -> Callable[[], Awaitable[str]]:
+    """The send prefix after a Space change: that approved calls ran, not what they returned."""
+
+    async def prefix() -> str:
+        return CALL_RESULTS_LEFT_OUT if await results() else ""
+
+    return prefix
+
+
 #: A queued notice older than this is about a failure the thread has moved past.
 _NOTICE_TTL = timedelta(days=1)
 #: Read here as a loss of this session; a process that does not know it shows the sentence.
@@ -1497,6 +1521,12 @@ OMITTED_SUMMARY_NOTICE = (
     "The hand-off summary was left out because this room's data access changed. "
     "Ask the person for what you need to continue."
 )
+#: Read here as the losses of a Space change, for the same reason.
+CROSSED_SPACE_NOTICE = (
+    "This room's data access changed, so this is a clean session. The earlier conversation, "
+    "tool results, files, hand-off summary and carried context were left behind."
+)
+_LOSS_NOTICES = frozenset({OMITTED_SUMMARY_NOTICE, CROSSED_SPACE_NOTICE})
 
 
 async def _with_agent_notices(
@@ -1534,19 +1564,23 @@ async def _with_agent_notices(
     except SQLAlchemyError as error:  # notices are advisory; never block the turn
         log.warning("turn.agent_notices_take_failed", error=type(error).__name__)
         taken, restarted = [], False
-    omitted = OMITTED_SUMMARY_NOTICE in taken
-    notices = [text for text in taken if text != OMITTED_SUMMARY_NOTICE]
+    notices = [text for text in taken if text not in _LOSS_NOTICES]
     if restarted:
         notices.append(GITHUB_KEY_RESTART_NOTICE)
-    if omitted:
+    if not _LOSS_NOTICES.isdisjoint(taken):
         from daimon.core.turn_origin import with_session_loss
 
-        state = prepared.continuity.session_state()
-        user_message = with_session_loss(user_message, state, ["hand-off summary"])
+        continuity = prepared.continuity
+        if CROSSED_SPACE_NOTICE in taken:
+            told_as = "replaced" if continuity.state == "continued" else continuity.state
+            continuity = replace(continuity, state=told_as, crossed_space=True)
+        state = continuity.session_state()
+        omitted = ["hand-off summary"] if OMITTED_SUMMARY_NOTICE in taken else []
+        user_message = with_session_loss(user_message, state, omitted)
         original_reseed = reseed_user_message
 
         async def reseed_with_loss() -> str:
-            return with_session_loss(await original_reseed(), state, ["hand-off summary"])
+            return with_session_loss(await original_reseed(), state, omitted)
 
         reseed_user_message = reseed_with_loss
     if not notices:
@@ -1561,13 +1595,21 @@ async def _with_agent_notices(
 
 
 def _untold_notices(
-    taken: Sequence[str], *, omitted_summary: bool, sent: bool, succeeded: bool
+    taken: Sequence[str],
+    *,
+    omitted_summary: bool,
+    crossings: Sequence[int],
+    sent: bool,
+    succeeded: int,
 ) -> list[str]:
-    """What the next turn must still hear, each once. A left-out summary counts as told only
-    when the message that said so was accepted."""
-    untold = [] if sent else [text for text in taken if text != OMITTED_SUMMARY_NOTICE]
+    """What the next turn must still hear, each once. A loss counts as told only when the
+    message that said so was accepted: `crossings` holds, for each move to a clean session,
+    how many of the turn's `succeeded` sends came before it."""
+    untold = [] if sent else [text for text in taken if text not in _LOSS_NOTICES]
     if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken) and not succeeded:
         untold.append(OMITTED_SUMMARY_NOTICE)
+    if crossings and succeeded <= crossings[-1]:
+        untold.append(CROSSED_SPACE_NOTICE)
     return untold
 
 
@@ -1706,6 +1748,12 @@ async def run_prepared_turn(
             reseed_user_message=reseed_user_message,
             now=now(),
         )
+    chat = origin in _CHAT_RENDERED_ORIGINS
+    crossings = (
+        [0]
+        if chat and (prepared.continuity.crossed_space or CROSSED_SPACE_NOTICE in taken_notices)
+        else []
+    )
     kept = await _keep_question(
         deps,
         prepared,
@@ -1850,6 +1898,8 @@ async def run_prepared_turn(
                     direct_mention_message_id=direct_mention_message_id,
                     mention_check=mention_check,
                     recovery_space_check=recovery_space_check,
+                    continues=continues,
+                    crossings=crossings if chat else None,
                 )
     except BaseException as exc:
         if sent and isinstance(exc, AdmissionDenied):
@@ -1876,8 +1926,9 @@ async def run_prepared_turn(
             _untold_notices(
                 taken_notices,
                 omitted_summary=bool(omitted_summary),
+                crossings=crossings,
                 sent=bool(sent),
-                succeeded=bool(send_succeeded),
+                succeeded=len(send_succeeded),
             ),
             tenant_id=tenant_id,
             platform=platform,
@@ -1939,8 +1990,9 @@ async def run_prepared_turn(
                 *_untold_notices(
                     taken_notices,
                     omitted_summary=bool(omitted_summary),
+                    crossings=crossings,
                     sent=bool(sent),
-                    succeeded=bool(send_succeeded),
+                    succeeded=len(send_succeeded),
                 ),
                 *(() if failed else mcp_failure_notices(result.state.mcp_failures)),
                 *((LOST_WORKSPACE_NOTICE,) if lost else ()),
@@ -2091,6 +2143,8 @@ async def run_prepared_turn_impl(
     direct_mention_message_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
     recovery_space_check: Callable[[], Awaitable[str | None]] | None = None,
+    continues: TaskContinuationRow | None = None,
+    crossings: list[int] | None = None,
 ) -> RunOutcome:
     """Run one turn against `prepared`'s session; on a dead-session (404)
     signature, recover exactly once: mark the stale mapping dead, create a
@@ -3581,6 +3635,8 @@ async def run_prepared_turn_impl(
             active_mapping_id_cell[0] = new_mapping_id
             active_persistence_cell[0] = None
             recovered_cell[0] = True
+            if recovery.crossed_space and crossings is not None:
+                crossings.append(len(SEND_SUCCEEDED.get() or ()))
 
             # The session this turn was bound to is gone, so whatever the bind
             # decided has been overtaken: this is a replacement after a loss.
@@ -3666,11 +3722,28 @@ async def run_prepared_turn_impl(
             # died. What goes instead is this loss's own framing -- daimon's
             # words on the privileged channel where the replacement's model
             # takes one, the quoted conversation always in the user message.
-            reseed = (
-                (clean_user_message if clean_user_message is not None else user_message)
-                if recovery.crossed_space
-                else await reseed_user_message()
+            recovered_space = (
+                recovery.snapshot.space_binding
+                if recovery.snapshot is not None
+                else prepared.space_binding
             )
+            # The first send took a hand-off's queued words; the room may refuse them now.
+            handoff_left_out = (
+                continues is not None
+                and handoff_work_may_cross(continues, destination=prepared.space_binding)
+                and not handoff_work_may_cross(continues, destination=recovered_space)
+            )
+            fresh_controls = recovery.crossed_space or handoff_left_out
+            told_state = continuity_cell[0].session_state()
+            if handoff_left_out:
+                reseed = HANDOFF_WORK_LEFT_OUT
+                told_state = told_state.model_copy(
+                    update={"lost": (*told_state.lost, HANDOFF_WORK_LOSS)}
+                )
+            elif recovery.crossed_space:
+                reseed = clean_user_message if clean_user_message is not None else user_message
+            else:
+                reseed = await reseed_user_message()
             # A replacement needs the full state even if the old session already
             # had it. Reuse this turn's single read, only for the same principal
             # and repo-binding agent under an equally eligible admission.
@@ -3696,6 +3769,13 @@ async def run_prepared_turn_impl(
                 _mirror_cancel(cancel, fresh_cancel), name="turn.cancel_mirror"
             )
             notice_claiming = SEND_CLAIM.set(notice_claim) if notice_claim is not None else None
+            call_results = initial_send_prefix.get()
+            leaving_results = (
+                initial_send_prefix.set(_call_results_left_out(call_results))
+                # An attempted send already ran them; otherwise they run in the room as it is.
+                if recovery.crossed_space and call_results is not None and SEND_ATTEMPTED.get()
+                else None
+            )
             try:
                 sent = SEND_ATTEMPTED.get()
                 async with persisted(
@@ -3710,10 +3790,7 @@ async def run_prepared_turn_impl(
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
                     controls = ""
-                    if (
-                        recovery.crossed_space
-                        and (origin_id := current_origin_id.get()) is not None
-                    ):
+                    if fresh_controls and (origin_id := current_origin_id.get()) is not None:
                         async with deps.sessionmaker() as db:
                             current_origin = await get_live_origin(
                                 db,
@@ -3732,20 +3809,16 @@ async def run_prepared_turn_impl(
                                     current_origin,
                                     effective_is_admin=recovery_admission.is_admin,
                                     features=recovery_admission.features,
-                                    session_state=continuity_cell[0].session_state(),
+                                    session_state=told_state,
                                 )
                                 + "\n"
                             )
-                    if recovery.crossed_space:
+                    if fresh_controls:
                         # One control block: the message's own when it brought one.
                         own = request_text is None and reseed.startswith("<turn_controls>")
                         reseed = reseed if own else controls + reseed
                         if own or omitted_summary:
-                            reseed = with_session_loss(
-                                reseed,
-                                continuity_cell[0].session_state(),
-                                list(omitted_summary),
-                            )
+                            reseed = with_session_loss(reseed, told_state, list(omitted_summary))
                     reseeded_message = _frame_user_message(
                         prefix=(
                             await briefing(recovery_admission, fresh_cancel)
@@ -3772,11 +3845,7 @@ async def run_prepared_turn_impl(
                         admission=recovery.admission or prepared.admission,
                         lifecycle=new_lifecycle,
                         prior=getattr(new_lifecycle, "output_authorization", None),
-                        space_binding=(
-                            recovery.snapshot.space_binding
-                            if recovery.snapshot is not None
-                            else prepared.space_binding
-                        ),
+                        space_binding=recovered_space,
                     )
                     with (
                         output_authorization(recovery_guard)
@@ -3828,6 +3897,8 @@ async def run_prepared_turn_impl(
             finally:
                 if notice_claiming is not None:
                     SEND_CLAIM.reset(notice_claiming)
+                if leaving_results is not None:
+                    initial_send_prefix.reset(leaving_results)
                 await cancel_and_drain(mirror_task)
         except Exception as exc:
             if isinstance(exc, AdmissionDenied) and exc.reason == "membership_unavailable":

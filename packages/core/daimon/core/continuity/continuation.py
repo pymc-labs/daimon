@@ -40,7 +40,7 @@ from daimon.core.continuity.messages import (
     render_wake_target_changed,
 )
 from daimon.core.errors import DaimonError
-from daimon.core.session_compat import space_binding_changed
+from daimon.core.session_compat import work_may_enter
 from daimon.core.setup_conversations import get_setup_agent
 from daimon.core.stores.credential_requests import get_credential_request_by_idempotency_key
 from daimon.core.stores.domain import (
@@ -205,19 +205,17 @@ class ContinuationDecision(BaseModel):
     seed_user_message: str | None = None
 
 
-def handoff_work_may_cross(
-    row: TaskContinuationRow, *, destination: str | None, room: str | None
-) -> bool:
-    """Whether queued hand-off words belong to this session's room Space.
+#: What the agent is asked instead of queued words that may not enter the room, and the
+#: loss its turn controls name.
+HANDOFF_WORK_LEFT_OUT: Final = (
+    "Ask the person what they wanted to continue; earlier details were left out."
+)
+HANDOFF_WORK_LOSS: Final = "earlier hand-off details"
 
-    An older process leaves the source unknown. Its work still runs when the room has no
-    known Space, or when this session carries the room's own label.
-    """
-    if row.reason != "task_handoff":
-        return True
-    if row.source_space_binding is None:
-        return destination is None or room == destination
-    return not space_binding_changed(row.source_space_binding, destination)
+
+def handoff_work_may_cross(row: TaskContinuationRow, *, destination: str | None) -> bool:
+    """Whether queued hand-off words belong to the Space of the room they would enter."""
+    return row.reason != "task_handoff" or work_may_enter(row.source_space_binding, destination)
 
 
 #: A watch's wake: `watch_fired` reports in its bound thread; `watch_report` in the

@@ -34,7 +34,10 @@ from daimon.core.fire.subject import RoutineFacts
 from daimon.core.membership import MembershipResolver
 from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.outside_place import place_github
+from daimon.core.room_space import routine_space_binding
 from daimon.core.rule_views import routine_destination_channel
+from daimon.core.session_compat import work_may_enter
+from daimon.core.stores.routines import FAILURE_NOTICE
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -300,32 +303,22 @@ class DeliveryGate:
             mode=self.mode,
         )
 
-    async def space_changed(self, row: DeliveryFacts) -> bool:
-        """Whether the room's result would cross the Space that admitted its fire."""
-        expected = self.stored.space_binding
-        if expected is None:
-            return False
-        from daimon.core.call_place import of_routine
-        from daimon.core.room_space import room_space_binding
-        from daimon.core.stores.identity import find_platform_principal
+    async def space_changed(self, row: DeliveryFacts, *, parent_channel_id: str | None) -> bool:
+        """Whether the result was made for another Space than the one its room has.
 
-        if row.created_by_user_id is None:
-            return True
-        async with self.sessionmaker() as db:
-            principal = await find_platform_principal(
-                db,
-                tenant_id=row.tenant_id,
-                platform=self.platform,
-                external_id=row.created_by_user_id,
-            )
-        if principal is None:
-            return True
-        current = await room_space_binding(
+        A result that recorded no Space may come from any, so a room with a known one refuses
+        it. A failure notice holds Daimon's own words and nothing the run made.
+        """
+        if row.delivery_note == FAILURE_NOTICE:
+            return False
+        current = await routine_space_binding(
             self.sessionmaker,
-            of_routine(row, platform=self.platform, owner=principal.account_id),
+            row,
+            platform=self.platform,
+            parent_channel_id=parent_channel_id,
             clock=lambda: datetime.now(UTC),
         )
-        return current is not None and current != expected
+        return not work_may_enter(self.stored.space_binding, current)
 
 
 async def delivery_gate(

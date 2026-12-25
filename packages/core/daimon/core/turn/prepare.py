@@ -2189,7 +2189,7 @@ async def bind_session_impl(
             from mux.state.lease import Slot
 
             channel = carry_over_channel(current, tenant_id=tenant_id, platform=platform)
-            if channel is None or not deps.channel_backends:
+            if channel is None or not deps.channel_backends or not reuse_existing:
                 return None
             carrying = replace(request, admission=current, space_binding=space_binding)
             store = deps.state_store or PostgresStateStore(deps.sessionmaker)

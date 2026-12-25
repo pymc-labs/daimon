@@ -250,6 +250,15 @@ def space_binding_changed(recorded: str | None, desired: str | None) -> bool:
     return recorded is not None and desired is not None and recorded != desired
 
 
+def work_may_enter(recorded: str | None, room: str | None) -> bool:
+    """Whether finished or queued work may enter a room, by the Space it was made in.
+
+    Work with no recorded Space enters only a room whose own Space is unknown too: nothing
+    shows that it belongs to the one the room has.
+    """
+    return room is None or recorded == room
+
+
 @dataclass(frozen=True, slots=True)
 class SpaceLabel:
     value: str | None

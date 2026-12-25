@@ -365,7 +365,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
-            carry=not crossed_space,
+            carry=request.reuse_existing and not crossed_space,
             crossed_space=crossed_space,
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
