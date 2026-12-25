@@ -714,13 +714,17 @@ class IdentityMiddleware(Middleware):
 
             # `call_tool` re-enters here with the inner tool's name, so the proxy is covered.
             name = str(getattr(context.message, "name", ""))
-            if name in confirmation_gated_tools() or await needs_host_gate(
-                self._sessionmaker,
-                identity=identity,
-                tool_name=name,
-                policy=self._tool_safety,
-                public_url=self._public_url,
-                arguments=_call_arguments(context.message),
+            if (
+                name in confirmation_gated_tools()
+                or name == "artifact_publish"
+                or await needs_host_gate(
+                    self._sessionmaker,
+                    identity=identity,
+                    tool_name=name,
+                    policy=self._tool_safety,
+                    public_url=self._public_url,
+                    arguments=_call_arguments(context.message),
+                )
             ):
                 return await self._require_host_call_gate().ask(
                     context,

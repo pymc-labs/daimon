@@ -13,6 +13,7 @@ from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.web_notices import WebControlNotice
 from fastmcp.exceptions import ToolError
 
 
@@ -79,20 +80,22 @@ async def notify_eval_card(runtime: McpRuntime, auth: AuthIdentity, card: Posted
     return card_id
 
 
+def web_control_notice(card: PostedCard, *, thread_id: str) -> WebControlNotice:
+    """The card as the web process raises it in the person's chat."""
+    return WebControlNotice(
+        thread_id=thread_id,
+        card_id=_card_id(card),
+        title=card.headline,
+        details=card.facts,
+        footer=card.footer,
+    )
+
+
 async def _notify_web(runtime: McpRuntime, origin: TurnOriginRow, card: PostedCard) -> str:
     """Hand the card to the web process, which shows it in the person's chat."""
-    from daimon.core.stores.web_notices import WebControlNotice, send_web_notice
+    from daimon.core.stores.web_notices import send_web_notice
 
-    card_id = _card_id(card)
+    notice = web_control_notice(card, thread_id=origin.thread_id)
     async with runtime.session_factory.begin() as session:
-        await send_web_notice(
-            session,
-            WebControlNotice(
-                thread_id=origin.thread_id,
-                card_id=card_id,
-                title=card.headline,
-                details=card.facts,
-                footer=card.footer,
-            ),
-        )
-    return card_id
+        await send_web_notice(session, notice)
+    return notice.card_id

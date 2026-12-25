@@ -28,8 +28,8 @@ from daimon.core.slack_mrkdwn import escape_mrkdwn
 from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
-from daimon.core.turn.errors import SessionAgentMismatch
-from daimon.core.turn.notices import short_ref
+from daimon.core.turn.errors import AdmissionDenied, SessionAgentMismatch
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, short_ref
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from ulid import ULID
@@ -149,6 +149,8 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
     """What happened and what to do, by cause. Never the exception's text."""
     if isinstance(exc, TurnError) and isinstance(exc.cause, Exception):
         return _cause_lines(exc.cause)
+    if isinstance(exc, AdmissionDenied) and exc.cause == "publishing_hold_unavailable":
+        return PUBLISHING_HOLD_LINES
     if isinstance(exc, (PolicyBusyError, FenceUnavailable)):
         return _DAIMON_BUSY
     if spend_limit_error(exc) is not None:

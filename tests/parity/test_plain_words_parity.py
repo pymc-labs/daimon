@@ -9,11 +9,17 @@ from __future__ import annotations
 from daimon.adapters.discord.agent_setup import add_skill as discord_add_skill
 from daimon.adapters.discord.agent_setup import authz as discord_authz
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
+from daimon.adapters.discord.errors import error_lines as discord_error_lines
 from daimon.adapters.slack import agent_policy as slack_policy
 from daimon.adapters.slack.agent_setup.coding_tools import NEEDS_ADMIN_MESSAGE
+from daimon.adapters.slack.errors import render_error_text as slack_error_text
 from daimon.adapters.teams import add_skill as teams_add_skill
 from daimon.adapters.teams import credential_requests as teams_requests
 from daimon.adapters.teams import setup_panel as teams_setup
+from daimon.adapters.teams.app import failure_notice as teams_failure_notice
+from daimon.adapters.web.refusals import refusal_for as web_refusal_for
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
 
 STARTING = (
     "You can't change a starting agent.\n\n"
@@ -63,3 +69,13 @@ def test_shared_agent_refusals_are_the_same_everywhere() -> None:
 def test_coding_tools_refusal_is_the_same_everywhere() -> None:
     assert {CODING_TOOLS_REFUSAL, NEEDS_ADMIN_MESSAGE} == {CODING_TOOLS}
     assert teams_setup.NEEDS_ADMIN == TEAMS_CODING_TOOLS
+
+
+def test_unavailable_publishing_hold_has_a_plain_end_on_each_platform() -> None:
+    refused = AdmissionDenied(reason="backend_unsupported", cause="publishing_hold_unavailable")
+    expected = "\n\n".join(PUBLISHING_HOLD_LINES)
+    web = web_refusal_for(refused)
+    assert discord_error_lines(refused) == PUBLISHING_HOLD_LINES
+    assert slack_error_text(refused, request_id="") == expected
+    assert teams_failure_notice(refused) == expected
+    assert (web.title, web.help) == PUBLISHING_HOLD_LINES

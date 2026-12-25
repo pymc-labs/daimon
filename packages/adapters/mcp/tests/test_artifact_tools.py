@@ -8,7 +8,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.adapters.mcp.tools import artifacts as artifact_tools
 from daimon.adapters.mcp.tools import watches as watch_tools
@@ -24,6 +26,7 @@ from daimon.adapters.mcp.tools.artifacts import (
     PersonCall,
     Written,
     delete_impl,
+    hosted_page_publish_requires_approval,
     hub_call,
     list_impl,
     person_call,
@@ -34,15 +37,23 @@ from daimon.adapters.mcp.tools.artifacts import (
     upload_url_impl,
     write_impl,
 )
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.artifact_pages.access import PageChange
 from daimon.core.artifact_pages.documents import BatchWrite, CollectionRule, DocumentWrite
 from daimon.core.artifact_pages.keys import page_event_key
+from daimon.core.authz import AgentRef, Place, Subject
 from daimon.core.config import ArtifactPagesSettings, Settings
 from daimon.core.continuity.page_events import sign_page_event
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import ResolverCache
 from daimon.core.membership import Membership
+from daimon.core.session_seal import origin_stamp
+from daimon.core.session_snapshot import hash_tools, session_tools, snapshot_from_created_session
 from daimon.core.stores import artifact_pages as store
 from daimon.core.stores import watches, web_identities, web_people, workflow_runs, workflows
+from daimon.core.stores import web_roles as roles_store
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.domain import (
     AccountRow,
     LockReader,
@@ -53,8 +64,11 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.file_uploads import store_upload_content
 from daimon.core.stores.thread_sessions import create_thread_session
-from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.core.tool_safety import ToolSafetyPolicy, page_publish_decision
+from daimon.core.turn_hold import TurnHold
+from daimon.core.web_identity import chat_identities, place_of
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import (
     make_account,
@@ -62,9 +76,11 @@ from daimon.testing.factories import (
     make_tenant,
     make_web_person,
 )
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience, link_discord_member
 from daimon.testing.watch_fixtures import install_poll_ports
 from fastmcp.exceptions import ToolError
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -118,6 +134,7 @@ async def world(db_session_factory: async_sessionmaker[AsyncSession], monkeypatc
     runtime = SimpleNamespace(
         session_factory=db_session_factory,
         client=object(),
+        resolver_cache=ResolverCache(),
         membership_resolver=SimpleNamespace(
             resolve=AsyncMock(return_value=Membership(is_member=True))
         ),
@@ -228,6 +245,685 @@ async def test_publish_from_an_upload_makes_a_version_at_the_page_address(world:
     assert page.owner is not None and page.owner.id == world.person_id
 
 
+async def test_a_room_tied_agent_cannot_open_a_page_without_a_card(world: World) -> None:
+    await put_page(world, access="public")
+    async with world.factory.begin() as db:
+        await set_access_policy(
+            db,
+            tenant_id=world.tenant.id,
+            policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("4241",)}),
+            written_by=world.account.id,
+        )
+    async with turn(world) as origin_id:
+        by = await person_call(world.runtime, world.auth, origin_id)
+        with pytest.raises(ToolError, match="ask me to share it more widely"):
+            await publish_impl(
+                world.runtime,
+                world.auth,
+                by=by,
+                slug="votes",
+                title="Changed",
+                new_link=True,
+            )
+        with pytest.raises(ToolError, match="Ask me to publish it for the team"):
+            await publish_impl(
+                world.runtime,
+                world.auth,
+                by=by,
+                slug="votes",
+                access_mode="people",
+                people=["reader@example.com"],
+            )
+        page = await publish_impl(
+            world.runtime,
+            world.auth,
+            by=by,
+            slug="votes",
+            access_mode="workspace",
+            title="For the team",
+        )
+        assert page.title == "For the team"
+        with pytest.raises(ToolError, match="Ask me to publish it for the team"):
+            await publish_impl(
+                world.runtime,
+                world.auth,
+                by=by,
+                slug="votes",
+                access_mode="public",
+            )
+
+
+async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World) -> None:
+    await put_page(world, access="public")
+    async with world.factory.begin() as db:
+        await set_access_policy(
+            db,
+            tenant_id=world.tenant.id,
+            policy=TenantAccessPolicy(agent_rules={"provider": AgentRule(runs_in=("4241",))}),
+            written_by=world.account.id,
+        )
+        visitor_account = await make_account(db, tenant=world.tenant)
+        visitor = await web_people.create_invited(
+            db,
+            person_id=uuid.uuid4(),
+            tenant_id=world.tenant.id,
+            account_id=visitor_account.id,
+            kind="visitor",
+            display_name="Guest reader",
+            workspace_name="Test Workspace",
+            email="reader@example.com",
+            invite_id=None,
+            invited_by_account_id=world.account.id,
+        )
+        mate = await make_account(db, tenant=world.tenant)
+        await make_platform_principal(
+            db, tenant=world.tenant, account=mate, platform="discord", external_id="mate"
+        )
+    await put_page(world, slug="team", people=(visitor_account.id,))
+    await put_page(world, slug="closed", access="people", people=(mate.id, visitor_account.id))
+    async with world.factory() as db:
+        policy = await load_access_policy(db, tenant_id=world.tenant.id)
+
+        async def decide(
+            *,
+            slug: str,
+            agent: AgentRef,
+            access: str | None = None,
+            people: list[str] | None = None,
+            editors: list[str] | None = None,
+            asker: uuid.UUID | None = world.account.id,
+            client: bool = False,
+            hold: TurnHold | None = None,
+        ):
+            return await page_publish_decision(
+                db,
+                tenant_id=world.tenant.id,
+                policy=policy,
+                subject=Subject(client=client),
+                agent=agent,
+                origin=Place.from_origin(parent_channel_id="4241", thread_id="4242"),
+                hold=hold,
+                account_id=asker,
+                chat_admin=False,
+                own_dm=False,
+                slug=slug,
+                args={"access": access, "people": people, "editors": editors},
+            )
+
+        named = AgentRef.of("seeded", "provider")
+        public = await decide(slug="votes", agent=named)
+        assert public.needs_card and public.audience == "Anyone with the link"
+        assert public.title == "Votes"
+        assert not (await decide(slug="votes", agent=named, access="workspace")).needs_card
+        assert not (await decide(slug="new-team-page", agent=named)).needs_card
+        assert (await decide(slug="votes", agent=AgentRef.unresolved())).needs_card
+        visitor_page = await page_publish_decision(
+            db,
+            tenant_id=world.tenant.id,
+            policy=policy,
+            subject=Subject(),
+            agent=named,
+            origin=Place.from_origin(parent_channel_id="4241", thread_id="4242"),
+            hold=None,
+            account_id=world.account.id,
+            chat_admin=False,
+            own_dm=False,
+            slug="visitor-page",
+            args={"title": "A visitor page", "access": "people", "people": [str(visitor.id)]},
+        )
+        assert visitor_page.needs_card
+        assert visitor_page.audience == "Guest reader"
+        # A team page a guest can already open, or one that names a guest editor.
+        kept = await decide(slug="team", agent=named)
+        assert kept.needs_card and kept.audience == "Everyone on the team, Guest reader"
+        assert not (await decide(slug="team", agent=named, people=[])).needs_card
+        editor = await decide(slug="new-page", agent=named, editors=[str(visitor.id)])
+        assert editor.needs_card and editor.audience == "Everyone on the team, Guest reader"
+        emails = [f"reader-{n}@example.com" for n in range(25)]
+        many = await decide(slug="new-page", agent=named, access="people", people=emails)
+        assert many.audience.endswith("reader-19@example.com and 5 more")
+        long = await decide(
+            slug="new-page", agent=named, access="people", people=["a@" + "b" * 3000]
+        )
+        assert len(long.audience) == 60
+        # The asker's own page shows its readers; one closed to them keeps its title and names.
+        own = await decide(slug="closed", agent=named)
+        assert own.title == "Votes"
+        assert own.audience.split(", ")[0] == "Guest reader" and ", " in own.audience, (
+            "the guest who caused the card comes first"
+        )
+        # `mate` may read "closed", but the page tools refuse a reader; "votes" is public.
+        for slug, change, audience in (
+            ("closed", {}, "People already on the page"),
+            ("closed", {"access": "workspace"}, "Everyone on the team, People already on the page"),
+            ("votes", {}, "Anyone with the link"),
+        ):
+            shut = await decide(slug=slug, agent=named, asker=mate.id, **change)
+            assert shut.needs_card and (shut.title, shut.audience) == (slug, audience)
+        # No page tool answers an unknown person, a client or a held turn, owner or not.
+        for nobody in (
+            {"asker": None},
+            {"client": True},
+            {"hold": TurnHold("discord", "4241", client=False)},
+        ):
+            shut = await decide(slug="team", agent=named, **nobody)
+            assert shut.needs_card and shut.title == "team", nobody
+            assert shut.audience == "Everyone on the team, People already on the page", nobody
+        # The held channel lets no page tool through, so nobody is asked: its own words.
+        for client in (False, True):
+            held = await decide(
+                slug="votes", agent=named, hold=TurnHold("discord", "4241", client=client)
+            )
+            assert held.refusal == held_tool_refusal("artifact_publish") is not None
+        await roles_store.set_workspace_role(
+            db,
+            tenant_id=world.tenant.id,
+            account_id=mate.id,
+            role="admin",
+            granted_by_account_id=None,
+        )
+        assert (await decide(slug="closed", agent=named, asker=mate.id)).title == "Votes"
+
+
+@pytest.mark.parametrize(
+    ("asker", "access", "named"),
+    [
+        ("owner", "workspace", True),
+        ("teammate", "workspace", True),
+        ("chat admin", "workspace", True),
+        ("outsider", "workspace", False),
+        ("visitor", "workspace", False),
+        ("suspended", "workspace", False),
+        ("owner", "people", True),
+        ("teammate", "people", False),
+        ("chat admin", "people", True),
+        ("owner", "locked", False),
+        ("owner", "locked dm", True),
+    ],
+)
+async def test_a_page_card_names_the_page_only_to_those_its_tools_answer(
+    world: World, asker: str, access: str, named: bool
+) -> None:
+    """The card shows the stored title and readers to whoever a page tool would answer in the
+    same turn, and to nobody else. Nor does it tell anyone else whose id they typed."""
+    async with world.factory.begin() as db:
+        mia = await make_web_person(
+            db,
+            tenant=world.tenant,
+            account=await make_account(db, tenant=world.tenant),
+            display_name="Mia",
+        )
+        guest, other = [await make_account(db, tenant=world.tenant) for _ in range(2)]
+        for account, name, kind in ((guest, "Guest reader", "visitor"), (other, "Other", "asker")):
+            if kind == "visitor" or asker == "visitor":
+                await web_people.create_invited(
+                    db,
+                    person_id=uuid.uuid4(),
+                    tenant_id=world.tenant.id,
+                    account_id=account.id,
+                    kind="visitor",
+                    display_name=name,
+                    workspace_name="Test Workspace",
+                    email=f"{account.id}@example.com",
+                    invite_id=None,
+                    invited_by_account_id=world.account.id,
+                )
+        if asker == "outsider":
+            await hold_audience(db, world.tenant.id)
+            await link_discord_member(
+                db, tenant_id=world.tenant.id, account_id=other.id, internal=False
+            )
+        elif asker != "owner":
+            await make_platform_principal(
+                db, tenant=world.tenant, account=other, platform="discord", external_id="other"
+            )
+        if asker == "suspended":
+            person = await make_web_person(db, tenant=world.tenant, account=other)
+            await web_people.update_person(db, person_id=person.id, status="suspended")
+    locked = access.startswith("locked")
+    shared = "people" if locked else access
+    await put_page(world, access=shared, data="read", people=(guest.id,))
+    if locked:
+        await _lock(world, also=(guest.id,))
+    auth = _chat(world)
+    if asker != "owner":
+        async with world.factory() as db:
+            chats = await chat_identities(db, tenant_id=world.tenant.id, account_ids=[other.id])
+        auth = replace(
+            auth,
+            account_id=other.id,
+            platform_user_id=chats[other.id][1],
+            is_admin=asker == "chat admin",
+        )
+    async with turn(world, dm=access.endswith("dm")) as origin_id:
+        origin = (await person_call(world.runtime, world.auth, origin_id)).turn_origin
+        assert origin is not None
+        card = await hosted_page_publish_requires_approval(
+            world.runtime, auth, origin, {"slug": "votes"}
+        )
+        invited = {"access": "people", "people": [str(mia.id), "new@example.com"]}
+        same_page, new_page = [
+            await hosted_page_publish_requires_approval(
+                world.runtime, auth, origin, {"slug": slug, **invited}
+            )
+            for slug in ("votes", "fresh")
+        ]
+        try:
+            await query_impl(
+                world.runtime,
+                auth,
+                slug="votes",
+                collection="votes",
+                order_by=None,
+                descending=False,
+                limit=None,
+            )
+            answered = True
+        except ToolError:
+            answered = False
+
+    assert answered is named, "the page tools' own answer"
+    assert (card.title == "Votes") is named, card
+    assert ("Guest reader" in card.audience) is named, card
+    assert card.beyond_team
+    assert ("Mia" in same_page.audience) is named, same_page
+    member = asker not in {"outsider", "visitor", "suspended"}
+    assert ("Mia" in new_page.audience) is member, new_page
+    assert all(
+        (str(mia.id) in c.audience) is not ("Mia" in c.audience) for c in (same_page, new_page)
+    )
+    assert "new@example.com" in same_page.audience and "new@example.com" in new_page.audience
+
+
+#: What one asker asks of one of Ada's pages, and the start of what the page tools answer;
+#: None where the change is theirs to make. `quiet` editors edit but may not share.
+_ASKS: dict[str, tuple[str, str, dict[str, object], str | None]] = {
+    "member_opens_a_team_page": ("mate", "workspace", {"access": "public"}, "Ask the owner"),
+    "member_republishes_a_public_page": ("mate", "public", {}, "No page named"),
+    "reader_opens_a_page_shared_with_them": ("mate", "people", {"access": "public"}, "No page"),
+    "quiet_editor_opens_it": ("quiet", "workspace", {"access": "public"}, "Ask the owner"),
+    "quiet_editor_adds_a_reader": ("quiet", "people", {"people": ["guest"]}, "Ask the owner"),
+    "quiet_editor_invites_by_email": (
+        "quiet",
+        "people",
+        {"people": ["new@example.com"]},
+        "Ask the owner",
+    ),
+    "quiet_editor_drops_a_reader": ("quiet", "guest", {"people": []}, "Ask the owner"),
+    "quiet_editor_adds_an_editor": ("quiet", "public", {"editors": ["mate"]}, "Ask the owner"),
+    "quiet_editor_moves_the_expiry": (
+        "quiet",
+        "public",
+        {"expires_in_days": 90},
+        "Ask the owner",
+    ),
+    "quiet_editor_takes_a_new_link": ("quiet", "public", {"new_link": True}, "Ask the owner"),
+    "quiet_editor_retitles": ("quiet", "public", {"title": "New"}, None),
+    "quiet_editor_names_the_same_reader": (
+        "quiet",
+        "guest",
+        {"people": ["guest@example.com"], "title": "New"},
+        None,
+    ),
+    "editor_opens_it": ("editor", "workspace", {"access": "public"}, None),
+    "owner_opens_it": ("owner", "workspace", {"access": "public"}, None),
+    "admin_opens_it": ("admin", "workspace", {"access": "public"}, None),
+    "outsider_opens_it": ("outsider", "workspace", {"access": "public"}, "Only members"),
+    "outsider_asks_for_a_page_of_their_own": (
+        "outsider",
+        "none",
+        {"access": "public"},
+        "Only members",
+    ),
+    "owner_makes_a_guest_an_editor": (
+        "owner",
+        "workspace",
+        {"editors": ["guest"]},
+        "Only members can edit",
+    ),
+    "editor_shares_with_the_owners_guest": (
+        "editor",
+        "people",
+        {"people": ["guest"]},
+        "An admin needs to share",
+    ),
+    "owner_opens_a_page_that_saves_data": (
+        "owner",
+        "workspace",
+        {"access": "public", "data": "write"},
+        "A public page cannot write",
+    ),
+    "owner_opens_a_locked_page": ("owner", "locked", {"access": "public"}, "No page named"),
+    "owner_opens_a_locked_page_from_their_dm": (
+        "owner",
+        "locked dm",
+        {"access": "public"},
+        "This page is locked",
+    ),
+    "owner_closes_a_locked_page_from_their_dm": (
+        "owner",
+        "locked dm",
+        {"editors": []},
+        None,
+    ),
+    "owner_closes_it_and_repeats_its_title": (
+        "owner",
+        "locked dm",
+        {"editors": [], "title": " Votes "},
+        None,
+    ),
+    "owner_retitles_a_locked_page": ("owner", "locked dm", {"title": "New"}, "This page is locked"),
+    "owner_republishes_a_locked_page": (
+        "owner",
+        "locked dm",
+        {"upload": "unused"},
+        "This page is locked",
+    ),
+    "owner_changes_nothing": ("owner", "public", {"title": None}, "Nothing to change"),
+    "owner_takes_a_link_to_a_team_page": (
+        "owner",
+        "guest",
+        {"new_link": True, "title": None},
+        "Only a public page has a link",
+    ),
+    "owner_closes_a_page_and_takes_its_new_link": (
+        "owner",
+        "public",
+        {"new_link": True, "access": "workspace"},
+        "Only a public page has a link",
+    ),
+    "owner_opens_a_page_and_takes_its_new_link": (
+        "owner",
+        "workspace",
+        {"new_link": True, "access": "public"},
+        None,
+    ),
+    "owner_emails_a_reader_of_a_team_page": (
+        "owner",
+        "workspace",
+        {"people": ["new@example.com"]},
+        "People are added by email",
+    ),
+    "owner_emails_no_real_address_on_a_team_page": (
+        "owner",
+        "workspace",
+        {"people": ["new@nowhere"]},
+        "People are added by email",
+    ),
+    "owner_emails_a_reader_of_a_new_team_page": (
+        "owner",
+        "none",
+        {"people": ["new@example.com"]},
+        "People are added by email",
+    ),
+    "owner_asks_for_a_new_page_with_no_upload": (
+        "owner",
+        "none",
+        {"access": "public", "upload": None},
+        "A new page needs an upload",
+    ),
+    "owner_asks_for_a_new_page_with_no_title": (
+        "owner",
+        "none",
+        {"access": "public", "title": None},
+        "A new page needs a title",
+    ),
+    "owner_gives_a_title_too_long": ("owner", "public", {"title": "x" * 500}, "A title is 1-"),
+}
+
+
+@pytest.mark.parametrize("case", list(_ASKS))
+async def test_no_card_asks_for_a_page_change_the_page_tools_refuse(
+    world: World, case: str
+) -> None:
+    """The decision before a card says no in the words the page tool itself uses, which a call
+    signed in on the hub reaches with no card in the way."""
+    asker, page, args, words = _ASKS[case]
+    settings = world.runtime.settings
+    settings.web = settings.web.model_copy(
+        update={"google_client_id": "google", "google_client_secret": SecretStr("secret")}
+    )
+    accounts: dict[str, uuid.UUID] = {"owner": world.account.id}
+    async with world.factory.begin() as db:
+        for name in ("mate", "editor", "quiet", "admin", "outsider"):
+            account = await make_account(db, tenant=world.tenant)
+            await make_platform_principal(
+                db, tenant=world.tenant, account=account, platform="discord", external_id=name
+            )
+            accounts[name] = account.id
+        guest = await make_account(db, tenant=world.tenant)
+        invited = await web_people.create_invited(
+            db,
+            person_id=uuid.uuid4(),
+            tenant_id=world.tenant.id,
+            account_id=guest.id,
+            kind="visitor",
+            display_name="Guest reader",
+            workspace_name="Test Workspace",
+            email="Guest@example.com",
+            invite_id=None,
+            invited_by_account_id=world.account.id,
+        )
+        # They sign in with the link Ada gave them, so it is hers to share with them.
+        await web_identities.link_identity(
+            db, person_id=invited.id, tenant_id=world.tenant.id, provider="discord",
+            issuer="discord", subject="guest", label="guest", groups=(),
+        )  # fmt: skip
+        await roles_store.set_workspace_role(
+            db,
+            tenant_id=world.tenant.id,
+            account_id=accounts["admin"],
+            role="admin",
+            granted_by_account_id=None,
+        )
+        if asker == "outsider":
+            await hold_audience(db, world.tenant.id)
+            await link_discord_member(
+                db, tenant_id=world.tenant.id, account_id=accounts["outsider"], internal=False
+            )
+    people = {"people": (accounts["mate"],), "guest": (guest.id,), "locked": (guest.id,)}
+    named = page.split()[0]
+    if page != "none":
+        await put_page(
+            world,
+            access="people" if named in people else named,
+            people=people.get(named, ()),
+            editors=(accounts[asker],) if asker in {"editor", "quiet"} else (),
+            editors_can_share=asker != "quiet",
+        )
+    if named == "locked":
+        await _lock(world, also=(guest.id,))
+    args = {
+        key: [str(invited.id) if v == "guest" else v for v in value]
+        if isinstance(value, list)
+        else value
+        for key, value in args.items()
+    }
+    args = {"title": "Votes"} | ({"upload": "unused"} if page == "none" else {}) | args
+    auth = replace(_chat(world), account_id=accounts[asker], platform_user_id=asker)
+    if asker == "owner":
+        auth = _chat(world)
+
+    async with turn(world, dm=page.endswith("dm")) as origin_id:
+        origin = (await person_call(world.runtime, world.auth, origin_id)).turn_origin
+        assert origin is not None
+        decided = await hosted_page_publish_requires_approval(
+            world.runtime, auth, origin, {"slug": "votes", **args}
+        )
+        impl_args = {("access_mode" if k == "access" else k): v for k, v in args.items()}
+        try:
+            await publish_impl(
+                world.runtime,
+                auth,
+                by=PersonCall(agent_id="agent-bound", origin=None),
+                slug="votes",
+                **impl_args,
+            )
+            said = None
+        except ToolError as error:
+            said = str(error)
+
+    assert (said is None) is (words is None) and (said or "").startswith(words or ""), said
+    assert decided.refusal == said, decided
+
+
+async def test_a_member_with_no_chat_account_publishes_only_a_team_page_without_a_card(
+    world: World,
+) -> None:
+    """They joined by email, and the web app is their only sign-in."""
+    now = datetime.now(UTC)
+    async with world.factory.begin() as db:
+        account = await make_account(db, tenant=world.tenant)
+        person = await make_web_person(db, tenant=world.tenant, account=account)
+        await set_access_policy(
+            db,
+            tenant_id=world.tenant.id,
+            policy=TenantAccessPolicy(agent_channel_pins={"agent": ("4241",)}),
+        )
+        origin = await create_origin(
+            db,
+            tenant_id=world.tenant.id,
+            account_id=account.id,
+            platform="web",
+            parent_channel_id=place_of(person.id),
+            thread_id=f"web:{person.id}",
+            responder_ma_agent_id="agent-bound",
+            responder_name="agent",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=now + timedelta(hours=1),
+            now=now,
+            sender_foreign=False,
+            shared_channel=False,
+            chat_session_id="web-grant",
+        )
+        await bind_origin_session(
+            db,
+            origin_id=origin.id,
+            chat_session_id="web-grant",
+            human_invocation=True,
+        )
+    auth = replace(
+        world.auth, account_id=account.id, platform_user_id=None, chat_session_id="web-grant"
+    )
+    slot = await upload_url_impl(world.runtime, auth, "votes.html")
+    async with world.factory.begin() as db:
+        await store_upload_content(
+            db, upload_token=slot.upload_url.rsplit("/", 1)[1], data=HTML.encode(), now=now
+        )
+    by = await person_call(world.runtime, auth, str(origin.id))
+
+    page = await publish_impl(
+        world.runtime, auth, by=by, slug="votes", upload=slot.upload, title="Votes"
+    )
+    assert (page.version, page.access) == (1, "workspace")
+    with pytest.raises(ToolError, match="Ask me to publish it for the team"):
+        await publish_impl(world.runtime, auth, by=by, slug="votes", access_mode="public")
+
+
+@pytest.mark.parametrize("rules", [(), ("archive_note", "artifact_publish")], ids=["none", "rules"])
+async def test_a_session_from_before_pages_asked_proves_every_card_but_a_pages(
+    world: World, rules: tuple[str, ...]
+) -> None:
+    """Its other approvals keep working after the release. It never proves the page tool, unless
+    the agent's own rule had that tool ask."""
+    url = "https://os.example/mcp"
+    agent = ma_agent(
+        id="agent-before",
+        tenant_id=world.tenant.id,
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            }
+        ],
+        mcp_servers=[{"name": "daimon-mcp", "type": "url", "url": url}],
+    )
+    safety = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    async with world.factory.begin() as db:
+        for tool in rules:
+            await set_rule(
+                db,
+                tenant_id=world.tenant.id,
+                agent_id=agent.id,
+                agent_name=agent.name,
+                tool_key=f"daimon-mcp/{tool}",
+                server_url=url,
+                rule="ask",
+                set_by="admin",
+                actor=Subject(is_admin=True),
+            )
+    today = session_tools(
+        agent,
+        frozenset(),
+        tool_safety=safety,
+        public_url=url,
+        asks_before_publishing=True,
+        daimon_rule_tools=frozenset(rules),
+    )[0].model_dump(mode="json")
+    # As sent then: no page gate of its own, a rule's gates after the publish tools.
+    late = sorted({*rules, "call_tool"}) if rules else []
+    asked = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+    configs = [c for c in today["configs"] if c["name"] not in {*late, "artifact_publish"}]
+    configs += [{"name": name, **asked} for name in late]
+    sent = ma_agent(tools=[{**today, "configs": configs}]).tools
+    session = ma_session(
+        id="session-before",
+        # MA leaves the session's own overrides out and reports the saved agent's tools.
+        agent=ma_session_agent(id=agent.id, tools=agent.tools, mcp_servers=agent.mcp_servers),
+        metadata=origin_stamp(channel_id="5241", thread_id="5242"),
+    )
+    snapshot = snapshot_from_created_session(
+        session,
+        env_sha256=None,
+        env_file_id=None,
+        repo_token_issued_at=None,
+        vault_id=None,
+        sent_skills=(),
+    )
+    async with world.factory.begin() as db:
+        await create_thread_session(
+            db,
+            tenant_id=world.tenant.id,
+            platform="discord",
+            thread_id="5242",
+            channel_id="5241",
+            account_id=world.account.id,
+            ma_session_id=session.id,
+            ma_agent_id=agent.id,
+            effective_config=snapshot.model_copy(update={"tools_sha256": hash_tools(sent)}),
+        )
+    router = MARouter()
+    router.add_agent(agent)
+    router.add_session(session)
+    world.runtime.settings.tool_safety = safety
+    async with (
+        build_fake_anthropic(router.dispatch) as client,
+        discord_turn_origin(
+            world.factory,
+            world.tenant,
+            world.account,
+            parent_channel_id="5241",
+            thread_id="5242",
+            responder_ma_agent_id=agent.id,
+            responder_name=agent.name,
+        ) as origin,
+    ):
+        world.runtime.client = client
+        gaps = {
+            tool: await _session_gate.session_card_gap(
+                world.runtime, world.auth, origin, tool_name=tool
+            )
+            for tool in ("publish_report", "artifact_publish")
+        }
+
+    page = None if rules else "session_not_gated"
+    assert gaps == {"publish_report": None, "artifact_publish": page}
+
+
 async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> None:
     """A turn no person's message started is refused publishing; list, query and write
     need no origin and work."""
@@ -235,6 +931,19 @@ async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> No
     async with turn(world, human=False) as origin_id:
         with pytest.raises(ToolError, match="Only a person in this conversation"):
             await person_call(world.runtime, world.auth, origin_id)
+        # A credential that only names a card, or another card's run, is no press.
+        claimed = replace(world.auth, confirmed_call_id=uuid.uuid4())
+        for consumed in (None, uuid.uuid4()):
+            token = host_confirmed_call.set(consumed)
+            try:
+                with pytest.raises(ToolError, match="Only a person in this conversation"):
+                    await person_call(world.runtime, claimed, origin_id)
+            finally:
+                host_confirmed_call.reset(token)
+    _, workflow_auth = await _run(world, sealed=False)
+    async with turn(world, human=True) as origin_id:
+        with pytest.raises(ToolError, match="signed conversation grant from this active reply"):
+            await person_call(world.runtime, workflow_auth, origin_id)
 
     written = await write_impl(
         world.runtime,
