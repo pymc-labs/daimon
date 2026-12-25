@@ -81,7 +81,7 @@ async def test_explicit_credentials_origin_and_owned_request_lifetime(
     elif operation == "cancel":
         result = await transport.cancel("native")
     else:
-        result = await transport.download_snapshot("workspace")
+        result = b"".join([part async for part in await transport.open_file("e1", "workspace/a")])
     assert result and len(calls) == 1 and len(clients) == 2
     assert all(client.is_closed for client in clients)
 
@@ -223,7 +223,7 @@ async def test_ambient_override_refuses_before_owned_client_or_native_request(
         elif operation == "cancel":
             await transport.cancel("native")
         elif operation == "download":
-            await transport.download_snapshot("workspace")
+            await transport.open_file("e1", "workspace/a")
         else:
             await transport.open_stream("native")
     assert clients == [] and calls == []

@@ -35,7 +35,7 @@ from daimon.core.teams_file_offers import UploadOffer, sign_offer
 from daimon.core.teams_graph import GraphClient, TeamGroups
 from daimon.core.teams_sharepoint import SharePoint
 from daimon.testing.builders import file_meta
-from daimon.testing.gemini_outputs import GeminiChat, gemini_chat, gemini_outputs, snapshot
+from daimon.testing.gemini_outputs import GeminiChat, gemini_chat, gemini_outputs
 from microsoft_teams.api import Attachment, FileConsentCard, FileConsentInvokeActivity
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -443,10 +443,10 @@ async def test_unanswered_offers_take_nothing_from_a_later_reply(
 
     assert len(await offered_by_a_reply()) == 10
     files["outputs/summary.csv"] = b"new"
-    transport.snapshots["e1"] = snapshot(files)
+    transport.leave("e1", files)
     assert await offered_by_a_reply() == ["outputs_summary.csv"]
     files["notes.csv"] = b"new"
-    transport.snapshots["e1"] = snapshot(files)
+    transport.leave("e1", files)
     assert await offered_by_a_reply() == ["notes.csv"]
     assert await offered_by_a_reply() == []
 

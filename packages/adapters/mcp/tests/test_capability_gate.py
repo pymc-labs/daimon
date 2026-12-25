@@ -130,6 +130,28 @@ async def _set(
         )
 
 
+async def _enable(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    *names: str,
+) -> None:
+    """The agent's toolset lists only these Daimon tools, by name."""
+    await record_enabled_daimon_tools(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": {"enabled": False},
+                "configs": [{"name": name, "enabled": True} for name in names],
+            }
+        ],
+    )
+
+
 def _as(monkeypatch: pytest.MonkeyPatch, tenant_id: uuid.UUID, **claims: object) -> None:
     token = AccessToken(
         token="t",
@@ -235,6 +257,43 @@ async def test_a_proxied_call_when_the_feature_is_off_is_refused(
         message = await _error(client, "call_tool", {"name": "list_routines", "arguments": {}})
     assert OFF in message, f"the call_tool proxy reached list_routines: {message!r}"
     assert message.endswith("Ask an admin or an owner to turn it on."), "an owner may turn it on"
+
+
+@pytest.mark.parametrize(
+    ("caller", "off", "call", "says_off"),
+    [
+        ("person", "artifacts", ("artifact_publish", {}), True),
+        ("person", None, ("artifact_publish", {}), False),
+        ("new set", "notebooks", ("publish", {"what": "notebook"}), True),
+        ("new set", "notebooks", ("publish", {"what": "report"}), False),
+        ("held", "artifacts", ("artifact_publish", {}), False),
+    ],
+    ids=["off", "on", "merged-tool-off", "merged-tool-other-part", "held-caller"],
+)
+async def test_a_proxied_call_to_a_tool_that_waits_for_approval_says_when_it_is_off(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    off: str | None,
+    call: tuple[str, dict[str, str]],
+    says_off: bool,
+) -> None:
+    """The proxy's own refusal sends the caller to the tool's listed name, which a feature
+    that is Off here does not list. Refused either way; a held caller is not told more."""
+    mcp = await _app(sessionmaker)
+    tenant_id, agent_id = await _tenant(sessionmaker), uuid.uuid4()
+    for feature in ("artifacts", "notebooks"):
+        await _set(sessionmaker, tenant_id, feature, "off" if feature == off else "on")
+    claims: dict[str, object] = {"chat_agent_id": str(agent_id)}
+    if caller == "new set":
+        await _enable(sessionmaker, tenant_id, agent_id, "publish", "call_tool")
+    if caller == "held":
+        claims[HOLD_CLAIM] = {"platform": "discord", "channel_id": "C1", "client": False}
+    _as(monkeypatch, tenant_id, platform="discord", **claims)
+    async with Client(mcp) as client:
+        message = await _error(client, "call_tool", {"name": call[0], "arguments": call[1]})
+    assert (OFF in message) is says_off, message
+    assert ("directly, not through call_tool" in message) is not says_off, message
 
 
 async def test_an_agent_key_when_its_channel_turns_the_feature_off_is_refused(
@@ -1202,19 +1261,7 @@ async def test_a_merged_tool_is_gated_by_the_part_its_call_stands_for(
     mcp.tool(publish, name="publish")
     tenant_id, agent_id = await _tenant(sessionmaker), uuid.uuid4()
     # An agent with the new set, which lists `publish` by name.
-    await record_enabled_daimon_tools(
-        sessionmaker,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        tools=[
-            {
-                "type": "mcp_toolset",
-                "mcp_server_name": "daimon-mcp",
-                "default_config": {"enabled": False},
-                "configs": [{"name": "publish", "enabled": True}],
-            }
-        ],
-    )
+    await _enable(sessionmaker, tenant_id, agent_id, "publish")
     _as(monkeypatch, tenant_id, platform="discord", chat_agent_id=str(agent_id))
     async with Client(mcp) as client:
         listed = {t.name for t in await client.list_tools()}
