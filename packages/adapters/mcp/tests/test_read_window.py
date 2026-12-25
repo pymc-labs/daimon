@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from inspect import Parameter, signature
 from types import SimpleNamespace
 from typing import Any, cast
 
 import discord
 import pytest
-from daimon.adapters.mcp.tools.discord import _window
+from daimon.adapters.mcp.tools._channel_policy import OPEN_READ_POLICY, ChannelReadPolicy
+from daimon.adapters.mcp.tools.discord import _visibility, _window
 from daimon.adapters.mcp.tools.discord._window import NO_INTENT, walk_window
+from daimon.core.permissions import TenantAccessPolicy
 from discord.utils import time_snowflake
 from fastmcp.exceptions import ToolError
 
@@ -32,12 +35,28 @@ class _Place(SimpleNamespace):
     stops at `limit`, as discord.py's does."""
 
     async def history(self, *, limit: int | None, **_: object) -> AsyncIterator[SimpleNamespace]:
+        # synthetic: Discord documents an empty history, not a refusal, without this permission.
+        if getattr(self, "history_forbidden", False):
+            raise discord.Forbidden(
+                cast(Any, SimpleNamespace(status=403, reason="Forbidden")),
+                {"message": "Missing Permissions", "code": 50013},
+            )
+        if hasattr(self, "messages"):
+            for message in self.messages[:limit]:
+                yield message
+            return
         for at in self.times[:limit]:
             if self.fail:
                 raise discord.HTTPException(cast(Any, SimpleNamespace(status=500, reason="x")), "x")
             yield _message(self, at)
 
     async def archived_threads(self, *, limit: int | None, **_: object) -> AsyncIterator[_Place]:
+        # documented: listing public archived threads needs Read Message History.
+        if getattr(self, "archive_forbidden", False):
+            raise discord.Forbidden(
+                cast(Any, SimpleNamespace(status=403, reason="Forbidden")),
+                {"message": "Missing Permissions", "code": 50013},
+            )
         for t in self.archived[:limit]:
             yield t
 
@@ -51,14 +70,209 @@ def _place(n: int, *times: datetime, parent: int | None = None, **kw: Any) -> _P
 
 
 async def _walk(
-    parents: list[_Place], active: tuple[_Place, ...] = (), exclude: frozenset[str] = frozenset()
+    parents: list[_Place],
+    active: tuple[_Place, ...] = (),
+    exclude: frozenset[str] = frozenset(),
+    *,
+    read_policy: ChannelReadPolicy = OPEN_READ_POLICY,
+    bot_read_status: Callable[[_Place, _Place | None], Awaitable[str | None]] | None = None,
 ) -> _window.Window:
     async def listed() -> tuple[_Place, ...]:
         return active
 
+    async def readable(_place: _Place, _parent: _Place | None) -> str | None:
+        return None
+
     return await walk_window(
-        parents, listed, lambda _t: True, since=SINCE, until=UNTIL, exclude=exclude, threads=True
+        parents,
+        listed,
+        lambda t: read_policy.allows(str(t.id), str(t.parent_id), public_thread=True),
+        since=SINCE,
+        until=UNTIL,
+        exclude=exclude,
+        threads=True,
+        read_policy=read_policy,
+        bot_read_status=bot_read_status or readable,
     )
+
+
+async def test_a_mixed_window_withholds_only_sealed_thread_notices() -> None:
+    parent = _place(1)
+    sealed, open_thread = (_place(n, parent=parent.id) for n in (2, 3))
+    messages = [_message(parent, SINCE + timedelta(seconds=n)) for n in range(3)]
+    for message, thread in zip(messages[:2], (sealed, open_thread), strict=True):
+        message.type = discord.MessageType.thread_created
+        message.reference = SimpleNamespace(
+            channel_id=thread.id,
+            type=discord.MessageReferenceType.default,
+        )
+        message.content = thread.name
+    messages[2].type = discord.MessageType.thread_created
+    messages[2].content = "unknown thread"
+    parent.messages = messages
+    open_thread.messages = [_message(open_thread, SINCE + timedelta(seconds=3))]
+    open_thread.messages[0].type = discord.MessageType.thread_created
+    open_thread.messages[0].content = "sealed thread from a public thread"
+    open_thread.messages[0].reference = SimpleNamespace(
+        channel_id=sealed.id,
+        type=discord.MessageReferenceType.default,
+    )
+    policy = ChannelReadPolicy(TenantAccessPolicy(sealed_channel_ids=(str(sealed.id),)))
+
+    window = await _walk([parent], active=(sealed, open_thread), read_policy=policy)
+
+    assert [message.content for message in window.messages] == [open_thread.name]
+    assert [thread.id for thread in window.threads] == [str(open_thread.id)]
+
+
+async def test_a_forwarded_message_has_no_snapshot_text() -> None:
+    parent = _place(1)
+    message = _message(parent, SINCE)
+    message.content = ""
+    message.reference = SimpleNamespace(
+        type=discord.MessageReferenceType.forward,
+        channel_id=parent.id,
+    )
+    message.message_snapshots = [SimpleNamespace(content="private snapshot")]
+    parent.messages = [message]
+
+    window = await _walk([parent])
+
+    assert len(window.messages) == 1
+    assert window.messages[0].forwarded is True
+    assert window.messages[0].content == ""
+
+
+async def test_an_empty_unreadable_room_fails_but_an_empty_readable_room_succeeds() -> None:
+    readable, unreadable = _place(1), _place(2)
+
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
+        return "history" if place.id == unreadable.id else None
+
+    assert (await _walk([readable], bot_read_status=status)).messages == []
+    with pytest.raises(ToolError, match="can't read #p2"):
+        await _walk([readable, unreadable], bot_read_status=status)
+
+
+async def test_an_empty_unreadable_public_thread_fails_the_window() -> None:
+    parent = _place(1, SINCE)
+    thread = _place(2, parent=parent.id)
+
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
+        return "view" if place.id == thread.id else None
+
+    with pytest.raises(ToolError, match="can't view #p2"):
+        await _walk([parent], active=(thread,), bot_read_status=status)
+
+
+async def test_quiet_threads_reuse_each_parent_bot_permission_check() -> None:
+    parents = [_place(1), _place(2)]
+    threads = tuple(_place(n, parent=parents[n % 2].id) for n in range(100, 1500))
+    checked: list[int] = []
+    fetched: list[int] = []
+
+    def permissions(place: _Place) -> SimpleNamespace:
+        checked.append(place.id)
+        return SimpleNamespace(view_channel=True, read_message_history=True)
+
+    for parent in parents:
+        parent.permissions_for = lambda _bot, place=parent: permissions(place)
+
+    async def fetch_member(user_id: int) -> SimpleNamespace:
+        fetched.append(user_id)
+        return SimpleNamespace(id=user_id)
+
+    guild = cast(
+        Any,
+        SimpleNamespace(
+            _state=SimpleNamespace(user=SimpleNamespace(id=17)),
+            fetch_member=fetch_member,
+        ),
+    )
+    checker = _visibility._BotReadPermissionCheck(guild)  # pyright: ignore[reportPrivateUsage]
+    window = await _walk(parents, active=threads, bot_read_status=checker.missing)
+
+    assert len(window.threads) == 1400
+    assert fetched == [17]
+    assert sorted(checked) == sorted(parent.id for parent in parents)
+
+
+async def test_quiet_unreadable_parent_still_fails_the_window() -> None:
+    parent = _place(1)
+    parent.permissions_for = lambda _bot: SimpleNamespace(
+        view_channel=True,
+        read_message_history=False,
+    )
+
+    async def fetch_member(user_id: int) -> SimpleNamespace:
+        return SimpleNamespace(id=user_id)
+
+    guild = cast(
+        Any,
+        SimpleNamespace(
+            _state=SimpleNamespace(user=SimpleNamespace(id=17)),
+            fetch_member=fetch_member,
+        ),
+    )
+    checker = _visibility._BotReadPermissionCheck(guild)  # pyright: ignore[reportPrivateUsage]
+
+    with pytest.raises(ToolError, match="can't read #p1"):
+        await _walk([parent], bot_read_status=checker.missing)
+
+
+@pytest.mark.parametrize("refusal", ["archive_forbidden", "history_forbidden"])
+async def test_a_refused_parent_page_names_that_room_and_read_permission(refusal: str) -> None:
+    first = _place(1, SINCE)
+    refused = _place(2, **{refusal: True})
+
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
+        return "history" if place.id == refused.id else None
+
+    with pytest.raises(ToolError, match="can't read #p2"):
+        await _walk([first, refused], bot_read_status=status)
+
+
+async def test_an_excluded_room_is_not_asked_for_its_archive() -> None:
+    kept = _place(1, SINCE)
+    left_out = _place(2, archive_forbidden=True, history_forbidden=True)
+
+    window = await _walk([kept, left_out], exclude=frozenset({str(left_out.id)}))
+
+    assert [row.channel for row in window.messages] == [str(kept.id)]
+
+
+async def test_a_refused_thread_history_names_the_thread_and_view_permission() -> None:
+    parent = _place(1, SINCE)
+    refused = _place(2, parent=parent.id, history_forbidden=True)
+
+    async def status(place: _Place, _parent: _Place | None) -> str | None:
+        return "view" if place.id == refused.id else None
+
+    with pytest.raises(ToolError, match="can't view #p2"):
+        await _walk([parent], active=(refused,), bot_read_status=status)
+
+
+def test_window_requires_the_bot_permission_check() -> None:
+    assert signature(walk_window).parameters["bot_read_status"].default is Parameter.empty
+
+
+async def test_a_withheld_notice_still_counts_toward_the_message_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _place(1)
+    sealed = _place(2, parent=parent.id)
+    notice = _message(parent, SINCE)
+    notice.type = discord.MessageType.thread_created
+    notice.reference = SimpleNamespace(
+        channel_id=sealed.id,
+        type=discord.MessageReferenceType.default,
+    )
+    parent.messages = [notice, _message(parent, SINCE + timedelta(seconds=1))]
+    policy = ChannelReadPolicy(TenantAccessPolicy(sealed_channel_ids=(str(sealed.id),)))
+    monkeypatch.setattr(_window, "MAX_MESSAGES", 1)
+
+    with pytest.raises(ToolError, match="Read a shorter one"):
+        await _walk([parent], read_policy=policy)
 
 
 async def test_the_window_holds_since_and_leaves_out_until() -> None:
