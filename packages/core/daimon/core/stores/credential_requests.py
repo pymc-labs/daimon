@@ -181,6 +181,22 @@ async def list_live_credential_requests(
     return [CredentialRequestRow.model_validate(orm) for orm in rows]
 
 
+async def list_saved_key_urls(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> frozenset[str]:
+    """The servers whose shared key was sent through a card and saved for this agent, one
+    removed since included, until retention deletes the request."""
+    rows = await session.scalars(
+        select(CredentialRequest.mcp_server_url).where(
+            CredentialRequest.tenant_id == tenant_id,
+            CredentialRequest.agent_id == agent_id,
+            CredentialRequest.kind == "mcp",
+            CredentialRequest.outcome == "applied",
+        )
+    )
+    return frozenset(url for url in rows if url is not None)
+
+
 async def supersede_credential_request(
     session: AsyncSession,
     *,
