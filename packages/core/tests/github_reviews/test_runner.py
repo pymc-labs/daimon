@@ -16,14 +16,20 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from daimon.core.config import GithubAppSettings, GithubReviewsSettings, Settings
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    GithubAppSettings,
+    GithubReviewsSettings,
+    Settings,
+)
 from daimon.core.github_reviews.client import RepoFile, pack
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, Order, Outcome
 from daimon.core.stores import github_asks as store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_tenant
-from pydantic import SecretStr
+from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 type Sessions = async_sessionmaker[AsyncSession]
@@ -203,7 +209,9 @@ class World:
         return next(a.id for a in waiting if a.comment_key == f"issue_comment:{self.count}")
 
     def runner(self, reviewer: Model, answerer: Model | None = None, **limits: Any) -> ReviewRunner:
-        settings = Settings.model_construct(
+        settings = Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+            anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
             github_app=GithubAppSettings(
                 app_id="1", app_slug="pymc-daimon", private_key=SecretStr(_KEY)
             ),
