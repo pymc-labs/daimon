@@ -38,6 +38,7 @@ import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Final
 
 import structlog
@@ -171,6 +172,15 @@ async def move_agent(
             return {server.name for server in now if server in servers}, ()
 
         updated = await definitions.change(deps, tenant_id, agent_id, still_there)
+        # The provider is asked outside the lock, so an `undo` may have come between: its servers
+        # go back.
+        names = {server.name for server in servers}
+        async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
+            rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
+        if undone := [row for row in rows if row.undone_at is not None and row.name in names]:
+            updated = await definitions.change(
+                deps, tenant_id, agent_id, partial(_put_back, undone)
+            )
     except definitions.AgentGone:
         return None
     log.info("connection.moved", agent_id=agent_id, servers=len(servers))
@@ -814,11 +824,11 @@ async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Un
                 return None
             left: set[str] = set()
 
-            def put_back(fresh: BetaManagedAgentsAgent, _: list[Server]) -> definitions.Change:
+            def put_back(fresh: BetaManagedAgentsAgent, now: list[Server]) -> definitions.Change:
                 held = {server.name: str(server.url) for server in fresh.mcp_servers}
                 left.clear()
                 left.update(row.name for row in rows if held.get(row.name, row.url) != row.url)
-                return (), [row.entry for row in rows if row.entry and row.name not in held]
+                return _put_back(rows, fresh, now)
 
             fernet = deps.upstream.fernet
             new_keys = [
@@ -834,6 +844,14 @@ async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Un
         return None
     back = tuple(row.name for row in rows if row.name not in left)
     return Undone(rows[-1].agent_name, back, tuple(sorted(left)), tuple(new_keys))
+
+
+def _put_back(
+    rows: Sequence[MoveRow], fresh: BetaManagedAgentsAgent, _: list[Server]
+) -> definitions.Change:
+    """The servers of `rows` the definition does not hold, as they were."""
+    held = {server.name for server in fresh.mcp_servers}
+    return (), [row.entry for row in rows if row.entry and row.name not in held]
 
 
 async def _mark_undone(

@@ -7,7 +7,7 @@ import asyncio
 import dataclasses
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
@@ -96,6 +96,8 @@ class Install:
     """What the provider was asked about: the first part of each path."""
     on_update: Callable[[], httpx.Response | None] = lambda: None
     """What happens as the provider is asked to change the definition."""
+    before_update: Callable[[], Awaitable[object]] | None = None
+    """What runs once before that."""
 
     rooms: Rooms | None = None
     """Who reads which channel; without it there are none."""
@@ -118,9 +120,12 @@ class Install:
         await self.open_workspace()
         fake = make_fake_ma_handler(self.state)
 
-        def provider(request: httpx.Request) -> httpx.Response:
+        async def provider(request: httpx.Request) -> httpx.Response:
             self.asked_provider.add(request.url.path.split("/")[2])
             if request.method == "POST":
+                if (before := self.before_update) is not None:
+                    self.before_update = None
+                    await before()
                 if (answer := self.on_update()) is not None:
                     return answer
                 agent = self.state.agents.get(request.url.path.rpartition("/")[2])
@@ -139,7 +144,7 @@ class Install:
         )
         self.deps = build(
             sessions=self.sessions,
-            client=build_fake_anthropic(provider),
+            client=build_fake_anthropic(provider),  # type: ignore[arg-type]  # httpx awaits it
             fernet=FERNET,
             settings=settings,
             clock=lambda: self.now,
@@ -432,6 +437,19 @@ async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
     assert undone.back == ("docs",) and [len(install.servers(each)) for each in agents] == [1, 1]
     [conn] = await install.held()
     assert (await install.shared(conn), conn.outside) == (theirs, False)
+
+
+async def test_undo_during_a_move_leaves_the_agent_its_server(install: Install) -> None:
+    """The undo comes when the move is written down and the definition not yet changed."""
+    install.agent()
+    undone: list[move.Undone] = []
+
+    async def undo() -> None:
+        undone.extend(await move.undo(install.deps, install.tenant_id))
+
+    install.before_update = undo
+    await install.sweep()
+    assert [each.back for each in undone] == [("docs",)] and len(install.servers()) == 1
 
 
 @pytest.mark.parametrize("gone_id", [AGENT_ID, "agent_2"])
