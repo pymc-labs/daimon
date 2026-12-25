@@ -444,7 +444,7 @@ async def test_a_turn_with_daimons_mcp_server_runs_on_what_the_pool_passes(
 
 
 async def test_healthz_answers_without_starting_and_forwards_when_running(setup: Setup) -> None:
-    expected = sorted(capabilities("pi", setup.registry))
+    expected = sorted(capabilities("pi", setup.registry, pooled=True))
     assert {"providers", "effort", "complete"} <= set(expected)
     for path in ("/v0/healthz", "/v0/healthz?session_id=session-1"):
         assert (await setup.client.get(path)).json()["capabilities"] == expected
@@ -1342,6 +1342,23 @@ async def test_retention_deletes_conversations_unused_for_keep_days(setup: Setup
     assert setup.runtime.volume_keys == {key(1), key(3)}, "running and recent ones stay"
     for directory in ("run/conv", "checkpoints", "run/named"):
         assert {p.name for p in (setup.root / directory).iterdir()} == {key(1), key(3)}
+
+
+async def test_a_deleted_conversation_leaves_nothing_even_mid_turn(setup: Setup) -> None:
+    await setup.client.post(
+        "/v0/turns?session_id=session-1", json=turn_for(1, "hang"), headers=JSON
+    )
+    await setup.client.get(events(2))
+    reply = await setup.client.post("/v0/sessions/session-1/delete?session_id=session-1")
+    assert (reply.status_code, reply.json()) == (200, {"deleted": True})
+    left = {path.name for path in setup.root.rglob("sh-*") if "homes" not in path.parts}
+    assert (set(setup.runtime.containers), setup.runtime.volume_keys, left) == (
+        {key(2)},
+        {key(2)},
+        {key(2)},
+    ), "its container, volume and directories are gone, the other conversation's are not"
+    again = await setup.client.post("/v0/sessions/session-1/delete?session_id=session-1")
+    assert again.status_code == 200, "a repeat finds nothing to do"
 
 
 def test_the_pool_secret_is_made_once_and_tokens_are_scoped(root: Path) -> None:

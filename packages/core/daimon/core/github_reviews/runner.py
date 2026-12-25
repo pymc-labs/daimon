@@ -38,7 +38,7 @@ from daimon.core.github_reviews.findings import (
     read_verdicts,
     unread,
 )
-from daimon.core.github_reviews.workers import Answer, Order, Outcome, Worker
+from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome, Worker
 from daimon.core.stores import github_asks as store
 from daimon.core.stores.github_asks import GithubAskRow, RunCost, State
 from sqlalchemy.exc import SQLAlchemyError
@@ -77,7 +77,7 @@ class _Material:
 
     def places(self, worker: Worker) -> str:
         if self.trusted:
-            return prompts.PLACES.format(setup=worker.setup, sha=self.pr.head_sha)
+            return prompts.PLACES.format(root=worker.root, setup=worker.setup, sha=self.pr.head_sha)
         return prompts.INLINE.format(
             diff=self.diff[:_DIFF_MAX],
             files=self.texts,
@@ -212,7 +212,7 @@ class ReviewRunner:
                 return
             running = current.state == "running"
             again = error is None or (
-                passing(error)
+                (passing(error) or (isinstance(error, NotStarted) and error.later))
                 and self.clock() - ask.created_at < _RETRY_FOR
                 and not (running and current.cost_usd)
             )
@@ -375,7 +375,11 @@ class ReviewRunner:
                 RunCost(step=order.step, provider="", model="", native_id="", outcome="stopped"),
             )
         self._spending.add(order.ask_id)  # still there after an error: the cost is unknown
-        answer = await worker.run(order)
+        try:
+            answer = await worker.run(order)
+        except NotStarted:
+            self._spending.discard(order.ask_id)
+            raise
         async with self.sm.begin() as db:
             await store.record_run(db, order.ask_id, tenant_id=order.tenant_id, run=answer.cost)
         self._spending.discard(order.ask_id)
@@ -473,24 +477,33 @@ class ReviewRunner:
         if review.findings:
             checked = False
             if left >= _CHECK_MIN_USD:
-                second = await self._run(
-                    self.reviewer,
-                    order(
-                        "check",
-                        prompts.CHECK.format(
-                            places=places,
-                            data_rule=prompts.DATA_RULE,
-                            check=material.check,
-                            findings=prompts.listed(review.findings),
+                try:
+                    second = await self._run(
+                        self.reviewer,
+                        order(
+                            "check",
+                            prompts.CHECK.format(
+                                places=places,
+                                data_rule=prompts.DATA_RULE,
+                                check=material.check,
+                                findings=prompts.listed(review.findings),
+                            ),
+                            left,
                         ),
-                        left,
-                    ),
-                )
+                    )
+                except NotStarted as error:
+                    log.warning("github_reviews.unchecked", ask_id=str(ask.id), error=str(error))
+                    second = None
                 # A restart here posts the review unchecked: better than paying for it again.
-                if second.outcome == "stopped" and not await self._restarting(ask):
+                stopped = second is not None and second.outcome == "stopped"
+                if stopped and not await self._restarting(ask):
                     await self._ended(ask, sha, "stopped")
                     return
-                verdicts = read_verdicts(second.text) if second.outcome == "done" else None
+                verdicts = (
+                    read_verdicts(second.text)
+                    if second is not None and second.outcome == "done"
+                    else None
+                )
                 if verdicts is not None:
                     kept = drop_refuted(review.findings, verdicts)
                     log.info(

@@ -672,7 +672,12 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
         "providers",
         "complete",
     }
-    assert capabilities("pi", only_openrouter) == pi
+    assert capabilities("pi", only_openrouter) == pi | {"zero_retention"}
+    assert capabilities("pi", ProviderRegistry({"azure": azure("http://a")}, None)) == pi, (
+        "no provider here can promise zero retention"
+    )
+    pooled = capabilities("pi", only_openrouter, pooled=True)
+    assert pooled == pi | {"zero_retention", "allowed_hosts", "delete_session"}
     assert capabilities("pi", ProviderRegistry({}, None)) == pi - {"providers", "complete"}
     for loop in ("agents_sdk", "codex"):
         assert capabilities(loop, both) == base | {"providers", "complete"}

@@ -592,6 +592,7 @@ class PiModelAdapter:
                     thread_emit(context.emit, thread_id),  # the relay runs in its own tasks
                     request.model,
                     web_search=request.web_search,
+                    zero_retention=request.zero_retention,
                     videos=context.videos if thread_id is None and "video" in entry.input else None,
                     named=context.named,
                     min_output=min(MIN_OUTPUT_TOKENS, output_limit(provider, entry)),

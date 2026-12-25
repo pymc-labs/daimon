@@ -1,8 +1,8 @@
-"""The locked workers: Claude reviews (Managed Agents), Gemini answers (Interactions).
+"""The locked workers: DeepSeek reviews (the self-hosted harness), Gemini answers (Interactions).
 
 A worker holds the repository's files and the pull request's text and nothing else: no
 GitHub token, agent keys, memory, connectors, web search or web page tool. Its network
-reaches Python package sites only. An order without files gives Claude no tools and Gemini an
+reaches Python package sites only. An order without files gives DeepSeek no tools and Gemini an
 empty sandbox with no network; that is how a pull request from someone who cannot push is
 read, so its code never runs.
 """
@@ -10,68 +10,66 @@ read, so its code never runs.
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
+import base64
+import os
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any, Final, Literal, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
-import anthropic
+import httpx
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
-from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.github_reviews import prompts
-from daimon.core.mux_backend import managed_agents
-from daimon.core.mux_compat import (
-    create_agent,
-    create_environment,
-    legacy_call,
-    list_agents,
-    list_environments,
-    model_provider,
-    retrieve_environment,
+from daimon.core.mux_compat import model_provider
+from daimon.core.pricing import ProviderPrice, provider_price_on
+from daimon.core.selfhosted_models import (
+    CatalogRefreshFailed,
+    SelfhostedSideCalls,
+    harness_transport,
+    load_turn_setup,
 )
-from daimon.core.pricing import provider_price_on
-from daimon.core.session_ports_compat import (
-    archive_session_record,
-    create_session_record,
-    retrieve_session_record,
-    session_scope,
-)
-from daimon.core.stores import usage_events
+from daimon.core.selfhosted_usage import SelfhostedTariff
 from daimon.core.stores.github_asks import RunCost, Step
-from daimon.core.stores.pending_file_deletes import enqueue_pending_file_delete
-from daimon.core.turn.driver import run_turn
-from daimon.core.turn.lifecycle import TurnLifecycle
-from daimon.core.turn.posture import Billed
-from daimon.core.turn.state import TurnState, extract_final_response
-from daimon.core.turn.termination import TerminationReason
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.usage_recording import record_auxiliary_usage
-from daimon.core.usage_sweep import session_billing, settle_session
-from mux.contracts.ids import Scope
+from mux.contracts.ids import Provider
 from mux.drivers.gemini import EnvironmentTransport, Transport
+from mux.drivers.selfhosted import DirectTransport, SelfHostedCompletions
+from mux.drivers.selfhosted.wire import (
+    AgentMessageData,
+    Event,
+    EventsResponse,
+    FilePart,
+    Limits,
+    Part,
+    TextPart,
+    TurnEndedData,
+    TurnRequest,
+    UsageData,
+)
 from mux.errors import ProviderError
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-REVIEW_MODEL: Final = "claude-opus-5-6"
+REVIEW_MODEL: Final = "openrouter/deepseek/deepseek-v4.1-flash"
+"""As the harness names it: its gateway, then the gateway's own id."""
 ANSWER_MODEL: Final = "gemini-4-neon"
 PACKAGE_SITES: Final = ("files.pythonhosted.org", "pypi.org")
+_HARNESS: Final[Provider] = "selfhosted"
 _ARCHIVE: Final = "work.tar.gz"
-_MOUNTS: Final = "/mnt/session/uploads/"
-"""Where Claude's sandbox puts a mounted file, whatever path it is given."""
-_FILE_SLACK: Final = timedelta(minutes=10)
+_PIECE_BYTES: Final = 30 * 1024 * 1024
 _TOOLS: Final = ("bash", "read", "write", "edit", "glob", "grep")
-_STAMP: Final = "daimon_github_reviews"
+_MAX_TOOL_CALLS: Final = 500
+_COMMAND_S: Final = 900.0
+_MISSED_READS: Final = 20
 _ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 
 type Outcome = Literal["done", "stopped", "over_budget", "timed_out", "failed"]
@@ -101,248 +99,308 @@ class Answer:
 
 
 class Worker(Protocol):
+    root: str
+    """The folder that holds the files, as the prompt names it."""
     setup: str
-    """How the worker reaches its files, for the prompt."""
+    """How the worker reaches its files and Python, for the prompt."""
 
     async def run(self, order: Order) -> Answer: ...
 
 
-class _Quiet(TurnLifecycle):
-    async def on_render(self, state: TurnState) -> None:
-        pass
+class NotStarted(Exception):
+    """The worker could not start, so nothing was spent. `later`: the same try may work soon."""
 
-    async def on_terminal_success(self, state: TurnState) -> None:
-        pass
-
-    async def on_terminal_failure(self, state: TurnState, err: Exception) -> None:
-        pass
-
-
-def _agent_payload() -> dict[str, object]:
-    return {
-        "name": "GitHub reviewer",
-        "model": {"id": REVIEW_MODEL, "effort": "high"},
-        "tools": [
-            {
-                "type": "agent_toolset_20260401",
-                "default_config": {
-                    "enabled": False,
-                    "permission_policy": {"type": "always_allow"},
-                },
-                "configs": [
-                    {
-                        "name": name,
-                        "enabled": True,
-                        "permission_policy": {"type": "always_allow"},
-                    }
-                    for name in _TOOLS
-                ],
-            }
-        ],
-    }
-
-
-def _environment_payload() -> dict[str, object]:
-    return {
-        "name": "GitHub reviewer",
-        "config": {
-            "type": "cloud",
-            "networking": {
-                "type": "limited",
-                "allowed_hosts": list(PACKAGE_SITES),
-                # This one also opens GitHub and npm; the two sites above are enough.
-                "allow_package_managers": False,
-                "allow_mcp_servers": False,
-            },
-        },
-    }
-
-
-def _digest(payload: Mapping[str, object]) -> str:
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
-
-
-class EnvironmentNotLocked(Exception):
-    """The review environment reaches more than the package sites; no review starts in it."""
+    def __init__(self, why: str, *, later: bool = False) -> None:
+        super().__init__(why)
+        self.later = later
 
 
 @dataclass
-class ClaudeWorker:
-    client: anthropic.AsyncAnthropic
+class _Metered:
+    """What a harness session's model requests cost, read from its events. A request ends in one
+    usage; one cut off has only an estimate until the gateway says what it cost."""
+
+    price: ProviderPrice
+    usages: dict[str, UsageData] = field(default_factory=dict[str, UsageData])
+    waiting: dict[str, tuple[int, int]] = field(default_factory=dict[str, tuple[int, int]])
+    """Requests without a usage yet: the input and output tokens the harness estimates."""
+
+    def read(self, event: Event) -> None:
+        data = event.data
+        request_id = str(data.get("request_id"))
+        if event.type == "usage":
+            self.usages[request_id] = UsageData.model_validate(data)
+            self.waiting.pop(request_id, None)
+        elif event.type == "model_request_started":
+            sent = data.get("estimated_input_tokens")
+            self.waiting[request_id] = (sent if isinstance(sent, int) else 0, 0)
+        elif event.type == "error" and isinstance(found := data.get("estimate"), dict):
+            counts = [found.get(name) for name in ("input_tokens", "output_tokens")]
+            sent, made = (count if isinstance(count, int) else 0 for count in counts)
+            self.waiting[request_id] = (sent, made)
+
+    def cost(self, order: Order, outcome: Outcome, native_id: str, seconds: float) -> RunCost:
+        usages, guesses = self.usages.values(), self.waiting.values()
+        listed = [
+            usage.input_tokens * self.price.input + usage.output_tokens * self.price.output
+            for usage in usages
+            if usage.cost_usd is None
+        ]
+        listed += [sent * self.price.input + made * self.price.output for sent, made in guesses]
+        cached = sum(usage.cached_input_tokens for usage in usages)
+        return RunCost(
+            step=order.step,
+            provider=_HARNESS,
+            model=REVIEW_MODEL,
+            native_id=native_id,
+            outcome=outcome,
+            input_tokens=sum(usage.input_tokens for usage in usages)
+            - cached
+            + sum(sent for sent, _ in guesses),
+            cached_tokens=cached,
+            output_tokens=sum(usage.output_tokens for usage in usages)
+            + sum(made for _, made in guesses),
+            cost_usd=sum((Decimal(usage.cost_usd or 0) for usage in usages), Decimal(0))
+            + sum(listed, Decimal(0)) / 1_000_000,
+            cost_estimated=bool(listed) or any(usage.estimated for usage in usages),
+            seconds=round(seconds, 1),
+        )
+
+
+@dataclass
+class DeepSeekWorker:
+    """DeepSeek on the paying workspace's self-hosted harness, in a container of its own.
+
+    The harness holds the gateway's key, stops the run at its limits, sends the code only to
+    hosts that keep none of it, and deletes the container and its files afterwards. A harness too
+    old for any of that refuses the run."""
+
     sm: async_sessionmaker[AsyncSession]
     settings: Settings
-    setup: str = prompts.CLAUDE_SETUP.format(archive=_MOUNTS + _ARCHIVE)
-    _made: tuple[str, str] | None = field(default=None, init=False)
-    _making: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
-
-    async def _resources(self, scope: Scope) -> tuple[str, str]:
-        """The reviewer's agent and locked environment, found by their stamp or made once."""
-        async with self._making:
-            if self._made is None:
-                agent, environment = _agent_payload(), _environment_payload()
-                agent_id = environment_id = None
-                async for found in list_agents(self.client, scope=scope):
-                    if found.metadata.get(_STAMP) == _digest(agent):
-                        agent_id = found.id
-                        break
-                async for made in list_environments(self.client, scope=scope):
-                    if made.metadata.get(_STAMP) == _digest(environment):
-                        environment_id = made.id
-                        break
-                if agent_id is None:
-                    stamped = {**agent, "metadata": {_STAMP: _digest(agent)}}
-                    agent_id = (await create_agent(self.client, stamped, scope=scope)).id
-                if environment_id is None:
-                    stamped = {**environment, "metadata": {_STAMP: _digest(environment)}}
-                    environment_id = (
-                        await create_environment(self.client, stamped, scope=scope)
-                    ).id
-                self._made = agent_id, environment_id
-            return self._made
-
-    async def _require_locked(self, environment_id: str, scope: Scope) -> None:
-        environment = await retrieve_environment(self.client, environment_id, scope=scope)
-        network = cast(Any, environment.config).networking
-        if (
-            environment.archived_at is not None
-            or network.type != "limited"
-            or network.allow_package_managers
-            or network.allow_mcp_servers
-            or set(network.allowed_hosts) != set(PACKAGE_SITES)
-        ):
-            self._made = None
-            raise EnvironmentNotLocked
+    http: httpx.AsyncClient
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ, repr=False)
+    poll_s: float = 3.0
+    room_s: float = 300.0
+    """How long a run waits for a free container before its ask goes back to the queue."""
+    settle_s: float = 60.0
+    """How long an ended run waits for the cost of a request that was cut off."""
+    root: str = "~/review"
+    setup: str = prompts.HARNESS_SETUP.format(archive=_ARCHIVE)
 
     async def run(self, order: Order) -> Answer:
         started = time.monotonic()
-        account_id = derive_guild_account_uuid(order.tenant_id)
-        scope = session_scope(
-            tenant_id=order.tenant_id, account_id=account_id, call_site="github_reviews:worker"
-        )
-        agent_id, environment_id = await self._resources(scope)
-        await self._require_locked(environment_id, scope)
-        artifacts = managed_agents(self.client, scope=scope).artifacts
-        upload = None
-        if order.files is not None:
-            files = order.files
-
-            async def body() -> AsyncIterator[bytes]:
-                yield files
-
-            upload = await legacy_call(
-                artifacts.upload(
-                    scope,
-                    body(),
-                    filename=_ARCHIVE,
-                    media_type="application/gzip",
-                    key=f"github-ask:{order.ask_id}:{order.step}",
-                )
-            )
-            # Queued before it is used, so a process that dies leaves no copy of the code there.
-            async with self.sm.begin() as db:
-                await enqueue_pending_file_delete(
-                    db, file_id=upload.ref.id, delete_after=order.deadline + _FILE_SLACK
-                )
-        session_id = None
+        now = datetime.now(UTC)
         try:
-            session = await create_session_record(
-                self.client,
-                scope=scope,
-                agent=agent_id
-                if order.files is not None
-                else {"type": "agent_with_overrides", "id": agent_id, "tools": []},
-                environment_id=environment_id,
-                resources=[]
-                if upload is None
-                else [{"type": "file", "file_id": upload.ref.id, "mount_path": _ARCHIVE}],
-                vault_ids=[],
-                metadata={
-                    MA_METADATA_KEY_TENANT: str(order.tenant_id),
-                    MA_METADATA_KEY_ACCOUNT: str(account_id),
-                    "daimon_github_ask": str(order.ask_id),
-                    "daimon_github_step": order.step,
-                },
-                budget={
-                    "type": "limit",
-                    "max_list_cost": {
-                        "amount": str(max(int(order.max_usd * 100), 1)),
-                        "currency": "USD",
-                    },
-                },
-            )
-            session_id = session.id
-            return await self._drive(order, session_id, scope, started)
+            async with self.sm() as db:
+                ready = await load_turn_setup(
+                    db, order.tenant_id, REVIEW_MODEL, settings=self.settings, now=now
+                )
+            transport = await harness_transport(self.sm, ready.setup, self.http, self.environ)
+        except (AdmissionDenied, CatalogRefreshFailed) as error:
+            raise NotStarted(f"the review model is not available: {error}") from error
+        price = SelfhostedTariff.offered(ready.model, ready.setup).price(admitted_on=now.date())
+        session = _HarnessSession(transport, f"github-{uuid.uuid4()}", self.poll_s)
+        metered = _Metered(price)
+        try:
+            text, outcome = await self._turn(session, metered, order, order.prompt, order.files)
+            more = order.follow_up(text) if outcome == "done" else None
+            if more is not None and not order.stop.is_set():
+                try:
+                    again, ended = await self._turn(session, metered, order, more, None)
+                except NotStarted:
+                    again, ended = "", "failed"
+                # A follow-up that ran out keeps the first answer; only a stop discards it.
+                if ended == "done":
+                    text = again or text
+                elif ended == "stopped":
+                    outcome = "stopped"
+            wait_s = min(self.settle_s, 10) if order.stop.is_set() else self.settle_s
+            await session.settle(metered, wait_s)
         finally:
-            if session_id is not None:
-                with suppress(anthropic.APIError):
-                    await archive_session_record(self.client, session_id, scope=scope)
-
-    async def _drive(self, order: Order, session_id: str, scope: Scope, started: float) -> Answer:
-        session = await retrieve_session_record(self.client, session_id, scope=scope)
-        billing = await session_billing(self.sm, session)
-        if billing is None:
-            raise RuntimeError("the workspace that pays for GitHub reviews does not exist")
-        record = billing.recorder(self.sm, session_id, markup=self.settings.billing.markup)
-
-        async def turn(message: str) -> TurnState:
-            return await run_turn(
-                anthropic=self.client,
-                session_id=session_id,
-                scope=scope,
-                user_message=message,
-                lifecycle=_Quiet(),
-                cancel=order.stop,
-                render_interval_s=20,
-                billing=Billed(record=record),
-                deadline=order.deadline,
-            )
-
-        states = [await turn(order.prompt)]
-        text, outcome = extract_final_response(states[0].content), _outcome(states[0])
-        more = order.follow_up(text) if outcome == "done" else None
-        if more is not None and not order.stop.is_set():
-            states.append(await turn(more))
-            # A follow-up that ran out keeps the first answer; only a stop discards it.
-            if _outcome(states[1]) == "done":
-                text = extract_final_response(states[1].content) or text
-            elif _outcome(states[1]) == "stopped":
-                outcome = "stopped"
-        await settle_session(
-            self.client, self.sm, session_id, record=record, scope=scope, streamed=True
-        )
-        guessed: set[str | None] = set()
-        async with self.sm() as db:
-            spent = await usage_events.cost_for_session(
-                db, tenant_id=order.tenant_id, session_id=session_id, estimated=guessed
-            )
-        totals = [state.usage_totals for state in states]
-        cost = RunCost(
-            step=order.step,
-            provider=model_provider(REVIEW_MODEL),
-            model=REVIEW_MODEL,
-            native_id=session_id,
-            outcome=outcome,
-            input_tokens=sum(t.input_tokens for t in totals),
-            cached_tokens=sum(t.cache_read_input_tokens for t in totals),
-            cache_write_tokens=sum(t.cache_creation_input_tokens for t in totals),
-            output_tokens=sum(t.output_tokens for t in totals),
-            cost_usd=Decimal(str(round(spent, 6))),
-            cost_estimated=bool(guessed),
-            seconds=round(time.monotonic() - started, 1),
+            # This also ends a run that nobody will read.
+            await session.delete()
+        cost = metered.cost(order, outcome, session.id, time.monotonic() - started)
+        await record_auxiliary_usage(
+            purpose="github_answer" if order.step == "answer" else "github_review",
+            provider=_HARNESS,
+            sessionmaker=self.sm,
+            tenant_id=order.tenant_id,
+            platform_user_id=None,
+            model_id=REVIEW_MODEL,
+            input_tokens=cost.input_tokens,
+            output_tokens=cost.output_tokens,
+            cache_read_input_tokens=cost.cached_tokens,
+            managed_session_id=session.id,
+            event_id=order.step,
+            markup=self.settings.billing.markup,
+            summed=True,
+            selfhosted=SelfhostedSideCalls(
+                completions=SelfHostedCompletions(transport),
+                price=price,
+                infrastructure_usd=ready.setup.infrastructure_usd,
+            ),
+            reported_cost_usd=cost.cost_usd,
         )
         return Answer(outcome, text, cost)
 
+    async def _turn(
+        self,
+        session: _HarnessSession,
+        metered: _Metered,
+        order: Order,
+        prompt: str,
+        files: bytes | None,
+    ) -> tuple[str, Outcome]:
+        left_s = (order.deadline - datetime.now(UTC)).total_seconds()
+        left_usd = order.max_usd - metered.cost(order, "done", "", 0).cost_usd
+        if left_s <= 0 or left_usd <= 0:
+            return "", "timed_out" if left_s <= 0 else "over_budget"
+        parts: list[Part] = [TextPart(text=prompt)]
+        if files is not None:
+            # A part holds 32 MiB; `HARNESS_SETUP` puts the pieces together.
+            for at in range(0, len(files), _PIECE_BYTES):
+                piece = base64.b64encode(files[at : at + _PIECE_BYTES]).decode()
+                name = f"{_ARCHIVE}.{at // _PIECE_BYTES}"
+                parts.append(FilePart(media_type="application/gzip", filename=name, data_b64=piece))
+        turn_id = str(uuid.uuid4())
+        request = TurnRequest(
+            session_id=session.id,
+            turn_id=turn_id,
+            idempotency_key=turn_id,
+            model=REVIEW_MODEL,
+            instructions=prompts.HARNESS_ROLE,
+            input=parts,
+            mcp_servers=[],
+            skills=[],
+            limits=Limits(
+                max_tool_calls=_MAX_TOOL_CALLS if order.files is not None else 0,
+                deadline_s=left_s,
+                max_cost_usd=f"{left_usd:f}",
+                command_s=min(_COMMAND_S, left_s),
+            ),
+            tool_policy={} if order.files is not None else dict.fromkeys(_TOOLS, "deny"),
+            effort="high",
+            allowed_hosts=list(PACKAGE_SITES) if order.files is not None else [],
+            zero_retention=True,
+        )
+        await session.start(request, order.stop, self.room_s)
+        return await session.follow(turn_id, metered, order)
 
-def _outcome(state: TurnState) -> Outcome:
-    if state.stop_reason is not None and str(state.stop_reason.type) == "budget_reached":
-        return "over_budget"
-    match state.termination:
-        case TerminationReason.COMPLETED:
-            return "done"
-        case TerminationReason.INTERRUPTED | TerminationReason.INTERRUPT_TIMEOUT:
-            return "stopped"
-        case TerminationReason.CEILING:
+
+@dataclass
+class _HarnessSession:
+    """One conversation on the harness, over `daimon-harness/0`."""
+
+    transport: DirectTransport
+    id: str
+    poll_s: float
+    seen: int = 0
+
+    async def _call(
+        self, method: str, path: str, body: Mapping[str, JsonValue] | None = None
+    ) -> JsonValue:
+        return await self.transport.request(
+            method, path, session_id=self.id, after_seq=self.seen, body=body
+        )
+
+    async def start(self, request: TurnRequest, stop: asyncio.Event, room_s: float) -> None:
+        """Submit a turn; one the harness has already is not run twice. Waits for room."""
+        body = request.model_dump(mode="json")
+        until = time.monotonic() + room_s
+        while True:
+            try:
+                await self._call("POST", "/v0/turns", body)
+                return
+            except ProviderError as error:
+                late = time.monotonic() >= until or stop.is_set()
+                if not error.retryable or late:
+                    why = error.native_code or error.category
+                    raise NotStarted(
+                        f"the harness refused: {why}", later=error.retryable
+                    ) from error
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), self.poll_s * 3)
+
+    async def events(self, metered: _Metered) -> list[Event]:
+        path = f"/v0/sessions/{self.id}/events"
+        found = EventsResponse.model_validate(await self._call("GET", path)).events
+        for event in found:
+            self.seen = max(self.seen, event.seq)
+            metered.read(event)
+        return found
+
+    async def follow(self, turn_id: str, metered: _Metered, order: Order) -> tuple[str, Outcome]:
+        """Read the turn to its end; a stop cancels it."""
+        text, cancelled, missed = "", False, 0
+        while True:
+            if order.stop.is_set() and not cancelled:
+                with suppress(ProviderError):
+                    await self._call("POST", f"/v0/turns/{turn_id}/cancel", {})
+                    cancelled = True
+            try:
+                found = await self.events(metered)
+                missed = 0
+            except ProviderError as error:
+                missed += 1
+                if not error.retryable or missed >= _MISSED_READS:
+                    raise
+                found = []
+            for event in found:
+                if event.turn_id != turn_id:
+                    continue
+                if event.type == "agent_message":
+                    said = AgentMessageData.model_validate(event.data).parts
+                    text = "".join(p.text for p in said if isinstance(p, TextPart)) or text
+                elif event.type == "turn_ended":
+                    ended = TurnEndedData.model_validate(event.data)
+                    log.info(
+                        "github_reviews.harness_turn_ended",
+                        ask_id=str(order.ask_id),
+                        outcome=ended.outcome,
+                        reason=ended.reason,
+                        error=ended.error.kind if ended.error is not None else None,
+                    )
+                    return text, _ended(ended)
+            if not cancelled:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(order.stop.wait(), self.poll_s)
+            else:
+                await asyncio.sleep(self.poll_s)
+
+    async def settle(self, metered: _Metered, wait_s: float) -> None:
+        until = time.monotonic() + wait_s
+        while metered.waiting and time.monotonic() < until:
+            await asyncio.sleep(self.poll_s)
+            with suppress(ProviderError):
+                await self.events(metered)
+
+    async def delete(self) -> None:
+        for again in (True, True, False):
+            try:
+                await self._call("POST", f"/v0/sessions/{self.id}/delete", {})
+                return
+            except ProviderError as error:
+                if not again:
+                    # The harness deletes an unused conversation by itself after some days.
+                    log.warning(
+                        "github_reviews.harness_session_left",
+                        session_id=self.id,
+                        causes=backend_refusal_causes(error),
+                    )
+                    return
+            await asyncio.sleep(self.poll_s)
+
+
+def _ended(ended: TurnEndedData) -> Outcome:
+    if ended.outcome == "completed":
+        return "done"
+    match ended.reason:
+        case "budget":
+            return "over_budget"
+        case "deadline":
             return "timed_out"
+        case "cancelled":
+            return "stopped"
         case _:
             return "failed"
 
@@ -357,6 +415,7 @@ class NeonWorker:
     sm: async_sessionmaker[AsyncSession]
     settings: Settings
     poll_s: float = 5.0
+    root: str = "/workspace"
     setup: str = prompts.NEON_SETUP
 
     async def run(self, order: Order) -> Answer:

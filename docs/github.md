@@ -148,8 +148,14 @@ never runs it.
    to the GitHub organizations or accounts whose repositories may ask.
 3. Restart the MCP server and the scheduler.
 
-Claude writes the reviews, so they need an Anthropic key. Gemini answers the
-questions when a Gemini key is set, and Claude does otherwise.
+DeepSeek V4.1 Flash writes the reviews, on the paying workspace's
+[self-hosted harness](self-hosted-harness.md) with an OpenRouter key. OpenRouter
+sends the code only to hosts that keep none of it. Gemini answers the questions
+when a Gemini key is set, and DeepSeek does otherwise.
+
+Each review takes one of the harness's containers while it runs. Keep
+[`DAIMON_GITHUB_REVIEWS__MAX_RUNNING`](configuration.md#daimon_github_reviews__max_running)
+below the harness's `HARNESS_POOL_MAX_RUNNING`, so conversations have room.
 
 ### Limit and track the cost
 

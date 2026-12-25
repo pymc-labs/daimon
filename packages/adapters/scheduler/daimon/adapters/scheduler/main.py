@@ -2187,7 +2187,7 @@ async def run(
         )
         dispatch_resources.push_async_callback(long_jobs.close)
         github_reviews = build_runner(
-            client, sm, settings, await dispatch_resources.enter_async_context(httpx.AsyncClient())
+            sm, settings, await dispatch_resources.enter_async_context(httpx.AsyncClient())
         )
         if github_reviews is not None:
             dispatch_resources.push_async_callback(github_reviews.close)

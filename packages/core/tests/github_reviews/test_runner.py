@@ -24,7 +24,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.github_reviews.runner import ReviewRunner
-from daimon.core.github_reviews.workers import Answer, Order, Outcome
+from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
 from daimon.core.purge import purge_account
 from daimon.core.stores import github_asks as store
 from daimon.core.stores import github_links
@@ -58,12 +58,15 @@ class Model:
     wait_for_stop: bool = False
     error: Exception | None = None
     hangs: bool = False
+    fails_from: int = 1
+    """The first order that raises `error`."""
+    root: str = "/w"
     setup: str = "SETUP"
     orders: list[Order] = field(default_factory=list[Order])
 
     async def run(self, order: Order) -> Answer:
         self.orders.append(order)
-        if self.error is not None:
+        if self.error is not None and len(self.orders) >= self.fails_from:
             raise self.error
         outcome = self.outcome
         if self.hangs:
@@ -501,6 +504,24 @@ async def test_a_run_without_a_result_says_why(world: World, outcome: Outcome, w
     assert words in world.github.comments[100], "the status comment gives the reason"
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == (outcome, Decimal("1.20")), "its real cost is kept"
+
+
+@pytest.mark.parametrize(("later", "state"), [(True, "queued"), (False, "failed")])
+async def test_a_worker_that_cannot_start_costs_nothing(
+    world: World, later: bool, state: str
+) -> None:
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([], error=NotStarted("full", later=later))))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == (state, 0), "it waits for room, or ends unpaid"
+
+
+async def test_a_paid_review_is_posted_when_its_check_cannot_start(world: World) -> None:
+    ask_id = await world.ask()
+    refused = NotStarted("full", later=True)
+    await world.drain(world.runner(Model([review_text(FINDING)], error=refused, fails_from=2)))
+    assert "second check of these findings did not finish" in world.github.reviews[0]["body"]
+    assert (await world.row(ask_id)).cost_usd == Decimal("1.20"), "for what the review cost"
 
 
 async def test_a_line_github_refuses_goes_in_the_text(world: World) -> None:

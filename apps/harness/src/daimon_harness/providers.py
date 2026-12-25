@@ -88,6 +88,8 @@ class Provider:
     defaults: ModelFields = ModelFields()
     web_search_tool: Mapping[str, JsonValue] | None = None  # appended to `tools` by the relay
     web_search_price: str | None = None  # USD per search for a model that lists none
+    # Merged into a request that may only go to a host keeping none of its content.
+    zero_retention: Mapping[str, JsonValue] | None = None
     # The path under `base_url` that answers `GET ?id=<generation id>` with what a request
     # cost, in OpenRouter's `/generation` shape: asked when a stream ends without usage.
     usage_lookup: str | None = None
@@ -128,6 +130,7 @@ def openrouter() -> Provider:
         price="reported",
         web_search_tool={"type": "openrouter:web_search"},
         web_search_price=GATEWAY_SEARCH_CEILING,
+        zero_retention={"provider": {"zdr": True, "data_collection": "deny"}},
         usage_lookup="generation",
     )
 
@@ -160,6 +163,7 @@ class FileProvider(BaseModel):
     defaults: ModelFields | None = None
     web_search_tool: dict[str, JsonValue] | None = None
     web_search_price: str | None = None
+    zero_retention: dict[str, JsonValue] | None = None
 
     @model_validator(mode="after")
     def one_model_source(self) -> Self:

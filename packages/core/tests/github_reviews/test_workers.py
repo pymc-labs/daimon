@@ -4,34 +4,35 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import httpx
 import pytest
-from anthropic.types.beta import BetaEnvironment
+from daimon.core._models import SelfHostedEnvironmentRecord
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.github_reviews.client import RepoFile, pack
 from daimon.core.github_reviews.workers import (
     PACKAGE_SITES,
-    ClaudeWorker,
-    EnvironmentNotLocked,
+    REVIEW_MODEL,
+    DeepSeekWorker,
     NeonWorker,
+    NotStarted,
     Order,
 )
-from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
+from daimon.core.selfhosted_models import catalog_row
+from daimon.core.stores import selfhosted_catalog
+from daimon.core.stores.domain import SelfHostedSetupRow
 from daimon.testing.factories import make_tenant
-from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
-from mux.testing.drivers.anthropic.ma import (
-    FakeMAState,
-    NotHandled,
-    build_fake_anthropic,
-    combine_handlers,
-    json_body,
-    list_response,
-    make_fake_ma_handler,
+from mux.drivers.selfhosted.wire import (
+    BUILTIN_TOOLS,
+    Event,
+    FilePart,
+    ModelEntry,
+    ModelPrice,
+    TurnRequest,
 )
 from mux.testing.drivers.gemini.fake import FakeTransport
 from pydantic import JsonValue, PostgresDsn, SecretStr
@@ -68,110 +69,261 @@ async def ledger(sm: Sessions) -> list[tuple[str, Decimal]]:
         return [(row.reason, row.delta_usd) for row in rows]
 
 
-class Claude:
-    """Managed Agents with one agent and one environment, as the worker makes them."""
+TOKEN_VAR = "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST"
+NOW = datetime.now(UTC)
 
-    def __init__(self, *, open_network: bool = False) -> None:
-        ma = FakeMAState()
-        self.sessions = FakeSessionsState(ma=ma)
-        self.open_network = open_network
-        self.environments: dict[str, dict[str, Any]] = {}
-        self.created: list[dict[str, Any]] = []
-        self.client = build_fake_anthropic(
-            combine_handlers(
-                self._environments,
-                self._note_session,
-                make_fake_sessions_handler(self.sessions),
-                make_fake_ma_handler(ma),
+
+async def harness_setup(sm: Sessions, tenant_id: uuid.UUID) -> None:
+    """The workspace's harness, listing the review model at made-up prices."""
+    environment_id = f"sh_env_{uuid.uuid4().hex[:8]}"
+    value: dict[str, JsonValue] = {"harness_url": "https://harness.example", "auth_ref": TOKEN_VAR}
+    entry = ModelEntry(
+        id=REVIEW_MODEL,
+        provider="openrouter",
+        name="DeepSeek",
+        supports=["tools", "effort"],
+        price=ModelPrice(input="1", output="4", cache_read="0.1", source="reported", as_of=NOW),
+    )
+    async with sm.begin() as db:
+        db.add(
+            SelfHostedEnvironmentRecord(
+                id=environment_id,
+                tenant_id=tenant_id,
+                name="default",
+                spec={
+                    "name": "default",
+                    "execution": "self_hosted",
+                    "native_config": {
+                        "namespace": "selfhosted.environment",
+                        "version": 1,
+                        "value": value,
+                    },
+                },
             )
         )
-
-    def _note_session(self, request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path == "/v1/sessions":
-            self.created.append(json_body(request))
-        raise NotHandled
-
-    def _environments(self, request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if not path.startswith("/v1/environments"):
-            raise NotHandled
-        if request.method == "POST":
-            body = json_body(request)
-            if self.open_network:
-                body["config"]["networking"]["allow_package_managers"] = True
-            made = BetaEnvironment.model_validate(
-                {
-                    "id": f"env_{len(self.environments)}",
-                    "type": "environment",
-                    "description": "",
-                    "created_at": "2026-12-25T00:00:00Z",
-                    "updated_at": "2026-12-25T00:00:00Z",
-                    "archived_at": None,
-                    **body,
-                    "config": {
-                        "packages": {
-                            "apt": [],
-                            "cargo": [],
-                            "gem": [],
-                            "go": [],
-                            "npm": [],
-                            "pip": [],
-                        },
-                        **body["config"],
-                    },
-                }
-            ).model_dump(mode="json")
-            self.environments[made["id"]] = made
-            return httpx.Response(200, json=made)
-        if path == "/v1/environments":
-            return list_response(list(self.environments.values()))
-        return httpx.Response(200, json=self.environments[path.rsplit("/", 1)[1]])
+        await db.flush()
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=tenant_id,
+                environment_id=environment_id,
+                agent_id="sh_agent",
+                harness_origin="https://harness.example",
+                auth_ref=TOKEN_VAR,
+                default_model=REVIEW_MODEL,
+            ),
+        )
+        row = catalog_row(entry, tenant_id=tenant_id, environment_id=environment_id, now=NOW)
+        await selfhosted_catalog.replace_models(
+            db, tenant_id=tenant_id, environment_id=environment_id, rows=[row]
+        )
 
 
-async def test_claude_gets_the_files_a_hard_budget_and_nothing_else(
-    committing_sessionmaker: Sessions,
-) -> None:
-    claude, sm = Claude(), committing_sessionmaker
-    given = await order(sm, max_usd="3.75")
-    answer = await ClaudeWorker(claude.client, sm, SETTINGS).run(given)
-    sent = claude.created[0]
-    assert answer.outcome == "done", "an ended turn is a finished run"
-    assert sent["budget"] == {
-        "type": "limit",
-        "max_list_cost": {"amount": "375", "currency": "USD"},
-    }, "Anthropic itself stops the session at the ask's limit"
-    assert not sent.get("vault_ids"), "no key reaches the sandbox"
-    assert [r["type"] for r in sent["resources"]] == ["file"], "only the packed files are mounted"
-    network = next(iter(claude.environments.values()))["config"]["networking"]
-    assert sorted(network["allowed_hosts"]) == sorted(PACKAGE_SITES), "package sites only"
-    async with sm() as db:
-        due = await list_due_pending_file_deletes(db, now=given.deadline + timedelta(hours=1))
-    assert [row.file_id for row in due] == [sent["resources"][0]["file_id"]], (
-        "the uploaded code is queued for deletion"
+@dataclass
+class Harness:
+    """`daimon-harness/0` behind a pool: a turn ends with the events scripted for it, at once or,
+    while `running`, when it is cancelled."""
+
+    turns: list[list[tuple[str, dict[str, JsonValue]]]]
+    running: bool = False
+    refusals: list[int] = field(default_factory=list[int])
+    late: list[tuple[str, dict[str, JsonValue]]] = field(
+        default_factory=list[tuple[str, dict[str, JsonValue]]]
     )
-    again = ClaudeWorker(claude.client, sm, SETTINGS)
-    await again.run(replace(given, step="check"))
-    assert len(claude.environments) == 1, "a restarted process finds the environment it made"
+    """What the journal gets only after the turn ended."""
+    requests: list[TurnRequest] = field(default_factory=list[TurnRequest])
+    cancelled: list[str] = field(default_factory=list[str])
+    deleted: list[str] = field(default_factory=list[str])
+    events: list[Event] = field(default_factory=list[Event])
+
+    def add(self, events: list[tuple[str, dict[str, JsonValue]]]) -> None:
+        turn = self.requests[-1]
+        for kind, data in events:
+            self.events.append(
+                Event(
+                    seq=len(self.events) + 1,
+                    session_id=turn.session_id,
+                    turn_id=turn.turn_id,
+                    at=NOW,
+                    type=kind,
+                    data=data,
+                )
+            )
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v0/turns":
+            if self.refusals:
+                return httpx.Response(self.refusals.pop(0), json={"detail": "pool_full"})
+            self.requests.append(TurnRequest.model_validate_json(request.content))
+            if not self.running:
+                self.add(self.turns.pop(0))
+            return httpx.Response(202, json={"accepted": True})
+        if path.endswith("/cancel"):
+            self.cancelled.append(path)
+            self.running = False
+            self.add(self.turns.pop(0))
+            return httpx.Response(200, json={"cancelled": True})
+        if path.endswith("/delete"):
+            self.deleted.append(path.split("/")[3])
+            return httpx.Response(200, json={"deleted": True})
+        after = int(request.url.params["after_seq"])
+        found = [event.model_dump(mode="json") for event in self.events if event.seq > after]
+        if not found and self.late and not self.running:
+            self.add(self.late)
+            self.late = []
+        return httpx.Response(200, json={"events": found, "complete": False})
+
+    def worker(self, sm: Sessions) -> DeepSeekWorker:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(self))
+        return DeepSeekWorker(
+            sm, SETTINGS, http, {TOKEN_VAR: "t"}, poll_s=0.01, room_s=0.2, settle_s=2
+        )
 
 
-async def test_claude_reads_an_outsiders_pull_request_without_tools(
+def usage(request_id: str, cost: str | None) -> tuple[str, dict[str, JsonValue]]:
+    return "usage", {
+        "request_id": request_id,
+        "model": REVIEW_MODEL,
+        "input_tokens": 1_000,
+        "cached_input_tokens": 600,
+        "output_tokens": 50,
+        "reasoning_tokens": 20,
+        "cost_usd": cost,
+    }
+
+
+def said(words: str) -> tuple[str, dict[str, JsonValue]]:
+    return "agent_message", {"message_id": "m", "parts": [{"type": "text", "text": words}]}
+
+
+DONE: tuple[str, dict[str, JsonValue]] = ("turn_ended", {"outcome": "completed"})
+
+
+async def test_deepseek_gets_the_files_hard_limits_and_nothing_else(
     committing_sessionmaker: Sessions,
 ) -> None:
-    claude = Claude()
+    sm = committing_sessionmaker
+    given = await order(sm, max_usd="3.75")
+    await harness_setup(sm, given.tenant_id)
+    harness = Harness(
+        [
+            [usage("r1", "0.20"), said("Reading."), said("First."), DONE],
+            [usage("r2", "0.05"), said("Second."), DONE],
+        ]
+    )
+
+    def more(answer: str) -> str | None:
+        return "More." if answer == "First." else None
+
+    given = replace(given, follow_up=more)
+    answer = await harness.worker(sm).run(given)
+    first, second = harness.requests
+    assert (answer.outcome, answer.text) == ("done", "Second."), "the last message counts"
+    parts = [part for part in first.input if isinstance(part, FilePart)]
+    assert b"".join(part.decoded() for part in parts) == FILES, "the packed files go in"
+    assert first.allowed_hosts == list(PACKAGE_SITES), "package sites only"
+    assert first.zero_retention and second.zero_retention, "no host may keep the code"
+    assert not (first.web_search or first.mcp_servers or first.skills or first.secrets)
+    assert (first.limits.max_cost_usd, second.limits.max_cost_usd) == ("3.75", "3.55"), (
+        "the harness stops it at what is left of the ask's limit"
+    )
+    assert first.session_id == second.session_id, "the follow-up knows the first answer"
+    assert harness.deleted == [first.session_id], "the copy of the code is deleted"
+    cost = answer.cost
+    assert (cost.input_tokens, cost.cached_tokens, cost.output_tokens) == (800, 1_200, 100)
+    assert (cost.cost_usd, cost.cost_estimated) == (Decimal("0.25"), False), "as reported"
+    # The gateway's report is past ten times these made-up prices, so the workspace pays the bound.
+    ((reason, _),) = await ledger(sm)
+    assert reason == "github_review_debit", "and the workspace is charged"
+
+
+async def test_deepseek_reads_an_outsiders_pull_request_without_tools(
+    committing_sessionmaker: Sessions,
+) -> None:
     given = await order(committing_sessionmaker, files=None)
-    await ClaudeWorker(claude.client, committing_sessionmaker, SETTINGS).run(given)
-    assert claude.created[0]["agent"]["tools"] == [], "nothing can run"
-    assert not claude.created[0]["resources"] and not claude.sessions.files, "nothing is mounted"
+    await harness_setup(committing_sessionmaker, given.tenant_id)
+    harness = Harness([[usage("r1", "0.01"), said("Fine."), DONE]])
+    await harness.worker(committing_sessionmaker).run(given)
+    (sent,) = harness.requests
+    denied = {name for name, rule in sent.tool_policy.items() if rule == "deny"}
+    assert denied == BUILTIN_TOOLS - {"delegate"} and sent.workers is None, "nothing can run"
+    assert sent.allowed_hosts == [], "nothing is reachable"
+    assert not any(isinstance(part, FilePart) for part in sent.input), "no files go in"
 
 
-async def test_no_review_starts_in_an_environment_with_a_wider_network(
+async def test_a_stopped_deepseek_run_waits_for_the_cost_of_its_cut_request(
     committing_sessionmaker: Sessions,
 ) -> None:
-    claude = Claude(open_network=True)
-    worker = ClaudeWorker(claude.client, committing_sessionmaker, SETTINGS)
-    with pytest.raises(EnvironmentNotLocked):
-        await worker.run(await order(committing_sessionmaker))
-    assert not claude.created, "no session is made"
+    given = await order(committing_sessionmaker)
+    await harness_setup(committing_sessionmaker, given.tenant_id)
+    cut: list[tuple[str, dict[str, JsonValue]]] = [
+        (
+            "model_request_started",
+            {"request_id": "r1", "model": REVIEW_MODEL, "estimated_input_tokens": 9_000},
+        ),
+        ("turn_ended", {"outcome": "interrupted", "reason": "cancelled"}),
+    ]
+    harness = Harness([cut], running=True, late=[usage("r1", "0.03")])
+    work = asyncio.create_task(harness.worker(committing_sessionmaker).run(given))
+    await asyncio.sleep(0.05)
+    assert not work.done(), "it runs until it is stopped"
+    given.stop.set()
+    answer = await asyncio.wait_for(work, 5)
+    assert (answer.outcome, len(harness.cancelled)) == ("stopped", 1)
+    assert (answer.cost.cost_usd, answer.cost.cost_estimated) == (Decimal("0.03"), False)
+    assert harness.deleted, "nothing is left on the harness"
+
+
+async def test_a_request_whose_cost_never_comes_is_estimated(
+    committing_sessionmaker: Sessions,
+) -> None:
+    given = await order(committing_sessionmaker)
+    await harness_setup(committing_sessionmaker, given.tenant_id)
+    estimate: dict[str, JsonValue] = {"input_tokens": 9_000, "output_tokens": 500}
+    error: dict[str, JsonValue] = {
+        "kind": "usage_unavailable",
+        "request_id": "r1",
+        "message": "cut",
+        "retryable": False,
+        "estimate": estimate,
+    }
+    ended: dict[str, JsonValue] = {"outcome": "interrupted", "reason": "budget"}
+    harness = Harness([[("error", error), ("turn_ended", ended)]])
+    worker = replace(harness.worker(committing_sessionmaker), settle_s=0.05)
+    answer = await worker.run(given)
+    assert answer.outcome == "over_budget"
+    # 9,000 in at $1 and 500 out at $4, per million.
+    assert (answer.cost.cost_usd, answer.cost.cost_estimated) == (Decimal("0.011"), True)
+
+
+@pytest.mark.parametrize(
+    ("setup", "refusals", "later"),
+    [(False, [], False), (True, [422], False), (True, [503] * 50, True)],
+    ids=["no harness", "a harness too old for the limits", "no free container"],
+)
+async def test_a_run_the_harness_refuses_did_not_start(
+    committing_sessionmaker: Sessions, setup: bool, refusals: list[int], later: bool
+) -> None:
+    given = await order(committing_sessionmaker)
+    if setup:
+        await harness_setup(committing_sessionmaker, given.tenant_id)
+    harness = Harness([], refusals=refusals)
+    with pytest.raises(NotStarted) as refused:
+        await harness.worker(committing_sessionmaker).run(given)
+    assert refused.value.later is later, "only a full harness is worth another try"
+    assert await ledger(committing_sessionmaker) == [], "and nothing is charged"
+
+
+async def test_a_deepseek_run_nobody_reads_is_deleted(committing_sessionmaker: Sessions) -> None:
+    given = await order(committing_sessionmaker)
+    await harness_setup(committing_sessionmaker, given.tenant_id)
+    harness = Harness([], running=True)
+    work = asyncio.create_task(harness.worker(committing_sessionmaker).run(given))
+    await asyncio.sleep(0.05)
+    work.cancel()
+    await asyncio.wait({work}, timeout=5)
+    assert work.cancelled() and harness.deleted, "it does not go on spending"
 
 
 def run(status: str, **more: Any) -> dict[str, Any]:

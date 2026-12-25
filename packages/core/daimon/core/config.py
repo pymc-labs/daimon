@@ -1582,7 +1582,12 @@ class GithubReviewsSettings(BaseModel):
         ),
     )
     max_running: int = Field(
-        default=6, gt=0, description="Most GitHub reviews and questions running at once."
+        default=3,
+        gt=0,
+        description=(
+            "Most GitHub reviews and questions running at once. Each review takes a container "
+            "of the self-hosted harness."
+        ),
     )
     max_minutes: int = Field(
         default=45, gt=0, description="Longest one GitHub review or question may run, in minutes."

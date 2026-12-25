@@ -451,6 +451,13 @@ class TurnRequest(WireModel):
     web_search: bool = Field(default=False, exclude_if=lambda v: not v)
     workers: Workers | None = Field(default=None, exclude_if=not_set)
     open_events: bool = Field(default=False, exclude_if=lambda v: not v)
+    # The only hosts the turn's tools reach, by exact name; none with an empty list. None: any
+    # public address.
+    allowed_hosts: list[Annotated[str, Field(pattern=r"^[a-z0-9.-]{1,253}$")]] | None = Field(
+        default=None, max_length=50, exclude_if=not_set
+    )
+    # Its model requests go only to a host that keeps none of their content.
+    zero_retention: bool = Field(default=False, exclude_if=lambda v: not v)
 
     @field_validator("tool_policy")
     @classmethod
@@ -553,9 +560,11 @@ class CancelResponse(ResponseModel):
 # What a harness can list in `HealthResponse.capabilities`. A harness lists one only
 # once it works for the loop it runs; a reader ignores names it does not know.
 CAPABILITIES = (
+    "allowed_hosts",
     "command_limit",
     "complete",
     "cost_limit",
+    "delete_session",
     "deny_message",
     "effort",
     "file_parts",
@@ -569,6 +578,7 @@ CAPABILITIES = (
     "web_search",
     "workers",
     "workspace",
+    "zero_retention",
 )
 
 
@@ -907,6 +917,10 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
                 needed.add("workers")
             if request.open_events:
                 needed.add("open_events")
+            if request.allowed_hosts is not None:
+                needed.add("allowed_hosts")
+            if request.zero_retention:
+                needed.add("zero_retention")
             if request.limits.max_cost_usd is not None:
                 needed.add("cost_limit")
             if request.limits.command_s is not None:

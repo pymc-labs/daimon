@@ -83,6 +83,15 @@ web_search_tool = { type = "acme:web_search" }
 web_search_price = "0.01"
 ```
 
+A turn with `zero_retention: true` goes only to hosts that keep none of its
+content: the relay lays the provider's `zero_retention` fields over each model
+request (`openrouter` has them built in), and a provider without them refuses
+the turn. Under the pool, `allowed_hosts` limits a turn's network to those exact
+host names (`[]` is none), and `POST /v0/sessions/{id}/delete` ends a session's
+running turn and deletes its container, volume and checkpoints. A harness that
+can do these lists `zero_retention`, `allowed_hosts` and `delete_session` in its
+capabilities.
+
 MCP `headers_env` values
 are operator credential references, captured in memory before connecting. All
 tools default to automatic execution; `tool_policy: {"write": "ask"}` requests

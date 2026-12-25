@@ -8,19 +8,26 @@ from typing import Final
 
 from daimon.core.github_reviews.findings import Finding
 
-CLAUDE_SETUP: Final = "First run: `mkdir -p /workspace && tar xzf {archive} -C /workspace`."
-NEON_SETUP: Final = "The files are already in `/workspace`."
+HARNESS_ROLE: Final = (
+    "You work on one pull request, in a sandbox made for it. Do what the message asks."
+)
+HARNESS_SETUP: Final = """First run: \
+`mkdir -p ~/review && cat ~/uploads/{archive}.* | tar xz -C ~/review`.
+
+The sandbox has Python 3.12 with NumPy, pandas and PyMC installed."""
+NEON_SETUP: Final = """The files are already in `/workspace`.
+
+`ls /usr/bin/python3*` shows the sandbox's Python versions; pick one the project supports."""
 
 PLACES: Final = """{setup}
 
-- `/workspace/repo`: the repository at the pull request's newest commit, {sha}
-- `/workspace/pr/diff.patch`: the change under review
-- `/workspace/pr/pull_request.md`: title, description and discussion
-- `/workspace/pr/house_rules.md`: this repository's own rules, taken from its main branch
+- `{root}/repo`: the repository at the pull request's newest commit, {sha}
+- `{root}/pr/diff.patch`: the change under review
+- `{root}/pr/pull_request.md`: title, description and discussion
+- `{root}/pr/house_rules.md`: this repository's own rules, taken from its main branch
 
-The sandbox reaches Python package sites only, and it holds no keys. `ls /usr/bin/python3*` \
-shows its Python versions; pick one the project supports. If you need the package, install it \
-into a virtual environment (`pip install uv`, then `uv venv --python <that one>`)."""
+The sandbox reaches Python package sites only, and it holds no keys. If you need the package, \
+install it into a virtual environment (`pip install uv`, then `uv venv`)."""
 
 INLINE: Final = """The change (unified diff):
 

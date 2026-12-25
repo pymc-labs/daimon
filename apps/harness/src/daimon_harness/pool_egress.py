@@ -137,6 +137,15 @@ def _request(head: bytes) -> tuple[Destination, bytes | None]:
     )
 
 
+def reaches(head: bytes, hosts: frozenset[str]) -> bool:
+    """Whether a proxy request goes to one of `hosts`, read exactly as the proxy reads it."""
+    try:
+        (host, _), _ = _request(head)
+    except _Refused:
+        return False
+    return host in hosts
+
+
 async def _resolve(host: str, port: int) -> list[Address]:
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return list(dict.fromkeys(ip_address(info[4][0]) for info in infos))
