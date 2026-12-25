@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
-import io
 import re
-import tarfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,7 +34,7 @@ from daimon.core.output_runtime import AnthropicOutputRuntime, ArtifactOutputRun
 from daimon.core.routine_files import stage_files
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 from daimon.testing.builders import file_meta
-from daimon.testing.gemini_outputs import gemini_chat, gemini_outputs, snapshot
+from daimon.testing.gemini_outputs import gemini_chat, gemini_outputs
 from daimon.testing.workflows import make_world
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope
 from mux.contracts.ports import Agents, Environments
@@ -47,6 +45,7 @@ from mux.contracts.resources import (
     EnvironmentSpec,
     SessionSpec,
 )
+from mux.drivers.gemini.transport import MAX_LISTED_FILES, EnvironmentListing
 from mux.drivers.openai import (
     MemoryRecoveryJournal,
     MemoryUsageRevisions,
@@ -125,7 +124,7 @@ async def test_gemini_workspace_rule_reaches_staging_and_chat(
     files = {f".venv/lib/{n}.py": b"x" for n in range(3000)}
     if output_file:
         files["outputs/report.csv"] = b"ok"
-    transport.snapshots["e1"] = snapshot(files, (".venv/bin/python",))
+    transport.leave("e1", files, (".venv/bin/python",))
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
     expected = ["outputs/report.csv"] if output_file else []
@@ -145,7 +144,8 @@ async def test_gemini_workspace_rule_reaches_staging_and_chat(
 
 async def test_gemini_chat_caps_files_and_names_skipped_link_once() -> None:
     runtime, transport = await gemini_outputs()
-    transport.snapshots["e1"] = snapshot(
+    transport.leave(
+        "e1",
         {f"outputs/file-{n:02}.csv": b"x" for n in range(25)},
         ("outputs/linked.csv",),
     )
@@ -171,7 +171,7 @@ async def test_gemini_chat_caps_files_and_names_skipped_link_once() -> None:
 
 async def test_gemini_chat_counts_deferred_offers_and_notices_once() -> None:
     runtime, transport = await gemini_outputs()
-    transport.snapshots["e1"] = snapshot({f"outputs/file-{n:02}.csv": b"x" for n in range(12)})
+    transport.leave("e1", {f"outputs/file-{n:02}.csv": b"x" for n in range(12)})
     offered: list[str] = []
     skipped: list[SkippedFile] = []
 
@@ -215,12 +215,13 @@ async def _reply(
 async def test_files_held_back_by_the_outputs_folder_are_not_the_next_replys_news() -> None:
     runtime, transport = await gemini_outputs()
     work = {"scratch.py": b"x", "data/raw.json": b"{}"}
-    transport.snapshots["e1"] = snapshot({"outputs/report.csv": b"ok", **work}, ("linked.csv",))
+    transport.leave("e1", {"outputs/report.csv": b"ok", **work}, ("linked.csv",))
     noticed = NoticedFiles()
     assert await _reply(runtime, noticed) == (["outputs/report.csv"], [])
     assert await _reply(runtime, noticed) == ([], [])
-    transport.snapshots["e1"] = snapshot(
-        {"outputs/report.csv": b"ok", **work, "analysis.csv": b"new", "scratch.py": b"changed"}
+    transport.leave(
+        "e1",
+        {"outputs/report.csv": b"ok", **work, "analysis.csv": b"new", "scratch.py": b"changed"},
     )
     assert await _reply(runtime) == (["analysis.csv", "scratch.py"], [])
 
@@ -228,7 +229,7 @@ async def test_files_held_back_by_the_outputs_folder_are_not_the_next_replys_new
 async def test_a_file_the_caller_never_takes_holds_nothing_back() -> None:
     """Agent chat keeps charts only: a table in the outputs folder must not hide them."""
     runtime, transport = await gemini_outputs()
-    transport.snapshots["e1"] = snapshot({"outputs/data.csv": b"1", "chart.png": b"p"})
+    transport.leave("e1", {"outputs/data.csv": b"1", "chart.png": b"p"})
     kept: list[str] = []
 
     async def keep(file: DeliverableFile) -> None:
@@ -244,13 +245,13 @@ async def test_a_file_the_caller_never_takes_holds_nothing_back() -> None:
 async def test_only_a_file_that_can_be_sent_holds_work_files_back() -> None:
     runtime, transport = await gemini_outputs()
     noticed = NoticedFiles()
-    transport.snapshots["e1"] = snapshot(
-        {"outputs/big.csv": b"x" * 20, "one.csv": b"1"}, ("outputs/linked.csv",)
-    )
+    transport.leave("e1", {"outputs/big.csv": b"x" * 20, "one.csv": b"1"}, ("outputs/linked.csv",))
     posted, skipped = await _reply(runtime, noticed, max_bytes=10)
     assert posted == ["one.csv"] and [file.reason for file in skipped] == ["link", "oversize"]
-    transport.snapshots["e1"] = snapshot(
-        {"outputs/big.csv": b"x" * 20, "one.csv": b"1", "two.csv": b"2"}, ("outputs/linked.csv",)
+    transport.leave(
+        "e1",
+        {"outputs/big.csv": b"x" * 20, "one.csv": b"1", "two.csv": b"2"},
+        ("outputs/linked.csv",),
     )
     assert await _reply(runtime, noticed, max_bytes=10) == (["two.csv"], [])
 
@@ -258,13 +259,13 @@ async def test_only_a_file_that_can_be_sent_holds_work_files_back() -> None:
 async def test_a_reply_names_all_its_links_in_one_notice() -> None:
     runtime, transport = await gemini_outputs()
     names = [f"link-{n:03}" for n in range(300)]
-    transport.snapshots["e1"] = snapshot({}, tuple(names))
+    transport.leave("e1", {}, tuple(names))
     noticed = NoticedFiles()
     _, skipped = await _reply(runtime, noticed)
     assert [file.entries for file in skipped] == [_links(*names)]
     assert render_skip_notice(skipped[0]) == (
         "`link-000`, `link-001`, `link-002` and 297 more could not be sent because they were "
-        "links. Ask me to save them as regular files."
+        "not plain files. Ask me to save them as regular files."
     )
     assert await _reply(runtime, noticed) == ([], [])
 
@@ -272,7 +273,7 @@ async def test_a_reply_names_all_its_links_in_one_notice() -> None:
 async def test_a_later_step_of_a_lane_gets_its_own_work_file(db_session: AsyncSession) -> None:
     runtime, transport = await gemini_outputs()
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
-    transport.snapshots["e1"] = snapshot({"outputs/report.csv": b"ok", "scratch.py": b"x"})
+    transport.leave("e1", {"outputs/report.csv": b"ok", "scratch.py": b"x"})
     first, _ = await stage_files(world.sm, runtime, tenant_id=world.tenant_id, step=True)
     assert [file.filename for file in first] == ["outputs/report.csv"]
 
@@ -281,9 +282,7 @@ async def test_a_later_step_of_a_lane_gets_its_own_work_file(db_session: AsyncSe
 
     lane = LaneFiles(take=keep)
     await lane.snapshot(runtime)
-    transport.snapshots["e1"] = snapshot(
-        {"outputs/report.csv": b"ok", "scratch.py": b"x", "analysis.csv": b"new"}
-    )
+    transport.leave("e1", {"outputs/report.csv": b"ok", "scratch.py": b"x", "analysis.csv": b"new"})
     second, notes = await stage_files(
         world.sm, runtime, tenant_id=world.tenant_id, step=True, earlier=lane.keys
     )
@@ -535,6 +534,14 @@ async def test_a_workspace_full_of_links_keeps_other_sessions_notices() -> None:
     assert [file.entries for file in skipped] == [_links("outputs/new.csv")]
 
 
+async def test_an_empty_file_is_neither_sent_nor_named_and_arrives_once_it_has_content() -> None:
+    chat, noticed = await gemini_chat(), NoticedFiles()
+    await chat.turn({"outputs/log.txt": b"", "pkg/__init__.py": b""})
+    assert await _reply(chat.runtime, noticed) == ([], [])
+    await chat.turn({"outputs/log.txt": b"done", "pkg/__init__.py": b""})
+    assert await _reply(chat.runtime, noticed) == (["outputs/log.txt"], [])
+
+
 async def test_a_step_whose_lane_could_not_be_listed_keeps_its_own_file(
     db_session: AsyncSession,
 ) -> None:
@@ -549,7 +556,7 @@ async def test_a_step_whose_lane_could_not_be_listed_keeps_its_own_file(
         del keys
 
     lane = LaneFiles(take=keep)
-    chat.transport.snapshots["e1"] = ProviderError("upstream", retryable=True)
+    chat.transport.workspaces["e1"] = ProviderError("upstream", retryable=True)
     await lane.snapshot(chat.runtime)
     await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
     staged, _ = await stage_files(
@@ -572,17 +579,18 @@ async def test_a_steps_second_turn_still_leaves_its_scratch_files_out(
 
 
 def _links(*paths: str) -> tuple[tuple[str, str], ...]:
-    return tuple((path, "link") for path in paths)
+    return tuple((path, "other") for path in paths)
 
 
 async def test_plain_work_file_reaches_staging_and_chat(db_session: AsyncSession) -> None:
     runtime, transport = await gemini_outputs()
-    transport.snapshots["e1"] = snapshot({"report.csv": b"ok"}, ("linked.csv",))
+    transport.leave("e1", {"report.csv": b"ok"}, ("linked.csv",))
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
     assert [file.filename for file in staged] == ["report.csv"]
     assert notes == [
-        "`linked.csv` could not be sent because it was a link. Ask me to save it as a regular file."
+        "`linked.csv` could not be sent because it was not a plain file. "
+        "Ask me to save it as a regular file."
     ]
     assert await _deliver(runtime) == {"report.csv": b"ok"}
     skipped: list[SkippedFile] = []
@@ -599,7 +607,7 @@ async def test_plain_work_file_reaches_staging_and_chat(db_session: AsyncSession
 
 async def test_artifact_listing_names_its_page_bound(db_session: AsyncSession) -> None:
     runtime, transport = await gemini_outputs(page_limit=2, max_pages=2)
-    transport.snapshots["e1"] = snapshot({f"outputs/file-{n}.csv": b"x" for n in range(5)})
+    transport.leave("e1", {f"outputs/file-{n}.csv": b"x" for n in range(5)})
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
     assert len(staged) == 4
@@ -618,9 +626,46 @@ async def test_artifact_listing_names_its_page_bound(db_session: AsyncSession) -
     assert [file.reason for file in skipped] == ["listing_limit"]
 
 
+async def test_a_workspace_too_large_to_list_sends_its_outputs_and_says_so() -> None:
+    """The provider's own listing stopped, not ours: the same notice, never silence."""
+    chat = await gemini_chat()
+    clutter = {f"node_modules/{n}.js": 1 for n in range(MAX_LISTED_FILES)}
+    await chat.turn({**clutter, "outputs/report.csv": b"ok"})
+    with structlog.testing.capture_logs() as logs:
+        posted, [notice] = await _reply(chat.runtime, NoticedFiles())
+    assert posted == ["outputs/report.csv"]
+    assert [entry["event"] for entry in logs][:2] == [
+        "output_delivery.listing",
+        "output_delivery.listed",
+    ]
+    assert render_skip_notice(notice) == (
+        f"I could check only the first {MAX_LISTED_FILES:,} files. "
+        "If one is missing, ask me to put it in `outputs/`."
+    )
+
+
+async def test_a_listing_that_checked_nothing_does_not_count_to_zero() -> None:
+    """Its very first page was over the cap; `outputs/` alone could be listed."""
+    chat = await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"ok"})
+    listed = chat.transport.list_files
+
+    async def capped(environment_id: str, path: str) -> EnvironmentListing:
+        if path == "workspace":
+            return EnvironmentListing((), stopped=True)
+        return await listed(environment_id, path)
+
+    vars(chat.transport)["list_files"] = capped
+    posted, [notice] = await _reply(chat.runtime, NoticedFiles())
+    assert posted == ["outputs/report.csv"]
+    assert render_skip_notice(notice) == (
+        "I could not check every file. If one is missing, ask me to put it in `outputs/`."
+    )
+
+
 async def test_listing_limit_notice_failure_keeps_sending_files() -> None:
     runtime, transport = await gemini_outputs(page_limit=2, max_pages=2)
-    transport.snapshots["e1"] = snapshot({f"outputs/file-{n}.csv": b"x" for n in range(5)})
+    transport.leave("e1", {f"outputs/file-{n}.csv": b"x" for n in range(5)})
     posted: list[str] = []
 
     async def post(file: DeliverableFile) -> None:
@@ -635,9 +680,7 @@ async def test_listing_limit_notice_failure_keeps_sending_files() -> None:
 
 async def test_a_withheld_notice_is_no_failure_and_a_later_reply_shows_it() -> None:
     runtime, transport = await gemini_outputs(page_limit=2, max_pages=1)
-    transport.snapshots["e1"] = snapshot(
-        {f"outputs/{n}.csv": b"x" for n in range(5)}, ("outputs/linked.csv",)
-    )
+    transport.leave("e1", {f"outputs/{n}.csv": b"x" for n in range(5)}, ("outputs/linked.csv",))
     noticed = NoticedFiles()
 
     async def post(file: DeliverableFile) -> None:
@@ -655,18 +698,10 @@ async def test_a_withheld_notice_is_no_failure_and_a_later_reply_shows_it() -> N
 
 async def test_gemini_runtime_keeps_plain_output_and_reports_skipped_link() -> None:
     runtime, transport = await gemini_outputs()
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w") as archive:
-        link = tarfile.TarInfo("outputs/linked.csv")
-        link.type, link.linkname = tarfile.SYMTYPE, "../../outside"
-        archive.addfile(link)
-        plain = tarfile.TarInfo("outputs/report.csv")
-        plain.size = 4
-        archive.addfile(plain, io.BytesIO(b"data"))
-    transport.snapshots["e1"] = out.getvalue()
+    transport.leave("e1", {"outputs/report.csv": b"data"}, ("outputs/linked.csv", "work.csv"))
     assert [item.filename for item in await runtime.list_outputs()] == ["outputs/report.csv"]
     assert isinstance(runtime, ArtifactOutputRuntime)
-    assert runtime.skipped_output_entries == (("outputs/linked.csv", "link"),)
+    assert runtime.skipped_output_entries == _links("outputs/linked.csv", "work.csv")
 
 
 class _Record:
@@ -895,7 +930,7 @@ async def test_gemini_outputs_are_delivered_once_then_ledgered() -> None:
     runtime, transport = await gemini_outputs()
     assert await _deliver(runtime) == FILES, "every file is posted with its bytes"
     assert await _deliver(runtime) == {}, "the ledger hides delivered workspace files"
-    transport.snapshots["e1"] = snapshot({**FILES, "notes.txt": b"edited"})
+    transport.leave("e1", {**FILES, "notes.txt": b"edited"})
     assert await _deliver(runtime) == {"notes.txt": b"edited"}, (
         "a rewritten file is delivered again"
     )
