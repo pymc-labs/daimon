@@ -3603,6 +3603,7 @@ class TaskContinuation(Base):
     # NULL means the handoff carried no work to continue: the switch is
     # recorded, and nothing is ever dispatched (never a billed turn).
     requested_work: Mapped[str | None]
+    source_space_binding: Mapped[str | None]
     reason: Mapped[str]
     status: Mapped[str] = mapped_column(server_default=text("'pending'"))
     skip_reason: Mapped[str | None]

@@ -1,6 +1,7 @@
 """Regression: recovery adopts only a session matching the current decision, and decides again before its send."""
 
 import asyncio
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -14,25 +15,33 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
     get_pending_carry_over,
+    record_pending_carry_over,
 )
-from daimon.core.stores.thread_sessions import create_thread_session, get_thread_session_by_id
+from daimon.core.stores.thread_sessions import (
+    create_thread_session,
+    get_thread_session_by_id,
+    record_snapshot,
+)
 from daimon.core.turn import prepare as prep_mod
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import AdmissionGrant
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
-from daimon.core.turn.run import _replace_dead_session
+from daimon.core.turn.run import _replace_dead_session, _replace_dead_session_locked
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.room_spaces import put_room_in_space
 from daimon.testing.turn_fakes import run_prepared
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Slot
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_action_time_races import setup
+from .test_session_compat import make_snapshot
 from .test_session_preparation import _agent, _register
 from .turn.test_run_prepared_turn import (
     _admission,
+    _archived_session_log,
     _deps,
     _prepared_turn,
     _recovery_lifecycle,
@@ -94,7 +103,18 @@ async def test_recovery_adopt_already_sealed_replacement_is_allowed(
     assert recovered.admission.memory_read_only
 
 
-async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str, vault: bool):
+async def _dead_session_turn(
+    db_session,
+    db_committing_engine,
+    *,
+    thread_id: str,
+    vault: bool,
+    replay: bool = False,
+    dead: bool = True,
+    refused: bool = False,
+    channel: str = "vault",
+    archived: bool = False,
+):
     """A turn bound to a dead `sess_old`; its recovery creates `sess_1`."""
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     tenant = await make_tenant(db_session)
@@ -109,13 +129,20 @@ async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str
     )
     await db_session.commit()
     bodies, batches = [], []
-    router = _router(session_bodies=bodies, dead_session_ids={"sess_old"}, sent_batches=batches)
+    router = _router(
+        session_bodies=bodies,
+        dead_session_ids={"sess_old"} if dead and not archived else set(),
+        archived_session_ids={"sess_old"} if archived else None,
+        sent_batches=batches,
+        events_by_session={"sess_old": _archived_session_log()} if replay else None,
+        refused_session_ids=frozenset({"sess_old"} if refused else ()),
+    )
     deps = _deps(sessionmaker=db_session_factory, router=router)
     agent = ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id)
     env = ma_environment(id="env_1", tenant_id=tenant.id)
     admission = _admission(account_id=account.id, agent=agent, env=env)
     if vault:
-        place = build_turn_place(channel_id="vault", thread_id=thread_id)
+        place = build_turn_place(channel_id=channel, thread_id=thread_id)
         grant = AdmissionGrant(
             tenant_id=tenant.id,
             subject=build_subject(is_admin=False, platform_user_id="user-1"),
@@ -123,13 +150,13 @@ async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str
             turn_place=place,
             agent=build_agent_ref(agent.name, agent.metadata, "daimon"),
             run_place=place,
-            channel_id="vault",
+            channel_id=channel,
             thread_id=thread_id,
             is_dm=False,
             human_invocation=True,
         )
         admission = replace(
-            admission, grant=grant, origin_channel_id="vault", origin_thread_id=thread_id
+            admission, grant=grant, origin_channel_id=channel, origin_thread_id=thread_id
         )
     prepared = _prepared_turn(
         deps=deps,
@@ -141,6 +168,531 @@ async def _dead_session_turn(db_session, db_committing_engine, *, thread_id: str
         session_account_id=account.id,
     )
     return tenant, db_session_factory, deps, prepared, bodies, batches
+
+
+@pytest.mark.parametrize(
+    ("current", "carries", "binding"),
+    [("north", True, "north"), (None, True, "north"), ("south", False, "south")],
+)
+async def test_recovery_checks_the_room_before_replaying_its_predecessor(
+    db_session, db_committing_engine, current, carries, binding
+):
+    tenant, factory, deps, prepared, _bodies, _batches = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id="thread-recovery-space",
+        vault=False,
+        replay=True,
+    )
+    old = make_snapshot(space_binding="north")
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=old,
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="sess_old",
+            account_id=None,
+            user_prefix="old Space context",
+            system_blocks=(),
+        )
+    prepared = replace(prepared, snapshot=old, space_binding="north")
+    checks = 0
+
+    async def room_space():
+        nonlocal checks
+        checks += 1
+        return current
+
+    recovered = await _replace_dead_session_locked(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="thread-recovery-space",
+        dead_session_id="sess_old",
+        dead_mapping_id=prepared.mapping_id,
+        space_check=room_space,
+    )
+    assert checks == 1
+    assert (recovered.previous_session is not None) is carries
+    if carries:
+        assert "MARKER-K7VD22" in recovered.previous_session
+    assert recovered.snapshot is not None and recovered.snapshot.space_binding == binding
+    async with factory() as db:
+        row = await get_thread_session_by_id(db, id=recovered.mapping_id)
+    assert row is not None and row.effective_config is not None
+    assert row.effective_config.space_binding == binding
+    async with factory() as db:
+        kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_old")
+    assert (kept is not None) is carries
+
+
+@pytest.mark.parametrize("summary_space", ["north", "west"], ids=["read", "left-out"])
+async def test_recovery_sends_only_the_persons_request_after_a_space_change(
+    db_session, db_committing_engine, summary_space
+) -> None:
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.thread_agent_bindings import (
+        set_handoff_summary,
+        upsert_responder_binding,
+    )
+    from daimon.core.turn_origin import turn_origin
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-clean-recovery", vault=True
+    )
+    old = make_snapshot(space_binding="north")
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=old,
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        await upsert_responder_binding(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-clean-recovery",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            responder_name="daimon",
+            created_by_account_id=None,
+            now=datetime.now(UTC),
+        )
+        await set_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-clean-recovery",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            account_id=prepared.admission.account_id,
+            from_name="previous agent",
+            summary="Private details from north Space.",
+            space_binding=summary_space,
+        )
+    prepared = replace(prepared, snapshot=old, space_binding="north")
+
+    async def current_space() -> str:
+        return "south"
+
+    async with turn_origin(
+        factory,
+        tenant_id=tenant.id,
+        account_id=prepared.admission.account_id,
+        platform="discord",
+        parent_channel_id="vault",
+        thread_id="thread-clean-recovery",
+        responder_ma_agent_id=prepared.admission.agent.id,
+        responder_name=prepared.admission.agent.name,
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ) as origin:
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id="thread-clean-recovery",
+            user_message="Earlier conversation context. Please continue my request",
+            request_text="Please continue my request",
+            request_attachments_text="[attachment] current-report.txt: https://files.example/current",
+            image_blocks=[
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"},
+                }
+            ],
+            recovery_space_check=current_space,
+        )
+    assert outcome.recovered and outcome.state.error is None
+    assert outcome.continuity.crossed_space
+    assert outcome.continuity.session_state().lost == (
+        "earlier conversation",
+        "tool results",
+        "files",
+        "pending retry text",
+        "hand-off summary",
+        "carried context",
+    )
+    (sent,) = _texts(batches, "sess_1")
+    assert sent.count("<turn_controls>") == 1
+    assert "Please continue my request" in sent
+    assert "Private details from north Space" not in sent
+    assert "Earlier conversation context" not in sent
+    assert "full history reseed" not in sent
+    assert f'"origin_context_id": "{origin.id}"' in sent
+    assert '"earlier conversation"' in sent and '"files"' in sent
+    assert "Earlier messages posted in this room that its readers can open now" in sent
+    assert "current-report.txt: https://files.example/current" in sent
+    recovered_events = [events for sid, events in batches if sid == "sess_1"]
+    assert any(
+        block["type"] == "image" for event in recovered_events[0] for block in event["content"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("made_in", "session_space", "room_now", "resent"),
+    [
+        ("north", "north", "south", False),
+        ("north", None, "south", False),
+        (None, None, "south", False),
+        ("south", "south", "south", True),
+        ("north", "north", "facts unknown", True),
+        (None, None, "facts unknown", True),
+    ],
+)
+async def test_recovery_sends_queued_handoff_words_only_into_their_own_space(
+    db_session, db_committing_engine, made_in, session_space, room_now, resent
+) -> None:
+    """A wake's own message carries the queued words. The first send went to a session that
+    could take them; the room's facts, read again at recovery, decide the second."""
+    from daimon.core.continuity.continuation import HANDOFF_WORK_LEFT_OUT
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.task_continuations import record_continuation
+    from daimon.core.turn_origin import HandoffNotice, render_turn_origin, turn_origin
+
+    room, thread_id = "910000000000000002", "910000000000000003"
+    words = "summarize the north numbers"
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id=thread_id, vault=True, channel=room
+    )
+    grant = replace(prepared.admission.grant, platform="discord", public_thread=True)
+    prepared = replace(
+        prepared, admission=replace(prepared.admission, grant=grant), space_binding=session_space
+    )
+    unknown = room_now == "facts unknown"
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=make_snapshot(space_binding=session_space),
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        await put_room_in_space(
+            db,
+            tenant_id=tenant.id,
+            guild_id="910000000000000001",
+            room=room,
+            space="south" if unknown else room_now,
+            people=["user-1"],
+            threads=[thread_id],
+            now=datetime.now(UTC) - timedelta(hours=unknown),
+        )
+        row = await record_continuation(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id=room,
+            thread_id=thread_id,
+            requester_account_id=prepared.admission.account_id,
+            requester_external_user_id="user-1",
+            target_ma_agent_id=prepared.admission.agent.id,
+            target_name="daimon",
+            reason="task_handoff",
+            attended=True,
+            idempotency_key=uuid.uuid4(),
+            requested_work=words,
+            source_space_binding=made_in,
+        )
+    async with turn_origin(
+        factory,
+        tenant_id=tenant.id,
+        account_id=prepared.admission.account_id,
+        platform="discord",
+        parent_channel_id=room,
+        thread_id=thread_id,
+        responder_ma_agent_id=prepared.admission.agent.id,
+        responder_name="daimon",
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ) as origin:
+        notice = HandoffNotice(
+            from_name="north agent",
+            from_ma_agent_id="ag_0",
+            requested_by="<@user-1>",
+            requested_work=words,
+            workspace="history_only",
+        )
+        message = render_turn_origin(origin, handoff=notice, effective_is_admin=False)
+
+        async def reseed() -> str:
+            return f"{message}\n{words}"
+
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id=thread_id,
+            origin="handoff",
+            user_message=f"{message}\n{words}",
+            reseed_user_message=reseed,
+            continues=row,
+        )
+    assert outcome.recovered and outcome.state.error is None
+    (sent,) = _texts(batches, "sess_1")
+    assert (words in sent) is resent, sent
+    assert (HANDOFF_WORK_LEFT_OUT in sent) is not resent, sent
+    assert ("earlier hand-off details" in sent) is not resent, sent
+    assert sent.count("<turn_controls>") == 1
+    assert f'"origin_context_id": "{origin.id}"' in sent
+
+
+@pytest.mark.parametrize(("room_now", "resent"), [("south", False), ("north", True)])
+@pytest.mark.parametrize("results", ["The north total is 28.", ""], ids=["ran", "none-approved"])
+async def test_recovery_leaves_out_what_an_approved_call_returned_in_the_old_space(
+    db_session, db_committing_engine, room_now, resent, results
+) -> None:
+    """A send can fail after the approved calls ran. They never run twice, and what they
+    returned in one Space is not sent into another."""
+    from daimon.core.turn.mutation_gate import send_prefix
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-calls", vault=True, archived=True
+    )
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=make_snapshot(space_binding="north"),
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+
+    async def space() -> str:
+        return room_now
+
+    async def ran() -> str:
+        return results
+
+    async with send_prefix(ran):
+        outcome = await run_prepared(
+            deps,
+            replace(prepared, space_binding="north"),
+            tenant_id=tenant.id,
+            thread_id="thread-calls",
+            request_text="hello",
+            recovery_space_check=space,
+        )
+    assert outcome.recovered and outcome.state.error is None
+    (sent,) = _texts(batches, "sess_1")
+    assert ("The north total is 28." in sent) is (resent and bool(results))
+    assert (run_module.CALL_RESULTS_LEFT_OUT in sent) is (not resent and bool(results))
+
+
+@pytest.mark.parametrize(
+    ("recorded", "refused"), [("north", False), (None, False), ("north", True)]
+)
+async def test_omitted_handoff_summary_is_named_in_the_receivers_turn_controls(
+    db_session, db_committing_engine, recorded, refused
+) -> None:
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.stores.domain import Role
+    from daimon.core.stores.thread_agent_bindings import (
+        set_handoff_summary,
+        upsert_responder_binding,
+    )
+    from daimon.core.turn_origin import render_turn_origin, turn_origin
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id="thread-omitted-summary",
+        vault=True,
+        dead=False,
+        refused=refused,
+    )
+    async with factory.begin() as db:
+        await upsert_responder_binding(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-omitted-summary",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            responder_name="daimon",
+            created_by_account_id=None,
+            now=datetime.now(UTC),
+        )
+        await set_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-omitted-summary",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            account_id=prepared.admission.account_id,
+            from_name="previous agent",
+            summary="Private details from north Space.",
+            space_binding=recorded,
+        )
+    prepared = replace(prepared, space_binding="south")
+    async with turn_origin(
+        factory,
+        tenant_id=tenant.id,
+        account_id=prepared.admission.account_id,
+        platform="discord",
+        parent_channel_id="vault",
+        thread_id="thread-omitted-summary",
+        responder_ma_agent_id=prepared.admission.agent.id,
+        responder_name=prepared.admission.agent.name,
+        role=Role.USER,
+        sender_foreign=False,
+        shared_channel=False,
+    ) as origin:
+        outcome = await run_prepared(
+            deps,
+            prepared,
+            tenant_id=tenant.id,
+            thread_id="thread-omitted-summary",
+            user_message=render_turn_origin(origin, effective_is_admin=False) + "\nhello",
+            request_text="hello",
+        )
+    async with factory.begin() as db:
+        kept = await take_agent_notices(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-omitted-summary",
+            agent_id=prepared.admission.agent.id,
+            since=datetime.now(UTC) - timedelta(hours=1),
+        )
+    assert kept == ([run_module.OMITTED_SUMMARY_NOTICE] if refused else [])
+    if refused:
+        assert outcome.state.error is not None
+        return
+    assert outcome.state.error is None
+    (sent,) = _texts(batches, "sess_old")
+    assert "Private details from north Space" not in sent
+    assert '"lost": ["hand-off summary"]' in sent
+    assert f'"origin_context_id": "{origin.id}"' in sent
+    assert "ask the person for what you need to continue" in sent
+
+
+async def test_replacement_keeps_visible_room_history_without_old_session_context(
+    db_session, db_committing_engine
+) -> None:
+    from daimon.core.stores.thread_agent_bindings import (
+        set_handoff_summary,
+        upsert_responder_binding,
+    )
+    from daimon.core.turn.prepare import ContinuityOutcome
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session,
+        db_committing_engine,
+        thread_id="thread-visible-history",
+        vault=True,
+        dead=False,
+    )
+    async with factory.begin() as db:
+        await upsert_responder_binding(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-visible-history",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            responder_name="daimon",
+            created_by_account_id=None,
+            now=datetime.now(UTC),
+        )
+        await set_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-visible-history",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            account_id=prepared.admission.account_id,
+            from_name="previous agent",
+            summary="Old private summary",
+            space_binding="north",
+        )
+        await record_pending_carry_over(
+            db,
+            tenant_id=tenant.id,
+            session_id="old-predecessor",
+            account_id=None,
+            user_prefix="Old private tool result",
+            system_blocks=(),
+        )
+    prepared = replace(
+        prepared,
+        space_binding="south",
+        continuity=ContinuityOutcome(
+            state="replaced", crossed_space=True, predecessor_session_id="old-predecessor"
+        ),
+    )
+    await run_prepared(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        thread_id="thread-visible-history",
+        user_message="<thread><message>Visible earlier note</message></thread>\nContinue",
+    )
+    (sent,) = _texts(batches, "sess_old")
+    assert "Visible earlier note" in sent
+    assert "Old private summary" not in sent
+    assert "Old private tool result" not in sent
+
+
+async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
+    db_session, db_committing_engine
+) -> None:
+    from daimon.core.stores.thread_session_lineage import mark_superseded
+
+    tenant, factory, deps, prepared, _, _ = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-adopt-space", vault=False
+    )
+    old = make_snapshot(space_binding="north")
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=old,
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        successor = await create_thread_session(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-adopt-space",
+            account_id=prepared.admission.account_id,
+            ma_session_id="sess_1",
+            ma_agent_id=prepared.admission.agent.id,
+            effective_config=make_snapshot(space_binding="south"),
+            identity_fingerprint="successor",
+            mutable_fingerprint="successor",
+        )
+        await mark_superseded(db, id=prepared.mapping_id, replaced_by_id=successor.id)
+
+    async def current_space() -> str:
+        return "south"
+
+    recovery = await _replace_dead_session_locked(
+        deps,
+        replace(prepared, snapshot=old, space_binding="north"),
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="thread-adopt-space",
+        dead_session_id="sess_old",
+        dead_mapping_id=prepared.mapping_id,
+        space_check=current_space,
+    )
+    assert recovery.adopted and recovery.crossed_space
+    assert recovery.snapshot is not None and recovery.snapshot.space_binding == "south"
 
 
 async def test_ceiling_during_reseed_leaves_adopted_session_and_usage_to_its_holder(

@@ -70,6 +70,50 @@ async def test_a_recorded_continuation_starts_pending_and_undelivered(
     )
 
 
+async def test_handoff_work_keeps_its_source_space(
+    db_session: AsyncSession, tenant_id: uuid.UUID
+) -> None:
+    row = await _record_continuation(
+        db_session,
+        tenant_id=tenant_id,
+        parent_channel_id="channel-1",
+        thread_id="thread-1",
+        requester_account_id=uuid.uuid4(),
+        idempotency_key=uuid.uuid4(),
+        requested_work="private facts from north",
+        source_space_binding="north",
+    )
+    assert row.source_space_binding == "north"
+    assert (await get_continuation(db_session, idempotency_key=row.idempotency_key)) == row
+
+
+async def test_queued_handoff_work_stays_in_its_source_space(
+    db_session: AsyncSession, tenant_id: uuid.UUID
+) -> None:
+    from daimon.core.continuity.continuation import handoff_work_may_cross
+
+    row = await _record_continuation(
+        db_session,
+        tenant_id=tenant_id,
+        parent_channel_id="channel-1",
+        thread_id="thread-1",
+        requester_account_id=uuid.uuid4(),
+        idempotency_key=uuid.uuid4(),
+        requested_work="private facts from north",
+        source_space_binding="north",
+    )
+    assert handoff_work_may_cross(row, destination="north")
+    assert not handoff_work_may_cross(row, destination="south")
+    assert not handoff_work_may_cross(row, destination="")
+    assert handoff_work_may_cross(row, destination=None)
+    legacy = row.model_copy(update={"source_space_binding": None})
+    assert handoff_work_may_cross(legacy, destination=None)
+    assert not handoff_work_may_cross(legacy, destination="north")
+    assert not handoff_work_may_cross(legacy, destination="")
+    own_answer = legacy.model_copy(update={"reason": "private_input_applied"})
+    assert handoff_work_may_cross(own_answer, destination="north"), "no other agent's work"
+
+
 async def test_a_continuation_with_no_requested_work_is_recordable(
     db_session: AsyncSession,
     tenant_id: uuid.UUID,

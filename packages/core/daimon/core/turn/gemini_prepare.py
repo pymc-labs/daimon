@@ -16,7 +16,7 @@ from uuid import NAMESPACE_URL, uuid5
 import structlog
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice, provider_cost_of
-from daimon.core.session_compat import ChangeReason, ReplaceSession
+from daimon.core.session_compat import ChangeReason, ReplaceSession, resolve_space_label
 from daimon.core.shared_threads import shared_owner
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
@@ -42,6 +42,7 @@ from daimon.core.turn.provider_env import PATH, turn_env_file
 from daimon.core.turn.replace_binding import (
     BindingFacts,
     OldSession,
+    adopt_space_binding,
     binding_decision,
     end_session,
     recorded_facts,
@@ -220,6 +221,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     slot = Slot(thread=thread, account_id=None if shared is not None else scope.account_id)
     store = journal.state_store
     prior = await store.get_binding(slot)
+    space_label = resolve_space_label(
+        prior.native_refs.get("space_binding") if prior is not None else None,
+        request.space_binding,
+    )
+    request = replace(request, space_binding=space_label.value)
     derived_id = (
         str(shared)
         if shared is not None
@@ -339,6 +345,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
+                    **(
+                        {"space_binding": request.space_binding}
+                        if request.space_binding is not None
+                        else {}
+                    ),
                     **loader_refs(split.identity, split.loadable, downloads=downloads),
                 },
             }
@@ -353,6 +364,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             scope=scope,
             old=old,
             reasons=reasons,
+            crossed_space=space_label.changed,
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),
@@ -384,6 +396,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 model="",
                 plan_digest=loadable,
                 environment=setup,
+                space_binding=request.space_binding,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,
         )
@@ -399,6 +412,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if carried is not None:
             continuity = carried.continuity
+            request = replace(request, space_binding=carried.space_binding)
         binding = await created(era)
         try:
             # A released slot is adopted at its next generation: keep what was written.
@@ -467,6 +481,10 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     prior.native_refs["session"], "Gemini session differs from persisted binding"
                 )
             session_ref = session.ref
+    if prior is not None and binding is prior:
+        binding = await adopt_space_binding(
+            store, slot, binding, request.space_binding, now=request.now()
+        )
     current = await reauthorize(request.deps, admission)
     if (
         current.origin_seal_ids != admission.origin_seal_ids
@@ -521,7 +539,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         ma_session_id=session_ref.id,
         mapping_id=None,
         watermark=None,
-        reused=prior is not None and binding is prior,
+        reused=prior is not None and continuity.state == "continued",
         session_account_id=request.session_account_id,
         _scope=scope if shared is not None else None,
         _record=record,
@@ -533,7 +551,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         _finalize=runtime.end_of_turn,
         _start_credential_renewal=runtime.start_credential_renewal,
         continuity=continuity,
-        _builtins_withheld=withheld and not (prior is not None and binding is prior),
+        space_binding=binding.native_refs.get("space_binding"),
+        _builtins_withheld=withheld and not (prior is not None and continuity.state == "continued"),
         env_sha256=env.sha256 if env is not None and placed else None,
     )
 

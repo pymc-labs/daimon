@@ -73,6 +73,22 @@ from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
 
+def test_room_routine_release_refuses_authority_that_ends_during_checks() -> None:
+    from daimon.core.door_decision import ReadRefused
+    from daimon.core.door_routine import (
+        _room_routine_release_by,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    with pytest.raises(ReadRefused, match="expired"):
+        _room_routine_release_by(
+            sampled_at=100.0,
+            checked_at=NOW,
+            expires_at=NOW + timedelta(seconds=1),
+            by=200.0,
+            current=102.0,
+        )
+
+
 def test_routine_private_document_keeps_its_wire_bytes(certified_room: CertifiedRoom) -> None:
     proof = classify_caller(ROUTINE_DM, tool_name="summary", now=NOW)
     assert isinstance(proof, CallerProof)

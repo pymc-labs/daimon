@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from daimon.core.audience_gate import audience_fact, log_shadow_refusal, read_audience_mode
@@ -33,7 +34,10 @@ from daimon.core.fire.subject import RoutineFacts
 from daimon.core.membership import MembershipResolver
 from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.outside_place import place_github
+from daimon.core.room_space import routine_space_binding
 from daimon.core.rule_views import routine_destination_channel
+from daimon.core.session_compat import work_may_enter
+from daimon.core.stores.routines import FAILURE_NOTICE
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -186,11 +190,23 @@ async def result_is_held(
         return parent.contained
 
 
-def delivery_hold_value(hold: TurnHold | None) -> dict[str, Any]:
+def delivery_hold_value(
+    hold: TurnHold | None, *, space_binding: str | None = None
+) -> dict[str, Any]:
     """What `routines.delivery_hold` stores for a fire run under `hold` (None: not held)."""
-    if hold is None:
-        return {"held": False}
-    return {"held": True, "channel_id": hold.channel_id, "client": hold.client, "relay": hold.relay}
+    value: dict[str, Any] = (
+        {"held": False}
+        if hold is None
+        else {
+            "held": True,
+            "channel_id": hold.channel_id,
+            "client": hold.client,
+            "relay": hold.relay,
+        }
+    )
+    if space_binding is not None:
+        value["space_binding"] = space_binding
+    return value
 
 
 @dataclass(frozen=True)
@@ -199,6 +215,7 @@ class StoredHold:
 
     recorded: bool
     hold: TurnHold | None = None
+    space_binding: str | None = None
 
 
 def stored_delivery_hold(row: DeliveryFacts, *, platform: str) -> StoredHold:
@@ -209,6 +226,8 @@ def stored_delivery_hold(row: DeliveryFacts, *, platform: str) -> StoredHold:
     raw = row.delivery_hold
     if raw is None:
         return StoredHold(recorded=False)
+    space_binding = raw.get("space_binding")
+    space_binding = space_binding if isinstance(space_binding, str) else None
     channel_id = raw.get("channel_id")
     if raw.get("held") is True and isinstance(channel_id, str) and channel_id:
         return StoredHold(
@@ -219,8 +238,9 @@ def stored_delivery_hold(row: DeliveryFacts, *, platform: str) -> StoredHold:
                 client=raw.get("client") is True,
                 relay=raw.get("relay") is True,
             ),
+            space_binding=space_binding,
         )
-    return StoredHold(recorded=True)
+    return StoredHold(recorded=True, space_binding=space_binding)
 
 
 @dataclass(frozen=True)
@@ -282,6 +302,23 @@ class DeliveryGate:
             routine_id=self.routine_id,
             mode=self.mode,
         )
+
+    async def space_changed(self, row: DeliveryFacts, *, parent_channel_id: str | None) -> bool:
+        """Whether the result was made for another Space than the one its room has.
+
+        A result that recorded no Space may come from any, so a room with a known one refuses
+        it. A failure notice holds Daimon's own words and nothing the run made.
+        """
+        if row.delivery_note == FAILURE_NOTICE:
+            return False
+        current = await routine_space_binding(
+            self.sessionmaker,
+            row,
+            platform=self.platform,
+            parent_channel_id=parent_channel_id,
+            clock=lambda: datetime.now(UTC),
+        )
+        return not work_may_enter(self.stored.space_binding, current)
 
 
 async def delivery_gate(
