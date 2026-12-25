@@ -10,9 +10,11 @@ dependencies = [
     "httpx>=0.27",
     "websockets>=13",
     "pydantic>=2.7",
-    "pydantic-settings>=2.4",
+    "pydantic-settings>=2.14.2",
     # Exact because per-notebook token auth depends on marimo's session behaviour.
-    "marimo==0.23.8",
+    "marimo==0.23.16",
+    "pymdown-extensions>=11.0.1",
+    "python-multipart>=0.0.31",
 ]
 
 [project.optional-dependencies]

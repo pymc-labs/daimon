@@ -9,8 +9,8 @@ schema: expand
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0295_handoff_source_space"
-down_revision: str | None = "0294_company_data_calls"
+revision: str = "0296_handoff_source_space"
+down_revision: str | None = "0295_drop_agent_helpers"
 branch_labels: str | None = None
 depends_on: str | None = None
 
