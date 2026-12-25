@@ -1251,6 +1251,7 @@ class McpTokenRow(BaseModel):
     revoked_at: datetime | None
     max_issued_usd: Decimal | None
     issued_usd: Decimal
+    renewed_until: datetime | None = None
     # The channel the token was minted in (`mcp_auth.coding_token_channel`).
     platform: str | None = None
     channel_id: str | None = None
@@ -1504,6 +1505,8 @@ class SourceRepresentation(_Facts):
     target: AgentSpec
     credential_refs: tuple[str, ...] = ()
     unavailable_mcp_tools: tuple[str, ...] = ()
+    # Captured for this turn's provider and deployment; never stored as consent.
+    carded_publish_tools: bool = False
     unavailable_builtin_tools: tuple[str, ...] = ()
     environment: EnvironmentSpec | None = None
     # Whole capabilities a partial representation (an agent template) leaves out;
@@ -2219,6 +2222,8 @@ class WebMessageBlocks(BaseModel):
     card: WebCard | None = None
     # Artifacts this reply's turn published (`artifact_pages.published_in`).
     artifacts: tuple[WebArtifactRef, ...] = ()
+    # What this reply could not send, in the core words (`render_skip_notice`).
+    notices: tuple[str, ...] = ()
     # A page's code wrote this message (`daimon.ask`), not the person: untrusted text.
     from_page: bool = False
 

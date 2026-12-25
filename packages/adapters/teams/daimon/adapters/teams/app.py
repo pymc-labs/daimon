@@ -254,8 +254,11 @@ def failure_notice(exc: BaseException) -> str:
     from daimon.core.errors import TurnError
     from daimon.core.session_fence_retry import FenceUnavailable
     from daimon.core.stores.access_policy import PolicyBusyError
+    from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
 
     cause = exc.cause if isinstance(exc, TurnError) else exc
+    if isinstance(cause, AdmissionDenied) and cause.cause == "publishing_hold_unavailable":
+        return "\n\n".join(PUBLISHING_HOLD_LINES)
     return _DAIMON_BUSY if isinstance(cause, (PolicyBusyError, FenceUnavailable)) else _FAILED
 
 

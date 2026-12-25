@@ -55,6 +55,7 @@ from daimon.core.tool_safety import (
     ROUTINE_APPROVABLE_TOOLS,
     WATCH_APPROVAL_TOOLS,
     WATCH_CONFIRMED_TOOLS,
+    PagePublishDecision,
     ToolCall,
     microsoft_send_tools,
 )
@@ -164,7 +165,8 @@ class ConfirmationPrompt(BaseModel):
     visible_lines: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     lead_intake_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # A publish that may leave a lasting public link (a report, any notebook
-    # upload, a file in a notebook): never answered for a test bot.
+    # upload, a file in a notebook) or opens a page beyond the team: never
+    # answered for a test bot.
     lasting_public_link: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
@@ -549,6 +551,7 @@ def prompt_for_tool_call(
     timeout: timedelta = CONFIRMATION_TIMEOUT,
     trusted_servers: frozenset[str] = frozenset({DAIMON_SERVER_NAME}),
     server_skill_update: ServerSkillUpdateCard | None = None,
+    page_publish: PagePublishDecision | None = None,
 ) -> ConfirmationPrompt:
     """The card for one gated write, with short product-facing details.
 
@@ -569,6 +572,21 @@ def prompt_for_tool_call(
     denied_action: str
     consequence: str | None = None
     detail_lines: tuple[str, ...]
+    if call.tool_name == "artifact_publish" and own_server and page_publish is not None:
+        from daimon.core.tool_titles import DAIMON_TOOL_TITLES
+
+        page_name = _one_line(page_publish.title, limit=80)
+        audience = _one_line(page_publish.audience)
+        return ConfirmationPrompt(
+            title=f"{DAIMON_TOOL_TITLES['artifact_publish']}?",
+            action="Publish page",
+            denied_action="Page not published",
+            consequence=f"Page: {page_name}\nWho can open it: {audience}",
+            detail_lines=(f"Page: {page_name}", f"Who can open it: {audience}"),
+            requester_platform_user_id=requester_platform_user_id,
+            expires_at=now + timeout,
+            lasting_public_link=page_publish.beyond_team,
+        )
     if call.tool_name in {"request_provider_allowlist"} and own_server:
         reference = ConfigurationReference.model_validate(
             {

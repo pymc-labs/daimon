@@ -383,6 +383,6 @@ async def test_chat_execution_identity_preserves_exact_tools_list(
             - REACH_APPROVAL_TOOLS
             - DELETE_APPROVAL_TOOLS
             # This server has no cloud computer, notebook or report host setup.
-            - gated_tools(("compute", "notebooks", "report_publish"))
+            - gated_tools(("artifacts", "compute", "notebooks", "report_publish"))
         ),
     }

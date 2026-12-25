@@ -12,6 +12,7 @@ from typing import Annotated, Final
 
 import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import persons_own_call
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -77,7 +78,7 @@ async def share_secret_with_impl(
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
     if origin.sender_foreign:
         raise ToolError("Only a member of this server can ask for a key. Do not retry.")
-    if not origin.attended or origin.human_invocation is not True:
+    if not origin.attended or not persons_own_call(auth, origin):
         raise ToolError("Only a person in this conversation can ask for a key. Do not retry.")
     asker = auth.platform_user_id
     recipient = recipient_id or asker

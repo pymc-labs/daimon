@@ -55,8 +55,10 @@ from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
+    PAGE_OPENS_WIDER,
     WILDCARD_TOOL,
     WITHHELD_ANNOTATIONS,
+    PagePublishDecision,
     ResolvedAgentToolRule,
     SessionAnnotationLookup,
     ToolAnnotations,
@@ -69,11 +71,14 @@ from daimon.core.tool_safety import (
     gate_protected_tool,
     is_publish_call,
     operator_refusal,
+    page_opens_wider,
+    page_publish_decision,
     proxy_refusal,
     stricter_agent_tool_rule,
     unwrap_daimon_call,
 )
 from daimon.core.tool_titles import refusal_tool_name
+from daimon.core.turn.invocation import person_refusal
 from daimon.core.turn.posture import (
     PolicyApproval,
     RequireApproval,
@@ -101,6 +106,7 @@ if TYPE_CHECKING:
     from daimon.core.place_decision import Restriction
     from daimon.core.session_snapshot import DeclaredReceiver, MaTool, SessionSnapshot
     from daimon.core.stores.domain import ReadStamp, TurnOriginRow
+    from daimon.core.turn.admission import Admission
     from daimon.core.turn.file_edits import FileEditCards
     from daimon_door import ToolKind
     from mux.contracts.ids import Scope
@@ -113,6 +119,9 @@ RuleCardFor = Callable[[ToolCall], ToolRuleCardReference | None]
 
 SkillUpdateLookup = Callable[[ToolCall], Awaitable[ServerSkillUpdateCard | None]]
 """The waiting update a skill-approval call names, read from the mirror."""
+PAGE_UNREADABLE = "The page could not be checked. Nothing was published. Try again later."
+PagePublishLookup = Callable[[ToolCall], Awaitable[PagePublishDecision]]
+"""Whether a page call needs the person's card, and what the card says."""
 
 
 def channel_for_tool_rules(
@@ -148,6 +157,53 @@ def skill_update_lookup(
         )
 
     return _lookup
+
+
+async def admitted_page_publish(
+    factory: async_sessionmaker[AsyncSession], admission: Admission, call: ToolCall
+) -> PagePublishDecision:
+    """`page_publish_decision` for a page call of the admitted turn."""
+    from daimon.core.stores.access_policy import load_access_policy
+
+    grant = admission.grant
+    if grant is not None:
+        refusal = person_refusal(grant.human_invocation, helper=grant.asked_by is not None)
+        if refusal is not None:
+            # The tool would refuse it after the press, so nobody is asked.
+            return PagePublishDecision(False, "page", "", False, refusal)
+    slug = call.input.get("slug")
+    if grant is None or not isinstance(slug, str):
+        return PagePublishDecision(True, "page", "Anyone with the link", True)
+    async with factory() as db:
+        return await page_publish_decision(
+            db,
+            tenant_id=grant.tenant_id,
+            policy=await load_access_policy(db, tenant_id=grant.tenant_id),
+            subject=grant.subject,
+            agent=grant.agent,
+            origin=grant.run_place,
+            hold=grant.hold,
+            account_id=admission.account_id,
+            chat_admin=admission.is_admin,
+            own_dm=grant.is_dm,
+            slug=slug,
+            args=call.input,
+        )
+
+
+async def _page_change_refusal(
+    page_publish_for: PagePublishLookup, call: ToolCall, card: PagePublishDecision
+) -> str | None:
+    """Why an approved publish may not run after all: the page was opened further, or its
+    rules changed, while the card waited."""
+    try:
+        now = await page_publish_for(call)
+    except Exception:
+        log.warning("tool_safety.page_publish_read_failed", tool=call.key)
+        return PAGE_UNREADABLE
+    if now.refusal is not None:
+        return now.refusal
+    return PAGE_OPENS_WIDER if page_opens_wider(now.readers, card.readers) else None
 
 
 def agent_rule_lookup(
@@ -1231,6 +1287,7 @@ def interactive_decider(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    page_publish_for: PagePublishLookup | None = None,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -1263,6 +1320,24 @@ def interactive_decider(
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=True)
+        page_decision: PagePublishDecision | None = None
+        if call.server_name in trusted_servers and call.tool_name == "artifact_publish":
+            try:
+                page_decision = (
+                    await page_publish_for(call) if page_publish_for is not None else None
+                )
+            except Exception:
+                log.warning("tool_safety.page_publish_read_failed", tool=call.key)
+            if page_decision is None:
+                page_decision = PagePublishDecision(
+                    True, str(call.input.get("title") or "page"), "Anyone with the link", True
+                )
+            if page_decision.refusal is not None:
+                return ToolConfirmationResult(allow=False, deny_message=page_decision.refusal)
+            if page_decision.needs_card and verdict.outcome == "allow":
+                verdict = ToolVerdict(
+                    outcome="ask", effect="write", reason="publish_needs_confirmation"
+                )
         protected_name = gate_protected_tool(call.tool_name)
         if (
             policy.enabled
@@ -1332,6 +1407,7 @@ def interactive_decider(
                 timeout=timeout,
                 trusted_servers=trusted_servers,
                 server_skill_update=skill_update,
+                page_publish=page_decision,
             )
             if policy.enabled and policy.agent_rules:
                 prompt = prompt.model_copy(update={"tool_rules_enabled": True})
@@ -1362,6 +1438,12 @@ def interactive_decider(
         answer = response.answer if isinstance(response, ApprovedConfirmation) else response
         log.info("tool_safety.answered", tool=call.key, answer=answer)
         if answer == "approved":
+            if page_decision is not None and page_publish_for is not None:
+                changed = await _page_change_refusal(page_publish_for, call, page_decision)
+                if changed is not None:
+                    if isinstance(response, ApprovedConfirmation):
+                        await response.retire_unsent()
+                    return ToolConfirmationResult(allow=False, deny_message=changed)
             if policy.enabled and policy.agent_rules and rules_for is not None:
                 latest, read_failed = await rule_for(
                     policy,
@@ -1415,6 +1497,7 @@ def chat_tool_confirmation(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    page_publish_for: PagePublishLookup | None = None,
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
@@ -1444,6 +1527,7 @@ def chat_tool_confirmation(
             approval_gate_for=approval_gate_for,
             server_urls=server_urls,
             skill_update_for=skill_update_for,
+            page_publish_for=page_publish_for,
         )
         if attended
         else unattended_decider(
@@ -1478,8 +1562,14 @@ def _selected_only(
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
             return _unseen_refusal(call)
-        if (asks_before_publishing and is_publish_call(call, trusted_servers)) or (
-            call.server_name in trusted_servers and call.tool_name in confirmed_tools
+        if (
+            (asks_before_publishing and is_publish_call(call, trusted_servers))
+            or (
+                asks_before_publishing
+                and call.server_name in trusted_servers
+                and call.tool_name == "artifact_publish"
+            )
+            or (call.server_name in trusted_servers and call.tool_name in confirmed_tools)
         ):
             return await decide(call)
         name = refusal_tool_name(call.key)

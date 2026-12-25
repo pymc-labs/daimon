@@ -124,6 +124,7 @@ from daimon.core.turn.approvals import (
     DOOR_CHECK_UNAVAILABLE,
     DOOR_WRITE_DENIED,
     RoomWriteHost,
+    admitted_page_publish,
     agent_rule_lookup,
     channel_for_tool_rules,
     chat_tool_confirmation,
@@ -1650,6 +1651,26 @@ async def run_prepared_turn(
     # Only this turn may open its reply; a turn it starts sees none.
     steering_token = steering.current.set(reply)
     try:
+        # A prepared session can outlive a cancelled caller. Renewal belongs to
+        # this guarded run, whose finally owns credential revocation.
+        start_renewal = getattr(prepared, "_start_credential_renewal", None)
+        if start_renewal is not None:
+            admitted = prepared.admission.request
+            # An agent chat message is a person's, though nobody can answer a card during its
+            # turn: like any other request, it renews only while they are a member.
+            agent_chat = admitted is not None and admitted.origin == "agent_chat"
+            start_renewal(
+                not agent_chat
+                and (
+                    (
+                        origin not in _CHAT_RENDERED_ORIGINS
+                        and not (origin == "helper" and attended is True)
+                    )
+                    or attended is False
+                    or watch_row is not None
+                    or job_row is not None
+                )
+            )
         # Videos ride as native blocks only where the profile and the admitted model watch
         # them; elsewhere the link already in the message is all the agent gets
         # (`daimon.core.media.video`). Read inside the `try`, so a cancelled or stalled read
@@ -3181,6 +3202,9 @@ async def run_prepared_turn_impl(
                 confirm=confirm_write,
                 trusted_servers=trusted_servers,
                 asks_before_publishing=prepared.admission.asks_before_publishing,
+                page_publish_for=lambda call: admitted_page_publish(
+                    deps.sessionmaker, prepared.admission, call
+                ),
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),

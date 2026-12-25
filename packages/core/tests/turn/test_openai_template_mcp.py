@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import jwt
 import pytest
 from daimon.core.mcp_auth import token_jti
 from daimon.core.stores import mux_state
@@ -29,6 +30,7 @@ from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.prepare import admitted_session_scope, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtimes import build_channel_runtime
+from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.config import ConfigRevision
@@ -350,7 +352,14 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
     assert all(client.is_closed() for client in clients)
 
 
-async def _turn(request, index):
+async def _turn(
+    request,
+    index,
+    *,
+    now: Callable[[], datetime] | None = None,
+    deadline: datetime | None = None,
+):
+    clock = now or (lambda: datetime.now(UTC))
     prepared = await bind_session_impl(
         request.deps,
         request.admission,
@@ -360,6 +369,8 @@ async def _turn(request, index):
         thread_id=request.thread_id,
         session_account_id=request.session_account_id,
         reuse_existing=index != 0,
+        now=clock,
+        deadline=deadline,
     )
     assert prepared.session_ref.provider == "openai"
 
@@ -379,6 +390,8 @@ async def _turn(request, index):
         reseed_user_message=no_recovery,
         recovery_lifecycle=lambda _: RecordingLifecycle(),
         operation_key=f"template-mcp:{index}",
+        now=clock,
+        deadline=deadline,
     )
     assert outcome.state.error is None and not outcome.recovered
 
@@ -757,6 +770,34 @@ async def test_consent_keeps_daimon_tools_and_drops_only_what_the_template_lacks
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("template", [{"model": "gpt-6-luna", "receiver": True}], indirect=True)
+async def test_a_held_openai_answer_keeps_caller_bound_tools(template):
+    from daimon.core.turn.runtime_manifest import capture_preparation_source, preview_source_drops
+    from daimon.core.turn_hold import TurnHold
+
+    request, *_ = template
+    assert request.admission.origin_channel_id is not None
+    settings = (request.deps.settings or bare_settings()).model_copy(
+        update={"features": {"host_call_gate": "on"}}
+    )
+    held = replace(
+        request,
+        admission=replace(
+            request.admission,
+            asks_before_publishing=True,
+            hold=TurnHold(request.platform, request.admission.origin_channel_id, client=False),
+        ),
+        deps=replace(request.deps, settings=settings),
+    )
+    source = await capture_preparation_source(held, fresh=True)
+    (represented,) = [item for item in source.representations if item.target.mcp_servers]
+    assert represented.carded_publish_tools
+    target = preview_source_drops(source, represented.target.model)
+    assert "tools" not in target.declared_drops
+    assert {server.name for server in target.mcp_servers} == {"daimon-mcp"}
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 @pytest.mark.parametrize("template", ["gpt-6-luna"], indirect=True)
 async def test_a_read_only_reply_its_caller_gave_no_origin_runs_under_an_attended_one(
     template, source_mcp, monkeypatch
@@ -824,6 +865,69 @@ async def test_each_turn_puts_its_own_credential_in_the_session_vault_and_revoke
     )
     assert "confirmation card" in json.dumps(switched)
     assert switched["result"]["isError"] is True
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_openai_prepared_but_never_run_does_not_renew(template, monkeypatch):
+    from daimon.core.turn import template_mcp
+
+    request, _, wire, _ = template
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    prepared = await bind_session_impl(
+        request.deps,
+        request.admission,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        thread_id=request.thread_id,
+        session_account_id=request.session_account_id,
+        reuse_existing=False,
+    )
+    token = bearer(wire.vault_credential["auth"])
+    try:
+        await asyncio.sleep(0.04)
+        async with request.deps.sessionmaker() as db:
+            row = await get_mcp_token(db, jti=token_jti(token))
+        assert row is not None and row.renewed_until is None
+    finally:
+        assert prepared._finalize is not None  # pyright: ignore[reportPrivateUsage]
+        await prepared._finalize()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_openai_running_turn_is_renewed_at_minute_twenty(template, monkeypatch):
+    from daimon.core.mcp_auth import registered_agent_claims_match
+    from daimon.core.turn import template_mcp
+
+    request, _, wire, _ = template
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    clock = [datetime.now(UTC)]
+    seen: list[bool] = []
+
+    async def probe(call) -> None:
+        if seen or call.method != "POST" or not call.url.path.endswith("/events"):
+            return
+        clock[0] += timedelta(minutes=20)
+        token = bearer(wire.vault_credential["auth"])
+        claims = jwt.decode(token, options={"verify_signature": False})
+
+        async def renewed() -> bool:
+            async with request.deps.sessionmaker() as db:
+                row = await get_mcp_token(db, jti=token_jti(token))
+            return row is not None and registered_agent_claims_match(
+                row, claims, now=clock[0], chat_execution=True
+            )
+
+        seen.append(await eventually(renewed))
+
+    wire.receiver_probe = probe
+    await _turn(
+        request,
+        0,
+        now=lambda: clock[0],
+        deadline=clock[0] + timedelta(minutes=40),
+    )
+    assert seen == [True]
 
 
 async def offered_and_run(source_mcp, token: str) -> None:

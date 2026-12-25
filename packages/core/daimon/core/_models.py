@@ -1984,6 +1984,8 @@ class McpToken(Base):
     created_at: Mapped[TsNow]
     expires_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
+    # A running provider turn renews this while it owns its credential.
+    renewed_until: Mapped[datetime | None]
     max_issued_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     issued_usd: Mapped[Decimal] = mapped_column(Numeric(12, 2), server_default=text("0"))
     # A provider turn's skill calls and the bytes `skill_read` returned, against
@@ -3388,23 +3390,6 @@ class TurnOrigin(Base):
         deferred=True,
         deferred_raiseload=True,
     )
-
-
-class AgentHelper(Base):
-    """An agent's old helper list, read only so a listed copy's switch keeps this
-    conversation (`awaits_its_switch`). Kept until a later migration drops the table."""
-
-    __tablename__ = "agent_helpers"
-    __table_args__ = (
-        PrimaryKeyConstraint("tenant_id", "agent_id", "helper_agent_id", name="pk_agent_helpers"),
-        ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
-        CheckConstraint("agent_id <> helper_agent_id", name="ck_agent_helpers_not_self"),
-    )
-
-    tenant_id: Mapped[uuid.UUID]
-    agent_id: Mapped[str]
-    helper_agent_id: Mapped[str]
-    created_at: Mapped[TsNow]
 
 
 class HelperAsk(Base):

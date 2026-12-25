@@ -32,10 +32,12 @@ silently loses files instead.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -45,8 +47,16 @@ from daimon.core.errors import DaimonError
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_ports_compat import list_output_records, read_output_record
-from daimon.core.output_runtime import AnthropicOutputRuntime, OutputRuntime, SessionOutput
+from daimon.core.output_runtime import (
+    AnthropicOutputRuntime,
+    ArtifactOutputRuntime,
+    OutputRuntime,
+    Previews,
+    SessionOutput,
+    choose_new_work,
+)
 from mux.contracts.ids import Scope
+from mux.contracts.resources import in_outputs_folder
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -81,6 +91,8 @@ class DeliverableFile:
     mime_type: str
     size_bytes: int
     content: bytes
+    previewed: bool = False
+    """The agent made its own preview of it, which follows."""
 
 
 @dataclass(frozen=True)
@@ -97,6 +109,12 @@ class SkippedFile:
     mime_type: str = "application/octet-stream"
     max_bytes: int | None = None
     """The limit that skipped it, when lower than the caller's own."""
+    reason: Literal["oversize", "link", "count", "listing_limit"] = "oversize"
+    entries: tuple[tuple[str, str], ...] = ()
+    """For `link`: every workspace path this reply could not send, each with its kind."""
+    left_out: Literal["work", "waiting", "both"] = "work"
+    """For `count` and `listing_limit`: work files, sent only once the agent puts them in the
+    outputs folder; files that wait there for a later sweep; or, for `count`, both."""
 
 
 class OutputPostingUnavailable(DaimonError):
@@ -112,6 +130,10 @@ class OutputDeliveryDeferred(DaimonError):
     The sweep leaves it listed and moves on; that step deletes it with
     :func:`delete_output_file` once the file is delivered or declined.
     """
+
+
+class NoticeWithheld(DaimonError):
+    """``on_skip`` could not show its notice here. The files stay listed for a later reply."""
 
 
 def megabytes(size_bytes: int) -> str:
@@ -149,8 +171,93 @@ def render_oversize_notice(
     )
 
 
+def listing_limit_notice(checked: int, *, lists_workspace: bool) -> str:
+    """A Gemini listing gives the outputs folder first, so a file put there is always checked.
+    Others list that folder alone: a later sweep reaches further once these files are gone."""
+    ask = (
+        "If one is missing, ask me to put it in `outputs/`."
+        if lists_workspace
+        else "If one is still missing after these, ask me to list `outputs/`, "
+        "and I'll check for more."
+    )
+    return f"I could check only the first {checked:,} files. {ask}"
+
+
+# Most apps sweep only after a turn that ran a tool: listing the folder is one, so that
+# reply brings the files. A bare "they come later" would be untrue of a reply without one.
+_COUNT_ASKS = {
+    "work": "Ask me to put any others you need in `outputs/`.",
+    "waiting": (
+        "The others are saved: ask me to list `outputs/`, and I'll send more with that reply."
+    ),
+    "both": (
+        "Some others are saved: ask me to list `outputs/`, and I'll send more with that reply. "
+        "Ask me to put any other file you need there."
+    ),
+}
+
+
+def render_skip_notice(
+    skipped: SkippedFile, *, max_bytes: int = MAX_BYTES_PER_FILE, for_whom: str | None = None
+) -> str:
+    """The chat card's words for a file the sweep could not send."""
+    if skipped.reason == "oversize":
+        return render_oversize_notice(skipped, max_bytes=max_bytes, for_whom=for_whom)
+    prefix = f"For {for_whom}: " if for_whom else ""
+    if skipped.reason == "count":
+        return f"{prefix}This reply can send at most 10 files. {_COUNT_ASKS[skipped.left_out]}"
+    if skipped.reason == "listing_limit":
+        return prefix + listing_limit_notice(
+            skipped.size_bytes, lists_workspace=skipped.left_out == "work"
+        )
+    return prefix + skipped_entries_notice(skipped.entries)
+
+
+def _entry_id(session_id: str, path: str, kind: str) -> str:
+    return "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest()
+
+
+# More skipped entries than this are remembered as one set, named again only when it changes.
+# A conda or Node install holds thousands of links: one id each would push the notices of
+# other conversations out of `NoticedFiles`.
+_MAX_ENTRY_IDS = 200
+
+
+def _entry_ids(
+    session_id: str, entries: Sequence[tuple[str, str]]
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """What `NoticedFiles` remembers of skipped entries: an id with the entries it covers.
+    The outputs folder counts apart, as a reply can name its links alone."""
+    ids: dict[str, tuple[tuple[str, str], ...]] = {}
+    for inside in (True, False):
+        group = tuple(entry for entry in entries if in_outputs_folder(entry[0]) is inside)
+        if len(group) > _MAX_ENTRY_IDS:
+            ids[_entry_id(session_id, repr(sorted(group)), "set")] = group
+        else:
+            ids |= {_entry_id(session_id, path, kind): ((path, kind),) for path, kind in group}
+    return ids
+
+
+def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
+    """Name up to three workspace entries that could not be sent."""
+    names = [sanitize_title(path.rsplit("/", 1)[-1]) for path, _ in entries[:3]]
+    shown = ", ".join(f"`{name}`" for name in names)
+    extra = f" and {len(entries) - 3} more" if len(entries) > 3 else ""
+    if len(entries) == 1:
+        reason = "a link" if entries[0][1] == "link" else "not a plain file"
+        return (
+            f"{shown} could not be sent because it was {reason}. "
+            "Ask me to save it as a regular file."
+        )
+    reason = "links" if all(kind == "link" for _, kind in entries) else "not plain files"
+    return (
+        f"{shown}{extra} could not be sent because they were {reason}. "
+        "Ask me to save them as regular files."
+    )
+
+
 class NoticedFiles:
-    """Bounded app-lifetime record of the kept oversize outputs already announced.
+    """Bounded app-lifetime record of output notices already announced.
 
     A kept file is listed on every later sweep of its session; this stops each
     of those sweeps repeating the notice. Least recently seen ids fall out
@@ -291,6 +398,25 @@ async def _poll_outputs(
     return list(seen.values())
 
 
+async def _tell(
+    on_skip: Callable[[SkippedFile], Awaitable[None]],
+    skipped: SkippedFile,
+    session_id: str,
+    failed_event: str,
+) -> bool:
+    """Show a notice about the whole reply. False when it was not shown: the sweep goes on."""
+    try:
+        await on_skip(skipped)
+    except OutputPostingUnavailable:
+        raise
+    except NoticeWithheld:
+        return False
+    except Exception as exc:
+        _log.warning(failed_event, session_id=session_id, error=str(exc)[:300])
+        return False
+    return True
+
+
 async def sweep_outputs(
     runtime: OutputRuntime,
     *,
@@ -302,6 +428,8 @@ async def sweep_outputs(
     noticed: NoticedFiles | None = None,
     discard_skipped_up_to: int = 0,
     order: Callable[[Sequence[str]], Sequence[int]] | None = None,
+    waiting: Callable[[], Collection[str]] | None = None,
+    previews: Previews = lambda _: {},
     quiet_s: float | None = None,
     tenant_id: uuid.UUID | None = None,
     platform: str | None = None,
@@ -314,6 +442,13 @@ async def sweep_outputs(
     ``order`` takes the listed filenames and returns the indexes to handle
     them in; without it they go in listing order.
 
+    ``waiting`` returns the ids of files an earlier reply already offered. They are
+    not this reply's files: they use none of its limit and hold nothing back.
+
+    ``previews`` tells which listed files are only a picture of another. One goes after its
+    document, in the same reply or not at all, unless that document is too large to send. It
+    takes no document's place in the reply's limit. Other previews have the same limit.
+
     Raises :class:`OutputPostingUnavailable` when ``post`` signals that
     delivery is impossible for the whole workspace — nothing further is
     downloaded or deleted; files already posted-and-deleted stay deleted.
@@ -322,9 +457,9 @@ async def sweep_outputs(
     all: neither posted nor deleted, so they stay in the listing for the
     machinery that owns them. The default excludes workspace-transfer
     bundles, which are written into the same outputs directory but belong to
-    :mod:`daimon.core.workspace_transfer`, not to the user. The listing is
-    basename-only (capability matrix P4.a), so a name prefix is the whole
-    available key.
+    :mod:`daimon.core.workspace_transfer`, not to the user. The prefix is matched
+    on the basename: Managed Agents lists nothing else (capability matrix P4.a), while
+    a workspace listing gives whole paths.
 
     An output over ``max_bytes`` is kept listed, never downloaded, and
     passed to ``on_skip`` unless ``noticed`` already holds its id; it is
@@ -336,22 +471,88 @@ async def sweep_outputs(
     larger one, which no destination could take, is still kept.
     """
     session_id = runtime.session_id
+
+    def limit_of(meta: SessionOutput) -> int:
+        # The provider's own download limit applies too: a larger file only fails to read.
+        return max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
+
     listed = await _poll_outputs(runtime, sleep=sleep, quiet_s=quiet_s)
+    if waiting is not None:
+        offered = waiting()
+        listed = [meta for meta in listed if meta.id not in offered]
     if order is not None:
+        # First: a file this caller never takes must not hold back one it does.
         listed = [listed[index] for index in order([meta.filename for meta in listed])]
+    work = choose_new_work(
+        runtime,
+        listed,
+        runtime.skipped_output_entries,
+        can_send=lambda meta: 0 < meta.size_bytes <= limit_of(meta),
+        made_now=lambda meta: not meta.carried_over,
+        exclude_prefixes=exclude_filename_prefixes,
+        previews=previews,
+    )
+    listed = list(work.files)
+    held_back = [meta.id for meta in work.held_back]
+
+    async def leave_out_the_rest(sent: SessionOutput) -> None:
+        """Once the person got a file this turn put in the outputs folder, its other work
+        files and links are not the next reply's news."""
+        if sent.id not in work.deciding:
+            return
+        if noticed is not None:
+            for entry_id in _entry_ids(session_id, work.held_back_links):
+                noticed.add(entry_id)
+        if held_back and isinstance(runtime, ArtifactOutputRuntime):
+            await runtime.dismiss_outputs(held_back)
+            held_back.clear()
+
+    if (
+        isinstance(runtime, ArtifactOutputRuntime)
+        and runtime.listing_limit is not None
+        and on_skip is not None
+    ):
+        limit_id = f"listing-limit:{session_id}:{runtime.listing_limit}"
+        if noticed is None or limit_id not in noticed:
+            stopped = SkippedFile(
+                file_id=limit_id,
+                filename="",
+                size_bytes=runtime.listing_limit,
+                reason="listing_limit",
+                left_out="work" if runtime.lists_workspace else "waiting",
+            )
+            told = await _tell(
+                on_skip, stopped, session_id, "output_delivery.listing_notice_failed"
+            )
+            if told and noticed is not None:
+                noticed.add(limit_id)
+
+    entry_ids = _entry_ids(session_id, work.skipped)
+    if noticed is not None:
+        entry_ids = {id_: covered for id_, covered in entry_ids.items() if id_ not in noticed}
+    if entry_ids and on_skip is not None:
+        entries = tuple(entry for covered in entry_ids.values() for entry in covered)
+        links = SkippedFile(
+            file_id=next(iter(entry_ids)),
+            filename=entries[0][0].rsplit("/", 1)[-1],
+            size_bytes=0,
+            reason="link",
+            entries=entries,
+        )
+        told = await _tell(on_skip, links, session_id, "output_delivery.link_notice_failed")
+        if told and noticed is not None:
+            for skip_id in entry_ids:
+                noticed.add(skip_id)
 
     posted = 0
+    went: dict[bool, set[str]] = {False: set(), True: set()}
+    """The files sent or offered: documents, and previews."""
+    too_large: set[str] = set()
+    chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
+    left_out: list[str] = []
+    """Work files past the limit: later replies leave them out once a notice told how to get one."""
+    waiting_past_limit = False
     for meta in listed:
-        if exclude_filename_prefixes and meta.filename.startswith(exclude_filename_prefixes):
-            # Left listed on purpose: the owner of this file deletes it.
-            _log.info(
-                "output_delivery.skipped_excluded",
-                session_id=session_id,
-                file_id=meta.id,
-                filename=meta.filename,
-            )
-            continue
-
         if meta.size_bytes == 0:
             # Snapshot-at-first-write means a 0-byte entry can never gain
             # content; it is permanent noise unless deleted.
@@ -359,10 +560,15 @@ async def sweep_outputs(
             await runtime.delete_output(meta.id)
             continue
 
-        # The provider's own download limit applies too: a larger file only fails to read.
-        limit = max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
+        limit = limit_of(meta)
+        is_preview = meta.id in work.pictures
+        if is_preview and work.pictures[meta.id] not in {None, *went[False], *too_large}:
+            if work.pictures[meta.id] in left_out:
+                left_out.append(meta.id)
+            continue  # its document did not go: both wait
         try:
             if meta.size_bytes > limit:
+                too_large.add(meta.id)
                 _log.info(
                     "output_delivery.skipped_oversize",
                     session_id=session_id,
@@ -391,6 +597,13 @@ async def sweep_outputs(
                 # agent can still compress or split the file it wrote.
                 continue
 
+            with_document = is_preview and work.pictures[meta.id] in went[False]
+            if chat_limit is not None and len(went[is_preview]) >= chat_limit and not with_document:
+                if meta.id in work.beside:
+                    left_out.append(meta.id)
+                else:
+                    waiting_past_limit = True
+                continue
             await post(
                 DeliverableFile(
                     file_id=meta.id,
@@ -398,10 +611,16 @@ async def sweep_outputs(
                     mime_type=meta.mime_type,
                     size_bytes=meta.size_bytes,
                     content=await runtime.read_output(meta.id),
+                    previewed=meta.id in work.pictures.values(),
                 )
             )
+            went[is_preview].add(meta.id)
         except OutputDeliveryDeferred:
+            went[is_preview].add(meta.id)
+            await leave_out_the_rest(meta)
             _log.info("output_delivery.deferred", session_id=session_id, file_id=meta.id)
+            continue
+        except NoticeWithheld:
             continue
         except OutputPostingUnavailable as exc:
             _log.warning(
@@ -446,6 +665,7 @@ async def sweep_outputs(
             continue
 
         await runtime.delete_output(meta.id)
+        await leave_out_the_rest(meta)
         posted += 1
         _log.info(
             "output_delivery.posted",
@@ -455,4 +675,17 @@ async def sweep_outputs(
             size_bytes=meta.size_bytes,
         )
 
+    if isinstance(runtime, ArtifactOutputRuntime) and (left_out or waiting_past_limit):
+        past_limit = SkippedFile(
+            file_id=f"count:{session_id}",
+            filename="",
+            size_bytes=0,
+            reason="count",
+            left_out="work" if not waiting_past_limit else "both" if left_out else "waiting",
+        )
+        # Before the dismissal: files nobody was told of stay for a later reply.
+        if on_skip is not None and await _tell(
+            on_skip, past_limit, session_id, "output_delivery.count_notice_failed"
+        ):
+            await runtime.dismiss_outputs(left_out)
     return posted

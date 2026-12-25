@@ -9,9 +9,12 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from daimon.adapters.slack.member_sync import SlackMemberSync, member_entry
+from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token, token_jti
+from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.tenants import list_tenants_by_platform
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -214,3 +217,60 @@ async def test_keep_loaded_survives_a_failing_pass_and_loads_on_the_next(
 
     assert not crashed, "the loop outlives the failed pass"
     assert calls >= 2, "the next pass lists the installs again"
+
+
+@pytest.mark.parametrize("while_reloading", [False, True])
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_a_bots_profile_update_keeps_its_running_turn_but_its_removal_ends_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    deleted: bool,
+    while_reloading: bool,
+) -> None:
+    """Slack sends user_change for both; a bot is never listed, so only `deleted` tells."""
+    now = datetime(2026, 5, 1, tzinfo=UTC)
+    tenant = await make_tenant(db_session, platform="slack", workspace_id=_TEAM)
+    account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="slack", external_id="B1", tenant=tenant, account=account
+    )
+    provider = token_jti(
+        await mint_agent_mcp_token(
+            db_session,
+            account_id=account.id,
+            tenant_id=tenant.id,
+            agent_id=account.id,
+            label="turn",
+            secret=b"s" * 32,
+            now=now,
+            ttl_days=2460 / 86400,  # pyright: ignore[reportArgumentType]
+            chat_execution=True,
+            surface="provider_turn",
+        )
+    )
+    _, claude, _ = await mint_chat_mcp_token(
+        db_session, account_id=account.id, agent_id=account.id, secret=b"s" * 32, now=now
+    )
+    await db_session.commit()
+    sync = SlackMemberSync(MagicMock(sessionmaker=db_session_factory), clock=lambda: now)
+    client = _client()
+    if while_reloading:
+        pages = list(client.users_list.side_effect)
+
+        async def page_then_event(**_: object) -> dict[str, Any]:
+            if len(pages) == 1:
+                await sync.user_event(_TEAM, _user("B1", is_bot=True, deleted=deleted))
+            return pages.pop(0)
+
+        client.users_list = AsyncMock(side_effect=page_then_event)
+        with patch(
+            "daimon.adapters.slack.member_sync.resolve_web_client", AsyncMock(return_value=client)
+        ):
+            await sync.load(_TEAM)
+        assert await _rows(db_session_factory) == {"U1": True, "U2": False}
+    else:
+        await sync.user_event(_TEAM, _user("B1", is_bot=True, deleted=deleted))
+
+    async with db_session_factory() as session:
+        rows = [await get_mcp_token(session, jti=jti) for jti in (provider, claude)]
+    assert [row is not None and row.revoked_at is not None for row in rows] == [deleted, deleted]

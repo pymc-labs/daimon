@@ -164,7 +164,7 @@ def test_host_policy_asks_publishing_and_rule_tools():
         asks_before_publishing=True,
         rule_tools=frozenset({"memory_write"}),
     )
-    asked = {"call_tool", "memory_write", *PUBLISH_TOOLS}
+    asked = {"artifact_publish", "call_tool", "memory_write", *PUBLISH_TOOLS}
     assert {name: host["daimon-mcp/" + name] for name in asked} == dict.fromkeys(asked, "ask")
 
 
@@ -197,7 +197,8 @@ def test_with_tool_safety_off_no_agent_rule_asks_so_the_harness_asks_what_claude
     assert (verdict.outcome, verdict.reason) == ("allow", "disabled")
     host = host_tool_policy(off, ("reports",), asks_before_publishing=True, rule_tools=frozenset())
     assert {key for key, value in host.items() if value == "ask"} == {
-        "daimon-mcp/" + name for name in ("call_tool", *CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS)
+        "daimon-mcp/" + name
+        for name in ("artifact_publish", "call_tool", *CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS)
     }
 
 
