@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.connections.move_notices import card, tell_admins
 from daimon.core.posted_controls import PostedCard, card_text
-from daimon.core.stores import connection_moves, connections
+from daimon.core.stores import CLAIM_LAPSES, connection_moves, connections
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.connections import ShareState
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -155,3 +155,22 @@ async def test_the_next_step_is_in_the_web_app_where_there_is_one(world: World) 
             "Enter its key again under Connections.",
         )
     )
+
+
+async def test_a_claim_the_process_never_finished_is_claimed_again(world: World) -> None:
+    await _moved(world, "docs", ("helper",))
+    sm = world.deps.sessions
+
+    async def claim(now: datetime) -> int:
+        async with sm.begin() as session:
+            found = await connection_moves.claim_untold(session, platform="discord", now=now)
+        return sum(len(rows) for rows in found.values())
+
+    assert await claim(NOW) == 1
+    assert await claim(NOW + CLAIM_LAPSES / 2) == 0, "it is being sent"
+    assert await claim(NOW + CLAIM_LAPSES) == 1, "the process ended before it went out"
+    async with sm.begin() as session:
+        await connection_moves.sent(
+            session, tenant_id=world.tenant_id, claimed_at=NOW + CLAIM_LAPSES
+        )
+    assert await claim(NOW + 3 * CLAIM_LAPSES) == 0, "sent is sent"

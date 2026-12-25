@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from daimon.core._models import Connection, ConnectionMove, Tenant
+from daimon.core.stores import CLAIM_LAPSES, claimable
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -102,20 +103,25 @@ async def set_needs(session: AsyncSession, *, connection_id: uuid.UUID, needs: N
             ConnectionMove.connection_id == connection_id,
             ConnectionMove.needs.is_distinct_from(needs),
         )
-        .values(needs=needs, told_at=None if needs else ConnectionMove.told_at)
+        .values(
+            needs=needs,
+            told_at=None if needs else ConnectionMove.told_at,
+            retry_at=None if needs else ConnectionMove.retry_at,
+        )
     )
 
 
 async def claim_untold(
     session: AsyncSession, *, platform: str, now: datetime
 ) -> dict[uuid.UUID, list[MoveRow]]:
-    """The moves admins on `platform` were not told of, by workspace, claimed. Those of a sweep
-    are told together: once it closed the workspace (`open_until`), or an hour after it moved
-    them where other agents still wait."""
+    """The moves admins on `platform` were not told of, by workspace, claimed (`told_at` set; one
+    not marked told by `sent` within `CLAIM_LAPSES` is claimed again). Those of a sweep are told
+    together: once it closed the workspace (`open_until`), or an hour after it moved them where
+    other agents still wait."""
     rows = await session.scalars(
         update(ConnectionMove)
         .where(
-            ConnectionMove.told_at.is_(None),
+            claimable(ConnectionMove.told_at, ConnectionMove.retry_at, now),
             ConnectionMove.undone_at.is_(None),
             ConnectionMove.tenant_id.in_(
                 select(Tenant.id).where(
@@ -126,7 +132,7 @@ async def claim_untold(
                 )
             ),
         )
-        .values(told_at=now)
+        .values(told_at=now, retry_at=now + CLAIM_LAPSES)
         .returning(ConnectionMove)
     )
     found: dict[uuid.UUID, list[MoveRow]] = {}
@@ -140,7 +146,16 @@ async def unclaim(session: AsyncSession, *, tenant_id: uuid.UUID, claimed_at: da
     await session.execute(
         update(ConnectionMove)
         .where(ConnectionMove.tenant_id == tenant_id, ConnectionMove.told_at == claimed_at)
-        .values(told_at=None)
+        .values(told_at=None, retry_at=None)
+    )
+
+
+async def sent(session: AsyncSession, *, tenant_id: uuid.UUID, claimed_at: datetime) -> None:
+    """A workspace's claimed message went out, or has nobody to reach: it is not claimed again."""
+    await session.execute(
+        update(ConnectionMove)
+        .where(ConnectionMove.tenant_id == tenant_id, ConnectionMove.told_at == claimed_at)
+        .values(retry_at=None)
     )
 
 

@@ -381,6 +381,7 @@ def upgrade() -> None:
         ),
         sa.Column("needs", sa.Text(), nullable=True),
         sa.Column("told_at", sa.DateTime(timezone=True), nullable=True),
+        sa.Column("retry_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("undone_at", sa.DateTime(timezone=True), nullable=True),
         _now("moved_at"),
         sa.PrimaryKeyConstraint("tenant_id", "agent_id", "name", name="pk_connection_moves"),

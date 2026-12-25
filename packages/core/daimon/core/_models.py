@@ -9129,7 +9129,8 @@ class ConnectionMove(Base):
     key, or people's sign-ins where it had no key; `own_connection_id` the sign-ins beside a key.
     `needs` is what an admin has to do: the server has no `https` address, or its key has to be
     entered again. `stopped` names the routines, watches and workflows that used it for someone
-    who may not use the connection."""
+    who may not use the connection. `told_at` is when the admins' message was claimed and
+    `retry_at` stays until it went out (a claim not sent in time is claimed again)."""
 
     __tablename__ = "connection_moves"
     __table_args__ = (
@@ -9153,6 +9154,7 @@ class ConnectionMove(Base):
     stopped: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
     needs: Mapped[str | None]
     told_at: Mapped[datetime | None]
+    retry_at: Mapped[datetime | None]
     undone_at: Mapped[datetime | None]
     moved_at: Mapped[TsNow]
 

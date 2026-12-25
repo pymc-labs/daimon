@@ -111,7 +111,8 @@ async def tell_admins(
     now: datetime,
 ) -> int:
     """Send each workspace's message once, to every admin. One that reached nobody as the chat
-    failed is sent again next round."""
+    failed is sent again next round; one claimed and never marked sent, as the process ended, is
+    sent again after `CLAIM_LAPSES`."""
     async with sessions.begin() as session:
         untold = await moves.claim_untold(session, platform=platform, now=now)
     told = 0
@@ -129,6 +130,8 @@ async def tell_admins(
             url=None if web is None else web.connections(),
         )
         if not message.facts:
+            async with sessions.begin() as session:
+                await moves.sent(session, tenant_id=tenant_id, claimed_at=now)
             continue
         reached = 0
         for admin in admins:
@@ -139,10 +142,12 @@ async def tell_admins(
                 continue
             reached += sent is not None
         told += reached
-        if admins and not reached:
-            async with sessions.begin() as session:
+        async with sessions.begin() as session:
+            if admins and not reached:
                 await moves.unclaim(session, tenant_id=tenant_id, claimed_at=now)
-        elif not admins:
+            else:
+                await moves.sent(session, tenant_id=tenant_id, claimed_at=now)
+        if not admins:
             names = sorted({row.name for row in rows})
             log.warning("connection.move_admin_missed", tenant_id=str(tenant_id), servers=names)
     return told
