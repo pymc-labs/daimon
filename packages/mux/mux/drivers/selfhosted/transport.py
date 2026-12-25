@@ -105,8 +105,9 @@ def checked(response: httpx.Response) -> None:
 
 
 def error_detail(response: httpx.Response) -> str | None:
-    """A short string `detail`, or a harness error's `kind`: it tells a missing route from a
-    missing resource, and a refused input from an unreachable harness."""
+    """A short string `detail`, a harness error's `kind`, or the first field a malformed request
+    got wrong, by name: it tells a missing route from a missing resource, and a refused input
+    from an unreachable harness, and says why in Daimon's log."""
     try:
         body = _JSON.validate_python(response.json())
     except ValueError:
@@ -114,7 +115,11 @@ def error_detail(response: httpx.Response) -> str | None:
     detail = body.get("detail") if isinstance(body, dict) else None
     if isinstance(detail, dict):
         detail = detail.get("kind")
-    return detail if isinstance(detail, str) and len(detail) <= 64 else None
+    elif isinstance(detail, list) and detail and isinstance(first := detail[0], dict):
+        where = first.get("loc")
+        named = ".".join(map(str, where[:2])) if isinstance(where, list) else ""
+        detail = f"{named}: {first.get('type')}"
+    return detail if isinstance(detail, str) and len(detail) <= 100 else None
 
 
 def retry_delay(response: httpx.Response, attempt: int) -> float:

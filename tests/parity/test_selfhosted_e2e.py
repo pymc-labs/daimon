@@ -76,6 +76,7 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from mux.testing.fake_model_server import Usage, fail, say
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .selfhosted_e2e import (
     ASK,
@@ -129,7 +130,9 @@ async def test_usage_is_settled_once_at_the_listed_price_with_the_markup(e2e: E2
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
 
 
-async def test_a_whole_answer_whose_cached_input_exceeds_its_input_bills_as_reported(e2e: E2E) -> None:
+async def test_a_whole_answer_whose_cached_input_exceeds_its_input_bills_as_reported(
+    e2e: E2E,
+) -> None:
     e2e.pi.script(replying("Done"))
     odd = Usage(input_tokens=1000, cached_input_tokens=1001, output_tokens=200)
     e2e.gateway.script([say("Done", usage=odd)])
@@ -140,6 +143,19 @@ async def test_a_whole_answer_whose_cached_input_exceeds_its_input_bills_as_repo
     [debit] = await e2e.ledger()
     assert debit.reason == "turn_debit" and debit.delta_usd < 0
     assert not await e2e.estimated()
+
+
+async def test_a_turn_the_harness_refuses_logs_the_harnesss_reason(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_DAIMON_MCP_URL", "https://other.example/mcp")
+    with capture_logs() as logs:
+        reply = await e2e.reply("Work")
+    assert reply.outcome.state.error is not None
+    [failed] = [log for log in logs if log["event"] == "turn.failed"]
+    reason = "Daimon MCP URL does not match harness configuration"
+    assert reason in [cause.get("native_error_code") for cause in failed["causes"]]
+    assert "other.example" not in repr(logs)
 
 
 async def test_a_stopped_request_without_a_gateway_record_is_charged_its_estimate(

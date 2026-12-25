@@ -241,8 +241,10 @@ class Waiting:
 
 
 def reason_of(error: ValueError) -> str:
-    """Why the harness refused, in its own words; a library's error can quote the input."""
-    return str(error) if type(error) is ValueError else type(error).__name__
+    """Why the harness refused, in its own words; a library's error can quote the input, so
+    one with more than plain words (a quote, a URL) is named by its type."""
+    plain = type(error) is ValueError and re.fullmatch(r"[\w .,;-]{1,100}", str(error))
+    return str(error) if plain else type(error).__name__
 
 
 def remaining(request: TurnRequest, started: datetime) -> float:
@@ -1667,11 +1669,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown_request")
         return known
 
-    def refused(turn: str, reason: str, detail: str | None = None) -> HTTPException:
-        """The 422 for a turn, its reason logged; `reason` holds nothing the caller wrote."""
+    def refused(turn: str, reason: str) -> HTTPException:
+        """The 422 for a turn, its reason logged here and, from the answer, in Daimon's log;
+        `reason` holds nothing the caller wrote."""
         event = {"event": "harness.turn_refused", "turn_id": turn, "reason": reason}
         audit_logger.warning(json.dumps(event))
-        return HTTPException(status_code=422, detail=detail or reason)
+        return HTTPException(status_code=422, detail=reason)
 
     async def turns(
         request: TurnRequest,
@@ -1718,7 +1721,7 @@ def create_app(
         try:
             await supervisor.submit(request, x_daimon_mcp_authorization, after_seq)
         except ValueError as exc:
-            raise refused(request.turn_id, reason_of(exc), "Invalid turn configuration") from exc
+            raise refused(request.turn_id, reason_of(exc)) from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if accept and "application/json" in accept and "text/event-stream" not in accept:
@@ -1809,7 +1812,7 @@ def create_app(
             except ConflictError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             except ValueError as exc:
-                raise refused(turn_id, reason_of(exc), "Invalid turn configuration") from None
+                raise refused(turn_id, reason_of(exc)) from None
             return {"accepted": accepted}
         prior = context.decisions.get(action.action_id)
         if prior is not None:
@@ -1848,7 +1851,7 @@ def create_app(
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         except ValueError as exc:
-            raise refused(turn_id, reason_of(exc), "Invalid input") from None
+            raise refused(turn_id, reason_of(exc)) from None
         response = SteerResponse.model_validate({"input_id": steer.input_id, "state": state})
         return JSONResponse(response.model_dump(), status_code=202)
 

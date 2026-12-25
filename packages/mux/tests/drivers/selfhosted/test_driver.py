@@ -1450,6 +1450,28 @@ def test_a_harness_errors_kind_names_its_refusal():
     )
 
 
+@pytest.mark.parametrize(
+    ("detail", "reason"),
+    [
+        (
+            "Daimon MCP URL does not match harness configuration",
+            "Daimon MCP URL does not match harness configuration",
+        ),
+        (
+            [{"loc": ["body", "limits", "secret-key"], "msg": "quotes sk-1", "type": "missing"}],
+            "body.limits: missing",
+        ),
+        ("x" * 101, None),
+    ],
+)
+def test_a_refused_turns_reason_is_kept_and_never_its_text(detail, reason):
+    from mux.drivers.selfhosted.transport import checked
+
+    with pytest.raises(ProviderError) as refused:
+        checked(httpx.Response(422, json={"detail": detail}))
+    assert (refused.value.category, refused.value.native_error_code) == ("invalid_request", reason)
+
+
 async def test_default_stream_open_before_second_turn_never_replays_first_terminal():
     fake = Harness()
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:

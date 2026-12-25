@@ -108,9 +108,11 @@ async def test_a_refused_turn_is_logged_with_its_reason_and_none_of_its_words(
         "headers_env": {"Authorization": "HARNESS_MCP_CRED_CRM"},
     }
     words = {"private words": "sk-secret"}
+    details: list[object] = []
     for extra in ({"mcp_servers": [server]}, {"input": [words]}):
         response = await client.post("/v0/turns", json={**turn("private words"), **extra})
         assert response.status_code == 422
+        details.append(response.json()["detail"])
 
     unbound, malformed = map(json.loads, logged)
     assert unbound == {
@@ -118,6 +120,9 @@ async def test_a_refused_turn_is_logged_with_its_reason_and_none_of_its_words(
         "turn_id": "turn-1",
         "reason": "MCP credential is unbound or bound to a different origin",
     }
+    assert details[0] == unbound["reason"], "Daimon logs it from the answer"
+    quoted = ValueError("invalid literal for int() with base 10: 'private words'")
+    assert service.reason_of(quoted) == "ValueError"
     assert malformed["event"] == "harness.request_refused"
     assert all(field.startswith("body.input: ") for field in malformed["fields"])
     assert "private words" not in "".join(logged) and "sk-secret" not in "".join(logged)
