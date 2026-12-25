@@ -2,7 +2,8 @@
 
 Hidden unless the credential is a provider turn's or a self-hosted harness's
 (`AuthIdentity.daimon_builtins`, `HOST_WEB_FETCH_TAG`). In a
-conversation the place's `tool.web_fetch` feature decides. An unattended run
+conversation the place's `tool.web_fetch` feature decides; the conversation is the one the
+call names or, when it names none, the one the turn's credential is bound to. An unattended run
 follows its built-in tools: only a routine run that matched an admin's opt-in, where
 `unattended_capabilities` is on, keeps them (the signed `host_builtins` flag).
 A held turn never lists it (`mcp_hold`).
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
@@ -39,8 +41,12 @@ async def check_web_fetch_allowed(
             raise ToolError("Opening web pages is off for this routine. Ask an admin.")
         return
     if origin_context_id is None:
-        raise ToolError("Opening web pages needs a conversation.")
-    origin = await require_turn_origin(runtime, auth, origin_context_id)
+        # A model may leave it out; the turn's own credential still names its conversation.
+        origin = await get_session_turn_origin(runtime, auth)
+        if origin is None:
+            raise ToolError("Opening web pages needs a conversation.")
+    else:
+        origin = await require_turn_origin(runtime, auth, origin_context_id)
     if not origin.attended and not auth.host_builtins:
         raise ToolError("Opening web pages is off when nobody is in the conversation.")
     features = await resolve_features(
