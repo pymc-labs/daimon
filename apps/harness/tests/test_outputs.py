@@ -177,6 +177,17 @@ async def test_outputs_when_many_files_then_truncated(
     assert not result.truncated, result
 
 
+async def test_outputs_when_many_folders_then_all_listed(harness: Harness) -> None:
+    """More folders than the reader may hold open at once still give every file."""
+    client, _, home = harness
+    outputs = await outputs_dir(client, home)
+    for index in range(80):
+        (outputs / f"{index}" / "deep").mkdir(parents=True)
+        (outputs / f"{index}" / "deep" / "a.txt").write_text("x")
+    result = await listed(client)
+    assert (len(result.outputs), result.truncated) == (80, False)
+
+
 async def test_outputs_through_invocations_then_same_routes(harness: Harness) -> None:
     """The Foundry invocations envelope reaches list, read and delete."""
     client, _, home = harness

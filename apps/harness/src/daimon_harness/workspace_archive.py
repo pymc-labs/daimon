@@ -46,7 +46,7 @@ def _packed(source: Path) -> bytes:
 def _unsent(source: Path, target: Path) -> list[str]:
     """Copy the archive without the output files already sent, and name those."""
     dropped: list[str] = []
-    with tarfile.open(source) as archive, tarfile.open(target, "w") as kept:
+    with tarfile.open(source, "r:") as archive, tarfile.open(target, "w") as kept:
         sent: Sent = {}
         with suppress(KeyError):
             if record := archive.extractfile(f"{RECORD_DIRECTORY}/{RECORD}"):

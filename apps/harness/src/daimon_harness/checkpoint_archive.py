@@ -89,6 +89,10 @@ class LimitedReader:
         return data
 
 
+def _root_order(entry: os.DirEntry[str]) -> tuple[bool, bool]:
+    return entry.name == "outputs", entry.name != ".daimon"
+
+
 def _export_work(root: Path, output: BinaryIO, staged: BinaryIO) -> dict[str, object]:
     size = count = files = skipped_count = 0
     skipped: list[dict[str, str]] = []
@@ -109,7 +113,8 @@ def _export_work(root: Path, output: BinaryIO, staged: BinaryIO) -> dict[str, ob
             skip(prefix, "depth_cap")
             return
         with os.scandir(directory) as entries:
-            for entry in entries:
+            # The caps cut what comes last: files the person may already have, never their record.
+            for entry in entries if prefix else sorted(entries, key=_root_order):
                 count += 1
                 if count > MAX_ENTRIES:
                     skip(prefix, "entry_cap")

@@ -82,7 +82,7 @@ def read_sent(work: int) -> Sent:
         finally:
             os.close(folder)
         with os.fdopen(descriptor, "rb") as file:
-            return parse_sent(file.read(RECORD_MAX_BYTES))
+            return parse_sent(file.read(RECORD_MAX_BYTES) or b"")  # None from an open FIFO
     except OSError:
         return {}
 
@@ -114,11 +114,12 @@ def record_sent(work: int, sent: Sent, path: str, info: os.stat_result) -> None:
 def walk(root: int, limit: int, sent: Sent) -> tuple[list[dict[str, object]], bool]:
     device = os.fstat(root).st_dev
     found: list[dict[str, object]] = []
-    pending: list[tuple[int, str]] = [(os.dup(root), "")]
+    pending = [""]
     seen = 0
-    try:
-        while pending:
-            descriptor, prefix = pending.pop()
+    while pending:
+        prefix = pending.pop()
+        with suppress(Refused):  # a folder that went away or is a link
+            descriptor, _ = open_parent(root, f"{prefix}name")
             try:
                 for name in sorted(os.listdir(descriptor)):
                     seen += 1
@@ -130,10 +131,7 @@ def walk(root: int, limit: int, sent: Sent) -> tuple[list[dict[str, object]], bo
                         info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                         path = f"{prefix}{name}"
                         if stat.S_ISDIR(info.st_mode) and info.st_dev == device:
-                            with suppress(OSError):
-                                pending.append(
-                                    (os.open(name, DIRECTORY, dir_fd=descriptor), f"{path}/")
-                                )
+                            pending.append(f"{path}/")
                         elif deliverable(info, device) and not was_sent(sent, path, info):
                             if len(found) >= limit:
                                 return found, True
@@ -147,10 +145,7 @@ def walk(root: int, limit: int, sent: Sent) -> tuple[list[dict[str, object]], bo
                             )
             finally:
                 os.close(descriptor)
-        return found, False
-    finally:
-        for descriptor, _ in pending:
-            os.close(descriptor)
+    return found, False
 
 
 def open_parent(root: int, path: str) -> tuple[int, str]:

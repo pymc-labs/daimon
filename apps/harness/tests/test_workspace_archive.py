@@ -6,12 +6,13 @@ import asyncio
 import base64
 import hashlib
 import os
+import tarfile
 import threading
 from pathlib import Path
 
 import httpx
 import pytest
-from daimon_harness import service
+from daimon_harness import checkpoint_archive, service
 from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, WorkspaceArchive
 
 from .conftest import FakeModelAdapter, serve_harness, turn
@@ -146,6 +147,27 @@ async def test_over_the_carry_limit_sent_files_stay_behind(
         moved = work(home, "session-2")
         assert (moved / "notes" / "plan.txt").read_text() == "step two"
         assert [file.name for file in (moved / "outputs").iterdir()] == ["new.csv"]
+
+
+def test_past_the_archive_caps_sent_files_go_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record of sent files is stored first and the outputs last, in any folder order."""
+    root = tmp_path / "work"
+    for index in range(10):
+        (root / f"{index}").mkdir(parents=True)
+        (root / f"{index}" / "plan.txt").write_bytes(b"x" * 10)
+    (root / "outputs").mkdir()
+    (root / "outputs" / "sent.bin").write_bytes(b"x" * 60)
+    (root / ".daimon").mkdir()
+    (root / ".daimon" / "sent-outputs.json").write_text("{}")
+    monkeypatch.setattr(checkpoint_archive, "MAX_BYTES", 110)
+    with (tmp_path / "work.tar").open("w+b") as output:
+        report = checkpoint_archive.export_work(root, output)
+    with tarfile.open(tmp_path / "work.tar") as saved:
+        files = [member.name for member in saved if member.isfile()]
+    assert files[0] == ".daimon/sent-outputs.json" and len(files) == 11, files
+    assert report["skipped"] == [{"path": "outputs/sent.bin", "reason": "size_cap"}]
 
 
 async def test_a_changed_archive_is_refused(tmp_path: Path) -> None:
