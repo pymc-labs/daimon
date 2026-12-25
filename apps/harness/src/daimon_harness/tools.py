@@ -370,7 +370,12 @@ def mcp_tool(
             # an approval against exactly this call.
             ref = CallRef(call_id=call_id, thread_id=current_thread.get())
             result = await server.call_tool(name, dict(args), meta={CALL_META: ref.model_dump()})
-            content = without_images(JSON.validate_python(result.model_dump(mode="json")), images)
+            # Its content blocks repeat `structuredContent`; the model reads the result once.
+            kept = {"content" if result.content else "structuredContent"}
+            if result.isError:
+                kept.add("isError")
+            shown = result.model_dump(mode="json", include=kept, exclude_none=True)
+            content = without_images(JSON.validate_python(shown), images)
             if result.isError:
                 # The server's error text tells the model how to recover.
                 raise ToolErrorResult(content)

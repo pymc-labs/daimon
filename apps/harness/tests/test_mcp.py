@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -13,6 +16,7 @@ from agents.exceptions import UserError
 from daimon_harness import tools
 from daimon_harness.runtime import TurnContext, discard_event
 from mcp.server.fastmcp import FastMCP
+from mcp.types import CallToolResult, ImageContent
 from mux.drivers.selfhosted.wire import MCPServer, TurnRequest
 
 from .conftest import turn
@@ -23,13 +27,40 @@ async def test_mcp_tool_executes_after_confirmation(tmp_path, monkeypatch):
     await mcp_turn_probe(tmp_path, monkeypatch)
 
 
-async def test_a_tool_slower_than_the_sdks_five_seconds_returns_its_result(
-    tmp_path, monkeypatch
-) -> None:
+@asynccontextmanager
+async def mounted(
+    mcp: FastMCP, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[dict[str, tools.HarnessTool]]:
+    """The tools a turn gets from `mcp`, served on loopback as `sample`."""
     from sse_starlette.sse import AppStatus
 
     monkeypatch.setattr(AppStatus, "should_exit", False)
     monkeypatch.setattr(AppStatus, "enable_automatic_graceful_drain", False)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), log_level="error"))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    request = TurnRequest.model_validate({**turn(), "tool_policy": {"sample/*": "auto"}})
+    request.limits.max_tool_calls = 10
+    request.mcp_servers = [
+        MCPServer(name="sample", url=f"http://127.0.0.1:{listener.getsockname()[1]}/mcp")
+    ]
+    try:
+        async with asyncio.timeout(20):
+            while not server.started:
+                await asyncio.sleep(0.01)
+            async with AsyncExitStack() as stack:
+                context = TurnContext(request, home, discard_event)
+                yield {tool.name: tool for tool in await tools.harness_tools(context, stack)}
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, 10)
+        listener.close()
+
+
+async def test_a_tool_slower_than_the_sdks_five_seconds_returns_its_result(
+    tmp_path, monkeypatch
+) -> None:
     mcp = FastMCP("slow", stateless_http=True)
 
     @mcp.tool()
@@ -37,27 +68,45 @@ async def test_a_tool_slower_than_the_sdks_five_seconds_returns_its_result(
         await asyncio.sleep(5.5)
         return "slow-result"
 
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(mcp.streamable_http_app(), log_level="error"))
-    serving = asyncio.create_task(server.serve(sockets=[listener]))
-    request = TurnRequest.model_validate({**turn(), "tool_policy": {"slow/slow": "auto"}})
-    request.mcp_servers = [
-        MCPServer(name="slow", url=f"http://127.0.0.1:{listener.getsockname()[1]}/mcp")
-    ]
-    try:
-        async with asyncio.timeout(20):
-            while not server.started:
-                await asyncio.sleep(0.01)
-            async with AsyncExitStack() as stack:
-                context = TurnContext(request, tmp_path, discard_event)
-                found = {tool.name: tool for tool in await tools.harness_tools(context, stack)}
-                output = await found["slow__slow"].invoke("call-1", {})
-    finally:
-        server.should_exit = True
-        await asyncio.wait_for(serving, 10)
-        listener.close()
+    async with mounted(mcp, tmp_path, monkeypatch) as found:
+        output = await found["sample__slow"].invoke("call-1", {})
     assert "slow-result" in output.text
+
+
+async def test_a_result_reaches_the_model_once_with_its_images_and_errors(
+    tmp_path, monkeypatch
+) -> None:
+    mcp = FastMCP("results", stateless_http=True)
+
+    @mcp.tool()
+    def page() -> str:
+        return "long-page"
+
+    @mcp.tool()
+    def bare() -> CallToolResult:
+        return CallToolResult(content=[], structuredContent={"rows": 3})
+
+    @mcp.tool()
+    def picture() -> CallToolResult:
+        image = ImageContent(type="image", data="aGk=", mimeType="image/png")
+        return CallToolResult(content=[image], structuredContent={"image": "aGk="})
+
+    @mcp.tool()
+    def broken() -> str:
+        raise ValueError("use a date")
+
+    async with mounted(mcp, tmp_path, monkeypatch) as found:
+        seen = {
+            name: await found[f"sample__{name}"].invoke(name, {})
+            for name in ("page", "bare", "picture", "broken")
+        }
+    assert json.loads(seen["page"].text) == {"content": [{"type": "text", "text": "long-page"}]}
+    assert json.loads(seen["bare"].text) == {"structuredContent": {"rows": 3}}
+    assert seen["picture"].images == (("image/png", "aGk="),)
+    assert json.loads(seen["picture"].text) == {
+        "content": [{"type": "text", "text": "[image image/png 2]"}]
+    }
+    assert seen["broken"].is_error and "use a date" in seen["broken"].text
 
 
 async def test_a_connector_that_is_down_costs_its_tools_and_daimons_own_the_turn(
