@@ -23,4 +23,22 @@ describe("AssistantMessage", () => {
     view(reply({}))
     expect(screen.getByText(/0\.25/).textContent).not.toMatch(/estimate/)
   })
+
+  const notice = "This reply can send at most 10 files. Ask me to put any others you need in `outputs/`."
+  const files: Msg["files"] = [{ id: "f1", name: "a.csv", size: 4, kind: "csv" }]
+
+  it("says under the files what it could not send, and keeps its buttons", () => {
+    view(reply({ id: "m1", files, notices: [notice] }))
+    const line = screen.getByText(/^This reply can send at most 10 files\./)
+    expect(line).toHaveTextContent("This reply can send at most 10 files. Ask me to put any others you need in outputs/.")
+    expect(screen.getByText("a.csv").compareDocumentPosition(line)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(screen.getByLabelText("Copy answer")).toBeInTheDocument()
+    expect(screen.getByLabelText("Good answer")).toBeInTheDocument()
+  })
+
+  it("shows a reply saved without the list as before", () => {
+    view(reply({ id: "m1", files }))
+    expect(screen.getByText("a.csv")).toBeInTheDocument()
+    expect(screen.queryByText(/at most 10 files/)).toBeNull()
+  })
 })

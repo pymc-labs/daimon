@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import re
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,9 +15,13 @@ import httpx
 from anthropic import AsyncAnthropic
 from cryptography.fernet import Fernet
 from daimon.adapters.web.files import file_kind, open_attachment, seal_attachment
+from daimon.adapters.web.lifecycle import WebTurnLifecycle
+from daimon.adapters.web.stream import TurnStream
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.output_delivery import DeliverableFile
-from daimon.core.output_runtime import AnthropicOutputRuntime
+from daimon.core.output_runtime import AnthropicOutputRuntime, OutputRuntime
+from daimon.core.stores.domain import WebMessageRow
+from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.gemini_outputs import gemini_chat
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
@@ -54,7 +59,9 @@ async def _chat(
     factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     script: Any,
+    outputs: OutputRuntime | None = None,
 ) -> tuple[Any, list[str]]:
+    """Run `script` on a chat whose turns leave `outputs`; without them, one small file."""
     ws = await funded_workspace(factory)
     turns = build_turns(factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     turns.deps = dataclasses.replace(
@@ -67,7 +74,7 @@ async def _chat(
         asked.append(kw["user_message"])
         state = _tool_state()
         await kw["lifecycle"].on_render(state)
-        return SimpleNamespace(state=state, ma_session_id="sesn_web", outputs=_OUTPUTS)
+        return SimpleNamespace(state=state, ma_session_id="sesn_web", outputs=outputs or _OUTPUTS)
 
     async def sweep(*_args: object, post: Any, **_kw: Any) -> int:
         await post(
@@ -84,7 +91,7 @@ async def _chat(
     with (
         one_session(),
         patch("daimon.adapters.web.turns.run_prepared_turn", turn),
-        patch("daimon.adapters.web.turns.sweep_outputs", sweep),
+        nullcontext() if outputs else patch("daimon.adapters.web.turns.sweep_outputs", sweep),
     ):
         async with web_client(web_settings(), sessionmaker=factory, turns=turns) as client:
             client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
@@ -165,18 +172,75 @@ async def test_an_upload_link_downloads_without_a_sign_in(
     assert "sandbox" in policies, f"and sandboxed if opened: {policies}"
 
 
-async def test_files_past_the_limit_stay_while_the_chat_cannot_say_so(
+_TEN = "This reply can send at most 10 files. Ask me to put any others you need in `outputs/`."
+_WORK = {f"f{n:02}.csv": b"x" for n in range(13)}
+
+
+async def test_the_limit_of_ten_is_said_under_the_replys_files_and_stays_on_a_reload(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    chat = await gemini_chat()
+    await chat.turn(_WORK)
+
+    async def script(client: httpx.AsyncClient, sid: str, asked: list[str]) -> Any:
+        ends: list[dict[str, Any]] = []
+        for text in ("make thirteen files", "thanks"):
+            sent = await client.post(
+                f"/api/chat/sessions/{sid}/messages",
+                json={"id": str(uuid.uuid4()), "content": text},
+            )
+            ends.append(sse_frames(sent.text)[-1][1]["message"])
+        return ends, (await client.get(f"/api/chat/sessions/{sid}")).json()["messages"]
+
+    ((first, second), saved), _ = await _chat(
+        web_client, db_session_factory, tmp_path, script, outputs=chat.runtime
+    )
+    assert len(first["files"]) == 10 and first["notices"] == [_TEN]
+    assert "files" not in second and "notices" not in second, "said once; old files do not follow"
+    replies = [m for m in saved if m["role"] == "assistant"]
+    assert [m.get("notices") for m in replies] == [[_TEN], None]
+
+
+async def test_a_file_too_large_for_the_web_is_named_once_under_the_reply(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    chat = await gemini_chat()
+    await chat.turn({"outputs/big.bin": b"x" * (MAX_UPLOAD_BYTES + 1), "outputs/a.csv": b"x"})
+
+    async def script(client: httpx.AsyncClient, sid: str, asked: list[str]) -> Any:
+        for text in ("make it", "thanks"):
+            await client.post(
+                f"/api/chat/sessions/{sid}/messages",
+                json={"id": str(uuid.uuid4()), "content": text},
+            )
+        return (await client.get(f"/api/chat/sessions/{sid}")).json()["messages"]
+
+    saved, _ = await _chat(web_client, db_session_factory, tmp_path, script, outputs=chat.runtime)
+    first, second = (m for m in saved if m["role"] == "assistant")
+    [notice] = first["notices"]
+    assert "over the 22.9 MB upload limit here" in notice and "notices" not in second
+
+
+async def test_files_past_the_limit_stay_when_their_notice_is_not_saved(
     db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
     ws = await funded_workspace(db_session_factory)
     turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
     chat = await gemini_chat()
-    await chat.turn({f"f{n:02}.csv": b"x" for n in range(13)})
-    replies = [
-        await turns._outputs(chat.runtime, ws.tenant_id, ws.person.id)  # pyright: ignore[reportPrivateUsage]
-        for _ in range(2)
-    ]
-    assert [len(files) for files in replies] == [10, 3]
+    await chat.turn(_WORK)
+
+    async def save(*_: object) -> WebMessageRow:
+        raise OSError("the database is away")
+
+    lifecycle = WebTurnLifecycle(TurnStream(uuid.uuid4()), save)
+    files = await turns._outputs(chat.runtime, lifecycle, ws.tenant_id, ws.person.id)  # pyright: ignore[reportPrivateUsage]
+    assert len(files) == 10 and lifecycle.notices == ()
+    left = [output.filename for output in await chat.runtime.list_outputs()]
+    assert left == ["f10.csv", "f11.csv", "f12.csv"]
 
 
 async def test_a_turns_files_come_back_on_its_reply_for_its_owner_only(

@@ -27,6 +27,8 @@ export type Msg = {
   created_at: string
   steps?: Step[]
   files?: FileOut[]
+  /** What the reply could not send, each a line of Markdown. */
+  notices?: string[]
   attachments?: { name: string; size: number }[]
   card?: Card
   /** Pages this reply published. */
