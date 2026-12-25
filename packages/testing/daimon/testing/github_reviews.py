@@ -27,6 +27,10 @@ class GitHub:
     down: bool = False
     fail_posts: int = 0
     """How many review posts GitHub answers with 502 although it saved them."""
+    limited_posts: int = 0
+    """How many review posts GitHub refuses with its rate-limit 403."""
+    fail_comments: int = 0
+    """How many new comments GitHub answers with 502 without saving them."""
     head_owner: int | None = None
     """Whose fork holds the commits; None for a branch of the repository."""
     comments: dict[int, str] = field(default_factory=dict[int, str])
@@ -87,6 +91,11 @@ class GitHub:
         if path == "pulls/12/reviews":
             if method == "GET":
                 return httpx.Response(200, json=self.reviews)
+            if self.limited_posts:
+                self.limited_posts -= 1
+                return httpx.Response(
+                    403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "0"}
+                )
             if self.refuse_lines and body["comments"]:
                 return httpx.Response(422, json={"message": "Unprocessable Entity"})
             self.reviews.append(
@@ -102,9 +111,12 @@ class GitHub:
         if path in ("issues/12/comments", "pulls/12/comments") and method == "GET":
             return httpx.Response(200, json=[])
         if path == "issues/12/comments":
+            if self.fail_comments:
+                self.fail_comments -= 1
+                return httpx.Response(502)
             made = len(self.comments) + 100
             self.comments[made] = body["body"]
-            return httpx.Response(201, json={"id": made})
+            return httpx.Response(201, json={"id": made, "html_url": "https://r/c"})
         if found := re.fullmatch(r"issues/comments/(\d+)", path):
             if method == "DELETE":
                 del self.comments[int(found[1])]

@@ -11,12 +11,17 @@ import tarfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import quote
 
 import httpx
 from daimon.core.github_app_auth import build_app_jwt, mint_installation_token
-from daimon.core.github_rate_limit import GitHubRateLimitError
+from daimon.core.github_rate_limit import (
+    GitHubRateLimitError,
+    is_rate_limit_response,
+    rate_limit_retry_after,
+)
 from daimon.core.github_user_access import access_level
 from pydantic import BaseModel
 
@@ -41,8 +46,14 @@ _PAGES: Final = 10
 def passing(error: BaseException) -> bool:
     """Whether GitHub may well answer the same call later."""
     if isinstance(error, httpx.HTTPStatusError):
-        return error.response.status_code >= 500 or error.response.status_code == 429
+        return error.response.status_code >= 500
     return isinstance(error, httpx.TransportError | GitHubRateLimitError)
+
+
+async def _raise(response: httpx.Response) -> None:
+    if await is_rate_limit_response(response):
+        raise GitHubRateLimitError(rate_limit_retry_after(response))
+    response.raise_for_status()
 
 
 class RepoTooLarge(Exception):
@@ -99,7 +110,7 @@ class RepoClient:
         *,
         installation_id: int,
         repo_full_name: str,
-        waits_s: Sequence[float] = (1, 4, 15, 40),
+        waits_s: Sequence[float] = (1, 4, 15, 40, 120, 300),
     ) -> None:
         self._waits = waits_s
         self._http, self._app, self._installation = http, app, installation_id
@@ -142,28 +153,36 @@ class RepoClient:
         accept: str = "application/vnd.github+json",
     ) -> httpx.Response:
         async def once() -> httpx.Response:
-            response = await self._http.request(
-                method,
-                f"{_API}/repos/{self.repo}/{path}",
-                headers=await self._headers(accept),
-                json=json,
-                params=params,
-                follow_redirects=method == "GET",
-                timeout=60,
-            )
-            if response.status_code == 401:
-                self._until = 0.0  # the token was taken back early
-            response.raise_for_status()
+            async def send() -> httpx.Response:
+                return await self._http.request(
+                    method,
+                    f"{_API}/repos/{self.repo}/{path}",
+                    headers=await self._headers(accept),
+                    json=json,
+                    params=params,
+                    follow_redirects=method == "GET",
+                    timeout=60,
+                )
+
+            response = await send()
+            if response.status_code == 401:  # the token was taken back early
+                self._until = 0.0
+                response = await send()
+            await _raise(response)
             return response
 
         # A repeated POST could post twice; `_post_once` repeats those.
         return await (self._again(once) if method in ("GET", "PATCH") else once())
 
     async def _again[T](self, call: Callable[[], Awaitable[T]]) -> T:
-        """Repeat a call that is safe to repeat while GitHub is briefly away."""
+        """Repeat a call that is safe to repeat while GitHub is briefly away, or once it
+        takes calls again."""
         for wait_s in self._waits:
             try:
                 return await call()
+            except GitHubRateLimitError as error:
+                left = (error.retry_after - datetime.now(UTC)).total_seconds()
+                await asyncio.sleep(min(max(left, wait_s), 3600))
             except httpx.HTTPError as error:
                 if not passing(error):
                     raise
@@ -246,20 +265,24 @@ class RepoClient:
 
     async def files_at(self, sha: str) -> list[RepoFile]:
         """Every regular file at a commit."""
-        raw = bytearray()
-        async with self._http.stream(
-            "GET",
-            f"{_API}/repos/{self.repo}/tarball/{quote(sha, safe='')}",
-            headers=await self._headers("application/vnd.github+json"),
-            follow_redirects=True,
-            timeout=120,
-        ) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                raw += chunk
-                if len(raw) > MAX_ARCHIVE_BYTES:
-                    raise RepoTooLarge
-        return await asyncio.to_thread(unpack, bytes(raw))
+
+        async def once() -> bytes:
+            raw = bytearray()
+            async with self._http.stream(
+                "GET",
+                f"{_API}/repos/{self.repo}/tarball/{quote(sha, safe='')}",
+                headers=await self._headers("application/vnd.github+json"),
+                follow_redirects=True,
+                timeout=120,
+            ) as response:
+                await _raise(response)
+                async for chunk in response.aiter_bytes():
+                    raw += chunk
+                    if len(raw) > MAX_ARCHIVE_BYTES:
+                        raise RepoTooLarge
+            return bytes(raw)
+
+        return await asyncio.to_thread(unpack, await self._again(once))
 
     async def react(self, comment_path: str) -> None:
         await self._call("POST", f"{comment_path}/reactions", json={"content": "eyes"})

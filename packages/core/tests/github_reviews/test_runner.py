@@ -15,6 +15,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from daimon.core._models import AccountGitHubLink, GitHubUserLink
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -24,9 +25,11 @@ from daimon.core.config import (
 )
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, Order, Outcome
+from daimon.core.purge import purge_account
 from daimon.core.stores import github_asks as store
+from daimon.core.stores import github_links
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.github_reviews import SHA, GitHub
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -346,6 +349,22 @@ async def test_a_post_github_fumbles_is_neither_lost_nor_doubled(world: World) -
     assert len(world.github.reviews) == 1, "once"
 
 
+async def test_a_rate_limit_only_delays_a_paid_review(world: World) -> None:
+    ask_id = await world.ask()
+    world.github.limited_posts = 1
+    await world.drain(world.runner(Model([review_text()])))
+    assert (await world.row(ask_id)).state == "done", "a 403 for the limit is no refusal"
+    assert len(world.github.reviews) == 1, "it is posted when GitHub takes calls again"
+
+
+async def test_an_answer_arrives_without_its_status_comment(world: World) -> None:
+    ask_id = await world.ask("question")
+    world.github.fail_comments = 1
+    await world.drain(world.runner(Model([]), Model(["Because."])))
+    assert (await world.row(ask_id)).result_url == "https://r/c", "the record links to it"
+    assert world.github.comments[100].startswith("Because."), "the answer is a new comment"
+
+
 async def test_github_failing_before_the_model_starts_costs_nothing(world: World) -> None:
     ask_id = await world.ask()
     runner = world.runner(Model([review_text()]))
@@ -546,11 +565,43 @@ async def test_spend_by_model_names_what_a_lost_run_cost(world: World) -> None:
     ], "the two add up to the 5 dollars the month was charged"
 
 
-async def test_a_deleted_person_leaves_only_the_costs(world: World) -> None:
+async def test_erasing_a_person_leaves_only_the_costs_and_disconnecting_changes_nothing(
+    world: World,
+) -> None:
     ask_id = await world.ask()
     await world.drain(world.runner(Model([review_text()])))
+
+    async def linked() -> uuid.UUID:
+        async with world.sm.begin() as db:
+            tenant = await make_tenant(db)
+            account = await make_account(db, tenant=tenant)
+            db.add(
+                GitHubUserLink(
+                    github_user_id=5,
+                    login="ana",
+                    encrypted_access_token=b"a",
+                    encrypted_refresh_token=b"r",
+                    access_expires_at=world.now + timedelta(hours=8),
+                    refresh_expires_at=world.now + timedelta(days=180),
+                )
+            )
+            await db.flush()
+            db.add(
+                AccountGitHubLink(
+                    account_id=account.id,
+                    github_user_id=5,
+                    platform="discord",
+                    platform_user_id="730000000000000003",
+                    verified_via="discord_oauth",
+                )
+            )
+            return account.id
+
+    first = await linked()
     async with world.sm.begin() as db:
-        await store.forget_person(db, github_user_id=5)
+        assert await github_links.unlink_account(db, account_id=first) == 5, "it was connected"
+    assert (await world.row(ask_id)).asker_login == "ana", "the spend still names who asked"
+    await purge_account(doors=(), confirmation=None, sm=world.sm, account_id=await linked())
     row = await world.row(ask_id)
     assert (row.asker_id, row.asker_login) == (0, "(deleted person)"), "the name is gone"
     assert (row.question, row.cost_usd) == ("", Decimal("1.20")), "the cost stays"

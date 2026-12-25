@@ -102,7 +102,7 @@ class ReviewRunner:
     heartbeat_s: float = 5.0
     grace_s: float = 30.0
     """How long `close` waits for the model runs to end and say what they cost."""
-    waits_s: Sequence[float] = (1, 4, 15, 40)
+    waits_s: Sequence[float] = (1, 4, 15, 40, 120, 300)
     owner: uuid.UUID = field(default_factory=uuid.uuid4)
     tasks: dict[uuid.UUID, asyncio.Task[None]] = field(
         default_factory=dict[uuid.UUID, asyncio.Task[None]]
@@ -139,7 +139,8 @@ class ReviewRunner:
             waiting = await store.queued(db, limit=50)
         for ask in lost:
             log.warning("github_reviews.lost", ask_id=str(ask.id), repo=ask.repo_full_name)
-            self.tasks[ask.id] = asyncio.create_task(
+            # Under a key of its own: this process may still have a task for the ask.
+            self.tasks[uuid.uuid4()] = asyncio.create_task(
                 self._quietly(ask, self._say(ask, _failed(ask)))
             )
         full = len(self._running) >= self.settings.github_reviews.max_running
