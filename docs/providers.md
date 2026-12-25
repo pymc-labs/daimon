@@ -285,8 +285,8 @@ missing resources.
 
 An optional `spend_limit_usd_cents` caps each reply, not the whole session. OpenAI
 refuses a native session spend limit, so the host enforces it: it prices the reply's
-usage while it runs (container time not counted) and stops it past the
-limit. The reply says so, and the agent is told next time. A reply sums its requests, so it counts at the base
+usage while it runs (container time not counted), stops it past the limit and tells
+the person, then the agent. A reply sums its requests, so it counts at the base
 rates past 272k input tokens; only one request known to pass that takes the model's
 long-context rates. The host refuses `OPENAI_CUSTOM_HEADERS` for configured OpenAI
 runtimes so ambient headers cannot replace the channel's key or project.

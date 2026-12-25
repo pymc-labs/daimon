@@ -407,7 +407,7 @@ async def test_an_edit_after_admission_or_an_unmet_rule_refuses_before_target_ru
     assert not constructions and not targets
     assert all(r.method == "GET" for r in reads)
     if change == "publishing":
-        assert refused.value.cause == "preparation_failed", "the provider can't ask first"
+        assert refused.value.cause == "publishing_hold_unavailable", "the provider can't ask first"
     else:
         assert isinstance(refused.value.__cause__, AgentBackendRefused)
         assert refused.value.__cause__.reason == "revision_busy", "the next message reads the edit"

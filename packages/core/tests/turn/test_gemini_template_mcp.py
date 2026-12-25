@@ -1348,6 +1348,33 @@ async def test_a_workflow_step_binds_on_its_own_pin(template: Any):
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_held_gemini_answer_keeps_caller_bound_tools(template):
+    from daimon.core.turn.runtime_manifest import capture_preparation_source, preview_source_drops
+    from daimon.core.turn_hold import TurnHold
+
+    request, *_ = template
+    assert request.admission.origin_channel_id is not None
+    settings = (request.deps.settings or bare_settings()).model_copy(
+        update={"features": {"host_call_gate": "on"}}
+    )
+    held = replace(
+        request,
+        admission=replace(
+            request.admission,
+            asks_before_publishing=True,
+            hold=TurnHold(request.platform, request.admission.origin_channel_id, client=False),
+        ),
+        deps=replace(request.deps, settings=settings),
+    )
+    source = await capture_preparation_source(held, fresh=True)
+    (represented,) = [item for item in source.representations if item.target.mcp_servers]
+    assert represented.carded_publish_tools
+    target = preview_source_drops(source, represented.target.model)
+    assert "tools" not in target.declared_drops
+    assert {server.name for server in target.mcp_servers} == {"daimon-mcp"}
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_the_host_call_gate_offers_gated_tools_behind_a_card(template, monkeypatch):
     """With the gate on for the platform each gated call is carded, so it is no loss."""
     from daimon.core.features import snapshot

@@ -96,6 +96,18 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
+
+def held_tool_refusal(tool_name: str) -> str | None:
+    """Why a held turn may not call `tool_name`, or None when it may: the words the MCP server
+    refuses the call with, and a card that could only end there is refused with first."""
+    if tool_name in HELD_TOOL_ALLOWLIST or tool_name in HELD_PROXY_TOOLS:
+        return None
+    return (
+        "This conversation is limited to its own channel, so that tool isn't "
+        "available here. Tell the person it can't be done from this conversation."
+    )
+
+
 #: The workflow step tools a held step keeps (all but `ask_human`).
 HELD_STEP_TOOLS: Final = WORKFLOW_STEP_TOOLS & HELD_TOOL_ALLOWLIST.keys()
 

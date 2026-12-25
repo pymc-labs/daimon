@@ -289,6 +289,10 @@ _CERTIFICATE = _Copy(
     "Daimon can't verify the certificate of a server this agent needs.",
     "Ask whoever runs Daimon to fix that certificate.",
 )
+PUBLISHING_HOLD_LINES = (
+    "This agent can't answer here with this model while publishing needs approval.",
+    "Ask an admin to set up this model's tools and approval cards, or choose another model.",
+)
 # A provider refusal names its real cause and the chat words that fix it.
 _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
     "channel_pin": _Copy(
@@ -317,6 +321,7 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "Daimon couldn't get {agent_mid} ready on {provider}.",
         "Try again; if it keeps happening, give {who} the reference below.",
     ),
+    "publishing_hold_unavailable": _Copy(*PUBLISHING_HOLD_LINES),
     "channel_row_missing": _Copy(
         "This channel is pinned to {provider}, which isn't set up for it yet.",
         'Ask whoever runs Daimon to set it up, or ask {who} to say "clear this channel\'s pin".',

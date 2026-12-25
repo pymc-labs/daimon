@@ -305,7 +305,7 @@ async def effective_thread_backend(
         return latest.backend
     if agent_id is None:
         return DEFAULT_BACKEND
-    from daimon.core.stores.access_policy import load_access_policy
+    from daimon.core.stores.access_policy import allowed_providers
     from daimon.core.thread_models import thread_backend
 
     picked = await thread_backend(
@@ -317,7 +317,6 @@ async def effective_thread_backend(
         daimon_record=daimon_record,
     )
     if kept is not None:
-        policy = await load_access_policy(session, tenant_id=tenant_id)
         follow = await thread_follow(
             session,
             tenant_id=tenant_id,
@@ -326,7 +325,7 @@ async def effective_thread_backend(
             bound_provider=kept.provider,
             bound_model=kept.model,
             shared=False,
-            enabled_backends=tuple(policy.enabled_backends),
+            enabled_backends=await allowed_providers(session, tenant_id=tenant_id),
             thread=picked,
             retained_local=kept.local,
         )

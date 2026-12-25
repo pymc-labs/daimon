@@ -49,6 +49,8 @@ def _shared(err: AdmissionDenied) -> WebRefusalCard:
 def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> WebRefusalCard:
     """The card for a provider refusal: its real cause, and the way back to Claude for an admin."""
     named = provider_name(err.provider)
+    if err.cause == "publishing_hold_unavailable":
+        return _shared(err)
     who = agent or "This agent"
     ask = "Ask an admin."
     way_back: Literal["switch_back_to_claude"] | None = "switch_back_to_claude" if admin else None

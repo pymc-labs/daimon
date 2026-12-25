@@ -139,7 +139,10 @@ class _SavedFiles:
             max_download_bytes=None,
         )
         return SimpleNamespace(
-            data=[] if self.deleted else [saved], has_more=False, skipped_entries=()
+            data=[] if self.deleted else [saved],
+            has_more=False,
+            skipped_entries=(),
+            truncated=False,
         )
 
     async def download(self, scope: Any, ref: Any) -> AsyncIterator[bytes]:

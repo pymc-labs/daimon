@@ -66,6 +66,7 @@ def host_tool_policy(
     asked = set(CONFIRMED_DAIMON_TOOLS) | set(rule_tools)
     if asks_before_publishing:
         asked.update(PUBLISH_TOOLS)
+        asked.add("artifact_publish")
     # A proxy is gated only when host policy needs to inspect the underlying tool.
     # With default settings, neutral proxy calls retain automatic execution.
     if safety.enabled or rule_tools or asks_before_publishing:
