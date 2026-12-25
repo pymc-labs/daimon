@@ -1654,14 +1654,21 @@ async def run_prepared_turn(
         # this guarded run, whose finally owns credential revocation.
         start_renewal = getattr(prepared, "_start_credential_renewal", None)
         if start_renewal is not None:
+            admitted = prepared.admission.request
+            # An agent chat message is a person's, though nobody can answer a card during its
+            # turn: like any other request, it renews only while they are a member.
+            agent_chat = admitted is not None and admitted.origin == "agent_chat"
             start_renewal(
-                (
-                    origin not in _CHAT_RENDERED_ORIGINS
-                    and not (origin == "helper" and attended is True)
+                not agent_chat
+                and (
+                    (
+                        origin not in _CHAT_RENDERED_ORIGINS
+                        and not (origin == "helper" and attended is True)
+                    )
+                    or attended is False
+                    or watch_row is not None
+                    or job_row is not None
                 )
-                or attended is False
-                or watch_row is not None
-                or job_row is not None
             )
         # Videos ride as native blocks only where the profile and the admitted model watch
         # them; elsewhere the link already in the message is all the agent gets

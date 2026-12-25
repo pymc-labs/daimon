@@ -483,33 +483,13 @@ async def test_a_prepared_turn_cancelled_before_running_never_renews(template, m
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_running_renewal_waits_for_a_join_replayed_after_reload(template, monkeypatch):
-    from daimon.core._models import Account, PlatformPrincipal, Tenant
     from daimon.core.stores import workspace_members
     from daimon.core.turn import template_mcp
-    from daimon.testing.factories import make_platform_principal
-    from sqlalchemy import select
 
     request, *_ = template
     monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
     async with request.deps.sessionmaker.begin() as db:
-        tenant = await db.get(Tenant, request.tenant_id)
-        account = await db.get(Account, request.admission.account_id)
-        assert tenant is not None and account is not None
-        principal = await db.scalar(
-            select(PlatformPrincipal).where(
-                PlatformPrincipal.tenant_id == request.tenant_id,
-                PlatformPrincipal.account_id == request.admission.account_id,
-                PlatformPrincipal.platform == tenant.platform,
-            )
-        )
-        if principal is None:
-            principal = await make_platform_principal(
-                db,
-                platform=tenant.platform,
-                external_id=request.external_user_id,
-                tenant=tenant,
-                account=account,
-            )
+        principal = await _requester(db, request)
         await workspace_members.replace_members(
             db,
             tenant_id=request.tenant_id,
@@ -735,6 +715,33 @@ async def _live_turn_token(request, *, after=None):
     return await eventually(renewed)
 
 
+async def _requester(db, request):
+    """The asker's account on the workspace's own platform, made if the turn has none."""
+    from daimon.core._models import Account, PlatformPrincipal, Tenant
+    from daimon.testing.factories import make_platform_principal
+    from sqlalchemy import select
+
+    tenant = await db.get(Tenant, request.tenant_id)
+    account = await db.get(Account, request.admission.account_id)
+    assert tenant is not None and account is not None
+    principal = await db.scalar(
+        select(PlatformPrincipal).where(
+            PlatformPrincipal.tenant_id == request.tenant_id,
+            PlatformPrincipal.account_id == request.admission.account_id,
+            PlatformPrincipal.platform == tenant.platform,
+        )
+    )
+    if principal is None:
+        principal = await make_platform_principal(
+            db,
+            platform=tenant.platform,
+            external_id=request.external_user_id,
+            tenant=tenant,
+            account=account,
+        )
+    return principal
+
+
 async def _tokens(db, request):
     from daimon.core._models import McpToken
     from sqlalchemy import select
@@ -954,6 +961,119 @@ async def test_gemini_provider_routine_renews_without_member_roster(template, mo
         prompt="Use a Daimon tool",
     )
     assert renewed == [True]
+
+
+# Without built-in tools, which no provider runs on an agent chat turn.
+@pytest.mark.parametrize(
+    "switched_request", [{**PARAMS, "tools": PARAMS["tools"][1:]}], indirect=True
+)
+@pytest.mark.parametrize(
+    "admitted, person, renews",
+    [
+        pytest.param("agent_chat", "leaves", False, id="agent-chat-person-who-left"),
+        pytest.param("agent_chat", "stays", True, id="agent-chat-member"),
+        pytest.param("agent_chat", "no chat account", True, id="agent-chat-without-a-person"),
+        pytest.param("timer", "leaves", True, id="unattended-continuation"),
+    ],
+)
+async def test_an_agent_chat_turn_renews_for_its_person_only_while_they_are_a_member(
+    template, monkeypatch, admitted, person, renews
+):
+    """An agent chat turn runs unattended, as nobody can answer a card, yet a person asked."""
+    from daimon.core.agent_chat_turns import ChatCaller, DriveRequest, agent_chat_scope, drive_turn
+    from daimon.core.stores import workspace_members
+    from daimon.core.turn import template_mcp
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn_hold import RequesterOrg
+    from daimon.testing.turn_fakes import RecordingLifecycle
+
+    request, *_ = template
+    await _prepared(request)
+    monkeypatch.setattr(template_mcp, "RENEW_INTERVAL_S", 0.01)
+    # The host call gate, which an unattended turn's MCP tools need, is on by default.
+    request = replace(request, deps=replace(request.deps, settings=bare_settings()))
+    admitted_on = AdmitRequest(
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        channel_id=request.admission.origin_channel_id,
+        thread_id=None,
+        role=None,
+        role_ids=(),
+        verified_membership=None,
+        is_dm=False,
+        dm_source_channel_id=None,
+        category_id=None,
+        category_unresolved=False,
+        requester_org=RequesterOrg.HOST,
+        requester_home_id=None,
+        channel_shared=None,
+        origin=admitted,
+        attended=False,
+        spend_person=None,
+        surface=None,
+        principal_platform=None,
+    )
+
+    async def member_list(*user_ids: str) -> None:
+        async with request.deps.sessionmaker.begin() as db:
+            await workspace_members.replace_members(
+                db,
+                tenant_id=request.tenant_id,
+                members=dict.fromkeys(user_ids, False),
+                workspace_name="Workspace",
+                now=request.now(),
+            )
+
+    members: list[str] = []
+    if person != "no chat account":
+        async with request.deps.sessionmaker.begin() as db:
+            members.append((await _requester(db, request)).external_id)
+    await member_list(*members)
+    seen: list[bool] = []
+    original = httpx.MockTransport.handle_async_request
+
+    async def reload_during_the_turn(self, call):
+        if not seen and call.method == "POST" and "interactions" in call.url.path:
+            seen.append(await _live_turn_token(request))
+            await member_list(*(members if person == "stays" else ()))
+            # Only a renewal that began after the reload reaches past this.
+            reloaded = request.now() + template_mcp.RENEW_TTL
+            if not renews:
+                await asyncio.sleep(0.2)
+                async with request.deps.sessionmaker() as db:
+                    rows = [r.renewed_until for r in await _tokens(db, request) if r.renewed_until]
+                seen.append(all(until <= reloaded for until in rows))
+                await member_list(*members)  # back: the same loop was only refused
+            seen.append(await _live_turn_token(request, after=reloaded))
+        return await original(self, call)
+
+    monkeypatch.setattr(httpx.MockTransport, "handle_async_request", reload_during_the_turn)
+
+    async def ignore(_: object) -> None:
+        return None
+
+    state = await drive_turn(
+        request.deps,
+        DriveRequest(
+            admission=replace(request.admission, request=admitted_on),
+            caller=ChatCaller(
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                external_user_id=request.external_user_id,
+            ),
+            scope=agent_chat_scope(uuid.uuid4()),
+            message="Use a Daimon tool",
+            operation_key="template-mcp:agent-chat",
+            reuse_existing=False,
+            cancel=asyncio.Event(),
+            lifecycle=RecordingLifecycle(),
+            on_session=ignore,
+            on_outputs=ignore,
+        ),
+    )
+    assert state.error is None
+    assert seen == [True] * (2 if renews else 3)
 
 
 GATED = (

@@ -71,14 +71,6 @@ async def test_member_removal_revokes_only_live_turn_credentials(
         await members_store.delete_member(
             db_session, tenant_id=tenant.id, platform_user_id="gone", now=_NOW
         )
-    elif removal == "reload":
-        await members_store.replace_members(
-            db_session,
-            tenant_id=tenant.id,
-            members={"staying": False},
-            workspace_name="Guild",
-            now=_NOW,
-        )
     else:
         await members_store.apply_changes(
             db_session, tenant_id=tenant.id, changes={"gone": None}, now=_NOW

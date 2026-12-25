@@ -201,8 +201,10 @@ class SlackMemberSync:
         user_id = fields.get("id")
         if not isinstance(user_id, str) or fields.get("team_id") not in (None, team_id):
             return
-        tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
         entry = member_entry(fields, team_id=team_id)
+        if entry is None and not fields.get("deleted"):
+            return  # A bot's profile changed: it is never listed, and nothing ended.
+        tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
         self._changes.note(tenant_id, user_id, None if entry is None else entry[1])
         async with self._runtime.sessionmaker.begin() as session:
             if entry is None:
