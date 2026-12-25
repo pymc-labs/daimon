@@ -127,6 +127,8 @@ class Containers:
     seen: list[Seen] = field(default_factory=list[Seen])
     started: list[str] = field(default_factory=list[str])
     broken: bool = False
+    held: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
+    """Each key's paths that do not answer while they are here, and "launch" for its start."""
     adapter: Callable[[Mapping[str, str]], ModelAdapter] = lambda env: FakeModelAdapter()
 
     async def launch(self, key: str, env: Mapping[str, str]) -> Callable[[], Awaitable[None]]:
@@ -136,6 +138,7 @@ class Containers:
             async def nothing() -> None: ...
 
             return nothing
+        await self.wait(key, "launch")
         app = create_app(
             home=self.root / "homes" / key, token=env["HARNESS_TOKEN"], adapter=self.adapter(env)
         )
@@ -152,16 +155,22 @@ class Containers:
                 await asyncio.sleep(0.01)
 
         async def stop() -> None:
+            self.held = {(held, path) for held, path in self.held if held != key}
             server.should_exit = True
             await asyncio.wait_for(task, timeout=10)
 
         return stop
+
+    async def wait(self, key: str, path: str) -> None:
+        while (key, path) in self.held:
+            await asyncio.sleep(0.01)
 
     def recording(self, app: ASGIApp, key: str) -> ASGIApp:
         async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
             if scope["type"] == "http":
                 headers = {k.decode(): v.decode() for k, v in scope["headers"]}
                 self.seen.append(Seen(key, scope["path"], headers))
+                await self.wait(key, scope["path"])
             await app(scope, receive, send)
 
         return wrapped
@@ -1067,19 +1076,84 @@ async def test_the_cap_evicts_the_least_recently_used_idle_container(
             await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
 
 
-async def test_a_read_nobody_waits_for_starts_only_in_a_free_slot(
+def background(n: int) -> str:
+    """The events read nobody waits for."""
+    return f"{events(n)}&{IF_ROOM}=true"
+
+
+async def test_a_read_nobody_waits_for_leaves_the_last_free_slot(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=3) as setup:
+        for n in (1, 2):
+            assert (await setup.client.get(background(n))).json()["events"] == []
+        reply = await setup.client.get(background(3))
+        assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
+        assert set(setup.runtime.containers) == {key(1), key(2)}, "no idle one makes room"
+        assert (await setup.client.get(background(1))).status_code == 200, "a running one answers"
+        assert (await setup.client.get(events(3))).status_code == 200, "a person takes the last"
+        await setup.runtime.crash(key(1))
+        reply = await setup.client.get(background(1))
+        assert reply.json()["detail"] == "pool_full", "starting one again follows the same rule"
+        for n in (1, 4):
+            assert (await setup.client.get(events(n))).status_code == 200, "a person's makes room"
+
+
+@pytest.mark.parametrize("slots", [1, 2, 3])
+@pytest.mark.parametrize("phase", ["launch", "/readiness", "/v0/sessions/session-9/events"])
+async def test_a_persons_start_takes_the_slot_of_a_read_nobody_waits_for(
+    root: Path, monkeypatch: pytest.MonkeyPatch, slots: int, phase: str
+) -> None:
+    """While that read's container starts or answers, the other slots mid-reply."""
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=slots) as setup:
+        busy = range(1, slots)
+
+        async def send(n: int) -> int:
+            path, body = f"/v0/turns?session_id=session-{n}", turn_for(n, "wait")
+            return (await setup.client.post(path, json=body, headers=JSON)).status_code
+
+        held = setup.containers.held = {(key(9), phase)}
+        reread = asyncio.create_task(setup.client.get(background(9)))
+        async with asyncio.timeout(5):
+            while key(9) not in setup.containers.started or (
+                phase != "launch" and phase not in [s.path for s in setup.containers.seen]
+            ):
+                await asyncio.sleep(0.01)
+        reply = await setup.client.get(background(8))
+        assert reply.json()["detail"] == "pool_full", "one at a time"
+        for n in busy:
+            assert await send(n) == 202
+
+        person = asyncio.create_task(send(slots))
+        if phase == "launch":  # a start already sent to Docker ends before its container goes
+            await asyncio.sleep(0.05)
+            assert not person.done()
+            held.clear()
+        async with asyncio.timeout(5):
+            assert await person == 202
+            reply = await reread
+        assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
+        assert set(setup.runtime.containers) == {key(n) for n in (*busy, slots)}
+        assert setup.pool.conversations[key(9)].in_flight == 0
+        for n in (*busy, slots):
+            await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+
+
+async def test_a_container_being_started_takes_one_slot(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
     async with running(root, max_running=2) as setup:
-        background = {n: events(n) + f"&{IF_ROOM}=true" for n in (1, 2, 3)}
-        for n in (1, 2):
-            assert (await setup.client.get(background[n])).status_code == 200
-        reply = await setup.client.get(background[3])
-        assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
-        assert set(setup.runtime.containers) == {key(1), key(2)}, "no idle one makes room"
-        assert (await setup.client.get(background[1])).status_code == 200, "a running one answers"
-        assert (await setup.client.get(events(3))).status_code == 200, "a person's read makes room"
+        setup.containers.held = {(key(1), "/readiness")}
+        first = asyncio.create_task(setup.client.get(events(1)))
+        async with asyncio.timeout(5):
+            while not setup.containers.seen:
+                await asyncio.sleep(0.01)
+            assert (await setup.client.get(events(2))).status_code == 200
+            setup.containers.held.clear()
+            assert (await first).status_code == 200
 
 
 async def test_eviction_passes_over_a_conversation_locked_while_it_probes(

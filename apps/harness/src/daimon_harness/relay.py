@@ -562,7 +562,7 @@ class Reply:
 
 
 async def settle(write: Awaitable[None]) -> None:
-    """Finish a journal write even when cancelled meanwhile, then pass the cancellation on."""
+    """Finish `write` even when cancelled meanwhile, then pass the cancellation on."""
     task = asyncio.ensure_future(write)
     cancelled = False
     while not task.done():
