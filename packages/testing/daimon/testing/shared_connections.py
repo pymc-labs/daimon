@@ -107,7 +107,6 @@ def moved_row(**given: Any) -> connection_moves.MoveRow:  # noqa: ANN401 - MoveR
     return connection_moves.MoveRow.model_validate(fields | given)
 
 
-@dataclass
 @dataclass(frozen=True)
 class PrivateYeses:
     """A workspace where two people, neither an admin, said yes to a connection for their private
@@ -149,6 +148,7 @@ async def seed_private_yeses(sessions: Sessions, agent_id: str) -> PrivateYeses:
     return PrivateYeses(sessions, tenant.id, sender, other)
 
 
+@dataclass
 class FakeServer:
     """Answers the MCP handshake, `tools` and calls to them; keeps each call and its key."""
 
