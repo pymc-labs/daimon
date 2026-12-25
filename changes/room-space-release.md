@@ -5,4 +5,4 @@
   that it can ask. Earlier messages that the room's readers can open may still
   be given to it. Daimon keeps the conversation when it cannot read the room's
   facts. Data from an attached server is checked again before the agent uses it.
-  A routine's result is not posted in a room of another Space.
+  A routine's result is not posted in a room known to have another Space.

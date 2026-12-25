@@ -710,7 +710,7 @@ async def room_space_for_turn(
     """The Space this room's data access belongs to; None when Spaces do not decide it."""
     from daimon.core.access_policy import place_thread_id
     from daimon.core.call_place import CallPlace
-    from daimon.core.room_space import room_space_binding
+    from daimon.core.place_decision import room_space_binding
 
     grant = admission.grant
     if (

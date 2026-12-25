@@ -578,7 +578,6 @@ async def replace_binding(
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
     carry_workspace: CarryWorkspace | None = None,
-    carry: bool = True,
     crossed_space: bool = False,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
@@ -586,8 +585,8 @@ async def replace_binding(
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
     `carry_workspace` puts the old working files in the successor; when it cannot, the
-    old session's output files are carried instead. Without `carry`, nothing of the old
-    session is read: the room changed Space, or the caller asked for a clean conversation.
+    old session's output files are carried instead. With `crossed_space` (the room changed
+    Space), nothing of the old session is read or carried.
     """
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
@@ -606,16 +605,15 @@ async def replace_binding(
             store, expected, reading_scope, operation_key=key, session_ref=old.ref
         )
         with reading.holding(lease):
-            conversation = await read_turns(reading_scope, old) if carry else None
+            conversation = None if crossed_space else await read_turns(reading_scope, old)
             workspace = (
                 await carry_workspace(old, reading_scope, era)
-                if carry and carry_workspace is not None and conversation is not None
+                if carry_workspace is not None and conversation is not None
                 else None
             )
             mounts, files = (
                 await carry_files(reading_scope, old, target_artifacts, key, files_dir=files_dir)
-                if carry
-                and target_artifacts is not None
+                if target_artifacts is not None
                 and conversation is not None
                 and not (workspace is not None and workspace.in_place)
                 else ((), ())
@@ -639,15 +637,15 @@ async def replace_binding(
             raise _busy(renewed_at, "binding_changed") from error
         terminated = await _terminate(old.scope or scope, old, key + ":terminate")
     carried = (
-        carry_framing(
+        None
+        if crossed_space
+        else carry_framing(
             conversation=conversation,
             files=files,
             model_id=model_id,
             agent_name=agent_name,
             workspace=workspace,
         )
-        if carry
-        else None
     )
     log.info(
         "binding.replaced",
@@ -673,7 +671,6 @@ async def replace_binding(
             if carried.framing.system is not None
             else (),
             predecessor_session_id=old.session_id,
-            crossed_space=crossed_space,
             files=held_files(target_artifacts),
             has_previous_session=carried.framing.has_previous_session,
         )
@@ -682,7 +679,7 @@ async def replace_binding(
             state="replaced",
             applied=reasons,
             # Named only so its unsent framing is dropped with it (`crossed_space`).
-            predecessor_session_id=old.session_id if crossed_space else None,
-            crossed_space=crossed_space,
+            predecessor_session_id=old.session_id,
+            crossed_space=True,
         ),
     )

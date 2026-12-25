@@ -736,7 +736,6 @@ async def _prepare_with_runtime(
             return published
 
         successors: list[Session] = []
-        crossed_space = space_label.changed
 
         replaced = await replace_binding(
             store=store,
@@ -755,8 +754,7 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
-            carry=request.reuse_existing and not crossed_space,
-            crossed_space=crossed_space,
+            crossed_space=space_label.changed,
             create=successor,
             now=request.now(),
             model_id=revision.model or "",

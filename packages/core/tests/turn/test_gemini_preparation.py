@@ -33,7 +33,6 @@ from daimon.core.turn.gemini import (
     GeminiUsageRuntime,
 )
 from daimon.core.turn.prepare import (
-    ContinuityOutcome,
     PreparedTurn,
     ProviderPreparationRequest,
     admitted_session_scope,
@@ -278,7 +277,65 @@ async def test_fresh_preparation_creates_empty_slot_then_replaces_binding(host: 
     assert replaced is not None and not second.reused
     assert (replaced.id, replaced.generation) == (retained.id, retained.generation + 1)
     assert second.session_ref != first.session_ref
-    assert second.continuity == ContinuityOutcome(state="replaced"), "nothing is carried over"
+    assert second.continuity.state in {"replaced", "replaced_after_loss"}
+    assert "summar" not in second.continuity.user_prefix
+
+
+@pytest.mark.parametrize("moved", [False, True])
+async def test_the_next_slack_dm_message_keeps_the_conversation_unless_the_space_changed(
+    host: Host, moved: bool
+) -> None:
+    """A Slack DM asks for a new session on every message. A new Gemini session takes the
+    words, and says that the earlier files stayed behind."""
+
+    async def next_message(space: str) -> PreparedTurn:
+        now = datetime.now(UTC)
+        return await gemini_prepare.prepare_gemini_turn(
+            ProviderPreparationRequest(
+                host.deps,
+                host.admission,
+                admitted_session_scope(host.admission, tenant_id=TENANT, session_id="preparation"),
+                TENANT,
+                "slack",
+                "user",
+                "thread",
+                ACCOUNT,
+                False,
+                DEFAULT_MA_CAPABILITIES,
+                None,
+                now + timedelta(seconds=30),
+                lambda: datetime.now(UTC),
+                space_binding=space,
+            )
+        )
+
+    async def reseed() -> str:
+        return "draw a chart"
+
+    host.transport.responses.append(interaction("one", text="saved it as chart.png"))
+    first = await next_message("north")
+    outcome = await run_prepared_turn_impl(
+        host.deps,
+        first,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="user",
+        user_message="draw a chart",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        operation_key="offline-host:dm",
+    )
+    assert outcome.state.error is None
+    second = await next_message("south" if moved else "north")
+    assert second.session_ref != first.session_ref
+    assert second.continuity.crossed_space is moved
+    if moved:
+        assert second.continuity.user_prefix == "" and second.continuity.system_blocks == ()
+    else:
+        assert "saved it as chart.png" in second.continuity.user_prefix
 
 
 @pytest.mark.parametrize("failure", ["runtime", "deployment", "tenant", "revision"])

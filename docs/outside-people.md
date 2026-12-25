@@ -91,7 +91,8 @@ Data that Daimon fetches from an attached server is checked twice: before the re
 and before the result reaches the agent. Daimon's own reads of Discord messages are
 checked once, before the read.
 
-A routine's result is posted only in a room of the Space it was made in. A result with
+A routine's result is not posted in a room that Daimon knows has another Space, or none.
+While the room's facts are unavailable, the result is posted. A result with
 no Space recorded is posted only while the room has no known Space facts. A withheld
 result shows as skipped, with the reason, in `/routines`. The same rule covers work that
 one agent hands to another. Workflow posts, and messages an

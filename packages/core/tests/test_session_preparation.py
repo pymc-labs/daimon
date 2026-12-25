@@ -6336,12 +6336,12 @@ async def test_open_room_session_adopts_space_then_stays_during_stale_facts_and_
         await deps.anthropic.close()
 
 
-@pytest.mark.parametrize("clean", [True, False])
-async def test_a_clean_claude_conversation_carries_nothing_from_another_provider(
-    committing_sessionmaker, monkeypatch, clean
+@pytest.mark.parametrize("reuse_existing", [True, False])
+async def test_claude_carries_from_another_provider_only_into_a_continued_thread(
+    committing_sessionmaker, monkeypatch, reuse_existing
 ) -> None:
-    """The thread left OpenAI. The next Claude session takes its conversation over, unless
-    the caller asked for a clean one."""
+    """The thread left OpenAI. The next Claude session takes its conversation over when
+    the turn may continue the thread's session."""
     from daimon.core.stores.mux_state import PostgresStateStore
     from daimon.core.turn.carry_over import carry_over_channel
     from daimon.core.turn.prepare import bind_session
@@ -6381,14 +6381,14 @@ async def test_a_clean_claude_conversation_carries_nothing_from_another_provider
             external_user_id=_RECEIVER_USER,
             thread_id=_RECEIVER_THREAD,
             session_account_id=account_id,
-            reuse_existing=not clean,
+            reuse_existing=reuse_existing,
             now=lambda: _NOW,
         )
     finally:
         await deps.anthropic.close()
     assert not prepared.reused
-    assert (prepared.continuity == ContinuityOutcome()) is clean, prepared.continuity
-    assert ("was lost" in prepared.continuity.user_prefix) is not clean
+    assert (prepared.continuity == ContinuityOutcome()) is not reuse_existing, prepared.continuity
+    assert ("was lost" in prepared.continuity.user_prefix) is reuse_existing
 
 
 async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
@@ -7027,6 +7027,7 @@ async def test_failed_room_receiver_installation(committing_sessionmaker, monkey
             assert refused.snapshot is not None
             assert refused.snapshot.space_binding != first.snapshot.space_binding
             assert refused.continuity.state == "replaced"
+            assert refused.snapshot.receiver_offered == first.snapshot.receiver_offered
             async with committing_sessionmaker.begin() as db:
                 await set_access_policy(db, tenant_id=tenant_id, policy=policy)
 

@@ -1,4 +1,4 @@
-"""The fitting Space that bounds work gathered for a Discord room."""
+"""The Space that bounds a routine's work for the Discord room it posts into."""
 
 from __future__ import annotations
 
@@ -7,22 +7,9 @@ from datetime import datetime
 
 from daimon.core.call_place import CallPlace
 from daimon.core.fire.subject import RoutineFacts
-from daimon.core.place_decision import Operation, Placed, Unplaced, decide_operation
+from daimon.core.place_decision import room_space_binding
 from daimon.core.rule_views import routine_destination_channel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-
-
-async def room_space_binding(
-    sessions: async_sessionmaker[AsyncSession],
-    caller: CallPlace,
-    *,
-    clock: Callable[[], datetime],
-) -> str | None:
-    """The room's Space, or None when facts are unknown or Spaces is off."""
-    decision = await decide_operation(
-        sessions, caller, Operation("", "", "", listing=True), clock=clock
-    )
-    return decision.room_space if isinstance(decision, Placed | Unplaced) else None
 
 
 async def routine_space_binding(

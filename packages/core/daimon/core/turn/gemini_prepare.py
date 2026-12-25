@@ -358,15 +358,13 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     async def replaced(
         old: OldSession, reasons: tuple[ChangeReason, ...]
     ) -> tuple[ProviderBinding, ContinuityOutcome]:
-        crossed_space = space_label.changed
         replacement = await replace_binding(
             store=store,
             slot=slot,
             scope=scope,
             old=old,
             reasons=reasons,
-            carry=request.reuse_existing and not crossed_space,
-            crossed_space=crossed_space,
+            crossed_space=space_label.changed,
             create=lambda era, _mounts, _lease: created(era),
             now=datetime.now(UTC),
             clock=lambda: datetime.now(UTC),

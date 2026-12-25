@@ -305,7 +305,7 @@ async def _hand_off_task_impl(
         if source_found and summary_space is None and platform == "discord":
             from daimon.core.access_policy import place_thread_id
             from daimon.core.call_place import CallPlace
-            from daimon.core.room_space import room_space_binding
+            from daimon.core.place_decision import room_space_binding
 
             summary_space = await room_space_binding(
                 runtime.session_factory,

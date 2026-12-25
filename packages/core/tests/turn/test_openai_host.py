@@ -20,7 +20,7 @@ from daimon.core.turn.openai_host import OpenAIHostRuntime, prepare_openai, runt
 from daimon.core.turn.openai_late_usage import LateUsage
 from daimon.core.turn.openai_state import OpenAIRecoveryJournal, OpenAIUsageRevisions
 from daimon.core.turn.persistence import TurnPersistence, UncertainSend
-from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
+from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -122,6 +122,8 @@ class Wire:
         # Uploaded files (`/files`) by id, holding the size each upload reports.
         self.files: dict[str, int] = {}
         self.upload_size = 0
+        # What the agent saved in the session's workspace, by artifact id.
+        self.artifacts: dict[str, bytes] = {}
 
     def session(self):
         return {
@@ -155,6 +157,25 @@ class Wire:
                 return httpx.Response(200, json={"id": file_id, "deleted": True})
         raw = {"id": file_id, "filename": ".env", "bytes": self.files[file_id], "created_at": 0}
         return httpx.Response(200, json=raw)
+
+    def artifact(self, path: str) -> httpx.Response:
+        if path.endswith("/content"):
+            body = self.artifacts[path.removeprefix("/").removesuffix("/content")]
+            return httpx.Response(200, content=body)
+        rows = [
+            {
+                "id": id_,
+                "session_id": self.session_id,
+                "turn_id": "turn-1",
+                "path": f"/workspace/{id_}.png",
+                "size_bytes": len(body),
+                "created_at": 0,
+            }
+            for id_, body in self.artifacts.items()
+        ]
+        if path:
+            return httpx.Response(200, json=next(r for r in rows if "/" + r["id"] == path))
+        return httpx.Response(200, json={"data": rows, "has_more": False, "last_id": None})
 
     def handle(self, req: httpx.Request) -> httpx.Response:
         self.requests.append(req)
@@ -205,6 +226,8 @@ class Wire:
                 )
             return httpx.Response(200, json=self.session())
         assert path.startswith("/agents/sessions/" + self.session_id)
+        if "/artifacts" in path:
+            return self.artifact(path.partition("/artifacts")[2])
         if path.endswith("/events"):
             if req.method == "GET":
                 assert req.url.params["stream"] == "true"
@@ -362,6 +385,32 @@ async def composed(request, db_session_factory, db_clean, monkeypatch):
         yield request, wire, store, observations, runtime
 
 
+async def run_host_turn(request, prepared, message):
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn.run import run_prepared_turn
+
+    async def reseed():
+        return message
+
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message=message,
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="host-dm",
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None
+
+
 def test_explicit_luna_registration_and_unchanged_default():
     assert channel_backend.check_backend(REVISION).profile_id == PROFILE
     from mux.contracts.config import BackendConfig, resolve_default
@@ -515,12 +564,26 @@ async def test_openai_adopts_room_space_without_losing_its_session(
     assert moved.continuity.crossed_space
 
 
-async def test_openai_carries_nothing_into_a_conversation_asked_to_start_clean(composed):
-    request, *_ = composed
-    first = await prepare_openai(request)
-    clean = await prepare_openai(replace(request, reuse_existing=False))
-    assert not clean.reused and clean.session_ref is not None and first.session_ref is not None
-    assert clean.continuity == ContinuityOutcome(state="replaced")
+@pytest.mark.parametrize("moved", [False, True])
+async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_changed(composed, moved):
+    """A Slack DM asks for a new session on every message."""
+    request, wire, _, _, _ = composed
+    dm = replace(request, reuse_existing=False, space_binding="north")
+    first = await prepare_openai(dm)
+    await run_host_turn(dm, first, "draw a chart")
+    wire.artifacts["chart"] = b"plot"
+    wire.upload_size = 4
+    second = await prepare_openai(replace(dm, space_binding="south") if moved else dm)
+    assert not second.reused and second.continuity.crossed_space is moved
+    creates = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
+    files = [f for f in json.loads(creates[-1].content)["environment"].get("files", ())]
+    if moved:
+        assert not wire.files and not files, "the file stays with the old Space"
+        assert second.continuity.user_prefix == ""
+    else:
+        assert len(wire.files) == len(files) == 1, f"the new session has the file: {files}"
+        assert "chart.png" in second.continuity.user_prefix
+        assert "draw a chart" in second.continuity.user_prefix
 
 
 async def test_openai_successor_inherits_space_when_room_facts_are_unknown(composed):

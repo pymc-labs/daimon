@@ -37,8 +37,8 @@ from daimon.core.place_decision import (
     Placed,
     Restriction,
     decide_operation,
+    room_space_binding,
 )
-from daimon.core.room_space import room_space_binding
 from daimon.core.signed_contents import (
     ScanFacts,
     preview_features,

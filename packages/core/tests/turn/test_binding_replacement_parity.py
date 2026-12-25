@@ -296,7 +296,7 @@ async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
         store=store, slot=SLOT, scope=SCOPE,
         old=OldSession(binding=old, ref=ref, backend=backend),  # pyright: ignore[reportArgumentType]
         reasons=("space_binding",), create=create, now=datetime.now(UTC),
-        model_id="gpt-5", agent_name="Daimon", carry=False, target_artifacts=uploads,
+        model_id="gpt-5", agent_name="Daimon", crossed_space=True, target_artifacts=uploads,
     )  # fmt: skip
     assert backend.reads == 0
     assert file_reads == 0

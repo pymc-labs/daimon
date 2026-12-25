@@ -1567,6 +1567,7 @@ async def _with_agent_notices(
     notices = [text for text in taken if text not in _LOSS_NOTICES]
     if restarted:
         notices.append(GITHUB_KEY_RESTART_NOTICE)
+        taken = [*taken, GITHUB_KEY_RESTART_NOTICE]
     if not _LOSS_NOTICES.isdisjoint(taken):
         from daimon.core.turn_origin import with_session_loss
 

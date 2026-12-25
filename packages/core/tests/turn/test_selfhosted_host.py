@@ -18,7 +18,6 @@ from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
 from daimon.core.turn import selfhosted_host
 from daimon.core.turn.prepare import (
-    ContinuityOutcome,
     ProviderPreparationRequest,
     bind_session_impl,
 )
@@ -491,14 +490,6 @@ async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
     assert not south.continuity.files
     recorded = await store.get_binding(slot)
     assert recorded is not None and recorded.native_refs.get("space_binding") == "south"
-
-
-async def test_selfhosted_carries_nothing_into_a_conversation_asked_to_start_clean(composed):
-    request, *_ = composed
-    first = await prepare_selfhosted(request)
-    clean = await prepare_selfhosted(replace(request, reuse_existing=False))
-    assert clean.session_ref != first.session_ref
-    assert clean.continuity == ContinuityOutcome(state="replaced")
 
 
 async def test_selfhosted_successor_inherits_space_when_room_facts_are_unknown(composed):

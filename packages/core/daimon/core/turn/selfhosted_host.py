@@ -767,7 +767,6 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
-            carry=request.reuse_existing and not space_label.changed,
             crossed_space=space_label.changed,
             create=successor,
             now=request.now(),
@@ -776,7 +775,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             target_artifacts=HeldFiles(),
             files_dir=UPLOADS_DIR,
             clock=request.now,
-            carry_workspace=carry_workspace if readable and not space_label.changed else None,
+            carry_workspace=carry_workspace if readable else None,
             abandon=lambda lost: end_session(
                 scope,
                 driver(runtime, revision, scope, lost, store=store),
