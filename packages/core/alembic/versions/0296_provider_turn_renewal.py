@@ -1,6 +1,4 @@
-"""Label queued hand-off work with the Space of its source conversation.
-
-Older writers leave this nullable field empty during a rolling release.
+"""A running provider turn can extend its credential's active window.
 
 downgrade: destructive
 schema: expand
@@ -9,7 +7,7 @@ schema: expand
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0296_handoff_source_space"
+revision: str = "0296_provider_turn_renewal"
 down_revision: str | None = "0295_drop_agent_helpers"
 branch_labels: str | None = None
 depends_on: str | None = None
@@ -17,9 +15,9 @@ depends_on: str | None = None
 
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
-    op.add_column("task_continuations", sa.Column("source_space_binding", sa.Text(), nullable=True))
+    op.add_column("mcp_tokens", sa.Column("renewed_until", sa.DateTime(timezone=True)))
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
-    op.drop_column("task_continuations", "source_space_binding")
+    op.drop_column("mcp_tokens", "renewed_until")

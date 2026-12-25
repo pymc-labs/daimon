@@ -326,7 +326,7 @@ async def test_people_manage_the_grant_after_chat_membership_changes(
                 await mark_principal_foreign(db, principal_id=principal.id, home_id="elsewhere")
             else:
                 await workspace_members.delete_member(
-                    db, tenant_id=tenant_id, platform_user_id="u-linked"
+                    db, tenant_id=tenant_id, platform_user_id="u-linked", now=datetime.now(UTC)
                 )
             if case in {"suspend", "restore"}:
                 await roles_store.set_workspace_role(

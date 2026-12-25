@@ -58,6 +58,8 @@ class TurnRuntime:
     # Runs once when the turn ends (success, failure, cancel or deadline): revokes
     # per-turn credentials the runtime minted.
     end_of_turn: Callable[[], Awaitable[None]] | None = field(default=None, kw_only=True)
+    # Called only by run_prepared_turn inside its finalizer-guarded block.
+    start_credential_renewal: Callable[[bool], None] | None = field(default=None, kw_only=True)
     # Publishes a template row's counterpart for the admitted agent version, once.
     materialize_root: Callable[[ProviderPreparationRequest], Awaitable[AgentRevision]] | None = (
         field(default=None, kw_only=True)

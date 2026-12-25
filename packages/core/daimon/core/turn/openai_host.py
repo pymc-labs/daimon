@@ -896,6 +896,7 @@ async def _prepare_with_runtime(
         space_binding=binding.native_refs.get("space_binding"),
         # Revokes a template turn's per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,
+        _start_credential_renewal=runtime.start_credential_renewal,
         env_sha256=binding.native_refs.get(ENV_REF),
         # A shared agent copy's turn drives the owner's session.
         _scope=request.scope if owned else None,
