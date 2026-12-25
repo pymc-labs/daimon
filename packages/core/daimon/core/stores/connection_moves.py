@@ -13,6 +13,7 @@ from typing import Any, Literal
 
 from daimon.core._models import Connection, ConnectionMove, Tenant
 from daimon.core.stores import CLAIM_LAPSES, claimable
+from daimon.core.stores.tenants import background_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -182,10 +183,14 @@ async def open_until(session: AsyncSession, *, tenant_id: uuid.UUID) -> datetime
     return await session.scalar(select(Tenant.servers_open_until).where(Tenant.id == tenant_id))
 
 
-async def any_left(session: AsyncSession) -> bool:
-    """Whether any workspace is held or not closed yet."""
-    left = select(Tenant.id).where(Tenant.servers_held | Tenant.servers_open_until.is_not(None))
-    return await session.scalar(left.limit(1)) is not None
+async def any_left(session: AsyncSession, *, now: datetime) -> bool:
+    """Whether a sweep has something to look at: a live workspace that is held or not closed yet,
+    or a moved server that gave no listing."""
+    left = select(Tenant.id).where(
+        Tenant.id.in_(background_tenant_ids()),
+        Tenant.servers_held | Tenant.servers_open_until.is_not(None),
+    )
+    return await session.scalar(left.limit(1)) is not None or bool(await unlisted(session, now=now))
 
 
 async def unopened(session: AsyncSession) -> list[uuid.UUID]:

@@ -42,10 +42,12 @@ from daimon.core.stores import (
     mcp_oauth_flows,
 )
 from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import Platform
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.crypto import make_fernet
+from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
@@ -62,7 +64,7 @@ from mux.contracts.resources import MCPConnection, ToolSpec
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl, JsonValue, SecretStr
 from sqlalchemy import select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from .conftest import AGENT_ID, NOW
@@ -305,8 +307,8 @@ class Install:
 
     async def sweep(self) -> bool | None:
         """Whether nothing is left of what was started."""
-        swept = await move_sweep.sweep(self.deps, pace_s=0)
-        return None if swept is None else not swept.left
+        left = await move_sweep.sweep(self.deps, pace_s=0)
+        return None if left is None else not left
 
     async def turn(self) -> BetaManagedAgentsAgent:
         """The agent a message in chat begins its turn on."""
@@ -415,8 +417,9 @@ async def test_nothing_moves_until_an_operator_starts_it(install: Install) -> No
     async with install.sessions.begin() as session:
         await connection_moves.hold(session, tenant_id=install.tenant_id)
     install.now = NOW + timedelta(days=30)
-    swept = await move_sweep.sweep(install.deps, pace_s=0)
-    assert swept == move_sweep.Swept(left=False, held=True), "looked at again next hour"
+    assert await install.sweep(), "nothing was started"
+    async with install.sessions() as session:
+        assert await connection_moves.any_left(session, now=install.now), "looked at next hour"
     assert (await install.turn()).mcp_servers, "nor does a turn move it"
     assert len(install.servers()) == len(install.servers("agent_1")) == 1
     [ledger] = await install.held("agent_1")
@@ -485,6 +488,34 @@ async def test_undo_during_a_move_leaves_the_agent_its_server(install: Install) 
     install.before_update = undo
     await install.sweep()
     assert [each.back for each in undone] == [("docs",)] and len(install.servers()) == 1
+
+
+async def test_undo_just_before_a_move_is_written_down_stops_it(
+    install: Install, db_engine: AsyncEngine
+) -> None:
+    install.agent()
+    apart = sibling_nullpool_engine(db_engine)  # both sides here need the pool's two connections
+
+    async def blocked(count: int) -> None:
+        waiting = text(
+            "SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0"
+            " AND application_name = current_setting('application_name')"
+        )
+        async with asyncio.timeout(10):
+            found = 0
+            while found != count:
+                await asyncio.sleep(0.01)
+                async with apart.connect() as conn:
+                    found = await conn.scalar(waiting)
+
+    async with async_sessionmaker(apart).begin() as session:
+        await lock_access_policy(session, tenant_id=install.tenant_id)
+        undoing = asyncio.create_task(move.undo(install.deps, install.tenant_id))
+        await blocked(1)
+        moving = asyncio.create_task(move.move_agent(install.deps, install.tenant_id, AGENT_ID))
+        await blocked(2)
+    await asyncio.gather(undoing, moving)
+    assert len(install.servers()) == 1 and await install.held() == []
 
 
 @pytest.mark.parametrize("gone_id", [AGENT_ID, "agent_2"])
@@ -917,8 +948,9 @@ async def test_runs_keep_the_server_and_admins_hear_which_do_not(install: Instal
     assert row.stopped == ["Agent One"], "nobody is asked for it, so nobody could allow it"
 
 
-async def _declare(install: Install) -> None:
-    """The operator's servers: two packs and a data server, which list agents as they did."""
+async def _declare(install: Install, *others: Install) -> None:
+    """The operator's servers: two packs and a data server, which list agents as they did, and a
+    data server for each other workspace."""
 
     def signed(name: str, agent: str, **fields: JsonValue) -> dict[str, JsonValue]:
         at = {"name": name, "url": f"https://{name}.example.com/mcp", "issuer": "daimon"}
@@ -930,6 +962,10 @@ async def _declare(install: Install) -> None:
         signed("labs", "agent_9", connection=True),
         signed("ledger", "agent_1", door={"tools": [["summary", "read"], ["book", "write"]]}),
     ]
+    for each in others:
+        there = [f"discord:{each.tenant.external_id}"]
+        door = {"tools": [["summary", "read"]]}
+        servers.append(signed("ledger-2", "agent_1", workspaces=there, door=door))
     identity = McpIdentitySettings.model_validate({"servers": servers})
     settings = install.deps.settings.model_copy(update={"mcp_identity": identity})
     install.deps = dataclasses.replace(install.deps, settings=settings)
@@ -988,6 +1024,34 @@ async def test_company_data_works_before_the_first_sweep(install: Install) -> No
         assert await connection_moves.unopened(session) == [], "nor once an app listed them"
     assert await install.levels(ledger) == {"summary": "full", "book": "ask"}
     assert install.servers("agent_1") == before, "nothing moved"
+
+
+@pytest.mark.parametrize("troubled", [0, 1])
+async def test_trouble_in_one_workspace_leaves_the_others_their_company_data(
+    install: Install, troubled: int
+) -> None:
+    other = await Install(install.sessions).start()
+    both = (install, other)
+    async with install.sessions.begin() as session:
+        for each in both:
+            await connection_moves.hold(session, tenant_id=each.tenant_id)
+    await _declare(install, other)
+    other.state.agents = install.state.agents
+    for each, agent_id in zip(both, ("agent_a", "agent_b"), strict=True):
+        each.agent(agent_id)
+        each.state.agents[agent_id]["name"] = "agent_1"  # as the declaration lists it
+    refused = f"tenant_id <> '{both[troubled].tenant_id}'"
+    async with install.sessions.begin() as session:
+        await session.execute(
+            text(f"ALTER TABLE connection_moves ADD CONSTRAINT trouble CHECK ({refused})")
+        )
+    try:
+        await move_sweep.open_data_servers(install.deps)
+    finally:
+        async with install.sessions.begin() as session:
+            await session.execute(text("ALTER TABLE connection_moves DROP CONSTRAINT trouble"))
+    async with install.sessions() as session:
+        assert await connection_moves.unopened(session) == [both[troubled].tenant_id]
 
 
 async def test_an_address_of_daimon_s_own_is_no_connection(install: Install) -> None:

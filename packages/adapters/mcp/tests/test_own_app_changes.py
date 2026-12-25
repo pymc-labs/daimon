@@ -4,7 +4,7 @@ once at most, and the answer is true."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import timedelta
 from typing import Any
 
@@ -69,14 +69,15 @@ class Own:
 
 
 @pytest.fixture
-async def own(on: Setup) -> Own:
+async def own(on: Setup) -> AsyncIterator[Own]:
     wire = Wire()
     wire.desk = on.make_desk(exchange=wire)
     signer = identity_signer(on.settings.mcp_identity)
     assert signer is not None
     no: Any = None
     state = on.app.state
-    sender = DoorSender(on.settings, signer, CallLog(on.room.sessions))
+    log = CallLog(on.room.sessions)
+    sender = DoorSender(on.settings, signer, log)
     made = Own(on, wire)
     routes: Any = (no, no, state.decide_personal, wire.desk, state.file_desk)
     sender.routes = Routes(*routes, lambda: made.wait_s)
@@ -84,7 +85,8 @@ async def own(on: Setup) -> Own:
         sessions=on.room.sessions, client=no, fernet=None, settings=on.settings, sender=sender
     )
     on.hub = on.make_hub(desk=wire.desk, files=state.file_desk, connections=deps)
-    return made
+    yield made
+    await log.close()
 
 
 @pytest.mark.parametrize("level", ["ask", "full"])

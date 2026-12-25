@@ -101,12 +101,29 @@ async def test_servers_move_once_started_then_hourly_until_done(install: Install
 
     install.now = START + timedelta(days=8)
     await move_servers(state)
-    assert state.due is None, "nothing is left, so it stops looking"
+    install.now, install.strange = START + timedelta(days=9), True
+    await move_servers(state)
+    assert state.due == install.now + timedelta(hours=1), "done, so it asks the provider nothing"
 
-    state.due = install.now
+    install.strange = False
     await undo(install.deps, install.tenant.id)
+    install.now += timedelta(hours=1)
     await move_servers(state)
     assert install.held() == before, "what was put back stays"
+
+    await install.start_move()
+    install.now += timedelta(hours=1)
+    await move_servers(state)
+    assert install.held() == [], "a second start is seen too"
+
+
+async def test_a_workspace_that_left_is_not_looked_at_forever(install: Install) -> None:
+    async with install.sessions.begin() as session:
+        await session.execute(text("UPDATE tenants SET archived_at = now()"))
+    install.strange = True
+    state = ServerMove(install.deps, due=START)
+    await move_servers(state)
+    assert state.due == START + timedelta(hours=1), "the provider was not asked"
 
 
 async def test_another_process_leaves_it_for_an_hour_and_trouble_for_minutes(

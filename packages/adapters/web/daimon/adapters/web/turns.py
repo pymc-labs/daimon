@@ -676,7 +676,7 @@ class WebTurns:
                     if prepared.reused or prepared.continuity.has_previous_session
                     else await reseed()
                 ),
-                request_text=own_words,
+                request_text=None if queued is not None else own_words,
                 # A watch's turn reads and reports, unattended (`watch_turn`).
                 watch_row=queued if wake in WATCH_REASONS else None,
                 continues=queued,

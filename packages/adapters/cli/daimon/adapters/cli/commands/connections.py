@@ -24,7 +24,7 @@ from daimon.core.errors import ConfigError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores import connection_moves
 from daimon.core.stores.domain import TenantRow
-from daimon.core.stores.tenants import background_tenant_ids, get_tenant
+from daimon.core.stores.tenants import background_tenant_ids, get_tenant, list_all_tenant_ids
 from rich.console import Console
 
 connections_app = typer.Typer(help="Connections of a workspace.")
@@ -108,10 +108,10 @@ async def move_servers(
 ) -> None:
     deps = _deps(rt)
     async with rt.sessionmaker() as session:
-        found = [
-            await get_tenant(session, each)
-            for each in await session.scalars(background_tenant_ids())
-        ]
+        # Going back is for all of them: one that left since may still have servers moved.
+        live = background_tenant_ids()
+        ids = await list_all_tenant_ids(session) if undo_move else await session.scalars(live)
+        found = [await get_tenant(session, each) for each in sorted(ids)]
     chosen = [each for each in found if each is not None and tenant in (None, each.id)]
     if not chosen and tenant is not None:
         raise typer.BadParameter("No such tenant", param_hint="--tenant")
@@ -142,10 +142,10 @@ async def _start(rt: CliRuntime, deps: CallDeps, tenants: Sequence[TenantRow]) -
     async with rt.sessionmaker.begin() as session:
         until = datetime.now(UTC) + APPROVE_FOR
         await connection_moves.start(session, until, [each.id for each in tenants])
-    swept = await move_sweep.sweep(deps)
-    if swept is None:
+    left = await move_sweep.sweep(deps)
+    if left is None:
         return "Started. Another process is moving servers now, and Daimon looks again every hour."
-    return "Some are left. Daimon tries again every hour." if swept.left else "Moved."
+    return "Some are left. Daimon tries again every hour." if left else "Moved."
 
 
 @connections_app.command("move")

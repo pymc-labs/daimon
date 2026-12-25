@@ -244,12 +244,13 @@ async def test_the_app_reads_the_room_from_discord_itself_once_for_both_doors(bo
     assert both.sent() == [] and await both.setup.stored() == (None, None)
 
 
-async def test_a_credential_revoked_during_a_read_makes_no_other(both: Both) -> None:
+async def test_a_credential_revoked_during_a_read_gets_no_answer(both: Both) -> None:
     async def revoke(_request: Any) -> Any:
         await both.setup.change_token(revoked_at=datetime.now(UTC))
         return _reply(RESULT, connection=True)
 
-    assert not (await both.connection(reply=revoke))["isError"]
+    answer = await both.connection(reply=revoke)
+    assert answer["isError"] and "28" not in json.dumps(answer), "what was read is withheld"
     assert both.sent() == ["read"]
     transport = httpx.ASGITransport(app=both.app)
     async with httpx.AsyncClient(transport=transport, base_url="https://app.example") as http:

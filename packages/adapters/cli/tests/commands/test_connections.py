@@ -17,6 +17,7 @@ from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from pydantic import HttpUrl
 from rich.console import Console
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
 
@@ -93,11 +94,18 @@ async def test_move_shows_then_moves_then_puts_back(
 
     await run()
     assert held() == held("agent_2") == [], "all of them"
+
+    async with committing_sessionmaker.begin() as session:
+        await session.execute(
+            text("UPDATE tenants SET archived_at = now() WHERE id = :id"), {"id": second}
+        )
+    assert "writer: back: docs" in await run(undo_move=True), "one that left goes back as well"
+    assert held("agent_2") == before
     with pytest.raises(typer.BadParameter, match="No such tenant"):
         await run(tenant=uuid.uuid4())
     rt.settings.mcp.public_url = None
     with pytest.raises(ConfigError, match="DAIMON_MCP__PUBLIC_URL"):
-        await run(tenant=second)
+        await run(tenant=first)
 
 
 def test_move_refuses_both_flags() -> None:

@@ -205,7 +205,7 @@ async def list_moved(deps: CallDeps) -> bool:
 async def open_data_servers(deps: CallDeps) -> None:
     """`keep_data_servers` where nothing did it yet, before the MCP service takes its first call: a
     release replaces that service minutes before the scheduler, and a tool nobody let in is
-    refused. Trouble leaves it to the scheduler and never stops the start."""
+    refused. Trouble leaves a workspace to the scheduler and never stops the start."""
     sessions = deps.upstream.sessions
     try:
         async with asyncio.timeout(_OPEN_FOR_S):
@@ -217,24 +217,23 @@ async def open_data_servers(deps: CallDeps) -> None:
                 deps.changes.client, tenant_ids=tenants, records=sessions
             )
             for tenant_id, agents in found.items():
-                await keep_data_servers(deps, tenant_id, agents)
+                try:
+                    await keep_data_servers(deps, tenant_id, agents)
+                except Exception:  # named boundary: one workspace must not stop the others
+                    log.warning(
+                        "connection.data_servers_not_opened",
+                        tenant_id=str(tenant_id),
+                        exc_info=True,
+                    )
     except Exception:  # named boundary: every other tool of the service works without it
         log.warning("connection.data_servers_not_opened", exc_info=True)
 
 
-@dataclass(frozen=True, slots=True)
-class Swept:
-    """What a sweep leaves: `left`, something of a workspace that was started, and `held`, a
-    workspace that waits for an operator to start it."""
-
-    left: bool
-    held: bool
-
-
-async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> Swept | None:
-    """Move the servers of every agent of the workspaces that were started, then list them. One
-    process at a time does it: None where another one is at it. In one that is held only the data
-    servers are let in, which this version reaches as connections alone.
+async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> bool | None:
+    """Move the servers of every agent of the workspaces that were started, then list them, and
+    answer whether something of them is left. One process at a time does it: None where another
+    one is at it. In a workspace that is held only the data servers are let in, which this version
+    reaches as connections alone.
 
     A workspace is closed once no agent of it is left, or its days are over: from then on nobody
     waits, and what is found in a definition is reviewed by an admin."""
@@ -242,7 +241,7 @@ async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> Swept | None:
     if deps.settings.mcp.public_url is None:
         log.warning("connection.move_skipped", reason="DAIMON_MCP__PUBLIC_URL is not set")
         async with sessions() as session:
-            return Swept(left=await moves.any_left(session), held=False)
+            return await moves.any_left(session, now=now)
     async with sessions() as lock, lock.begin():
         await allow_provider_transaction_idle(lock)
         alone = await lock.scalar(
@@ -287,7 +286,7 @@ async def sweep(deps: CallDeps, *, pace_s: float = PACE_S) -> Swept | None:
             log.info(
                 "connection.move_waits", agents=agents_waiting, start="daimon connections move"
             )
-        return Swept(left=any_left or not listed, held=bool(waiting))
+        return any_left or not listed
 
 
 async def _move_all(

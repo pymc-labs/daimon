@@ -156,7 +156,10 @@ async def move_agent(
         if waits(asked, until, deps.upstream.clock()):
             raise NotYet
         async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
-            if await moves.held(session, tenant_id=tenant_id):  # an `undo` came between
+            # Orders what two agents' moves make of one server, and an `undo`: it came between, or
+            # waits and then finds what is written here.
+            await lock_access_policy(session, tenant_id=tenant_id)
+            if await moves.held(session, tenant_id=tenant_id):
                 return agent
             place = await Place.read(session, deps, tenant_id, agent)
             place = await place.asked_by(asked, agent)
@@ -400,8 +403,6 @@ class Place:
         saved = await read_saved(session, tenant_id, self.ours, server.url)
         rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=self.agent_id)
         before, says = next((r for r in rows if r.name == server.name), None), self.said(server)
-        # It orders what two agents' moves make of one server.
-        await lock_access_policy(session, tenant_id=tenant_id)
         conn = await self._get(before and before.connection_id)
         mine = await self._get(before and before.own_connection_id)
         if before is not None and before.url != server.url:  # another server took the name
