@@ -224,7 +224,7 @@ async def server_needs_sign_in(
         return True
     async with session_factory() as session:
         if await flows_store.list_completed_grants(
-            session, tenant_id=tenant_id, server_urls=[server_url, url]
+            session, tenant_id=tenant_id, server_urls=[server_url]
         ):
             return True
         keys = await agent_tokens_store.list_credential_revisions(

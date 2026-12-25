@@ -2482,9 +2482,9 @@ class McpOAuthFlow(Base):
 
     __tablename__ = "mcp_oauth_flows"
     # Every turn asks who in the tenant has signed in to the caller's server
-    # URLs (`list_completed_grants`); the partial expression index is that
-    # read's, the (tenant, agent) one predates it and stays for the older
-    # per-agent lookups.
+    # URLs (`list_completed_grants`); the partial index finds the tenant's
+    # finished sign-ins for it, the (tenant, agent) one predates it and stays
+    # for the older per-agent lookups.
     __table_args__ = (
         Index("ix_mcp_oauth_flows_tenant_agent", "tenant_id", "agent_id"),
         Index(

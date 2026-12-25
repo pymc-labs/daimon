@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as store
@@ -131,7 +132,12 @@ async def test_flow_is_erased_with_its_request_row(db_session: AsyncSession) -> 
     )
 
 
-async def test_list_completed_grants_lists_only_stored_grants(db_session: AsyncSession) -> None:
+@pytest.mark.parametrize(
+    "stored", ["https://mcp.example.com/docs", "https://MCP.example.com:443/docs/"]
+)
+async def test_list_completed_grants_lists_only_stored_grants(
+    db_session: AsyncSession, stored: str
+) -> None:
     tenant = await make_tenant(db_session)
     connected = await make_account(db_session, tenant=tenant)
     decliner = await make_account(db_session, tenant=tenant)
@@ -147,7 +153,7 @@ async def test_list_completed_grants_lists_only_stored_grants(db_session: AsyncS
             agent_id=agent_id,
             account_id=account_id,
             target="docs",
-            mcp_server_url="https://mcp.example.com/docs",
+            mcp_server_url=stored,
             requester_platform_user_id=requester,
             channel_id="chan-1",
             expires_at=_NOW + timedelta(minutes=30),
@@ -164,7 +170,7 @@ async def test_list_completed_grants_lists_only_stored_grants(db_session: AsyncS
             account_id=account_id,
             agent_id=agent_id,
             server_name="docs",
-            mcp_server_url="https://mcp.example.com/docs",
+            mcp_server_url=stored,
             redirect_uri="https://d.example/oauth/mcp/callback",
             code_verifier="verifier",
             expires_at=_NOW + timedelta(minutes=10),
@@ -183,7 +189,7 @@ async def test_list_completed_grants_lists_only_stored_grants(db_session: AsyncS
         db_session, tenant_id=tenant.id, server_urls=[server_url + "/"]
     )
     assert [grant.account_id for grant in grants] == [connected.id], (
-        "only the account whose grant was stored is connected, trailing slash or not"
+        "only the account whose grant was stored is connected, however the address is spelled"
     )
     assert grants[0].agent_id == agent_id, (
         "the row says which agent the sign-in was for — a fork of it holds no grant"
