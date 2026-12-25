@@ -12,9 +12,21 @@ from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._authz_facts import mcp_subject
-from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy, load_read_policy
+from daimon.adapters.mcp.tools._channel_policy import (
+    _UNRESOLVED_READ_MSG,  # pyright: ignore[reportPrivateUsage]
+    ChannelReadPolicy,
+    load_read_policy,
+)
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.authz import Action, SessionFacts, Subject, Surface, authorize, build_subject
+from daimon.core.authz import (
+    Action,
+    SessionFacts,
+    Subject,
+    Surface,
+    authorize,
+    build_subject,
+    unresolved_reader,
+)
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_CHANNEL,
@@ -302,6 +314,7 @@ async def sessions_outside_seals[S: Stamped](
     sessions: Sequence[S],
     *,
     origin_context_id: str | None = None,
+    _read: ChannelReadPolicy | None = None,
 ) -> list[S]:
     """Drop the sessions whose conversation is sealed away from the calling turn.
 
@@ -320,7 +333,7 @@ async def sessions_outside_seals[S: Stamped](
     hub = _hub_request(auth)
     if auth.agent_id is not None or auth.chat_agent_id is None:
         origin_context_id = None
-    read = await load_read_policy(
+    read = _read or await load_read_policy(
         runtime, auth, origin_context_id=origin_context_id, resolve_without_seals=True
     )
     legacy = await _legacy_threads(runtime, auth, read, sessions, hub_read=hub[1] is Surface.HUB)
@@ -353,9 +366,16 @@ async def require_session_outside_seals(
     Re-evaluated on every call, so a seal added -- or an origin that expired --
     since the conversation started is honoured on the next read or follow-up.
     """
+    if auth.agent_id is not None or auth.chat_agent_id is None:
+        origin_context_id = None
+    read = await load_read_policy(
+        runtime, auth, origin_context_id=origin_context_id, resolve_without_seals=True
+    )
     if not await sessions_outside_seals(
-        runtime, auth, [session], origin_context_id=origin_context_id
+        runtime, auth, [session], origin_context_id=origin_context_id, _read=read
     ):
+        if unresolved_reader(read.policy, read.agent):
+            raise ToolError(_UNRESOLVED_READ_MSG)
         access = _HUB_ACCESS.get()
         if (
             access is not None
