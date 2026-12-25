@@ -429,6 +429,8 @@ def provider_cost_of(
     Equal cached/uncached rates permit exact inclusive-input pricing even
     when the split is unreported. No missing native count is filled in.
     A `reported` price bills the provider's reported cost, when there is one.
+    A request the provider refused (nothing used, a reported cost of 0) bills nothing,
+    no request fee or infrastructure either.
     """
     tokens = provider_usage_tokens(usage, price)
     if (
@@ -449,6 +451,9 @@ def provider_cost_of(
         price = _long_context_price(price)
     if not infrastructure_usd.is_finite() or infrastructure_usd < 0:
         raise ValueError("actual infrastructure cost must be finite and nonnegative")
+    counts = (usage.input_tokens, usage.output_tokens, usage.web_searches)
+    if counts == (0, 0, 0) and usage.reported_cost_usd == 0:
+        return Decimal(0)
     searches = web_search_cost(usage, price, paid_web_searches)
     if searches is None or (price.request and usage.grain != "model_request"):
         return None
