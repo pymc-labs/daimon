@@ -125,6 +125,7 @@ from daimon.core.turn.unattended_capabilities import (
     StepTools,
     UnattendedEntryPoint,
     protected_tools,
+    session_reads_windows,
 )
 from daimon.core.turn.web_search_sources import claude_searches, sources_prefix
 from daimon.core.turn_hold import TurnHold
@@ -1042,6 +1043,7 @@ async def run_turn_impl(
                     routine_sandbox_tools=sandbox_tools,
                     principal_check=principal_check,
                     step_tools=step_tools,
+                    reads_windows=session_reads_windows(entry_point, platform=platform, hold=hold),
                 )
             ),
         ):

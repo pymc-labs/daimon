@@ -1988,6 +1988,8 @@ class McpToken(Base):
     created_at: Mapped[TsNow]
     expires_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
+    # A running provider turn renews this while it owns its credential.
+    renewed_until: Mapped[datetime | None]
     max_issued_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     issued_usd: Mapped[Decimal] = mapped_column(Numeric(12, 2), server_default=text("0"))
     # A provider turn's skill calls and the bytes `skill_read` returned, against

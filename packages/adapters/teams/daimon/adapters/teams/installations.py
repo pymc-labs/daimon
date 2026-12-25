@@ -30,7 +30,7 @@ from daimon.core.stores.teams_installations import (
     record_teams_installation,
 )
 from daimon.core.stores.tenants import set_provision_status
-from daimon.core.stores.workspace_members import clear_members, delete_member
+from daimon.core.stores.workspace_members import clear_members, unlist_member
 from daimon.core.teams_graph import GraphUnavailable, TeamGroups
 from microsoft_teams.api import (
     ActivityBase,
@@ -243,7 +243,7 @@ class TeamInstalls:
                     # Whoever was only in this team has not left: the list starts over.
                     await clear_members(session, tenant_id=self._tenant_id)
                 elif person is not None:  # nor has who ends their own chat with the bot
-                    await delete_member(session, tenant_id=self._tenant_id, platform_user_id=person)
+                    await unlist_member(session, tenant_id=self._tenant_id, platform_user_id=person)
         except SQLAlchemyError as err:
             log.warning("teams.installation.forget_failed", error=type(err).__name__)
             return

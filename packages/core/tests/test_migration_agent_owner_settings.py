@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 _LATER = (
     "0198_agent_backend_effort",
     "0202_agent_backend_environment",
-    "0296_connections",
+    "0297_connections",
 )
 
 

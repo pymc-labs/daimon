@@ -230,6 +230,7 @@ AFTER_MERGE_COLUMNS = {
     ("compute_sessions", "wake_turns"),
     ("mcp_tokens", "renewal_root"),
     ("mcp_tokens", "eval_item_id"),
+    ("mcp_tokens", "renewed_until"),
     ("tenant_access_policies", "selfhosted_models"),
 }
 AFTER_MERGE_OBJECTS = {
@@ -397,7 +398,7 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         else {name for name in TABLES if not name.startswith("lead_")}
     )
     if expected != HEAD:
-        # 0296 lets `agent_owner` outlive its owner's account.
+        # 0297 lets `agent_owner` outlive its owner's account.
         compared_tables = compared_tables - {"web_logins", "web_login_accounts", "agent_owner"}
     else:
         # 0187 folds progress_plan_scopes (no longer modelled) into feature_values.

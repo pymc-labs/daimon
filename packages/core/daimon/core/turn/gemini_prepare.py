@@ -531,6 +531,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         runtime=runtime if admission.backend_revision_origin == "agent" else None,
         # Revokes a per-turn MCP credential however the turn ends.
         _finalize=runtime.end_of_turn,
+        _start_credential_renewal=runtime.start_credential_renewal,
         continuity=continuity,
         _builtins_withheld=withheld and not (prior is not None and binding is prior),
         env_sha256=env.sha256 if env is not None and placed else None,

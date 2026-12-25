@@ -45,7 +45,7 @@ from daimon.core.mcp_hold import step_tools_for
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
-from daimon.core.turn.ceiling import remaining_s, turn_deadline
+from daimon.core.turn.ceiling import PINNED_CHAT_TOKEN_MAX_TTL_S, remaining_s, turn_deadline
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.isolated_chat import isolated_chat, isolated_target
 from daimon.core.turn.provider_env import carries_keys
@@ -886,7 +886,7 @@ async def _capture_source_capabilities(
                         label="source-catalogue",
                         secret=secret,
                         now=now,
-                        ttl_days=900 / 86400,  # pyright: ignore[reportArgumentType]
+                        ttl_days=PINNED_CHAT_TOKEN_MAX_TTL_S / 86400,  # pyright: ignore[reportArgumentType]
                         chat_execution=True,
                         surface="provider_turn",
                         isolated=isolated,
@@ -900,6 +900,7 @@ async def _capture_source_capabilities(
                         agent_id=source.agent_id,
                         now=now,
                         chat_execution=True,
+                        max_ttl_s=PINNED_CHAT_TOKEN_MAX_TTL_S,
                     )
                     source_catalogue = await list_mcp_tools(
                         str(request.deps.mcp.public_url), catalogue_token

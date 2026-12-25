@@ -242,6 +242,9 @@ class PreparedTurn:
     _finalize: Callable[[], Awaitable[None]] | None = field(
         default=None, kw_only=True, compare=False, repr=False
     )
+    _start_credential_renewal: Callable[[bool], None] | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
     # Populated only by a provider-native preparation hook. Anthropic's
     # existing field values and preparation remain unchanged.
     backend: ManagedAgents | None = None

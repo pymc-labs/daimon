@@ -174,6 +174,15 @@ as private to its owner. A routine of a channel with limited readers is read
 only from inside it, and no server admin reads a routine's transcript from the
 hub.
 
+### Read a whole period
+
+A Discord run whose agent can read rooms can read all they said between two times, with
+[`read_window`](workflows-advanced.md#read-a-chat-window). Chats, held routines and OpenAI,
+Gemini or self-hosted agents can't. Ask for a week or two: a huge answer fails, or needs file
+tools to open.
+
+A run into its owner's private messages also reads limited rooms they can open.
+
 ## Delivery
 
 For a routine with a destination, a successful run queues its full result. If

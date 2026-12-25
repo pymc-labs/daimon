@@ -228,6 +228,91 @@ def _toolset(server: str) -> dict[str, object]:
     }
 
 
+_POLICY = {"permission_policy": {"type": "always_allow"}}
+
+
+def _daimon_names(*configs: dict[str, object]) -> dict[str, object]:
+    """Daimon's toolset off by default, with `configs`: an agent with a chosen tool list."""
+    default = {"enabled": False, **_POLICY}
+    return {**_toolset("daimon-mcp"), "default_config": default, "configs": list(configs)}
+
+
+_POST: dict[str, object] = {"name": "post", "enabled": True, **_POLICY}
+_READ: dict[str, object] = {"name": "read_channel", "enabled": True, **_POLICY}
+_DAIMON = {"name": "daimon-mcp", "type": "url", "url": _PUBLIC_URL}
+
+
+@pytest.mark.parametrize(
+    ("toolset", "fire", "on"),
+    [
+        pytest.param(_daimon_names(_POST, _READ), {}, True, id="routine run"),
+        pytest.param(_daimon_names(_READ), {"held": True}, False, id="held run"),
+        pytest.param(_daimon_names(_READ), {"marked": False}, False, id="no routine fire"),
+        pytest.param(_daimon_names(_READ), {"platform": "slack"}, False, id="another platform"),
+        pytest.param(
+            _daimon_names(_READ, {"name": "read_window", "enabled": False, **_POLICY}),
+            {},
+            False,
+            id="switched off by name",
+        ),
+        pytest.param(_daimon_names(), {}, False, id="every Daimon tool off"),
+        pytest.param(_daimon_names(_POST), {}, False, id="a list that reads no room"),
+        pytest.param(_LINEAR_TOOLSET, {}, False, id="agent without Daimon's tools"),
+    ],
+)
+async def test_a_routine_run_switches_read_window_on_in_its_own_session(
+    headless_identity: HeadlessIdentity,
+    turn_io_used: TurnIOSpy,
+    toolset: dict[str, object],
+    fire: dict[str, Any],
+    on: bool,
+) -> None:
+    """Managed Agents shows a model only the names its session's toolset enables, so the
+    server listing the tool is not enough for an agent with a chosen tool list."""
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.turn_hold import TurnHold
+
+    sends: list[dict[str, Any]] = []
+    updates: list[dict[str, Any]] = []
+    router = _router(
+        creates=[],
+        sends=sends,
+        updates=updates,
+        events=_events(server="daimon-mcp", name="read_window", tool_input={"channels": ["9"]}),
+        agent_tools=[toolset],  # pyright: ignore[reportArgumentType]
+        agent_servers=[_DAIMON, {"name": "linear", "type": "url", "url": "https://l.example/mcp"}],
+    )
+    routine_id = uuid.uuid4()
+    marked = current_intake_execution.set(
+        (routine_id, uuid.uuid4()) if fire.get("marked", True) else None
+    )
+    try:
+        await _run_turn(
+            anthropic=build_fake_anthropic(router.dispatch),
+            trigger_message="write the weekly digest",
+            platform=fire.get("platform", "discord"),
+            routine_id=routine_id,
+            hold=TurnHold("discord", "9", client=False) if fire.get("held") else None,
+            tool_safety=ToolSafetyPolicy(enabled=True),
+            tenant_id=headless_identity.tenant_id,
+            account_id=headless_identity.account_id,
+            mcp_settings=McpSettings(public_url=HttpUrl(_PUBLIC_URL)),
+        )
+    finally:
+        current_intake_execution.reset(marked)
+
+    turn_io_used.assert_ran()
+    [sent] = updates[0]["agent"]["tools"]
+    window = [c for c in sent["configs"] if c["name"] == "read_window"]
+    assert any(c["enabled"] for c in window) is on
+    if on:
+        assert window == [
+            {"name": "read_window", "enabled": True, "permission_policy": {"type": "always_ask"}}
+        ], "named once, and it still pauses for the decider"
+        [answer] = _confirmations(sends)
+        assert answer["result"] == "allow", "a read, so an unattended run may make it"
+
+
 async def _create_with_reserved_name(public_url: str | None) -> dict[str, Any]:
     """Real `create_session` for an agent whose `daimon-mcp` points elsewhere."""
     creates: list[dict[str, Any]] = []

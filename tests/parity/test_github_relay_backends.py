@@ -56,7 +56,7 @@ def test_a_self_hosted_harness_reaches_github_through_the_relay_and_router() -> 
 @pytest.mark.parametrize(
     "ending",
     [
-        pytest.param(TemplateMCPCredential.finalize, id="openai-gemini"),
+        pytest.param(TemplateMCPCredential, id="openai-gemini"),
         pytest.param(selfhosted_deployment.build_selfhosted_runtime, id="selfhosted"),
     ],
 )

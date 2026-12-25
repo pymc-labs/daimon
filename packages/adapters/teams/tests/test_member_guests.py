@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -13,7 +13,9 @@ from daimon.adapters.teams.installations import TeamInstalls
 from daimon.adapters.teams.member_sync import TeamMembers, sdk_roster
 from daimon.core.connections.access import reachable
 from daimon.core.connections.model import Person
+from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.stores import connections as store
+from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.teams_installations import (
     record_teams_chat,
     record_teams_installation,
@@ -51,6 +53,7 @@ class Organisation:
     def __init__(self, sessions: Sessions, teams: BotFrameworkAPI, app: App) -> None:
         self.sessions, self.teams, self.app = sessions, teams, app
         self.people: dict[str, Person] = {}
+        self.running: dict[str, uuid.UUID] = {}
         self.woken = 0
 
     async def start(self, *users: str) -> None:
@@ -121,6 +124,22 @@ class Organisation:
                 requested_by=self.adder_id,
             )  # fmt: skip
 
+    async def start_work(self) -> None:
+        """An agent starts answering each person: its credential, live for an hour."""
+        async with self.sessions.begin() as session:
+            for user, person in self.people.items():
+                _, self.running[user], _ = await mint_chat_mcp_token(
+                    session, account_id=person.account_id, agent_id=self.adder_id,
+                    secret=b"s" * 32, now=datetime.now(UTC), ttl=timedelta(hours=1),
+                )  # fmt: skip
+
+    async def working_for(self) -> set[str]:
+        async with self.sessions() as session:
+            rows = {
+                user: await get_mcp_token(session, jti=jti) for user, jti in self.running.items()
+            }
+        return {user for user, row in rows.items() if row is not None and row.revoked_at is None}
+
     async def reaches(self, user: str) -> bool:
         return bool(await reachable(self.sessions, self.people[user], now=_NOW))
 
@@ -185,18 +204,21 @@ async def test_someone_in_no_team_any_more_loses_what_was_shared_with_them(
     await o.install("t1", roster_member(MEMBER), roster_member(GUEST, role="guest"))
     await o.install("t2", roster_member(MEMBER))
     await o.sync.read_once()
+    await o.start_work()
 
     o.teams.rosters["t1"] = []
     del o.teams.rosters["t2"]
     await o.sync.read_once()
     assert set(await o.guests()) == {MEMBER, GUEST}, "a team that cannot be read proves nothing"
     assert await o.reaches(GUEST), "so nobody lost their share"
+    assert await o.working_for() == set(o.people), "and nothing running was cut off"
 
     o.teams.rosters["t2"] = [roster_member(MEMBER)]
     await o.sync.read_once()
     assert await o.guests() == {MEMBER: False}, "the guest is in no team now"
     assert not await o.reaches(GUEST), "the share by name is gone"
     assert await o.reaches(UNLISTED), "a person no team ever listed did not leave"
+    assert await o.working_for() == {MEMBER, UNLISTED}, "what ran for the guest has ended"
 
 
 async def test_removing_the_app_from_a_team_is_not_its_people_leaving(
@@ -208,9 +230,11 @@ async def test_removing_the_app_from_a_team_is_not_its_people_leaving(
     await o.install("t1", roster_member(MEMBER))
     await o.install("t2", roster_member(GUEST, role="guest"))
     await o.sync.read_once()
+    await o.start_work()
     await o.uninstall("t2")
     assert (await o.guests(), o.woken) == ({}, 1), "the list starts over, soon"
     await o.sync.read_once()
+    assert await o.working_for() == {MEMBER, GUEST}
     assert await o.guests() == {MEMBER: False}, "the team that is left"
     assert await o.reaches(GUEST), "what was shared by name stays"
 
@@ -248,9 +272,11 @@ async def test_a_1_1_chat_keeps_a_person_on_the_list(organisation: Organisation)
     await o.sync.read_once()
     assert await o.guests() == {MEMBER: False, GUEST: True}, "in no team, but in a chat"
 
+    await o.start_work()
     await o.uninstall("a:1guest", by=GUEST)
     assert (await o.guests(), o.woken) == ({MEMBER: False}, 1)
     await o.sync.read_once()
+    assert await o.working_for() == {MEMBER, GUEST}, "an agent in a channel goes on for them"
     assert await o.reaches(GUEST), "ending the chat is not leaving: a share by name stays"
 
     del o.teams.rosters["a:1member"]

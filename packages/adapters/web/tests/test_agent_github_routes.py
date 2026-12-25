@@ -448,7 +448,7 @@ async def test_repository_authority_after_a_web_turn(
             elif case == "departed":
                 await set_role(db, other.account_id, Role.ADMIN)
                 await workspace_members.delete_member(
-                    db, tenant_id=other.tenant_id, platform_user_id="u-77"
+                    db, tenant_id=other.tenant_id, platform_user_id="u-77", now=datetime.now(UTC)
                 )
 
         async with build_fake_anthropic(agents.router.dispatch) as upstream:

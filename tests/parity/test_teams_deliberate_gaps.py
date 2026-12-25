@@ -44,11 +44,16 @@ Teams opens no 1:1 chat across organisations: people from another one are
 answered as members in channels and group chats, but a 1:1 chat naming their
 tenant is refused, and a command answered in the 1:1 chat tells them so.
 
+Teams never says who left the organisation. Its member list comes from reading the
+teams and chats Daimon is in, and is never marked as the whole list. So a person who
+left loses what runs for them at the next reading, and renewal asks no list.
+
 No platform parametrization, no database -- this is a scope check.
 """
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import inspect
 import json
@@ -93,8 +98,28 @@ from fastmcp.exceptions import ToolError
 from microsoft_teams.api import MessageActivity, MessageActivityInput, SentActivity
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# Read by `test_a_removed_member_ends_running_credentials_or_the_gap_is_recorded`.
+TEAMS_DELIBERATE_GAPS = {
+    "member_removal_revocation": "a reading of the rosters finds who left, not an event",
+}
 TENANT = "00000000-0000-0000-0000-000000000001"
 CONTENT_URL = "https://example.sharepoint.com/sites/team/Shared%20Documents/q3.xlsx"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+def test_a_removed_member_ends_running_credentials_or_the_gap_is_recorded(platform: str) -> None:
+    """An adapter loads the whole member list and writes each removal, or its gap is recorded: a
+    removal revokes, and a loaded list stops renewal (`stores.workspace_members`)."""
+    source = REPO_ROOT / "packages/adapters" / platform / "daimon"
+    called = {
+        node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+        for path in source.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute | ast.Name)
+    }
+    rule = {"replace_members", "apply_changes", "delete_member"}
+    gap = platform == "teams" and "member_removal_revocation" in TEAMS_DELIBERATE_GAPS
+    assert called & rule == ({"apply_changes"} if gap else rule)
 
 
 def test_a_teams_group_chat_is_one_session() -> None:

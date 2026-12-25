@@ -143,6 +143,7 @@ async def resolve_agent_mcp_credential(
     `validate_agent_mcp_token`); an OpenAI/Gemini turn requires `provider_turn`.
     `memory_read_only` restamps the turn's origin (`bind_execution_session`)."""
     from daimon.core.mcp_oauth.discovery import list_mcp_tools
+    from daimon.core.turn.ceiling import PINNED_CHAT_TOKEN_MAX_TTL_S
 
     token = read_private_credential(path)
     await validate_agent_mcp_token(
@@ -154,6 +155,7 @@ async def resolve_agent_mcp_credential(
         now=now,
         chat_execution=chat_execution,
         surface=surface,
+        max_ttl_s=PINNED_CHAT_TOKEN_MAX_TTL_S,
     )
     if await list_mcp_tools(destination, token) != frozenset(tools):
         raise ValueError("target MCP catalogue differs from captured source")
@@ -717,8 +719,9 @@ async def mint_agent_mcp_token(
 
     Writes an mcp_tokens row (jti registry) then signs a token carrying
     exactly {sub, agent_id, jti, exp} — no role, no tenant_id. Explicit
-    ``chat_execution`` instead signs ``chat_agent_id`` and requires a TTL of
-    at most 900 seconds, retaining the ordinary source chat tool surface.
+    ``chat_execution`` instead signs ``chat_agent_id`` and limits its lifetime
+    by surface: a provider turn can last 46 minutes. Pinned file validation
+    limits the original lifetime to 15 minutes.
     Existing external agent credentials retain ``agent_id`` and their narrower
     surface; callers must validate the expected mode before provider exposure.
     The verifier re-derives role and tenant from the DB on each request.
@@ -770,9 +773,16 @@ async def mint_agent_mcp_token(
     # agent keys keep their existing restricted agent-chat surface. The signed
     # identity claim selects the mode; both modes use the same registry owner.
     from daimon.core.stores.mcp_tokens import create_mcp_token_row
+    from daimon.core.turn.ceiling import (
+        PINNED_CHAT_TOKEN_MAX_TTL_S,
+        PROVIDER_TURN_TOKEN_MAX_TTL_S,
+    )
 
-    if chat_execution and not 0 < ttl_days * 86400 <= 900:
-        raise ValueError("registered chat execution requires a TTL of at most 900 seconds")
+    max_ttl_s = (
+        PROVIDER_TURN_TOKEN_MAX_TTL_S if surface == "provider_turn" else PINNED_CHAT_TOKEN_MAX_TTL_S
+    )
+    if chat_execution and not 0 < ttl_days * 86400 <= max_ttl_s:
+        raise ValueError(f"registered chat execution requires a TTL of at most {max_ttl_s} seconds")
     if surface is not None and not chat_execution:
         raise ValueError("a provider-turn surface is a chat-execution credential")
     internal = chat_execution or surface is not None
@@ -888,7 +898,7 @@ def registered_agent_claims_match(
     *,
     now: dt.datetime,
     chat_execution: bool,
-    max_ttl_s: int = 900,
+    max_ttl_s: int | None = None,
     allow_session_grant: bool = False,
 ) -> bool:
     """Share the remote credential's exact mint shape with server admission.
@@ -897,7 +907,19 @@ def registered_agent_claims_match(
     Remote chat credentials retain the mint owner's four-claim template and
     bounded registry lifetime; an arbitrary label cannot select the vault mode.
     """
+    from daimon.core.turn.ceiling import (
+        PINNED_CHAT_TOKEN_MAX_TTL_S,
+        PROVIDER_TURN_TOKEN_MAX_TTL_S,
+    )
+
     identity_claim = "chat_agent_id" if chat_execution else "agent_id"
+    surface_cap = (
+        PROVIDER_TURN_TOKEN_MAX_TTL_S
+        if row.surface == "provider_turn"
+        else PINNED_CHAT_TOKEN_MAX_TTL_S
+    )
+    max_ttl_s = surface_cap if max_ttl_s is None else min(max_ttl_s, surface_cap)
+    lifetime_cap = max_ttl_s
     expiry = claims.get("exp")
     expected = {"sub", identity_claim, "jti", "exp"}
     # A provider turn's Slack DM context, as on MA's chat credential. The hold
@@ -928,8 +950,9 @@ def registered_agent_claims_match(
                 return False
             expected.add("confirmed_call")
             max_ttl_s = min(max_ttl_s, CONFIRMED_CALL_MAX_TTL_S)
+            lifetime_cap = min(lifetime_cap, CONFIRMED_CALL_MAX_TTL_S)
     return (
-        0 < max_ttl_s <= 900
+        0 < max_ttl_s <= surface_cap
         and set(claims) == expected
         and claims["sub"] == str(row.account_id)
         and claims[identity_claim] == row.agent_id
@@ -939,7 +962,15 @@ def registered_agent_claims_match(
         and expiry == int(row.expires_at.timestamp())
         and now.timestamp() < expiry <= now.timestamp() + max_ttl_s
         and row.created_at <= now
-        and (not chat_execution or 0 < (row.expires_at - row.created_at).total_seconds() <= 900)
+        and (
+            not chat_execution
+            or 0 < (row.expires_at - row.created_at).total_seconds() <= lifetime_cap
+        )
+        and (
+            row.surface != "provider_turn"
+            or now < row.created_at + dt.timedelta(seconds=PINNED_CHAT_TOKEN_MAX_TTL_S)
+            or (row.renewed_until is not None and row.renewed_until > now)
+        )
     )
 
 
@@ -951,7 +982,7 @@ async def validate_agent_mcp_token(
     scope: Scope,
     agent_id: uuid.UUID,
     now: dt.datetime,
-    max_ttl_s: int = 900,
+    max_ttl_s: int | None = None,
     chat_execution: bool = False,
     surface: McpTokenSurface | None = None,
 ) -> None:
