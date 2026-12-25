@@ -139,23 +139,24 @@ def gateway_cost(usage: Mapping[str, object], cost: str = "cost") -> str | None:
     return None if upstream is None else str(Decimal(reported) + Decimal(upstream))
 
 
-def checked(usage: Usage) -> Usage:
-    """Each subset cut to its total: some upstreams count more reasoning than output, and the
-    totals and the cost still bill the request. The driver takes no larger subset."""
-    cached = min(usage.cached_input_tokens, usage.input_tokens)
-    written = usage.cache_write_tokens
-    return replace(
-        usage,
-        cached_input_tokens=cached,
-        cache_write_tokens=None if written is None else min(written, usage.input_tokens - cached),
-        reasoning_tokens=min(usage.reasoning_tokens, usage.output_tokens),
-    )
+def checked(usage: Usage, reported: bool) -> Usage:
+    """Counts the driver takes. Some upstreams count more reasoning than output, which no price
+    reads: it is cut to the output. More cached or cache-write input than input is refused, as
+    any split of it would price wrong, unless the provider's own cost is the bill (`reported`):
+    then that split is left out and the cost stands."""
+    usage = replace(usage, reasoning_tokens=min(usage.reasoning_tokens, usage.output_tokens))
+    if usage.cached_input_tokens + (usage.cache_write_tokens or 0) <= usage.input_tokens:
+        return usage
+    if not reported or usage.cost_usd is None:
+        raise ValueError("cached input exceeds the input")
+    return replace(usage, cached_input_tokens=0, cache_write_tokens=None)
 
 
 class Meter(ABC):
     """Reads one response's usage from its parsed body or stream events, in order."""
 
     generation_id: str | None = None  # known before the usage, when the stream names it
+    reported = False  # the provider's own cost is the bill
 
     @abstractmethod
     def feed(self, event: Mapping[str, object]) -> None: ...
@@ -205,7 +206,8 @@ class ChatCompletionsMeter(Meter):
                 cost_usd=gateway_cost(usage),
                 upstream_provider=self.provider,
                 generation_id=self.generation_id,
-            )
+            ),
+            self.reported,
         )
 
 
@@ -247,7 +249,8 @@ class ResponsesMeter(Meter):
                 cost_usd=gateway_cost(usage),
                 upstream_provider=text(response.get("provider")),
                 generation_id=text(response.get("id")),
-            )
+            ),
+            self.reported,
         )
 
 
@@ -300,7 +303,8 @@ class MessagesMeter(Meter):
                 cost_usd=gateway_cost(usage),
                 upstream_provider=text(self.message.get("provider")),
                 generation_id=text(self.message.get("id")),
-            )
+            ),
+            self.reported,
         )
 
 
@@ -428,7 +432,7 @@ class Reply:
     def __init__(
         self,
         upstream: httpx.Response,
-        style: ApiStyle,
+        provider: Provider,
         named: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.upstream = upstream
@@ -445,7 +449,8 @@ class Reply:
             if self.refused
             else upstream.headers.get("content-type", "application/json")
         )
-        self.meter = meter(style)
+        self.meter = meter(provider.api)
+        self.meter.reported = provider.price == "reported"
         self.errored = False  # the stream reported a failure
         self.whole = False  # the answer reached its end, with no failure
         self.code: str | int | None = None  # what the provider called its failure
@@ -704,10 +709,12 @@ def recorded_estimate(error: Mapping[str, object]) -> Usage | None:
 
 
 class UnusableRecord(ValueError):
-    """A gateway's record is whole, but a count in it is none: asking again changes nothing."""
+    """A gateway's record is whole, but its counts can't bill: asking again changes nothing."""
 
 
-def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage | None:
+def generation_usage(
+    record: Mapping[str, object], generation_id: str, reported: bool
+) -> Usage | None:
     """A gateway's record of one generation as usage, or None while a count is missing. It
     counts search results, not searches: any result is at least one search."""
     if None in (record.get("native_tokens_prompt"), record.get("native_tokens_completion")):
@@ -724,7 +731,8 @@ def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage 
                 cost_usd=gateway_cost(record, "total_cost"),
                 upstream_provider=text(record.get("provider_name")),
                 generation_id=generation_id,
-            )
+            ),
+            reported,
         )
     except ValueError as exc:
         raise UnusableRecord(str(exc)) from None
@@ -749,7 +757,8 @@ async def look_up(
                 found = await client.get(url, params={"id": generation_id}, headers=dict(auth))
                 if found.status_code == 200:
                     record = fields((parse(found.content) or {}).get("data"))
-                    if (usage := generation_usage(record, generation_id)) is not None:
+                    usage = generation_usage(record, generation_id, provider.price == "reported")
+                    if usage is not None:
                         return usage  # a record still being filled in is asked again
     return None
 
@@ -1010,7 +1019,7 @@ async def forward(
             headers={"content-type": "application/json", **(headers or {}), **auth},
         ) as upstream:
             kept = named if provider.usage_lookup is not None else None
-            reply = Reply(upstream, provider.api, kept and partial(kept, request_id))
+            reply = Reply(upstream, provider, kept and partial(kept, request_id))
             await reply.tell()  # a header names it before the body
             yield reply
             if reply.refused or reply.errored:

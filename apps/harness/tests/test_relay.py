@@ -355,13 +355,13 @@ MESSAGES_EXPECTED = Usage(50, 4, 9, 3, 6, 1, "0.01", "Anthropic", "gen-m")
                         "prompt_tokens": 1200,
                         "completion_tokens": 238,
                         "cost": 0.0002,
-                        "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 400},
+                        "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 300},
                         "completion_tokens_details": {"reasoning_tokens": 274},
                     },
                 }
             ).encode(),
             Usage(1200, 900, 238, 238, 300, 0, "0.0002", "DeepInfra", "gen-c"),
-            id="chat-subsets-larger-than-their-totals",
+            id="chat-more-reasoning-than-output",
         ),
         pytest.param(
             "responses",
@@ -411,6 +411,33 @@ async def test_meters_read_gateway_usage(
     result = await call(httpx.MockTransport(respond), style)
     assert result.response is not None and result.response.content == answer
     assert usage_of(result) == expected
+
+
+@pytest.mark.parametrize("cached,written", [(101, 0), (0, 101), (60, 41)])
+@pytest.mark.parametrize("price", ["table", "reported"])
+@pytest.mark.parametrize("cost", ["0.5", None])
+async def test_more_cached_input_than_input_bills_only_by_a_reported_cost(
+    cached: int, written: int, price: PriceSource, cost: str | None
+) -> None:
+    """Such a split would price wrong, so the estimate stands in for it."""
+    details: JsonValue = {"cached_tokens": cached, "cache_write_tokens": written}
+    counts: JsonValue = {
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "cost": cost,
+        "prompt_tokens_details": details,
+    }
+    body = {"id": "gen-c", "choices": [{"finish_reason": "stop"}], "usage": counts}
+    result = await call(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=body)),
+        "chat_completions",
+        price=price,
+    )
+    usage = usage_of(result)
+    if price == "reported" and cost is not None:
+        assert usage == Usage(100, 0, 20, 0, None, 0, cost, None, "gen-c")
+    else:
+        assert usage.estimated and (usage.input_tokens, usage.cost_usd) != (100, cost)
 
 
 async def test_free_provider_reports_zero_cost() -> None:

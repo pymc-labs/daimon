@@ -78,6 +78,7 @@ from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from structlog.testing import capture_logs
 
+from . import selfhosted_e2e as kit
 from .selfhosted_e2e import (
     ASK,
     CHANNEL,
@@ -102,8 +103,8 @@ async def e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[E2E]:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as kit:
-        yield kit
+    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as running:
+        yield running
 
 
 async def test_a_reply_reaches_the_conversation(e2e: E2E) -> None:
@@ -130,19 +131,55 @@ async def test_usage_is_settled_once_at_the_listed_price_with_the_markup(e2e: E2
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
 
 
-async def test_a_whole_answer_whose_cached_input_exceeds_its_input_bills_as_reported(
-    e2e: E2E,
-) -> None:
+async def test_a_listed_price_never_bills_an_answer_with_more_cached_than_input(e2e: E2E) -> None:
+    """No split of such counts is right: the estimate bills, then the gateway's record."""
     e2e.pi.script(replying("Done"))
-    odd = Usage(input_tokens=1000, cached_input_tokens=1001, output_tokens=200)
+    odd = Usage(input_tokens=1000, cached_input_tokens=1001, output_tokens=200, id="gen-odd")
     e2e.gateway.script([say("Done", usage=odd)])
 
     reply = await e2e.reply("Work")
 
     assert reply.outcome.state.error is None and "Done" in reply.text
-    [debit] = await e2e.ledger()
-    assert debit.reason == "turn_debit" and debit.delta_usd < 0
+    async with e2e.sessionmaker() as db:
+        since = datetime.now(UTC) - timedelta(hours=1)
+        [turn] = await list_turn_usage(db, tenant_id=e2e.tenant_id, since=since)
+    assert (turn.output_tokens, turn.cache_read_input_tokens) == (1, 0), "of the text it saw"
+    assert turn.input_tokens and await e2e.paid() == cost(turn.input_tokens, 1) * MARKUP
+    assert await e2e.estimated()
+
+    e2e.gateway.generations["gen-odd"] = {
+        "native_tokens_prompt": 2000,
+        "native_tokens_cached": 1000,
+        "native_tokens_completion": 200,
+        "total_cost": 0.0042,
+    }
+    await e2e.start_harness()  # asks at once
+    await asyncio.gather(*relay.settling.values())
+    await e2e.late_usage()
+
+    assert await e2e.paid() == cost(2000, 200, cached=1000) * MARKUP
     assert not await e2e.estimated()
+
+
+async def test_a_reported_cost_bills_an_answer_with_more_cached_than_input(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prices = kit.PROVIDERS.replace('price = "table"', 'price = "reported"')
+    monkeypatch.setattr(kit, "PROVIDERS", prices)
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as e2e:
+        e2e.pi.script(replying("Done"))
+        charged = Decimal("0.0042")
+        odd = Usage(input_tokens=1000, cached_input_tokens=1001, output_tokens=200, cost=charged)
+        e2e.gateway.script([say("Done", usage=odd)])
+
+        await e2e.reply("Work")
+
+        assert await e2e.paid() == charged * MARKUP, "the gateway's own number"
+        assert not await e2e.estimated()
 
 
 async def test_a_turn_the_harness_refuses_logs_the_harnesss_reason(

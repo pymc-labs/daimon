@@ -85,7 +85,7 @@ MODEL = "openrouter/m"
 """The model Daimon admits: model `m` of the harness's gateway preset, at the fake gateway."""
 OTHER_MODEL = "openrouter/m2"
 """Another model the harness lists, at the same gateway and price."""
-INPUT_USD, OUTPUT_USD = Decimal(2), Decimal(10)
+INPUT_USD, CACHED_USD, OUTPUT_USD = Decimal(2), Decimal("0.2"), Decimal(10)
 """What the harness lists the model at, USD per million tokens."""
 MARKUP = Decimal("1.5")
 PLATFORM: Platform = "slack"
@@ -101,7 +101,7 @@ price = "table"
 [[provider.model]]
 id = "m"
 supports = ["tools"]
-price = {{ input = "2", output = "10", as_of = "2026-12-01" }}
+price = {{ input = "2", cache_read = "0.2", output = "10", as_of = "2026-12-01" }}
 [[provider.model]]
 id = "m2"
 supports = ["tools"]
@@ -343,9 +343,11 @@ class E2E:
         return -sum((row.delta_usd for row in await self.ledger()), Decimal(0))
 
 
-def cost(input_tokens: int, output_tokens: int) -> Decimal:
-    """What a request costs at the listed price, before the markup."""
-    return (input_tokens * INPUT_USD + output_tokens * OUTPUT_USD) / 1_000_000
+def cost(input_tokens: int, output_tokens: int, cached: int = 0) -> Decimal:
+    """What a request costs at the listed price, `cached` of its input read from the cache,
+    before the markup."""
+    fresh = (input_tokens - cached) * INPUT_USD
+    return (fresh + cached * CACHED_USD + output_tokens * OUTPUT_USD) / 1_000_000
 
 
 @contextmanager
