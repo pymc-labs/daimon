@@ -94,6 +94,7 @@ from mux.drivers.selfhosted import (
 )
 from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, Workers
 from mux.errors import (
+    CERTIFICATE_UNVERIFIED,
     BindingConflict,
     ContinuityLost,
     MuxError,
@@ -545,11 +546,15 @@ async def prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTur
         raise AdmissionDenied(reason="backend_unsupported") from error
     except ProviderError as error:
         # The harness could not serve the thread's saved session: nothing was sent.
-        if not error.retryable:
+        if error.native_code == CERTIFICATE_UNVERIFIED:
+            cause = "certificate_unverified"
+        elif error.retryable:
+            cause = "provider_busy" if error.category == "rate_limited" else "harness_unreachable"
+        else:
             raise
         raise AdmissionDenied(
             reason="backend_unsupported",
-            cause="provider_busy" if error.category == "rate_limited" else "preparation_busy",
+            cause=cause,
             provider=SELFHOSTED.provider,
         ) from error
 

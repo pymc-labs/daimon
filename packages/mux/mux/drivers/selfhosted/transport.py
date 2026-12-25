@@ -18,7 +18,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from mux.contracts.errors import ProviderErrorCategory
 from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, POOL_FULL
-from mux.errors import ProviderError
+from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError, certificate_unverified
 
 _JSON = TypeAdapter[JsonValue](JsonValue)
 TokenProvider = Callable[[], Awaitable[str]]
@@ -222,7 +222,11 @@ class DirectTransport:
                     continue
                 checked(response)
                 return _JSON.validate_json(response.content)
-            except (httpx.HTTPError, TimeoutError):
+            except (httpx.HTTPError, TimeoutError) as error:
+                if certificate_unverified(error):
+                    raise ProviderError(
+                        "upstream", retryable=False, native_code=CERTIFICATE_UNVERIFIED
+                    ) from None
                 if replay and attempt < 5:
                     delay = random.uniform(0.1, min(2.0, 0.1 * 2**attempt))
                     remaining = (

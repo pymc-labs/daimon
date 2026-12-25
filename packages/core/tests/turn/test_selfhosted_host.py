@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import uuid
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
@@ -472,27 +473,47 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
     assert wire.posts == 0
 
 
+AGENT_SERVER_BUSY = "Daimon's agent server is busy with other conversations."
+AGENT_SERVER_DOWN = "Daimon's agent server isn't available right now."
+CERTIFICATE_NOTICE = (
+    "Daimon can't verify the certificate of a server this agent needs.",
+    "Ask whoever runs Daimon to fix that certificate.",
+)
+
+
 @pytest.mark.parametrize(
-    ("reply", "cause", "words"),
+    ("reply", "cause", "title", "next_step"),
     [
-        ({"detail": "pool_full"}, "provider_busy", "busy with other conversations"),
-        ({"detail": "pool_start_failed"}, "preparation_busy", "just now"),
-        (None, "preparation_busy", "just now"),
+        ("pool_full", "provider_busy", AGENT_SERVER_BUSY, "Try again in a minute."),
+        ("pool_start_failed", "harness_unreachable", AGENT_SERVER_DOWN, "Try again in a minute."),
+        ("down", "harness_unreachable", AGENT_SERVER_DOWN, "Try again in a minute."),
+        ("certificate", "certificate_unverified", *CERTIFICATE_NOTICE),
     ],
 )
-@pytest.mark.parametrize("composed", ["memory"], indirect=True)
-async def test_a_harness_that_cannot_serve_a_saved_thread_says_to_try_again(
-    composed, reply, cause, words
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_harness_that_cannot_serve_reads_the_same_in_a_new_and_an_old_thread(
+    composed, reply, cause, title, next_step
 ):
-    """Reading the thread's session comes before the reply's own error handling."""
+    """An old thread's session is read before the reply starts, a new one's as it starts."""
     request, wire, _, _ = composed
-    await prepare_selfhosted(request)
+    calls = []
 
     def refuse(call):
-        if reply is None:
+        calls.append(call)
+        if reply == "down":
             raise httpx.ConnectError("down", request=call)
-        return httpx.Response(503, json=reply, headers={"Retry-After": "0"})
+        if reply == "certificate":
+            raise httpx.ConnectError("tls", request=call) from ssl.SSLCertVerificationError("bad")
+        return httpx.Response(503, json={"detail": reply}, headers={"Retry-After": "0"})
 
+    wire.intercept = refuse
+    notice = await failed_reply(request)
+    assert (notice.title, notice.next_step) == (title, next_step)
+    assert wire.posts == 0
+    assert reply != "certificate" or len(calls) == 1, "no retry verifies a certificate"
+
+    wire.intercept = None
+    await prepare_selfhosted(request)
     wire.intercept = refuse
     with pytest.raises(AdmissionDenied) as denied:
         await prepare_selfhosted(request)
@@ -503,7 +524,7 @@ async def test_a_harness_that_cannot_serve_a_saved_thread_says_to_try_again(
         cause=denied.value.cause,
         provider=denied.value.provider,
     )
-    assert words in text and text.endswith("Try again in a minute.")
+    assert text == f"{title}\n\n{next_step}"
 
 
 async def failed_reply(request):
@@ -542,32 +563,6 @@ async def failed_reply(request):
     await drain_outcomes()
     [(state, error)] = lifecycle.terminal_failures
     return render_termination_notice(state.termination, state=state, error=error)
-
-
-@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
-async def test_a_new_thread_on_a_full_harness_says_it_is_busy(composed):
-    request, wire, _, _ = composed
-    wire.intercept = lambda _: httpx.Response(
-        503, json={"detail": "pool_full"}, headers={"Retry-After": "0"}
-    )
-    notice = await failed_reply(request)
-    assert notice.title == "Daimon's AI service is busy."
-    assert notice.next_step == "Try again in a minute."
-    assert wire.posts == 0
-
-
-@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
-async def test_a_new_thread_on_an_unreachable_harness_never_says_it_may_still_work(composed):
-    request, wire, _, _ = composed
-
-    def refuse(call):
-        raise httpx.ConnectError("down", request=call)
-
-    wire.intercept = refuse
-    notice = await failed_reply(request)
-    assert notice.title == "Daimon's AI service failed on this reply."
-    assert notice.next_step == "@mention Daimon to try again."
-    assert wire.posts == 0
 
 
 @pytest.mark.parametrize("composed", ["postgres"], indirect=True)

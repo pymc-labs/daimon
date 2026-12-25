@@ -12,7 +12,7 @@ import re
 import sys
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 
 from daimon.core.errors import DaimonError
 from daimon.core.scope import ConfigTier
@@ -82,6 +82,11 @@ BackendRefusalCause = Literal[
     # A sealed channel or thread whose environment is limited and isn't the self-hosted
     # setup's, which every self-hosted reply runs in: that network was never confirmed.
     "network_limits",
+    # The self-hosted harness gave no usable answer: "unavailable, try again".
+    "harness_unreachable",
+    # A server the turn needs, the harness or Daimon's own tools, shows a certificate that
+    # does not verify: whoever runs Daimon fixes it, never a retry.
+    "certificate_unverified",
     # The provider key is serving as many turns as Daimon allows: "busy, try again".
     "provider_busy",
     # The provider asked for a pause on this key and model: "try again shortly".
@@ -93,6 +98,8 @@ BackendRefusalCause = Literal[
     # allowlist no longer matches: "pick another model".
     "model_unavailable",
 ]
+#: The same reason on a reply already under way, as its `ProviderError.native_code`.
+HARNESS_UNREACHABLE: Final = "harness_unreachable"
 MissingConfigPart = Literal["agent", "environment"]
 
 

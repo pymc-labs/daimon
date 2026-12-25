@@ -1,10 +1,12 @@
 """A switched agent's turn prepares its target from the source as it is now."""
 
 import json
+import ssl
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 from daimon.core.agent_guidance import apply_credential_guidance
 from daimon.core.channel_backend import (
@@ -13,6 +15,7 @@ from daimon.core.channel_backend import (
     resolve_turn_backend,
 )
 from daimon.core.config import McpSettings
+from daimon.core.errors import TurnError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.scope import ResolvedConfig
@@ -295,6 +298,20 @@ async def test_local_agent_pool_timeout_reports_preparation_busy(switched_reques
     assert refused.value.cause == "preparation_busy"
     assert refused.value.__cause__ is error
     assert not constructions and not targets
+
+
+@pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)
+async def test_a_certificate_that_does_not_verify_is_not_a_blip(switched_request, monkeypatch):
+    """Daimon's own tools are read over its public address: a retry never fixes its certificate."""
+    from daimon.testing.db import fail_agent_checkout
+
+    error = TurnError(kind="upstream")
+    error.__cause__ = httpx.ConnectError("tls")
+    error.__cause__.__cause__ = ssl.SSLCertVerificationError("bad")
+    fail_agent_checkout(monkeypatch, "retrieve", error)
+    with pytest.raises(AdmissionDenied) as refused:
+        await read_preparation_counterpart(switched_request[0])
+    assert refused.value.cause == "certificate_unverified"
 
 
 @pytest.mark.parametrize("switched_request", [{"record": True}], indirect=True)

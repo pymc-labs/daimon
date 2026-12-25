@@ -13,7 +13,12 @@ from daimon.core.errors import TurnError
 from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
-from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
+from daimon.core.turn.errors import (
+    HARNESS_UNREACHABLE,
+    AdmissionDenialReason,
+    AdmissionDenied,
+    BackendRefusalCause,
+)
 from daimon.core.turn.host_spend_cap import SpendLimitPassed
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
@@ -27,10 +32,11 @@ from mux.drivers.selfhosted.wire import (
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
+    POOL_FULL,
     SANDBOX_LOST,
     THREAD_TOO_LONG,
 )
-from mux.errors import ProviderError
+from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
@@ -272,6 +278,17 @@ _PREPARATION_FAILED_UNREFERENCED = _Copy(
     "Daimon couldn't get {agent_mid} ready on {provider}.",
     "Try again; if it keeps happening, tell {who}.",
 )
+# One notice each for a new thread's reply (`selfhosted_copy`) and an old one's refusal.
+_HARNESS_BUSY = _Copy(
+    "Daimon's agent server is busy with other conversations.", "Try again in a minute."
+)
+_HARNESS_UNREACHABLE = _Copy(
+    "Daimon's agent server isn't available right now.", "Try again in a minute."
+)
+_CERTIFICATE = _Copy(
+    "Daimon can't verify the certificate of a server this agent needs.",
+    "Ask whoever runs Daimon to fix that certificate.",
+)
 # A provider refusal names its real cause and the chat words that fix it.
 _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
     "channel_pin": _Copy(
@@ -304,6 +321,8 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "This channel is pinned to {provider}, which isn't set up for it yet.",
         'Ask whoever runs Daimon to set it up, or ask {who} to say "clear this channel\'s pin".',
     ),
+    "harness_unreachable": _HARNESS_UNREACHABLE,
+    "certificate_unverified": _CERTIFICATE,
     "provider_busy": _Copy(
         "{Provider} is busy with other conversations right now.",
         "Try again in a minute.",
@@ -340,8 +359,9 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         ' say "switch {agent_mid} to {default}".',
     ),
 }
-# A self-hosted turn's two refusals that name the install, not a provider key.
+# A self-hosted turn's refusals that name the install, not a provider key.
 _SELFHOSTED_REFUSALS: dict[str, _Copy] = {
+    "provider_busy": _HARNESS_BUSY,
     "provider_daily_ceiling_reached": _Copy(
         "Today's self-hosted budget for this Daimon install is used up.",
         "It resets at midnight UTC; use another provider until then.",
@@ -686,6 +706,9 @@ def render_termination_notice(
 
 
 _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
+    POOL_FULL: (_HARNESS_BUSY.title, _HARNESS_BUSY.next_step),
+    HARNESS_UNREACHABLE: (_HARNESS_UNREACHABLE.title, _HARNESS_UNREACHABLE.next_step),
+    CERTIFICATE_UNVERIFIED: (_CERTIFICATE.title, _CERTIFICATE.next_step),
     # The harness sealed the conversation: its tools would not stop.
     CLEANUP_EXHAUSTED: (
         "This conversation's tools stopped responding.",
@@ -730,8 +753,10 @@ def selfhosted_copy(error: BaseException | None) -> tuple[str, str] | None:
                 "so Daimon stopped it.",
                 "Ask whoever runs Daimon to raise the limit, or ask for less at once.",
             )
-        if isinstance(cause, ProviderError) and cause.native_code in _SELFHOSTED_COPY:
-            return _SELFHOSTED_COPY[cause.native_code]
+        if isinstance(cause, ProviderError):
+            for code in (cause.native_code, cause.native_error_code):
+                if code in _SELFHOSTED_COPY:
+                    return _SELFHOSTED_COPY[code]
     return None
 
 

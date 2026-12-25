@@ -120,6 +120,10 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
                 else ask,
                 way_back,
             )
+        case "harness_unreachable" | "certificate_unverified":
+            return _shared(err)
+        case "provider_busy" if err.provider == LOOP.provider:
+            return _shared(err)
         case "provider_busy":
             return _refusal(
                 f"{named} is busy with other chats.", _NO_ANSWER, "Try again in a minute."

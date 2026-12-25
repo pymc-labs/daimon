@@ -52,7 +52,12 @@ from mux.contracts.resources import (
     ResourceBinding,
     ToolSpec,
 )
-from mux.errors import InvalidConfig, MuxError, UnsupportedCapability
+from mux.errors import (
+    InvalidConfig,
+    MuxError,
+    UnsupportedCapability,
+    certificate_unverified,
+)
 from mux.profiles import (
     DAIMON_RECORD_PROVIDERS,
     PROFILES,
@@ -2476,7 +2481,8 @@ async def read_preparation_counterpart(
         # with fixed labels only (class, our frame, SQLSTATE; never its text) so
         # its real cause is never lost (smoke dce44708 J2: four inner causes logged
         # as "redacted"), and say busy when a retry can clear it.
-        busy = transient_failure(error)
+        unverified = certificate_unverified(error)
+        busy = not unverified and transient_failure(error)
         log.warning(
             "turn.preparation_counterpart_error",
             causes=backend_refusal_causes(error),
@@ -2489,7 +2495,11 @@ async def read_preparation_counterpart(
         )
         raise AdmissionDenied(
             reason="backend_unsupported",
-            cause="preparation_busy" if busy else "preparation_failed",
+            cause="certificate_unverified"
+            if unverified
+            else "preparation_busy"
+            if busy
+            else "preparation_failed",
         ) from error
 
 
