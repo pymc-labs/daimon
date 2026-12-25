@@ -8,8 +8,7 @@ from daimon.adapters.discord.privacy_panel.embeds import (
     build_deleted_state_container,
     build_post_delete_container,
 )
-from daimon.core.ma import SessionDeletionReport
-from daimon.core.purge import AccountPurgeResult, AccountPurgeWithPendingMemory, PurgeReport
+from daimon.core.purge import AccountPurgeResult, PurgeReport
 
 
 def _text_displays(container: discord.ui.Container[discord.ui.LayoutView]) -> list[str]:
@@ -22,63 +21,28 @@ def _joined_text(container: discord.ui.Container[discord.ui.LayoutView]) -> str:
 
 
 def _make_result(**purge_kwargs: int) -> AccountPurgeResult:
-    """Build an AccountPurgeResult with empty sessions and given PurgeReport fields."""
+    """Build an AccountPurgeResult with the given PurgeReport fields."""
     return AccountPurgeResult(db=PurgeReport(**purge_kwargs))
 
 
-_MEMORY_WARNING = (
-    "We could not confirm deletion of all your personal memories "
-    "from Anthropic. Ask the person who runs research-bot to check."
-)
-
-
 @pytest.mark.parametrize("queued", [False, True])
-@pytest.mark.parametrize("memory_pending", [False, True])
-@pytest.mark.parametrize(
-    ("failed", "upstream_error", "transcript_warning"),
-    [
-        (0, False, None),
-        (1, False, "We could not delete 1 chat transcript from Anthropic."),
-        (0, True, "We could not confirm deletion of all chat transcripts from Anthropic."),
-    ],
-)
+@pytest.mark.parametrize("memory_left", [False, True])
 def test_post_delete_container_reports_saved_receiver_requests(
-    queued: bool,
-    memory_pending: bool,
-    failed: int,
-    upstream_error: bool,
-    transcript_warning: str | None,
+    queued: bool, memory_left: bool
 ) -> None:
-    result_type = AccountPurgeWithPendingMemory if memory_pending else AccountPurgeResult
-    result = result_type(
+    result = AccountPurgeResult(
         db=PurgeReport(accounts=1),
         receiver_cleanup_queued=queued,
-        sessions=SessionDeletionReport(deleted=2, failed=failed, upstream_error=upstream_error),
+        memory_left=memory_left,
+        conversations_left=True,
     )
     rendered = _joined_text(build_post_delete_container(result, bot_display_name="research-bot"))
-    title = (
-        "## ⚠ Deletion incomplete"
-        if transcript_warning or memory_pending
-        else "## ✅ Account deleted"
-    )
+    title = "## ⚠ Deletion incomplete" if memory_left else "## ✅ Account deleted"
     assert rendered.splitlines()[0] == title
-    assert rendered.count("✓ 2 conversation transcript(s) deleted from Anthropic") == 1
-    assert rendered.count(_MEMORY_WARNING) == int(memory_pending)
-    if transcript_warning:
-        assert (
-            rendered.count(
-                "Your research-bot account was deleted, but chat transcript deletion is incomplete."
-            )
-            == 1
-        )
-        assert rendered.count(transcript_warning) == 1
-        if memory_pending:
-            assert rendered.index(transcript_warning) < rendered.index(_MEMORY_WARNING)
-    else:
-        assert rendered.count("Your research-bot account has been deleted.") == 1
-        assert rendered.count("You can start again by using research-bot.") == 1
-        assert "chat transcript deletion is incomplete" not in rendered
-        assert "We could not confirm deletion of all chat transcripts" not in rendered
+    assert rendered.count("Your research-bot account has been deleted.") == 1
+    assert rendered.count("You can start again by using research-bot.") == 1
+    (left,) = result.still_deleting("research-bot")
+    assert rendered.count(f"-# {left}") == 1
     receipt = (
         "-# Requests to delete your account records on connected servers were saved. "
         "This receipt confirms local deletion only. You don't need to submit the request again."
@@ -86,10 +50,7 @@ def test_post_delete_container_reports_saved_receiver_requests(
     assert rendered.count(receipt) == int(queued)
     if queued:
         assert rendered.index(receipt) < rendered.index("Usage records are retained")
-    if memory_pending:
-        assert rendered.index(_MEMORY_WARNING) < rendered.index("Usage records are retained")
-        if queued:
-            assert rendered.index(_MEMORY_WARNING) < rendered.index(receipt)
+        assert rendered.index(left) < rendered.index(receipt)
 
 
 def test_post_delete_container_has_no_stripe() -> None:
@@ -153,63 +114,6 @@ def test_post_delete_container_no_pii_beyond_header() -> None:
     checklist_texts = "\n".join(texts[1:]) if len(texts) > 1 else ""
     assert "carlos" not in checklist_texts, (
         f"Checklist rows must not contain user_name (counts only, no PII); got {checklist_texts!r}"
-    )
-
-
-def test_post_delete_container_reports_session_transcripts_deleted() -> None:
-    """When sessions.deleted > 0 the container reports the count."""
-    result = AccountPurgeResult(
-        db=PurgeReport(accounts=1),
-        sessions=SessionDeletionReport(deleted=3, failed=0),
-    )
-    container = build_post_delete_container(result)
-    joined = _joined_text(container)
-    assert "3 conversation transcript(s) deleted" in joined, (
-        f"When sessions.deleted > 0, container must report the count; got {joined!r}"
-    )
-
-
-@pytest.mark.parametrize("failed", [1, 3])
-def test_post_delete_container_reports_session_transcript_failures(failed: int) -> None:
-    result = AccountPurgeResult(
-        db=PurgeReport(accounts=1),
-        sessions=SessionDeletionReport(deleted=2, failed=failed),
-    )
-    container = build_post_delete_container(result)
-    joined = _joined_text(container)
-    noun = "chat transcript" if failed == 1 else "chat transcripts"
-    assert "## ⚠ Deletion incomplete" in joined
-    assert "Your daimon account was deleted, but chat transcript deletion is incomplete." in joined
-    assert f"We could not delete {failed} {noun} from Anthropic." in joined
-    assert "You do not need to retry while daimon keeps trying." in joined
-    assert "re-run /privacy" not in joined
-
-
-@pytest.mark.parametrize("failed", [0, 3])
-def test_post_delete_container_discloses_upstream_error_without_retry_hint(failed: int) -> None:
-    result = AccountPurgeResult(
-        db=PurgeReport(accounts=1),
-        sessions=SessionDeletionReport(deleted=0, failed=failed, upstream_error=True),
-    )
-    container = build_post_delete_container(result)
-    joined = _joined_text(container)
-    assert "## ⚠ Deletion incomplete" in joined
-    assert "Your daimon account was deleted, but chat transcript deletion is incomplete." in joined
-    assert "We could not confirm deletion of all chat transcripts from Anthropic." in joined
-    assert "Ask the person who runs daimon to check and help remove them." in joined
-    assert "We could not delete 3 chat transcripts" not in joined
-
-
-def test_post_delete_container_upstream_error_row_absent_when_clean() -> None:
-    """No upstream_error row when the upstream phase completed."""
-    result = AccountPurgeResult(
-        db=PurgeReport(accounts=1),
-        sessions=SessionDeletionReport(deleted=2, failed=0),
-    )
-    container = build_post_delete_container(result)
-    joined = _joined_text(container)
-    assert "could not confirm deletion" not in joined, (
-        f"clean upstream phase must not render the upstream_error row; got {joined!r}"
     )
 
 

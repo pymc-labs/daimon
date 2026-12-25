@@ -368,8 +368,8 @@ async def test_deleting_says_which_sign_ins_are_still_at_anthropic(rig: Rig) -> 
         )
         assert done.status_code == 200, done.text
         assert done.json()["warnings"] == [
-            "We could not delete all your saved sign-ins from Anthropic.",
-            "You do not need to retry while Daimon keeps trying.",
+            "Daimon is still deleting your saved sign-ins and conversations from Anthropic. "
+            "You do not need to do anything."
         ]
 
 

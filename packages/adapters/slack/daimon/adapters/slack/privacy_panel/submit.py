@@ -216,8 +216,6 @@ async def run_purge_and_update(
                 routines=result.db.routines,
                 links=result.db.principal_links,
                 user_skills=result.db.user_skills,
-                sessions_deleted=result.sessions.deleted,
-                sessions_failed=result.sessions.failed,
             )
             view = build_post_delete_view(
                 result, display_name=resolve_bot_display_name(runtime.settings)

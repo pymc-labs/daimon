@@ -57,7 +57,7 @@ const sameCounts: DeletePreview = {
 
 const receiverScope = "Connected servers may also have records about your account, such as sign-ins, links and search receipts. Deletion requests to those servers may finish later. Copied messages and files follow their original sources."
 const receiverReceipt = "Requests to delete your account records on connected servers were saved. This receipt confirms local deletion only. You don't need to submit the request again."
-const stillThere = "We could not delete all your saved sign-ins from Anthropic."
+const stillThere = "Daimon is still deleting your conversations from Anthropic. You do not need to do anything."
 const localReceipt = "Your account was deleted from this workspace."
 
 function LocationState() {

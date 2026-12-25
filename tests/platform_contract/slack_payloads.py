@@ -344,12 +344,10 @@ def privacy_delete_modal() -> Any:
 @entry("privacy_post_delete", "slack", "view")
 def privacy_post_delete() -> Any:
     from daimon.adapters.slack.privacy_panel.views import build_post_delete_view
-    from daimon.core.ma import SessionDeletionReport
     from daimon.core.purge import AccountPurgeResult, PurgeReport
 
     result = AccountPurgeResult(
-        db=PurgeReport(accounts=1),
-        sessions=SessionDeletionReport(failed=3, upstream_error=False),
+        db=PurgeReport(accounts=1), vaults_left=True, conversations_left=True
     )
     return build_post_delete_view(result, display_name="research-bot")
 

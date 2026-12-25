@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import re
 import uuid
 
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core import purge
 from daimon.core._models import PrivacySessionDelete
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.mcp_vault import account_vault_name
 from daimon.core.purge import (
     AccountPurgeResult,
-    AccountPurgeWithPendingMemory,
     PurgeReport,
     purge_account,
     sweep_privacy_session_deletes,
@@ -23,8 +24,8 @@ from daimon.core.stores import privacy_session_deletes
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_cli_principal, make_tenant
 from daimon.testing.mcp_sign_ins import SignInVaults
-from mux.testing.drivers.anthropic.ma import MARouter, list_response
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 _AGENT = uuid.UUID(int=0xA1)
@@ -141,8 +142,7 @@ async def test_deleting_an_account_deletes_its_own_vaults_and_no_other(world: Wo
         result = await world.delete(vaults.client())
 
     assert _named(vaults) == not_mine | unsure
-    assert result.cleanup_warnings("Daimon") == []
-    assert not await world.queued()
+    assert not result.vaults_left
     left = {entry["vault_id"] for entry in logs if entry["event"] == "purge.vault_left"}
     assert left == {ids[name] for name in unsure}, "each one left in doubt is logged"
 
@@ -160,10 +160,7 @@ async def test_a_vault_that_was_not_deleted_is_told_and_retried(world: World, re
     result = await world.delete(vaults.client())
 
     assert len(vaults.vaults) == (1 if refused == "one vault" else 2), "one failure stops no other"
-    assert result.db.accounts == 1 and not result.sessions.upstream_error
-    assert result.cleanup_warnings("Daimon")[0] == (
-        "We could not delete all your saved sign-ins from Anthropic."
-    )
+    assert result.db.accounts == 1 and result.vaults_left
     assert await world.queued(), "the clean-up is kept for the next pass"
     recovered = _vaults()
     recovered.vaults, recovered.credentials = vaults.vaults, vaults.credentials
@@ -180,7 +177,7 @@ async def test_a_vault_that_is_already_gone_counts_as_deleted(world: World) -> N
     vaults = _vaults(router)
     result = await world.delete(vaults.client())
     assert vaults.calls == 1, "it asked to delete it"
-    assert result.cleanup_warnings("Daimon") == [] and not await world.queued()
+    assert not result.vaults_left
 
 
 async def test_an_archived_vault_goes_too(world: World) -> None:
@@ -192,7 +189,7 @@ async def test_an_archived_vault_goes_too(world: World) -> None:
     vaults.add_vault({"display_name": other} | archived)
     result = await world.delete(vaults.client())
     assert _named(vaults) == {other}
-    assert result.cleanup_warnings("Daimon") == [] and not await world.queued()
+    assert not result.vaults_left
 
 
 async def test_vaults_in_the_previous_anthropic_workspace_go_too(world: World) -> None:
@@ -200,7 +197,7 @@ async def test_vaults_in_the_previous_anthropic_workspace_go_too(world: World) -
     now.hold(world.account_id, _AGENT)
     before.hold(world.account_id, _AGENT)
     before.refusing = True
-    assert (await world.delete(now.client(), before.client())).cleanup_warnings("Daimon")
+    assert (await world.delete(now.client(), before.client())).vaults_left
     assert not now.vaults and before.vaults and await world.queued()
     before.refusing = False
     await sweep_privacy_session_deletes(
@@ -209,14 +206,90 @@ async def test_vaults_in_the_previous_anthropic_workspace_go_too(world: World) -
     assert not before.vaults and not await world.queued()
 
 
-async def test_the_vaults_go_even_while_a_conversation_cannot_be_deleted(world: World) -> None:
-    router = MARouter()
-    router.add("GET", "/v1/agents", lambda _r, _m: _refusal())
+async def test_the_answer_does_not_wait_for_the_conversations(world: World) -> None:
+    """Listing them can take minutes, so the queue does it; the sign-ins go before the answer."""
+    router, asked = MARouter(), list[str]()
+
+    def conversations(request: httpx.Request, _: re.Match[str]) -> httpx.Response:
+        asked.append(request.url.path)
+        return _refusal()
+
+    router.add("GET", "/v1/agents", conversations)
     vaults = SignInVaults(router)
     vaults.hold(world.account_id, _AGENT)
+
     result = await world.delete(vaults.client())
-    assert result.sessions.upstream_error and not result.sessions.vaults_left
-    assert not vaults.vaults and await world.queued()
+
+    assert not asked and not vaults.vaults
+    assert result.still_deleting("Daimon") == [
+        "Daimon is still deleting your conversations from Anthropic. "
+        "You do not need to do anything."
+    ]
+    assert not result.incomplete, "nothing went wrong"
+    await sweep_privacy_session_deletes(vaults.client(), world.sessions)
+    assert asked and await world.queued(), "a list that fails is tried again"
+
+
+async def test_a_slow_vault_list_is_left_to_the_queue(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(purge, "ANSWER_WAIT_S", 0.1)
+
+    async def never(_: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    async with asyncio.timeout(3):
+        result = await world.delete(build_fake_anthropic(never))
+    assert result.db.accounts == 1 and result.vaults_left and await world.queued()
+    vaults = _vaults()
+    vaults.hold(world.account_id, _AGENT)
+    await sweep_privacy_session_deletes(vaults.client(), world.sessions)
+    assert not vaults.vaults and not await world.queued()
+
+
+async def test_a_sweep_lists_the_vaults_once_and_deletes_them_before_any_conversation(
+    world: World,
+) -> None:
+    second = World(world.session, world.sessions)
+    await second.open()
+    vaults, calls = _vaults(), list[str]()
+    for each in (world, second):
+        vaults.hold(each.account_id, _AGENT)
+        await each.delete(vaults.client().with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER))
+
+    def record(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        return vaults.router.dispatch(request)
+
+    await sweep_privacy_session_deletes(build_fake_anthropic(record), world.sessions)
+
+    assert calls[:3] == [
+        "GET /v1/vaults",
+        "DELETE /v1/vaults/vlt_0001",
+        "DELETE /v1/vaults/vlt_0003",
+    ]
+    assert "GET /v1/agents" in calls and calls.count("GET /v1/vaults") == 1
+    assert not await world.queued() and not await second.queued()
+
+
+async def test_two_sweeps_at_once_do_no_harm(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as db:
+        world = World(db, sessions)
+        await world.open()
+        vaults = _vaults()
+        vaults.hold(world.account_id, _AGENT)
+        client = vaults.client()
+        await world.delete(client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER))
+        with capture_logs() as logs:
+            await asyncio.gather(
+                *(sweep_privacy_session_deletes(client, sessions) for _ in range(2))
+            )
+        assert not vaults.vaults and not await world.queued()
+        assert not [entry for entry in logs if entry["log_level"] in ("warning", "error")]
 
 
 async def test_a_version_without_vault_deletion_cannot_finish_owed_work(world: World) -> None:
@@ -267,14 +340,18 @@ async def test_an_account_whose_sign_ins_are_all_gone_still_loses_its_vaults(
     assert not vaults.vaults and not await world.queued()
 
 
-def test_what_is_left_is_said_once_each_on_its_own_line() -> None:
-    both = AccountPurgeWithPendingMemory(
-        db=PurgeReport(), sessions=SessionDeletionReport(failed=2, vaults_left=True)
+def test_what_is_left_is_said_in_one_line() -> None:
+    left = AccountPurgeResult(
+        db=PurgeReport(), vaults_left=True, memory_left=True, conversations_left=True
     )
-    assert both.cleanup_warnings("Daimon") == [
-        "We could not delete 2 chat transcripts from Anthropic.",
-        "We could not delete all your saved sign-ins from Anthropic.",
-        "You do not need to retry while Daimon keeps trying.",
-        "We could not confirm deletion of all your personal memories from Anthropic. "
-        "Ask the person who runs Daimon to check.",
+    assert left.incomplete
+    assert left.still_deleting("Daimon") == [
+        "Daimon is still deleting your saved sign-ins, personal memories and conversations "
+        "from Anthropic. You do not need to do anything."
     ]
+    two = left.model_copy(update={"memory_left": False})
+    assert two.still_deleting("Daimon") == [
+        "Daimon is still deleting your saved sign-ins and conversations from Anthropic. "
+        "You do not need to do anything."
+    ]
+    assert AccountPurgeResult(db=PurgeReport()).still_deleting("Daimon") == []
