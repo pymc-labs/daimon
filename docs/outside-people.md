@@ -94,7 +94,8 @@ checked once, before the read.
 A routine's result is posted only in a room of the Space it was made in. A result with
 no Space recorded is posted only while the room has no known Space facts. A withheld
 result shows as skipped, with the reason, in `/routines`. The same rule covers work that
-one agent hands to another. Workflow posts have no Space check.
+one agent hands to another. Workflow posts, and messages an
+agent sends with its own tools, have no Space check.
 
 Contained rooms cannot use these servers. Data-server reads use the definition of narrow
 above when checking memory access.
