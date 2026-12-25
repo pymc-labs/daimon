@@ -9,7 +9,7 @@ memory stays in Daimon's database.
 
 ## Start the harness with Compose
 
-The `harness` profile runs a pool manager next to the other services. It needs
+The `harness` profile runs a pool manager. It needs
 Docker Engine 26 or newer and a key for a model gateway such as OpenRouter. Run
 step 3 only after the [quickstart](quickstart.md) stack is up and its bot has
 joined a server, which creates the team.
@@ -43,7 +43,7 @@ joined a server, which creates the team.
 
 Only the Compose services reach `http://harness:8088`, so plain HTTP is safe
 there. `--allow-insecure-http` permits it for internal names and private
-addresses only. Add `--tenant-id <uuid>` when Daimon has more than one team.
+addresses only. With more than one team, add `--tenant-id <uuid>`.
 Azure OpenAI works the same way: set `AZURE_OPENAI_ENDPOINT` and
 `AZURE_OPENAI_API_KEY` instead of the gateway key.
 
@@ -66,7 +66,7 @@ another provider, it leaves every agent as it is and names its own
 | `--database-url` | Required unless `DAIMON_DATABASE__URL` is set. |
 | `--tenant-id` | The team's ID. Optional when there is only one; with none, init makes the CLI's local team. |
 | `--default-model` | The `<provider>/<model>` new selections get. Optional when the harness offers one model. |
-| `--side-call-model` | The model for thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
+| `--side-call-model` | For thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, checked and audited like an admin's change. |
 | `--infrastructure-usd` | Your audited cost per model request, added to each bill. Default 0. |
 | `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
