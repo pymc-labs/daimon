@@ -1,4 +1,5 @@
-"""An agent's `<file>.preview.png` and its document reach a chat together, or neither does."""
+"""An agent's `<file>.preview.png` and its document reach a chat together, or neither does.
+A document too large to send leaves its picture: that is all the person can get of it."""
 
 from __future__ import annotations
 
@@ -119,7 +120,9 @@ async def test_a_picture_goes_with_its_document_whatever_the_listing(
         )
         for picture in (m for m in reply if m.picture):
             documents = _documents_of(picture, listed)
-            assert not documents or set(documents) & set(reply), "never without its document"
+            assert not documents or any(m in reply or m.size > MAX_BYTES for m in documents), (
+                "never without a document that could go"
+            )
         assert max(Counter(m.picture for m in reply).values(), default=0) <= 10
         if sent:
             assert more_promised == bool(reply), "more is promised exactly when more can go"
@@ -135,8 +138,7 @@ async def test_a_picture_goes_with_its_document_whatever_the_listing(
         if meant and m.picture and not _documents_of(m, workspace):
             assert arrived[m] == 1, "a picture of no listed document is an ordinary picture"
     left = await _listed(chat, made)
-    for m in left:
-        assert m.size > MAX_BYTES or (m.picture and _documents_of(m, left)), "only these wait"
+    assert all(m.size > MAX_BYTES for m in left), "only a file too large to send stays"
 
 
 async def test_a_picture_follows_its_document_and_other_files_keep_their_places() -> None:
@@ -170,3 +172,14 @@ async def test_a_picture_waits_when_its_document_failed_to_arrive() -> None:
     for _ in range(2):
         await sweep_outputs(outputs, post=post, previews=pictured_documents)
     assert posted == ["failed", "deck.pdf", "deck.pdf.preview.png"]
+
+
+async def test_a_picture_of_a_document_too_large_to_send_still_goes() -> None:
+    outputs = SessionOutputs({"deck.pdf": b"x" * (MAX_BYTES + 1), "deck.pdf.preview.png": b"p"})
+    posted: list[str] = []
+
+    async def post(file: DeliverableFile) -> None:
+        posted.append(file.filename)
+
+    await sweep_outputs(outputs, post=post, max_bytes=MAX_BYTES, previews=pictured_documents)
+    assert posted == ["deck.pdf.preview.png"]

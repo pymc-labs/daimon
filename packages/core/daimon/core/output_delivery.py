@@ -395,8 +395,8 @@ async def sweep_outputs(
     not this reply's files: they use none of its limit and hold nothing back.
 
     ``previews`` tells which listed files are only a picture of another. One goes after its
-    document, in the same reply or not at all, and takes no document's place in the reply's
-    limit; as many previews go as documents may.
+    document, in the same reply or not at all, unless that document is too large to send. It
+    takes no document's place in the reply's limit; as many previews go as documents may.
 
     Raises :class:`OutputPostingUnavailable` when ``post`` signals that
     delivery is impossible for the whole workspace — nothing further is
@@ -513,6 +513,7 @@ async def sweep_outputs(
     posted = 0
     went: dict[bool, set[str]] = {False: set(), True: set()}
     """The files sent or offered: documents, and previews."""
+    too_large: set[str] = set()
     chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
     count_noticed = False
     for meta in listed:
@@ -525,10 +526,11 @@ async def sweep_outputs(
 
         limit = limit_of(meta)
         is_preview = meta.id in work.pictures
-        if is_preview and work.pictures[meta.id] not in {None, *went[False]}:
+        if is_preview and work.pictures[meta.id] not in {None, *went[False], *too_large}:
             continue  # its document did not go: both wait
         try:
             if meta.size_bytes > limit:
+                too_large.add(meta.id)
                 _log.info(
                     "output_delivery.skipped_oversize",
                     session_id=session_id,
