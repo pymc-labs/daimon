@@ -97,7 +97,7 @@ In the web app, an admin sets levels in the connection's panel: waiting tools fi
 
 A server's instructions, its notes on using its tools, wait like a tool. Once approved, the coding tool reads them in `what_can_i_use`.
 
-Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. Approve on a chat card leaves it on Wait for review. An admin picks the setting when approving a connection's first share in the web app, and can change it after. Knowledge is not reviewed.
+Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. Approve on a chat card leaves Wait for review; an admin can change it after. Knowledge is not reviewed.
 
 ## Pause or remove a connection
 
