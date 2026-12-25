@@ -304,10 +304,18 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
             invite_id=None,
             invited_by_account_id=world.account.id,
         )
+    await put_page(world, slug="team", people=(visitor_account.id,))
     async with world.factory() as db:
         policy = await load_access_policy(db, tenant_id=world.tenant.id)
 
-        async def decide(*, slug: str, agent: AgentRef, access: str | None = None):
+        async def decide(
+            *,
+            slug: str,
+            agent: AgentRef,
+            access: str | None = None,
+            people: list[str] | None = None,
+            editors: list[str] | None = None,
+        ):
             return await page_publish_decision(
                 db,
                 tenant_id=world.tenant.id,
@@ -320,7 +328,8 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
                 slug=slug,
                 title=None,
                 access=access,
-                people=None,
+                people=people,
+                editors=editors,
             )
 
         named = AgentRef.of("seeded", "provider")
@@ -346,6 +355,15 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
         )
         assert visitor_page.needs_card
         assert visitor_page.audience == "Guest reader"
+        # A team page a guest can already open, or one that names a guest editor.
+        kept = await decide(slug="team", agent=named)
+        assert kept.needs_card and kept.audience == "Everyone on the team, Guest reader"
+        assert not (await decide(slug="team", agent=named, people=[])).needs_card
+        editor = await decide(slug="new-page", agent=named, editors=[str(visitor.id)])
+        assert editor.needs_card and editor.audience == "Everyone on the team, Guest reader"
+        emails = [f"reader-{n}@example.com" for n in range(25)]
+        many = await decide(slug="new-page", agent=named, access="people", people=emails)
+        assert many.audience.endswith("reader-19@example.com and 5 more")
 
 
 async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> None:

@@ -3201,6 +3201,7 @@ async def run_prepared_turn_impl(
                         title=title if isinstance(title, str) else None,
                         access=access if isinstance(access, str) else None,
                         people=call.input.get("people"),
+                        editors=call.input.get("editors"),
                     )
 
             tool_confirmation = chat_tool_confirmation(

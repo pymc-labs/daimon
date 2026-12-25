@@ -425,6 +425,16 @@ class PagePublishDecision:
     refusal: str | None = None
 
 
+#: The names a page card lists before it says how many more there are.
+MAX_AUDIENCE_NAMES: Final = 20
+
+
+def _name_list(names: Sequence[str]) -> str:
+    more = len(names) - MAX_AUDIENCE_NAMES
+    shown = ", ".join(names[:MAX_AUDIENCE_NAMES])
+    return f"{shown} and {more} more" if more > 0 else shown
+
+
 async def page_publish_decision(
     db: AsyncSession,
     *,
@@ -439,11 +449,13 @@ async def page_publish_decision(
     title: str | None,
     access: str | None,
     people: object,
+    editors: object = None,
 ) -> PagePublishDecision:
     """One rule for a chat turn publishing a page, with its stored audience.
 
-    An unreadable page is treated as public. An unresolved agent must ask. A
-    tool or room rule can still add a card independently of this decision.
+    A guest who can already open the page, as reader, editor or owner, counts: they get
+    the new version. An unreadable page is treated as public. An unresolved agent must ask.
+    A tool or room rule can still add a card independently of this decision.
     """
     from daimon.core.artifact_pages.standing import visitor_accounts
     from daimon.core.authz import Action, authorize
@@ -459,24 +471,29 @@ async def page_publish_decision(
         current_access = "unknown"
     final_access = access or current_access or "workspace"
     listed = cast(list[object], people) if isinstance(people, list) else None
-    invited = [person for person in listed or [] if isinstance(person, str)]
-    names: list[str] = []
-    account_ids: set[uuid.UUID] = set()
-    if final_access == "people" and listed is None and existing is not None:
-        account_ids.update(existing.people)
+    listed_editors = cast(list[object], editors) if isinstance(editors, list) else None
+    # Everyone named on the page after this call; None where no account is known.
+    named: list[tuple[uuid.UUID | None, str]] = []
+    if existing is not None:
+        stored = (
+            existing.owner_account_id,
+            *(existing.editors if listed_editors is None else ()),
+            *(existing.people if listed is None else ()),
+        )
         known = await web_people.get_people_for_accounts(
-            db, tenant_id=tenant_id, account_ids=existing.people
+            db, tenant_id=tenant_id, account_ids=stored
         )
-        names.extend(
-            known[account].display_name if account in known else "Named reader"
-            for account in existing.people
+        named.extend(
+            (account, known[account].display_name if account in known else "Named reader")
+            for account in dict.fromkeys(stored)
         )
-    unresolved = False
-    for ref in invited:
-        if page_ref_is_email(ref):
-            names.append(ref.strip())
+    for ref in (*(listed or ()), *(listed_editors or ())):
+        if not isinstance(ref, str):
             continue
         bare = ref.strip()
+        if page_ref_is_email(ref):
+            named.append((None, bare))
+            continue
         match = _PAGE_MENTION.fullmatch(bare)
         if match is not None:
             bare = match.group(1)
@@ -488,8 +505,7 @@ async def page_publish_decision(
                 db, tenant_id=tenant_id, platform=platform, platform_user_id=bare
             )
         if person is not None:
-            account_ids.add(person.account_id)
-            names.append(person.display_name)
+            named.append((person.account_id, person.display_name))
             continue
         principal = (
             await identity.find_platform_principal(
@@ -498,31 +514,29 @@ async def page_publish_decision(
             if platform is not None
             else None
         )
-        if principal is not None:
-            account_ids.add(principal.account_id)
-            names.append(bare)
-        else:
-            unresolved = True
-            names.append(bare)
+        named.append((principal.account_id if principal is not None else None, bare))
+    account_ids = {account for account, _ in named if account is not None}
     try:
         async with db.begin_nested():
             visitors = await visitor_accounts(db, tenant_id=tenant_id, account_ids=account_ids)
     except Exception:
         visitors = account_ids
-    beyond = (
-        page_publish_needs_card(access=access, current_access=current_access, people=listed)
-        or bool(visitors)
-        or unresolved
-    )
-    audience = (
-        "Anyone with the link"
-        if final_access in {"public", "unknown"}
-        else ", ".join(names)
-        if names
-        else "Named readers"
-        if final_access == "people"
-        else "Everyone on the team"
-    )
+    guests = [name for account, name in named if account is None or account in visitors]
+    beyond = page_publish_needs_card(
+        access=access, current_access=current_access, people=listed
+    ) or bool(guests)
+    owner = existing.owner_account_id if existing is not None else None
+    if final_access in {"public", "unknown"}:
+        audience = "Anyone with the link"
+    elif final_access == "people":
+        readers = [
+            name
+            for account, name in named
+            if account is None or account != owner or account in visitors
+        ]
+        audience = _name_list(readers) or "Named readers"
+    else:
+        audience = _name_list(["Everyone on the team", *guests])
     decision = authorize(
         policy, subject=subject, action=Action.PUBLISH, agent=agent, origin=origin, hold=hold
     )

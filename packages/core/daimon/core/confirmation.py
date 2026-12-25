@@ -165,7 +165,8 @@ class ConfirmationPrompt(BaseModel):
     visible_lines: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     lead_intake_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # A publish that may leave a lasting public link (a report, any notebook
-    # upload, a file in a notebook): never answered for a test bot.
+    # upload, a file in a notebook) or opens a page beyond the team: never
+    # answered for a test bot.
     lasting_public_link: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
@@ -575,7 +576,7 @@ def prompt_for_tool_call(
         from daimon.core.tool_titles import DAIMON_TOOL_TITLES
 
         page_name = _one_line(page_publish.title, limit=80)
-        audience = _one_line(page_publish.audience, limit=100)
+        audience = _one_line(page_publish.audience)
         return ConfirmationPrompt(
             title=f"{DAIMON_TOOL_TITLES['artifact_publish']}?",
             action="Publish page",
@@ -584,7 +585,7 @@ def prompt_for_tool_call(
             detail_lines=(f"Page: {page_name}", f"Who can open it: {audience}"),
             requester_platform_user_id=requester_platform_user_id,
             expires_at=now + timeout,
-            visible_lines=(f"Page: {page_name}", f"Who can open it: {audience}"),
+            lasting_public_link=page_publish.beyond_team,
         )
     if call.tool_name in {"request_provider_allowlist"} and own_server:
         reference = ConfigurationReference.model_validate(

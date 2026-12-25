@@ -16,7 +16,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -39,6 +39,7 @@ from daimon.core.artifact_pages import access, content, documents, tickets
 from daimon.core.artifact_pages.events import MAX_WATCHES_PER_PAGE
 from daimon.core.artifact_pages.model import ArtifactError, page_url
 from daimon.core.artifact_pages.standing import outsider_accounts, visitor_accounts
+from daimon.core.authz import AgentRef, Place, TenantAccessPolicy
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -238,27 +239,26 @@ async def person_call(
     )
 
 
-async def page_publish_requires_approval(
-    db: AsyncSession,
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    origin: TurnOriginRow,
-    *,
-    slug: str,
-    title: str | None,
-    access_mode: str | None,
-    people: object,
-) -> PagePublishDecision:
-    """The one page rule, with the executing agent's names and the held place."""
-    from daimon.adapters.mcp.tools._authz_facts import mcp_subject
+@dataclass(frozen=True)
+class _PageRule:
+    """What decides a page publish besides the page: read before its row is locked, as the
+    agent comes from its provider."""
+
+    policy: TenantAccessPolicy
+    agent: AgentRef
+    place: Place
+
+
+async def _page_rule(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) -> _PageRule:
+    """The policy, the executing agent's names and the held place."""
     from daimon.adapters.mcp.tools._channel_policy import (
         _executing_agent,  # pyright: ignore[reportPrivateUsage]
         _running_hold,  # pyright: ignore[reportPrivateUsage]
     )
-    from daimon.core.authz import AgentRef, Place
     from daimon.core.stores.access_policy import load_access_policy
 
-    policy = await load_access_policy(db, tenant_id=auth.tenant_id)
+    async with runtime.session_factory() as db:
+        policy = await load_access_policy(db, tenant_id=auth.tenant_id)
     agent = await _executing_agent(runtime, auth, policy)
     if not agent.present and auth.chat_agent_id is None and auth.agent_id is None:
         agent = AgentRef.of(origin.responder_name)
@@ -267,19 +267,29 @@ async def page_publish_requires_approval(
         thread_id=origin.thread_id,
         setup_thread=origin.is_setup,
     )
+    return _PageRule(policy, agent, place)
+
+
+async def _page_decision(
+    db: AsyncSession, auth: AuthIdentity, rule: _PageRule, *, slug: str, args: Mapping[str, object]
+) -> PagePublishDecision:
+    from daimon.adapters.mcp.tools._authz_facts import mcp_subject
+
+    title, access_mode = args.get("title"), args.get("access")
     return await page_publish_decision(
         db,
         tenant_id=auth.tenant_id,
-        policy=policy,
+        policy=rule.policy,
         subject=mcp_subject(auth),
-        agent=agent,
-        origin=place,
+        agent=rule.agent,
+        origin=rule.place,
         hold=auth.hold,
         platform=auth.platform,
         slug=slug,
-        title=title,
-        access=access_mode,
-        people=people,
+        title=title if isinstance(title, str) else None,
+        access=access_mode if isinstance(access_mode, str) else None,
+        people=args.get("people"),
+        editors=args.get("editors"),
     )
 
 
@@ -290,19 +300,23 @@ async def hosted_page_publish_requires_approval(
     slug = args.get("slug")
     if not isinstance(slug, str):
         return PagePublishDecision(True, "page", "Anyone with the link", True)
+    rule = await _page_rule(runtime, auth, origin)
     async with runtime.session_factory() as db:
-        access_mode = args.get("access")
-        title = args.get("title")
-        return await page_publish_requires_approval(
-            db,
-            runtime,
-            auth,
-            origin,
-            slug=slug,
-            title=title if isinstance(title, str) else None,
-            access_mode=access_mode if isinstance(access_mode, str) else None,
-            people=args.get("people"),
-        )
+        return await _page_decision(db, auth, rule, slug=slug, args=args)
+
+
+async def _holds_page_card(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, assessment: PagePublishDecision
+) -> bool:
+    """Whether this call's session waits for the person's Approve; asked only when it must."""
+    from daimon.adapters.mcp.tools._session_gate import session_card_gap
+
+    if not assessment.needs_card:
+        return False
+    try:
+        return (await session_card_gap(runtime, auth, origin, tool_name="artifact_publish")) is None
+    except Exception:
+        return False
 
 
 async def hub_call(runtime: McpRuntime, auth: AuthIdentity, agent_id: str, tool: str) -> PersonCall:
@@ -582,6 +596,20 @@ async def publish_impl(
     caller = await _admit(runtime, auth)
     limits = runtime.settings.artifact_pages
     now = datetime.now(UTC)
+    asked: dict[str, object] = {
+        "title": title,
+        "access": access_mode,
+        "people": people,
+        "editors": editors,
+    }
+    rule, card_held = None, False
+    if by.turn_origin is not None:
+        # The agent and its session are read from the provider here, never under the lock.
+        # The page decides again under it: one opened wider meanwhile finds no card held.
+        rule = await _page_rule(runtime, auth, by.turn_origin)
+        async with runtime.session_factory() as db:
+            assessment = await _page_decision(db, auth, rule, slug=slug, args=asked)
+        card_held = await _holds_page_card(runtime, auth, by.turn_origin, assessment)
     with refusals():
         async with runtime.session_factory.begin() as db:
             try:
@@ -592,34 +620,15 @@ async def publish_impl(
                 raise ToolError(
                     "The page could not be checked. Try again later. Nothing was published."
                 ) from error
-            if by.turn_origin is not None:
-                from daimon.adapters.mcp.tools._session_gate import session_card_gap
-
-                origin = by.turn_origin
-                assessment = await page_publish_requires_approval(
-                    db,
-                    runtime,
-                    auth,
-                    origin,
-                    slug=slug,
-                    title=title,
-                    access_mode=access_mode,
-                    people=people,
-                )
+            if rule is not None:
+                assessment = await _page_decision(db, auth, rule, slug=slug, args=asked)
                 if assessment.refusal is not None:
                     raise ToolError(assessment.refusal)
-                if assessment.needs_card:
-                    try:
-                        gap = await session_card_gap(
-                            runtime, auth, origin, tool_name="artifact_publish"
-                        )
-                    except Exception:
-                        gap = "unavailable"
-                    if gap is not None:
-                        raise ToolError(
-                            "Ask me to publish it for the team, or ask me to share it more "
-                            "widely so I can show an approval card. Nothing was published."
-                        )
+                if assessment.needs_card and not card_held:
+                    raise ToolError(
+                        "Ask me to publish it for the team, or ask me to share it more "
+                        "widely so I can show an approval card. Nothing was published."
+                    )
             role: access.Role = "none"
             if existing is not None:
                 role = await _caller_role(runtime, db, auth, caller, existing)
