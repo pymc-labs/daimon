@@ -5,29 +5,18 @@ import { toast } from "sonner"
 import { PanelHead, PanelSection, SettingRow } from "@/components/panel"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { api } from "@/lib/api"
 import { useParam } from "@/lib/filters"
-import { BASE, SIGN_IN, useWrite } from "./connection-words"
+import { BASE, useWrite } from "./connection-words"
 import type { Connection, NewConnection } from "./types"
 
-type Kind = NewConnection["sign_in"]
-const KINDS = (Object.keys(SIGN_IN) as (keyof typeof SIGN_IN)[]).filter((k): k is Kind => k !== "signed")
-
-/** Add a connection; the adder is the only one who can use it until a share is approved. */
+/** Add a connection; the adder is the only one who can use it until a share is approved. The server says how people sign in, and a key is asked for in the panel that opens. */
 export function AddConnection() {
   const [, open] = useParam("connection")
   const [name, setName] = useState("")
   const [url, setUrl] = useState("")
-  const [signIn, setSignIn] = useState<Kind>("none")
-  const [key, setKey] = useState("")
-  const ready = !!name.trim() && !!url.trim() && (signIn !== "key" || !!key.trim())
-  const add = useWrite(async () => {
-    const body: NewConnection = { name: name.trim(), sign_in: signIn, url: url.trim() }
-    const c = await api.post<Connection>(BASE, body)
-    if (signIn === "key") await api.put(`${BASE}/${c.id}/key`, { key: key.trim() }).catch(() => toast.error("Added, but the key wasn't saved. Add it again."))
-    return c
-  }, (c) => { open(c.id); toast("Connection added") }, true)
+  const ready = !!name.trim() && !!url.trim()
+  const add = useWrite(() => api.post<Connection>(BASE, { name: name.trim(), url: url.trim() } satisfies NewConnection), (c) => { open(c.id); toast("Connection added") }, true)
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead icon={<Plug className="size-5" />} title="New connection" />
@@ -36,15 +25,6 @@ export function AddConnection() {
           <div className="space-y-2.5">
             <SettingRow label="Name"><Input aria-label="Name" className="h-8" maxLength={60} autoFocus value={name} onChange={(e) => setName(e.target.value)} /></SettingRow>
             <SettingRow label="Address"><Input aria-label="Address" type="url" className="h-8 font-mono text-xs" placeholder="https://example.com/mcp" value={url} onChange={(e) => setUrl(e.target.value)} /></SettingRow>
-            <SettingRow label="Sign-in">
-              <Select value={signIn} onValueChange={(v) => setSignIn(v as Kind)}>
-                <SelectTrigger aria-label="Sign-in" className="h-8 w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>{KINDS.map((k) => <SelectItem key={k} value={k}>{SIGN_IN[k]}</SelectItem>)}</SelectContent>
-              </Select>
-            </SettingRow>
-            {signIn === "key" && (
-              <SettingRow label="Key"><Input aria-label="Key" type="password" autoComplete="off" className="h-8" value={key} onChange={(e) => setKey(e.target.value)} /></SettingRow>
-            )}
           </div>
         </PanelSection>
         <div className="sticky bottom-0 mt-auto flex flex-col items-end gap-2 border-t bg-popover px-5 py-3">

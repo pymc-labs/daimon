@@ -7,35 +7,36 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
-import { BASE, KIND, LEVEL, useWrite } from "./connection-words"
+import { BASE, KIND, LEVEL, cap, proposedLevels, seenTools, useWrite, type Picked } from "./connection-words"
 import { Block, WaitingPill } from "./connection-bits"
 import type { Connection, ConnectionTool, Level, ToolKind } from "./types"
 
 const LEVELS = Object.keys(LEVEL) as Level[]
 /** What a tool may be set to: never above what it may have, and a server's instructions run nothing, so they never ask first. */
 const offered = (t: ConnectionTool) => LEVELS.filter((k) => !(t.instructions && k === "ask") && !(t.highest === "ask" && k === "full"))
-const cap = (t: ConnectionTool, k: Level): Level => (t.highest === "ask" && k === "full" ? "ask" : k)
 
-/** The tools of one connection: those waiting for an admin on top with one Approve, then Reads and Changes, each with a level for the whole group. */
-export function ConnectionTools({ c }: { c: Connection }) {
-  const save = useWrite((levels: Record<string, Level>) => api.put(`${BASE}/${c.id}/tools`, { levels }), () => toast("Saved"))
-  const approve = useWrite((levels: Record<string, Level>) => api.put(`${BASE}/${c.id}/tools`, { levels }), () => toast("Approved"))
-  const [picked, setPicked] = useState<Record<string, Level>>({})
+/** The tools of one connection: those waiting for an admin on top with one Approve (none while a first share waits, whose Approve takes them), then Reads and Changes, each with a level for the whole group. */
+export function ConnectionTools({ c, picked, onPick, sharing }: { c: Connection; picked: Picked; onPick: (name: string, k: Level) => void; sharing: boolean }) {
+  const seen = seenTools(c)
+  const save = useWrite((levels: Picked) => api.put(`${BASE}/${c.id}/tools`, { levels, seen }), () => toast("Saved"))
+  const approve = useWrite((levels: Picked) => api.put(`${BASE}/${c.id}/tools`, { levels, seen }), () => toast("Approved"))
   const review = c.can.review
   const waiting = review ? c.tools.filter((t) => t.level === null) : []
   const settled = c.tools.filter((t) => !t.instructions && !waiting.includes(t))
   const notes = c.tools.filter((t) => t.instructions && !waiting.includes(t))
   const level = (t: ConnectionTool) => save.variables?.[t.name] && save.isPending ? save.variables[t.name] : t.level
-  const proposed = (t: ConnectionTool) => cap(t, picked[t.name] ?? t.suggested ?? "ask")
+  const proposed = (t: ConnectionTool) => proposedLevels(c, picked)[t.name]!
   const groups = (Object.keys(KIND) as ToolKind[]).map((k) => [k, settled.filter((t) => t.kind === k)] as const).filter(([, ts]) => ts.length)
   return (
     <>
       {waiting.length > 0 && (
         <Block title="Waiting for approval">
-          <div className="-mx-2 divide-y">{waiting.map((t, i) => <Tool key={`${t.name}-${i}`} t={t} level={proposed(t)} onPick={(k) => setPicked({ ...picked, [t.name]: k })} disabled={approve.isPending} />)}</div>
-          <div className="mt-3 flex justify-end max-sm:[&>button]:w-full">
-            <Button size="sm" disabled={approve.isPending} onClick={() => approve.mutate(Object.fromEntries(waiting.map((t) => [t.name, proposed(t)])))}>{approve.isPending ? "Approving" : "Approve"}</Button>
-          </div>
+          <div className="-mx-2 divide-y">{waiting.map((t, i) => <Tool key={`${t.name}-${i}`} t={t} level={proposed(t)} onPick={(k) => onPick(t.name, k)} disabled={approve.isPending} titled />)}</div>
+          {!sharing && (
+            <div className="mt-3 flex justify-end max-sm:[&>button]:w-full">
+              <Button size="sm" disabled={approve.isPending} onClick={() => approve.mutate(proposedLevels(c, picked))}>{approve.isPending ? "Approving" : "Approve"}</Button>
+            </div>
+          )}
         </Block>
       )}
       {(settled.length > 0 || !waiting.length) && (
@@ -68,10 +69,10 @@ export function ConnectionTools({ c }: { c: Connection }) {
 }
 
 /** One tool and what it may do. Without `onPick` the level is only read. */
-function Tool({ t, level, onPick, disabled, waiting }: { t: ConnectionTool; level: Level | null; onPick?: (k: Level) => void; disabled?: boolean; waiting?: boolean }) {
+function Tool({ t, level, onPick, disabled, waiting, titled }: { t: ConnectionTool; level: Level | null; onPick?: (k: Level) => void; disabled?: boolean; waiting?: boolean; titled?: boolean }) {
   return (
     <div className={cn("flex flex-wrap gap-x-3 gap-y-1.5 px-2 py-2", t.instructions ? "items-start" : "items-center", t.level === "none" && "opacity-60")}>
-      {t.instructions ? <Notes title={t.level === null ? t.name : undefined} text={t.description} /> : (
+      {t.instructions ? <Notes title={titled ? t.name : undefined} text={t.description} /> : (
         <div className="min-w-0 flex-1 basis-40">
           <div className="truncate font-mono text-[12.5px] font-medium">{t.name}</div>
           <div className="truncate text-xs text-muted-foreground" title={t.description}>{t.description}</div>
@@ -92,7 +93,7 @@ function Tool({ t, level, onPick, disabled, waiting }: { t: ConnectionTool; leve
   )
 }
 
-/** A server's instructions: the first lines, and the rest behind Show more. Among the waiting tools they carry a title. */
+/** A server's instructions: the first lines, and the rest behind Show more. Among the waiting tools they carry a title; elsewhere their block does. */
 function Notes({ title, text }: { title?: string; text: string }) {
   const [all, setAll] = useState(false)
   const long = text.length > 240 || text.split("\n").length > 3

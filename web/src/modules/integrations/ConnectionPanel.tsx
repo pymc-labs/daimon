@@ -17,11 +17,11 @@ import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
-import { BASE, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, useRequests, useWrite } from "./connection-words"
+import { BASE, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, proposedLevels, seenTools, useRequests, useWrite, type Picked } from "./connection-words"
 import { Block, ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
 import { ConnectionTools } from "./ConnectionTools"
 import { RequestActions } from "./Requests"
-import type { Connection, ConnectionCall, ConnectionSkill, Share, ShareBody, SkillsMode } from "./types"
+import type { Connection, ConnectionCall, ConnectionRequest, ConnectionSkill, Level, Share, ShareBody, SkillsMode } from "./types"
 
 const path = (c: Pick<Connection, "id">, rest = "") => `${BASE}/${c.id}${rest}`
 
@@ -67,13 +67,16 @@ function Body({ c }: { c: Connection }) {
 /** Everything a connection that still exists offers. */
 function Open({ c }: { c: Connection }) {
   const reviewing = c.tools.some((t) => t.level === null) || c.skill_list.some((s) => s.state === "waiting")
+  // The levels picked for waiting tools go with whichever Approve is shown: the share's while a first share waits, else the tools'.
+  const [picked, setPicked] = useState<Picked>({})
+  const shares = (useRequests(c.can.review).data ?? []).filter((r) => r.connection?.id === c.id && r.kind === "share")
   return (
     <>
-      {c.can.review && <PanelRequests c={c} />}
+      {shares.length > 0 && <PanelRequests shares={shares} levels={proposedLevels(c, picked)} />}
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
       {c.can.outside && c.everyone && <Outside c={c} />}
-      <ConnectionTools c={c} />
+      <ConnectionTools c={c} picked={picked} onPick={(name: string, k: Level) => setPicked({ ...picked, [name]: k })} sharing={shares.some((r) => r.first_share)} />
       {(c.skill_list.length > 0 || reviewing) && (
         <Block title="Skills">{c.skill_list.length ? <div className="-mx-2 divide-y">{c.skill_list.map((s) => <Skill key={s.uri} c={c} s={s} />)}</div> : <None>None yet</None>}</Block>
       )}
@@ -121,7 +124,8 @@ const Row = ({ label, children }: { label: string; children: React.ReactNode }) 
 
 /** The shared key is write-only: it shows whether one is saved, and takes a new one. */
 function KeyRow({ c }: { c: Connection }) {
-  const [adding, setAdding] = useState(false)
+  // A key is asked for right after the connection is added, in this panel.
+  const [adding, setAdding] = useState(!c.has_key)
   const [key, setKey] = useState("")
   const save = useWrite(() => api.put(path(c, "/key"), { key: key.trim() }), () => { setAdding(false); setKey(""); toast("Key saved") }, true)
   if (!adding) {
@@ -159,18 +163,13 @@ function Outside({ c }: { c: Connection }) {
 }
 
 function Shares({ c }: { c: Connection }) {
-  const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
+  const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), { ...b, seen: seenTools(c) }), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
   const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return (
-    <div className="space-y-2">
-      <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
-      {c.spaces_only && c.shares.length > 0 && <p className="text-xs text-muted-foreground">The operator still has to open this on the server</p>}
-    </div>
-  )
+  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} spacesOnly={c.spaces_only} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
 }
 
 function Skill({ c, s }: { c: Connection; s: ConnectionSkill }) {
-  const approve = useWrite(() => api.put(path(c, `/skills/${encodeURIComponent(s.uri)}`), { state: "approved" }))
+  const approve = useWrite(() => api.put(path(c, `/skills/${encodeURIComponent(s.uri)}`), { state: "approved", digest: s.digest }))
   return (
     <div className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-2 py-1 text-sm">
       <span className="min-w-0 flex-1 basis-40 truncate">{s.name}</span>
@@ -195,9 +194,7 @@ function SignInRow({ c }: { c: Connection }) {
 }
 
 /** Requests to share this connection, decided without leaving the drawer. New tools and skills are approved where they are listed. */
-function PanelRequests({ c }: { c: Connection }) {
-  const mine = (useRequests().data ?? []).filter((r) => r.connection?.id === c.id && r.kind === "share")
-  if (!mine.length) return null
+function PanelRequests({ shares: mine, levels }: { shares: ConnectionRequest[]; levels: Picked }) {
   return (
     <Block title="Requests">
       <div className="-mx-2 divide-y">
@@ -209,7 +206,7 @@ function PanelRequests({ c }: { c: Connection }) {
                 <div className="flex items-center gap-2 text-sm"><Pill>{REQUEST_KIND[r.kind]}</Pill><span className="min-w-0 break-words">{first}</span></div>
                 {more.map((line) => <div key={line} className="text-xs break-words text-muted-foreground">{line}</div>)}
               </div>
-              <div className="ml-auto max-sm:w-full"><RequestActions r={r} /></div>
+              <div className="ml-auto max-sm:w-full"><RequestActions r={r} levels={levels} /></div>
             </div>
           )
         })}

@@ -94,7 +94,7 @@ const tokenHandlers: HttpHandler[] = [
 
 type Rec = {
   id: string; name: string; url: string; sign_in: SignIn; signed_server: string | null; skills: SkillsMode
-  paused: boolean; added_by: Ref | null; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
+  paused: boolean; added_by: Ref | null; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: Omit<ConnectionSkill, "digest">[]
   knowledge: { uri: string; name: string }[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
   /** Kept to its Spaces; the operator's server also has to list them. */
   kept?: boolean
@@ -109,7 +109,7 @@ const SPACES: Ref[] = [{ id: "sp_data", name: "Data science" }, { id: "sp_field"
 const IN_SPACE: Record<string, string[]> = { p_priya: ["sp_data"], p_jonas: ["sp_data", "sp_field"], p_maya: ["sp_data"] }
 /** A tool at its usual level unless one is given; null waits for an admin. */
 const tool = (name: string, description: string, kind: ConnectionTool["kind"], level: Level | null = kind === "read" ? "full" : "ask", over: Partial<ConnectionTool> = {}): ConnectionTool =>
-  ({ name, description, kind, level, suggested: level ? null : kind === "read" ? "full" : "ask", instructions: false, highest: "full", chat_only: false, ...over })
+  ({ name, digest: `d_${name}`, description, kind, level, suggested: level ? null : kind === "read" ? "full" : "ask", instructions: false, highest: "full", chat_only: false, ...over })
 const notes = (description: string, level: Level | null = "full"): ConnectionTool =>
   ({ ...tool("Server instructions", description, "read", level), instructions: true })
 let seq = 0
@@ -236,13 +236,21 @@ function detail(r: Rec): Connection {
   const all = writer() || (mine && !approved(r))
   return {
     ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, skills: r.skills, created_at: r.created_at, has_key: r.key, signed_in: r.signed_in.has(m.id),
-    tools: all ? r.tools : r.tools.filter((t) => t.level && t.level !== "none" && !t.instructions), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
+    tools: all ? r.tools : r.tools.filter((t) => t.level && t.level !== "none" && !t.instructions), skill_list: (all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved")).map((k) => ({ ...k, digest: `d_${k.uri}` })),
     knowledge: r.knowledge, outside: !!r.outside,
     can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer(), outside: !!writer() && !r.kept && !r.withdrawn },
     note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,
   }
 }
 const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 })
+/** A list that moved on since the admin looked: nothing is written. */
+const CHANGED = "This changed. Look again."
+const changed = () => HttpResponse.json({ detail: CHANGED }, { status: 409 })
+/** Whether some waiting tool or skill is not among the digests the admin saw. */
+const unseen = (r: Rec, seen: string[] | undefined, skills = true) =>
+  !!seen && [...r.tools.filter((t) => t.level === null).map((t) => t.digest), ...(skills ? r.skill_list.filter((k) => k.state === "waiting").map((k) => `d_${k.uri}`) : [])].some((d) => !seen.includes(d))
+/** The levels an admin picked, for the tools that wait. */
+const takeLevels = (r: Rec, levels: Record<string, Level> | undefined) => { for (const t of r.tools) if (t.level === null && levels?.[t.name]) t.suggested = levels[t.name]! }
 
 /** What a freshly added connection lists, so the adder can test it before anyone else sees it. */
 const NEW_TOOLS = [tool("list_items", "List what the server holds.", "read", null), tool("update_item", "Change one item.", "change", null)]
@@ -310,12 +318,15 @@ export const connectionsHandlers: HttpHandler[] = [
     if (off()) return forbidden()
     const b = (await request.json()) as NewConnection
     if (!b.name.trim()) return invalid("Give the connection a name.")
-    const url = b.url
+    const url = b.url.trim()
     if (!/^https:\/\/[^\s/]+/.test(url)) return invalid("Use the public https address of the server, such as https://example.com/mcp.")
     if (recs.some((r) => r.url === url)) return invalid("This server is already added. Ask an admin to share the existing connection.")
+    const host = new URL(url).hostname
+    // The server says how people sign in: a host that says so here.
+    if (host.startsWith("down.")) return invalid("The server could not be reached. Check the address, or try again later.")
     const m = me()!
     const r: Rec = {
-      id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: null, skills: "review", paused: false,
+      id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: host.includes("key") ? "key" : /auth|login/.test(host) ? "person" : "none", signed_server: null, skills: "review", paused: false,
       added_by: { id: m.id, name: m.name }, created_at: new Date().toISOString(), key: false, shares: [], tools: NEW_TOOLS.map((t) => ({ ...t })), skill_list: [], knowledge: [], signed_in: new Set(), calls: [],
     }
     recs.unshift(r)
@@ -326,7 +337,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!writer()) return forbidden()
     const body: ConnectionRequest[] = reqs.map((q) => {
       const r = find(q.connection)
-      return { id: q.id, kind: q.kind, connection: r ? { id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname } : null, agent: q.agent ?? null, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: !!r && q.kind === "share" && !approved(r) }
+      return { id: q.id, kind: q.kind, connection: r ? { id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname } : null, agent: q.agent ?? null, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: !!r && q.kind === "share" && !approved(r), digests: r ? [...r.tools.filter((t) => t.level === null).map((t) => t.digest), ...r.skill_list.filter((k) => k.state === "waiting").map((k) => `d_${k.uri}`)] : [] }
     })
     return HttpResponse.json(body)
   }),
@@ -337,7 +348,9 @@ export const connectionsHandlers: HttpHandler[] = [
     if (i < 0) return invalid("This request is gone. Nothing changed.")
     const q = reqs[i]!, r = find(q.connection)
     const d = (await request.json()) as Decision
+    if (r && d.approve && (q.kind === "share" ? !approved(r) : true) && unseen(r, d.seen, q.kind !== "tools")) return changed()
     reqs.splice(i, 1)
+    if (r && d.approve) takeLevels(r, d.levels)
     if (!r) {
       const held = agentShares[q.agent!.id] ?? []
       const s = held.find((x) => x.id === q.share)
@@ -406,6 +419,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!detail(r).can.edit) return forbidden(NOT_YOURS)
     const b = (await request.json()) as { key: string }
     if (!b.key.trim()) return invalid("Enter the key, then save again.")
+    if (b.key.trim() === "wrong") return invalid(`${r.name} did not accept this key. Check it and try again.`)
     r.key = true
     return new HttpResponse(null, { status: 204 })
   }),
@@ -431,6 +445,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     const b = (await request.json()) as ShareBody
     if (b.audience === "person" && b.person_id === r.added_by?.id) return invalid(`The person who added ${r.name} already reaches it.`)
+    if (writer() && !approved(r) && unseen(r, b.seen ?? [], false)) return changed()
     const s = addShare(r.shares, b)
     if (s instanceof Response) return s
     if (s.state === "approved") { if (r.shares.filter((x) => x.state === "approved").length === 1) firstShare(r) }
@@ -466,11 +481,12 @@ export const connectionsHandlers: HttpHandler[] = [
     const r = find(params.id)
     if (off() || !r) return off() ? forbidden() : gone()
     if (!writer()) return forbidden(ADMIN_ONLY)
-    const { levels } = (await request.json()) as { levels: Record<string, Level> }
+    const { levels, seen } = (await request.json()) as { levels: Record<string, Level>; seen?: string[] }
     const found = Object.keys(levels).map((n) => r.tools.find((x) => x.name === n))
     if (found.some((t) => !t)) return invalid("This connection does not list that tool. Check its tools again.")
     const over = found.find((t) => t!.highest === "ask" && levels[t!.name] === "full")
     if (over) return invalid(`${over.name} always asks a person first. Choose ask first or no access.`)
+    if (found.some((t) => !seen?.includes(t!.digest))) return changed()
     for (const t of found) Object.assign(t!, { level: levels[t!.name], suggested: null })
     if (!waits(r)) dropRequests(r, "tools")
     return HttpResponse.json(found)
@@ -493,18 +509,20 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!writer()) return forbidden()
     const t = r.tools.find((x) => x.name === params.name)
     if (!t) return invalid("This connection does not list that tool. Check its tools again.")
-    const b = (await request.json()) as { level: Level }
+    const b = (await request.json()) as { level: Level; seen?: string[] }
+    if (!b.seen?.includes(t.digest)) return changed()
     Object.assign(t, { level: b.level, suggested: null })
     if (!waits(r)) dropRequests(r, "tools")
     return HttpResponse.json(t)
   }),
-  http.put(`${BASE}/:id/skills/:uri`, async ({ params }) => {
+  http.put(`${BASE}/:id/skills/:uri`, async ({ params, request }) => {
     await wait(200)
     const r = find(params.id)
     if (off() || !r) return off() ? forbidden() : gone()
     if (!writer()) return forbidden()
     const k = r.skill_list.find((x) => x.uri === decodeURIComponent(String(params.uri)))
     if (!k) return invalid("This connection does not list that skill.")
+    if (((await request.json()) as { digest?: string }).digest !== `d_${k.uri}`) return changed()
     k.state = "approved"
     if (!r.skill_list.some((x) => x.state === "waiting")) dropRequests(r, "skills")
     return HttpResponse.json(k)

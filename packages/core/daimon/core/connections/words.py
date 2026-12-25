@@ -13,7 +13,7 @@ SIGN_IN: Final[dict[SignIn, str]] = {
     "none": "None",
     "key": "Shared key",
     "person": "Each person signs in",
-    "signed": "Signed by Daimon",
+    "signed": "Automatic",
 }
 #: Whose access a use has, as the card that approves it says it.
 USES: Final[dict[SignIn, str]] = {
