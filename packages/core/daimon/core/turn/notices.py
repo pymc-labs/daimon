@@ -330,6 +330,17 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         ' say "switch {agent_mid} to {default}".',
     ),
 }
+# A self-hosted turn's two refusals that name the install, not a provider key.
+_SELFHOSTED_REFUSALS: dict[str, _Copy] = {
+    "provider_daily_ceiling_reached": _Copy(
+        "Today's self-hosted budget for this Daimon install is used up.",
+        "It resets at midnight UTC; use another provider until then.",
+    ),
+    "provider_not_configured": _Copy(
+        "Self-hosted models aren't set up for this {scope}.",
+        "Ask whoever runs Daimon to run `daimon selfhosted init`.",
+    ),
+}
 _PROVIDER_NAMES = {
     MANAGED_AGENTS.provider: "Anthropic",
     PERSISTENT_WORKSPACE.provider: "OpenAI",
@@ -344,6 +355,8 @@ def _model_label(model: str | None) -> str:
 
     if not model:
         return "model"
+    if "/" in model:
+        return model  # a self-hosted id, `<provider>/<model>`, as the pickers show it
     provider = (
         INLINE_REUSE.provider
         if model.startswith(INLINE_REUSE.provider)
@@ -475,6 +488,8 @@ def admission_refusal_lines(
             copy = _PREPARATION_FAILED_UNREFERENCED
     elif reason == "balance_depleted" and cause == "no_credit_yet":
         copy = _NO_CREDIT_YET
+    if provider == LOOP.provider:
+        copy = _SELFHOSTED_REFUSALS.get(cause if cause is not None else reason, copy)
     agent = agent_name or "This agent"
     named = provider_name(provider)
     # A daily model cap refusal carries the model id where `provider` would be.

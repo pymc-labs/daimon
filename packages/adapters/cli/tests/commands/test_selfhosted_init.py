@@ -1,6 +1,8 @@
 """`daimon selfhosted init` against a fake harness: safety checks, records, setup and catalog."""
 
 import asyncio
+import contextlib
+import datetime
 import json
 import re
 import uuid
@@ -9,20 +11,28 @@ from typing import Any
 
 import httpx
 import pytest
+from anthropic.types.beta import BetaManagedAgentsAgent
+from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
 from daimon.adapters.cli.commands import selfhosted
 from daimon.adapters.cli.main import app
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import create_owned_record, owned_scope
-from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.selfhosted_models import TOKEN_PREFIX
 from daimon.core.stores import agent_backends, security_audit, selfhosted_catalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
+from daimon.core.stores.tenants import background_tenant_ids
+from daimon.core.turn.selfhosted_records import names_a_record
 from daimon.testing.factories import make_tenant
 from mux.contracts.ids import ModelRef, PageRequest, Scope
 from mux.contracts.resources import AgentFilter, AgentSpec
 from mux.drivers.selfhosted.config import HarnessConfig
+from mux.testing.drivers.anthropic.ma import MARouter, list_response
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from typer.testing import CliRunner
+
+from ..harness import build_cli_runtime
 
 TOKEN_VAR = f"{TOKEN_PREFIX}PRIMARY"
 TOKEN = "harness-token-marker-never-print"
@@ -87,9 +97,61 @@ def keyless_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMON_DEFAULTS_ROOT", str(Path(__file__).parents[5] / "defaults"))
 
 
+class Claude:
+    """The team's agents at Anthropic, listed through a stand-in for the API."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, sessions: Any) -> None:
+        self.names = ["default"]
+        self.tenant: uuid.UUID | None = None
+        self._monkeypatch = monkeypatch
+        self._sessions = sessions
+
+    def _listing(self, _request: httpx.Request, _match: object) -> httpx.Response:
+        now = datetime.datetime(2026, 4, 22, tzinfo=datetime.UTC)
+        return list_response(
+            [
+                BetaManagedAgentsAgent(
+                    id=f"agent_{name}",
+                    type="agent",
+                    name=name,
+                    model=BetaManagedAgentsModelConfig(id="claude-sonnet-4-6", speed=None),
+                    metadata={"daimon_tenant": str(self.tenant), "daimon_name": name},
+                    description=None,
+                    archived_at=None,
+                    created_at=now,
+                    updated_at=now,
+                    version=1,
+                    mcp_servers=[],
+                    skills=[],
+                    tools=[],
+                    system=None,
+                ).model_dump(mode="json")
+                for name in self.names
+            ]
+        )
+
+    def activate(self) -> None:
+        """The install now holds an Anthropic key."""
+        router = MARouter()
+        router.add("GET", r"/v1/agents", self._listing)
+
+        @contextlib.asynccontextmanager
+        async def runtime(*_args: Any, **_kwargs: Any):
+            yield build_cli_runtime(self._sessions, router=router)
+
+        self._monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-ant-offline-marker")
+        self._monkeypatch.setattr(selfhosted, "build_runtime", runtime)
+
+
 @pytest.fixture
-def keyed_install(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-ant-offline-marker")
+def claude(cli_db, monkeypatch: pytest.MonkeyPatch) -> Claude:
+    return Claude(monkeypatch, cli_db)
+
+
+@pytest.fixture
+def keyed_install(claude: Claude) -> Claude:
+    claude.activate()
+    return claude
 
 
 @pytest.fixture
@@ -126,6 +188,14 @@ def _seed_tenants(sessions, count: int) -> list[uuid.UUID]:
             return [(await make_tenant(db)).id for _ in range(count)]
 
     return asyncio.run(seed())
+
+
+def _teams(sessions):
+    async def read():
+        async with sessions() as db:
+            return list(await db.scalars(background_tenant_ids()))
+
+    return asyncio.run(read())
 
 
 def _stored(sessions, tenant_id):
@@ -216,11 +286,30 @@ def test_init_refuses_two_or_more_tenants_and_lists_them(cli_db, harness):
     assert _stored(cli_db, tenants[0]) == (None, []) and harness.calls == []
 
 
-def test_init_with_no_team_says_to_add_the_bot_first(cli_db, harness):
+def test_init_with_no_team_makes_the_local_team_the_cli_uses(cli_db, harness):
+    local = derive_tenant_uuid(platform="cli", workspace_id="local")
     result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[0] == f"team: {local}"
+    assert result.stdout.splitlines()[-1] == "default agents: seeded", "no second command needed"
+    setup, _ = _stored(cli_db, local)
+    assert setup is not None and setup.default_model == FLASH
+
+
+def test_init_makes_no_team_when_the_harness_is_refused(cli_db, harness):
+    result = CliRunner().invoke(app, _args("--default-model", "nobody/none"))
     assert result.exit_code == 2
-    said = " ".join(_plain(result.output).replace("│", " ").split())
-    assert "Add the bot to a workspace first" in said
+    local = derive_tenant_uuid(platform="cli", workspace_id="local")
+    assert _stored(cli_db, local) == (None, [])
+    assert _teams(cli_db) == []
+
+
+def test_init_says_a_named_team_that_does_not_exist_does_not(cli_db, harness):
+    _seed_tenants(cli_db, 1)
+    missing = uuid.uuid4()
+    result = CliRunner().invoke(app, _args("--default-model", FLASH, "--tenant-id", str(missing)))
+    assert result.exit_code == 2
+    assert "does not exist" in " ".join(_plain(result.output).replace("│", " ").split())
     assert harness.calls == []
 
 
@@ -398,6 +487,26 @@ def _audited(sessions, tenant_id):
     return asyncio.run(read())
 
 
+def _pin_to_openai(sessions, tenant_id) -> None:
+    """A backend revision for an agent the team runs on OpenAI."""
+
+    async def put():
+        async with sessions.begin() as db:
+            await agent_backends.put_revision(
+                db,
+                tenant_id=tenant_id,
+                agent_id=uuid.uuid4(),
+                local=1,
+                backend="openai",
+                digest="d",
+                previous_local=None,
+                agent_name="research",
+                preview_digest="d",
+            )
+
+    asyncio.run(put())
+
+
 def _research_on_openai(sessions, tenant_id) -> str:
     """An agent record that runs on another provider, for `--agent` to move."""
     record = AgentSpec(
@@ -458,17 +567,97 @@ def test_init_seeds_the_defaults_with_the_reserved_door_names(cli_db, harness, m
     assert seen == [frozenset({"receiver-a"})]
 
 
-def test_init_on_a_keyed_tenant_seeds_nothing_and_says_what_is_left(cli_db, harness, keyed_install):
+def _answers(sessions, tenant_id, name: str) -> bool:
+    """Whether a Daimon record takes a mention of `name`: what admission asks on a keyed install."""
+    scope = Scope(
+        tenant_id=str(tenant_id),
+        account_id="operator",
+        principal_id="cli",
+        authorization_id="turn-admission",
+    )
+    return asyncio.run(names_a_record(sessions, scope, name))
+
+
+def test_init_on_a_keyed_team_leaves_its_own_default_agent_answering(
+    cli_db, harness, keyed_install
+):
     (tenant,) = _seed_tenants(cli_db, 1)
-    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    keyed_install.tenant = tenant
+    runner = CliRunner()
+    result = runner.invoke(app, _args("--default-model", FLASH))
     assert result.exit_code == 0, result.output
     setup, _ = _stored(cli_db, tenant)
     assert setup is not None
     assert result.stdout.splitlines()[5:] == [
-        "to do: No agent runs on these models yet: rerun with --agent <name>, "
-        "or switch one in the app."
+        "to do: Agent self-hosted runs on these models; the team's other agents are "
+        "unchanged. Rerun with --agent <name> to move one, or switch one in the app."
     ]
+    assert _records(cli_db, tenant) == ["self-hosted"]
+    assert not _answers(cli_db, tenant, "default"), "a mention of default still reaches Claude"
+    assert _answers(cli_db, tenant, "self-hosted")
     assert _agent_backend(cli_db, tenant, setup.agent_id) is None, "no agent was moved"
+    again = runner.invoke(app, _args("--default-model", FLASH))
+    assert again.exit_code == 0 and again.stdout == result.stdout, "a rerun keeps its record"
+    assert _records(cli_db, tenant) == ["self-hosted"]
+
+
+@pytest.mark.parametrize("taken", ["default", "daimon", "research"])
+def test_init_refuses_a_name_another_agent_of_a_keyed_team_holds(
+    taken, cli_db, harness, keyed_install
+):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    keyed_install.tenant = tenant
+    keyed_install.names = ["default", "research"]
+    result = CliRunner().invoke(app, _args("--default-model", FLASH, "--name", taken))
+    assert result.exit_code != 0
+    assert f"already has an agent named {taken}" in _plain(result.output)
+    assert _stored(cli_db, tenant)[0] is None and _records(cli_db, tenant) == []
+
+
+def test_init_refuses_the_default_record_name_when_a_keyed_team_uses_it(
+    cli_db, harness, keyed_install
+):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    keyed_install.tenant = tenant
+    keyed_install.names = ["default", "self-hosted"]
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code != 0 and "already has an agent named self-hosted" in _plain(
+        result.output
+    )
+    assert _records(cli_db, tenant) == []
+
+
+def test_init_repairs_a_default_record_an_earlier_run_left_on_a_keyed_team(cli_db, harness, claude):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    claude.tenant = tenant
+    runner = CliRunner()
+    assert runner.invoke(app, _args("--default-model", FLASH)).exit_code == 0
+
+    # What a keyed team's old run left: the record named default, never pinned here.
+    async def unpin():
+        async with cli_db.begin() as db:
+            await db.execute(text("DELETE FROM agent_backend_revision"))
+
+    asyncio.run(unpin())
+    assert _answers(cli_db, tenant, "default")
+    claude.activate()
+    result = runner.invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert "renamed agent: default to self-hosted" in result.stdout
+    assert _records(cli_db, tenant) == ["self-hosted"]
+    assert not _answers(cli_db, tenant, "default")
+
+
+def test_init_treats_a_team_that_used_another_provider_as_keyed_without_a_key_here(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    _research_on_openai(cli_db, tenant)
+    _pin_to_openai(cli_db, tenant)
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert "default agents: seeded" not in result.stdout
+    assert "to do: The default agents were not seeded" in result.stdout
+    assert sorted(_records(cli_db, tenant)) == ["research", "self-hosted"]
+    assert not _answers(cli_db, tenant, "default")
 
 
 def test_init_moves_each_named_agent_through_the_audited_switch(cli_db, harness):

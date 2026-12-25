@@ -6,11 +6,23 @@
     "to pick a name for an agent's model. Only providers this server has turned",
     "on are listed, and every listed name (e.g. \"Opus 5.5\", \"Astra\", \"Carbon\")",
     "is accepted wherever a model is named. Prices are list prices per million",
-    "tokens, before this server's markup; a model that can search says so."
+    "tokens, before this server's markup; a model that can search says so.",
+    "There can be hundreds: `query` keeps those whose name, id or provider contains it,",
+    "`limit` (at most 100) caps the rows, and `more` counts the matches left out, so",
+    "narrow with `query` when it is not 0."
   ],
   "parameters": {
     "additionalProperties": false,
-    "properties": {},
+    "properties": {
+      "limit": {
+        "default": 25,
+        "type": "integer"
+      },
+      "query": {
+        "default": "",
+        "type": "string"
+      }
+    },
     "type": "object"
   }
 }

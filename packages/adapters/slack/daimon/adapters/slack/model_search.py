@@ -22,7 +22,7 @@ def external_model_select(
     element: dict[str, Any] = {
         "type": "external_select",
         "action_id": action_id,
-        "placeholder": {"type": "plain_text", "text": placeholder},
+        "placeholder": {"type": "plain_text", "text": f"{placeholder} (type to narrow)"},
         "min_query_length": 0,
     }
     if initial_option is not None:
