@@ -63,7 +63,7 @@ names its own `self-hosted`. It ends with one line for each thing left to do.
 | --- | --- |
 | `--harness-url` | Required. The harness origin. |
 | `--database-url` | Required unless `DAIMON_DATABASE__URL` is set. |
-| `--tenant-id` | The team's ID. Optional when there is only one. |
+| `--tenant-id` | The team's ID. Optional when there is only one; with none, init makes the CLI's local team. |
 | `--default-model` | The `<provider>/<model>` new selections get. Optional when the harness offers one model. |
 | `--side-call-model` | The model for thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
@@ -223,15 +223,14 @@ web_search_price = "0.01"
   message; a larger one stays a link. The agent's saved keys arrive as
   `~/.daimon/.env` unless `provider_keys_file` is off. Files the agent saves in its
   `outputs` folder are attached to its reply, then removed from the harness. A file
-  over 32 MB stays on the harness, and the reply says so.
+  over 32 MB stays on the harness; the reply says so.
 
 The pool adds these limits:
 
-- **Root on the host.** Whoever takes over the manager, which starts containers,
-  is root on the host. Rootless Docker narrows it.
+- **Root on the host.** Whoever takes over the manager, which starts containers, is root on the host. Rootless Docker narrows it.
 - **Public internet.** A container can send its own data to any public address
   on ports 80 and 443, or in names resolved by the host's DNS. Tools that ignore
-  proxy variables, SSH git remotes and raw sockets have no network. A container
+  proxy variables, SSH git remotes and raw sockets get no network. A container
   holds 64 connections at most; an idle one closes after five minutes. Unknown
   names are refused.
 - **Shared host.** Containers share the kernel.

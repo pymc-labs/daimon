@@ -17,10 +17,11 @@ from daimon.adapters.cli.commands import selfhosted
 from daimon.adapters.cli.main import app
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import create_owned_record, owned_scope
-from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.selfhosted_models import TOKEN_PREFIX
 from daimon.core.stores import agent_backends, security_audit, selfhosted_catalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
+from daimon.core.stores.tenants import background_tenant_ids
 from daimon.core.turn.selfhosted_records import names_a_record
 from daimon.testing.factories import make_tenant
 from mux.contracts.ids import ModelRef, PageRequest, Scope
@@ -189,6 +190,14 @@ def _seed_tenants(sessions, count: int) -> list[uuid.UUID]:
     return asyncio.run(seed())
 
 
+def _teams(sessions):
+    async def read():
+        async with sessions() as db:
+            return list(await db.scalars(background_tenant_ids()))
+
+    return asyncio.run(read())
+
+
 def _stored(sessions, tenant_id):
     async def read():
         async with sessions() as db:
@@ -277,11 +286,30 @@ def test_init_refuses_two_or_more_tenants_and_lists_them(cli_db, harness):
     assert _stored(cli_db, tenants[0]) == (None, []) and harness.calls == []
 
 
-def test_init_with_no_team_says_to_add_the_bot_first(cli_db, harness):
+def test_init_with_no_team_makes_the_local_team_the_cli_uses(cli_db, harness):
+    local = derive_tenant_uuid(platform="cli", workspace_id="local")
     result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    assert result.stdout.splitlines()[0] == f"team: {local}"
+    assert result.stdout.splitlines()[-1] == "default agents: seeded", "no second command needed"
+    setup, _ = _stored(cli_db, local)
+    assert setup is not None and setup.default_model == FLASH
+
+
+def test_init_makes_no_team_when_the_harness_is_refused(cli_db, harness):
+    result = CliRunner().invoke(app, _args("--default-model", "nobody/none"))
     assert result.exit_code == 2
-    said = " ".join(_plain(result.output).replace("│", " ").split())
-    assert "Add the bot to a workspace first" in said
+    local = derive_tenant_uuid(platform="cli", workspace_id="local")
+    assert _stored(cli_db, local) == (None, [])
+    assert _teams(cli_db) == []
+
+
+def test_init_says_a_named_team_that_does_not_exist_does_not(cli_db, harness):
+    _seed_tenants(cli_db, 1)
+    missing = uuid.uuid4()
+    result = CliRunner().invoke(app, _args("--default-model", FLASH, "--tenant-id", str(missing)))
+    assert result.exit_code == 2
+    assert "does not exist" in " ".join(_plain(result.output).replace("│", " ").split())
     assert harness.calls == []
 
 

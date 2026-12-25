@@ -31,7 +31,7 @@ from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME, BUILTIN_AGENT_NAMES
 from daimon.core.defaults.owned import builtin_record_name
-from daimon.core.defaults.provisioning import reconcile_tenant_defaults
+from daimon.core.defaults.provisioning import provision_tenant, reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME
@@ -52,7 +52,7 @@ from daimon.core.stores.selfhosted_resources import (
     SelfHostedEnvironments,
     list_live_agent_records,
 )
-from daimon.core.stores.tenants import background_tenant_ids
+from daimon.core.stores.tenants import background_tenant_ids, get_tenant
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentPatch, AgentSpec, EnvironmentPatch, EnvironmentSpec
@@ -158,14 +158,16 @@ async def initialize(
     return agent.ref.id, environment.ref.id
 
 
+_LOCAL_TEAM = derive_tenant_uuid(platform="cli", workspace_id="local")
+
+
 async def _only_tenant(session: AsyncSession) -> UUID:
+    """The one team, or the CLI's own local team (made once the harness checks out) when an
+    install with no chat workspace has none."""
     ids = sorted(await session.scalars(background_tenant_ids()), key=str)
+    if not ids:
+        return _LOCAL_TEAM
     if len(ids) != 1:
-        if not ids:
-            raise typer.BadParameter(
-                "No team exists yet. Add the bot to a workspace first, then run this again.",
-                param_hint="--tenant-id",
-            )
         raise typer.BadParameter(
             "Pass --tenant-id; several teams exist: " + ", ".join(map(str, ids)) + ".",
             param_hint="--tenant-id",
@@ -388,7 +390,7 @@ async def _seed_defaults(rt: CliRuntime, tenant: UUID, outcome: _Outcome) -> Non
     public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url else None
     door_names = rt.settings.mcp_identity.door_names
     try:
-        if tenant == derive_tenant_uuid(platform="cli", workspace_id="local"):
+        if tenant == _LOCAL_TEAM:
             report = await apply_defaults(
                 rt.sessionmaker,
                 rt.anthropic,
@@ -542,6 +544,10 @@ def selfhosted_init_command(
             sessions = async_sessionmaker(engine, expire_on_commit=False)
             async with sessions() as session:
                 tenant = tenant_id or await _only_tenant(session)
+                if tenant != _LOCAL_TEAM and await get_tenant(session, tenant) is None:
+                    raise typer.BadParameter(
+                        f"The team {tenant} does not exist.", param_hint="--tenant-id"
+                    )
                 existing = await selfhosted_catalog.get_setup(session, tenant_id=tenant)
             # Everything the harness must prove comes before the first write.
             rows = await _read_harness(harness, token, datetime.now(UTC))
@@ -571,6 +577,8 @@ def selfhosted_init_command(
             # A key in this process or the team's own history of another provider means
             # agents that a record under their name would hide.
             keyless = _keyless(settings) and not other_provider
+            if tenant == _LOCAL_TEAM:
+                await provision_tenant(sessions, platform="cli", workspace_id="local")
             record_name = name or BUILTIN_AGENT_NAME
             replaces = None
             if not keyless:
