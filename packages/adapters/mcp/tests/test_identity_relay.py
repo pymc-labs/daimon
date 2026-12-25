@@ -1184,9 +1184,14 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
         "tools/list,tools/call",
         None,
     ], "each line names its method, a batch its distinct ones, a stream none"
+    assert [line["tool"] for line in relayed] == [None, None, None, "send", "send", None], (
+        "a batch names the tool it calls"
+    )
     assert {line["held_ms"] for line in relayed} == {0}, "and that none was held"
     assert [line["http"] for line in relayed] == [*["POST"] * 5, "GET"], "and its verb"
-    assert "send" not in json.dumps(relayed), "never a tool's name or input"
+    fields = {"event", "log_level", "server", "tenant_id", "tool", "agent_id", "status"}
+    fields |= {"person", "auth", "http", "method", "held_ms"}
+    assert all(set(line) == fields for line in relayed), "never a tool's input"
     many = [{"method": f"m{n}" + "x" * 60} for n in range(9)]
     assert identity_relay._methods(many) == ",".join(  # pyright: ignore[reportPrivateUsage]
         [*(f"m{n}" + "x" * 46 for n in range(4)), "+5"]
@@ -1436,6 +1441,47 @@ async def test_each_relay_failure_is_an_issue_with_its_own_reason(
         ("bridge.relay_failed", person.tenant_id, "relay_unconfigured", "tools"),
         ("bridge.relay_failed", person.tenant_id, "503", "tools"),
     ]
+
+
+async def test_relay_log_identifies_calls_without_accepting_untrusted_log_text(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    routine_id = await _routine(db_session_factory, person)
+    routine_token = await _token(
+        db_session_factory,
+        person,
+        RelayBinding("Agent A", routine_id=routine_id, owner="user-1"),
+    )
+    strange = "x" * 63 + "\nforged=1" + "y" * 100
+
+    def call(name: object) -> str:
+        return json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name}}
+        )
+
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(
+            db_session_factory, _Upstream(), None, BEARER_SERVER, bearers=_BEARERS
+        ) as client:
+            assert (await _post(client, token, _tool_call())).status_code == 200
+            assert (await _post(client, routine_token, _tool_call())).status_code == 200
+            assert (await _post(client, token, _LIST)).status_code == 200
+            assert (await _post(client, token, call(strange))).status_code == 200
+            assert (await _post(client, token, call(42))).status_code == 200
+        async with _relay(
+            db_session_factory, _Upstream(status=503), None, BEARER_SERVER, bearers=_BEARERS
+        ) as client:
+            assert (await _post(client, token, _tool_call())).status_code == 503
+
+    relayed = [line for line in logs if line["event"] == "mcp_identity.request_relayed"]
+    failed = [line for line in logs if line["event"] == "mcp_identity.relay_failed"]
+    assert [line["tool"] for line in relayed] == ["send", "send", None, "x" * 63 + "?", None]
+    assert [line["agent_id"] for line in relayed] == [str(person.agent_id)] * 5
+    assert relayed[1]["routine_id"] == str(routine_id)
+    assert all("routine_id" not in line for i, line in enumerate(relayed) if i != 1)
+    assert [(line["tool"], line["agent_id"]) for line in failed] == [("send", str(person.agent_id))]
 
 
 BEARER_KEY = "bearer-key-1"
