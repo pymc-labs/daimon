@@ -67,6 +67,7 @@ from daimon.core.turn.runtimes import HostedBackend
 from daimon.core.turn.session_skills import (
     fetches_skill_files,
     session_channel_skills,
+    tell_connections_over_limit,
     tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
@@ -732,6 +733,7 @@ async def _prepare_with_runtime(
                 )
             verified, published = await publishable(created, old.id, era)
             await tell_skill_notices(request, split, created.native)
+            await tell_connections_over_limit(request, created.native)
             successors.append(verified)
             return published
 
@@ -800,6 +802,7 @@ async def _prepare_with_runtime(
         )
         native, published = await publishable(created, binding_id, era)
         await tell_skill_notices(request, split, created.native)
+        await tell_connections_over_limit(request, created.native)
         binding = await store.put_binding(published, expected_generation=0)
         backend = driver(runtime, revision, request.scope, binding)
     if reused:

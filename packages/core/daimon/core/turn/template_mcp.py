@@ -23,7 +23,12 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+from daimon.core.lead_intake_execution import (
+    WorkflowExecution,
+    current_intake_execution,
+    current_routine_fire,
+)
+from daimon.core.own_tools import ROOM_WINDOW_TOOLS, ROUTINE_RUN_TOOLS
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.ceiling import PROVIDER_TURN_TOKEN_MAX_TTL_S
 from daimon.core.turn.errors import AdmissionDenied
@@ -205,6 +210,10 @@ class TemplateMCPCredential:
             expected = expected | step_tools_for(admission.hold)
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = admission.toolset.hidden_daimon_tools
+        fire = current_routine_fire()
+        if fire is not None:
+            # A run is listed a few tools no chat is; the catalogue was read as a chat's.
+            hidden = hidden | ROUTINE_RUN_TOOLS | ROOM_WINDOW_TOOLS
         now = request.now()
         ttl_s = min(
             int(max((request.deadline - now).total_seconds(), 0.0)) + 60,
@@ -233,6 +242,8 @@ class TemplateMCPCredential:
                 host_builtins=host_builtins_allowed(),
                 # An agent step's run and lane, so its decider and claims apply.
                 workflow_execution=step,
+                # A routine's fire, so the server knows the run for one.
+                routine_fire=fire,
             )
         self._minted = token, token_jti(token)
         self._start_renewal()

@@ -703,6 +703,7 @@ async def mint_agent_mcp_token(
     eval_item_id: uuid.UUID | None = None,
     workflow_execution: WorkflowExecution | None = None,
     action_step: bool = False,
+    routine_fire: tuple[uuid.UUID, uuid.UUID] | None = None,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -755,7 +756,9 @@ async def mint_agent_mcp_token(
     ``workflow_execution`` signs an agent step's run and lane grant as MA's chat
     credential does, so the server and relay apply that step's decider and claims;
     ``action_step`` marks its execution as an Action step's own-tool call
-    (`ACTION_STEP_CLAIM`). Nothing else may carry any of them.
+    (`ACTION_STEP_CLAIM`). ``routine_fire`` signs the routine and the execution of the
+    fire the turn runs in, as MA's chat credential does, so the server knows a routine's
+    run for one. Nothing else may carry any of them.
     """
     # Registered chat execution retains the ordinary chat surface. External
     # agent keys keep their existing restricted agent-chat surface. The signed
@@ -785,8 +788,11 @@ async def mint_agent_mcp_token(
         or seal_ids
         or host_builtins
         or workflow_execution is not None
+        or routine_fire is not None
     ) and surface != "provider_turn":
         raise ValueError("only a provider-turn credential carries turn flags")
+    if workflow_execution is not None and routine_fire is not None:
+        raise ValueError("a turn runs in a routine's fire or a workflow's step, never both")
     jti = jti or uuid.uuid4()
     if hold is not None:
         if platform is not None:
@@ -832,6 +838,8 @@ async def mint_agent_mcp_token(
         claims["execution_id"] = str(workflow_execution.execution_id)
         if action_step:
             claims[ACTION_STEP_CLAIM] = True
+    if routine_fire is not None:
+        claims["routine_id"], claims["execution_id"] = map(str, routine_fire)
     return pyjwt.encode(claims, secret, algorithm="HS256")
 
 
@@ -919,6 +927,9 @@ def registered_agent_claims_match(
             expected |= {"workflow_run_id", "execution_id"}
             if claims.get(ACTION_STEP_CLAIM) is True:
                 expected.add(ACTION_STEP_CLAIM)
+        # A routine's fire: both or neither, and never beside a step.
+        elif isinstance(claims.get("routine_id"), str):
+            expected |= {"routine_id", "execution_id"}
     if allow_session_grant and chat_execution and isinstance(claims.get("chat_session_id"), str):
         expected.add("chat_session_id")
         if isinstance(claims.get("requester_account_id"), str):

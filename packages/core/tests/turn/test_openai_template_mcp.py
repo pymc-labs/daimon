@@ -1032,6 +1032,54 @@ async def test_the_relay_mounts_a_user_connector_instead_of_losing_it(template, 
     assert "mcp.linear.app" not in json.dumps([wire.agent, body]), "never the upstream URL"
 
 
+_LONG_NAMES = tuple(f"{letter}-{'x' * 90}" for letter in "abcdef")
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [
+        {
+            **CONNECTOR_PARAMS,
+            "mcp_servers": [
+                {"type": "url", "name": name, "url": f"https://{index}.example.com/mcp"}
+                for index, name in enumerate(_LONG_NAMES)
+            ],
+            "tools": [
+                *PARAMS["tools"],
+                *({**CONNECTOR_PARAMS["tools"][-1], "mcp_server_name": n} for n in _LONG_NAMES),
+            ],
+        }
+    ],
+    indirect=True,
+)
+async def test_connections_whose_names_do_not_fit_are_logged_and_told_once(template, monkeypatch):
+    """OpenAI holds only so many connection names: the rest are left out, and neither the
+    operator nor the person has to guess it."""
+    from daimon.core.features import snapshot
+    from structlog.testing import capture_logs
+
+    request, _, wire, _ = template
+    monkeypatch.setattr(snapshot, "deployment_on", lambda _s, k, _p: k == "mcp_connector_relay")
+    request = replace(request, deps=replace(request.deps, settings=bare_settings()))
+    with capture_logs() as logs:
+        await _turn(request, 0)
+    (body,) = wire.posts
+    mounted = {tool["server_label"] for tool in body["agent"]["tools"] if tool["type"] == "mcp"}
+    left_out = [name for name in _LONG_NAMES if name not in mounted]
+    assert left_out and len(left_out) < len(_LONG_NAMES), "some fit and some do not"
+    logged = [e for e in logs if e["event"] == "connector_relay.names_over_limit"]
+    assert logged and all((e["count"], e["names"]) == (len(left_out), left_out) for e in logged)
+
+    await _turn(request, 1)
+    said = "".join(
+        r.content.decode()
+        for r in wire.requests
+        if r.method == "POST" and r.url.path.endswith("/events")
+    )
+    assert said.count("did not fit in this conversation") == 1, "told once, not every turn"
+    assert all(name[:80] in said for name in left_out)
+
+
 @pytest.mark.parametrize(
     "switched_request",
     [

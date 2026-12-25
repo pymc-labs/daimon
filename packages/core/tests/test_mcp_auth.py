@@ -16,11 +16,13 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import jwt as pyjwt
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.mcp_auth import (
     HOST_BUILTINS_CLAIM,
     authorize_coding_token,
@@ -984,6 +986,51 @@ async def test_a_provider_turn_surface_is_registry_only_and_needs_chat_execution
             now=now,
             surface="provider_turn",
         )
+
+
+async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
+    db_session: AsyncSession,
+) -> None:
+    """Its routine and its execution come together, alone, and never beside a workflow step."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    secret = b"a" * 32
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    fire = (uuid.uuid4(), uuid.uuid4())
+
+    async def mint(**flags: Any) -> dict[str, Any]:
+        token = await mint_agent_mcp_token(
+            db_session, account_id=account_id, tenant_id=tenant_id,
+            agent_id=uuid.uuid4(), label="gemini-agent-turn", secret=secret, now=now,
+            ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
+            chat_execution=True, **flags,
+        )  # fmt: skip
+        return pyjwt.decode(token, secret, algorithms=["HS256"], options=_NO_EXP)
+
+    for refused in (
+        {"routine_fire": fire},
+        {
+            "surface": "provider_turn",
+            "routine_fire": fire,
+            "workflow_execution": WorkflowExecution(*fire),
+        },
+    ):
+        with pytest.raises(ValueError):
+            await mint(**refused)
+    claims = await mint(surface="provider_turn", routine_fire=fire)
+    assert (claims["routine_id"], claims["execution_id"]) == tuple(map(str, fire))
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+
+    def admitted(changed: dict[str, Any], *, surface: str = "provider_turn") -> bool:
+        return registered_agent_claims_match(
+            row.model_copy(update={"surface": surface}), changed, now=now, chat_execution=True
+        )
+
+    assert admitted(claims)
+    assert not admitted({k: v for k, v in claims.items() if k != "execution_id"})
+    assert not admitted({k: v for k, v in claims.items() if k != "routine_id"})
+    assert not admitted({**claims, "workflow_run_id": str(uuid.uuid4())})
+    assert not admitted(claims, surface="")
 
 
 async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:
