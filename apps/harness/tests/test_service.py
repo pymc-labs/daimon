@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -28,6 +30,21 @@ def stream_events(response: httpx.Response) -> list[Event]:
         for line in response.text.splitlines()
         if line.startswith("data: ")
     ]
+
+
+def test_info_lines_reach_the_log_once() -> None:
+    """In a process of its own: pytest's handlers would hide a missing one."""
+    code = """
+import contextlib, logging
+from daimon_harness.__main__ import main
+from daimon_harness.service import audit_logger
+with contextlib.suppress(SystemExit):
+    main(["unknown"])
+logging.getLogger("daimon_harness.pool").info("pool.model_request key=%s", "k")
+audit_logger.info("audit")
+"""
+    shown = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert shown.stderr.splitlines() == ["pool.model_request key=k", "audit"]
 
 
 async def test_health_and_auth(harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path]) -> None:
