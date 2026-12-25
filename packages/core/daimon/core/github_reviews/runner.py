@@ -50,7 +50,7 @@ HOUSE_RULES: Final = ("AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md")
 REVIEW_SHARE: Final = Decimal("0.75")
 """How much of an ask's limit the review may use; the second check gets what is left."""
 _RETRY_FOR: Final = timedelta(hours=1)
-_CHECK_MIN_USD: Final = Decimal("0.10")
+_CHECK_MIN_USD: Final = Decimal("0.02")
 _DIFF_MAX, _FILES_MAX, _FILE_MAX = 400_000, 600_000, 120_000
 
 

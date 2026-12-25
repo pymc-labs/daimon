@@ -142,14 +142,15 @@ never runs it.
 1. In the App's settings, give it **Issues** and **Pull requests** read and
    write, and subscribe to **Issue comment** and **Pull request review
    comment**. The webhook from [Connect GitHub](#connect-github) receives them.
-2. Set [`DAIMON_GITHUB_REVIEWS__WORKSPACE_ID`](configuration.md#daimon_github_reviews__workspace_id)
+2. [Connect the paying workspace to a harness](self-hosted-harness.md#connect-daimon-to-a-harness)
+   that has an OpenRouter key. Its agents and model choices stay as they are.
+3. Set [`DAIMON_GITHUB_REVIEWS__WORKSPACE_ID`](configuration.md#daimon_github_reviews__workspace_id)
    to the workspace that pays, and
    [`DAIMON_GITHUB_REVIEWS__OWNERS`](configuration.md#daimon_github_reviews__owners)
    to the GitHub organizations or accounts whose repositories may ask.
-3. Restart the MCP server and the scheduler.
+4. Restart the MCP server and the scheduler.
 
-DeepSeek V4.1 Flash writes the reviews, on the paying workspace's
-[self-hosted harness](self-hosted-harness.md) with an OpenRouter key. OpenRouter
+DeepSeek V4.1 Flash writes the reviews, on the paying workspace's harness. OpenRouter
 sends the code only to hosts that keep none of it. Gemini answers the questions
 when a Gemini key is set, and DeepSeek does otherwise.
 
