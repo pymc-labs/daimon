@@ -206,10 +206,9 @@ web_search_price = "0.01"
   does one writing, even in the background, under 1 GiB free disk.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
-  sees neither. A connector that is signed out or down leaves only its own tools
-  out of the reply. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
-  with an App token that ends with the reply. Only the harness holds it, adding
-  it to git's requests, so agent commands cannot read it. A server with a
+  sees neither. A connector that fails leaves out only its own tools. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
+  with an App token that ends with the reply. Only the harness holds it,
+  so commands cannot read it. A server with a
   `credential_ref` is called directly with the operator's own credential.
 - **Skills.** Custom, channel, GitHub-synced and pinned library skills (copied
   once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
