@@ -13,8 +13,8 @@ from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_lines,
+    ai_service_copy,
     provider_name,
-    selfhosted_copy,
 )
 from mux.profiles.selfhosted import LOOP
 
@@ -151,7 +151,7 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
 
 
 def failed(error: BaseException | None = None) -> WebRefusalCard:
-    if (told := selfhosted_copy(error)) is not None:
+    if (told := ai_service_copy(error)) is not None:
         return _refusal(told[0], _NO_ANSWER, told[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")
 
@@ -193,4 +193,4 @@ def refusal_for(err: Exception, *, agent: str | None = None, admin: bool = False
         return _refusal(
             "This chat is still busy.", "No answer was given.", "Try again in a moment."
         )
-    return failed()
+    return failed(err)

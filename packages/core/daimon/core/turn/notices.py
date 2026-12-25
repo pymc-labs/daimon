@@ -41,6 +41,8 @@ from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "ai_failure_copy",
+    "ai_service_copy",
     "RefusalNouns",
     "TerminationNotice",
     "admission_refusal_text",
@@ -83,6 +85,18 @@ _CARRY = "@mention Daimon to carry on."
 # `{Who}` is "An admin", or for a sender from another organisation, who to ask instead.
 _TOP_UP = "{Who} can top up with {billing}."
 
+_BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
+_UNREACHABLE = ("Daimon couldn't reach its AI service.", "Try again in a minute.")
+_REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to check it.")
+_NO_CREDIT = (
+    "Daimon's account with its AI provider is out of credit.",
+    "Ask whoever runs Daimon to top it up.",
+)
+_USAGE_LIMIT = (
+    "Daimon has reached its usage limit.",
+    "Ask the team running it to check the limit.",
+)
+
 _COPY: dict[TerminationReason, _Copy] = {
     TerminationReason.INTERRUPTED: _Copy(
         "Stopped. Changes already made stay made.", _CARRY, "Send a message to carry on."
@@ -105,7 +119,7 @@ _COPY: dict[TerminationReason, _Copy] = {
         "Rephrase it and @mention Daimon again.",
         "Rephrase it and send it again.",
     ),
-    TerminationReason.RATE_LIMITED: _Copy("Daimon's AI service is busy.", "Try again in a minute."),
+    TerminationReason.RATE_LIMITED: _Copy(*_BUSY),
     TerminationReason.SESSION_TERMINATED: _Copy(
         "Daimon stopped mid-reply. Its working files may be gone.",
         _CARRY,
@@ -632,6 +646,9 @@ def render_termination_notice(
         return None
     copy = _COPY.get(reason, _FALLBACK)
     failure = error or (state.error if state is not None else None)
+    if reason is TerminationReason.UPSTREAM and _is_busy(failure):
+        # An overload mid-reply keeps its reason (it is not a rate limit) but reads as busy.
+        copy = _COPY[TerminationReason.RATE_LIMITED]
     quota = provider_quota_copy(failure)
     if any(isinstance(cause, GitHubTokenMintUnavailable) for cause in _error_chain(failure)):
         copy = _Copy(
@@ -656,10 +673,7 @@ def render_termination_notice(
             "Ask again, a little more directly.",
         )
     elif spend_limit_error(failure) is not None:
-        copy = _Copy(
-            "Daimon has reached its usage limit.",
-            "Ask the team running it to check the limit.",
-        )
+        copy = _Copy(*_USAGE_LIMIT)
     elif (told := selfhosted_copy(failure)) is not None:
         copy = _Copy(*told)
     elif is_stuck_session(reason, error or (state.error if state is not None else None)):
@@ -693,11 +707,11 @@ def render_termination_notice(
                 )
             else:
                 title = f"The connections to {names} failed, so there's no reply."
-        # A quota's own words already say when to retry, or that waiting won't help.
+        # Any other words already say when to retry, or that waiting won't help.
         if (
             reason is TerminationReason.RATE_LIMITED
             and state.rate_limit_until is not None
-            and quota is None
+            and copy == _COPY[TerminationReason.RATE_LIMITED]
         ):
             next_step = f"Try again after {_clock(state.rate_limit_until)}."
     return TerminationNotice(
@@ -730,11 +744,10 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
         "This approval is no longer waiting.",
         "Send your request again to carry on.",
     ),
-    MODEL_RATE_LIMITED: ("Daimon's AI service is busy.", "Try again in a minute."),
-    MODEL_NO_CREDIT: (
-        "Daimon's account with its AI provider is out of credit.",
-        "Ask whoever runs Daimon to top it up.",
-    ),
+    MODEL_RATE_LIMITED: _BUSY,
+    MODEL_NO_CREDIT: _NO_CREDIT,
+    # OpenAI's own code for the same thing, from an agent it hosts.
+    "insufficient_quota": _NO_CREDIT,
     MODEL_KEY_REFUSED: (
         "Daimon's AI provider didn't accept its key.",
         "Ask whoever runs Daimon to check the key.",
@@ -749,8 +762,8 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
 
 
 def selfhosted_copy(error: BaseException | None) -> tuple[str, str] | None:
-    """Plain words and the next step for a reply the host stopped at its spend limit, or a
-    self-hosted one that failed for a reason the person can act on, else None."""
+    """Plain words and the next step for a reply the host stopped at its spend limit, or one
+    whose provider or harness named a reason the person can act on, else None."""
     for cause in _error_chain(error):
         if isinstance(cause, SpendLimitPassed):
             return (
@@ -791,6 +804,49 @@ def provider_quota_copy(error: BaseException | None) -> tuple[str, str] | None:
                 "Try again in a minute.",
             )
     return None
+
+
+def ai_service_copy(error: BaseException | None) -> tuple[str, str] | None:
+    """Plain words for a turn its AI service would not run or finish: busy, out of quota or
+    credit, or any reason `selfhosted_copy` names; else None. The one wording for every app,
+    whether the reply had started or not."""
+    if spend_limit_error(error) is not None:
+        return _USAGE_LIMIT
+    if (told := provider_quota_copy(error) or selfhosted_copy(error)) is not None:
+        return told
+    return _BUSY if _is_busy(error) else None
+
+
+def ai_failure_copy(error: BaseException) -> tuple[str, str] | None:
+    """`ai_service_copy`, and for any other error of the AI service whether it couldn't be
+    reached or refused the request; None when something else failed. Discord and Slack end a
+    turn that raised with these words."""
+    if (told := ai_service_copy(error)) is not None:
+        return told
+    if isinstance(error, TurnError):
+        return ai_failure_copy(error.cause) if isinstance(error.cause, BaseException) else None
+    if isinstance(error, anthropic.APIStatusError):
+        return _REFUSED if 400 <= error.status_code < 500 else _UNREACHABLE
+    if isinstance(error, anthropic.APIError):
+        # Connection failures, timeouts and errors with no status.
+        return _UNREACHABLE
+    if isinstance(error, ProviderError):
+        # Any provider behind the neutral driver layer (Gemini, OpenAI...).
+        if error.category == "transient_network" or (
+            error.category == "upstream" and error.retryable
+        ):
+            return _UNREACHABLE
+        return _REFUSED
+    return None
+
+
+def _is_busy(error: BaseException | None) -> bool:
+    """Whether the AI service itself (`error`, or a `TurnError`'s cause) is rate limited or
+    overloaded."""
+    cause = error.cause if isinstance(error, TurnError) else error
+    if isinstance(cause, ProviderError):
+        return cause.category in ("rate_limited", "overloaded")
+    return isinstance(cause, anthropic.APIStatusError) and cause.status_code in (429, 529)
 
 
 def _model_words(model_id: str | None) -> str:

@@ -13,11 +13,10 @@ from typing import Any, cast
 import aiohttp
 import anthropic
 import structlog
-from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.attachments import attachments_for_turn, proxy_context
 from daimon.adapters.slack.blockkit import notice_fields
-from daimon.adapters.slack.errors import bound_request_id, render_error
+from daimon.adapters.slack.errors import TURN_ERRORS, bound_request_id, render_error
 from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.output_delivery import deliver_session_outputs
@@ -86,16 +85,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 log = structlog.get_logger(__name__)
 _SEEN_REACTION = "eyes"
 _NOT_SENT = "Your message wasn't sent. Please send it again."
-_ERRORS = (
-    DaimonError,
-    MAResolverMissError,
-    SlackApiError,
-    anthropic.APIError,
-    SQLAlchemyError,
-    InvalidToken,
-    aiohttp.ClientError,
-    TimeoutError,
-)
 
 
 def is_direct_message_event(event: dict[str, Any]) -> bool:
@@ -313,7 +302,7 @@ async def handle_dm_command(runtime: SlackRuntime, payload: dict[str, Any]) -> N
         await client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]
             channel=channel_id, user=user_id, **fields
         )
-    except _ERRORS as exc:
+    except TURN_ERRORS as exc:
         log.warning(
             "slack.dm.command_failed",
             causes=backend_refusal_causes(exc),
@@ -418,7 +407,7 @@ async def handle_direct_message(
             event,
             partial(_attached, runtime, event, team_id) if event.get("files") else None,
         )
-        with contextlib.suppress(*_ERRORS):
+        with contextlib.suppress(*TURN_ERRORS):
             if (client := await resolve_web_client(runtime, team_id=team_id)) is not None:
                 await joined.mark(event, partial(_react, client, channel_id))
         return
@@ -430,7 +419,7 @@ async def handle_direct_message(
         client = await resolve_web_client(runtime, team_id=team_id)
         if client is not None:
             await _answer_burst(runtime, client, burst, key, thread=thread_kwargs)
-    except _ERRORS as exc:
+    except TURN_ERRORS as exc:
         await bursts.end(key, burst)  # its notice speaks for the whole burst
         await _tell_failure(
             runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread_kwargs
@@ -659,7 +648,7 @@ def _answerer(
                 await _deliver_files(
                     runtime, client, reply, team_id=team_id, channel_id=channel_id, thread=thread
                 )
-        except _ERRORS as exc:
+        except TURN_ERRORS as exc:
             await _tell_failure(
                 runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
             )
@@ -981,7 +970,7 @@ async def handle_dm_agent_pick(runtime: SlackRuntime, payload: dict[str, Any]) -
             remember_pick=True,
         )
         runtime.dm_bursts.wake((team_id, channel_id, user_id))
-    except _ERRORS as exc:
+    except TURN_ERRORS as exc:
         log.warning(
             "slack.dm.pick_failed",
             causes=backend_refusal_causes(exc),

@@ -180,6 +180,8 @@ class OpenAIAPI(StrictFake):
     host: str = "api.openai.com"
     # Turn reads say usage null for a moment after the event that carried it (#1769).
     late_usage: bool = False
+    # How many of the next skill uploads the API refuses as busy.
+    busy_skill_uploads: int = 0
     reported: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
     resources: dict[str, dict[str, Json]] = field(default_factory=dict[str, dict[str, Json]])
     sessions: dict[str, _Session] = field(default_factory=dict[str, _Session])
@@ -401,7 +403,23 @@ class OpenAIAPI(StrictFake):
         found = re.findall(rb'name="([^"]+)"\r\n\r\n([^\r]*)\r\n', request.content)
         return {k.decode(): v.decode() for k, v in found}
 
+    def _skill_upload_busy(self) -> httpx.Response | None:
+        """The API's 429 while it validates as many skill archives as it takes at once."""
+        if self.busy_skill_uploads <= 0:
+            return None
+        self.busy_skill_uploads -= 1
+        # The status, the message and the code are observed; the type and the param are synthetic.
+        error = {
+            "message": "Skill archive validation is busy. Please try again shortly.",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": "skill_archive_concurrency_limit_exceeded",
+        }
+        return httpx.Response(429, json={"error": error})
+
     def _create_skill(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if (busy := self._skill_upload_busy()) is not None:
+            return busy
         fields = self._fields(request)
         id_ = self._id("skill")
         raw: dict[str, Json] = {
@@ -417,6 +435,8 @@ class OpenAIAPI(StrictFake):
         return self._store("/v1/skills", raw)
 
     def _skill_version(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if (busy := self._skill_upload_busy()) is not None:
+            return busy
         skill = self.resources[match[1]]
         version = str(int(skill["latest_version"]) + 1)
         skill["latest_version"] = version
