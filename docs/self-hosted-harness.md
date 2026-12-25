@@ -14,8 +14,7 @@ Docker Engine 26 or newer and a key for a model gateway such as OpenRouter. Run
 step 3 only after the [quickstart](quickstart.md) stack is up and its bot has
 joined a server, which creates the team.
 
-1. Add two lines to `.env`. Generate the token yourself; the harness checks
-   it. Check that `DAIMON_MCP__PUBLIC_URL` is an HTTPS address your Docker host
+1. Add two lines to `.env`. Generate the token yourself. Check that `DAIMON_MCP__PUBLIC_URL` is an HTTPS address your Docker host
    reaches, not the quickstart's `http://localhost:8765/mcp`.
 
    ```bash
@@ -39,26 +38,26 @@ joined a server, which creates the team.
    ```
 
 4. Mention the bot in a channel. A team with no provider key has its default
-   agents on the harness, so it answers. Otherwise add `--agent <name>` to
-   step 3, or pick a model with `/model` or the agent's panel.
+   agents on the harness, so it answers. Otherwise its own agents still answer:
+   add `--agent <name>` to step 3, or pick a model with `/model` or the agent's panel.
 
-Nothing else is merged by hand. The harness publishes no port, so only the
-Compose services reach `http://harness:8088`. Plain HTTP is safe there, and
-`--allow-insecure-http` permits it for internal names and private addresses
-only. Add `--tenant-id <uuid>` when Daimon has more than one team. Azure
-OpenAI works the same way: set `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`
-instead of the gateway key.
+Only the Compose services reach `http://harness:8088`, so plain HTTP is safe
+there. `--allow-insecure-http` permits it for internal names and private
+addresses only. Add `--tenant-id <uuid>` when Daimon has more than one team.
+Azure OpenAI works the same way: set `AZURE_OPENAI_ENDPOINT` and
+`AZURE_OPENAI_API_KEY` instead of the gateway key.
 
 ## Connect Daimon to a harness
 
 `daimon selfhosted init` stores an agent and an environment for a team. It
 reads the harness's model list into the team's catalog and stores the setup. It
 needs the database and the harness token, read from the variable named by
-`--auth-ref`. It never prints or stores the token. Run it again to update in
+`--auth-ref` and never printed or stored. Run it again to update in
 place. Outside Compose the harness URL must be HTTPS.
 
 On a team with no provider key it also seeds the default agents, so the
-first message is answered. It ends with one line for each thing left to do.
+first message is answered. On any other team it leaves every agent as it is and
+names its own `self-hosted`. It ends with one line for each thing left to do.
 
 | Flag | Meaning |
 | --- | --- |
@@ -70,7 +69,7 @@ first message is answered. It ends with one line for each thing left to do.
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
 | `--infrastructure-usd` | Your audited cost per model request, added to each request's bill. Default 0. |
 | `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
-| `--name` | Default `default`. The environment takes the name `defaults/config.yaml` sets. |
+| `--name` | Default `default`, or `self-hosted` on a team with a provider key. The environment takes the name `defaults/config.yaml` sets. |
 | `--system-file` | Read the system prompt from a file. |
 | `--auth-ref` | A variable name, never its value. Default `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. |
 | `--allow-insecure-http` | Permit HTTP on internal names and private addresses. |

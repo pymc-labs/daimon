@@ -17,21 +17,24 @@ from uuid import UUID, uuid4
 
 import httpx
 import typer
+from anthropic import APIError
 from daimon.adapters.cli.commands.agents import agents_backend_change
 from daimon.adapters.cli.logging import configure_admin_logging
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import TenantSelector
-from daimon.core.anthropic_guard import anthropic_key_configured
+from daimon.core.anthropic_guard import anthropic_configured, anthropic_key_configured
 from daimon.core.channel_backend import record_born_backend
 from daimon.core.config import DatabaseSettings, Settings, load_database_role_timeouts
 from daimon.core.db import build_engine
 from daimon.core.defaults.apply import apply_defaults
 from daimon.core.defaults.loader import parse_deployment_default
-from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
+from daimon.core.defaults.ma_index import list_agents_by_tenant
+from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME, BUILTIN_AGENT_NAMES
 from daimon.core.defaults.owned import builtin_record_name
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
-from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
+from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME
 from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
 from daimon.core.selfhosted_models import (
     TOKEN_PREFIX,
@@ -41,10 +44,14 @@ from daimon.core.selfhosted_models import (
     read_health,
     read_models,
 )
-from daimon.core.stores import selfhosted_catalog
+from daimon.core.stores import agent_backends, selfhosted_catalog
 from daimon.core.stores.access_policy import load_backend_policy
 from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
+from daimon.core.stores.selfhosted_resources import (
+    SelfHostedAgents,
+    SelfHostedEnvironments,
+    list_live_agent_records,
+)
 from daimon.core.stores.tenants import background_tenant_ids
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, Scope
@@ -65,6 +72,8 @@ _SCOPE = Scope(
     authorization_id="cli-deployment-operator",
 )
 _INFRASTRUCTURE_MAX = Decimal(10**6)
+# What the record is called on a team that has agents, so it takes no agent's place.
+SELF_HOSTED_NAME = "self-hosted"
 
 
 def _http_client() -> httpx.AsyncClient:
@@ -252,6 +261,86 @@ def _keyless(settings: Settings) -> bool:
     )
 
 
+async def _taken_names(
+    sessions: async_sessionmaker[AsyncSession], tenant: UUID, rt: CliRuntime | None
+) -> set[str]:
+    """Names of the team's agents: its Daimon records, and its Claude agents when this
+    process holds a key to list them. A team that has agents also has the built-in names."""
+    async with sessions() as session:
+        records = await list_live_agent_records(session, tenant_id=tenant)
+    names = {record.spec.name for record in records} | set(BUILTIN_AGENT_NAMES)
+    if rt is not None and anthropic_configured(rt.anthropic):
+        try:
+            listed = await list_agents_by_tenant(rt.anthropic, tenant_id=tenant)
+        except APIError:
+            raise typer.BadParameter(
+                "The team's agents could not be listed, so nothing was changed. Try again."
+            ) from None
+        names |= {agent.metadata.get(MA_METADATA_KEY_NAME, agent.name) for agent in listed}
+    return names
+
+
+async def _rename_record(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant: UUID,
+    existing: SelfHostedSetupRow | None,
+    name: str,
+) -> None:
+    """The setup's own record under `name`, in place."""
+    assert existing is not None
+    scope = _SCOPE.model_copy(update={"tenant_id": str(tenant)})
+    agents = SelfHostedAgents(sessions)
+    agent = await agents.resolve(scope, existing.agent_id)
+    await agents.update(
+        scope,
+        agent.ref,
+        AgentPatch(name=name),
+        expected=agent.revision,
+        key=f"selfhosted-init:agent-rename:{uuid4()}",
+    )
+
+
+async def _record_name(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant: UUID,
+    existing: SelfHostedSetupRow | None,
+    name: str | None,
+    rt: CliRuntime | None,
+) -> tuple[str, str | None]:
+    """The name of the record `init` makes on a team that has agents, and the name it
+    replaces when an earlier run left a record that took the team's own agent's place.
+
+    A rerun keeps its record's name, and an explicit name that another agent holds is refused.
+    """
+    scope = _SCOPE.model_copy(update={"tenant_id": str(tenant)})
+    agents = SelfHostedAgents(sessions)
+    own = None
+    if existing is not None:
+        try:
+            own = await agents.resolve(scope, existing.agent_id)
+        except ProviderError as miss:
+            if miss.category != "not_found":
+                raise
+    shadowing = False
+    if own is not None and own.spec.name in BUILTIN_AGENT_NAMES:
+        async with sessions() as session:
+            shadowing = (
+                await agent_backends.current(
+                    session, tenant, derive_agent_uuid(tenant_id=tenant, ma_agent_id=own.ref.id)
+                )
+                is None
+            )
+    if own is not None and not shadowing and name in (None, own.spec.name):
+        return own.spec.name, None
+    chosen = name or SELF_HOSTED_NAME
+    if chosen in await _taken_names(sessions, tenant, rt):
+        raise typer.BadParameter(
+            f"The team already has an agent named {chosen}; pass --name with another name.",
+            param_hint="--name",
+        )
+    return chosen, own.spec.name if shadowing and own is not None else None
+
+
 @dataclass
 class _Outcome:
     tenant: UUID
@@ -259,7 +348,9 @@ class _Outcome:
     agent_id: str
     models: int
     default_model: str
+    agent_name: str
     moved: list[str] = field(default_factory=list[str])
+    repaired: str | None = None
     seeded: bool = False
     failed: bool = False
     warning: str | None = None
@@ -361,7 +452,13 @@ def selfhosted_init_command(
         list[str] | None,
         typer.Option("--agent", help="Agent to move to self-hosted models; repeatable."),
     ] = None,
-    name: Annotated[str, typer.Option("--name")] = BUILTIN_AGENT_NAME,
+    name: Annotated[
+        str | None,
+        typer.Option(
+            "--name",
+            help=f"Default {BUILTIN_AGENT_NAME}; {SELF_HOSTED_NAME} on a team that has agents.",
+        ),
+    ] = None,
     auth_ref: Annotated[
         str,
         typer.Option("--auth-ref", help="Name of the variable holding the harness token."),
@@ -380,6 +477,8 @@ def selfhosted_init_command(
     Run it again to update in place. The harness token is read from the variable named by
     `--auth-ref` and is never printed or stored. A team with no provider key also gets its
     default agents; `--agent` moves existing agents to the harness's default model.
+    On a team that has agents, the harness's agent gets its own name and changes who answers
+    for no one.
     """
     configure_admin_logging()
     try:
@@ -465,6 +564,14 @@ def selfhosted_init_command(
                     param_hint="--default-model",
                 )
             settings = _settings(database_url)
+            keyless = _keyless(settings)
+            record_name = name or BUILTIN_AGENT_NAME
+            replaces = None
+            if not keyless:
+                async with build_runtime(settings, engine=engine) as rt:
+                    record_name, replaces = await _record_name(sessions, tenant, existing, name, rt)
+                if replaces is not None:
+                    await _rename_record(sessions, tenant, existing, record_name)
             # The environment turns resolve by name: the deployment default's.
             environment_name = (
                 parse_deployment_default(settings.defaults_root).environment_name or "default"
@@ -472,7 +579,7 @@ def selfhosted_init_command(
             agent_id, environment_id = await initialize(
                 sessions,
                 tenant_id=tenant,
-                name=name,
+                name=record_name,
                 model=chosen,
                 system=system,
                 environment_name=environment_name,
@@ -526,14 +633,16 @@ def selfhosted_init_command(
                 agent_id,
                 len(rows),
                 chosen,
+                record_name,
                 warning=_public_url_warning(settings),
             )
+            if replaces is not None:
+                outcome.repaired = replaces
             if policy.explicit and LOOP.provider not in policy.enabled_backends:
                 outcome.todo.append(
                     "An admin must add selfhosted to this team's provider list "
                     "before anyone can pick these models."
                 )
-            keyless = _keyless(settings)
             if keyless or agent_names:
                 async with build_runtime(settings, engine=engine) as rt:
                     if keyless:
@@ -556,8 +665,8 @@ def selfhosted_init_command(
                     await _move_agents(rt, tenant, agent_names, chosen, outcome)
             if not outcome.moved and not keyless:
                 outcome.todo.append(
-                    "No agent runs on these models yet: rerun with --agent <name>, "
-                    "or switch one in the app."
+                    f"Agent {record_name} runs on these models; the team's other agents are "
+                    "unchanged. Rerun with --agent <name> to move one, or switch one in the app."
                 )
             return outcome
         finally:
@@ -580,6 +689,11 @@ def selfhosted_init_command(
     typer.echo(f"agent: {outcome.agent_id}")
     typer.echo(f"models: {outcome.models}")
     typer.echo(f"default model: {outcome.default_model}")
+    if outcome.repaired:
+        typer.echo(
+            f"renamed agent: {outcome.repaired} to {outcome.agent_name}, "
+            f"so the team's own {outcome.repaired} agent answers again"
+        )
     if outcome.moved:
         typer.echo(f"moved to self-hosted: {', '.join(outcome.moved)}")
     if outcome.seeded:
