@@ -61,7 +61,7 @@ class OAuthDiscovery:
     authorization_server: AuthorizationServerMetadata
     authorization_server_url: str
     """The issuer URL whose metadata answered. Its host is where the document was
-    fetched from, unlike the `issuer` the document claims for itself."""
+    fetched from; the document's own `issuer` is the same string, or it is not used."""
 
 
 async def probe_mcp_server(
@@ -174,6 +174,12 @@ async def discover_authorization_server(
         for url in authorization_server_urls(issuer):
             tried.append(url)
             metadata = await _fetch_metadata(http, url, AuthorizationServerMetadata)
+            if metadata is not None and metadata.issuer != issuer:
+                # RFC 8414 section 3.3: a document that names another issuer than the one
+                # whose address it was read from MUST NOT be used. Compared as strings, as
+                # RFC 9207 does; servers that list `https://host/` say so in their document.
+                tried[-1] = f"{url} (names another issuer)"
+                continue
             if metadata is not None:
                 return OAuthDiscovery(
                     resource=resource,

@@ -44,24 +44,35 @@ class ConnectionServer:
     )
     answer: httpx.Response | Exception | None = None
     """What every request gets instead."""
+    issuer: str = AUTH
+    """The sign-in server the MCP server names, and the address its metadata is read from."""
+    says: str | None = None
+    """What that metadata calls itself, when it is not `issuer`: a server naming another's."""
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if isinstance(self.answer, Exception):
             raise self.answer
         if self.answer is not None:
             return self.answer
-        if request.headers["host"] == "auth.example.com":
+        if request.headers["host"] == urlsplit(self.issuer).hostname:
             ends = {
                 "authorization_endpoint": f"{AUTH}/authorize",
                 "token_endpoint": f"{AUTH}/t",
             }
             return httpx.Response(
-                200, json={"issuer": AUTH, "registration_endpoint": f"{AUTH}/r", **ends}
+                200,
+                json={
+                    "issuer": self.says or self.issuer,
+                    "registration_endpoint": f"{AUTH}/r",
+                    **ends,
+                },
             )
         if "/.well-known/" in request.url.path:
             if self.wants != "person":
                 return httpx.Response(404)
-            return httpx.Response(200, json={"resource": URL, "authorization_servers": [AUTH]})
+            return httpx.Response(
+                200, json={"resource": URL, "authorization_servers": [self.issuer]}
+            )
         given = request.headers.get("authorization")
         if self.wants != "none" and given != f"Bearer {'at' if self.wants == 'person' else KEY}":
             return httpx.Response(401)
