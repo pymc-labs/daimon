@@ -2,7 +2,7 @@
 
 Older writers leave this nullable field empty during a rolling release.
 
-downgrade: safe
+downgrade: destructive
 schema: expand
 """
 

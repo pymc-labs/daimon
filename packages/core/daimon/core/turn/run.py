@@ -75,7 +75,7 @@ from daimon.core.repo_memory import (
     turn_memory_state,
     with_memory_prefix,
 )
-from daimon.core.session_compat import space_binding_changed
+from daimon.core.session_compat import resolve_space_label, space_binding_changed
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_mutation import SessionRetired, session_mutation_fence
 from daimon.core.session_preparation_gate import pool_headroom
@@ -1171,8 +1171,8 @@ async def _replace_dead_session_locked(
                     now=lambda: datetime.now(UTC),
                 )
             )
-            crossed_space = space_binding_changed(recorded_space, current_space)
-            successor_space = current_space if current_space is not None else recorded_space
+            label = resolve_space_label(recorded_space, current_space)
+            crossed_space, successor_space = label.changed, label.value
             if crossed_space:
                 await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=dead_session_id)
             from_agent_name = (
@@ -1492,7 +1492,11 @@ async def _restore_handoff_summary(
 
 #: A queued notice older than this is about a failure the thread has moved past.
 _NOTICE_TTL = timedelta(days=1)
-OMITTED_SUMMARY_NOTICE = "__daimon_handoff_summary_left_out__"
+#: Read here as a loss of this session; a process that does not know it shows the sentence.
+OMITTED_SUMMARY_NOTICE = (
+    "The hand-off summary was left out because this room's data access changed. "
+    "Ask the person for what you need to continue."
+)
 
 
 async def _with_agent_notices(
@@ -1554,6 +1558,17 @@ async def _with_agent_notices(
         return f"{block}\n\n{await reseed_user_message()}"
 
     return f"{block}\n\n{user_message}", reseed, taken
+
+
+def _untold_notices(
+    taken: Sequence[str], *, omitted_summary: bool, sent: bool, succeeded: bool
+) -> list[str]:
+    """What the next turn must still hear, each once. A left-out summary counts as told only
+    when the message that said so was accepted."""
+    untold = [] if sent else [text for text in taken if text != OMITTED_SUMMARY_NOTICE]
+    if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken) and not succeeded:
+        untold.append(OMITTED_SUMMARY_NOTICE)
+    return untold
 
 
 async def _queue_agent_notices(
@@ -1675,7 +1690,6 @@ async def run_prepared_turn(
 
             state = prepared.continuity.session_state()
             user_message = with_session_loss(user_message, state, omitted_summary)
-            clean_user_message = with_session_loss(clean_user_message, state, omitted_summary)
             original_reseed = reseed_user_message
 
             async def reseed_with_loss() -> str:
@@ -1692,12 +1706,6 @@ async def run_prepared_turn(
             reseed_user_message=reseed_user_message,
             now=now(),
         )
-        if OMITTED_SUMMARY_NOTICE in taken_notices and not omitted_summary:
-            from daimon.core.turn_origin import with_session_loss
-
-            clean_user_message = with_session_loss(
-                clean_user_message, prepared.continuity.session_state(), ["hand-off summary"]
-            )
     kept = await _keep_question(
         deps,
         prepared,
@@ -1863,24 +1871,19 @@ async def run_prepared_turn(
             await _restore_handoff_summary(
                 deps, prepared, seeded, tenant_id=tenant_id, platform=platform, thread_id=thread_id
             )
-        if not sent:
-            await _queue_agent_notices(
-                deps,
+        await _queue_agent_notices(
+            deps,
+            _untold_notices(
                 taken_notices,
-                tenant_id=tenant_id,
-                platform=platform,
-                thread_id=thread_id,
-                agent_id=prepared.admission.agent.id,
-            )
-        if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken_notices) and not send_succeeded:
-            await _queue_agent_notices(
-                deps,
-                [OMITTED_SUMMARY_NOTICE],
-                tenant_id=tenant_id,
-                platform=platform,
-                thread_id=thread_id,
-                agent_id=prepared.admission.agent.id,
-            )
+                omitted_summary=bool(omitted_summary),
+                sent=bool(sent),
+                succeeded=bool(send_succeeded),
+            ),
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
+            agent_id=prepared.admission.agent.id,
+        )
         raise
     finally:
         try:
@@ -1933,12 +1936,11 @@ async def run_prepared_turn(
         await _queue_agent_notices(
             deps,
             [
-                *([] if sent else taken_notices),
-                *(
-                    (OMITTED_SUMMARY_NOTICE,)
-                    if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken_notices)
-                    and not send_succeeded
-                    else ()
+                *_untold_notices(
+                    taken_notices,
+                    omitted_summary=bool(omitted_summary),
+                    sent=bool(sent),
+                    succeeded=bool(send_succeeded),
                 ),
                 *(() if failed else mcp_failure_notices(result.state.mcp_failures)),
                 *((LOST_WORKSPACE_NOTICE,) if lost else ()),
@@ -3734,6 +3736,16 @@ async def run_prepared_turn_impl(
                                 )
                                 + "\n"
                             )
+                    if recovery.crossed_space:
+                        # One control block: the message's own when it brought one.
+                        own = request_text is None and reseed.startswith("<turn_controls>")
+                        reseed = reseed if own else controls + reseed
+                        if own or omitted_summary:
+                            reseed = with_session_loss(
+                                reseed,
+                                continuity_cell[0].session_state(),
+                                list(omitted_summary),
+                            )
                     reseeded_message = _frame_user_message(
                         prefix=(
                             await briefing(recovery_admission, fresh_cancel)
@@ -3744,15 +3756,7 @@ async def run_prepared_turn_impl(
                             + await briefing(recovery_admission, fresh_cancel)
                         ),
                         message=(
-                            (
-                                with_session_loss(
-                                    reseed,
-                                    continuity_cell[0].session_state(),
-                                    list(omitted_summary),
-                                )
-                                if request_text is None and reseed.startswith("<turn_controls>")
-                                else controls + reseed
-                            )
+                            reseed
                             if recovery.crossed_space
                             else with_memory_prefix(reseed, recovery_memory)
                         ),

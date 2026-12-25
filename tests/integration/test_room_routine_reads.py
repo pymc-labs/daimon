@@ -361,7 +361,7 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         await world._read()
         fetched = world.discord.thread_reads[before:]
         if unlisted:
-            assert fetched and set(fetched) == {THREAD}
+            assert fetched == [THREAD] * 2, "once before the read and once before its release"
         else:
             assert fetched == []
         if scenario == "unpinned viewers change":

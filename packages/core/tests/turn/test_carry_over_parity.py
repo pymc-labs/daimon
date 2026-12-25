@@ -307,10 +307,10 @@ async def test_managed_agents_target_when_found_before_the_create_then_carries_o
     await _released(store, "openai.persistent_workspace")
     rows: list[SimpleNamespace] = []
     request = await _request(monkeypatch, store, target=MA, rows=rows)
-    found = await carry_over.adoption_predecessor(request, store, SLOT)
+    found = await carry_over.thread_predecessor(request, store, SLOT)
     rows.append(_row(RELEASED_AT + timedelta(seconds=1), "new-session"))
     assert found is not None and found.provider == "openai", f"nothing found: {found}"
-    again = await carry_over.adoption_predecessor(request, store, SLOT)
+    again = await carry_over.thread_predecessor(request, store, SLOT)
     assert again is None, "a session started after the move carries nothing again"
 
 
@@ -364,7 +364,7 @@ async def test_openai_to_claude_default_when_created_then_carries_transcript_and
         backend=backend,
         space_binding="north",
     )
-    predecessor = await carry_over.adoption_predecessor(request, store, SLOT)
+    predecessor = await carry_over.thread_predecessor(request, store, SLOT)
     assert predecessor is not None, "the released OpenAI session is the predecessor"
     rows.append(_row(RELEASED_AT + timedelta(seconds=1), "new-session"))
     carried = await carry_over.carry_into_managed_agents(

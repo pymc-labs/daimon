@@ -87,7 +87,7 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy, has_confirmation_gate
 from daimon.core.turn.admission import Admission
-from daimon.core.turn.carry_over import adoption_predecessor
+from daimon.core.turn.carry_over import thread_predecessor
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
@@ -1820,7 +1820,7 @@ def _carry_finder(
 
     async def find(space_binding: str | None) -> Any:
         request.space_binding = space_binding
-        found = await adoption_predecessor(cast(Any, request), store, slot)
+        found = await thread_predecessor(cast(Any, request), store, slot)
         if found is None:
             return None
 

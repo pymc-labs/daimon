@@ -10,7 +10,7 @@ gets the lost-workspace framing. Old sessions are left as they are.
 
 A move to Managed Agents carries files too: they are uploaded before, and
 mounted on, the session that was just created (`carry_into_managed_agents`).
-Its predecessor is found before that session is created (`adoption_predecessor`).
+Its predecessor is found before that session is created (`thread_predecessor`).
 """
 
 from __future__ import annotations
@@ -316,24 +316,6 @@ async def carry_over(
     )
 
 
-async def adoption_predecessor(
-    request: ProviderPreparationRequest, store: StateStore, slot: Slot
-) -> ProviderBinding | None:
-    """`thread_predecessor` for a caller that may reuse what came before.
-
-    Read it before the new session is created: once that row commits it is the
-    newest, so the session it should carry from is no longer found.
-    """
-    if not request.reuse_existing:
-        return None
-    predecessor = await thread_predecessor(request, store, slot)
-    if predecessor is None or space_binding_changed(
-        predecessor.native_refs.get("space_binding"), request.space_binding
-    ):
-        return None
-    return predecessor
-
-
 async def carry_on_adoption(
     request: ProviderPreparationRequest,
     *,
@@ -381,7 +363,7 @@ async def carry_into_managed_agents(
 ) -> CarriedOver:
     """`carry_over` into a just-created Managed Agents session, files mounted on it.
 
-    `predecessor` comes from `adoption_predecessor`, read before that session existed.
+    `predecessor` comes from `thread_predecessor`, read before that session existed.
     """
     client = request.deps.anthropic
     target = managed_agents(

@@ -210,8 +210,8 @@ def handoff_work_may_cross(
 ) -> bool:
     """Whether queued hand-off words belong to this session's room Space.
 
-    Old writers leave the source unknown. Their work may still run when the
-    destination is the room's own known label, as an unlabelled summary can.
+    An older process leaves the source unknown. Its work still runs when the room has no
+    known Space, or when this session carries the room's own label.
     """
     if row.reason != "task_handoff":
         return True

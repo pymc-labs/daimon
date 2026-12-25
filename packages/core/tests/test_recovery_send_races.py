@@ -226,8 +226,9 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
     assert (kept is not None) is carries
 
 
+@pytest.mark.parametrize("summary_space", ["north", "west"], ids=["read", "left-out"])
 async def test_recovery_sends_only_the_persons_request_after_a_space_change(
-    db_session, db_committing_engine
+    db_session, db_committing_engine, summary_space
 ) -> None:
     from daimon.core.stores.domain import Role
     from daimon.core.stores.thread_agent_bindings import (
@@ -269,7 +270,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             account_id=prepared.admission.account_id,
             from_name="previous agent",
             summary="Private details from north Space.",
-            space_binding="north",
+            space_binding=summary_space,
         )
     prepared = replace(prepared, snapshot=old, space_binding="north")
 
@@ -316,6 +317,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
         "carried context",
     )
     (sent,) = _texts(batches, "sess_1")
+    assert sent.count("<turn_controls>") == 1
     assert "Please continue my request" in sent
     assert "Private details from north Space" not in sent
     assert "Earlier conversation context" not in sent

@@ -817,6 +817,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         )
         if carried is not None:
             continuity = carried.continuity
+            request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
         binding = await store.put_binding(published, expected_generation=0)
     elif isinstance(decision, ReplaceSession):
@@ -891,6 +892,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         runtime=runtime,
         continuity=continuity,
         model_input=request.selfhosted.model.input if request.selfhosted is not None else None,
+        space_binding=binding.native_refs.get("space_binding"),
         _scope=scope if shared is not None else None,
     )
 

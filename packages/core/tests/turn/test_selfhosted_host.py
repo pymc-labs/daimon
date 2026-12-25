@@ -476,6 +476,9 @@ async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(
     again = await prepare_selfhosted(north)
     assert again.session_ref == first.session_ref
 
+    unknown = await prepare_selfhosted(request)
+    assert unknown.session_ref == first.session_ref and unknown.space_binding == "north"
+
     south = await prepare_selfhosted(replace(request, space_binding="south"))
     assert south.session_ref != first.session_ref
     assert south.continuity.crossed_space
