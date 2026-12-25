@@ -600,7 +600,7 @@ def _failed(ask: GithubAskRow, error: Exception | None = None) -> str:
         return (
             f"No {what}: every place for one was taken for an hour. Ask again later."
             if error.later
-            else f"No {what}: the model for it is not set up for this repository's workspace. "
-            "Ask a Daimon admin to set it up, then ask again."
+            else f"No {what}: the model for it is not set up. Ask a Daimon admin to set it up, "
+            "then ask again."
         )
     return f"The {what} failed on our side. Ask again to retry."
