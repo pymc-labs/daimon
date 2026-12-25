@@ -83,6 +83,7 @@ NO_TOOLS: Final[Mapping[str, Level]] = {}
 
 REQUEST_GONE: Final = "This request is gone. Nothing changed."
 DECIDED: Final = "Someone already decided this. Nothing changed."
+CHANGED: Final = "This changed. Look again."
 SPACES_ONLY: Final = "This connection can only be shared with a Space."
 _BUSY: Final = "The access settings changed at the same moment. Nothing changed. Try again."
 
@@ -195,6 +196,14 @@ async def waiting_tools(session: AsyncSession, conn: ConnectionRow) -> list[Conn
     return waiting(await store.list_tools(session, **ids))
 
 
+def _picked(
+    tools: Collection[ConnectionToolRow], levels: Mapping[str, Level]
+) -> list[ConnectionToolRow]:
+    """These waiting wordings, each at the level an admin picked for its tool, else the one an
+    approval gives it."""
+    return [t.model_copy(update={"level": levels.get(t.name, t.level)}) for t in tools]
+
+
 def _by_digest(tools: Collection[ConnectionToolRow]) -> dict[str, str]:
     """Each wording by its digest, with its tool's name, as a request names them."""
     return {tool.digest: tool.name for tool in tools}
@@ -230,14 +239,17 @@ async def _first_share_effects(
     skills: SkillsMode | None,
     by: uuid.UUID,
     now: datetime,
+    levels: Mapping[str, Level] = NO_TOOLS,
 ) -> list[ConnectionToolRow]:
     """A connection's first share approves the waiting wordings `named` (by digest; None for
-    all) with the level each is to have, sets the skills mode an admin chose, and marks the
-    connection reviewed, so no later share approves a tool. A waiting tool it did not name gets
-    a request of its own. Returns the tools it approved."""
+    all) with the level each is to have (`levels` names the ones an admin picked), sets the
+    skills mode an admin chose, and marks the connection reviewed, so no later share approves a
+    tool. A waiting tool it did not name gets a request of its own. Returns the tools it
+    approved."""
     tools = await waiting_tools(session, conn)
-    approved = [tool for tool in tools if named is None or tool.digest in named]
-    if unnamed := [tool for tool in tools if tool not in approved]:
+    approved = _picked([t for t in tools if named is None or t.digest in named], levels)
+    taken = {tool.digest for tool in approved}
+    if unnamed := [tool for tool in tools if tool.digest not in taken]:
         await queue.open_request(
             session,
             tenant_id=conn.tenant_id,
@@ -321,11 +333,13 @@ async def share(
     person_id: uuid.UUID | None = None,
     space_id: uuid.UUID | None = None,
     skills: SkillsMode | None = None,
+    seen: Collection[str] | None = None,
 ) -> Outcome:
     """Share a connection with one person, everyone or a Space. An admin's own share applies
     at once; while no tool of the connection was reviewed, it also approves the waiting tools
     (a read with full access, a change that asks first), says which, and sets `skills`. From
-    anyone else it opens a request, which names those tools then."""
+    anyone else it opens a request, which names those tools then. An admin who saw a list of
+    the waiting wordings (`seen`, by digest) is refused where another waits (`CHANGED`)."""
     async with deps.sessions.begin() as session:
         return await share_in(
             session,
@@ -335,6 +349,7 @@ async def share(
             person_id=person_id,
             space_id=space_id,
             skills=skills,
+            seen=seen,
             now=deps.clock(),
         )
 
@@ -349,6 +364,7 @@ async def share_in(
     space_id: uuid.UUID | None = None,
     skills: SkillsMode | None = None,
     named: Collection[str] | None = None,
+    seen: Collection[str] | None = None,
     now: datetime,
 ) -> Outcome:
     """`share` in the caller's transaction. An admin who saw a list of the waiting tools
@@ -371,6 +387,10 @@ async def share_in(
     if conn.withdrawn:
         return Refused(f"{conn.name} is not set up any more. Ask whoever runs Daimon.")
     first = not conn.reviewed
+    if first and actor.admin and seen is not None:
+        unseen = {tool.digest for tool in await waiting_tools(session, conn)} - set(seen)
+        if unseen:
+            return Refused(CHANGED)
     if conn.kept_to_spaces:
         if space_id is None:
             return Refused(SPACES_ONLY)
@@ -561,9 +581,11 @@ async def reviewed(
     *,
     tools: Mapping[str, Level] = NO_TOOLS,
     skills: Sequence[str] = (),
+    seen: Collection[str] | None = None,
 ) -> Review | Refused:
     """The tools, every wording of each, and the skills (by name or address) a review names.
-    The card for a review and the review itself both find them here."""
+    The card for a review and the review itself both find them here. Where `seen` (digests)
+    is given, a wording or skill it does not hold is a change since the person looked."""
     if not tools and not skills:
         return Refused("Name the tools with the level each gets, or the skills to approve.")
     if tools.get(INSTRUCTIONS) == "ask":
@@ -588,6 +610,9 @@ async def reviewed(
         if not found:
             return Refused("This connection does not list that skill.")
         approved |= {s.uri: s for s in found}
+    named = {t.digest for t in rows} | {s.digest for s in approved.values()}
+    if seen is not None and named - set(seen):
+        return Refused(CHANGED)
     return Review(tuple(rows), tools, tuple(approved.values()))
 
 
@@ -598,6 +623,7 @@ async def review(
     *,
     tools: Mapping[str, Level] = NO_TOOLS,
     skills: Sequence[str] = (),
+    seen: Collection[str] | None = None,
 ) -> Outcome:
     """An admin sets the level of tools, every wording of each, and approves skills: all of them,
     or nothing where one is not listed. Nobody else changes a level, not even to tighten it."""
@@ -607,7 +633,7 @@ async def review(
         conn = await _connection(session, actor, connection_id)
         if conn is None:
             return Refused(GONE)
-        found = await reviewed(session, conn, deps.identity, tools=tools, skills=skills)
+        found = await reviewed(session, conn, deps.identity, tools=tools, skills=skills, seen=seen)
         if isinstance(found, Refused):
             return found
         for name, level in found.levels.items():
@@ -785,9 +811,14 @@ async def decide(
     *,
     approve: bool,
     skills: SkillsMode | None = None,
+    levels: Mapping[str, Level] = NO_TOOLS,
+    seen: Collection[str] | None = None,
 ) -> Decided | Refused:
     """An admin decides a request. The request row is locked, so two admins who press together
-    get one decision. `skills` is the mode chosen with a connection's first approved share."""
+    get one decision. `skills` is the mode chosen with a connection's first approved share, and
+    `levels` the level the admin picked for tools it approves. Where `seen` (digests of the
+    tools and skills the admin was shown) is given, a request that would approve others is
+    refused (`CHANGED`)."""
     if not actor.admin:
         return Refused(ADMIN_ONLY)
     tenant_id, me, now = actor.person.tenant_id, actor.person.account_id, deps.clock()
@@ -801,6 +832,18 @@ async def decide(
             return Refused(REQUEST_GONE)
         if req.state != "open":
             return Refused(DECIDED)
+        conn = (
+            await _connection(session, actor, req.connection_id)
+            if req.connection_id is not None
+            else None
+        )
+        if approve and conn is not None:
+            if seen is not None and await _unseen(session, req, conn, seen):
+                return Refused(CHANGED)
+            if levels:
+                picked = await reviewed(session, conn, deps.identity, tools=levels)
+                if isinstance(picked, Refused):
+                    return picked
         decided = await queue.decide_request(
             session,
             tenant_id=tenant_id,
@@ -811,14 +854,27 @@ async def decide(
         )
         if decided is None:
             return Refused(DECIDED)
-        conn = (
-            await _connection(session, actor, req.connection_id)
-            if req.connection_id is not None
-            else None
+        await _carry_out(
+            session, req, conn, approve=approve, skills=skills, levels=levels, by=me, now=now
         )
-        await _carry_out(session, req, conn, approve=approve, skills=skills, by=me, now=now)
     name = inbox.name_of(decided, conn)
     return Decided(decided, name, inbox.told(decided, name))
+
+
+async def _unseen(
+    session: AsyncSession, req: ConnectionRequestRow, conn: ConnectionRow, seen: Collection[str]
+) -> bool:
+    """Whether approving this request would approve a wording or skill outside `seen`."""
+    if req.kind == "skills":
+        shown = inbox.named(req, "skills")
+        rows = await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        digests = {s.digest for s in rows if s.state == "waiting" and shown.get(s.uri) == s.digest}
+    elif req.kind == "tools" or (req.kind == "share" and not conn.reviewed):
+        shown = inbox.named(req, "tools")
+        digests = {t.digest for t in await waiting_tools(session, conn) if t.digest in shown}
+    else:
+        return False
+    return bool(digests - set(seen))
 
 
 async def _agent_problem(deps: Deps, tenant_id: uuid.UUID, request_id: uuid.UUID) -> str | None:
@@ -848,6 +904,7 @@ async def _carry_out(
     *,
     approve: bool,
     skills: SkillsMode | None,
+    levels: Mapping[str, Level],
     by: uuid.UUID,
     now: datetime,
 ) -> None:
@@ -865,7 +922,9 @@ async def _carry_out(
             if conn is None or conn.reviewed:
                 return
             named = inbox.named(req, "tools")
-            await _first_share_effects(session, conn, named=named, skills=skills, by=by, now=now)
+            await _first_share_effects(
+                session, conn, named=named, skills=skills, by=by, now=now, levels=levels
+            )
             return
         case "tools":
             assert conn is not None, "a tools request names its connection"
@@ -873,7 +932,9 @@ async def _carry_out(
                 return
             shown = inbox.named(req, "tools")
             tools = await waiting_tools(session, conn)
-            await _approve(session, conn, [t for t in tools if t.digest in shown], by, now)
+            await _approve(
+                session, conn, _picked([t for t in tools if t.digest in shown], levels), by, now
+            )
             return
         case "skills":
             assert conn is not None, "a skills request names its connection"
