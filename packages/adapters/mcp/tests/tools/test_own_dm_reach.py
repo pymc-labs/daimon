@@ -48,6 +48,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.turn_origins import create_origin, get_live_origin, mark_reach_read
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.ma import no_agents
 from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -191,6 +192,7 @@ def _hit(message_id: str, channel_id: str, content: str) -> dict[str, Any]:
 
 def _app(sessionmaker: async_sessionmaker[AsyncSession]) -> ASGIApp:
     return create_mcp_app(
+        anthropic=no_agents(),
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
             anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),

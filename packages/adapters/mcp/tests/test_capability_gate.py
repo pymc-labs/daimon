@@ -58,6 +58,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
 from daimon.testing.factories import make_account, make_routine, make_tenant
+from daimon.testing.ma import no_agents
 from fastmcp import Client, FastMCP
 from fastmcp.client.transports import FastMCPTransport
 from fastmcp.exceptions import ToolError
@@ -97,6 +98,7 @@ async def _app(
     sessionmaker: async_sessionmaker[AsyncSession], settings: Settings | None = None
 ) -> FastMCP:
     app = create_mcp_app(
+        anthropic=no_agents(),
         settings=settings or _set_up(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),

@@ -47,7 +47,7 @@ from daimon.adapters.mcp.middleware.held_tools import (
 )
 from daimon.adapters.mcp.middleware.isolated_tools import DENIAL_REASON as ISOLATED_DENIAL
 from daimon.adapters.mcp.middleware.isolated_tools import REFUSAL as ISOLATED_REFUSAL
-from daimon.adapters.mcp.middleware.isolated_tools import isolated_tools
+from daimon.adapters.mcp.middleware.isolated_tools import UNREAD, isolated_tools, runs_unread
 from daimon.adapters.mcp.middleware.own_tool_set import DENIAL_REASON as OWN_TOOL_SET_DENIAL
 from daimon.adapters.mcp.middleware.own_tool_set import (
     narrow_to_own_tool_set,
@@ -756,14 +756,23 @@ class IdentityMiddleware(Middleware):
         tenant_id: uuid.UUID,
         agent_id: uuid.UUID | None,
     ) -> bool:
-        """Whether the credential's agent is isolated: its claim says so, or the agent does."""
+        """Whether the credential's agent is isolated: its claim says so, or the agent does.
+        Where nobody can tell, a call that changes something is refused."""
         if claims.get(ISOLATED_CLAIM) is not None:
             return True  # any value: the claim only ever takes tools away
         if agent_id is None or context.method not in _AUTHORITY_METHODS:
             return False
-        return self._isolation_check is not None and await self._isolation_check(
-            tenant_id, agent_id
-        )
+        if self._isolation_check is None:
+            return False
+        isolated = await self._isolation_check(tenant_id, agent_id)
+        if (
+            isolated is None
+            and context.method == "tools/call"
+            and not runs_unread(str(getattr(context.message, "name", "")))
+        ):
+            record_denial(ISOLATED_DENIAL)
+            raise ToolError(UNREAD)
+        return isolated is True
 
     def _require_host_call_gate(self) -> HostCallGate:
         if self._host_call_gate is None:

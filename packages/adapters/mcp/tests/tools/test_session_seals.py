@@ -46,6 +46,7 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
+from daimon.testing.ma import no_agents
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -620,6 +621,7 @@ async def test_a_chat_turn_token_does_not_reach_the_agent_chat_turn_tools(
 ) -> None:
     """The token a sealed channel turn holds: account + chat_agent_id."""
     app = create_mcp_app(
+        anthropic=no_agents(),
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
             anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
