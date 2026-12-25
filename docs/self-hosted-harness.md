@@ -223,8 +223,8 @@ web_search_price = "0.01"
 - **Files.** Files a person attaches, or that move here with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
   `~/.daimon/.env` unless `provider_keys_file` is off. Files saved in its
-  `outputs` folder are attached to its reply, then removed from the harness. A file
-  over 32 MB stays on the harness; the reply says so.
+  `outputs` folder are attached to its reply, and again after a change. A file
+  over 32 MB is not sent; the reply says so.
 
 The pool adds these limits:
 

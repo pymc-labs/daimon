@@ -167,7 +167,9 @@ Daimon runs an approval-gated tool only for the exact call a person approved.
 
 Since 0.2.0, `GET /v0/sessions/{id}/outputs` lists the regular files under the
 session's `work/outputs` (500 files), `GET .../outputs/{output_id}` returns one
-as base64 (32 MiB), and `POST .../outputs/{output_id}/delete` removes it. They
+as base64 (32 MiB), and `POST .../outputs/{output_id}/delete` marks it sent: it stays
+in the workspace and is listed again only once its time or size changes. The record is
+`work/.daimon/sent-outputs.json`, so it follows checkpoints and workspace moves. They
 run as the tool user, never follow symlinks or hard links, and an id whose file
 changed since listing returns 409.
 

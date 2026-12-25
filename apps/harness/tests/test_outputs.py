@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import os
-import stat
 from pathlib import Path
 from typing import cast
 
@@ -31,8 +31,8 @@ async def listed(client: httpx.AsyncClient) -> OutputsResponse:
     return OutputsResponse.model_validate(response.json())
 
 
-async def test_outputs_when_saved_then_listed_read_and_deleted(harness: Harness) -> None:
-    """A saved file is listed, its bytes read back, and deleting it removes it."""
+async def test_outputs_when_saved_then_listed_read_and_kept_once_sent(harness: Harness) -> None:
+    """A saved file is listed and read back; once sent it leaves the listing, not the disk."""
     client, _, home = harness
     outputs = await outputs_dir(client, home)
     (outputs / "nested").mkdir()
@@ -43,8 +43,33 @@ async def test_outputs_when_saved_then_listed_read_and_deleted(harness: Harness)
     assert base64.b64decode(read["content_b64"]) == b"a,b\n1,2\n", "content must round-trip"
     deleted = await client.post(f"{BASE}/{files[0].id}/delete")
     assert deleted.json() == {"deleted": True, "id": files[0].id}, deleted.text
-    assert not (outputs / "nested" / "report.csv").exists(), "delete must unlink the file"
-    assert (await client.get(f"{BASE}/{files[0].id}")).status_code == 404, "gone after delete"
+    assert (outputs / "nested" / "report.csv").read_bytes() == b"a,b\n1,2\n", "the agent keeps it"
+    assert (await listed(client)).outputs == [], "a sent file is not sent again"
+    assert (await client.get(f"{BASE}/{files[0].id}")).status_code == 404, "gone from the listing"
+    assert (await client.post(f"{BASE}/{files[0].id}/delete")).status_code == 404, "sent once"
+
+
+async def test_outputs_when_sent_file_saved_again_then_listed(harness: Harness) -> None:
+    """A changed file is sent again, and so is an unchanged one the agent touches."""
+    client, _, home = harness
+    outputs = await outputs_dir(client, home)
+    report = outputs / "report.csv"
+    for save in (lambda: report.write_text("a"), lambda: report.write_text("a\nb"), report.touch):
+        save()
+        [file] = (await listed(client)).outputs
+        assert (await client.post(f"{BASE}/{file.id}/delete")).status_code == 200
+        assert (await listed(client)).outputs == []
+
+
+async def test_outputs_when_several_sent_at_once_then_each_recorded(harness: Harness) -> None:
+    """Two replies marking files at the same moment never lose each other's record."""
+    client, _, home = harness
+    outputs = await outputs_dir(client, home)
+    for index in range(8):
+        (outputs / f"{index}.txt").write_text("x")
+    files = (await listed(client)).outputs
+    await asyncio.gather(*(client.post(f"{BASE}/{file.id}/delete") for file in files))
+    assert (await listed(client)).outputs == []
 
 
 def test_outputs_when_home_may_only_be_entered_then_opened(tmp_path: Path) -> None:
@@ -145,6 +170,11 @@ async def test_outputs_when_many_files_then_truncated(
         (outputs / f"{index}.txt").write_text("x")
     result = await listed(client)
     assert len(result.outputs) == 2 and result.truncated, result
+    for file in result.outputs:
+        (await client.post(f"{BASE}/{file.id}/delete")).raise_for_status()
+    result = await listed(client)
+    assert [f.path for f in result.outputs] == ["2.txt", "3.txt"], "sent files take no place"
+    assert not result.truncated, result
 
 
 async def test_outputs_through_invocations_then_same_routes(harness: Harness) -> None:
@@ -172,31 +202,50 @@ async def test_outputs_when_unauthenticated_then_rejected(harness: Harness) -> N
     assert response.status_code == 401, response.text
 
 
-def test_output_delete_when_name_swapped_after_pinning_then_changed_and_kept(
+def test_output_delete_when_file_swapped_after_pinning_then_still_listed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A rename swap after the file is pinned never unlinks the swapped-in file."""
+    """Only the version that was listed counts as sent, never one saved meanwhile."""
     outputs = tmp_path / "work" / "outputs"
     outputs.mkdir(parents=True)
     (outputs / "draft.txt").write_text("one")
-    (outputs / "other.txt").write_text("keep")
     expected = output_exec.version(os.stat(outputs / "draft.txt"))
-    real_fstat = os.fstat
+    real = output_exec.record_sent
 
-    def swapping_fstat(descriptor: int) -> os.stat_result:
-        info = real_fstat(descriptor)
-        if not stat.S_ISDIR(info.st_mode):
-            # The pinned file has just been read; the name now points elsewhere.
-            os.replace(outputs / "other.txt", outputs / "draft.txt")
-        return info
+    def saved_again(work: int, sent: output_exec.Sent, path: str, info: os.stat_result) -> None:
+        (outputs / "draft.txt").write_text("two, longer")
+        real(work, sent, path, info)
 
-    root = output_exec.open_outputs(tmp_path)
-    assert root is not None, "outputs directory opens"
-    monkeypatch.setattr(output_exec.os, "fstat", swapping_fstat)
-    try:
-        with pytest.raises(output_exec.Refused) as refused:
-            output_exec.delete(root, "draft.txt", expected)
-    finally:
-        os.close(root)
-    assert refused.value.code == "changed", "a swapped name refuses the delete"
-    assert (outputs / "draft.txt").read_text() == "keep", "the swapped-in file survives"
+    monkeypatch.setattr(output_exec, "record_sent", saved_again)
+    output_exec.operate(tmp_path, "delete", "draft.txt", expected, 10)
+    [file] = cast(
+        list[dict[str, object]], output_exec.operate(tmp_path, "list", "", "", 10)["outputs"]
+    )
+    assert file["size_bytes"] == len("two, longer"), "the new version is still to be sent"
+
+
+@pytest.mark.parametrize(
+    "record", ["not json", "[]", '{"a.txt": 1}', '{"a.txt": "x"}', "[" * 100_000]
+)
+def test_outputs_when_record_is_damaged_then_file_listed(tmp_path: Path, record: str) -> None:
+    """The agent can write the record of sent files; a bad one never hides or breaks a listing."""
+    (tmp_path / "work" / "outputs").mkdir(parents=True)
+    (tmp_path / "work" / "outputs" / "a.txt").write_text("hi")
+    (tmp_path / "work" / ".daimon").mkdir()
+    (tmp_path / "work" / ".daimon" / "sent-outputs.json").write_text(record)
+    found = output_exec.operate(tmp_path, "list", "", "", 10)
+    assert [file["path"] for file in cast(list[dict[str, object]], found["outputs"])] == ["a.txt"]
+
+
+def test_output_delete_when_record_is_linked_then_refused(tmp_path: Path) -> None:
+    """A record folder swapped for a link is not followed, and the file stays to be sent."""
+    outputs = tmp_path / "work" / "outputs"
+    outputs.mkdir(parents=True)
+    (outputs / "a.txt").write_text("hi")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "work" / ".daimon").symlink_to(tmp_path / "elsewhere")
+    expected = output_exec.version(os.stat(outputs / "a.txt"))
+    with pytest.raises(output_exec.Refused):
+        output_exec.operate(tmp_path, "delete", "a.txt", expected, 10)
+    assert list((tmp_path / "elsewhere").iterdir()) == [], "nothing is written through a link"
+    assert output_exec.operate(tmp_path, "list", "", "", 10)["outputs"], "still to be sent"

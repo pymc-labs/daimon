@@ -9,6 +9,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
 
@@ -125,7 +126,7 @@ def _export_work(root: Path, output: BinaryIO, staged: BinaryIO) -> dict[str, ob
                     member.mode = (
                         0o700 if stat.S_ISDIR(info.st_mode) else 0o600 | (info.st_mode & 0o100)
                     )
-                    member.mtime = int(info.st_mtime)
+                    member.mtime = info.st_mtime_ns // 10**9
                     if stat.S_ISDIR(info.st_mode):
                         child = os.open(
                             name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
@@ -236,6 +237,9 @@ def restore_work(source: BinaryIO, target: Path, limit: int = MAX_BYTES) -> None
                     while chunk := content.read(1024 * 1024):
                         output.write(chunk)
                 path.chmod(0o600 | (member.mode & 0o100))
+                # A sent output is known by its time (`output_exec`). The agent sets any time.
+                with suppress(OSError, OverflowError):
+                    os.utime(path, (int(member.mtime), int(member.mtime)))
 
 
 if __name__ == "__main__":
