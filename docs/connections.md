@@ -4,7 +4,7 @@ A connection is an outside server that people in a workspace reach through Daimo
 
 ## Turn Connections off
 
-Connections is on by default on Discord, Slack and Teams. An admin turns it off for the workspace, or an operator for the deployment:
+Connections is on by default on Discord, Slack, Teams and the web app. An admin turns it off for the workspace, or an operator for the deployment:
 
 ```bash
 daimon features set connections off --tier workspace
@@ -51,11 +51,9 @@ Only admins and the person who added a connection see its full address. Others s
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until admins review its tools and share it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Without its entry nobody reaches it, and its shares and reviews stay. Nobody can add another connection with its name or address.
 
-A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere.
+A company data server is shared only with Spaces, for their members. The web app's chat has no company data. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere.
 
 A change shows the server's own card, or runs without one at Full access. A tool the operator marked `needs_a_person` or `file_edit` always asks. Routines, and rooms a guest reads, change nothing. A coding tool changes data in one call: keep its question on.
-
-A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place. A call from an agent also signs that agent and its place.
 
 Until a connection is shared, only the person who added it can use it.
 
@@ -63,7 +61,7 @@ Until a connection is shared, only the person who added it can use it.
 
 The person who added a connection, or an admin, shares it with named people, a Space (on Discord) or everyone. On Teams, use the person's full name or work email. An admin approves each share, and their own applies at once.
 
-Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them.
+Everyone means the team: not someone from another organisation, a web guest, a guest on Slack or Teams, or where admins name team roles in Discord, a member without one. A share to a named person still reaches them; a later joiner needs their own share.
 
 A member's share waits as a request. Daimon sends up to three admins a card by private message, and the member and the people a share names hear the decision the same way.
 
@@ -111,7 +109,7 @@ An agent uses the connections of the person it works for, and only the tools an 
 
 The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
 
-The agent asks the person first, on a card that names one connection. A yes in a private chat counts in all their private chats with that agent. It ends when they tell the agent to stop, or when somebody else who is no admin changes the agent. Elsewhere it counts in that conversation for 24 hours.
+The agent asks the person first, on a card that names one connection. A yes in a private chat counts in all their private chats with that agent. It ends when they tell the agent to stop, or when somebody else who is no admin changes the agent. A repository sync ends it too. Elsewhere it counts in that conversation for 24 hours.
 
 <!-- knowledge: web -->
 In the web app, press **Stop** in the connection's panel.
@@ -205,4 +203,4 @@ Daimon deletes these records after
 
 ## When a person leaves
 
-Daimon deletes the shares made to them and their open requests, as when they erase their data. The connections they added stay with the workspace. When an agent's owner erases their data, an agent set to On goes back to Ask first.
+Daimon deletes the shares made to them, their yeses and their open requests, as when they erase their data. The connections they added stay with the workspace. When an agent's owner erases their data, an agent set to On goes back to Ask first.

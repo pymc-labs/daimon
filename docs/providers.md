@@ -150,7 +150,7 @@ OpenAI and Gemini memory shows as needing setup.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
-- **Servers.** [Connections](connections.md) work as on Claude. A server in the
+- **Servers.** [Connections](connections.md) work as on Claude, except that company data is read and never changed. A server in the
   agent's definition, such as `github` or an operator's, runs through Daimon with a
   credential for that reply only, and the provider never sees a sign-in. Each tool keeps the
   agent's permission. `github` reaches the agent's repositories with App tokens for

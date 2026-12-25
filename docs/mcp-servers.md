@@ -143,6 +143,8 @@ The token carries these claims:
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
 | `chat` | `agent`, in [an agent chat](unattended.md#an-agent-chat) |
 
+A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place. A call from an agent also signs that agent and its place.
+
 Without Spaces, `room` is `dm` for a DM. In a room it is `contained` or `narrow` as
 [Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,
 and `team` for any other room. Contained wins over narrow, and a room Daimon cannot judge
