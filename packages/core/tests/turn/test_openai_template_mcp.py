@@ -1520,6 +1520,7 @@ async def test_a_second_person_replies_in_the_owners_shared_copy_as_themselves(t
             agent_id=agent_id,
             chat_session_id=claim["chat_session_id"],
             platform=tenant.platform,
+            external_id=tenant.external_id,
             requester_account_id=uuid.UUID(claim["requester_account_id"]),
             held=False,
             confirmed_call_id=None,
