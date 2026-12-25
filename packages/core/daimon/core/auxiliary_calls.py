@@ -30,6 +30,7 @@ type AuxiliaryPurpose = Literal[
     "thread_naming",
     "classifier",
     "owner_notice",
+    "github_answer",
     "eval_simulator",
     "eval_judge",
     "eval_cli",

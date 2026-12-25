@@ -21,11 +21,14 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from daimon.core.billing import BillingConfig
-from daimon.core.config import GithubAppSettings
+from daimon.core.config import GithubAppSettings, GithubReviewsSettings
 from daimon.core.github_app_auth import verify_signature
 from daimon.core.github_repo_auth import normalize_owner_repo
+from daimon.core.github_reviews.asks import EVENTS as COMMENT_EVENTS
+from daimon.core.github_reviews.asks import read_ask, row_values
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.stores import (
+    github_asks,
     github_installation_reconciliation,
     github_push_resync,
     payment_events,
@@ -81,6 +84,7 @@ def build_github_webhook(
     *,
     sessionmaker: async_sessionmaker[AsyncSession],
     github_settings: GithubAppSettings,
+    reviews: GithubReviewsSettings,
 ) -> Callable[[Request], Awaitable[Response]]:
     """Construct a GitHub App webhook handler with collaborators bound. SC-3.
 
@@ -93,6 +97,8 @@ def build_github_webhook(
            Otherwise: persist a coalesced resync job and delivery receipt before 200.
          - installation: upsert install store (created / deleted); 200.
          - installation_repositories: add_repos / remove_repos; 200.
+         - issue_comment / pull_request_review_comment: save what was asked with the App's
+           tag, for the scheduler to check and run (`core.github_reviews`); 200.
          - anything else: log info + 200 no-op.
       4. Every path logs x-github-delivery; NEVER logs the secret, PEM, token, or PAT.
     """
@@ -203,6 +209,17 @@ def build_github_webhook(
                 delivery_id=delivery_id,
             )
 
+        # --- a comment: save what it asks; the scheduler checks who asked and runs it ---
+        if event in COMMENT_EVENTS:
+            return await _handle_comment(
+                sessionmaker=sessionmaker,
+                event=event,
+                payload=payload,
+                delivery_id=delivery_id,
+                slug=github_settings.app_slug,
+                reviews=reviews,
+            )
+
         log.info(
             "github.webhook.unhandled_type",
             github_event=event,
@@ -211,6 +228,36 @@ def build_github_webhook(
         return Response(status_code=200)
 
     return handler
+
+
+async def _handle_comment(
+    *,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    event: str,
+    payload: dict[str, Any],
+    delivery_id: str,
+    slug: str | None,
+    reviews: GithubReviewsSettings,
+) -> Response:
+    """Save a review, question or stop asked in a pull request comment, once per comment.
+
+    Anyone can write a comment on a public repository, so nothing is answered from here."""
+    ask = read_ask(event, payload, slug=slug) if slug and reviews.on else None
+    if ask is None or reviews.workspace_id is None or not reviews.takes(ask.repo_full_name):
+        return Response(status_code=200)
+    async with sessionmaker.begin() as session:
+        added = await github_asks.add(
+            session, tenant_id=reviews.workspace_id, values=row_values(ask)
+        )
+    log.info(
+        "github.webhook.ask_saved",
+        delivery_id=delivery_id,
+        repo=ask.repo_full_name,
+        pr=ask.pr_number,
+        kind=ask.kind,
+        added=added,
+    )
+    return Response(status_code=200)
 
 
 async def _handle_installation(

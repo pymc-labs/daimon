@@ -66,6 +66,9 @@ class FakeTransport:
         self.streams: dict[str, list[Object]] = {}
         self.cancelled: list[str] = []
         self.stream_closed = False
+        # Runs whose stream stays open after its last event, as while a run works.
+        self.held_streams: set[str] = set()
+        self._attached: set[str] = set()
         self.snapshots: dict[str, bytes | ProviderError] = {}
         self.snapshot_reads: list[str] = []
         # Environments made before any interaction: config and files (path -> size).
@@ -76,6 +79,8 @@ class FakeTransport:
         self.deleted_environments: list[str] = []
 
     async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
+        if "type" in config:  # observed 2026-12-25: only an interaction's inline one has a type
+            raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
         id_ = f"environment-{len(self.environments) + 1}"
         self.environments[id_] = deepcopy(dict(config))
         self.environment_files[id_] = {}
@@ -143,6 +148,8 @@ class FakeTransport:
         return deepcopy(self.saved[interaction_id])
 
     async def cancel(self, interaction_id: str) -> Object:
+        if interaction_id in self._attached:  # observed 2026-12-25
+            raise ProviderError("invalid_request", retryable=False, native_error_code="http_400")
         self.cancelled.append(interaction_id)
         return await self.get(interaction_id)
 
@@ -158,8 +165,12 @@ class FakeTransport:
                             skipping = False
                         continue
                     yield deepcopy(raw)
+                if interaction_id in self.held_streams:
+                    self._attached.add(interaction_id)
+                    await asyncio.Event().wait()
             finally:
                 self.stream_closed = True
+                self._attached.discard(interaction_id)
 
         async def close() -> None:
             self.stream_closed = True

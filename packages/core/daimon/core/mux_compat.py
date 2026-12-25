@@ -128,7 +128,7 @@ def _list(value: object) -> list[object]:
     return list(cast(Sequence[object], value))
 
 
-def _model_provider(model_id: str) -> Provider:
+def model_provider(model_id: str) -> Provider:
     """The provider serving `model_id`: a Daimon record's OpenAI or Gemini model, else Claude."""
     for provider in DAIMON_RECORD_PROVIDERS:
         if model_id in selectable_models(provider):
@@ -142,7 +142,7 @@ def _agent_values(payload: Mapping[str, object]) -> dict[str, object]:
     if "model" in result and result["model"] is not None:
         model = resolve_model(cast("ModelSelection", result["model"]))
         model_id = model if isinstance(model, str) else str(_mapping(model)["id"])
-        provider = _model_provider(model_id)
+        provider = model_provider(model_id)
         result["model"] = {"provider": provider, "id": model_id}
         # A record's model object carries its provider; Claude's model config never does,
         # and an OpenAI or Gemini model has no Claude config to keep.

@@ -1129,6 +1129,7 @@ def create_mcp_app(
             build_github_webhook(
                 sessionmaker=effective_sessionmaker,
                 github_settings=github_cfg,
+                reviews=effective_settings.github_reviews,
             ),
             methods=["POST"],
         )
