@@ -322,6 +322,11 @@ class ProviderPreparationRequest:
     selfhosted: SelfhostedTurnSetup | None = field(
         default=None, kw_only=True, compare=False, repr=False
     )
+    # Daimon's own tool names by caller, read once for the captures of one preparation: the
+    # credential the turn runs with is checked against them again.
+    tools_read: dict[tuple[uuid.UUID, uuid.UUID], frozenset[str]] | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
     # Set by `provider_gate.gated_turn`: where preparation enters its provider key's gate.
     gate: GateHold | None = field(default=None, kw_only=True, compare=False, repr=False)
     # A channel-less preview: every platform the agent answers on. Per-platform

@@ -525,6 +525,25 @@ async def test_the_credential_refuses_another_scope_reference_or_destination(tem
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_one_preparation_reads_daimons_tools_once(template, monkeypatch):
+    """Each read is a public round trip, on a conversation's first message twice over."""
+    from daimon.core.mcp_oauth import discovery
+
+    request, *_ = template
+    listed, reads = discovery.list_mcp_tools, list[str]()
+
+    async def counted(url, token):
+        reads.append(url)
+        return await listed(url, token)
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", counted)
+    await _prepared(request)
+    assert len(reads) == 1
+    await _prepared(request)
+    assert len(reads) == 2, "the next preparation reads them afresh"
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_a_catalogue_that_changed_since_consent_revokes_and_refuses(template, monkeypatch):
     from daimon.core.mcp_oauth import discovery
 

@@ -885,7 +885,8 @@ async def _capture_source_capabilities(
             )
         # Every candidate shares one source: read its catalogue and measure its
         # skills once, not once per model the preview offers.
-        source_catalogue: frozenset[str] | None = None
+        reader = (request.admission.account_id, source.agent_id)
+        source_catalogue = (request.tools_read or {}).get(reader)
         measured: tuple[tuple[SkillRef, ...], dict[tuple[str, str], SkillSizeRow]] | None = None
         env_refs = (
             tuple(
@@ -966,6 +967,8 @@ async def _capture_source_capabilities(
                     source_catalogue = await list_mcp_tools(
                         str(request.deps.mcp.public_url), catalogue_token
                     )
+                    if request.tools_read is not None:
+                        request.tools_read[reader] = source_catalogue
                 finally:
                     async with request.deps.sessionmaker.begin() as db:
                         await revoke_mcp_token(
@@ -2251,6 +2254,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             deadline=request.deadline,
             authority_deadline=None,
         ),
+        tools_read={},
     )
 
     agent_id = derive_agent_uuid(
@@ -2413,7 +2417,12 @@ async def read_preparation_counterpart(
     try:
         selected = await prepare_source(request)
         # The source is captured again below with what the conversation recorded.
-        request = replace(request, admission=selected.admission, deadline=selected.deadline)
+        request = replace(
+            request,
+            admission=selected.admission,
+            deadline=selected.deadline,
+            tools_read=selected.tools_read,
+        )
         source, revision = selected.source, selected.admission.backend_revision
         if source is None or revision is None:
             raise AdmissionDenied(reason="backend_unsupported")

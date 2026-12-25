@@ -2442,6 +2442,8 @@ async def _admit_gates(
         await resolve_preference()
         await take_step_model()
         _name_backend(backend_revision)
+        # A new conversation prepares its agent for the provider here.
+        mark("backend")
     _refuse_managed_fallback(daimon_record=daimon_record, revision=backend_revision)
 
     # The model this conversation's people chose, read fresh for every turn.
