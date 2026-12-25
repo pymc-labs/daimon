@@ -30,6 +30,7 @@ from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn.prepare import admitted_session_scope, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtimes import build_channel_runtime
+from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.config import ConfigRevision
@@ -879,15 +880,17 @@ async def test_openai_running_turn_is_renewed_at_minute_twenty(template, monkeyp
         if seen or call.method != "POST" or not call.url.path.endswith("/events"):
             return
         clock[0] += timedelta(minutes=20)
-        await asyncio.sleep(0.05)
         token = bearer(wire.vault_credential["auth"])
-        async with request.deps.sessionmaker() as db:
-            row = await get_mcp_token(db, jti=token_jti(token))
         claims = jwt.decode(token, options={"verify_signature": False})
-        seen.append(
-            row is not None
-            and registered_agent_claims_match(row, claims, now=clock[0], chat_execution=True)
-        )
+
+        async def renewed() -> bool:
+            async with request.deps.sessionmaker() as db:
+                row = await get_mcp_token(db, jti=token_jti(token))
+            return row is not None and registered_agent_claims_match(
+                row, claims, now=clock[0], chat_execution=True
+            )
+
+        seen.append(await eventually(renewed))
 
     wire.receiver_probe = probe
     await _turn(

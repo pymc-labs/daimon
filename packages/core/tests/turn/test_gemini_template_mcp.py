@@ -34,6 +34,7 @@ from daimon.core.turn.gemini_deployment import GeminiPlan
 from daimon.core.turn.prepare import CONTINUED, admitted_session_scope
 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
+from daimon.testing.eventually import eventually
 from daimon.testing.settings_mock import bare_settings
 from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
@@ -438,13 +439,7 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(
         assert row.renewed_until is None, "minting during preparation starts no renewal"
         assert runtime.start_credential_renewal is not None
         runtime.start_credential_renewal(False)
-        for _ in range(30):
-            async with request.deps.sessionmaker() as db:
-                renewed = await get_mcp_token(db, jti=token_jti(token))
-            if renewed is not None and renewed.renewed_until is not None:
-                break
-            await asyncio.sleep(0.01)
-        assert renewed is not None and renewed.renewed_until is not None
+        await _renewed(request, token)
     # The relay's GitHub router for this credential (`github_turn_router`) ends with it.
     async with request.deps.sessionmaker.begin() as db:
         _, bearer = await github_router_sessions.create(
@@ -529,7 +524,7 @@ async def test_running_renewal_waits_for_a_join_replayed_after_reload(template, 
     assert runtime.start_credential_renewal is not None
     runtime.start_credential_renewal(False)
     try:
-        await asyncio.sleep(0.04)
+        await _renewed(request, token)
         async with request.deps.sessionmaker.begin() as db:
             await workspace_members.replace_members(
                 db,
@@ -538,13 +533,15 @@ async def test_running_renewal_waits_for_a_join_replayed_after_reload(template, 
                 workspace_name="Workspace",
                 now=request.now(),
             )
-        async with request.deps.sessionmaker() as db:
-            blocked = await get_mcp_token(db, jti=token_jti(token))
-        assert blocked is not None and blocked.renewed_until is not None
-        await asyncio.sleep(0.04)
-        async with request.deps.sessionmaker() as db:
-            still_blocked = await get_mcp_token(db, jti=token_jti(token))
-        assert still_blocked is not None and still_blocked.renewed_until == blocked.renewed_until
+
+        async def stopped() -> bool:
+            before = await _renewed(request, token)
+            await asyncio.sleep(0.05)
+            return await _renewed(request, token) == before
+
+        # A renewal that read the old list may still finish first.
+        assert await eventually(stopped)
+        blocked = await _renewed(request, token)
         async with request.deps.sessionmaker.begin() as db:
             await workspace_members.apply_changes(
                 db,
@@ -552,18 +549,7 @@ async def test_running_renewal_waits_for_a_join_replayed_after_reload(template, 
                 changes={principal.external_id: False},
                 now=request.now(),
             )
-        for _ in range(30):
-            await asyncio.sleep(0.01)
-            async with request.deps.sessionmaker() as db:
-                resumed = await get_mcp_token(db, jti=token_jti(token))
-            if (
-                resumed is not None
-                and resumed.renewed_until is not None
-                and resumed.renewed_until > blocked.renewed_until
-            ):
-                break
-        assert resumed is not None and resumed.renewed_until is not None
-        assert resumed.renewed_until > blocked.renewed_until
+        await _renewed(request, token, after=blocked)
     finally:
         await runtime.end_of_turn()
 
@@ -716,6 +702,39 @@ async def test_a_tool_added_behind_a_staged_switch_keeps_a_stored_copy_valid_unt
     assert logged["extra"] == sorted(added.values()), "On lists them: the copy is stale"
 
 
+async def _renewed(request, token, *, after=None):
+    """The token's renewal time once the background task has moved it past `after`."""
+    row = None
+
+    async def moved():
+        nonlocal row
+        async with request.deps.sessionmaker() as db:
+            row = await get_mcp_token(db, jti=token_jti(token))
+        return bool(row and row.renewed_until and (after is None or row.renewed_until > after))
+
+    assert await eventually(moved)
+    return row.renewed_until
+
+
+async def _live_turn_token(request, *, after=None):
+    """Whether the request's one live turn credential gets renewed past `after`."""
+
+    async def renewed():
+        async with request.deps.sessionmaker() as db:
+            live = [
+                row
+                for row in await _tokens(db, request)
+                if row.revoked_at is None and row.surface == "provider_turn"
+            ]
+        return (
+            len(live) == 1
+            and live[0].renewed_until is not None
+            and (after is None or live[0].renewed_until > after)
+        )
+
+    return await eventually(renewed)
+
+
 async def _tokens(db, request):
     from daimon.core._models import McpToken
     from sqlalchemy import select
@@ -859,18 +878,7 @@ async def test_gemini_running_turn_is_renewed_at_minute_twenty(template, monkeyp
     async def at_twenty(self, call):
         if not seen and call.method == "POST" and "interactions" in call.url.path:
             clock[0] += timedelta(minutes=20)
-            await asyncio.sleep(0.05)
-            async with request.deps.sessionmaker() as db:
-                live = [
-                    row
-                    for row in await _tokens(db, request)
-                    if row.revoked_at is None and row.surface == "provider_turn"
-                ]
-            seen.append(
-                len(live) == 1
-                and live[0].renewed_until is not None
-                and live[0].renewed_until > clock[0]
-            )
+            seen.append(await _live_turn_token(request, after=clock[0]))
         return await original(self, call)
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", at_twenty)
@@ -932,14 +940,7 @@ async def test_gemini_provider_routine_renews_without_member_roster(template, mo
 
     async def on_interaction(self, call):
         if not renewed and call.method == "POST" and "interactions" in call.url.path:
-            await asyncio.sleep(0.06)
-            async with request.deps.sessionmaker() as db:
-                live = [
-                    row
-                    for row in await _tokens(db, request)
-                    if row.revoked_at is None and row.surface == "provider_turn"
-                ]
-            renewed.append(len(live) == 1 and live[0].renewed_until is not None)
+            renewed.append(await _live_turn_token(request))
         return await original(self, call)
 
     monkeypatch.setattr(httpx.MockTransport, "handle_async_request", on_interaction)
