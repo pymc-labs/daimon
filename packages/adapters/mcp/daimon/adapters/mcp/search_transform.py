@@ -88,8 +88,10 @@ class RunningStep(Protocol):
 def _run_tools(auth: AuthIdentity) -> frozenset[str]:
     """What a run nobody watches is listed by name beside its agent's own tools: a workflow
     step its step tools, a routine's run the tools that read a whole period of a room
-    (`own_tool_set`)."""
+    (`own_tool_set`), unless its agent has every Daimon tool off."""
     names = WORKFLOW_STEP_TOOLS if auth.workflow_run_id is not None else frozenset[str]()
+    if auth.daimon_tools == frozenset():
+        return names
     return names | {name for name in ROOM_WINDOW_TOOLS if not hidden_from(auth, name)}
 
 

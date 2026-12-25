@@ -237,6 +237,11 @@ async def test_only_a_routine_run_or_an_action_step_lists_finds_or_calls_read_wi
     assert mcp.calls == ran, "a refused call never reaches the tool"  # pyright: ignore[reportAttributeAccessIssue]
 
 
+async def test_a_run_whose_agent_has_every_daimon_tool_off_is_listed_no_read_window() -> None:
+    listed, found = await _seen(_agent(frozenset(), **_run()))
+    assert (listed, found) == (set(), set()), "as its session shows it none"
+
+
 async def test_an_actions_page_tools_stay_a_chats() -> None:
     listed, found = await _seen(_agent(None))
     assert "artifact_db_query" in listed | found
