@@ -407,7 +407,6 @@ async def _on_ports(
         TOKEN_ENV: HARNESS_TOKEN,
         "HARNESS_TEST_MODE": "1",
         "HARNESS_LOOP": "pi",
-        "HARNESS_DAIMON_MCP_URL": str(mcp.public_url),
         "HARNESS_PROVIDERS_FILE": str(providers),
         "HARNESS_CONFIRM_TOOLS": "",
         "E2E_GATEWAY_KEY": "sk-e2e-gateway-key",

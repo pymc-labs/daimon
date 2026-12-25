@@ -51,7 +51,7 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 | `HARNESS_AUTH_MODE` | `bearer` (default) or `entra`; `foundry_gateway` refuses startup. Daimon's host sends only a bearer token |
 | `HARNESS_TOKEN` | Local/direct HTTP bearer secret; no default |
 | `HARNESS_MCP_CRED_BINDINGS` | Required for operator MCP credentials: JSON list of `{name, origin, tenants}` objects |
-| `HARNESS_DAIMON_MCP_URL` | Approved URL (normalized before comparison) for the reserved `daimon-mcp` server |
+| `HARNESS_DAIMON_MCP_URL` | Optional: the only URL (normalized before comparison) accepted for the reserved `daimon-mcp` server; unset, the one the turn names |
 | `HARNESS_ALLOWED_CALLERS` | Required in Entra mode: permitted object IDs or Entra app IDs |
 | `HARNESS_ENTRA_TENANT_ID`, `HARNESS_ENTRA_AUDIENCE` | Tenant-bound validation in `HARNESS_AUTH_MODE=entra` |
 | `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource URL |
@@ -276,6 +276,7 @@ when the provider reported none, its estimate.
 | `HARNESS_POOL_KEEP_DAYS` | Days a conversation may sit unused before deletion (30) |
 | `HARNESS_POOL_EGRESS_ALLOW` | Comma-separated `host:port` pairs the egress proxy allows beyond public addresses on ports 80 and 443 |
 | `HARNESS_DISK_MB` | The most one conversation's files take on disk (10240), passed to every container |
+| `HARNESS_DAIMON_MCP_URL` | Optional pin of Daimon's own MCP address, passed to every container |
 | `HARNESS_MCP_CRED_*` | Operator MCP credentials, passed to every container |
 | `DOCKER_HOST`, `DOCKER_CERT_PATH` | Docker endpoint (default the local socket); TLS files for tcp |
 
@@ -464,8 +465,9 @@ MCP environment references must start with `HARNESS_MCP_CRED_`; the sole
 exception is the in-memory `DAIMON_MCP_AUTHORIZATION` reference reserved for
 `daimon-mcp`. Unscoped process variables are rejected before resolution.
 Credential-bearing servers require HTTPS, except literal loopback addresses or
-`localhost`. Daimon MCP URLs are compared after normalizing host/default port
-and trailing slashes; a different server name cannot alias the reserved URL.
+`localhost`. With `HARNESS_DAIMON_MCP_URL` set, Daimon MCP URLs are compared
+after normalizing host/default port and trailing slashes, and a different server
+name cannot alias the reserved URL.
 
 Inline skills support UTF-8 text and base64 binary files with a verified SHA-256
 digest (canonical encoding documented in the mux README). The harness rechecks

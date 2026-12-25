@@ -152,6 +152,7 @@ These variables of the `harness` service tune it; set one in
 | `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | 2048, 1, 512 | The limits of each container. |
 | `HARNESS_DISK_MB` | 10240 | The most one conversation's files take on disk. |
 | `HARNESS_POOL_KEEP_DAYS` | 30 | Days a conversation unused for that long is deleted with its volume. |
+| `HARNESS_DAIMON_MCP_URL` | `DAIMON_MCP__PUBLIC_URL` | Optional. The only address a reply's token for Daimon's tools is sent to. When unset, it goes to the address Daimon names in the turn. |
 | `HARNESS_POOL_EGRESS_ALLOW` | empty | Comma-separated `host:port` pairs a container may reach beyond public addresses. |
 | `HARNESS_PROVIDERS_FILE` | unset | A file that adds or overrides providers. Mount it in the override file; name keys by variable, never inline. Set a model's output limit as `max_output_tokens` under `[[provider.model]]` or `[provider.defaults]`; without one, replies stop at 8,192 tokens, or 32,000 for a reasoning model. |
 | `HARNESS_DEFAULT_PROVIDER` | the only provider | The provider a bare model id belongs to. |

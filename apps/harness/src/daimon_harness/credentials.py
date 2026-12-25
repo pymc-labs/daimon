@@ -102,9 +102,10 @@ def validate_server(server: MCPServer) -> None:
             loopback = parsed.hostname == "localhost"
         if parsed.scheme != "https" and not loopback:
             raise ValueError("credential-bearing MCP servers require HTTPS")
+    # Optional: without it the host's address stands, as only the host's token starts a turn.
     expected_url = os.environ.get("HARNESS_DAIMON_MCP_URL")
     if server.name == RESERVED_SERVER:
-        if not expected_url or normalized_mcp_url(server.url) != normalized_mcp_url(expected_url):
+        if expected_url and normalized_mcp_url(server.url) != normalized_mcp_url(expected_url):
             raise ValueError("Daimon MCP URL does not match harness configuration")
     elif expected_url and normalized_mcp_url(server.url) == normalized_mcp_url(expected_url):
         raise ValueError("Daimon MCP URL requires its reserved server name")

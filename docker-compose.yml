@@ -228,6 +228,8 @@ services:
     command: ["python", "-m", "daimon_harness", "pool"]
     environment:
       HARNESS_TOKEN: ${DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY:-}
+      # A conversation sends a reply's Daimon token to this address only.
+      HARNESS_DAIMON_MCP_URL: ${DAIMON_MCP__PUBLIC_URL:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
       AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}

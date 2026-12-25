@@ -399,6 +399,41 @@ async def test_a_turn_runs_in_its_own_container_behind_a_derived_bearer(setup: S
     assert setup.containers.started == [KEY], "a running conversation is reused"
 
 
+@pytest.mark.parametrize(
+    ("pin", "url", "status"),
+    [
+        (None, "https://mcp.example/mcp", 202),
+        ("https://mcp.example/mcp", "https://mcp.example/mcp", 202),
+        ("https://mcp.example/mcp", "https://other.example/mcp", 422),
+    ],
+)
+async def test_a_turn_with_daimons_mcp_server_runs_on_what_the_pool_passes(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, pin: str | None, url: str, status: int
+) -> None:
+    """A conversation takes Daimon's MCP address from the turn, or only the manager's pin."""
+    name = "HARNESS_DAIMON_MCP_URL"
+    setup.pool.passed = passed_environment({} if pin is None else {name: pin})
+
+    def adapter(env: Mapping[str, str]) -> FakeModelAdapter:
+        monkeypatch.delenv(name, raising=False)  # the container's environment, and nothing else
+        for passed in {name} & set(env):
+            monkeypatch.setenv(passed, env[passed])
+        return FakeModelAdapter()
+
+    setup.containers.adapter = adapter
+    headers = {"Authorization": "DAIMON_MCP_AUTHORIZATION"}
+    body = {
+        **turn("hello"),
+        "mcp_servers": [{"name": "daimon-mcp", "url": url, "headers_env": headers}],
+    }
+    reply = await setup.client.post(
+        "/v0/turns?session_id=session-1",
+        json=body,
+        headers={**JSON, "X-Daimon-MCP-Authorization": "Bearer mcp-grant"},
+    )
+    assert reply.status_code == status, reply.text
+
+
 async def test_healthz_answers_without_starting_and_forwards_when_running(setup: Setup) -> None:
     expected = sorted(capabilities("pi", setup.registry))
     assert {"providers", "effort", "complete"} <= set(expected)

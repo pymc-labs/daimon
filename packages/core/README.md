@@ -87,6 +87,6 @@ path. Pass `header.get_secret_value()` only to the transport
 as `X-Daimon-MCP-Authorization`. This header is separate from the harness's own
 Authorization header. Never put it in TurnRequest, session native refs, events,
 logs or journals. The harness resolves the reserved env name in a per-turn
-in-memory mapping and checks its configured Daimon MCP URL; it must not mutate
-process env. Direct and Foundry transports must both carry the header; a gateway
+in-memory mapping and checks the server against `HARNESS_DAIMON_MCP_URL` when
+that is set; it must not mutate process env. Direct and Foundry transports must both carry the header; a gateway
 that strips it cannot run authenticated Daimon MCP calls through this protocol.

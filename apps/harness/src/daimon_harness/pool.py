@@ -173,9 +173,14 @@ class PoolConfig:
 
 
 def passed_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """The operator's MCP credentials and disk limit, which every conversation inherits. Read
-    once, before the manager clears its own environment; a bad limit stops the manager."""
-    passed = {n: v for n, v in environ.items() if n.startswith("HARNESS_MCP_CRED_")}
+    """The operator's MCP credentials, Daimon MCP address and disk limit, which every
+    conversation inherits. Read once, before the manager clears its own environment; a bad
+    limit stops the manager."""
+    passed = {
+        n: v
+        for n, v in environ.items()
+        if n.startswith("HARNESS_MCP_CRED_") or n == "HARNESS_DAIMON_MCP_URL"
+    }
     return passed | {"HARNESS_DISK_MB": str(disk_limit(environ) >> 20)}
 
 
