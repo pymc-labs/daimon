@@ -396,7 +396,7 @@ async def sweep_outputs(
 
     ``previews`` tells which listed files are only a picture of another. One goes after its
     document, in the same reply or not at all, unless that document is too large to send. It
-    takes no document's place in the reply's limit; as many previews go as documents may.
+    takes no document's place in the reply's limit. Other previews have the same limit.
 
     Raises :class:`OutputPostingUnavailable` when ``post`` signals that
     delivery is impossible for the whole workspace — nothing further is
@@ -559,7 +559,8 @@ async def sweep_outputs(
                 # agent can still compress or split the file it wrote.
                 continue
 
-            if chat_limit is not None and len(went[is_preview]) >= chat_limit:
+            with_document = is_preview and work.pictures[meta.id] in went[False]
+            if chat_limit is not None and len(went[is_preview]) >= chat_limit and not with_document:
                 if on_skip is not None and not count_noticed:
                     count_noticed = True
                     await on_skip(

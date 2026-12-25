@@ -106,7 +106,9 @@ def choose_new_work(
             )
             continue
         kept.append(output)
-    pictures = previews({m.id: m.filename for m in kept if m.size_bytes})
+    sendable = {m.id for m in kept if can_send(m)}
+    pictured = previews({m.id: m.filename for m in kept if m.size_bytes})
+    pictures = {id_: document for id_, document in pictured.items() if id_ in sendable}
     whole = isinstance(runtime, ArtifactOutputRuntime) and runtime.lists_workspace
     deciding = frozenset(
         m.id

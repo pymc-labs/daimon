@@ -128,12 +128,13 @@ def _is_thumbnail_host(url: httpx.URL) -> bool:
 
 def is_preview_output(filename: str) -> bool:
     """An output the agent made only to be seen inline: `<file>.preview.png`."""
-    return filename.lower().endswith(PREVIEW_SUFFIX)
+    name = posixpath.basename(filename).lower()
+    return name.endswith(PREVIEW_SUFFIX) and name != PREVIEW_SUFFIX
 
 
 def preview_label(filename: str) -> str:
     """The name a preview output shows: the file it pictures."""
-    return filename[: -len(PREVIEW_SUFFIX)] or filename
+    return filename[: -len(PREVIEW_SUFFIX)]
 
 
 def pictured_documents(listed: Mapping[str, str]) -> dict[str, str | None]:

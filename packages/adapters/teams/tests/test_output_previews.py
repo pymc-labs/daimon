@@ -68,7 +68,9 @@ def subjects(draw: st.DrawFn, number: int) -> list[Made]:
 
 @st.composite
 def workspaces(draw: st.DrawFn) -> list[Made]:
-    made = [m for n in range(draw(st.integers(0, 6))) for m in draw(subjects(n))]
+    made = [
+        m for n in range(draw(st.integers(0, 6) | st.integers(10, 12))) for m in draw(subjects(n))
+    ]
     fillers = draw(st.sampled_from((0, 1, 8, 9, 10, 11)))
     made += [Made("outputs/", f"t{n}.csv", 100 + n) for n in range(fillers)]
     return list({m.path: m for m in made}.values())
@@ -85,6 +87,7 @@ async def _listed(chat: GeminiChat, made: dict[str, Made]) -> list[Made]:
     return [made[output.filename] for output in await chat.runtime.list_outputs()]
 
 
+# About 5 s: each example runs whole turns through the real driver, hence the fixed count.
 @settings(max_examples=40, deadline=None)
 @given(workspace=workspaces(), shuffle=st.randoms(use_true_random=False))
 async def test_a_picture_goes_with_its_document_whatever_the_listing(
@@ -123,7 +126,9 @@ async def test_a_picture_goes_with_its_document_whatever_the_listing(
             assert not documents or any(m in reply or m.size > MAX_BYTES for m in documents), (
                 "never without a document that could go"
             )
-        assert max(Counter(m.picture for m in reply).values(), default=0) <= 10
+        assert sum(not m.picture for m in reply) <= 10
+        alone = [m for m in reply if m.picture and not set(_documents_of(m, listed)) & set(reply)]
+        assert len(alone) <= 10
         if sent:
             assert more_promised == bool(reply), "more is promised exactly when more can go"
         more_promised = any(file.reason == "count" for file in skipped)
@@ -183,3 +188,42 @@ async def test_a_picture_of_a_document_too_large_to_send_still_goes() -> None:
 
     await sweep_outputs(outputs, post=post, max_bytes=MAX_BYTES, previews=pictured_documents)
     assert posted == ["deck.pdf.preview.png"]
+
+
+async def _sweeps(chat: GeminiChat, replies: int) -> list[list[tuple[str, bool]]]:
+    sent: list[list[tuple[str, bool]]] = []
+    for _ in range(replies):
+        reply: list[tuple[str, bool]] = []
+
+        async def post(file: DeliverableFile, reply: list[tuple[str, bool]] = reply) -> None:
+            reply.append((file.filename.removeprefix("outputs/"), file.previewed))
+
+        await sweep_outputs(
+            chat.runtime, post=post, max_bytes=MAX_BYTES, previews=pictured_documents
+        )
+        sent.append(reply)
+    return sent
+
+
+async def test_ten_documents_keep_their_pictures_beside_other_pictures() -> None:
+    chat = await gemini_chat()
+    pairs = {f"outputs/d{n}.pdf{end}": b"x" for n in range(10) for end in ("", ".preview.png")}
+    await chat.turn({"outputs/a.preview.png": b"p", **pairs})
+    [first, second] = await _sweeps(chat, 2)
+    assert {name for name, _ in first} == {"a.preview.png", *(p[8:] for p in pairs)}
+    assert second == [], "no picture is left to arrive alone"
+
+
+async def test_a_picture_too_large_to_send_does_not_stand_for_its_document() -> None:
+    chat = await gemini_chat()
+    await chat.turn(
+        {"outputs/deck.pdf": b"x", "outputs/deck.pdf.preview.png": b"p" * (MAX_BYTES + 1)}
+    )
+    assert await _sweeps(chat, 1) == [[("deck.pdf", False)]], "Teams makes a thumbnail instead"
+
+
+async def test_a_file_named_only_as_a_preview_pictures_nothing() -> None:
+    chat = await gemini_chat()
+    await chat.turn({"outputs/.preview.png": b"p", "outputs/file": b"x"})
+    [reply] = await _sweeps(chat, 1)
+    assert sorted(reply) == [(".preview.png", False), ("file", False)]
