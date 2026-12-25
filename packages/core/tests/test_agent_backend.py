@@ -8,6 +8,7 @@ import json
 import sys
 import uuid
 from dataclasses import replace
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -977,9 +978,10 @@ async def _selfhosted_offer(
     default: str | None = None,
     environment_id: str | None = None,
     effort: tuple[str, ...] = (),
+    price: Mapping[str, object] | None = None,
 ) -> str:
-    """The tenant's harness setup offering `models` (fresh, free, with tools; `effort` names
-    the ones that take an effort); its environment."""
+    """The tenant's harness setup offering `models` (fresh, with tools, free without a `price`;
+    `effort` names the ones that take an effort); its environment."""
     from daimon.core._models import SelfHostedEnvironmentRecord
     from daimon.core.selfhosted_models import catalog_row
     from daimon.core.stores import selfhosted_catalog
@@ -1013,7 +1015,7 @@ async def _selfhosted_offer(
                     "provider": "gateway",
                     "name": model,
                     "supports": ["tools", "effort"] if model in effort else ["tools"],
-                    "price": {"source": "free", "as_of": "2026-01-01T00:00:00Z"},
+                    "price": price or {"source": "free", "as_of": "2026-01-01T00:00:00Z"},
                 }
             )
             for model in models
@@ -1398,6 +1400,35 @@ async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
     cleared = await service.set_selfhosted_models(tenant, None, both.revision, actor)
     assert cleared.selfhosted_models is None
     assert (await service.preview(agent, "selfhosted", "other/c")).allowed
+
+
+async def test_a_selfhosted_preview_says_the_catalogs_price_and_the_reply_limit(owned):
+    service, agent, actor, sessions = owned
+    tenant = agent.tenant_id
+    policy = await service.tenant_policy(tenant)
+    await service.set_tenant_allowlist(tenant, ("anthropic", "selfhosted"), policy.revision, actor)
+    price = {
+        "input": "0.25",
+        "output": "1.5",
+        "cache_read": "0.025",
+        "request": "0.001",
+        "long_context": {
+            "above_input_tokens": 200_000,
+            "input_multiplier": "2",
+            "output_multiplier": "1.5",
+        },
+        "source": "table",
+        "as_of": "2026-01-01T00:00:00Z",
+    }
+    await _selfhosted_offer(sessions, tenant, "gateway/a", price=price)
+    for model in (None, "gateway/a"):
+        preview = await service.preview(agent, "selfhosted", model)
+        assert preview.cost_line == (
+            "gateway/a: list price (USD/1M tokens; checked 2026-01-01): input $0.25, output $1.5, "
+            "cache-read $0.025, cache-write $0.25; prompt > 200,000: input and cache x2, output "
+            "x1.5. Each request adds $0.001. A reply stops once it has spent $0.50, the setup's "
+            "reply limit. Excludes billing markup and external tools."
+        ), model
 
 
 async def test_a_selfhosted_pick_is_refused_where_the_feature_is_off(owned):

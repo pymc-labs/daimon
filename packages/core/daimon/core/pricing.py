@@ -612,6 +612,28 @@ def minimum_cost_of(
         return min(floors)
 
 
+def selfhosted_price_preview(price: ProviderPrice, *, request_usd: Decimal, limit: Decimal) -> str:
+    """A self-hosted model's listed rates, what each request adds (`request_usd`) and the
+    setup's reply limit, which a reply passes by at most the requests then running."""
+    if price.source == "free":
+        quoted = "free model"
+    else:
+        write = price.input if price.cache_write is None else price.cache_write
+        rates = _list_rate_text(replace(price, cache_write=write))
+        quoted = f"list price (USD/1M tokens; checked {price.checked_on}): {rates}"
+        if price.long_context_multipliers is not None:
+            first, second = (f"{rate.normalize():f}" for rate in price.long_context_multipliers)
+            quoted += (
+                f"; prompt > {price.max_priced_input_tokens:,}: input and cache x{first}, "
+                f"output x{second}"
+            )
+    extra = f" Each request adds ${request_usd.normalize():f}." if request_usd else ""
+    return (
+        f"{price.model}: {quoted}.{extra} A reply stops once it has spent ${limit:.2f}, the "
+        "setup's reply limit. Excludes billing markup and external tools."
+    )
+
+
 def list_price_preview(model: str, rates: ModelRates | ProviderPrice | None) -> str:
     """Describe supplied list rates without promising an invoice ceiling.
 

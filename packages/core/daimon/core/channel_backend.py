@@ -26,6 +26,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from types import EllipsisType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
@@ -61,6 +62,7 @@ from daimon.core.pricing import (
     list_price_preview,
     provider_price_expired_on,
     provider_prices,
+    selfhosted_price_preview,
 )
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.stores import agent_backends, agent_owners, mux_state, security_audit
@@ -1692,14 +1694,19 @@ class AgentBackendService:
                 raise AgentBackendRefused(
                     "source_unsupported", provider=target, missing=tuple(error.missing)
                 ) from error
+        cost = await _selfhosted_cost(session, agent, target, model, self._deployment)
+        if cost is None:
+            cost = (
+                self._cost_line(agent, target)
+                if model is None
+                else _default_cost(agent, target, model=model)
+            )
         return compatibility_preview(
             agent,
             target,
             await self._policy(session, agent.tenant_id),
             setting_revision=current.local if current else 0,
-            cost_line=self._cost_line(agent, target)
-            if model is None
-            else _default_cost(agent, target, model=model),
+            cost_line=cost,
             model=model,
             settings=settings,
             declared_drops=None if proposed is None else proposed.declared_drops,
@@ -2557,6 +2564,35 @@ async def _checked_effort(
     if settings.effort != carried:
         raise AgentBackendRefused("effort_not_offered", provider=backend)
     return replace(settings, effort=None)
+
+
+async def _selfhosted_cost(
+    session: AsyncSession,
+    agent: BackendAgent,
+    target: Provider,
+    model: str | None,
+    deployment: Settings | None,
+) -> str | None:
+    """What a model of the team's own harness costs, by its catalog and setup; None for any
+    other provider, or a model the harness does not offer now."""
+    if not open_models(target):
+        return None
+    from daimon.core.selfhosted_models import load_model_offer
+    from daimon.core.selfhosted_usage import SelfhostedTariff
+
+    loaded = await load_model_offer(
+        session, agent.tenant_id, settings=deployment, now=datetime.now(UTC)
+    )
+    if (offer := loaded.selfhosted) is None:
+        return None
+    if (listed := offer.get(model or offer.setup.default_model)) is None:
+        return None
+    price = SelfhostedTariff.offered(listed, offer.setup).price()
+    return selfhosted_price_preview(
+        price,
+        request_usd=price.request + offer.setup.infrastructure_usd,
+        limit=Decimal(offer.setup.reply_limit_cents) / 100,
+    )
 
 
 def _default_cost(
