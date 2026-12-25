@@ -459,6 +459,151 @@ _BUILT = {
 
 
 @pytest.mark.parametrize(
+    ("selective", "tagged", "failure"),
+    [
+        (True, ("daimon", "notebook-host", "report-host", "daimon-harness"), ""),
+        (False, ("daimon", "notebook-host", "report-host", "daimon-harness"), ""),
+        # A previous run can stop after tagging the other images, before daimon.
+        (True, ("notebook-host", "report-host", "daimon-harness"), ""),
+        (True, (), "lookup"),
+        (True, (), "harness_lookup"),
+        (False, (), "harness_lookup"),
+        (True, (), "package_missing"),
+        (True, (), "repository_missing"),
+        (True, ("daimon",), "malformed"),
+        (True, ("daimon",), "unserved"),
+    ],
+)
+def test_staging_reuses_each_existing_commit_tag_before_any_build(
+    tmp_path: Path, selective: bool, tagged: tuple[str, ...], failure: str
+) -> None:
+    step = next(step for step in _deploy_steps() if step.get("id") == "images")
+    script = step["run"].replace("${{ inputs.environment }}", "staging")
+    script = script.replace("${{ vars.GCP_PROJECT_ID }}", "test-project")
+    packages = {"daimon": "daimon", "notebook": "notebook-host", "report": "report-host",
+                "harness": "daimon-harness"}  # fmt: skip
+    for name, package in packages.items():
+        script = script.replace(
+            f"${{{{ steps.tags.outputs.{name} }}}}",
+            f"example.test/test-project/images/{package}:{'a' * 40}",
+        )
+    tagged_digests = {
+        package: "sha256:" + char * 64
+        for package, char in zip(packages.values(), "def8", strict=True)
+    }
+    cases = "\n".join(
+        f'    *"--package={package} "*) echo "'
+        f'{"sha256:invalid" if failure == "malformed" else tagged_digests[package]}" ;;'
+        for package in tagged
+    )
+    # Observed gcloud 589 response for a never-pushed package on a public registry;
+    # its response headers and filter query are trimmed, and the project, repository
+    # and package names differ in this test.
+    missing_package = (
+        "ERROR: (gcloud.artifacts.tags.list) HttpError accessing "
+        "<https://artifactregistry.googleapis.com/v1/projects/test-project/locations/region-a/"
+        "repositories/images/packages/daimon-harness/tags?alt=json>: response: "
+        "<{'status': 404}>, content <{\n"
+        '  "error": {\n    "code": 404,\n    "message": "Requested entity was not found.",\n'
+        '    "status": "NOT_FOUND"\n  }\n}\n>'
+    )
+    harness_failure = (
+        f'    *"--package=daimon-harness "*) printf "%s\\n" {shlex.quote(missing_package)} >&2; return 1 ;;\n'
+        if failure in {"package_missing", "repository_missing"}
+        else '    *"--package=daimon-harness "*) echo permission-denied >&2; return 1 ;;\n'
+    )
+    repository_failure = (
+        '    *"artifacts repositories describe "*) echo "404 NOT_FOUND: repository not found" >&2; return 1 ;;\n'
+        if failure == "repository_missing"
+        else '    *"artifacts repositories describe "*) ;;\n'
+    )
+    fake = (
+        'gcloud() { printf "%s\\n" "$*" >> "$FAKE_LOG"; case "$* " in\n'
+        + (
+            '    *"artifacts tags list "*) echo permission-denied >&2; return 1 ;;\n'
+            if failure == "lookup"
+            else (
+                harness_failure
+                if failure in {"harness_lookup", "package_missing", "repository_missing"}
+                else ""
+            )
+            + cases
+            + "\n"
+        )
+        + repository_failure
+        + '    *"extract(deployed-sha)"*) echo "'
+        + "b" * 40
+        + '" ;;\n'
+        + '    *"extract("*) ;;\n'
+        + (
+            f'    *"artifacts docker images describe example.test/test-project/images/daimon@{tagged_digests["daimon"]} "*) return 1 ;;\n'
+            if failure == "unserved"
+            else ""
+        )
+        + '    *"artifacts docker images describe "*) ;;\n'
+        + "  esac; }\n"
+    )
+    output = tmp_path / "outputs"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "FAKE_LOG": str(tmp_path / "calls"),
+        "RUNNER_TEMP": str(tmp_path),
+        "AR_HOST": "example.test",
+        "REPO": "images",
+        "PROJECT_ID": "test-project",
+        "REGION": "region-a",
+        "ZONE": "zone-a",
+        "VM_PREFIX": "env-daimon",
+        "SELECTIVE": str(selective).lower(),
+        "RUN_TAG": _RUN_TAG,
+        "HARNESS_VM": "env-daimon-harness",
+        "PLAN_BASE": "a" * 40,
+        **{
+            f"{name.upper()}_DIGEST": _DIGEST.get(name, "") if selective else ""
+            for name in packages
+        },
+        **{f"{name.upper()}_CHANGED": "true" for name in packages},
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", fake + script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if failure and failure != "package_missing":
+        assert result.returncode != 0
+        assert "build_harness=" not in (output.read_text() if output.exists() else "")
+        if failure == "harness_lookup":
+            assert (
+                "artifacts tags list --package=daimon-harness" in (tmp_path / "calls").read_text()
+            )
+        if failure == "repository_missing":
+            assert "artifacts repositories describe images" in (tmp_path / "calls").read_text()
+            assert "404 NOT_FOUND: repository not found" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    if failure == "package_missing":
+        assert result.stderr == ""
+        assert "artifacts repositories describe images" in (tmp_path / "calls").read_text()
+        assert outputs["build_harness"] == "true"
+        assert outputs["harness"] == f"example.test/test-project/images/daimon-harness:{_RUN_TAG}"
+        return
+    for name, package in packages.items():
+        if package in tagged:
+            assert (
+                outputs[name]
+                == f"example.test/test-project/images/{package}@{tagged_digests[package]}"
+            )
+            assert outputs[f"build_{name}"] == "false"
+        elif selective:
+            assert outputs[name] == f"example.test/test-project/images/{package}@{_DIGEST[name]}"
+            assert outputs[f"build_{name}"] == "false"
+
+
+@pytest.mark.parametrize(
     ("environment", "selective", "digests", "changed", "expected"),
     [
         # Manual and rebuild deploys build every image from source, under a run tag:
@@ -511,6 +656,7 @@ def test_image_selection_shell_validation(
         [
             "gcloud() {",
             '  case "$*" in',
+            *(['    *"artifacts tags list"*) return 1 ;;'] if environment == "production" else []),
             *(f'    *"extract({key}-image)"*) echo "$REC_{key.upper()}" ;;' for key in ("daimon", "notebook", "report")),
             "  esac",
             "}",
@@ -521,6 +667,7 @@ def test_image_selection_shell_validation(
     env = {
         **os.environ,
         "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
         "AR_HOST": "example.test",
         "REPO": "images",
         "ZONE": "zone-a",
@@ -567,6 +714,7 @@ def test_unusable_deployed_image_is_rebuilt(tmp_path: Path, recorded: str, serve
     env = {
         **os.environ,
         "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
         "AR_HOST": "example.test",
         "REPO": "images",
         "ZONE": "zone-a",
@@ -846,6 +994,7 @@ def test_harness_image_selection(
     env = {
         **os.environ,
         "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(tmp_path),
         "AR_HOST": "example.test",
         "REPO": "images",
         "ZONE": "zone-a",
