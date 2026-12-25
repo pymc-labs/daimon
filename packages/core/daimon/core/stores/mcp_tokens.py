@@ -31,13 +31,24 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
-from daimon.core._models import McpToken
+from daimon.core._models import (
+    DiscordMemberFacts,
+    McpToken,
+    PlatformPrincipal,
+)
 from daimon.core.stores import read_persisted_columns
-from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
+from daimon.core.stores.chat_standing import chat_standings
+from daimon.core.stores.domain import (
+    CHAT_PLATFORMS,
+    McpTokenKind,
+    McpTokenPurpose,
+    McpTokenRow,
+    McpTokenSurface,
+)
 from sqlalchemy import (
     ColumnElement,
     CursorResult,
@@ -47,9 +58,11 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    true,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 
 async def create_mcp_token_row(
@@ -118,6 +131,101 @@ async def get_mcp_token(
     if orm is None:
         return None
     return McpTokenRow.model_validate(orm)
+
+
+async def renew_provider_turn_token(
+    session: AsyncSession,
+    *,
+    jti: uuid.UUID,
+    now: datetime,
+    ttl: timedelta,
+    unattended: bool = False,
+) -> bool:
+    """Renew a live turn, if its known chat member remains in the workspace.
+
+    An unloaded roster, a Teams tenant without one, a foreign Slack principal,
+    a known Discord bot, and an account with no principal for this chat platform
+    have no membership fact to disqualify them.
+    An account with two ids stands by its oldest, as for its next request (`chat_standings`).
+    Unattended turns act for an owner rather than a listed requester.
+    """
+    standing = (
+        chat_standings(
+            PlatformPrincipal.tenant_id == McpToken.tenant_id,
+            PlatformPrincipal.account_id == McpToken.account_id,
+        )
+        .correlate(McpToken)
+        .subquery()
+    )
+    known_bot = (
+        select(DiscordMemberFacts.user_id)
+        .where(
+            DiscordMemberFacts.tenant_id == standing.c.tenant_id,
+            DiscordMemberFacts.user_id == standing.c.platform_user_id,
+            DiscordMemberFacts.is_bot.is_(True),
+        )
+        .exists()
+    )
+    left = (
+        select(standing.c.account_id)
+        .where(
+            standing.c.synced,
+            ~standing.c.member,
+            standing.c.foreign_home_id.is_(None),
+            ~known_bot,
+        )
+        .exists()
+    )
+    result = await session.execute(
+        update(McpToken)
+        .where(
+            McpToken.jti == jti,
+            McpToken.surface == "provider_turn",
+            McpToken.revoked_at.is_(None),
+            McpToken.expires_at > now,
+            true() if unattended else ~left,
+        )
+        .values(renewed_until=func.greatest(func.coalesce(McpToken.renewed_until, now), now + ttl))
+        .returning(McpToken.jti)
+    )
+    return result.scalar_one_or_none() is not None
+
+
+async def revoke_member_turn_tokens(
+    session: AsyncSession, *, tenant_id: uuid.UUID, user_ids: Collection[str], now: datetime
+) -> int:
+    """Revoke live provider and vault chat rows when their workspace member leaves.
+
+    Whoever started the turn, or whatever did: a routine, timer or watch of theirs too."""
+    if not user_ids:
+        return 0
+    named = aliased(PlatformPrincipal)
+    standing = chat_standings(
+        PlatformPrincipal.tenant_id == tenant_id,
+        PlatformPrincipal.account_id.in_(
+            select(named.account_id).where(
+                named.tenant_id == tenant_id,
+                named.platform.in_(CHAT_PLATFORMS),
+                named.external_id.in_(user_ids),
+            )
+        ),
+    ).subquery()
+    accounts = select(standing.c.account_id).where(standing.c.platform_user_id.in_(user_ids))
+    revoked = await session.execute(
+        update(McpToken)
+        .where(
+            McpToken.tenant_id == tenant_id,
+            McpToken.account_id.in_(accounts),
+            McpToken.kind == "agent",
+            McpToken.revoked_at.is_(None),
+            McpToken.expires_at > now,
+            (McpToken.surface == "provider_turn")
+            | (McpToken.label.like("vault-chat%") & (McpToken.purpose == "internal")),
+        )
+        .values(revoked_at=now)
+        .returning(McpToken.jti)
+    )
+    return len(revoked.scalars().all())
 
 
 async def read_locked_door_token(
