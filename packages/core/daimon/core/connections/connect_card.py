@@ -25,7 +25,7 @@ Choice = Literal["everyone", "me", "cancel"]
 Space), for the presser alone, or nothing."""
 
 _NAME_CHARS: Final = 64
-_WAITS: Final = "Its tools wait for your approval."
+_WAITS: Final = "Others can use its tools once an admin approves them."
 _WAITS_IF: Final = "Sharing it leaves its tools for you to approve."
 
 

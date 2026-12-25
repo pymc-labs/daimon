@@ -78,7 +78,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
 
-ConnectionStatus = Literal["ready", "waiting", "review", "paused", "withdrawn"]
+ConnectionStatus = Literal["ready", "needs_key", "waiting", "review", "paused", "withdrawn"]
 NO_TOOLS: Final[Mapping[str, Level]] = {}
 
 REQUEST_GONE: Final = "This request is gone. Nothing changed."
@@ -95,13 +95,16 @@ def status(
     skills: list[ConnectionSkillRow],
 ) -> ConnectionStatus:
     """What a list shows for a connection: withdrawn where the operator's settings name it no
-    more; else paused; else waiting while a share waits; else review while a tool or skill of a
-    shared connection waits; else ready. One nobody added has nobody trying it out, so what
+    more; else paused; else needs_key where it asks for a shared key and has none; else waiting
+    while a share waits; else review while a tool or skill of a shared connection waits; else
+    ready. One nobody added has nobody trying it out, so what
     waits there is an admin's to review before it is shared."""
     if conn.withdrawn:
         return "withdrawn"
     if conn.paused:
         return "paused"
+    if conn.sign_in == "key" and conn.key_ciphertext is None:
+        return "needs_key"
     own = [s for s in shares if s.connection_id == conn.id]
     if any(s.state == "pending" for s in own):
         return "waiting"
@@ -216,7 +219,8 @@ async def _approve(
     by: uuid.UUID,
     now: datetime,
 ) -> None:
-    """Give each of these waiting wordings its level."""
+    """Give each of these waiting wordings its level, and close the request for tools once none
+    waits."""
     for tool in tools:
         assert tool.level is not None, "`waiting_tools` gives each a level"
         await store.set_tool(
@@ -229,6 +233,7 @@ async def _approve(
             now=now,
             digest=tool.digest,
         )
+    await _settle(session, conn, by=by, now=now)
 
 
 async def _first_share_effects(
@@ -243,9 +248,10 @@ async def _first_share_effects(
 ) -> list[ConnectionToolRow]:
     """A connection's first share approves the waiting wordings `named` (by digest; None for
     all) with the level each is to have (`levels` names the ones an admin picked), sets the
-    skills mode an admin chose, and marks the connection reviewed, so no later share approves a
-    tool. A waiting tool it did not name gets a request of its own. Returns the tools it
-    approved."""
+    skills mode an admin chose. Approving a tool marks the connection reviewed, so no later share
+    approves one; a share that approves none leaves it unreviewed, and the adder goes on using
+    its waiting tools. A waiting tool it did not name gets a request of its own. Returns the
+    tools it approved."""
     tools = await waiting_tools(session, conn)
     approved = _picked([t for t in tools if named is None or t.digest in named], levels)
     taken = {tool.digest for tool in approved}
@@ -259,7 +265,6 @@ async def _first_share_effects(
             requested_by=None,
         )
     await _approve(session, conn, approved, by, now)
-    await store.mark_reviewed(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     if skills is not None:
         await store.set_skills_mode(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, skills=skills

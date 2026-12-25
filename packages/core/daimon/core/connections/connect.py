@@ -219,8 +219,9 @@ def _some(names: Sequence[str]) -> str:
 
 
 async def add_alone(deps: CallDeps, actor: Actor, *, url: str, name: str | None) -> Outcome:
-    """Add the server at `url` for the person alone, from the web app: no agent asks and there
-    is no card. A server that does not answer adds nothing; the server says how people sign in."""
+    """Add the server at `url` for the person alone, from the web app and from a person's own
+    coding tool (`add_connection`): no agent asks and there is no card. A server that does not
+    answer adds nothing; the server says how people sign in."""
     wanted = plain(name or "") or look.name_for(url)
     if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
         return refusal

@@ -15,11 +15,12 @@ import httpx
 import pytest
 from daimon.core._models import CredentialRequest, TaskContinuation
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import connect, keys, requests
+from daimon.core.connections import calls, connect, keys, requests
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed, Step
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import KEYS_OFF, Actor, Done, Refused
+from daimon.core.connections.upstream import Refused as Turned
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.ma_identity import derive_agent_uuid
@@ -249,7 +250,7 @@ async def test_the_first_press_answers_everything_and_the_work_goes_on(
             assert asks.kind == "tools" and set(asks.payload["tools"].values()) == {
                 "find_bug", "file_bug",
             }  # fmt: skip
-            assert "Everyone here can use it." in says and "wait for your approval" in says
+            assert "Everyone here can use it." in says and "once an admin approves them" in says
             assert not here
         case "member", "everyone":
             assert await scene.shares() == [("everyone", "pending")]
@@ -536,6 +537,44 @@ async def test_a_shared_key_is_tried_before_it_is_kept_on_every_path(scene: Scen
         upstream=replace(scene.deps.upstream, fernet=None),
     )
     assert await keys.set_key(off, member, conn.id, KEY) == Refused(KEYS_OFF)
+
+
+async def test_the_adder_goes_on_with_waiting_tools_until_an_admin_reviews_them(
+    scene: Scene,
+) -> None:
+    """An admin who shares a key server for everyone is no worse off than a member who does."""
+    scene.server.wants = "key"
+    admin, member = scene.who("admin"), scene.who("member")
+    step = await scene.through(admin, await scene.card(admin), choice="everyone")
+    assert (step.kind, step.state) == ("done", "applied")
+    conn = await scene.connection()
+    assert conn is not None and not conn.reviewed
+    assert await scene.shares() == [("everyone", "approved")]
+    assert await scene.tool_levels() == {"find_bug": None, "file_bug": None}
+
+    async def use(who: Actor, name: str) -> object:
+        return await calls.call(scene.deps, who.person, conn.key, name, {}, via="direct")
+
+    assert not isinstance(await use(admin, "find_bug"), Turned), "a read runs for the adder"
+    assert not isinstance(await use(admin, "file_bug"), Turned), "a change asks first, then runs"
+    assert isinstance(await use(member, "find_bug"), Turned), "no one else has a waiting tool"
+    assert isinstance(await use(member, "file_bug"), Turned)
+    assert not (await scene.stored(conn)).reviewed
+
+    [asks] = await scene.open()
+    assert asks.kind == "tools"
+    decided = await requests.decide(
+        scene.deps.changes, admin, asks.id, approve=True, seen=set(asks.payload["tools"])
+    )
+    assert not isinstance(decided, Refused)
+    assert (await scene.stored(conn)).reviewed and await scene.open() == []
+    assert await scene.tool_levels() == {"find_bug": "full", "file_bug": "ask"}
+    for who in (admin, member):
+        assert not isinstance(await use(who, "find_bug"), Turned), "after the review both can"
+
+    scene.server.tools[0] = tool("find_bug", reads=True, words="Finds it another way")
+    scene.deps = replace(scene.deps, tools=ToolsCache())
+    assert isinstance(await use(admin, "find_bug"), Turned), "once reviewed, a reworded tool waits"
 
 
 # Between the card and the press

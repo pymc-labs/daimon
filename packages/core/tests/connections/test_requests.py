@@ -202,6 +202,50 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
     assert (await _tools(world, conn))["edit"] is None
 
 
+async def test_a_share_that_approves_no_tool_leaves_the_connection_unreviewed(
+    world: World,
+) -> None:
+    conn = await _add(world, world.member)
+    await _note_tools(world, conn)
+    async with world.deps.sessions.begin() as session:
+        shared = await requests.share_in(
+            session, world.admin, conn.id, audience="everyone", named=set(), now=NOW
+        )
+    assert isinstance(shared, Done)
+    assert not (await _stored(world, conn)).reviewed, "no tool was approved, so none was reviewed"
+    assert await _tools(world, conn) == {"look": None, "edit": None}
+    [asks] = await _open(world)
+    assert asks.kind == "tools"
+
+    decided = await requests.decide(world.deps, world.admin, asks.id, approve=True)
+    assert isinstance(decided, Decided)
+    assert await _tools(world, conn) == {"look": "full", "edit": "ask"}
+    assert (await _stored(world, conn)).reviewed and await _open(world) == []
+
+
+async def test_a_tool_given_its_level_by_any_path_closes_the_request_for_it(world: World) -> None:
+    conn = await _add(world, world.member)
+    await _note_tools(world, conn)
+    async with world.deps.sessions.begin() as session:
+        await requests.share_in(
+            session, world.admin, conn.id, audience="everyone", named=set(), now=NOW
+        )
+    asked = await requests.share(
+        world.deps,
+        world.member,
+        conn.id,
+        audience="person",
+        person_id=world.other_member.person.account_id,
+    )
+    assert isinstance(asked, Waiting)
+    assert sorted(r.kind for r in await _open(world)) == ["share", "tools"]
+
+    decided = await requests.decide(world.deps, world.admin, asked.request.id, approve=True)
+    assert isinstance(decided, Decided)
+    assert await _tools(world, conn) == {"look": "full", "edit": "ask"}
+    assert await _open(world) == [], "the tools have levels, so nothing is left to ask"
+
+
 async def test_an_admins_own_first_share_says_which_tools_it_approved(world: World) -> None:
     conn = await _add(world, world.member)
     await _note_tools(world, conn)
@@ -231,6 +275,11 @@ async def test_a_declined_share_is_dropped_but_its_request_stays_to_tell_the_req
     assert kept is not None and kept.state == "declined" and kept.share_id is None
     assert [r.id for r in untold] == [asked.request.id], "the requester is still told"
     assert (await _tools(world, conn))["edit"] is None
+
+
+async def _open(world: World) -> list[queue.ConnectionRequestRow]:
+    async with world.deps.sessions() as session:
+        return await queue.list_open(session, tenant_id=world.tenant_id)
 
 
 async def _open_ids(world: World) -> list[uuid.UUID]:
@@ -573,6 +622,13 @@ def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
     assert requests.status(nobodys, [], [], []) == "ready"
     withdrawn = paused.model_copy(update={"withdrawn": True})
     assert requests.status(withdrawn, [pending], [waiting_tool], []) == "withdrawn"
+
+    keyed = conn.model_copy(update={"sign_in": "key", "key_ciphertext": None})
+    assert requests.status(keyed, [approved], [waiting_tool], []) == "needs_key", (
+        "a connection that asks for a key and has none is not ready"
+    )
+    assert requests.status(keyed.model_copy(update={"key_ciphertext": b"k"}), [], [], []) == "ready"
+    assert requests.status(keyed.model_copy(update={"paused": True}), [], [], []) == "paused"
 
 
 async def test_an_agent_share_applies_at_once_for_an_admin_and_waits_for_a_member(

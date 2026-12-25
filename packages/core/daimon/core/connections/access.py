@@ -264,8 +264,9 @@ class Reached:
 
 async def reachable(sessions: Sessions, person: Person, *, now: datetime) -> tuple[Reach, ...]:
     """Every connection of the person's workspace they reach, by key. The adder reaches
-    theirs as the tester until a share is approved. A paused one is among them: `decide`
-    refuses it, and `review` offers none of its tools or skills."""
+    theirs as the tester while nothing is shared, and until an admin has reviewed its tools. A
+    paused one is among them: `decide` refuses it, and `review` offers none of its tools or
+    skills."""
     return (await reached(sessions, person, now=now)).reaches
 
 
@@ -280,7 +281,8 @@ async def reached(sessions: Sessions, person: Person, *, now: datetime) -> Reach
     found = (
         Reach(
             conn,
-            tester=conn.id not in shared,
+            tester=conn.added_by == person.account_id
+            and (conn.id not in shared or not conn.reviewed),
             shares=tuple(s for s in reaching if s.connection_id == conn.id),
         )
         for conn in connections

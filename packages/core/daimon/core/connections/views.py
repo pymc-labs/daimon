@@ -107,11 +107,12 @@ def _entry(
     reaching: Sequence[ShareRow] = (),
 ) -> Entry:
     own = tuple(s for s in shares if s.connection_id == conn.id)
-    # Whoever only reaches a connection can use it: review and waiting are not theirs to see.
+    # Whoever only reaches a connection can use it: review and waiting are not theirs to see, a
+    # missing key is.
     state = status(conn, shares, tools, skills)
     return Entry(
         conn,
-        state if managed or state == "paused" else "ready",
+        state if managed or state in ("paused", "needs_key") else "ready",
         own if managed else (),
         conn.added_by == actor.person.account_id,
         tuple(s for s in own if s.state == "approved") if managed else tuple(reaching),
