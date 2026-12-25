@@ -322,8 +322,8 @@ async def allowed_hosts(ctx: CaseContext) -> None:
             call_tool(ctx.tool("bash"), {"command": f'python3 -c "{script}"'}, call_id="reach"),
             say("ok"),
         )
-        options = {} if hosts is None else {"allowed_hosts": hosts}
-        run = await ctx.run_turn(ctx.turn_request(**options))
+        # `None` is left out of what is sent, so the harness sees no rule at all.
+        run = await ctx.run_turn(ctx.turn_request(allowed_hosts=hosts))
         output = text_of(ctx.tool_result(run.events, "reach").data["output"])
         check("403" in output, f"allowed_hosts {hosts}: a made-up host answered {output}")
         check(("host not allowed" in output) == ruled, f"allowed_hosts {hosts}: {output}")
