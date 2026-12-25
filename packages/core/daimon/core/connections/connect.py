@@ -139,20 +139,21 @@ class _Stop(Exception):
 
 
 async def _known(deps: CallDeps, actor: Actor, url: str) -> tuple[ConnectionRow | None, bool]:
-    """The connection at this address the asker may use, and whether they manage it. One that
-    somebody else added for themselves is not theirs to find: they connect their own."""
+    """The connection at this address the asker may use, their own first, and whether they manage
+    it. One that somebody else added for themselves is not theirs to find, nor an admin's: they
+    connect their own."""
     person, sessions = actor.person, deps.upstream.sessions
     async with sessions() as session:
         rows = await store.list_connections(session, tenant_id=person.tenant_id)
     same = [c for c in rows if c.signed_server is None and same_mcp_url(c.url, url)]
     if not same:
         return None, False
-    if mine := next((c for c in same if manages(actor, c)), None):
-        return mine, True
-    reached = {
-        r.connection.id for r in await reachable(sessions, person, now=deps.upstream.clock())
-    }
-    return next((c for c in same if c.id in reached), None), False
+    conn = next((c for c in same if c.added_by == person.account_id), None)
+    if conn is None:
+        now = deps.upstream.clock()
+        reached = {r.connection.id for r in await reachable(sessions, person, now=now)}
+        conn = next((c for c in same if c.id in reached), None)
+    return conn, conn is not None and manages(actor, conn)
 
 
 async def propose(

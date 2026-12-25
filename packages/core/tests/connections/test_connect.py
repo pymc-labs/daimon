@@ -385,12 +385,13 @@ async def test_a_later_person_presses_once(
     )
 
 
+@pytest.mark.parametrize(("has", "asks"), [("admin", "member"), ("member", "admin")])
 async def test_an_address_someone_added_for_themselves_is_connected_on_its_own(
-    scene: Scene,
+    scene: Scene, has: Who, asks: Who
 ) -> None:
-    """A private copy is not found by anyone else: they get the normal card, and say nothing of
-    whose the other is. Whoever has it is told so."""
-    owner, other = scene.who("admin"), scene.who("member")
+    """A private copy is not found by anyone else, an admin included: they get the normal card,
+    and it says nothing of whose the other is. Whoever has it is told so."""
+    owner, other = scene.who(has), scene.who(asks)
     async with scene.deps.upstream.sessions.begin() as session:
         conn = await store.create_connection(
             session, tenant_id=scene.world.tenant_id, key="ours", name="Our secret project",
@@ -408,9 +409,10 @@ async def test_an_address_someone_added_for_themselves_is_connected_on_its_own(
     assert await scene.ask(owner) == Refused(connect.HAVE_IT)
 
 
-async def test_a_second_person_connects_their_own_copy(scene: Scene) -> None:
+@pytest.mark.parametrize(("has", "asks"), [("admin", "member"), ("member", "admin")])
+async def test_a_second_person_connects_their_own_copy(scene: Scene, has: Who, asks: Who) -> None:
     """The press makes their copy, though somebody else's private one is at the same address."""
-    owner, other = scene.who("admin"), scene.who("member")
+    owner, other = scene.who(has), scene.who(asks)
     async with scene.deps.upstream.sessions.begin() as session:
         await store.create_connection(
             session, tenant_id=scene.world.tenant_id, key="ours", name="Ours", url=URL,
@@ -602,7 +604,7 @@ async def test_what_changed_since_the_card_ends_it(scene: Scene, change: str) ->
         async with scene.deps.upstream.sessions.begin() as session:
             await store.create_connection(
                 session, tenant_id=scene.world.tenant_id, key="x", name="X", url=URL,
-                sign_in="none", signed_server=None, added_by=None,
+                sign_in="none", signed_server=None, added_by=actor.person.account_id,
             )  # fmt: skip
     step = await scene.press(actor, row)
     assert (step.kind, step.state) == ("refused", "refused") and step.row is not None
