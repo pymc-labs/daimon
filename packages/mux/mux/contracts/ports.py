@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pydantic import JsonValue
 
@@ -206,6 +206,15 @@ class Artifacts(Protocol):
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt: ...
 
 
+@runtime_checkable
+class DismissesArtifacts(Protocol):
+    """Artifacts whose files stay in the workspace: a listing can be told to leave some out."""
+
+    async def dismiss(
+        self, scope: Scope, session: ResourceRef, refs: Sequence[ResourceRef]
+    ) -> None: ...
+
+
 class Skills(Protocol):
     """Skills. A bundle travels inline with `create` or `publish_version`, in one request."""
 
@@ -396,6 +405,7 @@ class PlatformExport(Protocol):
 __all__ = [
     "Agents",
     "Artifacts",
+    "DismissesArtifacts",
     "Environments",
     "EnvironmentsFork",
     "Events",

@@ -1,16 +1,24 @@
 """Inline host catalogues and binary workspace snapshots; no fictional native resources."""
 
+import asyncio
 import gzip
 import hashlib
 import io
 import tarfile
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from dataclasses import dataclass
 from uuid import uuid4
 
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope, SkillRef
 from mux.contracts.receipts import DeletionReceipt
-from mux.contracts.resources import Artifact, Skill, SkillUpload, SkillVersion
+from mux.contracts.resources import (
+    Artifact,
+    Skill,
+    SkillUpload,
+    SkillVersion,
+    in_outputs_folder,
+)
 from mux.drivers.gemini.bundles import (
     SKILL_SOURCE,
     fits_inline,
@@ -29,6 +37,7 @@ from mux.drivers.gemini.storage import (
     Keys,
     Records,
     RowKey,
+    SessionRecord,
     SkillRecord,
     Storage,
     owner,
@@ -43,9 +52,57 @@ MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 # Workspace members may exceed an upload; the expanded snapshot still caps their sum.
 MAX_SNAPSHOT_MEMBER_BYTES = MAX_SNAPSHOT_BYTES
+_NON_OUTPUT_FOLDERS = frozenset(
+    {"node_modules", "__pycache__", "site-packages", "venv", "build", "dist", "target"}
+)
 
 
-def parse_snapshot(body: bytes) -> dict[str, bytes]:
+def _tool_roots(paths: Iterable[str]) -> set[str]:
+    """Cloned repositories and Python environments, by the entry that marks each. The
+    workspace root itself is never one."""
+    roots: set[str] = set()
+    for path in paths:
+        parts = path.split("/")
+        if ".git" in parts:
+            roots.add("/".join(parts[: parts.index(".git")]))
+        elif parts[-1] == "pyvenv.cfg":
+            roots.add("/".join(parts[:-1]))
+    return roots - {""}
+
+
+def _workspace_path(path: str, roots: set[str]) -> bool:
+    """Outputs paths keep their contents but for caches and git's own files; other
+    paths exclude hidden files and workspace clutter too."""
+    parts = path.split("/")
+    if not {"__pycache__", ".git"}.isdisjoint(parts):
+        return False
+    return in_outputs_folder(path) or not (
+        any(part.startswith(".") for part in parts)
+        or not _NON_OUTPUT_FOLDERS.isdisjoint(parts[:-1])
+        or any(path.startswith(root + "/") for root in roots)
+    )
+
+
+def _earlier_turn_unlisted(record: SessionRecord) -> bool:
+    """Whether a turn before this one may have left files no listing has seen: its listing
+    failed, or the next message came first. A completed turn with no tool call left none."""
+    roots = list(dict.fromkeys(record.interactions.values()))
+    if record.root not in roots or record.listed_root == record.root:
+        return False
+    earlier = roots[: roots.index(record.root)]
+    if record.listed_root in earlier:
+        earlier = earlier[earlier.index(record.listed_root) + 1 :]
+    without_files = {
+        event.turn_id
+        for event in record.events.values()
+        if event.type == "session.turn_ended" and event.payload.get("outcome") == "completed"
+    } - {event.turn_id for event in record.events.values() if event.type == "agent.tool_use"}
+    return not without_files.issuperset(earlier)
+
+
+def parse_snapshot(
+    body: bytes, *, skipped: list[tuple[str, str]] | None = None
+) -> dict[str, bytes]:
     """Never extract to disk, follow links, or accept incomplete/oversized archives."""
     if len(body) > MAX_SNAPSHOT_BYTES:
         raise ProviderError("upstream", retryable=False, native_code="snapshot_too_large")
@@ -57,10 +114,11 @@ def parse_snapshot(body: bytes) -> dict[str, bytes]:
                 raise ProviderError("upstream", retryable=False, native_code="snapshot_too_large")
         files: dict[str, bytes] = {}
         total, members = 0, 0
+        seen: set[str] = set()
         with tarfile.open(fileobj=io.BytesIO(body), mode="r:") as archive:
             for member in archive:
                 members += 1
-                if members > 2048:
+                if members > 20000:
                     raise ValueError("too many archive members")
                 if member.isdir():
                     if member.size != 0:
@@ -69,14 +127,36 @@ def parse_snapshot(body: bytes) -> dict[str, bytes]:
                         relative_path(member.name)
                     continue
                 path = relative_path(member.name)
+                if path in seen or member.size < 0 or member.size > MAX_SNAPSHOT_MEMBER_BYTES:
+                    raise ValueError("unsafe archive member")
+                seen.add(path)
+                if member.islnk():
+                    if member.size != 0:
+                        raise ValueError("hard link member carries data")
+                    try:
+                        target = files.get(relative_path(member.linkname))
+                    except ValueError:
+                        target = None
+                    if target is not None:
+                        # Tar may write the second of two equal names as a hard link.
+                        # Reuse bytes already read from this archive; never follow a path.
+                        total += len(target)
+                        if total > MAX_SNAPSHOT_BYTES:
+                            raise ValueError("unsafe archive member")
+                        files[path] = target
+                    elif skipped is not None:
+                        skipped.append((path, "link"))
+                    continue
+                if not member.isfile():
+                    if member.size != 0:
+                        raise ValueError("special member carries data")
+                    if skipped is not None:
+                        skipped.append(
+                            (path, "link" if member.issym() or member.islnk() else "other")
+                        )
+                    continue
                 total += member.size
-                if (
-                    not member.isfile()
-                    or path in files
-                    or member.size < 0
-                    or member.size > MAX_SNAPSHOT_MEMBER_BYTES
-                    or total > MAX_SNAPSHOT_BYTES
-                ):
+                if total > MAX_SNAPSHOT_BYTES:
                     raise ValueError("unsafe archive member")
                 source = archive.extractfile(member)
                 if source is None:
@@ -92,6 +172,34 @@ def parse_snapshot(body: bytes) -> dict[str, bytes]:
         return files
     except (tarfile.TarError, OSError, EOFError, ValueError, zlib.error):
         raise ProviderError("upstream", retryable=False, native_code="invalid_snapshot") from None
+
+
+@dataclass(frozen=True)
+class _WorkspaceFile:
+    """A listed file by its id, which any change of its bytes changes."""
+
+    id: str
+    sha256: str
+    size: int
+
+
+def _read_workspace(
+    body: bytes, *, session: str, environment: str
+) -> tuple[dict[str, _WorkspaceFile], tuple[tuple[str, str], ...]]:
+    """The files and skipped entries a listing may offer. Thousands of files take most of a
+    second to unpack and hash: run it in a thread."""
+    skipped: list[tuple[str, str]] = []
+    files = parse_snapshot(body, skipped=skipped)
+    roots = _tool_roots((*files, *(path for path, _ in skipped)))
+    kept: dict[str, _WorkspaceFile] = {}
+    # The outputs folder first: a caller that stops early still gets what was put there.
+    for path in sorted(files, key=lambda path: (not in_outputs_folder(path), path)):
+        if _workspace_path(path, roots):
+            sha = hashlib.sha256(files[path]).hexdigest()
+            # Not the turn: an unchanged file keeps its id on every later turn.
+            key: Object = {"session": session, "environment": environment, "path": path, "sha": sha}
+            kept[path] = _WorkspaceFile(request_digest(key), sha, len(files[path]))
+    return kept, tuple(entry for entry in skipped if _workspace_path(entry[0], roots))
 
 
 def delete_replay(records: Records, scope: Scope, key: str, digest: str) -> DeletionReceipt | None:
@@ -323,15 +431,17 @@ class GeminiArtifacts(Base):
         async with self._storage.read(Keys(read=(("artifact", ref.id),))) as records:
             return self._artifact(records, scope, ref).artifact
 
-    async def _snapshot(
-        self, scope: Scope, session: ResourceRef
-    ) -> tuple[str | None, str | None, dict[str, bytes]]:
+    async def _snapshot[T](
+        self, scope: Scope, session: ResourceRef, read: Callable[[bytes, str], T]
+    ) -> tuple[str | None, str | None, T | None]:
+        """The workspace archive as `read` takes it in a thread, given its bytes and its
+        environment; None before the first turn made a workspace."""
         async with self._storage.read(session_keys(session.id)) as records:
             record = self._record(records, scope, session)
             env, root, binding = record.environment_id, record.root, record.session.binding.id
             if env is None:
                 if record.current is None:
-                    return None, None, {}
+                    return None, None, None
                 raise ContinuityLost(binding, ("Gemini did not identify the existing workspace.",))
         try:
             data = await self._transport.download_snapshot(env)
@@ -341,7 +451,7 @@ class GeminiArtifacts(Base):
                     binding, ("Gemini workspace snapshot is unavailable.",)
                 ) from None
             raise
-        files = parse_snapshot(data)
+        result = await asyncio.to_thread(read, data, env)
         async with self._storage.read(session_keys(session.id)) as records:
             current = self._record(records, scope, session)
             if current.environment_id != env:
@@ -350,38 +460,32 @@ class GeminiArtifacts(Base):
                 raise ProviderError(
                     "conflict", retryable=False, native_code="snapshot_turn_changed"
                 )
-        return env, root, files
+        return env, root, result
 
     async def list(
         self, scope: Scope, session: ResourceRef, *, page: PageRequest, turn_id: str | None = None
     ) -> Page[Artifact]:
         order = page.order or "asc"
+        skipped: tuple[tuple[str, str], ...] = ()
         if page.cursor is None:
-            env, root, files = await self._snapshot(scope, session)
+            env, root, workspace = await self._snapshot(
+                scope,
+                session,
+                lambda body, env: _read_workspace(body, session=session.id, environment=env),
+            )
+            candidates, skipped = workspace or ({}, ())
             if turn_id is not None and turn_id != root:
                 refuse("historical_workspace_snapshot")
             ids: list[str] = []
-            # Not the turn: an unchanged file keeps its id on every later turn.
-            candidates = {
-                path: (
-                    request_digest(
-                        {
-                            "session": session.id,
-                            "environment": env,
-                            "path": path,
-                            "sha": hashlib.sha256(data).hexdigest(),
-                        }
-                    ),
-                    data,
-                )
-                for path, data in files.items()
-            }
             async with self._storage.read(session_keys(session.id)) as records:
                 request = self._record(records, scope, session).request
+                # Thousands of delivered files need no lookup of their own below.
+                delivered = frozenset(records.delivered_artifacts)
+            candidates = {p: file for p, file in candidates.items() if file.id not in delivered}
             keys = Keys(
                 lock=(session_key(session.id),),
                 read=(
-                    *(("artifact", id_) for id_, _ in candidates.values()),
+                    *(("artifact", file.id) for file in candidates.values()),
                     *(("skill", id_) for id_ in mounted_skill_ids(request.get("environment"))),
                 ),
                 create=("artifact",),
@@ -392,36 +496,40 @@ class GeminiArtifacts(Base):
                     raise ProviderError(
                         "conflict", retryable=False, native_code="snapshot_turn_changed"
                     )
-                # The first snapshot holds every file Daimon mounted (skills, inputs);
-                # those were never the agent's work, so they are never outputs. Nor is
-                # the bytecode Python caches when a skill script imports a sibling.
                 mounted = mounted_files(current.request.get("environment"), records.skills)
-                for path, (id_, data) in sorted(candidates.items(), reverse=order == "desc"):
-                    sha = hashlib.sha256(data).hexdigest()
-                    if (
-                        mounted.covers(path, sha)
-                        or "__pycache__" in path.split("/")
-                        or path in current.placed
-                    ):
-                        continue
-                    if id_ in records.delivered_artifacts:
-                        continue
+                new = [
+                    (path, file)
+                    for path, file in candidates.items()
+                    if path not in current.placed
+                    and not mounted.covers(path, file.sha256)
+                    and file.id not in records.delivered_artifacts
+                ]
+                skipped = tuple(
+                    (path, kind)
+                    for path, kind in skipped
+                    if path not in current.placed and not mounted.covers_skipped(path)
+                )
+                # A file first seen now is this turn's, unless an earlier turn could have left it.
+                made_in = None if _earlier_turn_unlisted(current) else root
+                if current.session.active_root_turn is None:
+                    current.listed_root = root
+                for path, file in new if order == "asc" else reversed(new):
                     artifact = Artifact(
-                        ref=self._ref(scope, id_, "artifact"),
+                        ref=self._ref(scope, file.id, "artifact"),
                         filename=path,
                         media_type="application/octet-stream",
-                        size_bytes=len(data),
+                        size_bytes=file.size,
                         session=session,
-                        turn_id=root,
+                        turn_id=made_in,
                         created_at=now(),
                         native={
                             "storage": "environment_snapshot",
                             "environment_id": env,
-                            "sha256": sha,
+                            "sha256": file.sha256,
                         },
                     )
-                    records.artifacts.setdefault(id_, ArtifactRecord(artifact, sha))
-                    ids.append(id_)
+                    records.artifacts.setdefault(file.id, ArtifactRecord(artifact, file.sha256))
+                    ids.append(file.id)
                 query: Object = {
                     "session": session.id,
                     "turn_id": turn_id,
@@ -429,6 +537,9 @@ class GeminiArtifacts(Base):
                     "order": order,
                 }
                 snapshot = request_digest(query)
+                # A listing holds every id, so the session's row keeps only the newest one.
+                for old in [k for k, v in records.artifact_pages.items() if v[0] == session.id]:
+                    del records.artifact_pages[old]
                 records.artifact_pages[snapshot] = session.id, turn_id, order, tuple(ids)
                 start = 0
         else:
@@ -437,12 +548,12 @@ class GeminiArtifacts(Base):
                 start = int(offset)
             except ValueError:
                 raise ValueError("invalid snapshot cursor") from None
-        async with self._storage.read(session_keys(session.id)) as records:
-            self._record(records, scope, session)
-            listing = records.artifact_pages.get(snapshot)
-        if listing is None or listing[:3] != (session.id, turn_id, order):
-            raise ScopeViolation(session.id, "snapshot cursor does not belong to this query")
-        ids = list(listing[3])
+            async with self._storage.read(session_keys(session.id)) as records:
+                root = self._record(records, scope, session).root
+                listing = records.artifact_pages.get(snapshot)
+            if listing is None or listing[:3] != (session.id, turn_id, order):
+                raise ScopeViolation(session.id, "snapshot cursor does not belong to this query")
+            ids = list(listing[3])
         if start < 0 or start > len(ids):
             raise ValueError("invalid snapshot cursor offset")
         end = min(start + (page.limit or 100), len(ids))
@@ -453,6 +564,8 @@ class GeminiArtifacts(Base):
                 data=tuple(records.artifacts[id_].artifact for id_ in ids[start:end]),
                 has_more=end < len(ids),
                 next_cursor=f"{snapshot}:{end}" if end < len(ids) else None,
+                turn_id=root,
+                skipped_entries=skipped if start == 0 and page.cursor is None else (),
             )
 
     async def download(self, scope: Scope, ref: ResourceRef) -> AsyncIterator[bytes]:
@@ -468,14 +581,16 @@ class GeminiArtifacts(Base):
                 raise ProviderError(
                     "upstream", retryable=False, native_code="missing_artifact_session"
                 )
-            env, _, files = await self._snapshot(scope, artifact.session)
+            env, _, files = await self._snapshot(
+                scope, artifact.session, lambda body, _: parse_snapshot(body)
+            )
             if artifact.native is None or not isinstance(artifact.native, dict):
                 raise ProviderError(
                     "upstream", retryable=False, native_code="invalid_artifact_metadata"
                 )
             if env != artifact.native.get("environment_id"):
                 raise ContinuityLost(binding, ("Snapshot workspace identity changed.",))
-            body = files.get(artifact.filename)
+            body = (files or {}).get(artifact.filename)
             if body is None:
                 raise ProviderError(
                     "not_found", retryable=False, native_code="artifact_unavailable"
@@ -484,6 +599,16 @@ class GeminiArtifacts(Base):
                 raise ProviderError("conflict", retryable=False, native_code="artifact_changed")
         for start in range(0, len(body), 65536):
             yield body[start : start + 65536]
+
+    async def dismiss(
+        self, scope: Scope, session: ResourceRef, refs: Sequence[ResourceRef]
+    ) -> None:
+        """Leave these workspace files out of later listings, all in one write."""
+        for ref in refs:
+            self._check(scope, ref, "artifact")
+        async with self._storage.transaction(Keys(lock=(session_key(session.id),))) as records:
+            self._record(records, scope, session)
+            records.delivered_artifacts.update({ref.id: session.id for ref in refs})
 
     async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
         self._check(scope, ref, "artifact")

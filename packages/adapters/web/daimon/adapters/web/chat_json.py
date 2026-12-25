@@ -108,6 +108,8 @@ def message_json(row: WebMessageRow) -> dict[str, Any]:
                 msg["cost_estimated"] = True
     if blocks.files:
         msg["files"] = [f.model_dump(mode="json") for f in blocks.files]
+    if blocks.notices:
+        msg["notices"] = list(blocks.notices)
     if blocks.attachments:
         msg["attachments"] = [{"name": a.name, "size": a.size} for a in blocks.attachments]
     if blocks.artifacts:
