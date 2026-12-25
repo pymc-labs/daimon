@@ -77,11 +77,15 @@ apply, and these are stricter:
 - Daimon must be able to prove the caller: a person's own message, a queued turn in its own
   thread, or a live routine or workflow step that posts in a room.
 - A held reply, a shared thread, a helper and a run into a private chat are refused.
-- A write waits for Daimon's Approve card. An unattended run makes only the calls its rules
-  allow.
+- An agent with a server left at `channel_scoped: true` is held in every room, so there its
+  signed servers open in private chats only. Set `channel_scoped: false` on a server that
+  checks each person itself, and it opens in rooms too.
+- A write waits for Daimon's Approve card. The approved call is signed as the person who
+  asked, in that place; every rule is checked again when it runs. An unattended run makes
+  only the calls its rules allow.
 
 Self-hosted agents can't use these servers. `daimon mcp signed-pairs` lists each agent and
-server, and whether the pair opens on OpenAI or Gemini. It only reads.
+server, and whether the pair opens on OpenAI or Gemini, or in private chats only. It only reads.
 
 ## Data servers in rooms
 

@@ -14,6 +14,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -27,12 +28,13 @@ from daimon.adapters.mcp.identity_relay import (
     caller_source,
     response_headers,
 )
-from daimon.core.caller import SessionTurn
+from daimon.core.caller import Attributed, SessionTurn
 from daimon.core.config import DoorServer, SignedIdentityServer
-from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, OPENAI_TEMPLATE_MCP_LABEL
+from daimon.core.mcp_auth import TEMPLATE_TURN_LABELS
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_identity import RelayBinding, relay_server_name, routine_destination_key
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, McpToolSession
+from daimon.core.pressed_call import PressedCall, pressed_turn
 from daimon.core.routine_approval import revision_now
 from daimon.core.signed_server_access import LIST_REFUSALS
 from daimon.core.stores.lead_intake import fire_revision
@@ -53,9 +55,6 @@ SELF_HOSTED_TEXT: Final = (
     "Signing in again won't change that."
 )
 BUSY_TEXT: Final = "This server isn't available right now. Try again later."
-#: The credentials an agent template's turn mints for itself. An operator's own pinned
-#: credential names no such turn, so it opens no signed server.
-_TEMPLATE_LABELS: Final = frozenset({OPENAI_TEMPLATE_MCP_LABEL, NO_CONFIRMATION_LABEL})
 
 
 class SignedRefused(Exception):
@@ -79,26 +78,45 @@ async def provider_caller(
     turn: RelayTurn,
     origin: TurnOriginRow,
     claims: Mapping[str, object],
+    *,
+    now: datetime,
+    pressed: PressedCall | None = None,
 ) -> SignedCaller:
     """Who the turn's own credential names, as a Claude session's credential would name them.
 
     A person's turn or a wake is its own record (`origin`, read now under the credential's
     grant). A routine's run or a workflow's step is named by its mark, never by its record:
-    `caller.verify` proves the live fire or step, as on Claude. `RelayTurn` must be a
-    provider's. Raises `SignedRefused` for a turn that no Claude session could have.
+    `caller.verify` proves the live fire or step, as on Claude. A pressed card's one-shot
+    credential is named by its card (`pressed_call.pressed_turn`), read again each time;
+    `pressed` is the call it is about to make. `RelayTurn` must be a provider's. Raises
+    `SignedRefused` for a turn that no Claude session could have.
     """
     if not turn.carded:
         raise SignedRefused("self_hosted_agent", text=SELF_HOSTED_TEXT)
     if turn.shared:
         # On Claude a shared thread's session gets no credential of any one person's.
         raise SignedRefused("shared_turn")
-    if claims.get(TOKEN_LABEL_CLAIM) not in _TEMPLATE_LABELS and turn.confirmed_call_id is None:
-        # A pressed call's one-shot credential has a label of its own (`host_calls`).
-        raise SignedRefused("not_a_template_turn", text=NOT_LISTED_TEXT)
+    if turn.held:
+        # Before the label: a held credential has one of its own.
+        raise SignedRefused("held_session")
     person = claims.get("platform_user_id")
     owner = person if isinstance(person, str) else None
     found = SessionTurn()
-    if claims.get("routine_id") is not None:
+    if turn.confirmed_call_id is not None:
+        # Its label is a one-shot credential's own (`host_calls`): the card is the proof.
+        asked = (
+            await pressed_turn(sessions, origin, pressed, now=now)
+            if pressed is not None
+            and claims.get("routine_id") is None
+            and turn.workflow_run_id is None
+            else None
+        )
+        if asked is None:
+            raise SignedRefused("call_not_approved")
+        binding, found = RelayBinding(origin.responder_name), asked
+    elif claims.get(TOKEN_LABEL_CLAIM) not in TEMPLATE_TURN_LABELS:
+        raise SignedRefused("not_a_template_turn", text=NOT_LISTED_TEXT)
+    elif claims.get("routine_id") is not None:
         binding = await _routine_binding(sessions, turn, origin, claims, owner=owner)
     elif turn.workflow_run_id is not None:
         binding = RelayBinding(
@@ -163,9 +181,9 @@ class SignedReach:
     server: SignedIdentityServer
     caller: Callable[[], Awaitable[SignedCaller]]
 
-    async def check(self, method: str, params: Mapping[str, JsonValue]) -> None:
+    async def check(self, method: str, params: Mapping[str, JsonValue]) -> Attributed:
         """Decide on the request itself before anything opens the server: a refusal sends it
-        nothing, not even a handshake. Raises `SignedRefused`."""
+        nothing, not even a handshake. Returns who asks. Raises `SignedRefused`."""
         asked = {name: params[name] for name in ("name", "arguments") if name in params}
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": asked}).encode()
 
@@ -177,6 +195,7 @@ class SignedReach:
         )
         if isinstance(decided, NotSent):
             raise _refusal(decided)
+        return decided.who
 
     @asynccontextmanager
     async def open(self) -> AsyncIterator[McpToolSession]:

@@ -70,7 +70,11 @@ from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, SessionCredential
+from daimon.core.mcp_auth import (
+    OPENAI_PINNED_MCP_LABEL,
+    OPENAI_TEMPLATE_MCP_LABEL,
+    SessionCredential,
+)
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
 from daimon.core.mcp_identity import (
     PRIVATE_DRAFT,
@@ -90,6 +94,7 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.pressed_call import ASKED, PressedCall, asked_by
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -139,6 +144,8 @@ _OUTCOME_MAX: Final = 2000
 class _RelayProgress:
     failure_kind: str = "discovery"
     dispatched: bool = False
+    #: This request took its pressed card to run the call (`_run_confirmed`).
+    card_taken: bool = False
     lookup: Literal["origin_lookup", "agent_lookup"] | None = None
 
 
@@ -193,6 +200,9 @@ class _Reach:
     #: What a cached tool list is kept for: the sign-in, or for a signed server the turn.
     listed_for: str
     open: Callable[[], AbstractAsyncContextManager[McpToolSession]]
+    #: Whether Daimon signs for the server, and then the proven turn a card records.
+    signed: bool = False
+    asked: dict[str, str | None] | None = None
 
 
 def interactive_session(url: str, token: str) -> AbstractAsyncContextManager[McpToolSession]:
@@ -310,7 +320,7 @@ def _awaits_turn(
         claims.get("no_confirmation_surface") is True
         and turn is None
         and credential is None
-        and claims.get(TOKEN_LABEL_CLAIM) == OPENAI_TEMPLATE_MCP_LABEL
+        and claims.get(TOKEN_LABEL_CLAIM) in (OPENAI_TEMPLATE_MCP_LABEL, OPENAI_PINNED_MCP_LABEL)
         and _uuid(claims.get("tenant_id")) != EVAL_TENANT_ID
     )
 
@@ -862,11 +872,34 @@ class ConnectorRelay:
         Claude, before anything reaches the server and again for each request that does. The
         connector's own rules, its approval card included, then apply as to any other."""
 
+        name, args = params.get("name"), params.get("arguments", {})
+
+        def pressed() -> PressedCall | None:
+            if (
+                turn.confirmed_call_id is None
+                or method != "tools/call"
+                or not isinstance(name, str)
+                or not isinstance(args, dict)
+            ):
+                return None
+            person = claims.get("platform_user_id")
+            return PressedCall(
+                card_id=turn.confirmed_call_id,
+                agent_id=turn.agent_id,
+                person=person if isinstance(person, str) else None,
+                server_key=connector.key,
+                tool=name,
+                args_digest=self._digest(turn, connector, name, args),
+                taken=progress.card_taken,
+            )
+
         async def caller() -> SignedCaller:
             now_running = await self._origin(turn, include_hosted_receivers=False)
             if now_running is None or now_running.id != origin.id:
                 raise SignedRefused("turn_over")
-            return await provider_caller(self._sessionmaker, turn, now_running, claims)
+            return await provider_caller(
+                self._sessionmaker, turn, now_running, claims, now=self._clock(), pressed=pressed()
+            )
 
         progress.failure_kind = "transport"
         try:
@@ -875,9 +908,9 @@ class ConnectorRelay:
             server = signed_server(self._signed, connector.url, public_url=self._public_url)
             assert self._signed is not None
             signed = SignedReach(self._signed, server, caller)
-            await signed.check(method, params)
+            who = await signed.check(method, params)
             # A turn's own list: what the server shows can depend on who asks, and where.
-            reach = _Reach(str(origin.id), signed.open)
+            reach = _Reach(str(origin.id), signed.open, signed=True, asked=asked_by(who))
             if method == "tools/list":
                 listed = await self._list(turn, connector, reach)
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
@@ -1108,7 +1141,10 @@ class ConnectorRelay:
             log.info("connector_relay.call_refused", server_key=connector.key, tool=name)
             return _tool_text(decision.text or REFUSED_TEXT)
         if verdict == "ask" and turn.carded:
-            return await self._ask(turn, origin, connector, name, args)
+            if reach.signed and reach.asked is None:
+                # The pressed call could name nobody: refused now, not after the press.
+                return _tool_text(REFUSED_TEXT)
+            return await self._ask(turn, origin, connector, name, args, asked=reach.asked)
         # Uncarded, the harness asked the person in-process before calling (its tool policy).
         # Daimon cannot verify that: it trusts the operator who runs the harness.
         async with reach.open() as upstream:
@@ -1122,6 +1158,8 @@ class ConnectorRelay:
         connector: Connector,
         name: str,
         args: dict[str, JsonValue],
+        *,
+        asked: dict[str, str | None] | None,
     ) -> dict[str, JsonValue]:
         if not deployment_on(self._settings, "host_call_gate", turn.platform):
             return _tool_text(REFUSED_TEXT)
@@ -1153,6 +1191,7 @@ class ConnectorRelay:
                     "server_key": connector.key,
                     "args": args,
                     "admin": False,
+                    **({ASKED: asked} if asked is not None else {}),
                 },
                 expires_at=now + timedelta(seconds=timeout),
             )
@@ -1190,6 +1229,7 @@ class ConnectorRelay:
                 await revoke_mcp_token(session, jti=turn.token_jti, now=now)
         if row is None:
             return _tool_text(REFUSED_TEXT)
+        progress.card_taken = True
         policy = self._settings.tool_safety
         denied_key = operator_denied_key(policy, server_name=connector.key, tool_name=name)
         # Another server's entry counts only with tool safety on, as in the decider.

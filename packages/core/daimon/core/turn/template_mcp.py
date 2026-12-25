@@ -122,6 +122,7 @@ class TemplateMCPCredential:
 
     The host sets `catalogue` once the counterpart is verified (`consented_catalogue`)
     and clears it whenever verification restarts; nothing resolves without it.
+    `label` is the host's own for a template, and another for a pinned deployment.
     `scope` is the asker's; `session_scope`, a shared thread's owner's, keys the session.
     """
 
@@ -172,6 +173,7 @@ class TemplateMCPCredential:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP."""
         from daimon.core.connector_relay import daimon_destination
         from daimon.core.mcp_auth import (
+            TEMPLATE_TURN_LABELS,
             mint_agent_mcp_token,
             token_jti,
             validate_agent_mcp_token,
@@ -244,6 +246,7 @@ class TemplateMCPCredential:
                 workflow_execution=step,
                 # A routine's fire, so the server knows the run for one.
                 routine_fire=fire,
+                template_turn=self._label in TEMPLATE_TURN_LABELS,
             )
         self._minted = token, token_jti(token)
         self._start_renewal()

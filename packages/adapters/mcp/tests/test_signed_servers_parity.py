@@ -14,9 +14,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import uuid
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any, Final, Literal
 
 import httpx
@@ -26,25 +27,36 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay, RelayTurn
 from daimon.adapters.mcp.identity_relay import (
+    REFUSED_TEXT,
     RELAY_METHODS,
     RELAY_ROUTE,
+    SignedCaller,
     SignedServers,
     build_identity_relay_route,
+    caller_source,
 )
+from daimon.adapters.mcp.provider_signing import SignedReach, SignedRefused
 from daimon.core import host_calls
+from daimon.core.caller import SessionTurn
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
     DoorServer,
     DoorSettings,
+    McpIdentitySettings,
     McpSettings,
     Settings,
     SignedIdentityServer,
 )
 from daimon.core.connector_relay import Connector
+from daimon.core.continuity.wakes import claim_wake, list_dispatchable_wakes, start_wake
 from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_auth import (
+    GEMINI_PINNED_MCP_LABEL,
     NO_CONFIRMATION_LABEL,
+    OPENAI_PINNED_MCP_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
     mint_agent_mcp_token,
 )
@@ -59,10 +71,21 @@ from daimon.core.routine_approval import revision_now
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.thread_sessions import create_thread_session
-from daimon.core.stores.turn_origins import bind_origin_session, create_origin
-from daimon.core.turn_hold import TurnHold
-from daimon.testing.ma_models import ma_agent
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin, get_session_origin
+from daimon.core.turn.admission import Admission, admit
+from daimon.core.turn_hold import RequesterOrg, TurnHold
+from daimon.core.turn_origin import ExecutionFlags, execution_origin, turn_origin, wake_turn
+from daimon.testing.builders import plain_turn_deps
+from daimon.testing.factories import (
+    make_ledger_entry,
+    make_platform_principal,
+    make_tenant,
+    make_tenant_config,
+)
+from daimon.testing.ma import resolved_agent_env_router
+from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
@@ -90,10 +113,55 @@ EMAIL: Final = "person.of.the.turn@example.com"
 #: What a server that takes a fixed key is sent, in place of a signature.
 STATIC_KEY: Final = "fixed-key-of-the-server"
 LISTED = SERVER.model_copy(
-    update={"agents": (AGENT,), "workspaces": frozenset({"discord:guild-1"})}
+    update={
+        "agents": (AGENT,),
+        "workspaces": frozenset({f"{app}:guild-1" for app in ("discord", "slack", "teams", "web")}),
+    }
 )
 PROVIDERS: Final[tuple[Provider, ...]] = ("claude", "openai", "gemini")
 _LABELS = {"openai": OPENAI_TEMPLATE_MCP_LABEL, "gemini": NO_CONFIRMATION_LABEL}
+#: `test_a_pinned_deployments_own_turn_is_never_labelled_a_templates` holds both to it.
+_PINNED = {"openai": OPENAI_PINNED_MCP_LABEL, "gemini": GEMINI_PINNED_MCP_LABEL}
+
+
+@dataclass(frozen=True)
+class At:
+    """Where a person asks, as each app's own turn records it, and what its wake records."""
+
+    parent: str = ROOM
+    thread: str = "thread-1"
+    #: The channel their message is in, and that message.
+    channel: str = "thread-1"
+    message: str = "msg-thread-1"
+    platform: str = "discord"
+    #: What the turn a press wakes records as its channel, and as its message (web only).
+    woken: str = "thread-1"
+    cue: str | None = None
+
+
+#: The shapes that the four apps make; `tests/parity/test_approved_signed_writes.py` holds
+#: each thread, the Teams private chat and the web chat to the app's own turns. Discord posts
+#: no approval card in a private chat and answers a room in a thread: those two shapes show
+#: that the proof does not depend on that.
+PLACES: Final[dict[str, At]] = {
+    "discord thread": At(),
+    "discord thread opened for the answer": At(channel=ROOM, message="thread-1"),
+    "discord room": At(thread=ROOM, channel=ROOM, woken=ROOM),
+    "discord private chat": At("dm:user-1", "dm:user-1", "dm-channel-1", woken="dm:user-1"),
+    "slack thread": At("C1", "171.01", "C1", "171.02", "slack", "C1"),
+    "slack private chat": At("D1", "dm:user-1", "D1", "171.02", "slack", "D1"),
+    "teams thread": At(
+        "19:room@thread.tacv2", "19:room@thread.tacv2;messageid=1",
+        "19:room@thread.tacv2;messageid=1", "2", "teams", "19:room@thread.tacv2;messageid=1",
+    ),
+    "teams private chat": At("a:chat", "a:chat", "a:chat", "2", "teams", "a:chat"),
+    "web chat": At("web:user-1", "web:t1", "web:t1", "m1", "web", "web:t1", cue="m3"),
+}  # fmt: skip
+
+
+def _posted(row: HostCallCardRow) -> str:
+    """The message a card is posted as; the web's is the card's own id."""
+    return f"hcc:{row.id}" if row.platform == "web" else "msg-card"
 
 
 @dataclass
@@ -136,6 +204,7 @@ class Case:
     seen: list[str] = field(default_factory=list[str])
     logs: list[Any] = field(default_factory=list[Any])
     app: Starlette | None = None
+    signed: SignedServers | None = None
     anthropic: AsyncAnthropic | None = None
 
     def build(self) -> Starlette:
@@ -154,11 +223,11 @@ class Case:
 
         async def post_card(_turn: RelayTurn, _origin: object, row: HostCallCardRow) -> bool:
             async def post(_card: object) -> str:
-                return "msg-card"
+                return _posted(row)
 
             return await host_calls.post_call_card(self.sessions, row, post=post)
 
-        signed = SignedServers(
+        self.signed = signed = SignedServers(
             servers={self.server.name: self.server},
             sessionmaker=self.sessions,
             tokens=IdentitySigner(self.key, door_names=frozenset()),
@@ -213,6 +282,17 @@ class Case:
         response = await self.rpc("tools/call", {"name": tool, "arguments": {}})
         return response.status_code == 200 and "company data" in response.text
 
+    def claims(self) -> dict[str, Any]:
+        """What the last request to reach the server was signed with, but the per-token ones."""
+        token = self.upstream.requests[-1].headers["authorization"].removeprefix("Bearer ")
+        signed = pyjwt.decode(
+            token, self.key.public_key(), algorithms=["EdDSA"], audience=LISTED.audience
+        )
+        return {name: signed[name] for name in signed if name not in ("iat", "exp", "jti")}
+
+    def refusals(self) -> set[str]:
+        return {str(log["reason"]) for log in self.logs if "reason" in log}
+
     def assert_nothing_leaks(self) -> None:
         shown = json.dumps(self.logs, default=str) + "".join(self.seen)
         signatures = [
@@ -241,7 +321,7 @@ async def _turn(
     hold: TurnHold | None = None,
     foreign: bool = False,
     agent: str = AGENT,
-    thread: str = "thread-1",
+    at: At = PLACES["discord thread"],
 ) -> tuple[str, uuid.UUID]:
     """A person's live turn on `provider` and the one credential that provider holds for it."""
     now, claude = dt.datetime.now(dt.UTC), provider == "claude"
@@ -249,17 +329,17 @@ async def _turn(
     async with sessions.begin() as db:
         if claude:
             await create_thread_session(
-                db, id=session_key, tenant_id=person.tenant_id, platform="discord",
-                thread_id=thread, account_id=person.account_id, ma_session_id=f"sess-{session_key}",
-                ma_agent_id="agent_a", channel_id=ROOM,
+                db, id=session_key, tenant_id=person.tenant_id, platform=at.platform,
+                thread_id=at.thread, account_id=person.account_id, ma_session_id=f"sess-{session_key}",
+                ma_agent_id="agent_a", channel_id=at.parent,
             )  # fmt: skip
         origin = await create_origin(
-            db, tenant_id=person.tenant_id, account_id=person.account_id, platform="discord",
-            parent_channel_id=ROOM, thread_id=thread, responder_ma_agent_id="agent_a",
+            db, tenant_id=person.tenant_id, account_id=person.account_id, platform=at.platform,
+            parent_channel_id=at.parent, thread_id=at.thread, responder_ma_agent_id="agent_a",
             responder_name=agent, configuration_target_ma_agent_id=None,
             configuration_target_name=None, role=Role.USER, now=now,
             expires_at=now + dt.timedelta(hours=1), sender_foreign=foreign, shared_channel=False,
-            platform_channel_id=thread, platform_message_id=f"msg-{thread}",
+            platform_channel_id=at.channel, platform_message_id=at.message,
         )  # fmt: skip
         grant = str(origin.id)
         await bind_origin_session(
@@ -278,13 +358,16 @@ async def _provider_token(
     *,
     grant: str,
     hold: TurnHold | None = None,
+    pinned: bool = False,
+    seal_ids: Collection[str] = (),
     **claims: Any,
 ) -> str:
     """What the turn mints and binds (`TemplateMCPCredential.mint`), with `claims` added."""
     async with sessions.begin() as db:
         token = await mint_agent_mcp_token(
             db, account_id=person.account_id, tenant_id=person.tenant_id,
-            agent_id=person.agent_id, label=_LABELS[provider], secret=SECRET,
+            agent_id=person.agent_id, label=(_PINNED if pinned else _LABELS)[provider],
+            secret=SECRET, template_turn=not pinned, seal_ids=seal_ids,
             now=dt.datetime.now(dt.UTC), ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
             chat_execution=True, surface="provider_turn", hold=hold,
         )  # fmt: skip
@@ -292,10 +375,22 @@ async def _provider_token(
     return pyjwt.encode({**signed, "chat_session_id": grant, **claims}, SECRET, algorithm="HS256")
 
 
+async def _on(sessions: Sessions, at: At) -> _Person:
+    """The person of every case, in a workspace of `at`'s app."""
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, platform=at.platform, workspace_id="guild-1")
+        principal = await make_platform_principal(
+            db, platform=at.platform, external_id="user-1", tenant=tenant
+        )
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_a")
+    return _Person(tenant.id, principal.account_id, agent_id)
+
+
 @asynccontextmanager
 async def _case(sessions: Sessions, provider: Provider, **turn: Any) -> AsyncIterator[Case]:
     """A turn in a room only the team reads; what it showed is checked for secrets at the end."""
-    person = await _person(sessions)
+    at = turn.get("at", PLACES["discord thread"])
+    person = await _person(sessions) if at.platform == "discord" else await _on(sessions, at)
     async with sessions.begin() as db:
         await db.execute(
             text(
@@ -332,8 +427,7 @@ async def test_a_listed_agent_reaches_the_server_and_its_request_is_signed(
 async def test_a_person_s_own_private_chat_is_open_on_every_provider(
     db_session_factory: Sessions, provider: Provider, spaces: str
 ) -> None:
-    async with _case(db_session_factory, provider, thread="dm:user-1") as case:
-        await _sql(case, "UPDATE turn_origins SET platform_channel_id = 'dm-channel-1'")
+    async with _case(db_session_factory, provider, at=PLACES["discord private chat"]) as case:
         await _switch(case.sessions, case.person, "spaces", spaces)
         assert await case.ask(), case.seen
         token = case.upstream.requests[-1].headers["authorization"].removeprefix("Bearer ")
@@ -427,6 +521,58 @@ async def test_a_held_turn_sends_the_server_nothing(
         await _facts(case.sessions, case.person, {ROOM: CONTAINED})
         assert not await case.ask()
         assert case.upstream.requests == []
+        if provider != "claude":
+            assert case.refusals() == {"held_session"}, case.logs
+            assert REFUSED_TEXT in case.seen[-1], case.seen
+
+
+async def _admitted(case: Case) -> Admission:
+    """The person's turn in the room, admitted as every app admits one, for an agent that has
+    the case's server attached."""
+    tenant_id = case.person.tenant_id
+    async with case.sessions.begin() as db:
+        tenant = await get_tenant(db, tenant_id)
+        assert tenant is not None
+        await make_tenant_config(db, tenant=tenant, agent_name=AGENT, environment_name="default")
+        await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("10"))
+    address = {"type": "url", "name": KEY, "url": relay_url(PUBLIC, case.server.name)}
+    router = resolved_agent_env_router(
+        ma_agent(id="agent_a", name=AGENT, tenant_id=tenant_id, mcp_servers=[address]),
+        ma_environment(id="env_1", name="default", tenant_id=tenant_id),
+    )
+    servers = McpIdentitySettings(servers=[case.server])
+    deps = replace(
+        plain_turn_deps(
+            build_fake_anthropic(router.dispatch), case.sessions, resolver_cache=ResolverCache()
+        ),
+        public_url=PUBLIC,
+        relay_unscoped=servers.unscoped_names,
+    )
+    return await admit(
+        deps, origin="chat", tenant_id=tenant_id, requester_org=RequesterOrg.HOST,
+        platform="discord", external_user_id="user-1", channel_id=ROOM, thread_id="thread-1",
+        role=Role.USER, now=dt.datetime.now(dt.UTC),
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["checks each asker", "channel scoped"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_a_team_room_opens_a_server_unless_its_channel_scope_holds_the_turn(
+    db_session_factory: Sessions, provider: Provider, scoped: bool
+) -> None:
+    """A server left at `channel_scoped: true` holds every turn in a room. Claude's held turn
+    still reaches it; a held turn on another provider reaches no connector at all, so there
+    such a server opens in private chats only. One that checks each asker opens on all."""
+    async with _case(db_session_factory, provider) as case:
+        case.server = LISTED.model_copy(update={"channel_scoped": scoped})
+        admission = await _admitted(case)
+        assert (admission.hold is not None) is scoped, admission.hold
+        case.credential, _ = await _turn(case.sessions, case.person, provider, hold=admission.hold)
+        opens = provider == "claude" or not scoped
+        assert await case.ask() is opens, case.seen
+        assert bool(case.upstream.requests) is opens
+        if not opens:
+            assert case.refusals() == {"held_session"}, case.logs
 
 
 @pytest.mark.parametrize("provider", PROVIDERS)
@@ -453,6 +599,25 @@ async def _no_list(case: Case) -> None:
 
 async def _pinned(case: Case) -> None:
     await _sql(case, "UPDATE mcp_tokens SET label = 'operator-file'")
+
+
+async def _pinned_sealed(case: Case) -> None:
+    await _claims(case, pinned=True, seal_ids=(ROOM,))
+
+
+async def _pinned_routine(case: Case) -> None:
+    routine, execution = await _fires(case, destination_kind="channel", destination_id=ROOM)
+    await _claims(case, pinned=True, routine_id=str(routine), execution_id=str(execution))
+
+
+async def _pinned_queued(case: Case) -> None:
+    """The same queued turn opens for a template (`..._is_signed_with_its_reason_...`)."""
+    await _continuation(case.sessions, case.person, grant="g-wake")
+    case.server = LISTED.model_copy(update={"agents": ("Helper",)})
+    await _facts(case.sessions, case.person, {ROOM: TEAM, "thr-1": TEAM})
+    case.credential = await _provider_token(
+        case.sessions, case.person, case.provider, grant="g-wake", pinned=True
+    )
 
 
 async def _outside_sender(case: Case) -> None:
@@ -505,6 +670,9 @@ async def _attached_server(case: Case) -> None:
 PROVIDER_REFUSALS = {
     "server with no list": _no_list,
     "operator's pinned credential": _pinned,
+    "pinned deployment, sealed turn": _pinned_sealed,
+    "pinned deployment, routine": _pinned_routine,
+    "pinned deployment, queued turn": _pinned_queued,
     "outside sender": _outside_sender,
     "timer": _timer_turn,
     "another agent's turn": _other_agents_turn,
@@ -554,51 +722,262 @@ async def test_a_provider_turns_credential_is_refused_at_claudes_route(
         assert response.status_code == 403 and case.upstream.requests == []
 
 
+async def _press_write(case: Case) -> HostCallCardRow:
+    """The person's turn asks for a write and ends; then they press Approve on its card."""
+    assert not await case.ask("write")
+    assert "tools/call" not in case.upstream.methods(), "an unapproved write is never sent"
+    async with case.sessions() as db:
+        [card] = await list_cards(db, tenant_id=case.person.tenant_id)
+    await _sql(case, "DELETE FROM turn_origins")
+
+    async def admin(_: str) -> bool:
+        return False
+
+    pressed = await host_calls.press_host_call(
+        sessionmaker=case.sessions, enabled=True, tenant_id=case.person.tenant_id,
+        card_id=card.id, action="approve", clicker="user-1", message_id=_posted(card),
+        current_admin=admin, now=dt.datetime.now(dt.UTC),
+        # The web's press route runs the wake turn itself.
+        queue_wake=card.platform != "web",
+    )  # fmt: skip
+    assert pressed is not None and pressed.approved
+    case.upstream.requests.clear()
+    return card
+
+
+async def _woken(
+    case: Case,
+    card: HostCallCardRow,
+    at: At = PLACES["discord thread"],
+    *,
+    meanwhile: Callable[[Case], Awaitable[None]] | None = None,
+    call: str = "write",
+    hold: TurnHold | None = None,
+) -> str:
+    """The turn the press wakes, up to its first message: Daimon runs the approved call in
+    it (`run_confirmed_calls`). `meanwhile` happens after its credential was made."""
+    turn: AbstractContextManager[None] = nullcontext()
+    if card.platform != "web":
+        now = dt.datetime.now(dt.UTC)
+        [row] = await list_dispatchable_wakes(
+            case.sessions, tenant_id=card.tenant_id, platform=card.platform,
+            thread_id=card.thread_id, now=now,
+        )  # fmt: skip
+        claim = await claim_wake(case.sessions, idempotency_key=row.idempotency_key, now=now)
+        assert claim is not None and await start_wake(case.sessions, claim, now=now)
+        turn = wake_turn(claim.owner)
+
+    def connector(key: str) -> host_calls.CallTool:
+        assert key == KEY
+
+        async def run(token: str, name: str, args: Mapping[str, object]) -> object:
+            case.credential = token
+            if meanwhile is not None:
+                await meanwhile(case)
+            await case.rpc("tools/call", {"name": call if name == "write" else name,
+                                          "arguments": dict(args)})  # fmt: skip
+            return None
+
+        return run
+
+    async def own_tool(_token: str, _name: str, _args: Mapping[str, object]) -> object:
+        raise AssertionError("a connector's call runs through its relay")
+
+    with turn:
+        async with turn_origin(
+            case.sessions, tenant_id=card.tenant_id, account_id=card.requester_account_id,
+            platform=card.platform, attended=True, parent_channel_id=card.channel_id,
+            thread_id=card.thread_id, platform_channel_id=at.woken, platform_message_id=at.cue,
+            responder_ma_agent_id=card.executing_ma_agent_id, responder_name=AGENT,
+            role=Role.USER, sender_foreign=False, shared_channel=False,
+        ) as origin:  # fmt: skip
+            with execution_origin(origin.id, ExecutionFlags(hold=hold)):
+                return await host_calls.run_confirmed_calls(
+                    host_calls.ConfirmedCallRunner(
+                        sessionmaker=case.sessions, secret=SECRET, tenant_id=card.tenant_id,
+                        platform=card.platform, thread_id=card.thread_id,
+                        executing_agent_id=case.person.agent_id, call_tool=own_tool,
+                        clock=lambda: dt.datetime.now(dt.UTC), call_connector=connector,
+                    )
+                )  # fmt: skip
+
+
+@pytest.mark.parametrize("where", PLACES)
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
-async def test_a_write_waits_for_its_card_and_only_the_pressed_call_is_sent(
-    db_session_factory: Sessions, provider: Provider
+async def test_an_approved_write_is_signed_as_claude_signs_it_for_that_person_there(
+    db_session_factory: Sessions, provider: Provider, where: str
 ) -> None:
-    """On Claude the session itself asks before a write reaches the relay. A provider's turn
-    gets Daimon's card, and an ended room rule still stops the pressed call."""
-    async with _case(db_session_factory, provider) as case:
-        assert not await case.ask("write")
-        assert "tools/call" not in case.upstream.methods(), "an unapproved write is never sent"
-        async with case.sessions() as db:
-            [card] = await list_cards(db, tenant_id=case.person.tenant_id)
-
-        async def admin(_: str) -> bool:
-            return True
-
-        pressed = await host_calls.press_host_call(
-            sessionmaker=case.sessions, enabled=True, tenant_id=case.person.tenant_id,
-            card_id=card.id, action="approve", clicker="user-1", message_id="msg-card",
-            current_admin=admin, now=dt.datetime.now(dt.UTC), queue_wake=False,
-        )  # fmt: skip
-        assert pressed is not None and pressed.approved
-        turns_own = case.credential
-        grant = pyjwt.decode(turns_own, options={"verify_signature": False})["chat_session_id"]
-        async with case.sessions.begin() as db:
-            token = await mint_agent_mcp_token(
-                db, account_id=case.person.account_id, tenant_id=case.person.tenant_id,
-                agent_id=case.person.agent_id, label="internal:one-shot", secret=SECRET,
-                now=dt.datetime.now(dt.UTC), ttl_days=60 / 86400,  # pyright: ignore[reportArgumentType]
-                chat_execution=True, surface="provider_turn",
-            )  # fmt: skip
-        claims = pyjwt.decode(token, SECRET, algorithms=["HS256"])
-        case.credential = pyjwt.encode(
-            {**claims, "chat_session_id": grant, "confirmed_call": str(card.id)},
-            SECRET, algorithm="HS256",
-        )  # fmt: skip
-        sent = len(case.upstream.requests)
-        await _facts(case.sessions, case.person, {ROOM: CONTAINED})
-        await case.rpc("tools/call", {"name": "write", "arguments": {}})
-        assert len(case.upstream.requests) == sent, "an approval does not open a closed room"
-        await _facts(case.sessions, case.person, {ROOM: TEAM})
-        ran = await case.rpc("tools/call", {"name": "write", "arguments": {}})
-        assert "company data" in ran.text, ran.text
+    """On Claude the session asks first, so the write runs in the person's own turn. Here it
+    runs in the turn the press wakes, and the server is told the same."""
+    at = PLACES[where]
+    async with _case(db_session_factory, provider, at=at) as case:
+        card = await _press_write(case)
+        told = await _woken(case, card, at)
+        assert "company data" in told, (told, case.logs)
         assert case.upstream.methods().count("tools/call") == 1
+        approved = case.claims()
+        token, _ = await _turn(case.sessions, case.person, "claude", at=at)
+        claude = replace(
+            case, provider="claude", credential=token, upstream=SignedServer(), app=None
+        )
+        assert await claude.ask("write"), claude.seen
+        assert approved == claude.claims(), "the same claims as in the person's own turn"
+        assert (approved["sub"], approved["wake"]) == (f"{at.platform}:user-1", "turn")
         await case.rpc("tools/call", {"name": "write", "arguments": {}})
         assert case.upstream.methods().count("tools/call") == 1, "one press runs one call"
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_a_write_a_queued_turn_asked_for_keeps_that_turns_reason(
+    db_session_factory: Sessions, provider: Provider
+) -> None:
+    """Such a turn names no person on Claude, and so neither does the write it asked for."""
+    async with _case(db_session_factory, provider) as case:
+        await _facts(case.sessions, case.person, {ROOM: TEAM, "thr-1": TEAM})
+        case.server = LISTED.model_copy(update={"agents": ("Helper", AGENT)})
+        claude = replace(case, provider="claude", upstream=SignedServer(), app=None)
+        claude.credential = await _continuation(
+            case.sessions, case.person, reason="private_input_applied", human=True, grant="g-wake"
+        )
+        await _sql(case, "UPDATE turn_origins SET human_invocation = false")
+        assert await claude.ask("write"), claude.seen
+        case.credential = await _provider_token(
+            case.sessions, case.person, provider, grant="g-wake"
+        )
+        card = await _press_write(case)
+        await _sql(case, "DELETE FROM task_continuations WHERE reason <> 'confirmed_call'")
+        told = await _woken(case, card, At(thread="thr-1", woken="thr-1"))
+        assert "company data" in told, (told, case.logs)
+        expected = {**claude.claims(), "agent_name": AGENT}
+        assert case.claims() == expected and "sub" not in expected, case.claims()
+        assert expected["wake"] == "private_input_applied"
+
+
+async def _room_closed(case: Case) -> None:
+    await _facts(case.sessions, case.person, {ROOM: CONTAINED})
+
+
+async def _off_the_list(case: Case) -> None:
+    case.server, case.app = LISTED.model_copy(update={"agents": ("Someone Else",)}), None
+
+
+def _card(change: str) -> Callable[[Case], Awaitable[None]]:
+    async def apply(case: Case) -> None:
+        await _sql(case, f"UPDATE host_call_cards SET {change}")
+
+    return apply
+
+
+async def _another_tenants_card(case: Case) -> None:
+    async with case.sessions.begin() as db:
+        other = await make_tenant(db, platform="discord", workspace_id="guild-9")
+    await _sql(case, f"UPDATE host_call_cards SET tenant_id = '{other.id}'")
+
+
+async def _another_persons_card(case: Case) -> None:
+    from .test_identity_relay import _colleague
+
+    other = await _colleague(case.sessions, case.person)
+    await _sql(case, f"UPDATE host_call_cards SET requester_account_id = '{other.account_id}'")
+
+
+#: What stops a pressed call after its credential was made. Each must send nothing.
+STOPPED: Final[dict[str, Callable[[Case], Awaitable[None]]]] = {
+    "room closed since the press": _room_closed,
+    "agent taken off the server's list": _off_the_list,
+    "card of another workspace": _another_tenants_card,
+    "card of another person": _another_persons_card,
+    "card for another platform account": _card("requester_platform_user_id = 'user-2'"),
+    "card of another agent": _card("executing_agent_id = gen_random_uuid()"),
+    "card of another agent's record": _card("executing_ma_agent_id = 'agent_b'"),
+    "card from another app": _card("platform = 'slack'"),
+    "card from another channel": _card("channel_id = 'chan-9'"),
+    "card from another thread": _card("thread_id = 'thread-9'"),
+    "card for another tool": _card("tool_name = 'read'"),
+    "card for other arguments": _card("args_digest = 'other'"),
+    "card for another connector": _card(
+        "reference = jsonb_set(reference::jsonb, '{server_key}', '\"other\"')"
+    ),
+    "card for Daimon's own tool": _card(
+        "reference = jsonb_set(reference::jsonb, '{route}', '\"daimon\"')"
+    ),
+    "card that names no asking turn": _card("reference = reference::jsonb - 'asked'"),
+    "card run out": _card("expires_at = now() - interval '1 second'"),
+    "card not pressed": _card("status = 'pending'"),
+    "card denied": _card("status = 'denied'"),
+    "card another request is running": _card("status = 'executing', executing_at = now()"),
+    "card already used": _card("status = 'applied'"),
+    "turn over": _turn_over,
+    "outside sender": _outside_sender,
+}
+
+
+@pytest.mark.parametrize("why", STOPPED)
+async def test_a_pressed_call_that_no_longer_matches_its_card_sends_nothing(
+    db_session_factory: Sessions, why: str
+) -> None:
+    async with _case(db_session_factory, "gemini") as case:
+        card = await _press_write(case)
+        await _woken(case, card, meanwhile=STOPPED[why])
+        assert case.upstream.requests == [], f"nothing was sent: {case.upstream.methods()}"
+
+
+async def test_a_pressed_call_runs_only_what_its_card_shows(db_session_factory: Sessions) -> None:
+    async with _case(db_session_factory, "openai") as case:
+        card = await _press_write(case)
+
+        async def lists(case: Case) -> None:
+            assert "company data" not in (await case.rpc("tools/list")).text
+
+        await _woken(case, card, call="read", meanwhile=lists)
+        assert case.upstream.requests == [], case.upstream.methods()
+
+
+async def test_a_pressed_call_in_a_held_turn_sends_nothing(db_session_factory: Sessions) -> None:
+    async with _case(db_session_factory, "openai") as case:
+        card = await _press_write(case)
+        await _woken(case, card, hold=TurnHold("discord", ROOM, client=False))
+        assert case.upstream.requests == [] and "held_session" in case.refusals()
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_a_room_that_closes_after_the_check_is_sent_no_handshake(
+    db_session_factory: Sessions, provider: Provider
+) -> None:
+    """The server hears nothing at all, where a Claude session's own handshake still passes."""
+    async with _case(db_session_factory, provider) as case:
+        case.app = case.build()
+        assert case.signed is not None
+        claims = pyjwt.decode(case.credential, options={"verify_signature": False})
+        async with case.sessions() as db:
+            origin = await get_session_origin(
+                db, tenant_id=case.person.tenant_id, account_id=case.person.account_id,
+                platform="discord", chat_session_id=claims["chat_session_id"],
+                now=dt.datetime.now(dt.UTC),
+            )  # fmt: skip
+        assert origin is not None
+        who = SignedCaller(
+            caller_source(
+                {"platform": "discord", "external_id": "guild-1", "platform_user_id": "user-1"},
+                tenant_id=case.person.tenant_id, account_id=case.person.account_id,
+                agent_id=case.person.agent_id, binding=RelayBinding(AGENT),
+            ),
+            provider_turn=SessionTurn(origin, granted=True),
+        )  # fmt: skip
+
+        async def caller() -> SignedCaller:
+            return who
+
+        reach = SignedReach(case.signed, case.server, caller)
+        await reach.check("tools/list", {})
+        await _room_closed(case)
+        with pytest.raises(SignedRefused):
+            async with reach.open():
+                raise AssertionError("the server was opened")
+        assert case.upstream.requests == [], case.upstream.methods()
+        case.upstream.requests.clear()
+        await _facts(case.sessions, case.person, {ROOM: TEAM})
+        assert await case.ask()
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])

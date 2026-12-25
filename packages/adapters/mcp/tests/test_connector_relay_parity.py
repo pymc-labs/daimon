@@ -72,7 +72,12 @@ from daimon.core.connector_relay import (
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, mint_agent_mcp_token, token_jti
+from daimon.core.mcp_auth import (
+    NO_CONFIRMATION_LABEL,
+    OPENAI_PINNED_MCP_LABEL,
+    mint_agent_mcp_token,
+    token_jti,
+)
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.mcp_oauth.flow import McpOAuthFlowError
@@ -1342,6 +1347,7 @@ def discovery_app() -> Starlette:
     "case",
     [
         "openai-unbound",
+        "openai-pinned-unbound",
         "openai-bound",
         "openai-non-provider",
         "gemini-unbound",
@@ -1365,7 +1371,11 @@ async def test_openai_template_initialize_waits_for_a_turn(
     relay._auth = verifier
     now = dt.datetime.now(dt.UTC)
     label = (
-        NO_CONFIRMATION_LABEL if case.startswith("gemini-") or case == "forged" else openai_label
+        OPENAI_PINNED_MCP_LABEL
+        if case.startswith("openai-pinned")
+        else NO_CONFIRMATION_LABEL
+        if case.startswith("gemini-") or case == "forged"
+        else openai_label
     )
     if case == "rejected":
         bearer = "invalid"
@@ -1390,6 +1400,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
                 ttl_days=0.005,  # pyright: ignore[reportArgumentType]
                 chat_execution=True,
                 surface=None if case == "openai-non-provider" else "provider_turn",
+                template_turn=not case.startswith("openai-pinned"),
             )
             if case == "revoked":
                 await revoke_mcp_token(session, jti=token_jti(bearer), now=now)
@@ -1425,7 +1436,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
 
         with capture_logs() as logs:
             initialized = await send("initialize")
-        if case == "openai-unbound":
+        if case in {"openai-unbound", "openai-pinned-unbound"}:
             assert initialized.status_code == 401
             error = initialized.json()
             assert error["error"] == "invalid_token"
@@ -1451,7 +1462,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
             assert _result(initialized)["serverInfo"]["name"] == key
         assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
 
-        if case in {"openai-unbound", "gemini-unbound", "forged"}:
+        if case in {"openai-unbound", "openai-pinned-unbound", "gemini-unbound", "forged"}:
             assert _result(await send("tools/list")) == {"tools": []}
             called = _result(await send("tools/call", params={"name": "read", "arguments": {}}))
             assert called["isError"] is True

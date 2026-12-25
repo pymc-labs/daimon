@@ -21,6 +21,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import relay_server_name
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import source_agent_record
+from daimon.core.relay_scope import agent_has_identity_relay
 from daimon.core.signed_server_access import list_refusal
 from daimon.core.stores import agent_backends
 from daimon.core.stores.tenants import list_tenants_by_platform
@@ -46,7 +47,8 @@ _WHY = {
 @dataclass(frozen=True)
 class SignedPair:
     """One agent with one signed address attached. `closed` is None when a turn of a person
-    who may use the server opens it on OpenAI or Gemini."""
+    who may use the server opens it on OpenAI or Gemini. `private_only`: in rooms, threads and
+    group chats the agent runs held to the channel, and a held turn there opens no server."""
 
     workspace: str
     agent: str
@@ -55,6 +57,7 @@ class SignedPair:
     server: str
     auth: str
     closed: str | None
+    private_only: bool
 
 
 async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
@@ -82,10 +85,17 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
             chosen = await agent_backends.current_many(session, tenant.id, list(ids.values()))
         for agent, names in attached:
             revision = chosen.get(ids[agent.id])
+            # Admission's own rule: one channel-scoped server holds the agent for all of them.
+            held_in_rooms = agent_has_identity_relay(
+                (server.url for server in agent.mcp_servers),
+                public_url=public_url,
+                unscoped=settings.mcp_identity.unscoped_names,
+            )
             for name in names:
                 if name in doors:
                     continue  # An attached server has its own route and check.
                 server = servers.get(name)
+                closed = await _closed(rt, tenant, agent, server)
                 pairs.append(
                     SignedPair(
                         workspace=f"{tenant.platform}:{tenant.external_id}",
@@ -94,7 +104,8 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
                         answers_on=(revision.backend if revision else None) or "default",
                         server=name,
                         auth="unknown" if server is None else server.auth,
-                        closed=await _closed(rt, tenant, agent, server),
+                        closed=closed,
+                        private_only=closed is None and held_in_rooms,
                     )
                 )
     return sorted(pairs, key=lambda p: (p.closed is not None, p.workspace, p.agent, p.server))
@@ -140,6 +151,12 @@ async def _closed(
     return refused
 
 
+def _says(pair: SignedPair) -> str:
+    if pair.closed is not None:
+        return f"closed: {_WHY[pair.closed]}"
+    return "private chats only" if pair.private_only else "opens"
+
+
 def show_pairs(pairs: Sequence[SignedPair], *, console: Console, as_json: bool) -> None:
     if as_json:
         typer.echo(json.dumps([asdict(pair) for pair in pairs], ensure_ascii=False, indent=2))
@@ -152,11 +169,20 @@ def show_pairs(pairs: Sequence[SignedPair], *, console: Console, as_json: bool) 
             pair.answers_on,
             pair.server,
             pair.auth,
-            "opens" if pair.closed is None else f"closed: {_WHY[pair.closed]}",
+            _says(pair),
         )
     console.print(table)
     opens = sum(pair.closed is None for pair in pairs)
-    console.print(f"{opens} of {len(pairs)} pairs open. Nothing was changed.")
+    private = sum(pair.private_only for pair in pairs)
+    console.print(
+        f"{opens} of {len(pairs)} pairs open, {private} of them in private chats only. "
+        "Nothing was changed."
+    )
+    if private:
+        console.print(
+            "Private chats only: the agent has a server with `channel_scoped` on, or one this "
+            "deployment has not, which holds its replies in rooms to that room."
+        )
     console.print(
         "An agent on Claude is listed too, because a channel or thread can pick another "
         "provider. The room, the person and the server's own rules still decide each call."

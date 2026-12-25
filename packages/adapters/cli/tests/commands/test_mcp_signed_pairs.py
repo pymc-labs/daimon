@@ -39,7 +39,12 @@ PUBLIC = "https://daimon.example.com/mcp"
 
 
 def _server(
-    name: str, *, workspaces: tuple[str, ...], agents: tuple[str, ...], key: bool = False
+    name: str,
+    *,
+    workspaces: tuple[str, ...],
+    agents: tuple[str, ...],
+    key: bool = False,
+    scoped: bool = False,
 ) -> SignedIdentityServer:
     return SignedIdentityServer(
         name=name,
@@ -49,6 +54,7 @@ def _server(
         audience="" if key else name,
         workspaces=frozenset(workspaces),
         agents=agents,
+        channel_scoped=scoped,
     )
 
 
@@ -100,6 +106,7 @@ async def _runtime(
         _agent(tenant.id, "Writer", ["records"]),
         _agent(tenant.id, "default", ["seeded"], **{MA_METADATA_KEY_MANAGED: "true"}),
         _agent(tenant.id, "Plain", []),
+        _agent(tenant.id, "Mixed", ["notes", "scoped"]),
     ]
     seen: list[httpx.Request] = []
 
@@ -120,6 +127,8 @@ async def _runtime(
                 _server("open", workspaces=here, agents=()),
                 _server("elsewhere", workspaces=("slack:T1",), agents=("Researcher",)),
                 _server("seeded", workspaces=here, agents=("daimon",)),
+                _server("notes", workspaces=here, agents=("Mixed",)),
+                _server("scoped", workspaces=here, agents=("Mixed",), scoped=True),
             ]
         ),
     )  # fmt: skip
@@ -148,11 +157,22 @@ async def test_every_pair_is_listed_with_why_it_opens_or_not(
         ("Researcher", "gone"): ("unknown", "unknown_server"),
         ("Writer", "records"): ("signed", "agent_not_allowed"),
         ("default", "seeded"): ("signed", None),
+        ("Mixed", "notes"): ("signed", None),
+        ("Mixed", "scoped"): ("signed", None),
+    }
+    # One channel-scoped server, or one this deployment has not, holds every room turn of its
+    # agent, so none of them opens there.
+    assert {(p.agent, p.server) for p in pairs if p.private_only} == {
+        ("Researcher", "records"),
+        ("Researcher", "ledger"),
+        ("Mixed", "notes"),
+        ("Mixed", "scoped"),
     }
     assert {p.agent: p.answers_on for p in pairs} == {
         "Researcher": "openai",
         "Writer": "default",
         "default": "default",
+        "Mixed": "default",
     }
     assert {p.workspace for p in pairs} == {"discord:guild-1"}
     assert {r.method for r in seen} == {"GET"}, "it only reads"
@@ -173,7 +193,8 @@ async def test_the_list_prints_as_a_table_and_as_json(
     pairs = await signed_pairs(rt)
     out = io.StringIO()
     show_pairs(pairs, console=Console(file=out, width=200, highlight=False), as_json=False)
-    assert "3 of 7 pairs open. Nothing was changed." in out.getvalue()
+    assert "5 of 9 pairs open, 4 of them in private chats only." in out.getvalue()
+    assert out.getvalue().count("private chats only") == 5
     assert "closed: the server names no agents" in out.getvalue()
     show_pairs(pairs, console=Console(file=out), as_json=True)
-    assert len(json.loads(capsys.readouterr().out)) == 7
+    assert len(json.loads(capsys.readouterr().out)) == 9

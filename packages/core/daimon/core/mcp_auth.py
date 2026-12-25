@@ -371,6 +371,15 @@ NO_CONFIRMATION_LABEL = "gemini-agent-turn"
 #: The registry label identifies ordinary OpenAI template credentials.
 OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
 
+#: What only an agent template's own turn is labelled: such a turn may reach a server Daimon
+#: signs for. `mint_agent_mcp_token` gives these to no other credential.
+TEMPLATE_TURN_LABELS: Final = frozenset({NO_CONFIRMATION_LABEL, OPENAI_TEMPLATE_MCP_LABEL})
+
+#: The same for an operator's own pinned deployment, which is no template: it mints one only
+#: where its file can't carry the turn (`template_mcp.needs_turn_credential`).
+GEMINI_PINNED_MCP_LABEL: Final = "gemini-pinned-turn"
+OPENAI_PINNED_MCP_LABEL: Final = "openai-pinned-turn"
+
 
 #: Registry label prefix of a short-lived internal credential the server itself
 #: uses (a tool list read for a viewer); swept with the chat tokens once expired.
@@ -704,6 +713,7 @@ async def mint_agent_mcp_token(
     workflow_execution: WorkflowExecution | None = None,
     action_step: bool = False,
     routine_fire: tuple[uuid.UUID, uuid.UUID] | None = None,
+    template_turn: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -759,6 +769,10 @@ async def mint_agent_mcp_token(
     (`ACTION_STEP_CLAIM`). ``routine_fire`` signs the routine and the execution of the
     fire the turn runs in, as MA's chat credential does, so the server knows a routine's
     run for one. Nothing else may carry any of them.
+
+    ``template_turn`` says an agent template's own turn mints this, under one of
+    `TEMPLATE_TURN_LABELS`, and nothing else may take such a label: a server Daimon signs
+    for opens on it.
     """
     # Registered chat execution retains the ordinary chat surface. External
     # agent keys keep their existing restricted agent-chat surface. The signed
@@ -769,6 +783,8 @@ async def mint_agent_mcp_token(
         PROVIDER_TURN_TOKEN_MAX_TTL_S,
     )
 
+    if template_turn != (label in TEMPLATE_TURN_LABELS):
+        raise ValueError("only an agent template's own turn takes a template's label")
     max_ttl_s = (
         PROVIDER_TURN_TOKEN_MAX_TTL_S if surface == "provider_turn" else PINNED_CHAT_TOKEN_MAX_TTL_S
     )

@@ -35,7 +35,11 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import ConfigError, StoreError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import mint_agent_mcp_token, mint_cli_mcp_token
+from daimon.core.mcp_auth import (
+    TEMPLATE_TURN_LABELS,
+    mint_agent_mcp_token,
+    mint_cli_mcp_token,
+)
 from daimon.core.mcp_credential_sweep import sweep_stale_admin_credentials
 from daimon.core.mcp_identity import (
     SigningKey,
@@ -179,6 +183,8 @@ async def mint_agent_token(
             "DAIMON_MCP__JWT_SECRET is unset. Generate one with "
             "`python -c 'import secrets; print(secrets.token_hex(32))'`."
         )
+    if label in TEMPLATE_TURN_LABELS:
+        raise ConfigError(f"The label {label!r} is Daimon's own. Choose another.")
 
     async with rt.sessionmaker() as session, session.begin():
         override = await resolve_tenant_override(session, TenantSelector(tenant_id=tenant))

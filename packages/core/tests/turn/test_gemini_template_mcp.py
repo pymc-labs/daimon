@@ -1636,6 +1636,7 @@ async def test_the_server_refuses_gated_tools_for_a_provider_turn_credential(
             ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
             chat_execution=True,
             surface=surface,
+            template_turn=credential == "gemini-agent-turn",
         )
     try:
 

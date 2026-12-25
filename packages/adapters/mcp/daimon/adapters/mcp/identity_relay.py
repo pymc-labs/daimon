@@ -846,7 +846,9 @@ class SignedServers:
             # A helper's turn, an outside sender's, a timer's, a routine edited since it
             # began: nobody Daimon can name asks, so nothing is signed for them.
             return self._not_sent(403, "caller_not_proven", server, tenant_id)
-        closed = await self._closed(server, source, who, parsed, request.method)
+        closed = await self._closed(
+            server, source, who, parsed, request.method, on_provider=on_provider
+        )
         if closed is not None:
             return closed
         if request.method in ("GET", "DELETE"):
@@ -860,10 +862,17 @@ class SignedServers:
         who: Attributed,
         parsed: object,
         method: str,
+        *,
+        on_provider: bool,
     ) -> NotSent | None:
-        """The room rule: a room outsiders may read, nobody can resolve, or a Space closes."""
+        """The room rule: a room outsiders may read, nobody can resolve, or a Space closes.
+
+        A Claude session's own handshake passes, so that it keeps its other tools. For a
+        provider's turn Daimon opens the server itself, so there a closed room stops that too.
+        """
         sessionmaker, tenant_id, platform = self.sessionmaker, source.tenant_id, source.platform
-        if platform != "discord" or _is_handshake(parsed) or not _might_have_room(source, who):
+        handshake = _is_handshake(parsed) and not on_provider
+        if platform != "discord" or handshake or not _might_have_room(source, who):
             return None
         tool_list = method == "POST" and _requests_tool_list(parsed)
         async with sessionmaker() as session:
@@ -898,6 +907,8 @@ class SignedServers:
             )
         if room_pending:
             return NotSent("turn_not_bound", _turn_not_bound(server, tenant_id))
+        if close_reason and on_provider:
+            return self._not_sent(403, close_reason, server, tenant_id)
         if close_reason and (reply := _closed_reply(method, parsed, server.name)) is not None:
             log.info(
                 "mcp_identity.room_closed",
