@@ -1,8 +1,8 @@
-"""Drop `agent_helpers`, the old per-agent helper lists nothing reads any more.
+"""Drop `agent_helpers`, the old per-agent helper lists.
 
-Any agent may ask any other the person may use, so the lists were never consulted after
-the ask-any-agent change; the release before it still read them, which is why the drop
-ships separately. Downgrading recreates the table empty.
+Any agent may ask any other the person may use. The release before this one reads the
+table in one place, `awaits_its_switch`, so while it still runs, a turn in a thread
+where someone copied its agent can fail. Downgrading recreates the table empty.
 
 downgrade: destructive
 schema: contract
@@ -12,8 +12,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "0274_drop_agent_helpers"
-down_revision = "0273_drop_helper_handoffs"
+revision = "0295_drop_agent_helpers"
+down_revision = "0294_company_data_calls"
 branch_labels = None
 depends_on = None
 
