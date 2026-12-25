@@ -124,6 +124,8 @@ _LEGACY_ADMISSION_FACTS = frozenset({"daimon_rule_tools"})
 
 log = structlog.get_logger(__name__)
 
+_UNREPRESENTED_MCP = "unrepresented MCP toolset"
+
 
 class ProviderRuntimeConfigurationError(RuntimeError):
     """Static, typed operator errors; never include manifest content or paths."""
@@ -1010,7 +1012,7 @@ async def _capture_source_capabilities(
                         if isinstance(tool, MCPToolset) and tool.mcp_server_name not in connectors
                     ]
                     if len(mcps) != 1 or mcps[0].mcp_server_name != DAIMON_SERVER_NAME:
-                        raise ValueError("unrepresented MCP toolset")
+                        raise ValueError(_UNREPRESENTED_MCP)
                     # Daimon's gating (tool safety, asking before publishing) adds an
                     # ask or off config per gated tool, listed or not. One the
                     # catalogue lacks restricts nothing; an unlisted grant still fails.
@@ -1175,7 +1177,7 @@ async def _capture_source_capabilities(
                 and (tool.name != DAIMON_SERVER_NAME or tool.permission != "auto")
                 for tool in tools
             ):
-                raise ValueError("unrepresented MCP toolset")
+                raise ValueError(_UNREPRESENTED_MCP)
             reference = f"caller-mcp:{source.tenant_id}:{scope.account_id}:{source.agent_id}"
             servers = tuple(s for s in spec.mcp_servers or () if s.name not in connectors)
             if not servers:
@@ -1442,10 +1444,11 @@ async def _capture_source_capabilities(
         busy.__cause__ = error
         if transient_failure(busy):
             raise busy from error
-        log.warning(
+        reason = _own_sentence(error)
+        _skip_log(revision, reason)(
             "source_capture.representation_skipped",
             error=type(error).__name__,
-            reason=_own_sentence(error),
+            reason=reason,
             site=exception_labels(error).get("frame"),
             tenant_id=str(source.tenant_id),
             agent_id=str(source.agent_id),
@@ -1455,6 +1458,14 @@ async def _capture_source_capabilities(
             causes=backend_refusal_causes(error),
         )
         return source
+
+
+def _skip_log(revision: ConfigRevision | None, reason: str | None) -> Callable[..., object]:
+    """How loudly a skipped representation is said. A self-hosted reply carries Daimon's
+    tools through its own path, so an agent with no Daimon toolset to represent is the
+    usual case there, not a loss."""
+    quiet = revision is not None and revision.profile == LOOP.profile_id
+    return log.debug if quiet and reason == _UNREPRESENTED_MCP else log.warning
 
 
 def _own_sentence(error: BaseException) -> str | None:

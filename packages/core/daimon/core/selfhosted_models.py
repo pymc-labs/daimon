@@ -230,8 +230,10 @@ async def read_models(transport: DirectTransport) -> ModelsResponse:
 def catalog_rows(
     listed: ModelsResponse, *, tenant_id: uuid.UUID, environment_id: str, now: datetime
 ) -> dict[str, SelfHostedModelRow]:
-    """The rows to store for a model list, by id; an entry that cannot be offered is logged."""
+    """The rows to store for a model list, by id; the entries that cannot be offered are
+    logged once, as a count by reason."""
     rows: dict[str, SelfHostedModelRow] = {}
+    skipped: dict[str, int] = {}
     for entry in listed.models:
         try:
             if entry.id in rows:
@@ -239,13 +241,17 @@ def catalog_rows(
             rows[entry.id] = catalog_row(
                 entry, tenant_id=tenant_id, environment_id=environment_id, now=now
             )
-        except ValueError as skipped:
-            log.info(
+        except ValueError as skipped_for:
+            reason = str(skipped_for)
+            skipped[reason] = skipped.get(reason, 0) + 1
+            log.debug(
                 "selfhosted.catalog_item_skipped",
                 tenant_id=str(tenant_id),
                 model_id=entry.id[:200],
-                reason=str(skipped),
+                reason=reason,
             )
+    if skipped:
+        log.info("selfhosted.catalog_items_skipped", tenant_id=str(tenant_id), reasons=skipped)
     return rows
 
 
