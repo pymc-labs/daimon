@@ -674,7 +674,7 @@ def test_a_rerun_moves_its_agent_to_the_new_default_unless_somebody_chose_its_mo
     (tenant,) = _seed_tenants(cli_db, 1)
     if keyed:
         request.getfixturevalue("keyed_install").tenant = tenant
-    name, runner = "self-hosted" if keyed else "daimon", CliRunner()
+    name, runner = "self-hosted" if keyed else "default", CliRunner()
     runner.invoke(app, _args("--default-model", FLASH))
     moved = runner.invoke(app, _args("--default-model", ASTRA))
     assert moved.exit_code == 0 and "somebody chose" not in moved.stdout, moved.output
