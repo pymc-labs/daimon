@@ -35,6 +35,7 @@ from daimon.core.teams_file_offers import UploadOffer, sign_offer
 from daimon.core.teams_graph import GraphClient, TeamGroups
 from daimon.core.teams_sharepoint import SharePoint
 from daimon.testing.builders import file_meta
+from daimon.testing.gemini_outputs import gemini_outputs, snapshot
 from microsoft_teams.api import Attachment, FileConsentCard, FileConsentInvokeActivity
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -423,6 +424,31 @@ async def test_a_pending_offer_is_not_sent_twice(
     await harness.settle()
     assert [_card(harness.sender, -1).content_type] == [FILE_INFO_CONTENT_TYPE]
     assert len(harness.sender.activities) == 2, "no second consent card"
+
+
+async def test_unanswered_offers_take_nothing_from_a_later_reply(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ten cards wait. The next replies still offer their own files, one of them made beside
+    the outputs folder, which a waiting file from that folder must not hold back."""
+    harness = _harness(db_session_factory)
+    files = {f"outputs/file-{n:02}.csv": b"x" for n in range(10)}
+    outputs, transport = await gemini_outputs(files)
+
+    async def offered_by_a_reply() -> list[str]:
+        before = len(harness.sender.activities)
+        await harness.delivery.sweep(make_inbound(), outputs)
+        cards = range(before, len(harness.sender.activities))
+        return [str(_card(harness.sender, index).name) for index in cards]
+
+    assert len(await offered_by_a_reply()) == 10
+    files["outputs/summary.csv"] = b"new"
+    transport.snapshots["e1"] = snapshot(files)
+    assert await offered_by_a_reply() == ["outputs_summary.csv"]
+    files["notes.csv"] = b"new"
+    transport.snapshots["e1"] = snapshot(files)
+    assert await offered_by_a_reply() == ["notes.csv"]
+    assert await offered_by_a_reply() == []
 
 
 async def test_channel_outputs_are_logged_not_posted_and_are_deleted(

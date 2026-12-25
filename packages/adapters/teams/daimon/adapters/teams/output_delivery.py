@@ -341,6 +341,7 @@ class TeamsOutputDelivery:
                 on_skip=_log_skip,
                 sleep=self._sleep,
                 order=previews_first,
+                waiting=self._waiting,
                 quiet_s=quiet_s,
                 tenant_id=_tenant(inbound),
                 platform="teams",
@@ -640,6 +641,12 @@ class TeamsOutputDelivery:
         )
         return True
 
+    def _waiting(self) -> set[str]:
+        """The files whose card is unanswered, or whose accepted upload is running."""
+        now = self._clock()
+        self._offers = {k: v for k, v in self._offers.items() if v.expires_at > now}
+        return {offer.file_id for offer in self._offers.values()} | self._claimed
+
     async def _offer(
         self,
         inbound: TeamsInbound,
@@ -655,10 +662,8 @@ class TeamsOutputDelivery:
         The file's preview goes into `previews` when given, else just before the card.
         """
         now = self._clock()
-        self._offers = {k: v for k, v in self._offers.items() if v.expires_at > now}
-        pending = {offer.file_id for offer in self._offers.values()} | self._claimed
-        if file.file_id in pending:
-            raise OutputDeliveryDeferred(file.file_id, still_waiting=True)
+        if file.file_id in self._waiting():
+            raise OutputDeliveryDeferred(file.file_id)
         name = display_filename_for(file.filename, file.mime_type)
         if file.file_id not in self._previewed:
             self._previewed.add(file.file_id)

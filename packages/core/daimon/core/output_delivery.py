@@ -35,7 +35,7 @@ import asyncio
 import hashlib
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -122,12 +122,7 @@ class OutputDeliveryDeferred(DaimonError):
 
     The sweep leaves it listed and moves on; that step deletes it with
     :func:`delete_output_file` once the file is delivered or declined.
-    ``still_waiting`` says that an earlier reply asked, and this one showed nothing.
     """
-
-    def __init__(self, message: str = "", *, still_waiting: bool = False) -> None:
-        super().__init__(message)
-        self.still_waiting = still_waiting
 
 
 def megabytes(size_bytes: int) -> str:
@@ -357,6 +352,7 @@ async def sweep_outputs(
     noticed: NoticedFiles | None = None,
     discard_skipped_up_to: int = 0,
     order: Callable[[Sequence[str]], Sequence[int]] | None = None,
+    waiting: Callable[[], Collection[str]] | None = None,
     quiet_s: float | None = None,
     tenant_id: uuid.UUID | None = None,
     platform: str | None = None,
@@ -368,6 +364,9 @@ async def sweep_outputs(
 
     ``order`` takes the listed filenames and returns the indexes to handle
     them in; without it they go in listing order.
+
+    ``waiting`` returns the ids of files an earlier reply already offered. They are
+    not this reply's files: they use none of its limit and hold nothing back.
 
     Raises :class:`OutputPostingUnavailable` when ``post`` signals that
     delivery is impossible for the whole workspace — nothing further is
@@ -397,6 +396,9 @@ async def sweep_outputs(
         return max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
 
     listed = await _poll_outputs(runtime, sleep=sleep, quiet_s=quiet_s)
+    if waiting is not None:
+        offered = waiting()
+        listed = [meta for meta in listed if meta.id not in offered]
     if order is not None:
         # First: a file this caller never takes must not hold back one it does.
         listed = [listed[index] for index in order([meta.filename for meta in listed])]
@@ -548,10 +550,9 @@ async def sweep_outputs(
                 )
             )
             allowance_used += 1
-        except OutputDeliveryDeferred as deferred:
-            if not deferred.still_waiting:
-                allowance_used += 1
-                await leave_out_the_rest()
+        except OutputDeliveryDeferred:
+            allowance_used += 1
+            await leave_out_the_rest()
             _log.info("output_delivery.deferred", session_id=session_id, file_id=meta.id)
             continue
         except OutputPostingUnavailable as exc:
