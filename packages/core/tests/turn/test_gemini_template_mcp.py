@@ -398,13 +398,18 @@ async def test_a_catalogue_blip_at_a_preview_records_no_loss(
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
-async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(template):
+@pytest.mark.parametrize("minutes_left", [None, 40])
+async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(
+    template, minutes_left
+):
     from daimon.core.github_turn_router import turn_session_id
     from daimon.core.stores import github_router_sessions
     from daimon.testing.crypto import make_fernet
 
     request, _, native, calls, _ = template
     request = replace(request, deps=replace(request.deps, fernet=make_fernet()))
+    if minutes_left is not None:
+        request = replace(request, deadline=request.now() + timedelta(minutes=minutes_left))
     selected, runtime = await _prepared(request)
     assert native["tools"] and native["tools"][-1]["type"] == "mcp_server"
     assert "headers" not in native["tools"][-1], "the stored agent holds no credential"
@@ -423,8 +428,8 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(te
         row = await get_mcp_token(db, jti=token_jti(token))
     assert row is not None and row.revoked_at is None
     assert str(row.account_id) == request.scope.account_id
-    assert row.expires_at <= datetime.now(UTC) + timedelta(seconds=30 + 60 + 5)
-    assert row.expires_at <= datetime.now(UTC) + timedelta(seconds=900)
+    assert request.deadline + timedelta(seconds=59) <= row.expires_at
+    assert row.expires_at <= request.deadline + timedelta(seconds=60)
     # The relay's GitHub router for this credential (`github_turn_router`) ends with it.
     async with request.deps.sessionmaker.begin() as db:
         _, bearer = await github_router_sessions.create(

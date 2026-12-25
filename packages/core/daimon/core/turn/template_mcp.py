@@ -5,8 +5,8 @@ MCP toolset without any operator credential. Each turn mints one registered call
 credential in memory: the requesting person's account with the agent's
 chat-execution authority (an admin acts as themselves, as on a native chat
 turn; roles are re-read live by the server), surface `provider_turn` (the server
-refuses it gated and publishing tools), living at most min(turn deadline + 60 s,
-900 s). It is checked against the consented catalogue before use, and `finalize`
+refuses it gated and publishing tools), living at most the turn's remaining time
+plus 60 seconds. It is checked against the consented catalogue before use, and `finalize`
 revokes it and reads that back.
 
 An operator-pinned credential file cannot carry a turn's own flags, so a held or
@@ -23,6 +23,7 @@ from uuid import UUID
 
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.turn.ceiling import PROVIDER_TURN_TOKEN_MAX_TTL_S
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_origin import current_execution_origin_id
 from mux.errors import ScopeViolation
@@ -184,7 +185,10 @@ class TemplateMCPCredential:
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = admission.toolset.hidden_daimon_tools
         now = request.now()
-        ttl_s = min(int(max((request.deadline - now).total_seconds(), 0.0)) + 60, 900)
+        ttl_s = min(
+            int(max((request.deadline - now).total_seconds(), 0.0)) + 60,
+            PROVIDER_TURN_TOKEN_MAX_TTL_S,
+        )
         secret = request.deps.mcp.jwt_secret.get_secret_value().encode()
         tenant, account = UUID(scope.tenant_id), UUID(scope.account_id)
         async with request.deps.sessionmaker.begin() as db:

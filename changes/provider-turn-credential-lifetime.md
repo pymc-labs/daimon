@@ -1,0 +1,1 @@
+- **OpenAI and Gemini tools stay available through long replies.** The credential for Daimon's tools lasts for the turn's remaining time plus one minute, up to 46 minutes. It is still revoked when the turn ends.
