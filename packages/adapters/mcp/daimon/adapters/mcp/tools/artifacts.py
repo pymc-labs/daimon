@@ -143,6 +143,7 @@ class PersonCall:
 
     agent_id: str
     origin: store.PublishOrigin | None
+    turn_origin: TurnOriginRow | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,7 @@ async def person_call(
     origin = await _person_origin(runtime, auth, origin_context_id)
     return PersonCall(
         agent_id=origin.responder_ma_agent_id,
+        turn_origin=origin,
         origin=None
         if origin.platform_message_id is None
         else store.PublishOrigin(
@@ -232,6 +234,70 @@ async def person_call(
             message_id=origin.platform_message_id,
         ),
     )
+
+
+async def page_publish_requires_approval(
+    db: AsyncSession,
+    auth: AuthIdentity,
+    origin: TurnOriginRow,
+    *,
+    access_mode: str | None,
+    current_access: str | None,
+    people: object,
+) -> bool:
+    """Apply the turn's publishing rule to the page's actual current access."""
+    from daimon.adapters.mcp.tools._authz_facts import mcp_subject
+    from daimon.core.authz import Action, AgentRef, Place, authorize
+    from daimon.core.stores.access_policy import load_access_policy
+    from daimon.core.tool_safety import page_publish_needs_card
+
+    if not page_publish_needs_card(
+        access=access_mode, current_access=current_access, people=people
+    ):
+        return False
+    policy = await load_access_policy(db, tenant_id=auth.tenant_id)
+    decision = authorize(
+        policy,
+        subject=mcp_subject(auth),
+        action=Action.PUBLISH,
+        agent=AgentRef.of(origin.responder_name),
+        origin=Place.from_origin(
+            parent_channel_id=origin.parent_channel_id,
+            thread_id=origin.thread_id,
+            setup_thread=origin.is_setup,
+        ),
+        hold=auth.hold,
+    )
+    if decision.reason not in (None, "needs_approval"):
+        raise ToolError(
+            "The page's publishing permission could not be checked. Nothing was published."
+        )
+    return decision.reason == "needs_approval"
+
+
+async def hosted_page_publish_requires_approval(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, args: dict[str, object]
+) -> bool:
+    """Read the page before a hosted call's card decision; unreadable means public."""
+    slug = args.get("slug")
+    if not isinstance(slug, str):
+        return False
+    async with runtime.session_factory() as db:
+        try:
+            existing = await store.get_by_slug(db, tenant_id=auth.tenant_id, slug=slug)
+        except Exception:
+            return True
+        else:
+            current_access = existing.access if existing is not None else None
+        access_mode = args.get("access")
+        return await page_publish_requires_approval(
+            db,
+            auth,
+            origin,
+            access_mode=access_mode if isinstance(access_mode, str) else None,
+            current_access=current_access,
+            people=args.get("people"),
+        )
 
 
 async def hub_call(runtime: McpRuntime, auth: AuthIdentity, agent_id: str, tool: str) -> PersonCall:
@@ -517,9 +583,49 @@ async def publish_impl(
     now = datetime.now(UTC)
     with refusals():
         async with runtime.session_factory.begin() as db:
-            existing = await store.get_by_slug(
-                db, tenant_id=auth.tenant_id, slug=slug, for_update=True
-            )
+            try:
+                existing = await store.get_by_slug(
+                    db, tenant_id=auth.tenant_id, slug=slug, for_update=True
+                )
+            except Exception as error:
+                raise ToolError(
+                    "The page could not be checked. Try again later. Nothing was published."
+                ) from error
+            else:
+                current_access = existing.access if existing is not None else None
+            if by.turn_origin is not None:
+                from daimon.adapters.mcp.confirmed_call import card_satisfied
+                from daimon.adapters.mcp.tools._session_gate import session_card_gap
+
+                origin = by.turn_origin
+                if await page_publish_requires_approval(
+                    db,
+                    auth,
+                    origin,
+                    access_mode=access_mode,
+                    current_access=current_access,
+                    people=people,
+                ):
+                    if (
+                        current_access == "public"
+                        and access_mode is None
+                        and not card_satisfied(auth)
+                    ):
+                        raise ToolError(
+                            "Ask me to publish it for the team, or ask for public access "
+                            "so I can show your approval card. Nothing was published."
+                        )
+                    try:
+                        gap = await session_card_gap(
+                            runtime, auth, origin, tool_name="artifact_publish"
+                        )
+                    except Exception:
+                        gap = "unavailable"
+                    if gap is not None:
+                        raise ToolError(
+                            "Ask me to publish it for the team, or choose public and wait for "
+                            "my approval card. Nothing was published."
+                        )
             role: access.Role = "none"
             if existing is not None:
                 role = await _caller_role(runtime, db, auth, caller, existing)
@@ -958,6 +1064,9 @@ _DOC: Final = {
         `editors` are people in the app, named by their id there, a chat user id or an
         @mention; on a "people" page, `people` also takes emails, inviting anyone new as a
         guest who signs in with that Google account. Editors republish and change settings.
+        When this conversation asks before sharing beyond the team, a public page or an
+        email invitation waits for the requester's approval card. A page for the team or
+        named members publishes without that card.
         `expires_in_days` takes the page offline after that many days (0 means never). A page
         turning public expires in 30 days unless you set one. A public page cannot write data,
         ask, or both read data and send events.

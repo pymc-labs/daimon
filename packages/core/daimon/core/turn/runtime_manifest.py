@@ -1052,7 +1052,10 @@ async def _capture_source_capabilities(
             from daimon.core.tool_safety import confirmation_gated_tools
 
             settings = request.deps.settings
-            gated, carded = confirmation_gated_tools(), frozenset[str]()
+            gated = confirmation_gated_tools() | (
+                {"artifact_publish"} if source.asks_before_publishing else set[str]()
+            )
+            carded = frozenset[str]()
             # The catalogue lists every tool (`_lists_everything`); a feature Off here leaves
             # its tools out of a template's allowlist, as a Claude session's toolset does. A
             # pinned install keeps its exact allowlist; the server refuses them on call.
@@ -1411,6 +1414,9 @@ async def _capture_source_capabilities(
                     target=target,
                     credential_refs=(reference, *keys),
                     unavailable_mcp_tools=unavailable_mcp_tools,
+                    carded_publish_tools=asks_before_gated_calls(
+                        profile.provider, settings, request
+                    ),
                     unavailable_builtin_tools=unavailable_builtin_tools,
                     environment=kept if template else inputs.environment,
                     unavailable_capabilities=(*template_losses, *connector_losses),
@@ -1682,6 +1688,28 @@ def host_memory_represented(target: AgentSpec | None) -> bool:
     return isinstance(allowed, list) and set(HOST_MEMORY_TOOLS) <= set(cast(list[str], allowed))
 
 
+def held_publish_tools_stopped(
+    source: BackendAgent, target: AgentSpec | None, represented: SourceRepresentation | None
+) -> bool:
+    """The provider has caller-bound Daimon tools and cards publishing calls."""
+    if source.asks_before_publishing is not True or target is None or represented is None:
+        return False
+    if target.model.provider not in (PERSISTENT_WORKSPACE.provider, INLINE_REUSE.provider):
+        return False
+    own = [server for server in target.mcp_servers or () if server.name == DAIMON_SERVER_NAME]
+    if len(own) != 1 or not represented.carded_publish_tools:
+        return False
+    server = own[0]
+    allowed = server.tool_policy.get("allowed_tools")
+    return (
+        bool(server.credential_ref)
+        and server.credential_ref in represented.credential_refs
+        and isinstance(allowed, list)
+        and bool(allowed)
+        and all(isinstance(name, str) for name in allowed)
+    )
+
+
 def classify_source_obligations(
     source: BackendAgent,
     target: AgentSpec | None,
@@ -1773,7 +1801,7 @@ def classify_source_obligations(
     tools_required = bool(
         spec.tools or any(item.value.get("tools") for item in spec.extensions or ())
     )
-    if asks_before_publishing or (
+    if (asks_before_publishing and not held_publish_tools_stopped(source, target, represented)) or (
         tools_required
         and "tools" not in drops
         and (
@@ -2443,6 +2471,13 @@ async def read_preparation_counterpart(
     except UnsupportedCapability as error:
         # The provider is set up; this agent can't be built there (the log names why).
         log_backend_unsupported("preparation_counterpart", error)
+        if request.admission.asks_before_publishing and "tools" in error.missing:
+            revision = request.admission.backend_revision
+            raise AdmissionDenied(
+                reason="backend_unsupported",
+                cause="publishing_hold_unavailable",
+                provider=revision.backend if revision is not None else None,
+            ) from error
         raise AdmissionDenied(reason="backend_unsupported", cause="preparation_failed") from error
     except Exception as error:
         from daimon.core.channel_backend import backend_refusal_causes, transient_failure

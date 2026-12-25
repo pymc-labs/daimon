@@ -23,6 +23,7 @@ from daimon.core.tool_safety import (
     decide_tool_call,
     has_confirmation_gate,
     heal_reserved_server,
+    page_publish_needs_card,
     session_tools_for_policy,
     toolset_permission_policy,
     trusted_servers_for,
@@ -473,8 +474,9 @@ def test_publish_tools_ask_only_in_a_session_that_asks_before_publishing() -> No
         OPEN_TOOL_SAFETY, _tools(), trusted_servers=trusted, asks_before_publishing=True
     )
     assert asking is not None
-    assert [c["name"] for c in asking[1]["configs"]] == sorted(PUBLISH_TOOLS)
+    assert {c["name"] for c in asking[1]["configs"]} == {*PUBLISH_TOOLS, "artifact_publish"}
     assert all(has_confirmation_gate(asking, tool_name=name) for name in PUBLISH_TOOLS)
+    assert has_confirmation_gate(asking, tool_name="artifact_publish")
     assert not has_confirmation_gate(asking, tool_name="add_skill"), "tool safety is still off"
     assert asking[2] == _tools()[2], "and third-party toolsets are untouched"
     gated = session_tools_for_policy(_ON, _tools(), trusted_servers=trusted)
@@ -489,6 +491,38 @@ def test_a_publish_call_asks_in_chat_and_is_denied_unattended_with_safety_off_or
         assert (asked.outcome, asked.reason) == ("ask", "publish_needs_confirmation")
         denied = decide_tool_call(policy, call, attended=False, trusted_servers=trusted)
         assert (denied.outcome, denied.reason) == ("deny", "unattended_publish")
+
+
+@pytest.mark.parametrize(
+    "access,current,people,needs",
+    [
+        (None, None, None, False),
+        ("workspace", "public", None, False),
+        ("people", None, ["member-id"], False),
+        ("public", None, None, True),
+        (None, "public", None, True),
+        (None, "unknown", None, True),
+        ("people", None, ["reader@example.com"], True),
+    ],
+)
+def test_page_publish_card_depends_on_who_can_open_it(access, current, people, needs):
+    assert page_publish_needs_card(access=access, current_access=current, people=people) is needs
+
+
+@pytest.mark.parametrize("access,people,expected", [
+    ("public", None, "ask"),
+    ("people", ["reader@example.com"], "ask"),
+    ("workspace", None, "allow"),
+])
+def test_page_publish_decider_cards_only_open_access(access, people, expected):
+    call = ToolCall(
+        tool_use_id="page", server_name=DAIMON_SERVER_NAME, tool_name="artifact_publish",
+        input={"access": access, "people": people},
+    )
+    result = decide_tool_call(
+        OPEN_TOOL_SAFETY, call, attended=True, trusted_servers=frozenset({DAIMON_SERVER_NAME})
+    )
+    assert result.outcome == expected
 
 
 def test_the_approval_card_timeout_defaults_to_ten_minutes_and_is_bounded() -> None:

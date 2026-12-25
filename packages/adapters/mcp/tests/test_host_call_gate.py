@@ -27,8 +27,16 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._outbound import TurnScope, approve
 from daimon.core import host_calls, routine_approval, tool_safety
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.artifact_pages.access import PageChange
 from daimon.core.authz import Subject
-from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.config import (
+    AnthropicSettings,
+    ArtifactPagesSettings,
+    DatabaseSettings,
+    McpSettings,
+    Settings,
+)
 from daimon.core.confirmation import (
     ServerSkillUpdateCard,
     compute_card_skipped,
@@ -43,6 +51,8 @@ from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.outbound.reach import ReachPlan, ReachTally, turn_tally_key
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import agent_tool_rules
+from daimon.core.stores import artifact_pages as pages
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
@@ -718,6 +728,54 @@ async def test_ask_refuses_when_the_host_call_gate_is_off(rig: Rig) -> None:
     assert await _cards(rig) == [], "no record with the gate off"
     assert rig.posted == [], "no card with the gate off"
     assert rig.ran == [], "the tool does not run with the gate off"
+
+
+async def test_a_hosted_page_stays_with_the_team_or_waits_for_a_public_card(rig: Rig) -> None:
+    rig.extra = ("artifact_publish",)
+    async with rig.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=rig.tenant_id,
+            policy=TenantAccessPolicy(agent_channel_pins={"Researcher": (_CHANNEL,)}),
+        )
+        await pages.publish(
+            session,
+            tenant_id=rig.tenant_id,
+            agent_id=_MA_AGENT,
+            account_id=rig.account_id,
+            is_admin=False,
+            slug="page",
+            title="Page",
+            html="<html><body>Page</body></html>",
+            change=PageChange(access="public"),
+            origin=None,
+            new_link=False,
+            now=dt.datetime.now(dt.UTC),
+            limits=ArtifactPagesSettings(workspaces="*"),
+        )
+    _attach(rig, host_call_gate="on")
+    await _call(rig, rig.identity(), "artifact_publish", {"slug": "page", "access": "workspace"})
+    assert [name for name, _, _ in rig.ran] == ["artifact_publish"]
+    assert await _cards(rig) == []
+    await _call(rig, rig.identity(), "artifact_publish", {"slug": "page", "access": "public"})
+    assert [name for name, _, _ in rig.ran] == ["artifact_publish"]
+    assert (await _card(rig)).tool_name == "artifact_publish"
+    async with rig.sessions.begin() as session:
+        await set_access_policy(session, tenant_id=rig.tenant_id, policy=TenantAccessPolicy())
+    await _call(rig, rig.identity(), "artifact_publish", {"slug": "page", "access": "public"})
+    assert [name for name, _, _ in rig.ran] == ["artifact_publish", "artifact_publish"]
+    assert len(await _cards(rig)) == 1, "an unrestricted agent needs no page card"
+    async with rig.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=rig.tenant_id,
+            policy=TenantAccessPolicy(agent_channel_pins={"Researcher": (_CHANNEL,)}),
+        )
+    _attach(rig, host_call_gate="off")
+    with pytest.raises(ToolError, match=host_calls.REFUSED_TEXT):
+        await _call(rig, rig.identity(), "artifact_publish", {"slug": "page", "access": "public"})
+    assert [name for name, _, _ in rig.ran] == ["artifact_publish", "artifact_publish"]
+    assert len(await _cards(rig)) == 1, "the off switch adds no card"
 
 
 async def test_dispatch_refuses_a_gated_tool_when_no_gate_is_attached(rig: Rig) -> None:

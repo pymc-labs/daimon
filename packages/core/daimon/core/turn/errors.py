@@ -67,6 +67,8 @@ BackendRefusalCause = Literal[
     # Getting the agent ready failed for a reason nobody proved is missing setup:
     # "couldn't get it ready", with the reference, never "not set up".
     "preparation_failed",
+    # Hosted tools could not preserve this turn's publishing approval rule.
+    "publishing_hold_unavailable",
     # A Managed Agents agent on an install with no Anthropic key: make a copy on a
     # keyed provider, or add the key. Never a 401.
     "anthropic_unconfigured",

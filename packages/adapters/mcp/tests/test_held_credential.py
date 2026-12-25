@@ -454,6 +454,7 @@ def test_publish_report_is_not_on_the_held_allowlist() -> None:
     """It publishes an agent's reader: a copy of its prompt and skills and an agent token."""
     assert "publish_report" not in HELD_TOOL_ALLOWLIST
     assert held_tool_refusal("publish_report") is not None
+    assert "artifact_publish" not in HELD_TOOL_ALLOWLIST
     # The upload-URL tools stay: they create no agent and no token.
     assert held_tool_refusal("create_notebook_upload_url") is None
     assert held_tool_refusal("create_attachment_upload_url") is None
@@ -481,6 +482,16 @@ async def test_a_held_call_cannot_publish_a_report_or_a_blog_or_an_editable_note
         app, token=held, method="tools/call", params={"name": "publish_report", "arguments": {}}
     )
     assert "limited to its own channel" in str(report).lower()
+    page = await mcp_session(
+        app,
+        token=held,
+        method="tools/call",
+        params={
+            "name": "artifact_publish",
+            "arguments": {"slug": "page", "origin_context_id": "untrusted", "access": "public"},
+        },
+    )
+    assert "limited to its own channel" in str(page).lower()
     for flag in ("permanent", "editable"):
         result = await mcp_session(
             app,

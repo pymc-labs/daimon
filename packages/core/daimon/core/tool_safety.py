@@ -397,9 +397,26 @@ PUBLISH_TOOLS: Final[frozenset[str]] = frozenset(
     {"publish_report", "create_notebook_upload_url", "create_attachment_upload_url", "publish"}
 )
 
+
+def page_publish_needs_card(
+    *, access: str | None, current_access: str | None, people: object
+) -> bool:
+    """Whether a page publish opens it beyond the team.
+
+    `current_access="unknown"` means the stored page could not be read. An absent
+    page defaults to team access. A public page stays public on a new version,
+    settings edit or new link unless the call explicitly closes its access.
+    """
+    final_access = access or current_access or "workspace"
+    invited = cast(list[object], people) if isinstance(people, list) else []
+    return final_access in {"public", "unknown"} or (
+        any(isinstance(person, str) and "@" in person for person in invited)
+    )
+
+
 #: Daimon's tools a session can hold on `always_ask` by their own name.
 APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
-    {*CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS, "set_routine_sandbox_tools"}
+    {*CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS, "artifact_publish", "set_routine_sandbox_tools"}
 )
 
 # Permission changes cannot be delegated by switching off write confirmation.
@@ -1032,7 +1049,16 @@ def _confirmed_daimon_write(
 
 def is_publish_call(call: ToolCall, trusted_servers: frozenset[str]) -> bool:
     """`call` publishes through daimon's own server (`PUBLISH_TOOLS`)."""
-    return call.server_name in trusted_servers and call.tool_name in PUBLISH_TOOLS
+    access = call.input.get("access")
+    return call.server_name in trusted_servers and (
+        call.tool_name in PUBLISH_TOOLS
+        or call.tool_name == "artifact_publish"
+        and page_publish_needs_card(
+            access=access if isinstance(access, str) else None,
+            current_access=None,
+            people=call.input.get("people"),
+        )
+    )
 
 
 def proxy_refusal(name: str) -> str | None:
@@ -1436,6 +1462,7 @@ def session_tools_for_policy(
         ),
         *sorted(confirmed_tools),
         *(sorted(PUBLISH_TOOLS) if asks_before_publishing else ()),
+        *(("artifact_publish",) if asks_before_publishing else ()),
         *sorted(rule_asked),
     )
     changed = False

@@ -29,6 +29,7 @@ from daimon.core.tool_safety import (
     DELETE_APPROVAL_TOOLS,
     OPERATOR_DENIAL_REASON,
     ToolCall,
+    ToolVerdict,
     confirmation_gated_tools,
     operator_denied_key,
     operator_refusal,
@@ -264,6 +265,22 @@ class HostCallGate:
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)
+        if name == "artifact_publish":
+            from daimon.adapters.mcp.tools.artifacts import hosted_page_publish_requires_approval
+
+            required = await hosted_page_publish_requires_approval(
+                self._runtime, identity, origin, args
+            )
+            if required and verdict.outcome == "allow":
+                verdict = ToolVerdict(
+                    outcome="ask" if origin.attended else "deny",
+                    effect="write",
+                    reason="publish_needs_confirmation"
+                    if origin.attended
+                    else "unattended_publish",
+                )
+            elif not required and verdict.reason == "publish_needs_confirmation":
+                verdict = ToolVerdict(outcome="allow", effect="write", reason="not_attached")
         if verdict.outcome == "allow":
             return await run(context)
         if verdict.outcome != "ask":

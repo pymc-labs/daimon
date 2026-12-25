@@ -1,0 +1,2 @@
+- **Public page approval.** A page opened beyond the team waits for the requester's approval card when the conversation asks before publishing.
+- **Hosted answers under a hold.** OpenAI and Gemini agents can answer with caller-bound tools when publishing remains gated, with a clear recovery step when it cannot.

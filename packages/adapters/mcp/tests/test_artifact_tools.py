@@ -34,6 +34,7 @@ from daimon.adapters.mcp.tools.artifacts import (
     upload_url_impl,
     write_impl,
 )
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.artifact_pages.access import PageChange
 from daimon.core.artifact_pages.documents import BatchWrite, CollectionRule, DocumentWrite
 from daimon.core.artifact_pages.keys import page_event_key
@@ -43,6 +44,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
 from daimon.core.stores import watches, web_identities, web_people, workflow_runs, workflows
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import (
     AccountRow,
     LockReader,
@@ -228,6 +230,54 @@ async def test_publish_from_an_upload_makes_a_version_at_the_page_address(world:
     assert page.owner is not None and page.owner.id == world.person_id
 
 
+async def test_a_room_tied_agent_cannot_open_a_page_without_a_card(world: World) -> None:
+    await put_page(world, access="public")
+    async with world.factory.begin() as db:
+        await set_access_policy(
+            db,
+            tenant_id=world.tenant.id,
+            policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("4241",)}),
+            written_by=world.account.id,
+        )
+    async with turn(world) as origin_id:
+        by = await person_call(world.runtime, world.auth, origin_id)
+        with pytest.raises(ToolError, match="ask for public access"):
+            await publish_impl(
+                world.runtime,
+                world.auth,
+                by=by,
+                slug="votes",
+                title="Changed",
+                new_link=True,
+            )
+        with pytest.raises(ToolError, match="Ask me to publish it for the team"):
+            await publish_impl(
+                world.runtime,
+                world.auth,
+                by=by,
+                slug="votes",
+                access_mode="people",
+                people=["reader@example.com"],
+            )
+        page = await publish_impl(
+            world.runtime,
+            world.auth,
+            by=by,
+            slug="votes",
+            access_mode="workspace",
+            title="For the team",
+        )
+        assert page.title == "For the team"
+        with pytest.raises(ToolError, match="Ask me to publish it for the team"):
+            await publish_impl(
+                world.runtime,
+                world.auth,
+                by=by,
+                slug="votes",
+                access_mode="public",
+            )
+
+
 async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> None:
     """A turn no person's message started is refused publishing; list, query and write
     need no origin and work."""
@@ -235,6 +285,10 @@ async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> No
     async with turn(world, human=False) as origin_id:
         with pytest.raises(ToolError, match="Only a person in this conversation"):
             await person_call(world.runtime, world.auth, origin_id)
+    _, workflow_auth = await _run(world, sealed=False)
+    async with turn(world, human=False) as origin_id:
+        with pytest.raises(ToolError):
+            await person_call(world.runtime, workflow_auth, origin_id)
 
     written = await write_impl(
         world.runtime,
