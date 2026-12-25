@@ -10,8 +10,10 @@ and only from the generation that message read. The J1 legs
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import channel_backend
@@ -191,3 +193,31 @@ async def test_a_replaced_consent_moves_even_to_the_same_model(prefer, monkeypat
     assert held is None
     moved = await follow_thread(monkeypatch, bound, thread, pin=("thread", "old"), retained=3)
     assert moved == ThreadFollow("moved", "openai", "gpt-6-luna")
+
+
+@pytest.mark.parametrize("agent", ["agent_daimon", "agent_other"])
+async def test_only_the_same_agent_goes_on_in_a_self_hosted_session(monkeypatch, agent):
+    """A new model keeps the session and its workspace; another agent never enters them."""
+    from daimon.core.turn import admission
+    from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
+
+    monkeypatch.setattr(channel_backend.mux_state, "config_agent_id", AsyncMock(return_value=AGENT))
+    binding = SimpleNamespace(
+        provider="selfhosted",
+        generation=3,
+        config_revision=1,
+        native_refs={},
+        thread=SimpleNamespace(channel=CHANNEL),
+    )
+    config = BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gateway/b")
+    turn = SimpleNamespace(
+        backend_revision=ConfigRevision.create(CHANNEL, 2, resolve_default(config)),
+        agent=SimpleNamespace(id=agent),
+    )
+    generation = await admission._selfhosted_in_place(
+        SimpleNamespace(sessionmaker=lambda: nullcontext()),
+        SimpleNamespace(get_binding=AsyncMock(return_value=binding)),
+        None,
+        turn,
+    )
+    assert generation == (3 if agent == "agent_daimon" else None)

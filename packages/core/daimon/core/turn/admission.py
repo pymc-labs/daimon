@@ -242,6 +242,7 @@ from mux.errors import ScopeViolation
 from mux.profiles import DAIMON_RECORD_PROVIDERS, INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 from mux.state.lease import Slot
+from mux.state.store import StateStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = [
@@ -510,6 +511,9 @@ class Admission:
     # message ("moved"), or is shared and stays on its own ("stays", with the
     # agent's selection for new conversations).
     backend_follow: ThreadFollow | None = field(default=None, compare=False, repr=False)
+    # The confirmed switch (its request's generation) this turn applies without releasing
+    # the conversation; its preparation consumes it (`thread_release.settle_release`).
+    settles_release: int | None = field(default=None, compare=False, repr=False)
     backend_counterpart: AgentRevision | None = field(default=None, compare=False, repr=False)
     backend_agent_revision: AgentBackendRevision | None = field(
         default=None, compare=False, repr=False
@@ -2431,6 +2435,13 @@ async def _admit_gates(
     )
     result = await with_skills(replace(result, features=await features_at(result)))
     await require_tool_limits_hold(deps, result)
+    if (follow_generation is not None or released) and (
+        in_place := await _selfhosted_in_place(deps, state_store, own_slot, result)
+    ) is not None:
+        # The preparation moves the binding to the new model, and only then consumes a
+        # confirmed switch's request, so a refused preparation leaves it for the next turn.
+        result = replace(result, settles_release=in_place if released else None)
+        follow_generation, released = None, False
     if follow_generation is not None:
         # Admitted: this conversation follows its agent (M03), only if its slot is
         # still the binding this message read (a concurrent move or card wins).
@@ -2466,6 +2477,25 @@ async def _admit_gates(
         stage_ms=stage_ms,
     )
     return result
+
+
+async def _selfhosted_in_place(
+    deps: TurnDeps, store: StateStore, slot: Slot, admission: Admission
+) -> int | None:
+    """The generation of `slot`'s self-hosted binding when this turn goes on in it: the
+    agent that answers there still does, on a self-hosted model. Changing the model there
+    keeps the session and its workspace, so nothing is released. None otherwise."""
+    from daimon.core.stores.selfhosted_answering import answers
+
+    revision = admission.backend_revision
+    if revision is None or revision.backend != LOOP.provider or revision.thread_mode == "shared":
+        return None
+    binding = await store.get_binding(slot)
+    if binding is None or binding.provider != LOOP.provider:
+        return None
+    async with deps.sessionmaker() as session:
+        same_agent = await answers(session, binding, admission.agent.id)
+    return binding.generation if same_agent else None
 
 
 async def _record_requester(
