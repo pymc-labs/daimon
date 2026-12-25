@@ -20,7 +20,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import inbox
 from daimon.core.connections.access import agent_share_refusal, list_shares, set_space_entry
-from daimon.core.connections.declared import looks_declared, within
+from daimon.core.connections.declared import looks_declared, mixes_alphabets, within
 from daimon.core.connections.model import (
     ADMIN_ONLY,
     GONE,
@@ -119,9 +119,18 @@ async def _connection(
     )
 
 
+MIXED_ALPHABETS: Final = (
+    "A name cannot mix alphabets, as it could pass for another server's. "
+    "Use one alphabet, or ask an admin."
+)
+
+
 def _address_refusal(deps: Deps, name: str, key: str, url: str) -> Refused | None:
     """No connection a person adds passes for Daimon's own, or for a server the operator
-    declared. The refusal is the same, so it does not say which."""
+    declared. The refusal is the same, so it does not say which. A name that mixes alphabets
+    could pass for one, and the refusal says so."""
+    if mixes_alphabets(name):
+        return Refused(MIXED_ALPHABETS)
     if (
         get_mcp_server_name_rejection(key)
         or get_reserved_mcp_rejection(server_name=key, url=url, public_url=deps.public_url)

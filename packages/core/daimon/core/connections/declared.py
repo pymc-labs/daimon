@@ -138,6 +138,21 @@ def _plain(name: str) -> str:
     return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKD", name).casefold())
 
 
+_JAPANESE: Final = frozenset({"HIRAGANA", "KATAKANA", "CJK"})
+
+
+def mixes_alphabets(name: str) -> bool:
+    """Whether the letters of a name come from more than one alphabet, as in a Latin name with
+    one Cyrillic letter, which reads like another server's name and is not equal to it. Kana
+    and Han count as one, as Japanese uses both."""
+    kinds = {
+        "CJK" if (kind := unicodedata.name(c, "?").split()[0].split("-")[0]) in _JAPANESE else kind
+        for c in unicodedata.normalize("NFKC", name)
+        if c.isalpha()
+    }
+    return len(kinds) > 1
+
+
 def looks_declared(
     identity: McpIdentitySettings, public_url: str | None, *, name: str, key: str, url: str
 ) -> bool:
@@ -241,6 +256,7 @@ __all__ = [
     "fit",
     "limits",
     "looks_declared",
+    "mixes_alphabets",
     "own_card_server",
     "reads_of",
     "refresh",
