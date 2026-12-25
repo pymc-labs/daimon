@@ -124,7 +124,7 @@ _LEGACY_ADMISSION_FACTS = frozenset({"daimon_rule_tools"})
 
 log = structlog.get_logger(__name__)
 
-_UNREPRESENTED_MCP = "unrepresented MCP toolset"
+_UNREPRESENTED_MCP = "unrepresented connection tools"
 
 
 class ProviderRuntimeConfigurationError(RuntimeError):
