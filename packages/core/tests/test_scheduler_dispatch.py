@@ -670,6 +670,7 @@ async def test_claimed_queue_stays_bounded_across_ticks(
         await dispatcher.close()
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize("stalls_in", ["session_assembly", "drain"])
 async def test_dispatch_timeout_through_headless_records_ceiling(
     db_session: AsyncSession,
