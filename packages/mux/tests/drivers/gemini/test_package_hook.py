@@ -1,6 +1,5 @@
 """The package install hook, run against stub package managers."""
 
-import hashlib
 import json
 import os
 import shlex
@@ -80,21 +79,19 @@ def test_package_sources_when_packages_set_then_hook_runs_before_every_sandbox_t
     assert package_sources({"npm": ()}) == [], "no packages, no hook"
 
 
-def test_the_hook_files_in_a_snapshot_are_not_the_agents_output() -> None:
+def test_the_hook_files_are_mounted_outside_the_workspace_folder() -> None:
+    """A listing asks for that folder alone, so they are never the agent's output."""
     fixture = Path(__file__).with_name("fixtures") / "package-hook-snapshot.json"
     paths: list[str] = json.loads(fixture.read_text())["paths"]
     sources = package_sources(PACKAGES)
     environment: JsonValue = {"type": "remote", "sources": sources}
-    mounted = mounted_files(environment, {})
+    assert mounted_files(environment).inputs == {}
     source_by_path: dict[str, str] = {}
     for source in sources:
         assert isinstance(source, dict)
         source_by_path[str(source["target"])] = str(source["content"])
     assert set(source_by_path) == {"/" + path for path in paths}
-    for path in paths:
-        digest = hashlib.sha256(source_by_path["/" + path].encode()).hexdigest()
-        assert mounted.covers(path, digest), f"{path} is Daimon's own"
-        assert not mounted.covers(path, "0" * 64), "a file the agent changed is its output"
+    assert not any(path.startswith("workspace/") for path in paths)
 
 
 def test_package_sources_when_a_name_starts_with_a_dash_then_refused() -> None:

@@ -138,11 +138,12 @@ class Page[T](Contract):
     has_more: bool = False
     next_cursor: str | None = None
     skipped_entries: tuple[tuple[str, str], ...] = ()
+    stopped_after: int | None = None
+    """On a first page: the listing reached a bound of the driver's after this many files,
+    so later ones are missing from every page."""
     turn_id: str | None = None
     """For a listing of a workspace: the turn it shows. An artifact with another
     `turn_id`, or none, may be from an earlier turn."""
-    truncated: bool = False
-    """The provider stopped before the end and gives no cursor to the rest."""
 
     @model_validator(mode="after")
     def _cursor_matches(self) -> Page[T]:

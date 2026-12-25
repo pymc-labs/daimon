@@ -51,8 +51,8 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
   thread turns a built-in off. Workspace export and import.
   Switching off one of bash, read, edit, write, grep or glob removes all six,
   since the provider has one execution tool. A connector that
-  OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
-  is off there, as is a web search that must ask first. They lack
+  OpenAI's size limit cannot hold (said once), or whose tool names clash with
+  Gemini's, is off there, as is web search that asks first. They lack
   repository checkouts.
 - **Without an Anthropic key:** memory, except on self-hosted.
 

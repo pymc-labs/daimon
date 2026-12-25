@@ -102,6 +102,8 @@ async def _open(
         host_builtins=routine,
         hold=hold,
         **({"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()} if step else {}),
+        # A routine's fire signs itself on every provider.
+        **({"routine_id": uuid.uuid4(), "execution_id": uuid.uuid4()} if routine else {}),
     )
     runtime = cast(
         "McpRuntime",
@@ -306,7 +308,7 @@ async def test_hosted_routine_memory_keeps_its_place_and_existing_restrictions(
     )
     monkeypatch.setattr(tools, "get_routine", AsyncMock(return_value=row))
 
-    # The provider fire runs with built-ins enabled but has no routine claim.
+    # The provider fire runs with built-ins enabled, and its credential names the fire.
     # A non-DM provider fire already stamps the whole turn read-only.
     async def open_memory(*, personal: bool) -> HostMemoryPlace:
         return await _open(
@@ -526,6 +528,8 @@ async def test_workspace_memory_off_refuses_every_hosted_memory_tool(
         **(
             {"workflow_run_id": uuid.uuid4(), "execution_id": uuid.uuid4()}
             if case == "workflow"
+            else {"routine_id": uuid.uuid4(), "execution_id": uuid.uuid4()}
+            if case == "routine"
             else {}
         ),
     )

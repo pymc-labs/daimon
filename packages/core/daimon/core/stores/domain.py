@@ -1523,6 +1523,8 @@ class SourceRepresentation(_Facts):
     # `environment` (None: the provider's default). `finer_drops.sandbox_losses`
     # names what the source's environment had beyond it.
     provider_execution: bool = False
+    # Connections left out because the provider holds only so many connection names.
+    over_limit_connectors: tuple[str, ...] = ()
 
 
 class BackendAgent(_Facts):

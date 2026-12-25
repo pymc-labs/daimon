@@ -15,6 +15,7 @@ from daimon.adapters.mcp import identity_relay
 from daimon.adapters.mcp.identity_relay import (
     RELAY_METHODS,
     RELAY_ROUTE,
+    SignedServers,
     build_identity_relay_route,
     known_servers,
 )
@@ -232,12 +233,14 @@ async def test_standalone_handler_refuses_a_typed_door_before_verification(
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
-            servers=known_servers(identity),
+            SignedServers(
+                servers=known_servers(identity),
+                sessionmaker=sessionmaker,
+                tokens=None,
+                clients={},
+                clock=lambda: (_ for _ in ()).throw(AssertionError("clock reached")),
+            ),
             auth=verifier,
-            sessionmaker=sessionmaker,
-            tokens=None,
-            clients={},
-            clock=lambda: (_ for _ in ()).throw(AssertionError("clock reached")),
         ),
         methods=RELAY_METHODS,
     )
@@ -485,13 +488,15 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
                 Route(
                     RELAY_ROUTE,
                     build_identity_relay_route(
-                        servers=known_servers(settings.mcp_identity),
+                        SignedServers(
+                            servers=known_servers(settings.mcp_identity),
+                            sessionmaker=sessionmaker,
+                            tokens=None,
+                            clients={"billing": upstream},
+                            clock=lambda: now,
+                            bearers=settings.mcp_identity.bearers,
+                        ),
                         auth=auth,
-                        sessionmaker=sessionmaker,
-                        tokens=None,
-                        clients={"billing": upstream},
-                        clock=lambda: now,
-                        bearers=settings.mcp_identity.bearers,
                     ),
                     methods=RELAY_METHODS,
                 )

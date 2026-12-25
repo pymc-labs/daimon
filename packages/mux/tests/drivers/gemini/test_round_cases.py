@@ -18,7 +18,7 @@ from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.receipts import SendReceipt
 from mux.drivers.gemini import GeminiManagedAgents
 from mux.drivers.gemini.core import GeminiEvents
-from mux.drivers.gemini.transport import NO_TOOLS_TOOL, Object, SDKTransport
+from mux.drivers.gemini.transport import NO_TOOLS_TOOL, EnvironmentListing, Object, SDKTransport
 from mux.testing.conformance.budget import BudgetConfig, BudgetGuard, BudgetRefused
 from mux.testing.conformance.runner import ConformanceFailure
 from mux.testing.drivers.gemini.round_cases import INTERACTION_CEILING_USD, run_c04, run_c06
@@ -137,8 +137,11 @@ class NativeWire:
     async def cancel(self, interaction_id: str) -> Object:
         return await cast(SDKTransport, self.sdk).cancel(interaction_id)
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        raise AssertionError("C06 cannot download a workspace")
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        raise AssertionError("C06 cannot read workspace files")
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        raise AssertionError("C06 cannot read workspace files")
 
     async def open_stream(
         self, interaction_id: str, *, after: str | None = None

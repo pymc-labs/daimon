@@ -8,6 +8,7 @@ whatever provider ran the session. The Anthropic runtime keeps the Files API
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -232,12 +233,17 @@ class ArtifactOutputRuntime:
         self.listing_limit = None
         cursor: str | None = None
         checked = 0
+        started = time.monotonic()
+        # Before the provider is asked: if listing ends the process, the log says where.
+        _log.info("output_delivery.listing", session_id=self.session_id)
         for index in range(self._max_pages):
             page = await self._artifacts.list(
                 self._scope, self._session, page=PageRequest(cursor=cursor, limit=self._page_limit)
             )
             if page.skipped_entries:
                 self.skipped_output_entries += tuple(page.skipped_entries)
+            if page.stopped_after is not None:
+                self.listing_limit = page.stopped_after
             checked += len(page.data)
             for artifact in page.data:
                 if artifact.size_bytes is None:
@@ -255,14 +261,19 @@ class ArtifactOutputRuntime:
                         carried_over=self.lists_workspace and artifact.turn_id != page.turn_id,
                     )
                 )
-            if page.truncated:
-                self.listing_limit = checked
             if not page.has_more or page.next_cursor is None:
                 break
             if index + 1 == self._max_pages:
                 self.listing_limit = checked  # a driver may cap a page below what was asked
                 break
             cursor = page.next_cursor
+        _log.info(
+            "output_delivery.listed",
+            session_id=self.session_id,
+            files=len(found),
+            stopped_at=self.listing_limit,
+            seconds=round(time.monotonic() - started, 1),
+        )
         # A backlog must not use up a delivery's limit before the newest files.
         return tuple(sorted(found, key=lambda output: output.carried_over))
 

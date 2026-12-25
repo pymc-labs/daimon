@@ -132,7 +132,7 @@ class SelfHostedArtifacts:
             raise malformed() from None
         return Page[Artifact](
             data=tuple(self._artifact(session, f) for f in listing.outputs),
-            truncated=listing.truncated,
+            stopped_after=len(listing.outputs) if listing.truncated else None,
         )
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Artifact:

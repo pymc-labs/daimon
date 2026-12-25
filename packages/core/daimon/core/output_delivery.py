@@ -180,6 +180,8 @@ def listing_limit_notice(checked: int, *, lists_workspace: bool) -> str:
         else "If one is still missing after these, ask me to list `outputs/`, "
         "and I'll check for more."
     )
+    if not checked:
+        return f"I could not check every file. {ask}"
     return f"I could check only the first {checked:,} files. {ask}"
 
 

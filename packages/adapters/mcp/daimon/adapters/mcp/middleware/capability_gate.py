@@ -29,6 +29,7 @@ from typing import Any, Final
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.search_transform import ProxiedApprovalRefused
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.adapters.mcp.tools.skill_loading import session_skills
@@ -61,7 +62,11 @@ from daimon.core.stores.session_settle_state import (
     has_read_company_data,
 )
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolCall
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    RENAMED_DAIMON_TOOLS,
+    ToolCall,
+)
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
@@ -465,20 +470,31 @@ class CapabilityGateMiddleware(Middleware):
         arguments = context.message.arguments or {}
         if refused := await _after_company_data(self._runtime, auth, tool, arguments):
             raise ToolError(refused)
-        origin_context_id = arguments.get("origin_context_id")
-        parts = candidate_old_names(tool, arguments)
-        # A new own tool is refused here only when every older tool its call can stand
-        # for is Off; the tool checks the one it resolves to (`capability_refusal`).
+        if refusal := await self._off_here(auth, tool, arguments):
+            record_denial(refusal[1])
+            raise ToolError(refusal[0])
+        try:
+            return await call_next(context)
+        except ProxiedApprovalRefused as refused:
+            # It sends the caller to the tool's listed name, and a tool that is Off here is
+            # not listed. The call stays refused; a caller limited to its room keeps that text.
+            limited = auth.hold is not None or auth.foreign_home_id is not None
+            if limited or not (off := await self._off_here(auth, refused.tool, refused.arguments)):
+                raise
+            record_denial(off[1])
+            raise ToolError(off[0]) from None
+
+    async def _off_here(
+        self, auth: AuthIdentity, tool: str, arguments: Mapping[str, Any]
+    ) -> tuple[str, str] | None:
+        """The words and reason that refuse this call here. A new own tool is refused only
+        when every older tool its call can stand for is Off; the tool checks the one it
+        resolves to (`capability_refusal`)."""
         refusals = [
-            await _refusal_for(self._runtime, auth, part, origin_context_id)
-            for part in sorted(parts or {tool})
+            await _refusal_for(self._runtime, auth, part, arguments.get("origin_context_id"))
+            for part in sorted(candidate_old_names(tool, arguments) or {tool})
         ]
-        refused = [refusal for refusal in refusals if refusal is not None]
-        if refused and len(refused) == len(refusals):
-            text, reason = refused[0]
-            record_denial(reason)
-            raise ToolError(text)
-        return await call_next(context)
+        return refusals[0] if all(refusal is not None for refusal in refusals) else None
 
     async def on_list_tools(
         self,
