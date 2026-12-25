@@ -9,6 +9,27 @@ yet, and the workspace's days for it are not over, an agent keeps its servers (`
 
 `move_sweep` runs it for every agent when Daimon starts. `before_turn` runs it for an agent that
 still holds one when a turn begins, without asking the server anything. `undo` puts all of it back.
+
+**Goes with the next release.** An install passes through this one, so by then no definition holds
+an outside server and no agent waits (`tenants.servers_open_until` is empty everywhere):
+
+- the move: this module, `move_sweep`, `move_runs`, `could_ask`, `definitions` and `move_notices`
+  with `chat_cards.follow_connection_requests`' last line, the calls of `before_turn` (chat turns,
+  runs with no chat, `agent_chat`, `daimon sessions`), the scheduler's `server_move`, the command
+  `daimon connections move` with its docs, and `testing.room_readers`;
+- the question who may use a moved server: `chat_cards._used_by` and all that reads `moved` in a
+  request's payload, once no such request is open;
+- the tools as they were: `review._approve_as_found` and `connections.approve_until`, with
+  `moved.said`, `Safety`, `level`, `same_terms` and `rules_for`;
+- the turns that were running that day: `moved.still_served` and `Connector.moved_to`;
+- `tenants.servers_open_until`, and of `connection_moves` all but the names below.
+
+**Stays:** the name an agent had for a server, which its instructions, rules and steps still say.
+`agent_use` and `agent_servers` read it for a turn (`moved.handles`, `signed_in`), `agent_safety`
+for a rule, `moved.taken_keys` for the key of another connection, and `turn.run` to ask before a
+message only about what the agent had. To drop these reads, keep the name on its own as what one
+agent calls one connection, and write each rule under the connection's key. Neither can be had
+from the tables there are, so `connection_moves` holds it until then.
 """
 
 from __future__ import annotations
@@ -782,6 +803,8 @@ def _in_place(row: MoveRow) -> bool:
 async def _undo_agent(deps: CallDeps, tenant_id: uuid.UUID, agent_id: str) -> Undone | None:
     sessions, now = deps.upstream.sessions, deps.upstream.clock()
     ours = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+    # The provider is asked under the lock here, as the move does not. Marked first, an agent would
+    # lose the server to a crash; changed first, a turn would move it out again before the mark.
     async with agent_mcp_write_lock(sessions, tenant_id=tenant_id, agent_id=ours) as session:
         found = await moves.list_moves(session, tenant_id=tenant_id, agent_id=agent_id)
         rows = [row for row in found if _in_place(row)]

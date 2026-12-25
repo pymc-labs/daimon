@@ -390,6 +390,50 @@ async def test_a_key_moves_once_and_goes_back(install: Install, provider: str) -
     assert install.servers() == []
 
 
+async def test_undo_ends_only_what_the_move_shared(install: Install) -> None:
+    ana, ben = install.people
+    agents = (AGENT_ID, "agent_2")
+    for agent_id in agents:
+        install.agent(agent_id)
+    await install.sweep()
+    [conn] = await install.held()
+    ids = {"tenant_id": install.tenant_id, "connection_id": conn.id}
+    async with install.sessions.begin() as session:
+        for person, asked, decided in ((ana, ana, None), (ben, None, ana)):
+            await store.add_share(
+                session,
+                **ids,
+                audience="person",
+                person_id=person.account_id,
+                state="approved",
+                requested_by=asked and asked.account_id,
+                decided_by=decided and decided.account_id,
+            )
+        await store.set_outside(session, **ids, outside=True)
+    theirs = {("approved", ana.account_id), ("approved", ben.account_id)}
+
+    updates = 0
+
+    def second_fails() -> httpx.Response | None:
+        nonlocal updates
+        updates += 1
+        return httpx.Response(400, json={"type": "error"}) if updates > 1 else None
+
+    install.on_update = second_fails
+    assert sorted(each.failed for each in await move.undo(install.deps, install.tenant_id)) == [
+        False,
+        True,
+    ]
+    assert await install.shared(conn) == {("approved", None), *theirs}, "one agent still needs it"
+    install.on_update = lambda: None
+    for agent_id in agents:  # somebody added it by hand meanwhile
+        install.agent(agent_id)
+    [undone] = await move.undo(install.deps, install.tenant_id)
+    assert undone.back == ("docs",) and [len(install.servers(each)) for each in agents] == [1, 1]
+    [conn] = await install.held()
+    assert (await install.shared(conn), conn.outside) == (theirs, False)
+
+
 async def test_own_sign_ins_move_beside_a_shared_key(install: Install, provider: str) -> None:
     ana, ben = install.people
     install.agent()
