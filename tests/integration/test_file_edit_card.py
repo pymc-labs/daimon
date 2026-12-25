@@ -90,7 +90,7 @@ class Chat:
         self.conversation = conversation
         self.cards: FileEditCards = bot._file_edit_cards
         self.answers, self.failed = [], []
-        self.refusals = deque()
+        self.refusals, self.refused_for = deque(), 0
         send = http.client.http.request
 
         async def request(route, **options):
@@ -98,11 +98,18 @@ class Chat:
             components = json.dumps(options.get("json") or str(options.get("form")))
             if self.refusals and "Open " in components and route.method == self.refusals[0][0]:
                 error = self.refusals.popleft()[1]
+                async with asyncio.timeout(5):
+                    while self.waiting() < self.refused_for:
+                        await asyncio.sleep(0.005)
                 raise error if isinstance(error, Exception) else _refused(error)
             assert path.startswith(ROUTE)
             return await send(route, **options)
 
         http.client.http.request = request
+
+    def waiting(self):
+        """How many edits wait for an answer on a card."""
+        return sum(question.callers for question in self.cards._questions.values())
 
     def decisions(self, sent=0):
         batches = [batch for _, batch in self.world.transport.state.sent_batches[sent:]]
@@ -580,10 +587,10 @@ async def test_a_card_that_cannot_be_drawn(chat, status):
 
 @pytest.mark.parametrize("status", [403, aiohttp.ClientError("lost")])
 async def test_a_card_that_cannot_be_posted(chat, status):
-    # The second edit shares the first one's card, or asks on its own when that has just failed.
-    chat.refusals.extend([("POST", status)] * 2)
+    chat.refusals.append(("POST", status))
+    chat.refused_for = 2  # Both edits wait on the one card before it is refused.
     assert await chat.turn([EDIT, EDIT]) == ["I couldn't show the question here. Ask again."] * 2
-    assert set(await chat.rows()) == {("ended", "not_shown")} and not chat.edits()
+    assert await chat.rows() == [("ended", "not_shown")] and not chat.edits()
 
 
 async def test_a_file_that_was_not_read_or_is_view_only_gets_no_card(chat):
