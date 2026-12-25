@@ -578,7 +578,9 @@ class PiModelAdapter:
                     if relay.failure is not None:
                         raise relay.failure
                     if last.get("stopReason") == "error":
-                        raise HarnessError("model_failed", "The model answered with an error")
+                        raise relay.grants[capability].failure or HarnessError(
+                            "model_failed", "The model answered with an error"
+                        )
                     if last.get("stopReason") == "aborted":
                         raise HarnessError("pi_protocol", "pi aborted a turn nobody stopped")
                     if thread_id is not None:

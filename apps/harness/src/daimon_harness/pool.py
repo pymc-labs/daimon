@@ -887,6 +887,8 @@ class Pool:
         headers = {"content-type": reply.content_type}
         if reply.generation_id:  # the container's own meter looks a cut request up by it
             headers["x-generation-id"] = reply.generation_id
+        if after := reply.upstream.headers.get("retry-after"):  # the container tries again
+            headers["retry-after"] = after
         return _Relayed(answer(), close, status_code=reply.status, headers=headers)
 
 

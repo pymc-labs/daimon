@@ -4,7 +4,8 @@ A standalone `daimon-harness/0` service. It runs each turn on pi, the OpenAI
 Agents SDK (through `ModelAdapter`, against Azure OpenAI) or an opt-in Codex
 app-server loop, chosen by `HARNESS_LOOP`; the pool manager runs pi. It never
 imports the Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
-model request has one usage observation.
+model request has one usage observation. The pi loop's relay sends a request refused with
+429, 502 or 503 again, twice at most and before the loop sees anything, each a request of its own.
 
 ## Run locally
 

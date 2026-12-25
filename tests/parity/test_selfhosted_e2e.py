@@ -61,7 +61,7 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHosted
 from daimon.core.stores.turn_usage import list_turn_usage
 from daimon.core.turn import selfhosted_records, steering
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.notices import lost_files_copy, render_termination_notice
+from daimon.core.turn.notices import render_termination_notice, selfhosted_copy
 from daimon.core.turn.steering import Attached
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -70,7 +70,7 @@ from mux.contracts.config import BackendConfig
 from mux.contracts.events import Event
 from mux.contracts.ids import ModelRef, SkillRef
 from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
-from mux.testing.fake_model_server import Usage, say
+from mux.testing.fake_model_server import Usage, fail, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from .selfhosted_e2e import (
@@ -321,6 +321,40 @@ async def test_a_harness_restart_mid_reply_fails_it_with_the_usual_notice_and_bi
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
 
 
+@pytest.mark.parametrize(
+    ("status", "title", "next_step"),
+    [
+        (429, "Daimon's AI service is busy.", "Try again in a minute."),
+        (
+            402,
+            "Daimon's account with its AI provider is out of credit.",
+            "Ask whoever runs Daimon to top it up.",
+        ),
+        (
+            401,
+            "Daimon's AI provider didn't accept its key.",
+            "Ask whoever runs Daimon to check the key.",
+        ),
+        (500, "Daimon's AI service failed on this reply.", "@mention Daimon to try again."),
+    ],
+)
+async def test_a_model_provider_that_refuses_is_told_apart(
+    e2e: E2E, status: int, title: str, next_step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relay, "RETRY_WAITS_S", (0.0, 0.0))
+    failed = {"role": "assistant", "content": [], "stopReason": "error"}
+    e2e.pi.script(
+        [PROMPT, ASK, {"emit": {"type": "message_end", "message": failed}}, *replying("")[-1:]]
+    )
+    e2e.gateway.script([fail(status, "the provider's own words")] * 3)
+
+    reply = await e2e.reply("Work")
+
+    [(state, error)] = reply.lifecycle.terminal_failures
+    notice = render_termination_notice(state.termination or termination_reason(error), state=state)
+    assert notice is not None and (notice.title, notice.next_step) == (title, next_step)
+
+
 class CardProvider:
     """A bound context provider that knows one client."""
 
@@ -499,7 +533,7 @@ async def test_an_approval_decided_after_the_files_are_gone_says_so_and_the_next
     lost = await e2e.reply("Write a file", confirm=lose_the_volume_then_approve)
 
     [(_, error)] = lost.lifecycle.terminal_failures
-    assert lost_files_copy(error) is not None, error
+    assert selfhosted_copy(error) is not None, error
     e2e.pi.script(replying("Fresh"))
     fresh = await e2e.reply("Try again")
     assert fresh.outcome.state.error is None

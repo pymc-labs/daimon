@@ -36,7 +36,12 @@ from uuid import uuid4
 
 import httpx
 from aiohttp import web
-from mux.drivers.selfhosted.wire import EventType
+from mux.drivers.selfhosted.wire import (
+    MODEL_KEY_REFUSED,
+    MODEL_NO_CREDIT,
+    MODEL_RATE_LIMITED,
+    EventType,
+)
 from openai import APIStatusError
 from pydantic import JsonValue
 
@@ -375,9 +380,29 @@ def error_body(raw: bytes) -> bytes:
 USAGE_UNKNOWN = "x-harness-usage-unknown"
 
 
+def error_code(error: object) -> str | int | None:
+    """An upstream error's code when it is one word, so it can be logged."""
+    found = fields(error).get("code")
+    if isinstance(found, str):
+        return found if re.fullmatch(r"[\w.-]{1,64}", found) else None
+    return found if type(found) is int else None
+
+
 def failed(event: Mapping[str, object]) -> bool:
     """A stream event that reports an upstream failure in place of the answer."""
     return event.get("type") in {"error", "response.failed"} or isinstance(event.get("error"), dict)
+
+
+REFUSALS = {
+    429: (MODEL_RATE_LIMITED, "The model provider is limiting requests"),
+    402: (MODEL_NO_CREDIT, "The model provider's account has no credit"),
+    401: (MODEL_KEY_REFUSED, "The model provider refused the key"),
+}
+# A refused request is sent again, twice at most, after these waits or the provider's own
+# `Retry-After`; a longer one is not waited for.
+RETRIED = frozenset({429, 502, 503})
+RETRY_WAITS_S = (1.0, 3.0)
+RETRY_AFTER_MAX_S = 10.0
 
 
 class Reply:
@@ -405,6 +430,7 @@ class Reply:
         )
         self.meter = meter(style)
         self.errored = False  # the stream reported a failure
+        self.code: str | int | None = None  # what the provider called its failure
         self.output = 0  # characters of model output seen, for an estimate
         # A gateway that records generations names this one before the body: a request cut
         # before its first byte still has it, and a messages body names the upstream message.
@@ -420,7 +446,9 @@ class Reply:
         """The answer as sent; a body or stream event that reports a failure keeps only its
         error's code, message and type."""
         if self.refused:
-            yield error_body(await self.upstream.aread())
+            scrubbed = error_body(await self.upstream.aread())
+            self.code = error_code(json.loads(scrubbed).get("error"))
+            yield scrubbed
             return
         if "text/event-stream" not in self.content_type:
             body = b"".join([chunk async for chunk in self.upstream.aiter_bytes()])
@@ -457,6 +485,7 @@ class Reply:
         if not failed(event):
             return None
         self.errored = True
+        self.code = error_code(event.get("error") or fields(event.get("response")).get("error"))
         scrubbed = {key: value for key, value in event.items() if key != "metadata"}
         if "error" in scrubbed:
             scrubbed["error"] = upstream_error(scrubbed["error"])
@@ -464,6 +493,34 @@ class Reply:
             inner = fields(scrubbed["response"])
             scrubbed["response"] = {**inner, "error": upstream_error(inner.get("error"))}
         return json.dumps(scrubbed, default=str).encode()
+
+    @property
+    def failure(self) -> HarnessError | None:
+        """Why the provider gave no answer, once read; None when it answered."""
+        if not (self.refused or self.errored):
+            return None
+        # A gateway sends an error it meets mid-answer with the status it stands for.
+        status = self.status if self.refused else self.code
+        if self.code == "insufficient_quota":  # OpenAI's 429 for an account with no credit
+            status = 402
+        return HarnessError(
+            *REFUSALS.get(cast(int, status), ("model_failed", "The model provider failed"))
+        )
+
+    def retry_wait(self, tried: int) -> float | None:
+        """Seconds before a refused request is sent again; None to pass the refusal on. A
+        request the provider may have answered (`unknown`) is never sent twice."""
+        if (
+            self.status not in RETRIED
+            or self.unknown
+            or self.code == "insufficient_quota"
+            or tried >= len(RETRY_WAITS_S)
+        ):
+            return None
+        asked = self.upstream.headers.get("retry-after", "")
+        seconds = re.fullmatch(r"\d+(\.\d+)?", asked)
+        wait = float(asked) if seconds else RETRY_WAITS_S[tried]
+        return wait if wait <= RETRY_AFTER_MAX_S else None
 
     def estimate(self, sent: int) -> Usage:
         """This request's usage estimated from the tokens sent and the output seen."""
@@ -919,6 +976,14 @@ async def forward(
             reply = Reply(upstream, provider.api, kept and partial(kept, request_id))
             await reply.tell()  # a header names it before the body
             yield reply
+            if reply.refused or reply.errored:
+                logger.warning(
+                    "relay.model_refused request_id=%s model=%r status=%s code=%s",
+                    request_id,
+                    model[:128],
+                    reply.status,
+                    reply.code,
+                )
     except httpx.HTTPError as exc:
         unsent = reply is None and isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
         raise HarnessError("model_failed", "Model request failed", sent=not unsent) from None
@@ -953,7 +1018,7 @@ def provider_auth(
     return {pid: auth_headers(provider, environ) for pid, provider in registry.providers.items()}
 
 
-@dataclass(frozen=True)
+@dataclass
 class Grant:
     """What one capability may do: call this model of this provider, metered to `emit`.
 
@@ -968,6 +1033,7 @@ class Grant:
     # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
     videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
     named: Named | None = None  # keeps each request's generation id (`forward`)
+    failure: HarnessError | None = None  # why its last request got no answer
 
 
 class ModelRelay:
@@ -1093,30 +1159,46 @@ class ModelRelay:
             self.handlers.discard(task)
 
     async def relay(self, request: web.Request, grant: Grant, body: bytes) -> web.StreamResponse:
+        """Answer one of the loop's model requests. A refusal worth a second try is sent again
+        before the loop sees anything of it, each try metered as a request of its own."""
         downstream: web.StreamResponse | None = None
+        tried = 0
         try:
-            async with forward(
-                self.client,
-                grant.provider,
-                self.auth.get(grant.provider.id, {}),
-                grant.model,
-                body,
-                grant.emit,
-                query=request.query_string,
-                headers={
-                    name: request.headers[name] for name in LOOP_HEADERS if name in request.headers
-                },
-                web_search=grant.web_search,
-                named=grant.named,
-            ) as reply:
-                downstream = web.StreamResponse(
-                    status=reply.status, headers={"Content-Type": reply.content_type}
-                )
-                await downstream.prepare(request)
-                async for chunk in reply.chunks():
-                    await downstream.write(chunk)
-            if reply.usage() is None and reply.errored:  # the provider failed mid-answer
-                raise HarnessError("model_failed", "Model request failed")
+            while downstream is None:
+                async with forward(
+                    self.client,
+                    grant.provider,
+                    self.auth.get(grant.provider.id, {}),
+                    grant.model,
+                    body,
+                    grant.emit,
+                    query=request.query_string,
+                    headers={
+                        name: request.headers[name]
+                        for name in LOOP_HEADERS
+                        if name in request.headers
+                    },
+                    web_search=grant.web_search,
+                    named=grant.named,
+                ) as reply:
+                    refusal = [chunk async for chunk in reply.chunks()] if reply.refused else []
+                    wait = reply.retry_wait(tried) if reply.refused else None
+                    if wait is None:
+                        downstream = web.StreamResponse(
+                            status=reply.status, headers={"Content-Type": reply.content_type}
+                        )
+                        await downstream.prepare(request)
+                        for chunk in refusal:
+                            await downstream.write(chunk)
+                        if not reply.refused:
+                            async for chunk in reply.chunks():
+                                await downstream.write(chunk)
+                if wait is not None:
+                    tried += 1
+                    await asyncio.sleep(wait)
+            grant.failure = reply.failure
+            if reply.usage() is None and grant.failure is not None:
+                raise grant.failure  # the provider failed mid-answer
             if reply.usage() is None:
                 raise HarnessError("usage_unavailable", "Model request ended without usage")
             # The answer is whole and metered; a loop may hang up before the closing chunk

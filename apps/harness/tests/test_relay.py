@@ -20,6 +20,7 @@ from daimon_harness.relay import (
     USAGE_UNKNOWN,
     ModelRelay,
     Usage,
+    fields,
     forward,
     input_estimate,
     meter,
@@ -1085,3 +1086,69 @@ def test_an_attached_clip_is_estimated_by_its_length_not_as_an_image() -> None:
     assert input_estimate(sent) - input_estimate(body) in range(3000, 3030), (
         "3000 and the parts around it"
     )
+
+
+@pytest.mark.parametrize("status", [429, 502, 503])
+async def test_a_refused_request_is_sent_again_and_each_try_is_metered(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loop sees only the answer. A wait the provider names replaces the relay's own."""
+    monkeypatch.setattr(relay_module, "RETRY_WAITS_S", (0, 60))
+    answers = [
+        httpx.Response(status, json={"error": {"code": status}}),
+        httpx.Response(status, headers={"retry-after": "0"}),
+        httpx.Response(200, json={"usage": {"prompt_tokens": 5, "completion_tokens": 1}}),
+    ]
+    result = await call(httpx.MockTransport(lambda _: answers.pop(0)), "chat_completions")
+    assert result.response is not None and result.response.status_code == 200
+    starts = [d["request_id"] for kind, d in result.events if kind == "model_request_started"]
+    usages = [d for kind, d in result.events if kind == "usage"]
+    assert len(set(starts)) == 3 and [d["request_id"] for d in usages] == starts
+    assert [d["input_tokens"] for d in usages] == [0, 0, 5]
+    assert result.relay.grants[result.capability].failure is None
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body", "tries", "kind"),
+    [
+        pytest.param(429, {}, {"error": {"code": 429}}, 3, "model_rate_limited", id="busy"),
+        pytest.param(429, {"retry-after": "60"}, {}, 1, "model_rate_limited", id="busy-for-long"),
+        pytest.param(
+            429,
+            {},
+            {"error": {"code": "insufficient_quota"}},
+            1,
+            "model_no_credit",
+            id="no-credit-as-429",
+        ),
+        pytest.param(402, {}, {"error": {"code": 402}}, 1, "model_no_credit", id="no-credit"),
+        pytest.param(401, {}, {"error": {"code": 401}}, 1, "model_key_refused", id="bad-key"),
+        pytest.param(503, {}, {}, 3, "model_failed", id="down"),
+        pytest.param(500, {}, {}, 1, "model_failed", id="other"),
+        pytest.param(200, {}, {"error": {"code": 429}}, 1, "model_rate_limited", id="in-answer"),
+    ],
+)
+async def test_why_a_provider_refused_is_kept_and_logged_without_its_words(
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, JsonValue],
+    tries: int,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(relay_module, "RETRY_WAITS_S", (0, 0))
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        error = {"message": f"no money left for {ACCOUNT}", **fields(body.get("error"))}
+        return httpx.Response(status, headers=headers, json={"error": error})
+
+    result = await call(httpx.MockTransport(respond), "chat_completions")
+    failure = result.relay.grants[result.capability].failure
+    assert failure is not None and failure.kind == kind
+    assert len(seen) == tries
+    assert caplog.text.count("relay.model_refused") == tries
+    assert f"status={status}" in caplog.text
+    assert ACCOUNT not in caplog.text and ACCOUNT not in str(failure)
