@@ -36,6 +36,8 @@ from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.session_exit import ordinary_factory
 from daimon.core.stores import agent_mcp_credentials as agent_tokens_store
 from daimon.core.stores import connector_tokens as store
+from daimon.core.stores import credential_requests
+from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthFlowRow
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -211,17 +213,27 @@ async def server_needs_sign_in(
     server_url: str,
     clients: Sequence[McpOAuthClientSettings],
 ) -> bool:
-    """Whether anything here says the server takes a sign-in or a key, for a turn without one.
+    """Whether the server is known to take a sign-in or a key, for a turn that has none.
 
-    Read tenant-wide, as `mcp_personal_servers` reads finished sign-ins: it is a property of
-    the server. `clients` are the operator's own OAuth clients (`DAIMON_MCP_OAUTH__CLIENTS`).
+    A finished sign-in by anyone in the tenant says so, as on Claude (`mcp_personal_servers`);
+    so do the operator's own OAuth `clients` (`DAIMON_MCP_OAUTH__CLIENTS`) and this agent's
+    shared key, stored or removed.
     """
     url = canonical_mcp_url(server_url)
     if any(url in client.mcp_servers for client in clients):
         return True
     async with session_factory() as session:
-        known = await store.list_sign_in_urls(session, tenant_id=tenant_id, agent_id=agent_id)
-    return url in {canonical_mcp_url(entry) for entry in known}
+        if await flows_store.list_completed_grants(
+            session, tenant_id=tenant_id, server_urls=[server_url]
+        ):
+            return True
+        keys = await agent_tokens_store.list_credential_revisions(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+        sent = await credential_requests.list_saved_key_urls(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+    return url in {canonical_mcp_url(key) for key in (*sent, *(url for _, url, _ in keys))}
 
 
 async def refresh_due_grants(

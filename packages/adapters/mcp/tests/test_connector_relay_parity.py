@@ -998,20 +998,25 @@ async def test_the_data_server_still_serves_a_hosted_turn_in_a_marked_team_room(
 
 
 async def _sign_in(
-    rig: Rig, *, agent_id: uuid.UUID | None = None, done: bool = True, url: str = _UP
+    rig: Rig,
+    *,
+    agent_id: uuid.UUID | None = None,
+    account_id: uuid.UUID | None = None,
+    state: Literal["finished", "unfinished", "disconnected"] = "finished",
+    url: str = _UP,
 ) -> None:
-    """A sign-in at the connector: finished, or only set up (`done` false)."""
-    now, state = dt.datetime.now(dt.UTC), str(uuid.uuid4())
+    """A sign-in at the connector, by another member unless `account_id` says who."""
+    now, flow = dt.datetime.now(dt.UTC), str(uuid.uuid4())
     async with rig.sessions.begin() as session:
-        member = await make_account(session, tenant=rig.tenant)
+        member = account_id or (await make_account(session, tenant=rig.tenant)).id
         agent = agent_id or rig.agent_id
-        await _credential_request(session, rig, state, "mcp_oauth", agent, member.id, url)
+        await _credential_request(session, rig, flow, "mcp_oauth", agent, member, url)
         await mcp_oauth_flows.create_flow(
             session,
-            state=state,
-            request_token=state,
+            state=flow,
+            request_token=flow,
             tenant_id=rig.tenant_id,
-            account_id=member.id,
+            account_id=member,
             agent_id=agent,
             server_name=_KEY,
             mcp_server_url=url,
@@ -1021,7 +1026,7 @@ async def _sign_in(
         )
         await mcp_oauth_flows.save_flow_client(
             session,
-            state=state,
+            state=flow,
             client_id="cid",
             client_secret_encrypted=None,
             token_endpoint_auth_method="none",
@@ -1030,8 +1035,12 @@ async def _sign_in(
             resource=None,
             scope=None,
         )
-        if done:
-            await mcp_oauth_flows.mark_flow_completed(session, state=state, now=now)
+        if state != "unfinished":
+            await mcp_oauth_flows.mark_flow_completed(session, state=flow, now=now)
+        if state == "disconnected":
+            await mcp_oauth_flows.forget_account_sign_in(
+                session, tenant_id=rig.tenant_id, account_id=member, agent_id=agent, server_url=url
+            )
 
 
 async def _credential_request(
@@ -1150,9 +1159,8 @@ async def test_a_server_that_asks_for_a_sign_in_without_a_key_says_reconnect(
     [
         "signed-in",
         "signed-in-on-another-agent",
-        "sign-in-set-up",
+        "own-sign-in-refused",
         "client-by-hand",
-        "refused-token",
         "unread-key",
         "removed-key",
     ],
@@ -1163,18 +1171,16 @@ async def test_nothing_goes_out_without_a_key_to_a_server_known_to_need_one(
     """Whatever tells Daimon that the server takes a sign-in keeps today's answer."""
     rig.token[0] = None
     if known == "signed-in":
-        await _sign_in(rig, url="https://TOOLS.example.com/mcp/")
+        await _sign_in(rig, url=f"{_UP}/")
     elif known == "signed-in-on-another-agent":
         await _sign_in(rig, agent_id=uuid.uuid4())
-    elif known == "sign-in-set-up":
-        await _sign_in(rig, done=False)
+    elif known == "own-sign-in-refused":
+        await _sign_in(rig, account_id=rig.account_id)
     elif known == "client-by-hand":
         rig.oauth_clients = [
             {"authorization_server_host": "auth.example.com", "mcp_servers": [_UP],
              "client_id": "cid", "client_secret": "cs"}
         ]  # fmt: skip
-    elif known == "refused-token":
-        await _seed_token(rig, make_fernet(), account_id=rig.account_id, access="at")
     elif known == "unread-key":
         async with rig.sessions.begin() as session:
             await agent_mcp_credentials.upsert_credential(
@@ -1207,16 +1213,20 @@ async def test_another_workspaces_sign_in_says_nothing_about_this_one(
     assert _result(await rig.send("tools/list"))["tools"], "the server is asked without a key"
 
 
-@pytest.mark.parametrize("signed_in", [True, False])
-async def test_claude_leaves_out_the_servers_the_relay_keeps_closed(
-    rig: Rig, signed_in: bool
+@pytest.mark.parametrize("state", ["finished", "unfinished", "disconnected", None])
+async def test_the_relay_asks_without_a_key_where_claude_does(
+    rig: Rig, state: Literal["finished", "unfinished", "disconnected"] | None
 ) -> None:
-    """One member's sign-in marks a server for everybody else, on Claude and on the relay;
-    with none, both ask the server without a key."""
+    """One member's finished sign-in closes a server to everybody else, on Claude and on the
+    relay. One given up or disconnected does not, though its token may still be stored."""
     from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 
-    if signed_in:
-        await _sign_in(rig)
+    async with rig.sessions.begin() as session:
+        member = await make_account(session, tenant=rig.tenant)
+    if state is not None:
+        await _sign_in(rig, account_id=member.id, state=state)
+    if state == "disconnected":
+        await _seed_token(rig, make_fernet(), account_id=member.id, access="left-behind")
     rig.token[0] = None
     hidden = await resolve_hidden_mcp_server_names(
         rig.sessions,
@@ -1225,9 +1235,10 @@ async def test_claude_leaves_out_the_servers_the_relay_keeps_closed(
         account_id=rig.account_id,
         server_urls={_KEY: _UP},
     )
-    assert hidden == (frozenset({_KEY}) if signed_in else frozenset())
+    assert hidden == (frozenset({_KEY}) if state == "finished" else frozenset())
     await rig.send("tools/list")
-    assert bool(rig.upstream.lists) is not signed_in
+    assert rig.upstream.lists == (0 if state == "finished" else 1)
+    assert rig.upstream.tokens <= {""}, "no key goes out, a member's own least of all"
 
 
 async def test_a_list_read_without_a_key_is_kept_per_agent(rig: Rig) -> None:
