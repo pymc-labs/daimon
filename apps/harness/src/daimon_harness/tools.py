@@ -18,7 +18,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from .credentials import RESERVED_SERVER, mcp_headers
 from .errors import HarnessError, ToolErrorResult
-from .outputs import outputs_note
+from .outputs import outputs_note, own_paths
 from .relay import settle
 from .runtime import TurnContext, current_thread
 
@@ -336,7 +336,13 @@ async def harness_tools(
                 raise HarnessError("ambiguous_tool_name", "MCP function aliases collide")
             names.add(alias)
             tools.append(
-                mcp_tool(context, server, remote.name, remote.description, remote.inputSchema)
+                mcp_tool(
+                    context,
+                    server,
+                    remote.name,
+                    own_paths(remote.description or "", context.work),
+                    remote.inputSchema,
+                )
             )
     return [
         tool for tool in tools if include_denied or context.permission(tool.policy_name) != "deny"
@@ -345,7 +351,8 @@ async def harness_tools(
 
 async def system_prompt(context: TurnContext) -> str:
     """The turn's instructions with what this computer adds; `harness_tools` comes first."""
-    parts = [context.request.instructions, outputs_note(context.work), await context.skills()]
+    instructions = own_paths(context.request.instructions, context.work)
+    parts = [instructions, outputs_note(context.work), await context.skills()]
     if context.unavailable:
         parts.append(
             "These connectors could not be used for this reply, so their tools are missing: "

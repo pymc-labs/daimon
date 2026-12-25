@@ -21,7 +21,7 @@ BASE = "/v0/sessions/session-1/outputs"
 async def outputs_dir(client: httpx.AsyncClient, home: Path) -> Path:
     (await client.post("/v0/turns", json=turn())).raise_for_status()
     work = home / "sessions" / hashlib.sha256(b"session-1").hexdigest()[:32] / "work"
-    (work / "outputs").mkdir()
+    (work / "outputs").mkdir(exist_ok=True)
     return work / "outputs"
 
 

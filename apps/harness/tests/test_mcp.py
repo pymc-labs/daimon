@@ -13,6 +13,7 @@ import httpx
 import pytest
 import uvicorn
 from agents.exceptions import UserError
+from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK
 from daimon_harness import tools
 from daimon_harness.runtime import TurnContext, discard_event
 from mcp.server.fastmcp import FastMCP
@@ -107,6 +108,27 @@ async def test_a_result_reaches_the_model_once_with_its_images_and_errors(
         "content": [{"type": "text", "text": "[image image/png 2]"}]
     }
     assert seen["broken"].is_error and "use a date" in seen["broken"].text
+
+
+async def test_the_model_reads_only_folders_this_computer_has(tmp_path, monkeypatch) -> None:
+    """The shared guidance and tool texts name the managed agents' folders, which are not here."""
+    mcp = FastMCP("files", stateless_http=True)
+
+    @mcp.tool(description="Save it under /mnt/session/outputs/ and it is attached.")
+    def share() -> str:
+        return ""
+
+    async with mounted(mcp, tmp_path, monkeypatch) as found:
+        described = found["sample__share"].description
+    request = TurnRequest.model_validate({**turn(), "instructions": CREDENTIAL_GUIDANCE_BLOCK})
+    context = TurnContext(request, tmp_path, discard_event)
+    outputs = str(context.work / "outputs")
+    assert described == f"Save it under {outputs}/ and it is attached."
+    guidance, note = (await tools.system_prompt(context)).split("<!-- /daimon:credential-guidance")
+    for folder in ("/mnt/session/outputs", "/workspace/outputs", "/root/work"):
+        assert folder in CREDENTIAL_GUIDANCE_BLOCK and folder not in guidance
+    assert f"every file you save under {outputs} is attached" in guidance
+    assert outputs in note and "/mnt/session/outputs or /root/work means" in note, "for skills"
 
 
 async def test_a_connector_that_is_down_costs_its_tools_and_daimons_own_the_turn(
