@@ -919,12 +919,16 @@ async def test_a_lane_mates_scope_never_lets_another_step_change_company_data() 
         writes="refuse",
         propose=None,
         doors=("records",),
+        titles={"records": {"move_item": "Move an item"}},
     )(PolicyApproval(decide=_allow)).decide
     got = {
-        tool: (await decide(ToolCall(tool_use_id="t", server_name="records", tool_name=tool))).allow
+        tool: await decide(ToolCall(tool_use_id="t", server_name="records", tool_name=tool))
         for tool in ("get", "move_item")
     }
-    assert got == {"get": True, "move_item": False}, "only a declared read passes its own rules"
+    allowed = {tool: result.allow for tool, result in got.items()}
+    assert allowed == {"get": True, "move_item": False}, "only a declared read passes its own rules"
+    told = got["move_item"].deny_message or ""
+    assert told.startswith('Refused "Move an item": '), "a refusal names the tool by its title"
 
 
 def _crm(tool: str) -> ToolCall:

@@ -71,6 +71,7 @@ from daimon.core.tool_safety import (
     ToolSafetyPolicy,
     unwrap_daimon_call,
 )
+from daimon.core.tool_titles import refusal_tool_name
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.session_skills import read_blip
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState, daimon_tool_arguments
@@ -493,6 +494,7 @@ def step_decider(
     created: Mapping[str, Collection[str]] | None = None,
     waived: Callable[[str], Awaitable[None]] | None = None,
     doors: Collection[str] = (),
+    titles: Mapping[str, Mapping[str, str]] | None = None,
     keep_made: Callable[[TurnState], Awaitable[None]] | None = None,
 ) -> Callable[[PolicyApproval], PolicyApproval]:
     """Wrap the unattended decider with the step's grant, its `tools` list and its `writes`;
@@ -504,8 +506,9 @@ def step_decider(
     steps) plus what this turn's calls returned at `paths`. `waived` records each write an
     untrusted-input waiver lets through unreviewed; set only when one applies in this run.
     A write to one of `doors` (the company data servers) goes out only under a scope, whatever
-    a lane-mate's scope lets their session offer; `keep_made` first saves the ids this turn's
-    calls returned, which the server's own check of the call reads."""
+    a lane-mate's scope lets their session offer; `titles` holds their tools' reviewed titles.
+    `keep_made` first saves the ids this turn's calls returned, which the server's own check
+    of the call reads."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
     decide_only = is_decide_step(node)
     research_only = is_research_step(node)
@@ -609,7 +612,8 @@ def step_decider(
                         or inner.key in scoped
                         or decision.reason != "writes_refused"
                     ):
-                        return _deny(f"Refused {inner.key}: {decision.message}")
+                        name = refusal_tool_name(inner.key, reviewed_titles=titles)
+                        return _deny(f"Refused {name}: {decision.message.replace(inner.key, name)}")
                     checked = await base.decide(call)
                     if checked.verdict is not None and checked.verdict.effect == "write":
                         refused = _deny(f"Refused {inner.key}: {decision.message}")
@@ -719,6 +723,7 @@ async def work_decider(
         created=await created_so_far(sm, work.run.id) if scopes else None,
         waived=record if waiver is not None else None,
         doors=settings.mcp_identity.door_names,
+        titles=settings.mcp_identity.tool_titles,
         keep_made=keep_made,
     )
     return policy, decide
