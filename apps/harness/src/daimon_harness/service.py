@@ -32,6 +32,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
     OPEN_EVENT_TYPES,
     WORKSPACE_TOO_LARGE,
     ActionRequest,
@@ -235,6 +236,11 @@ class Waiting:
     decision: ActionRequest | None = None
     # Clips its steer inputs bring, shown to the model once it continues (`TurnContext.videos`).
     videos: dict[str, Video] = field(default_factory=dict[str, Video])
+
+
+def reason_of(error: ValueError) -> str:
+    """Why the harness refused, in its own words; a library's error can quote the input."""
+    return str(error) if type(error) is ValueError else type(error).__name__
 
 
 def remaining(request: TurnRequest, started: datetime) -> float:
@@ -1177,6 +1183,8 @@ class Supervisor:
                 request.session_id,
                 cast(list[JsonValue], redact(history, credentials)),
             )
+            if context.cut_short:
+                raise HarnessError(MODEL_INCOMPLETE, "The model reached its output limit")
         except (asyncio.CancelledError, TimeoutError) as exc:
             outcome = "interrupted"
             if isinstance(exc, TimeoutError):
@@ -1653,6 +1661,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown_request")
         return known
 
+    def refused(turn: str, reason: str, detail: str | None = None) -> HTTPException:
+        """The 422 for a turn, its reason logged; `reason` holds nothing the caller wrote."""
+        event = {"event": "harness.turn_refused", "turn_id": turn, "reason": reason}
+        audit_logger.warning(json.dumps(event))
+        return HTTPException(status_code=422, detail=detail or reason)
+
     async def turns(
         request: TurnRequest,
         caller: str = Depends(authenticate),
@@ -1673,18 +1687,18 @@ def create_app(
             try:
                 resolved = served.resolve(request.model)
             except UnknownModelError:
-                raise HTTPException(status_code=422, detail="unknown_model") from None
+                raise refused(request.turn_id, "unknown_model") from None
             try:
                 check_extras(resolved.provider, request.web_search)
             except HarnessError as exc:
-                raise HTTPException(status_code=422, detail=exc.kind) from None
+                raise refused(request.turn_id, exc.kind) from None
             if (
                 request.limits.max_cost_usd is not None
                 and resolved.provider.price == "table"
                 and await price_of(request.model) is None
             ):
                 # A limit nothing can measure would never stop the turn.
-                raise HTTPException(status_code=422, detail="unpriced_model")
+                raise refused(request.turn_id, "unpriced_model")
         audit_logger.info(
             json.dumps(
                 {
@@ -1698,7 +1712,7 @@ def create_app(
         try:
             await supervisor.submit(request, x_daimon_mcp_authorization, after_seq)
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail="Invalid turn configuration") from exc
+            raise refused(request.turn_id, reason_of(exc), "Invalid turn configuration") from exc
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if accept and "application/json" in accept and "text/event-stream" not in accept:
@@ -1725,6 +1739,9 @@ def create_app(
     async def invalid_request(_request: Request, exc: Exception) -> JSONResponse:
         # The default answer echoes the input, which can hold a keys file or a token.
         assert isinstance(exc, RequestValidationError)
+        # Logged by the field's own name alone: deeper ones can be a caller's keys.
+        fields = [f"{'.'.join(map(str, e['loc'][:2]))}: {e['type']}" for e in exc.errors()]
+        audit_logger.warning(json.dumps({"event": "harness.request_refused", "fields": fields}))
         return JSONResponse(
             status_code=422,
             content={
@@ -1785,8 +1802,8 @@ def create_app(
                 raise HTTPException(status_code=404, detail="No active turn") from None
             except ConflictError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
-            except ValueError:
-                raise HTTPException(status_code=422, detail="Invalid turn configuration") from None
+            except ValueError as exc:
+                raise refused(turn_id, reason_of(exc), "Invalid turn configuration") from None
             return {"accepted": accepted}
         prior = context.decisions.get(action.action_id)
         if prior is not None:
@@ -1816,7 +1833,7 @@ def create_app(
         after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
     ) -> JSONResponse:
         if required_capabilities(steer) - offered:
-            raise HTTPException(status_code=422, detail="unsupported_capability")
+            raise refused(turn_id, "unsupported_capability")
         await restore_for_turn(turn_id, session_id, after_seq)
         try:
             state = await supervisor.steer(turn_id, steer)
@@ -1824,8 +1841,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="unknown_turn") from None
         except ConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
-        except ValueError:
-            raise HTTPException(status_code=422, detail="Invalid input") from None
+        except ValueError as exc:
+            raise refused(turn_id, reason_of(exc), "Invalid input") from None
         response = SteerResponse.model_validate({"input_id": steer.input_id, "state": state})
         return JSONResponse(response.model_dump(), status_code=202)
 

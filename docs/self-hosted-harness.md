@@ -146,11 +146,12 @@ These variables of the `harness` service tune it; set one in
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HARNESS_POOL_MAX_RUNNING` | 4 | Containers that run at once. An idle one is removed to make room; if all are busy the call is refused with `pool_full`. One still busy 15 minutes past its turns' deadlines counts as idle. |
+| `HARNESS_POOL_MAX_RUNNING` | 4 | Containers that run at once. An idle one is removed to make room; if all are busy, a new reply waits up to 15 seconds for one, then says to try again in a minute. One still busy 15 minutes past its turns' deadlines counts as idle. |
 | `HARNESS_POOL_IDLE_S` | 900 | Seconds without a turn before a container is removed. The conversation resumes on its next message. |
 | `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | 2048, 1, 512 | The limits of each container. |
 | `HARNESS_DISK_MB` | 10240 | The most one conversation's files take on disk. |
 | `HARNESS_POOL_KEEP_DAYS` | 30 | Days a conversation unused for that long is deleted with its volume. |
+| `HARNESS_DAIMON_MCP_URL` | `DAIMON_MCP__PUBLIC_URL` | Optional. The only address a reply's token for Daimon's tools is sent to. When unset, it goes to the address Daimon names in the turn. |
 | `HARNESS_POOL_EGRESS_ALLOW` | empty | Comma-separated `host:port` pairs a container may reach beyond public addresses. |
 | `HARNESS_PROVIDERS_FILE` | unset | A file that adds or overrides providers. Mount it in the override file; name keys by variable, never inline. Set a model's output limit as `max_output_tokens` under `[[provider.model]]` or `[provider.defaults]`; without one, replies stop at 8,192 tokens, or 32,000 for a reasoning model. |
 | `HARNESS_DEFAULT_PROVIDER` | the only provider | The provider a bare model id belongs to. |
@@ -205,9 +206,9 @@ web_search_price = "0.01"
   does one writing, even in the background, under 1 GiB free disk.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
-  sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
-  with an App token that ends with the reply. Only the harness holds it, adding
-  it to git's requests, so agent commands cannot read it. A server with a
+  sees neither. A connector that fails leaves out only its own tools. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
+  with an App token that ends with the reply. Only the harness holds it,
+  so commands cannot read it. A server with a
   `credential_ref` is called directly with the operator's own credential.
 - **Skills.** Custom, channel, GitHub-synced and pinned library skills (copied
   once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's

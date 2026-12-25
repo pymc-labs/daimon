@@ -94,11 +94,15 @@ def checked(response: httpx.Response) -> None:
         422: "invalid_request",
         429: "rate_limited",
     }
+    detail = error_detail(response)
     raise ProviderError(
-        categories.get(response.status_code, "upstream"),
+        # Every container of the pool is mid-reply: the harness is busy, not broken.
+        "rate_limited"
+        if detail == "pool_full"
+        else categories.get(response.status_code, "upstream"),
         retryable=response.status_code in (429, 502, 503, 504),
         native_code=str(response.status_code),
-        native_error_code=error_detail(response),
+        native_error_code=detail,
     )
 
 

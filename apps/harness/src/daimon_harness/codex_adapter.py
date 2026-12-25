@@ -25,9 +25,8 @@ from .codex_relay import ResponsesRelay
 from .credentials import credential_log_redaction, remember_log_secret
 from .errors import HarnessError
 from .model_adapter import AzureModelAdapter
-from .outputs import outputs_note
 from .runtime import TurnContext
-from .tools import HarnessTool, harness_tools
+from .tools import HarnessTool, harness_tools, system_prompt
 
 CODEX_VERSION = "0.162.1"
 
@@ -420,13 +419,7 @@ class CodexModelAdapter(AzureModelAdapter):
                                 "sandbox": "read-only",
                                 "environments": [],
                                 "dynamicTools": dynamic,
-                                "baseInstructions": "\n\n".join(
-                                    (
-                                        context.request.instructions,
-                                        outputs_note(context.work),
-                                        await context.skills(),
-                                    )
-                                ),
+                                "baseInstructions": await system_prompt(context),
                             },
                         )
                         connection.thread_id = str(

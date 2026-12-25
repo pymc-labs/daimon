@@ -34,6 +34,7 @@ from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.ports import Agents
 from mux.contracts.resources import Agent, AgentSpec, MCPConnection
 from mux.drivers.openai.skills import bundle_digest
+from mux.drivers.selfhosted.wire import daimon_relayed
 from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -146,6 +147,7 @@ def test_relayed_connectors_mount_the_relay_with_the_turn_credential() -> None:
     assert by_name["notes"].headers_env == {"Authorization": DAIMON_MCP_AUTH_ENV}
     assert by_name["open"].url == "https://open.example/mcp" and by_name["open"].headers_env == {}
     assert tools.relayed == ("notes",)
+    assert daimon_relayed(by_name["notes"], tools.mcp_servers), "the harness takes it"
 
 
 @pytest.mark.parametrize(

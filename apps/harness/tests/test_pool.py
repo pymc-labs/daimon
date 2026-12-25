@@ -399,6 +399,41 @@ async def test_a_turn_runs_in_its_own_container_behind_a_derived_bearer(setup: S
     assert setup.containers.started == [KEY], "a running conversation is reused"
 
 
+@pytest.mark.parametrize(
+    ("pin", "url", "status"),
+    [
+        (None, "https://mcp.example/mcp", 202),
+        ("https://mcp.example/mcp", "https://mcp.example/mcp", 202),
+        ("https://mcp.example/mcp", "https://other.example/mcp", 422),
+    ],
+)
+async def test_a_turn_with_daimons_mcp_server_runs_on_what_the_pool_passes(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, pin: str | None, url: str, status: int
+) -> None:
+    """A conversation takes Daimon's MCP address from the turn, or only the manager's pin."""
+    name = "HARNESS_DAIMON_MCP_URL"
+    setup.pool.passed = passed_environment({} if pin is None else {name: pin})
+
+    def adapter(env: Mapping[str, str]) -> FakeModelAdapter:
+        monkeypatch.delenv(name, raising=False)  # the container's environment, and nothing else
+        for passed in {name} & set(env):
+            monkeypatch.setenv(passed, env[passed])
+        return FakeModelAdapter()
+
+    setup.containers.adapter = adapter
+    headers = {"Authorization": "DAIMON_MCP_AUTHORIZATION"}
+    body = {
+        **turn("hello"),
+        "mcp_servers": [{"name": "daimon-mcp", "url": url, "headers_env": headers}],
+    }
+    reply = await setup.client.post(
+        "/v0/turns?session_id=session-1",
+        json=body,
+        headers={**JSON, "X-Daimon-MCP-Authorization": "Bearer mcp-grant"},
+    )
+    assert reply.status_code == status, reply.text
+
+
 async def test_healthz_answers_without_starting_and_forwards_when_running(setup: Setup) -> None:
     expected = sorted(capabilities("pi", setup.registry))
     assert {"providers", "effort", "complete"} <= set(expected)
@@ -686,12 +721,15 @@ async def test_a_container_asks_only_for_what_its_conversations_requests_named(
         assert (reply.status_code, reply.json()) == (403, {"detail": "model_not_requested"})
     assert setup.upstream.seen == [], "nothing refused reached a provider"
     setup.upstream.answer = lambda _: httpx.Response(
-        200, json={**CHAT_REPLY, "id": "gen-body"}, headers={"x-generation-id": "gen-head"}
+        200,
+        json={**CHAT_REPLY, "id": "gen-body"},
+        headers={"x-generation-id": "gen-head", "retry-after": "2"},
     )
     reply = await setup.conversations.post(
         f"/p/{key(1)}/local/{chat}", json={"model": "tiny"}, headers=own
     )
     assert reply.status_code == 200 and reply.headers["x-generation-id"] == "gen-head"
+    assert reply.headers["retry-after"] == "2", "the container waits as the provider asked"
     record = {"total_cost": 0.5}
     setup.upstream.answer = lambda _: httpx.Response(200, json={"data": record})
     other = {"Authorization": f"Bearer {setup.token(key(2), 'pool')}"}
@@ -976,7 +1014,7 @@ async def test_a_background_pass_that_fails_is_retried_at_the_next(
 
 
 async def test_the_cap_evicts_the_least_recently_used_idle_container(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
     async with running(root, max_running=2) as setup:
@@ -992,7 +1030,8 @@ async def test_the_cap_evicts_the_least_recently_used_idle_container(
             await until_state(setup, key(n), "busy")
         reply = await setup.client.get(events(4))
         assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
-        assert reply.headers["retry-after"] == "30"
+        assert reply.headers["retry-after"] == "3"
+        assert f"pool.start_refused key={key(4)} error=pool_full" in caplog.text
         assert set(setup.runtime.containers) == {key(2), key(3)}
         for n in (2, 3):
             await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
@@ -1020,7 +1059,7 @@ async def test_eviction_passes_over_a_conversation_locked_while_it_probes(
         try:
             async with asyncio.timeout(5), pool.capacity:
                 with pytest.raises(HTTPException) as refused:
-                    await pool.evict()
+                    await pool.evict(key(3))
         finally:
             later.lock.release()
         assert refused.value.detail == "pool_full"

@@ -14,7 +14,8 @@ import hashlib
 import json
 import math
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar, Protocol, cast
 
@@ -62,7 +63,14 @@ from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
-from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, SANDBOX_LOST
+from mux.drivers.selfhosted.wire import (
+    CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
+    MODEL_KEY_REFUSED,
+    MODEL_NO_CREDIT,
+    MODEL_RATE_LIMITED,
+    SANDBOX_LOST,
+)
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -96,12 +104,26 @@ class HostedPersistence(Protocol):
     ) -> T: ...
 
 
+#: A failed self-hosted root's reasons a person is told of (`notices.selfhosted_copy`).
+_TOLD_REASONS = frozenset(
+    {
+        CLEANUP_EXHAUSTED,
+        SANDBOX_LOST,
+        MODEL_RATE_LIMITED,
+        MODEL_NO_CREDIT,
+        MODEL_KEY_REFUSED,
+        MODEL_INCOMPLETE,
+    }
+)
+
+
 def root_failed(native_reason: str | None) -> ProviderError:
-    """The error for an errored root; a sealed self-hosted conversation, or one whose working
-    files were lost, keeps its reason."""
-    kept = native_reason in (CLEANUP_EXHAUSTED, SANDBOX_LOST)
-    code = native_reason if kept and native_reason else "host_root_failed"
-    return ProviderError("upstream", retryable=False, native_code=code)
+    """The error for an errored root; a reason the person is told of keeps its code."""
+    return ProviderError(
+        "rate_limited" if native_reason == MODEL_RATE_LIMITED else "upstream",
+        retryable=False,
+        native_code=native_reason if native_reason in _TOLD_REASONS else "host_root_failed",
+    )
 
 
 def _timeout(value: float) -> float:
@@ -350,13 +372,8 @@ class HostedTurnIO:
             over = await guard.exceeded(self.replay_usage)
         except (ProviderError, TurnConnectionLost, TimeoutError) as error:
             over = guard.unread(error)
-        if not over:
-            return
-        await self.interrupt(timeout_s=30.0)
-        await guard.notify()
-        from daimon.core.turn.driver import InterruptedDuringRecovery
-
-        raise InterruptedDuringRecovery(phase="replay")
+        if over:
+            await guard.stop(self.interrupt)
 
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         raise NotImplementedError
@@ -1059,8 +1076,26 @@ class SelfHostedTurnIO(HostedTurnIO):
         # Stopped by the harness at the reply's time limit: what a Claude reply shows there.
         return ceiling_error() if native_reason == "deadline" else root_failed(native_reason)
 
+    @contextmanager
+    def _nothing_sent(self) -> Generator[None]:
+        """A harness lost before it was sent the person's message is not still working on it,
+        and a retry only replays: the reply fails at once, as any failed service does."""
+        try:
+            yield
+        except (TurnConnectionLost, TimeoutError) as error:
+            if self._input_started or self._root is not None:
+                raise
+            raise ProviderError(
+                "upstream", retryable=True, native_code="harness_unreachable"
+            ) from error
+
+    async def open_stream(self, *, read_timeout_s: float) -> TurnStream:
+        with self._nothing_sent():
+            return await super().open_stream(read_timeout_s=read_timeout_s)
+
     async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
-        await super().send(events)
+        with self._nothing_sent():
+            await super().send(events)
         if (reply := steering.current.get()) is not None:
             reply.open(self._session.id, self._steer, self._end)
 

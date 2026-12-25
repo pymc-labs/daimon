@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
 import httpx
 import pytest
 from daimon_harness import relay as relay_module
+from daimon_harness import service
 from daimon_harness.codex_adapter import CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.pi_adapter import PiModelAdapter
@@ -28,6 +32,21 @@ def stream_events(response: httpx.Response) -> list[Event]:
         for line in response.text.splitlines()
         if line.startswith("data: ")
     ]
+
+
+def test_info_lines_reach_the_log_once() -> None:
+    """In a process of its own: pytest's handlers would hide a missing one."""
+    code = """
+import contextlib, logging
+from daimon_harness.__main__ import main
+from daimon_harness.service import audit_logger
+with contextlib.suppress(SystemExit):
+    main(["unknown"])
+logging.getLogger("daimon_harness.pool").info("pool.model_request key=%s", "k")
+audit_logger.info("audit")
+"""
+    shown = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert shown.stderr.splitlines() == ["pool.model_request key=k", "audit"]
 
 
 async def test_health_and_auth(harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path]) -> None:
@@ -74,6 +93,33 @@ async def test_request_needing_an_unlisted_capability_is_422_and_not_run(
         assert response.status_code == 422, extra
         assert response.json()["detail"] == "unsupported_capability"
     assert model.calls == 0, "a refused request never reaches the loop"
+
+
+async def test_a_refused_turn_is_logged_with_its_reason_and_none_of_its_words(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _, _ = harness
+    logged: list[str] = []
+    monkeypatch.setattr(service.audit_logger, "warning", logged.append)
+    server = {
+        "name": "crm",
+        "url": "https://crm.example/mcp",
+        "headers_env": {"Authorization": "HARNESS_MCP_CRED_CRM"},
+    }
+    words = {"private words": "sk-secret"}
+    for extra in ({"mcp_servers": [server]}, {"input": [words]}):
+        response = await client.post("/v0/turns", json={**turn("private words"), **extra})
+        assert response.status_code == 422
+
+    unbound, malformed = map(json.loads, logged)
+    assert unbound == {
+        "event": "harness.turn_refused",
+        "turn_id": "turn-1",
+        "reason": "MCP credential is unbound or bound to a different origin",
+    }
+    assert malformed["event"] == "harness.request_refused"
+    assert all(field.startswith("body.input: ") for field in malformed["fields"])
+    assert "private words" not in "".join(logged) and "sk-secret" not in "".join(logged)
 
 
 async def test_worker_events_only_reach_a_turn_that_asked_for_them(

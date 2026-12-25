@@ -13,9 +13,8 @@ from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_lines,
-    lost_files_copy,
     provider_name,
-    stale_approval_copy,
+    selfhosted_copy,
 )
 from mux.profiles.selfhosted import LOOP
 
@@ -146,8 +145,8 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
 
 
 def failed(error: BaseException | None = None) -> WebRefusalCard:
-    if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
-        return _refusal(lost[0], _NO_ANSWER, lost[1])
+    if (told := selfhosted_copy(error)) is not None:
+        return _refusal(told[0], _NO_ANSWER, told[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")
 
 

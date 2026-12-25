@@ -463,15 +463,30 @@ async def lifecycle(fake: FakeModelServer) -> str:
         need(health.status_code == 200, f"healthz of a new session answered {health.status_code}")
         need(not await containers(key), "asking for a new session's health started a container")
 
-        write = {"command": f"echo {marker} > pool-marker.txt"}
+        write = {
+            "command": f"echo {marker} | tee pool-marker.txt && mkdir -p outputs"
+            " && cp pool-marker.txt outputs/saved.txt"
+        }
         ctx.script(call_tool(ctx.tool("bash"), write, call_id="write"), say("written"))
         first = await ctx.run_turn()
         need(first.outcome == "completed", f"the first turn ended {first.outcome}")
         started = await containers(key, running=True)
         need(len(started) == 1, f"expected one running container after a turn, found {started}")
+        saved = f"/v0/sessions/{session}/outputs"
+        listed = await ctx.client.request("GET", f"{saved}?session_id={session}")
+        need(listed.status_code == 200, f"listing saved files answered {listed.status_code}")
+        files = listed.json()["outputs"]
+        need([file["path"] for file in files] == ["saved.txt"], f"saved files are {files}")
+        read = await ctx.client.request("GET", f"{saved}/{files[0]['id']}?session_id={session}")
+        need(read.status_code == 200, f"reading a saved file answered {read.status_code}")
+        content = base64.b64decode(read.json()["content_b64"]).decode()
+        need(content == f"{marker}\n", f"the saved file holds {content!r}")
 
         async def removed() -> bool:
             return not await containers(key)
+
+        log = await run("docker", "logs", await manager_id(), merge=True)
+        need(f"pool.model_request key={key}" in log, "the manager logged no model request")
 
         await until(removed, 150, f"the idle container was not removed (idle limit {IDLE_S} s)")
         volumes = (

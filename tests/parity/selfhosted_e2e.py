@@ -26,7 +26,6 @@ from typing import Any, cast
 
 import httpx
 import pytest
-from agents.mcp import MCPServerStreamableHttp
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._conversation_calls import journal_calls
@@ -359,21 +358,7 @@ async def selfhosted_e2e(
     """The gateway, Daimon's MCP server and the harness on loopback, and a team on `platform`
     set up as `daimon selfhosted init` leaves it, its catalog read from the harness. `person`
     is the member's id on `platform`."""
-    init_mcp = MCPServerStreamableHttp.__init__
-
-    def init_with_test_read_timeout(
-        server: MCPServerStreamableHttp, *args: Any, **kwargs: Any
-    ) -> None:
-        # Discovery still uses the real server. The test controls the turn's own deadline.
-        kwargs.setdefault("client_session_timeout_seconds", 15)
-        init_mcp(server, *args, **kwargs)
-
-    with (
-        monkeypatch.context() as budget,
-        _reserved_port() as mcp_port,
-        _reserved_port() as harness_port,
-    ):
-        budget.setattr(MCPServerStreamableHttp, "__init__", init_with_test_read_timeout)
+    with _reserved_port() as mcp_port, _reserved_port() as harness_port:
         async with _on_ports(
             sm, tmp_path, monkeypatch, platform, workspace_id, person, mcp_port, harness_port
         ) as kit:
@@ -407,7 +392,6 @@ async def _on_ports(
         TOKEN_ENV: HARNESS_TOKEN,
         "HARNESS_TEST_MODE": "1",
         "HARNESS_LOOP": "pi",
-        "HARNESS_DAIMON_MCP_URL": str(mcp.public_url),
         "HARNESS_PROVIDERS_FILE": str(providers),
         "HARNESS_CONFIRM_TOOLS": "",
         "E2E_GATEWAY_KEY": "sk-e2e-gateway-key",

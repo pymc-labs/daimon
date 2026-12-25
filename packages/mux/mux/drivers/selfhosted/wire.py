@@ -46,6 +46,10 @@ __all__ = [
     "DATA_MODELS",
     "FILE_PARTS_MAX_BYTES",
     "FILE_PART_MAX_BYTES",
+    "MODEL_INCOMPLETE",
+    "MODEL_KEY_REFUSED",
+    "MODEL_NO_CREDIT",
+    "MODEL_RATE_LIMITED",
     "OPEN_EVENT_TYPES",
     "OUTPUT_DIRECTORY",
     "OUTPUT_FILES_MAX",
@@ -116,6 +120,7 @@ __all__ = [
     "WorkspaceArchive",
     "WorkspaceRestore",
     "WorkspaceRestored",
+    "daimon_relayed",
     "output_id",
     "output_route",
     "required_capabilities",
@@ -131,6 +136,14 @@ CLEANUP_EXHAUSTED = "cleanup_exhausted"
 # Error kind for a turn the harness ended because the conversation's working files are gone
 # (its volume was lost): the turn cannot continue, and the next message starts fresh.
 SANDBOX_LOST = "sandbox_lost"
+# Error kinds for a turn whose model request the provider refused: too many requests just now,
+# no credit left on the account, or a key it does not accept.
+MODEL_RATE_LIMITED = "model_rate_limited"
+MODEL_NO_CREDIT = "model_no_credit"
+MODEL_KEY_REFUSED = "model_key_refused"
+# Error kind for a turn whose answer the model's output limit cut short: what it wrote stays in
+# the conversation, so the next message can carry on from it.
+MODEL_INCOMPLETE = "model_incomplete"
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"
@@ -221,6 +234,16 @@ class MCPServer(WireModel):
     name: str
     url: str
     headers_env: dict[str, str] = Field(default_factory=dict)
+
+
+def daimon_relayed(server: MCPServer, servers: Sequence[MCPServer]) -> bool:
+    """Whether `server` is a connector Daimon relays: its address is the turn's own Daimon
+    server's, then `/connectors/` and its name. Only such a server may carry that one's
+    credential, which it then sends to the same place."""
+    return re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", server.name) is not None and any(
+        own.name == "daimon-mcp" and server.url == f"{own.url.rstrip('/')}/connectors/{server.name}"
+        for own in servers
+    )
 
 
 # Decoded bytes: one skill, and all of a reply's skills. Every size check counts the same unit.

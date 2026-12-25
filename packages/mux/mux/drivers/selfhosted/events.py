@@ -670,6 +670,7 @@ class SelfHostedEvents:
             if (
                 "DAIMON_MCP_AUTHORIZATION" in server.headers_env.values()
                 and server.name != "daimon-mcp"
+                and not wire.daimon_relayed(server, servers)
             ):
                 raise self._c.unsupported("reserved_mcp_credential")
             if (

@@ -17,6 +17,13 @@ from daimon.core.mux_backend import owner_turn_scope
 from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
 from daimon.core.turn import selfhosted_host
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.host_spend_cap import SpendGuard
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_text,
+    render_termination_notice,
+)
 from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session_impl
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime, prepare_selfhosted
@@ -463,6 +470,126 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
     assert first.session_ref == second.session_ref
     assert not first.reused and second.reused
     assert wire.posts == 0
+
+
+@pytest.mark.parametrize(
+    ("reply", "cause", "words"),
+    [
+        ({"detail": "pool_full"}, "provider_busy", "busy with other conversations"),
+        ({"detail": "pool_start_failed"}, "preparation_busy", "just now"),
+        (None, "preparation_busy", "just now"),
+    ],
+)
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_harness_that_cannot_serve_a_saved_thread_says_to_try_again(
+    composed, reply, cause, words
+):
+    """Reading the thread's session comes before the reply's own error handling."""
+    request, wire, _, _ = composed
+    await prepare_selfhosted(request)
+
+    def refuse(call):
+        if reply is None:
+            raise httpx.ConnectError("down", request=call)
+        return httpx.Response(503, json=reply, headers={"Retry-After": "0"})
+
+    wire.intercept = refuse
+    with pytest.raises(AdmissionDenied) as denied:
+        await prepare_selfhosted(request)
+    assert (denied.value.cause, denied.value.provider) == (cause, "selfhosted")
+    text = admission_refusal_text(
+        denied.value.reason,
+        RefusalNouns.for_caller(None),
+        cause=denied.value.cause,
+        provider=denied.value.provider,
+    )
+    assert words in text and text.endswith("Try again in a minute.")
+
+
+async def failed_reply(request):
+    """The person's reply in a new thread, which fails: its notice, and why it ended."""
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    prepared = await bind_session_impl(
+        request.deps,
+        request.admission,
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        thread_id="thread",
+        session_account_id=ACCOUNT,
+        reuse_existing=True,
+    )
+
+    async def reseed():
+        return "question"
+
+    lifecycle = RecordingLifecycle()
+    await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="question",
+        lifecycle=lifecycle,
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+    )
+    await drain_outcomes()
+    [(state, error)] = lifecycle.terminal_failures
+    return render_termination_notice(state.termination, state=state, error=error)
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_new_thread_on_a_full_harness_says_it_is_busy(composed):
+    request, wire, _, _ = composed
+    wire.intercept = lambda _: httpx.Response(
+        503, json={"detail": "pool_full"}, headers={"Retry-After": "0"}
+    )
+    notice = await failed_reply(request)
+    assert notice.title == "Daimon's AI service is busy."
+    assert notice.next_step == "Try again in a minute."
+    assert wire.posts == 0
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_new_thread_on_an_unreachable_harness_never_says_it_may_still_work(composed):
+    request, wire, _, _ = composed
+
+    def refuse(call):
+        raise httpx.ConnectError("down", request=call)
+
+    wire.intercept = refuse
+    notice = await failed_reply(request)
+    assert notice.title == "Daimon's AI service failed on this reply."
+    assert notice.next_step == "@mention Daimon to try again."
+    assert wire.posts == 0
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
+    request, _, _, _ = composed
+    # 15 tokens at $10,000/M is 15 cents, past the limit; the wire has the whole turn at once.
+    rate = Decimal(10_000)
+    price = ProviderPrice("selfhosted", "gpt-6-luna", date(2020, 1, 1), rate, rate, rate)
+    told: list[str] = []
+
+    async def notify():
+        told.append("notified")
+
+    guard = SpendGuard(limit_cents=5, price=price, notify=notify, provider="selfhosted")
+    runtime = replace(request.deps.turn_runtimes[PROFILE], spend_guard=guard)
+    deps = replace(request.deps, turn_runtimes={PROFILE: runtime})
+    notice = await failed_reply(replace(request, deps=deps))
+    assert notice.title == "This reply passed its $0.05 spend limit, so Daimon stopped it."
+    assert (
+        notice.next_step == "Ask whoever runs Daimon to raise the limit, or ask for less at once."
+    )
+    assert told == ["notified"], "the agent hears it too"
 
 
 @pytest.mark.parametrize("prior_observations", [0, 501])

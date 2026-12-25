@@ -1,6 +1,7 @@
 """Run one process per persistent session sandbox, or the pool manager with `pool`."""
 
 import importlib
+import logging
 import os
 import sys
 from pathlib import Path
@@ -25,6 +26,10 @@ def listen_options(value: str) -> dict[str, Any]:
 
 
 def main(argv: list[str]) -> None:
+    # Python shows only warnings until a handler is set; these lines go out as the audit ones do.
+    logger = logging.getLogger("daimon_harness")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(logging.StreamHandler())
     if argv == ["pool"]:
         importlib.import_module("daimon_harness.pool").main()
         return
