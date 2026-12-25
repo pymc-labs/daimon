@@ -92,7 +92,8 @@ may carry a result field.
 The reserved `daimon-mcp` server references `DAIMON_MCP_AUTHORIZATION` as a
 virtual environment name. A fresh turn supplies its full bearer in
 `X-Daimon-MCP-Authorization`; the service resolves it in per-turn memory, never
-in `os.environ`. Other servers cannot use that reference. The credential is
+in `os.environ`. A connector Daimon relays, at that server's address plus
+`/connectors/` and its own name, shares the reference; no other server can. The credential is
 excluded from request bodies, replay claims, logs and history, and known token
 values are redacted if an upstream tool echoes them. A replay needs no header.
 The Foundry gateway's allowlist does not include this header, so MCP turns
@@ -463,7 +464,7 @@ for SKU, region and billing configuration.
 
 MCP environment references must start with `HARNESS_MCP_CRED_`; the sole
 exception is the in-memory `DAIMON_MCP_AUTHORIZATION` reference reserved for
-`daimon-mcp`. Unscoped process variables are rejected before resolution.
+`daimon-mcp` and the connectors it relays. Unscoped process variables are rejected before resolution.
 Credential-bearing servers require HTTPS, except literal loopback addresses or
 `localhost`. With `HARNESS_DAIMON_MCP_URL` set, Daimon MCP URLs are compared
 after normalizing host/default port and trailing slashes, and a different server

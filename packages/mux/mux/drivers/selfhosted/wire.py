@@ -116,6 +116,7 @@ __all__ = [
     "WorkspaceArchive",
     "WorkspaceRestore",
     "WorkspaceRestored",
+    "daimon_relayed",
     "output_id",
     "output_route",
     "required_capabilities",
@@ -221,6 +222,16 @@ class MCPServer(WireModel):
     name: str
     url: str
     headers_env: dict[str, str] = Field(default_factory=dict)
+
+
+def daimon_relayed(server: MCPServer, servers: Sequence[MCPServer]) -> bool:
+    """Whether `server` is a connector Daimon relays: its address is the turn's own Daimon
+    server's, then `/connectors/` and its name. Only such a server may carry that one's
+    credential, which it then sends to the same place."""
+    return re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", server.name) is not None and any(
+        own.name == "daimon-mcp" and server.url == f"{own.url.rstrip('/')}/connectors/{server.name}"
+        for own in servers
+    )
 
 
 # Decoded bytes: one skill, and all of a reply's skills. Every size check counts the same unit.

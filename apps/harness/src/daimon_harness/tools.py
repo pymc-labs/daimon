@@ -297,7 +297,12 @@ async def harness_tools(
     if len(names) != len(tools):
         raise HarnessError("ambiguous_tool_name", "Host tool names collide")
     for config in context.request.mcp_servers:
-        headers = mcp_headers(config, context.credentials, context.credential_bindings)
+        headers = mcp_headers(
+            config,
+            context.credentials,
+            context.credential_bindings,
+            servers=context.request.mcp_servers,
+        )
         # No limit of their own: a call cut short still happens on its server.
         limit = context.request.limits.deadline_s
         server = await stack.enter_async_context(

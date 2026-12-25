@@ -154,6 +154,41 @@ def test_without_a_pin_the_turn_names_daimons_address(
             turn_credentials(request, "Bearer test")
 
 
+@pytest.mark.parametrize("pin", ["", "https://mcp.example/mcp"])
+@pytest.mark.parametrize(
+    ("name", "url", "accepted"),
+    [
+        ("notes", "https://mcp.example/mcp/connectors/notes", True),
+        ("notes", "https://mcp.example/mcp/connectors/other", False),
+        ("notes", "https://evil.example/mcp/connectors/notes", False),
+        ("notes", "https://mcp.example/mcp/notes", False),
+        ("..", "https://mcp.example/mcp/connectors/..", False),
+    ],
+)
+def test_a_relayed_connector_carries_daimons_credential_to_daimon_only(
+    monkeypatch: pytest.MonkeyPatch, pin: str, name: str, url: str, accepted: bool
+) -> None:
+    monkeypatch.setenv("HARNESS_DAIMON_MCP_URL", pin)
+    headers = {"Authorization": VIRTUAL_ENV}
+    body = turn()
+    body["mcp_servers"] = [
+        {"name": "daimon-mcp", "url": "https://mcp.example/mcp", "headers_env": headers},
+        {"name": name, "url": url, "headers_env": headers},
+    ]
+    request = TurnRequest.model_validate(body)
+    _, connector = request.mcp_servers
+    if accepted:
+        credentials = turn_credentials(request, "Bearer test")
+        assert mcp_headers(connector, credentials, servers=request.mcp_servers) == {
+            "Authorization": "Bearer test"
+        }
+        with pytest.raises(ValueError):
+            mcp_headers(connector, credentials)
+    else:
+        with pytest.raises(ValueError):
+            turn_credentials(request, "Bearer test")
+
+
 @pytest.mark.parametrize(
     "reference", ["AZURE_OPENAI_API_KEY", "HARNESS_TOKEN", "PATH", "OTHER_ENV"]
 )

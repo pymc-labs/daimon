@@ -878,6 +878,37 @@ async def test_host_tools_resolver_inlines_skills_and_seals_virtual_mcp_env(rese
             ]
 
 
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [("https://mcp/connectors/notes", True), ("https://other/connectors/notes", False)],
+)
+async def test_a_relayed_connector_shares_the_daimon_servers_credential(url, sent):
+    from types import SimpleNamespace
+
+    from mux.drivers.selfhosted import wire
+    from mux.errors import UnsupportedCapability
+
+    headers = {"Authorization": "DAIMON_MCP_AUTHORIZATION"}
+    servers = (
+        wire.MCPServer(name="daimon-mcp", url="https://mcp", headers_env=headers),
+        wire.MCPServer(name="notes", url=url, headers_env=headers),
+    )
+
+    async def tools(scope, spec):
+        return SimpleNamespace(mcp_servers=servers, skills=())
+
+    fake = Harness()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake, tools_resolver=tools)
+        if sent:
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+            assert [server["url"] for server in fake.request["mcp_servers"]] == ["https://mcp", url]
+        else:
+            with pytest.raises(UnsupportedCapability, match="reserved_mcp_credential"):
+                await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+            assert fake.executions == 0
+
+
 async def test_accepted_turn_with_lost_ack_replays_without_second_execution_or_changed_intent():
     fake = Harness()
     dropped = False
