@@ -6364,7 +6364,7 @@ async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
 def test_clean_space_change_tells_the_agent_what_was_left_behind() -> None:
     state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
     assert state.lost == (
-        "old session conversation",
+        "earlier conversation",
         "tool results",
         "files",
         "pending retry text",

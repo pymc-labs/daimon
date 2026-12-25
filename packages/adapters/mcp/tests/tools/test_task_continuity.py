@@ -1583,6 +1583,12 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
         ("gemini", False, "lease"),
         ("openai", True, "lease"),
         ("openai", True, "binding"),
+        ("openai", False, "origin"),
+        ("openai", True, "origin"),
+        ("gemini", False, "origin"),
+        ("gemini", True, "origin"),
+        ("selfhosted", False, "origin"),
+        ("selfhosted", True, "origin"),
     ],
 )
 @pytest.mark.parametrize("current_space", ["north", "south"])
@@ -1639,7 +1645,7 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
             tenant_id=tenant.id,
             agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_DESTINATION_ID),
             local=1,
-            backend="openai",
+            backend=provider,
             digest="d" * 64,
             previous_local=None,
             agent_name="research-bot",
@@ -1659,7 +1665,14 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
     )
     await db_session.commit()
     runtime = _runtime(committing_sessionmaker, _client([_destination(tenant.id)]))
-    async with discord_turn_origin(committing_sessionmaker, tenant, caller) as origin:
+    async with discord_turn_origin(
+        committing_sessionmaker,
+        tenant,
+        caller,
+        platform_message_id="M1" if proof == "origin" else None,
+    ) as origin:
+        if proof == "origin":
+            await _asked_by_person(committing_sessionmaker, origin.id)
         grant = "openai-grant" if provider == "openai" and proof == "binding" else str(origin.id)
         async with committing_sessionmaker.begin() as db:
             await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
@@ -1680,7 +1693,14 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
             origin_context_id=str(origin.id),
             agent_id=_DESTINATION_ID,
             summary=_SUMMARY,
+            continuation="finish the source work" if proof == "origin" else None,
         )
+    if proof == "origin":
+        async with committing_sessionmaker() as session:
+            pending = await list_pending_continuations(
+                session, tenant_id=tenant.id, platform="discord", thread_id="T_THREAD"
+            )
+        assert len(pending) == 1 and pending[0].source_space_binding == "north"
     async with committing_sessionmaker.begin() as session:
         assert await take_handoff_summary(
             session,
@@ -1694,27 +1714,15 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
         ) == (("daimon", _SUMMARY, "north") if current_space == "north" else None)
 
 
-@pytest.mark.parametrize("shared", [False, True])
 async def test_claude_handoff_summary_uses_the_session_grant(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
-    shared: bool,
 ) -> None:
-    from daimon.core.shared_threads import shared_owner, shared_slot
     from daimon.core.stores.thread_sessions import record_snapshot
     from daimon.testing.factories import make_thread_session
 
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
-    owner = (
-        await make_account(
-            db_session,
-            tenant=tenant,
-            id=shared_owner(shared_slot(tenant.id, "discord", "C_PARENT", "T_THREAD")),
-        )
-        if shared
-        else caller
-    )
     await db_session.commit()
     runtime = _runtime(committing_sessionmaker, _client([_destination(tenant.id)]))
     async with discord_turn_origin(
@@ -1724,7 +1732,7 @@ async def test_claude_handoff_summary_uses_the_session_grant(
             row = await make_thread_session(
                 db,
                 tenant=tenant,
-                account=owner,
+                account=caller,
                 thread_id="T_THREAD",
                 channel_id="C_PARENT",
                 ma_session_id="claude-native-session",

@@ -85,6 +85,37 @@ def test_host_decides_and_replaces_through_the_core_helper(profile: str) -> None
     assert {"binding_decision", "replace_binding"} <= called, module.__name__
 
 
+def test_every_host_uses_the_shared_space_label_rule() -> None:
+    from daimon.core import session_preparation
+
+    hosts = [
+        *HOSTS.values(),
+        session_preparation._prepare_session_for_turn_locked,  # pyright: ignore[reportPrivateUsage]
+    ]
+    for host in hosts:
+        module = inspect.getmodule(host)
+        assert module is not None
+        functions = {
+            node.name: node
+            for node in ast.parse(inspect.getsource(module)).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        visited: set[str] = set()
+        pending = [host.__name__]
+        while pending:
+            name = pending.pop()
+            if name in visited or name not in functions:
+                continue
+            visited.add(name)
+            # Every name it uses: a host may hand its own step to a shared wrapper.
+            called = {node.id for node in ast.walk(functions[name]) if isinstance(node, ast.Name)}
+            if "resolve_space_label" in called:
+                break
+            pending.extend(called & functions.keys())
+        else:
+            pytest.fail(f"{module.__name__}.{host.__name__} misses resolve_space_label")
+
+
 TEXT_ONLY: tuple[object, ...] = (
     AgentMessagePayload(item_id="i", content=(TextPart(text="It is 42."),)),
     UserMessagePayload(input_id="u", content=(TextPart(text="What is the answer?"),)),

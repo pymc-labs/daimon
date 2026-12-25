@@ -153,6 +153,7 @@ from daimon.core.continuity.continuation import (
     ContinuationDecision,
     check_wake_responder,
     continuation_attended,
+    handoff_work_may_cross,
     load_asking_agent_id,
 )
 from daimon.core.continuity.messages import (
@@ -288,7 +289,12 @@ from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, short_ref
 from daimon.core.turn.outcomes import observe_turn, record_refusal
 from daimon.core.turn.output import OutputAuthorization
-from daimon.core.turn.prepare import PreparedTurn, admitted_session_scope, bind_session
+from daimon.core.turn.prepare import (
+    PreparedTurn,
+    admitted_session_scope,
+    bind_session,
+    room_space_for_turn,
+)
 from daimon.core.turn.protection import (
     ConfirmedProtection,
     ProtectionState,
@@ -310,7 +316,7 @@ from daimon.core.turn.thread_queue import (
 )
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_keys import answering_env_sha256, list_mounted_key_names
-from daimon.core.turn_origin import HandoffNotice, SessionState, render_turn_origin, turn_origin
+from daimon.core.turn_origin import HandoffNotice, render_turn_origin, turn_origin
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import chat_cards
 from mux.contracts.config import DEFAULT_BACKEND
@@ -5432,6 +5438,21 @@ class DaimonBot(commands.Bot):
 
         watch.session_id = prepared.ma_session_id
 
+        room_space = (
+            await room_space_for_turn(
+                self.runtime.turn_deps,
+                admission,
+                tenant_id=tenant_id,
+                platform="discord",
+                now=lambda: datetime.now(UTC),
+            )
+            if row.reason == "task_handoff" and row.source_space_binding is None
+            else prepared.space_binding
+        )
+        work_left_out = row.reason == "task_handoff" and not handoff_work_may_cross(
+            row, destination=prepared.space_binding, room=room_space
+        )
+
         marked_message_id: str | None = None
         if prepared.mapping_id is not None and lifecycle.final_message_id is not None:
             marked_message_id = lifecycle.final_message_id
@@ -5463,20 +5484,24 @@ class DaimonBot(commands.Bot):
                 from_name=from_name or "the previous agent",
                 from_ma_agent_id=from_ma_agent_id or "",
                 requested_by=f"<@{row.requester_external_user_id}>",
-                requested_work=decision.seed_user_message,
+                requested_work=None if work_left_out else decision.seed_user_message,
                 workspace=workspace,
             )
             if row.reason == "task_handoff"
             else None
         )
-        session_state = (
-            None
-            if prepared.continuity.state == "continued"
-            else SessionState(
-                state=prepared.continuity.state, applied=prepared.continuity.applied, lost=()
+        session_state = prepared.continuity.session_state()
+        if work_left_out:
+            session_state = session_state.model_copy(
+                update={"lost": (*session_state.lost, "earlier hand-off details")}
             )
+        if session_state.state == "continued" and not session_state.lost:
+            session_state = None
+        seed_message = (
+            "Ask the person what they wanted to continue; earlier details were left out."
+            if work_left_out
+            else decision.seed_user_message or ""
         )
-        seed_message = decision.seed_user_message or ""
 
         async def _reseed_continuation_message() -> str:
             async with self.runtime.sessionmaker() as session:

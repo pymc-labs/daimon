@@ -308,7 +308,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     assert outcome.recovered and outcome.state.error is None
     assert outcome.continuity.crossed_space
     assert outcome.continuity.session_state().lost == (
-        "old session conversation",
+        "earlier conversation",
         "tool results",
         "files",
         "pending retry text",
@@ -321,7 +321,7 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     assert "Earlier conversation context" not in sent
     assert "full history reseed" not in sent
     assert f'"origin_context_id": "{origin.id}"' in sent
-    assert '"old session conversation"' in sent and '"files"' in sent
+    assert '"earlier conversation"' in sent and '"files"' in sent
     assert "Earlier messages posted in this room that its readers can open now" in sent
     assert "current-report.txt: https://files.example/current" in sent
     recovered_events = [events for sid, events in batches if sid == "sess_1"]

@@ -345,9 +345,18 @@ async def carry_on_adoption(
     files_dir: str = CARRIED_FILES_DIR,
 ) -> CarriedOver | None:
     """What a host's first session on `slot` starts with; None when nothing came before."""
-    predecessor = await adoption_predecessor(request, store, slot)
+    predecessor = await thread_predecessor(request, store, slot) if request.reuse_existing else None
     if predecessor is None:
         return None
+    if space_binding_changed(predecessor.native_refs.get("space_binding"), request.space_binding):
+        return CarriedOver(
+            continuity=ContinuityOutcome(
+                state="replaced",
+                predecessor_session_id=predecessor.native_refs.get(SESSION_REF),
+                crossed_space=True,
+            ),
+            space_binding=request.space_binding,
+        )
     return await carry_over(
         request,
         store=store,

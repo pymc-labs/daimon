@@ -82,6 +82,43 @@ async def test_the_next_turn_takes_queued_notices_in_front_of_its_message(
     assert again_reseed is reseed, "and the reseed is untouched"
 
 
+async def test_an_omitted_summary_notice_uses_loss_controls_until_sent(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        await record_agent_notices(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="T",
+            agent_id="agt",
+            texts=[run_module.OMITTED_SUMMARY_NOTICE],
+        )
+    prepared = SimpleNamespace(
+        admission=SimpleNamespace(agent=SimpleNamespace(id="agt")),
+        continuity=ContinuityOutcome(),
+        mapping_id=None,
+    )
+
+    async def reseed() -> str:
+        return "<turn_controls>\n{}\n</turn_controls>\nAgain"
+
+    message, recovery, taken = await run_module._with_agent_notices(  # pyright: ignore[reportPrivateUsage]
+        SimpleNamespace(sessionmaker=db_session_factory),  # pyright: ignore[reportArgumentType]
+        prepared,  # pyright: ignore[reportArgumentType]
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="T",
+        user_message="<turn_controls>\n{}\n</turn_controls>\nHi",
+        reseed_user_message=reseed,
+        now=datetime.now(UTC),
+    )
+    assert '"hand-off summary"' in message and '"hand-off summary"' in await recovery()
+    assert message.count("<turn_controls>") == 1
+    assert taken == [run_module.OMITTED_SUMMARY_NOTICE]
+
+
 async def test_a_dm_watch_report_reaches_the_dms_next_turn_quoted(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

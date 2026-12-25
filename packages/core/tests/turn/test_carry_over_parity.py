@@ -251,12 +251,16 @@ async def test_provider_move_respects_the_recorded_room_space(
         space_binding=current_space,
         predecessor_space=predecessor_space,
     )
-    assert (carried is not None) is carries
-    if carried is not None:
+    assert carried is not None
+    if carries:
         assert "What is the answer?" in carried.continuity.user_prefix
         assert carried.space_binding == (
             predecessor_space if current_space is None else current_space
         )
+    else:
+        assert carried.continuity.crossed_space
+        assert carried.continuity.session_state().lost
+        assert not carried.continuity.user_prefix and not carried.mounts
 
 
 @pytest.mark.parametrize("target", [p for p in PROFILES if p != "openai.persistent_workspace"])
@@ -431,18 +435,23 @@ async def test_claude_to_hosted_carries_files_only_within_the_same_space(
         backend=backend,
         space_binding="south",
     )
-    assert (
-        await carry_on_adoption(
-            changed,
-            store=store,
-            slot=SLOT,
-            model_id="model-1",
-            agent_name="Daimon",
-            target_artifacts=HeldFiles(),
-            files_dir=UPLOADS_DIR,
-        )
-        is None
+    crossed = await carry_on_adoption(
+        changed,
+        store=store,
+        slot=SLOT,
+        model_id="model-1",
+        agent_name="Daimon",
+        target_artifacts=HeldFiles(),
+        files_dir=UPLOADS_DIR,
     )
+    assert crossed is not None and crossed.space_binding == "south"
+    assert (crossed.mounts, crossed.continuity.user_prefix, crossed.continuity.files) == (
+        (),
+        "",
+        (),
+    )
+    state = crossed.continuity.session_state()
+    assert state.state == "replaced" and "earlier conversation" in state.lost
 
 
 async def test_a_move_to_a_selfhosted_agent_brings_the_files_as_file_parts(

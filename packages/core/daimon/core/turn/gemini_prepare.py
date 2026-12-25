@@ -16,7 +16,7 @@ from uuid import NAMESPACE_URL, uuid5
 import structlog
 from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice, provider_cost_of
-from daimon.core.session_compat import ChangeReason, ReplaceSession, space_binding_changed
+from daimon.core.session_compat import ChangeReason, ReplaceSession, resolve_space_label
 from daimon.core.shared_threads import shared_owner
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores.agent_notices import record_agent_notices
@@ -221,8 +221,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     slot = Slot(thread=thread, account_id=None if shared is not None else scope.account_id)
     store = journal.state_store
     prior = await store.get_binding(slot)
-    if prior is not None and request.space_binding is None:
-        request = replace(request, space_binding=prior.native_refs.get("space_binding"))
+    space_label = resolve_space_label(
+        prior.native_refs.get("space_binding") if prior is not None else None,
+        request.space_binding,
+    )
+    request = replace(request, space_binding=space_label.value)
     derived_id = (
         str(shared)
         if shared is not None
@@ -355,9 +358,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     async def replaced(
         old: OldSession, reasons: tuple[ChangeReason, ...]
     ) -> tuple[ProviderBinding, ContinuityOutcome]:
-        crossed_space = space_binding_changed(
-            old.binding.native_refs.get("space_binding"), request.space_binding
-        )
+        crossed_space = space_label.changed
         replacement = await replace_binding(
             store=store,
             slot=slot,

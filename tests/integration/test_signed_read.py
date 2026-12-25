@@ -1199,8 +1199,13 @@ async def test_an_existing_thread_waits_for_an_eligible_turn(world, place):
     elif place == "unattended":
         admission = replace(admission, grant=replace(admission.grant, human_invocation=False))
     still_open = await world.bind(admission)
-    assert still_open.reused and still_open.mapping_id == old.mapping_id
-    assert len(world.creates) == 1
+    if place == "outside-space":
+        assert not still_open.reused and still_open.mapping_id != old.mapping_id
+        assert still_open.continuity.crossed_space
+        assert len(world.creates) == 2
+    else:
+        assert still_open.reused and still_open.mapping_id == old.mapping_id
+        assert len(world.creates) == 1
     if place == "unattended":
         resumed = await world.bind()
         assert resumed.mapping_id != old.mapping_id and resumed.snapshot.receiver_bindings

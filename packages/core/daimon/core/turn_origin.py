@@ -619,7 +619,8 @@ def with_session_loss(message: str, state: SessionState, lost: list[str]) -> str
         "lost": list(dict.fromkeys((*state.lost, *lost))),
     }
     if current and tail != message:
-        tail = tail.replace("\n</turn_controls>", f"\n{guidance}\n</turn_controls>", 1)
+        if guidance not in tail:
+            tail = tail.replace("\n</turn_controls>", f"\n{guidance}\n</turn_controls>", 1)
         return controls_start + json.dumps(current) + "\n" + tail
     return controls_start + json.dumps(current) + f"\n{guidance}\n</turn_controls>\n" + message
 

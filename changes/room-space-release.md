@@ -1,1 +1,7 @@
-- **Room answers follow the current Space.** Daimon keeps open conversations when it first records their room's Space or briefly cannot read room facts. A known Space change, including a room gaining its first Space after it was known to have none, stops the answer and starts a clean session on the next turn. Earlier messages posted in the room that its readers can open now may be given to that session. The old session's conversation, tool results, files, pending retry text, hand-off summary and carried context stay behind. When a hand-off summary is left out, the receiving agent is told to ask for the missing details. Room reads are checked again before the agent uses them.
+- **Room answers follow the room's current Space.** When a room moves to
+  another Space, loses its Space or gains its first one, an answer in progress
+  stops and the next message starts a clean session. The old conversation,
+  files, hand-off summary and queued work stay behind, and the agent is told so
+  that it can ask. Earlier messages that the room's readers can open may still
+  be given to it. Daimon keeps the conversation when it cannot read the room's
+  facts. Room reads are checked again before the agent uses them.

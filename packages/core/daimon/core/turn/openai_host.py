@@ -25,7 +25,7 @@ from daimon.core.mux_backend import (
     TurnRuntime,
 )
 from daimon.core.pricing import ProviderPrice
-from daimon.core.session_compat import ReplaceSession, space_binding_changed
+from daimon.core.session_compat import ReplaceSession, resolve_space_label
 from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -598,8 +598,11 @@ async def _prepare_with_runtime(
     downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
     binding = await store.get_binding(slot)
     reused = binding is not None
-    if binding is not None and request.space_binding is None:
-        request = replace(request, space_binding=binding.native_refs.get("space_binding"))
+    space_label = resolve_space_label(
+        binding.native_refs.get("space_binding") if binding is not None else None,
+        request.space_binding,
+    )
+    request = replace(request, space_binding=space_label.value)
     continuity = CONTINUED
     # Mounted when the session is created; a changed file replaces the session.
     env = await turn_env_file(request) if revision.profile in _MOUNTING_PROFILES else None
@@ -733,9 +736,7 @@ async def _prepare_with_runtime(
             return published
 
         successors: list[Session] = []
-        crossed_space = space_binding_changed(
-            old.native_refs.get("space_binding"), request.space_binding
-        )
+        crossed_space = space_label.changed
 
         replaced = await replace_binding(
             store=store,

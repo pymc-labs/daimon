@@ -75,7 +75,12 @@ from daimon.core.receiver_offer_history import (
     record_receiver_offers,
 )
 from daimon.core.relay_scope import identity_relay_server_names
-from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES, ChangeReason, MaCapabilities
+from daimon.core.session_compat import (
+    DEFAULT_MA_CAPABILITIES,
+    ChangeReason,
+    MaCapabilities,
+    space_binding_changed,
+)
 from daimon.core.session_exit import (
     ReleaseFailed,
     check_forward,
@@ -216,7 +221,7 @@ class ContinuityOutcome:
         """
         lost = (
             (
-                "old session conversation",
+                "earlier conversation",
                 "tool results",
                 "files",
                 "pending retry text",
@@ -2176,9 +2181,9 @@ async def bind_session_impl(
             # A thread moved here from another provider starts with its conversation.
             from daimon.core.stores.mux_state import PostgresStateStore
             from daimon.core.turn.carry_over import (
-                adoption_predecessor,
                 carry_into_managed_agents,
                 carry_over_channel,
+                thread_predecessor,
             )
             from mux.contracts.ids import ThreadRef
             from mux.state.lease import Slot
@@ -2192,9 +2197,20 @@ async def bind_session_impl(
                 thread=ThreadRef(channel=channel, thread_id=thread_id),
                 account_id=str(session_account_id),
             )
-            predecessor = await adoption_predecessor(carrying, store, slot)
+            predecessor = await thread_predecessor(carrying, store, slot)
             if predecessor is None:
                 return None
+
+            if space_binding_changed(predecessor.native_refs.get("space_binding"), space_binding):
+
+                async def clean(_session_id: str) -> ContinuityOutcome:
+                    return ContinuityOutcome(
+                        state="replaced",
+                        predecessor_session_id=predecessor.native_refs.get("session"),
+                        crossed_space=True,
+                    )
+
+                return clean, space_binding
 
             async def seed(session_id: str) -> ContinuityOutcome:
                 carried = await carry_into_managed_agents(

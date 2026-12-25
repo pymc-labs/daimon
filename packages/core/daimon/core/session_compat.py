@@ -250,6 +250,23 @@ def space_binding_changed(recorded: str | None, desired: str | None) -> bool:
     return recorded is not None and desired is not None and recorded != desired
 
 
+@dataclass(frozen=True, slots=True)
+class SpaceLabel:
+    value: str | None
+    changed: bool
+
+
+def resolve_space_label(recorded: str | None, observed: str | None) -> SpaceLabel:
+    """Use a known room label, retain one when facts are unknown, and detect a crossing.
+
+    A legacy session has no recorded label and adopts a known room label in place.
+    """
+    return SpaceLabel(
+        value=recorded if observed is None else observed,
+        changed=space_binding_changed(recorded, observed),
+    )
+
+
 def _token_scopes_changed(
     recorded: tuple[TokenScope, ...],
     desired: tuple[TokenScope, ...],

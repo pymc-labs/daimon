@@ -465,6 +465,25 @@ async def test_prepare_reuses_same_tenant_bound_session_without_a_turn(composed)
     assert wire.posts == 0
 
 
+async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
+    request, _, store, _ = composed
+    north = replace(request, space_binding="north")
+    first = await prepare_selfhosted(north)
+    slot = Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=str(ACCOUNT))
+    recorded = await store.get_binding(slot)
+    assert recorded is not None and recorded.native_refs.get("space_binding") == "north"
+
+    again = await prepare_selfhosted(north)
+    assert again.session_ref == first.session_ref
+
+    south = await prepare_selfhosted(replace(request, space_binding="south"))
+    assert south.session_ref != first.session_ref
+    assert south.continuity.crossed_space
+    assert not south.continuity.files
+    recorded = await store.get_binding(slot)
+    assert recorded is not None and recorded.native_refs.get("space_binding") == "south"
+
+
 @pytest.mark.parametrize("prior_observations", [0, 501])
 async def test_two_real_host_turns_keep_roots_and_usage_separate(composed, prior_observations):
     from daimon.core.turn.outcomes import drain_outcomes

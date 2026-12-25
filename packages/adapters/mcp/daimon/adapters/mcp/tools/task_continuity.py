@@ -276,7 +276,7 @@ async def _hand_off_task_impl(
             thread_id=origin.thread_id,
             account_id=auth.account_id,
         )
-        if summary is not None and platform == "discord":
+        if (summary is not None or starts_turn) and platform == "discord":
             source = (
                 await get_thread_session_for_chat_grant(
                     session,
@@ -520,6 +520,7 @@ async def _hand_off_task_impl(
                     attended=request.attended,
                     idempotency_key=request.idempotency_key,
                     requested_work=request.requested_work,
+                    source_space_binding=summary_space,
                     # A message the person posts after the one that asked supersedes it.
                     counts_from=origin.created_at,
                 )

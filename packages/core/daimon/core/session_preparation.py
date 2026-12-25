@@ -69,6 +69,7 @@ from daimon.core.session_compat import (
     UpdateInPlace,
     UpdateOp,
     decide_session_compatibility,
+    resolve_space_label,
     space_binding_changed,
     tightens_shared_memory,
 )
@@ -1169,9 +1170,9 @@ async def _prepare_session_for_turn_locked(
             model_effort=admission.model_effort,
         )
         observed_space = space_binding
-        if space_binding is None and recorded is not None:
-            # Missing room facts cannot move an existing conversation.
-            space_binding = recorded.space_binding
+        space_binding = resolve_space_label(
+            recorded.space_binding if recorded is not None else None, space_binding
+        ).value
         found = (
             await find_carry_over(observed_space)
             if fresh_start and not admission.relay_scoped and find_carry_over is not None
@@ -1346,16 +1347,15 @@ async def _prepare_session_for_turn_locked(
             # relay agent takes none in: the old session ran held with `:relay`
             # in its hold key (`mcp_hold.hold_key`).
             relay_source = recorded is not None and (recorded.mcp_hold or "").endswith(":relay")
-            carry = (
+            carry = not (
                 recorded is not None
-                and not space_binding_changed(recorded.space_binding, desired.space_binding)
-                and (
-                    not handed_over
-                    or (
-                        not admission.relay_scoped
-                        and not relay_source
-                        and await _destination_may_carry(deps, admission, row)
-                    )
+                and space_binding_changed(recorded.space_binding, desired.space_binding)
+            ) and (
+                not handed_over
+                or (
+                    not admission.relay_scoped
+                    and not relay_source
+                    and await _destination_may_carry(deps, admission, row)
                 )
             )
             await lock_session_mutation(db, row.ma_session_id)

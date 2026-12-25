@@ -527,7 +527,15 @@ async def source_binding_for_origin(
             return None
         return await get_binding(session, slot)
     grant = origin.chat_session_id
-    if grant is None or grant == str(origin.id):
+    if grant == str(origin.id):
+        # Per-turn credentials have no lease stamp. The origin's own slot is
+        # authoritative; shared threads bind the account-less slot instead.
+        for account_id in (str(origin.account_id), None):
+            binding = await get_binding(session, Slot(thread=thread, account_id=account_id))
+            if binding is not None:
+                return binding
+        return None
+    if grant is None:
         return None
     rows = (
         await session.execute(

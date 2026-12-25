@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -209,8 +210,21 @@ async def _credential(world: World) -> SessionCredential:
     return credential
 
 
-def _script_read(world: World, *, refresh_after_create: bool = False) -> None:
+def _script_read(
+    world: World, *, refresh_after_create: bool = False, wait_for_read: bool = False
+) -> None:
     """The provider requests confirmation before it sends its tool call."""
+
+    answer_ready = asyncio.Event()
+    world.answer_ready = answer_ready
+
+    class AfterRead(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            await answer_ready.wait()
+            yield session_turn_sse(
+                make_agent_message(event_id="answer", text="There are 28."),
+                make_status_idle(event_id="end", stop_reason=make_end_turn()),
+            ).content
 
     async def script(*args, **kwargs):
         session = await create_session(*args, **kwargs)
@@ -228,9 +242,17 @@ def _script_read(world: World, *, refresh_after_create: bool = False) -> None:
                 make_status_idle(
                     event_id="pause", stop_reason=make_requires_action(event_ids=["read_call"])
                 ),
-                make_agent_message(event_id="answer", text="There are 28."),
-                make_status_idle(event_id="end", stop_reason=make_end_turn()),
-            )
+            ),
+            (
+                httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, stream=AfterRead()
+                )
+                if wait_for_read
+                else session_turn_sse(
+                    make_agent_message(event_id="answer", text="There are 28."),
+                    make_status_idle(event_id="end", stop_reason=make_end_turn()),
+                )
+            ),
         ]
         return session
 
@@ -262,6 +284,8 @@ async def _assert_refused(
     [
         "channel",
         "archived thread",
+        "locked thread",
+        "unlisted thread",
         "admin run now",
         "renamed agent",
         "new declaration",
@@ -271,7 +295,8 @@ async def _assert_refused(
 )
 async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: str) -> None:
     await _start(world)
-    archived = scenario == "archived thread"
+    thread_case = scenario in ("archived thread", "locked thread", "unlisted thread")
+    unlisted = scenario in ("archived thread", "unlisted thread")
     if scenario in ("unpinned viewers change", "fitting space changes"):
         first = {**_ROOM_SPACE["member"], "rooms": []}
         spaces = {"member": first}
@@ -280,26 +305,34 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         await _set_spaces(world.room, spaces, internal_role_ids=(TEAM, "91"))
     routine = await _routine(
         world,
-        kind="thread" if archived else "channel",
+        kind="thread" if thread_case else "channel",
         run_by_admin=scenario == "admin run now",
         saved_name="old-reader" if scenario == "renamed agent" else "reader",
     )
-    if archived:
+    if unlisted:
         (thread,) = [t for t in world.discord.server.threads if t["id"] == THREAD]
         world.discord.server.threads.remove(thread)
 
         async def fetch_archived(request):
             if request.url.path == f"/api/v10/channels/{THREAD}":
                 return httpx.Response(
-                    200, json={**thread, "guild_id": GUILD, "thread_metadata": {"archived": True}}
+                    200,
+                    json={
+                        **thread,
+                        "guild_id": GUILD,
+                        "thread_metadata": {"archived": scenario == "archived thread"},
+                    },
                 )
             return None
 
         world.discord.before = fetch_archived
+    elif scenario == "locked thread":
+        (thread,) = [t for t in world.discord.server.threads if t["id"] == THREAD]
+        thread["thread_metadata"] = {**thread.get("thread_metadata", {}), "locked": True}
 
     if scenario == "new declaration":
         world.deps = replace(world.deps, settings=world.settings.model_copy())
-    _script_read(world, refresh_after_create=scenario == "new declaration")
+    _script_read(world, refresh_after_create=scenario == "new declaration", wait_for_read=True)
 
     team_results = []
 
@@ -310,7 +343,7 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
         # The list and the call both rule out personal tools.
         listed = json.loads(world.discovered[3][2])["result"]["tools"]
         assert [item["name"] for item in listed] == ["read"]
-        if not archived:
+        if not unlisted:
             await _assert_refused(
                 world, credential, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE, tool=_PERSONAL
             )
@@ -326,7 +359,11 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
             team_results.append((status, json.loads(body)["result"].get("isError")))
         before = len(world.discord.thread_reads)
         await world._read()
-        assert world.discord.thread_reads[before:] == ([THREAD] if archived else [])
+        fetched = world.discord.thread_reads[before:]
+        if unlisted:
+            assert fetched and set(fetched) == {THREAD}
+        else:
+            assert fetched == []
         if scenario == "unpinned viewers change":
             general = next(c for c in world.room.raw.channels if c.id == GENERAL)
             world.discord.load(
@@ -369,16 +406,33 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
             await world._read()
 
     world.own_connector_call = True
-    world.while_running = read_after_confirmation
+    read_task: asyncio.Task[None] | None = None
+
+    async def start_read_after_confirmation() -> None:
+        # The provider records the confirmation before the relay call completes.
+        # Its answer stream waits on `answer_ready` above for that call's result.
+        nonlocal read_task
+
+        async def finish_read() -> None:
+            try:
+                await read_after_confirmation()
+            finally:
+                world.answer_ready.set()
+
+        read_task = asyncio.create_task(finish_read())
+
+    world.while_running = start_read_after_confirmation
     with statements(world.sessions.kw["bind"]) as sql:
         await _tick(world)
+    assert read_task is not None
+    await read_task
 
     if scenario == "channel":
         assert team_results == [(200, True)]
     finished = await _finished(world, routine)
     assert finished.delivery_payload is not None
     assert "There are 28." in str(finished.delivery_payload)
-    assert finished.destination_id == (THREAD if archived else GENERAL)
+    assert finished.destination_id == (THREAD if thread_case else GENERAL)
     assert not any(
         f"insert into {table}" in stmt.lower()
         for table in ("thread_sessions", "turn_origins", "thread_lease")
@@ -410,7 +464,10 @@ async def test_room_routine_reads_and_queues_its_answer(world: World, scenario: 
     document = read_document(envelope["params"]["_meta"]["daimon/audience"])
     assert document.caller == UnattendedCaller("routine", None)
     assert document.place.kind == "space"
-    assert (document.place.room, document.place.thread) == (GENERAL, THREAD if archived else None)
+    assert (document.place.room, document.place.thread) == (
+        GENERAL,
+        THREAD if thread_case else None,
+    )
     assert document.place.all_readers_internal
 
     if scenario == "channel":

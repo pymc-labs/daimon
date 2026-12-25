@@ -155,6 +155,7 @@ from daimon.core.turn.driver import (
     READ_BINDING_OWNER,
     SEND_ATTEMPTED,
     SEND_CLAIM,
+    SEND_SUCCEEDED,
     SendClaim,
     cancel_and_drain,
     run_turn,
@@ -248,6 +249,7 @@ from daimon.core.turn_origin import (
     current_origin_id,
     execution_origin,
     render_turn_origin,
+    with_session_loss,
 )
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
@@ -1490,6 +1492,7 @@ async def _restore_handoff_summary(
 
 #: A queued notice older than this is about a failure the thread has moved past.
 _NOTICE_TTL = timedelta(days=1)
+OMITTED_SUMMARY_NOTICE = "__daimon_handoff_summary_left_out__"
 
 
 async def _with_agent_notices(
@@ -1527,16 +1530,30 @@ async def _with_agent_notices(
     except SQLAlchemyError as error:  # notices are advisory; never block the turn
         log.warning("turn.agent_notices_take_failed", error=type(error).__name__)
         taken, restarted = [], False
-    notices = [*taken, GITHUB_KEY_RESTART_NOTICE] if restarted else list(taken)
+    omitted = OMITTED_SUMMARY_NOTICE in taken
+    notices = [text for text in taken if text != OMITTED_SUMMARY_NOTICE]
+    if restarted:
+        notices.append(GITHUB_KEY_RESTART_NOTICE)
+    if omitted:
+        from daimon.core.turn_origin import with_session_loss
+
+        state = prepared.continuity.session_state()
+        user_message = with_session_loss(user_message, state, ["hand-off summary"])
+        original_reseed = reseed_user_message
+
+        async def reseed_with_loss() -> str:
+            return with_session_loss(await original_reseed(), state, ["hand-off summary"])
+
+        reseed_user_message = reseed_with_loss
     if not notices:
-        return user_message, reseed_user_message, []
+        return user_message, reseed_user_message, taken
     log.info("turn.agent_notices_sent", count=len(notices))
     block = render_agent_notices(notices)
 
     async def reseed() -> str:  # a recovered session is told too
         return f"{block}\n\n{await reseed_user_message()}"
 
-    return f"{block}\n\n{user_message}", reseed, notices
+    return f"{block}\n\n{user_message}", reseed, taken
 
 
 async def _queue_agent_notices(
@@ -1640,6 +1657,7 @@ async def run_prepared_turn(
     # Marked by the driver once the message is handed to the provider: a summary
     # goes back only if this turn never sent it (`_restore_handoff_summary`).
     sent: list[bool] = []
+    send_succeeded: list[bool] = []
     taken_notices: list[str] = []
     omitted_summary: list[str] = []
     if origin in _CHAT_RENDERED_ORIGINS:
@@ -1658,6 +1676,12 @@ async def run_prepared_turn(
             state = prepared.continuity.session_state()
             user_message = with_session_loss(user_message, state, omitted_summary)
             clean_user_message = with_session_loss(clean_user_message, state, omitted_summary)
+            original_reseed = reseed_user_message
+
+            async def reseed_with_loss() -> str:
+                return with_session_loss(await original_reseed(), state, omitted_summary)
+
+            reseed_user_message = reseed_with_loss
         user_message, reseed_user_message, taken_notices = await _with_agent_notices(
             deps,
             prepared,
@@ -1668,6 +1692,12 @@ async def run_prepared_turn(
             reseed_user_message=reseed_user_message,
             now=now(),
         )
+        if OMITTED_SUMMARY_NOTICE in taken_notices and not omitted_summary:
+            from daimon.core.turn_origin import with_session_loss
+
+            clean_user_message = with_session_loss(
+                clean_user_message, prepared.continuity.session_state(), ["hand-off summary"]
+            )
     kept = await _keep_question(
         deps,
         prepared,
@@ -1708,6 +1738,7 @@ async def run_prepared_turn(
         else None
     )
     marking = SEND_ATTEMPTED.set(sent)
+    succeeding = SEND_SUCCEEDED.set(send_succeeded)
     claiming = SEND_CLAIM.set(
         _claim_carry_over(
             deps, prepared.ma_session_id, prepared.continuity.user_prefix, tenant_id=tenant_id
@@ -1781,6 +1812,11 @@ async def run_prepared_turn(
                     external_user_id=external_user_id,
                     user_message=user_message,
                     clean_user_message=clean_user_message,
+                    omitted_summary=tuple(omitted_summary)
+                    if omitted_summary
+                    else ("hand-off summary",)
+                    if OMITTED_SUMMARY_NOTICE in taken_notices
+                    else (),
                     lifecycle=lifecycle,
                     cancel=cancel,
                     reseed_user_message=reseed_user_message,
@@ -1836,10 +1872,20 @@ async def run_prepared_turn(
                 thread_id=thread_id,
                 agent_id=prepared.admission.agent.id,
             )
+        if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken_notices) and not send_succeeded:
+            await _queue_agent_notices(
+                deps,
+                [OMITTED_SUMMARY_NOTICE],
+                tenant_id=tenant_id,
+                platform=platform,
+                thread_id=thread_id,
+                agent_id=prepared.admission.agent.id,
+            )
         raise
     finally:
         try:
             SEND_ATTEMPTED.reset(marking)
+            SEND_SUCCEEDED.reset(succeeding)
             SEND_CLAIM.reset(claiming)
             try:
                 # Before cleanup, while the backend still answers for what it was offered.
@@ -1888,6 +1934,12 @@ async def run_prepared_turn(
             deps,
             [
                 *([] if sent else taken_notices),
+                *(
+                    (OMITTED_SUMMARY_NOTICE,)
+                    if (omitted_summary or OMITTED_SUMMARY_NOTICE in taken_notices)
+                    and not send_succeeded
+                    else ()
+                ),
                 *(() if failed else mcp_failure_notices(result.state.mcp_failures)),
                 *((LOST_WORKSPACE_NOTICE,) if lost else ()),
             ],
@@ -2011,6 +2063,7 @@ async def run_prepared_turn_impl(
     external_user_id: str,
     user_message: str,
     clean_user_message: str | None = None,
+    omitted_summary: tuple[str, ...] = (),
     lifecycle: TurnLifecycle,
     cancel: asyncio.Event,
     reseed_user_message: Callable[[], Awaitable[str]],
@@ -3676,6 +3729,7 @@ async def run_prepared_turn_impl(
                                 render_turn_origin(
                                     current_origin,
                                     effective_is_admin=recovery_admission.is_admin,
+                                    features=recovery_admission.features,
                                     session_state=continuity_cell[0].session_state(),
                                 )
                                 + "\n"
@@ -3690,7 +3744,15 @@ async def run_prepared_turn_impl(
                             + await briefing(recovery_admission, fresh_cancel)
                         ),
                         message=(
-                            controls + reseed
+                            (
+                                with_session_loss(
+                                    reseed,
+                                    continuity_cell[0].session_state(),
+                                    list(omitted_summary),
+                                )
+                                if request_text is None and reseed.startswith("<turn_controls>")
+                                else controls + reseed
+                            )
                             if recovery.crossed_space
                             else with_memory_prefix(reseed, recovery_memory)
                         ),
