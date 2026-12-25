@@ -76,6 +76,7 @@ from daimon.core.tool_safety import (
     unwrap_daimon_call,
 )
 from daimon.core.tool_titles import refusal_tool_name
+from daimon.core.turn.invocation import person_refusal
 from daimon.core.turn.posture import (
     PolicyApproval,
     RequireApproval,
@@ -165,6 +166,10 @@ async def admitted_page_publish(
     slug = call.input.get("slug")
     if grant is None or not isinstance(slug, str):
         return PagePublishDecision(True, "page", "Anyone with the link", True)
+    refusal = person_refusal(grant.human_invocation, helper=grant.asked_by is not None)
+    if refusal is not None:
+        # The tool would refuse it after the press, so nobody is asked.
+        return PagePublishDecision(False, "page", "", False, refusal)
     access, title = call.input.get("access"), call.input.get("title")
     async with factory() as db:
         return await page_publish_decision(
@@ -1521,7 +1526,11 @@ def _selected_only(
             return _unseen_refusal(call)
         if (
             (asks_before_publishing and is_publish_call(call, trusted_servers))
-            or (call.server_name in trusted_servers and call.tool_name == "artifact_publish")
+            or (
+                asks_before_publishing
+                and call.server_name in trusted_servers
+                and call.tool_name == "artifact_publish"
+            )
             or (call.server_name in trusted_servers and call.tool_name in confirmed_tools)
         ):
             return await decide(call)

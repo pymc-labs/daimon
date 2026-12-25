@@ -3,10 +3,11 @@
 Every rule (who may do what, caps, expiry) lives in `daimon.core.artifact_pages` and its
 store; these tools resolve who is calling and turn a refusal into a `ToolError`. Publish,
 source, delete and transfer change what people see, so they need the person themselves
-(`PersonCall`): their own message behind the turn (`human_invocation`), or their own login
-on the hub; a routine may only list, query and write. A turn an event from a page seen
-outside the workspace woke may not write to another such page. A locked page's tools work
-only in a reader's own DM, for a reader who manages it, or for its pinned writer's live run.
+(`PersonCall`): their own message behind the turn, their press on the call's card
+(`persons_own_call`), or their own login on the hub; a routine may only list, query and
+write. A turn an event from a page seen outside the workspace woke may not write to another
+such page. A locked page's tools work only in a reader's own DM, for a reader who manages
+it, or for its pinned writer's live run.
 `create_page_watch` is the one piece `create_watch` and `rotate_watch_key` borrow.
 """
 
@@ -24,6 +25,7 @@ from inspect import cleandoc
 from typing import Final, Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import persons_own_call
 from daimon.adapters.mcp.middleware.capability_gate import absent_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import call_place
@@ -60,6 +62,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.file_uploads import create_upload, get_upload
 from daimon.core.tool_safety import PagePublishDecision, page_publish_decision, page_ref_is_email
+from daimon.core.turn.invocation import PERSON_REFUSAL
 from daimon.core.untrusted import render_untrusted
 from daimon.core.web_admin import WebAdminError, person_for_email
 from daimon.core.web_roles_rules import is_admin, role_of_account
@@ -212,13 +215,13 @@ def _role(artifact: ArtifactRow, auth: AuthIdentity, caller: Caller) -> access.R
 async def _person_origin(
     runtime: McpRuntime, auth: AuthIdentity, origin_context_id: str | None
 ) -> TurnOriginRow:
-    """The origin of a turn a person's own message started: a page-changing call is theirs."""
+    """The origin of the person's own call (`persons_own_call`): a page change is theirs."""
     web = await get_web_turn_origin(runtime, auth, origin_context_id)
     origin = refuse_helper(
         web if web is not None else await require_turn_origin(runtime, auth, origin_context_id)
     )
-    if origin.human_invocation is not True:
-        raise ToolError("Only a person in this conversation can do this, not a routine.")
+    if not persons_own_call(auth, origin):
+        raise ToolError(PERSON_REFUSAL)
     return origin
 
 

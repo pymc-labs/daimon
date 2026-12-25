@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.tools import secret_shares as tool
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.setup_target import HELPER_REFUSAL
@@ -98,10 +99,10 @@ def _auth() -> Any:
     )
 
 
-async def _call(recipient_id: str | None) -> tool.ShareSecretResult:
+async def _call(recipient_id: str | None, auth: Any = None) -> tool.ShareSecretResult:
     return await tool.share_secret_with_impl(
         _runtime(),
-        _auth(),
+        auth or _auth(),
         origin_context_id=str(uuid.uuid4()),
         label="Toggl",
         key_name="TOGGL_API_TOKEN",
@@ -187,6 +188,20 @@ async def test_a_helper_an_unattended_turn_or_a_foreign_sender_is_refused(
     with pytest.raises(ToolError, match=re.escape(refusal)):
         await _call(None)
     wired["create"].assert_not_awaited()
+
+
+async def test_a_pressed_card_is_the_persons_own_ask(wired: dict[str, Any]) -> None:
+    """The press wakes a turn that is no message; the card's one consumed call still runs."""
+    wired["origin"].return_value = _origin(human_invocation=False)
+    auth = _auth()
+    auth.confirmed_call_id = uuid.uuid4()
+    with pytest.raises(ToolError, match="Only a person in this conversation"):
+        await _call(None, auth)
+    token = host_confirmed_call.set(auth.confirmed_call_id)
+    try:
+        assert (await _call(None, auth)).recipient_id == "1"
+    finally:
+        host_confirmed_call.reset(token)
 
 
 async def test_a_failed_send_deletes_the_share(

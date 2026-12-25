@@ -62,6 +62,7 @@ from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.admission import admit
 from daimon.core.turn.approvals import admitted_page_publish
+from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
@@ -688,19 +689,28 @@ async def test_a_web_turns_page_card_knows_its_person_and_the_people_they_name(
         origin="chat",
     )
 
-    card = await admitted_page_publish(
-        db_session_factory,
-        admission,
-        ToolCall(
-            tool_use_id="page",
-            server_name="daimon-mcp",
-            tool_name="artifact_publish",
-            input={"slug": "votes", "people": ["<@444>"]},
-        ),
+    call = ToolCall(
+        tool_use_id="page",
+        server_name="daimon-mcp",
+        tool_name="artifact_publish",
+        input={"slug": "votes", "people": ["<@444>"]},
     )
+    card = await admitted_page_publish(db_session_factory, admission, call)
 
     assert card.title == "Team votes", "their own page"
     assert not card.beyond_team, "a named member is no guest"
+    assert card.refusal is None, "their own message asks for it"
+
+    grant = admission.grant
+    assert grant is not None
+    for changed, why in (
+        # A page's own ask box, or any wake: nobody's message.
+        ({"human_invocation": human_invocation("page", True)}, "Only a person in this"),
+        ({"asked_by": "agent_asking"}, "You are helping another agent"),
+    ):
+        nobody = replace(admission, grant=replace(grant, **changed))
+        refused = await admitted_page_publish(db_session_factory, nobody, call)
+        assert refused.refusal is not None and refused.refusal.startswith(why), "no card is shown"
 
 
 async def test_stop_saves_the_reply_as_stopped(

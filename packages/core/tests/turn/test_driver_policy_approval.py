@@ -24,6 +24,7 @@ from daimon.core.place_decision import Restriction
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
+    PagePublishDecision,
     ResolvedAgentToolRule,
     ToolCall,
     ToolSafetyPolicy,
@@ -447,6 +448,41 @@ async def test_with_safety_off_asking_before_publishing_runs_no_other_held_call(
     assert not unseen.allow
     assert "unknown/unknown" not in str(unseen.deny_message), "names no fake tool to the agent"
     assert "call the tool again" in str(unseen.deny_message)
+
+
+@pytest.mark.parametrize(
+    ("asks", "needs_card", "carded", "runs"),
+    [(True, True, True, True), (True, False, False, True), (False, False, False, False)],
+    ids=["beyond_the_team", "team_page", "held_by_the_agents_own_definition"],
+)
+async def test_with_safety_off_a_held_page_is_decided_only_where_publishing_asks(
+    asks: bool, needs_card: bool, carded: bool, runs: bool
+) -> None:
+    """Daimon holds the page tool only there; any other hold is the agent's own definition."""
+    prompts: list[ConfirmationPrompt] = []
+
+    async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        prompts.append(prompt)
+        return "approved"
+
+    async def page(_: ToolCall) -> PagePublishDecision:
+        return PagePublishDecision(needs_card, "Votes", "The team", needs_card)
+
+    posture = chat_tool_confirmation(
+        OPEN_TOOL_SAFETY,
+        requester_platform_user_id="U1",
+        confirm=card,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        asks_before_publishing=asks,
+        confirmed_tools=frozenset({"add_skill"}),
+        page_publish_for=page,
+    )
+    assert isinstance(posture, PolicyApproval)
+    call = ToolCall(tool_use_id="t1", server_name=DAIMON_SERVER_NAME, tool_name="artifact_publish")
+
+    decided = await posture.decide(call)
+
+    assert (bool(prompts), decided.allow) == (carded, runs)
 
 
 _ORDINARY_WRITE = ("tu_write", "linear", "delete_issue")

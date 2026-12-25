@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.adapters.mcp.tools import artifacts as artifact_tools
 from daimon.adapters.mcp.tools import watches as watch_tools
@@ -693,6 +694,15 @@ async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> No
     async with turn(world, human=False) as origin_id:
         with pytest.raises(ToolError, match="Only a person in this conversation"):
             await person_call(world.runtime, world.auth, origin_id)
+        # A credential that only names a card, or another card's run, is no press.
+        claimed = replace(world.auth, confirmed_call_id=uuid.uuid4())
+        for consumed in (None, uuid.uuid4()):
+            token = host_confirmed_call.set(consumed)
+            try:
+                with pytest.raises(ToolError, match="Only a person in this conversation"):
+                    await person_call(world.runtime, claimed, origin_id)
+            finally:
+                host_confirmed_call.reset(token)
     _, workflow_auth = await _run(world, sealed=False)
     async with turn(world, human=True) as origin_id:
         with pytest.raises(ToolError, match="signed conversation grant from this active reply"):

@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
-from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.confirmed_call import PERSON_CALL_TOOLS, host_confirmed_call
 from daimon.core import host_calls
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
@@ -35,6 +35,7 @@ from daimon.core.tool_safety import (
     operator_denied_key,
     operator_refusal,
 )
+from daimon.core.turn.invocation import person_refusal
 from daimon.core.web_identity import linked_identity
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
@@ -307,6 +308,10 @@ class HostCallGate:
             raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
         if off:
             raise _refuse("off")
+        if name in PERSON_CALL_TOOLS and (
+            refusal := person_refusal(origin.human_invocation, helper=origin.helper_of is not None)
+        ):
+            raise _refuse("no_person", refusal)
         presser = await self._presser(identity, origin)
         if presser is None:
             raise _refuse("no_claim")

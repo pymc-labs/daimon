@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import repo_memory as tools
 from daimon.core.access_policy import TenantAccessPolicy
@@ -192,6 +193,22 @@ async def test_unattended_foreign_and_unknown_origins_refuse(
     )
     with pytest.raises(ToolError, match="invalid origin"):
         await tools.resolve_repo(runtime, auth, origin_context_id="forged", write=True)
+
+
+async def test_a_pressed_card_is_the_persons_own_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The press wakes a turn that is no message; the card's one consumed call still runs."""
+    runtime, auth, origin = setup_call(monkeypatch)
+    wake = origin.model_copy(update={"human_invocation": False})
+    monkeypatch.setattr(tools, "require_turn_origin", AsyncMock(return_value=wake))
+    auth = replace(auth, confirmed_call_id=uuid.uuid4())
+    with pytest.raises(ToolError, match="interactive conversation"):
+        await tools.resolve_repo(runtime, auth, origin_context_id="origin", write=True)
+    token = host_confirmed_call.set(auth.confirmed_call_id)
+    try:
+        target = await tools.resolve_repo(runtime, auth, origin_context_id="origin", write=True)
+    finally:
+        host_confirmed_call.reset(token)
+    assert target.repo_id == 17
 
 
 def _settings(**extra: object) -> Settings:
