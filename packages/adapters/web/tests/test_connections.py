@@ -23,6 +23,7 @@ from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.credential_requests import CUSTOM_ID_PATTERN
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import card_for_request
+from daimon.core.stores import connection_consents as consents
 from daimon.core.stores import connections as store
 from daimon.core.stores import security_audit
 from daimon.core.stores.credential_requests import create_credential_request
@@ -602,3 +603,28 @@ async def test_a_member_never_learns_that_a_space_they_are_not_in_has_a_connecti
     assert read.status_code == 404, read.text
     assert options["admin"] == [{"id": str(north), "name": "north"}]
     assert options["member"] == [], "a member is offered only the Spaces they belong to"
+
+
+async def test_a_person_sees_and_stops_only_their_own_yes_to_an_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, owner):
+        conn = await _add(admin)
+        path = f"{BASE}/{conn['id']}/agents"
+        async with db_session_factory.begin() as session:
+            people = {p.account_id for p in await list_people(session, tenant_id=owner.tenant_id)}
+            for account_id in people:
+                for agent_id in ("ag_w", "ag_x"):
+                    key = consents.private_key(
+                        tenant_id=owner.tenant_id, account_id=account_id, agent_id=agent_id
+                    )
+                    await consents.allow(session, key, uuid.UUID(conn["id"]))
+        assert len(people) == 2, "the admin and the member"
+        before = {a["id"] for a in (await member.get(path)).json()}
+        stopped = await member.delete(f"{path}/ag_w", headers=OWN)
+        after = [a["id"] for a in (await member.get(path)).json()]
+        others = {a["id"] for a in (await admin.get(path)).json()}
+    assert stopped.status_code == 204, stopped.text
+    assert before == {"ag_w", "ag_x"}, "each agent they allowed"
+    assert after == ["ag_x"], "the one they stopped is gone"
+    assert others == {"ag_w", "ag_x"}, "nobody else's yes ends with it"

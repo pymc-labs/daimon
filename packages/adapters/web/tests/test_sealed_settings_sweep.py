@@ -325,6 +325,9 @@ EXEMPT: dict[str, str] = {
     "POST /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
     "DELETE /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/outside": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": (
+        "the reader's own yes to one agent, taken back"
+    ),
     "PUT /api/integrations/connections/{connection_id}/tools": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/tools/{name:path}": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": _CONNECTION,
