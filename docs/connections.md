@@ -113,7 +113,7 @@ An agent uses the connections of the person it works for, and only the tools an 
 
 The agent works for whoever asks it, also when another agent hands the task on. A routine, a timer, a watch and a workflow work for their owner. A person from outside has nobody's connections.
 
-The agent asks the person first, on a card that names one connection. A yes in a private chat counts in all their private chats with that agent. It ends when they tell the agent to stop, or when somebody else who is no admin changes the agent. A change to a skill it takes from a repository or a skills server ends it too, as nobody can say who made it. Elsewhere it counts in that conversation for 24 hours.
+The agent asks the person first, on a card that names one connection. A yes in a private chat counts in all their private chats with that agent. It ends when they tell the agent to stop, or when somebody else who is no admin changes the agent. A changed skill from a repository or a skills server ends it too, as nobody can say who changed it. Elsewhere it counts in that conversation for 24 hours.
 
 <!-- knowledge: web -->
 In the web app, press **Stop** in the connection's panel.
