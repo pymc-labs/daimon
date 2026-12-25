@@ -387,6 +387,17 @@ _TURN_CARD_RECOVERY_CONCURRENCY = 4
 THREAD_OPENING_REACTION = "⌛"
 
 
+def opening_thread_matches(
+    destination: discord.Thread, *, message_id: int, channel_id: int, guild_id: str
+) -> bool:
+    """Whether the answer thread was started from this channel message."""
+    return (
+        destination.id == message_id
+        and destination.parent_id == channel_id
+        and str(destination.guild.id) == guild_id
+    )
+
+
 async def _open_thread_with_notice(
     message: discord.Message,
     opening: Coroutine[Any, Any, discord.Thread],
@@ -6132,20 +6143,23 @@ class DaimonBot(commands.Bot):
         tenant_id: uuid.UUID,
         cancel: asyncio.Event,
     ) -> bool:
-        if cancel.is_set():
-            return False
-        try:
-            async with self.runtime.sessionmaker() as session:
-                rows = await list_channel_facts(session, tenant_id=tenant_id)
-        except SQLAlchemyError as exc:
-            log.warning("discord.opened_thread_facts_failed", error_type=type(exc).__name__)
-            return False
-        if any(
-            row.channel_id == str(thread.id)
-            and row.parent_id == str(thread.parent_id)
-            and row.public_thread
-            for row in rows
-        ):
+        async def published() -> bool:
+            if cancel.is_set():
+                return False
+            try:
+                async with self.runtime.sessionmaker() as session:
+                    rows = await list_channel_facts(session, tenant_id=tenant_id)
+            except SQLAlchemyError as exc:
+                log.warning("discord.opened_thread_facts_failed", error_type=type(exc).__name__)
+                return False
+            return any(
+                row.channel_id == str(thread.id)
+                and row.parent_id == str(thread.parent_id)
+                and row.public_thread
+                for row in rows
+            )
+
+        if await published():
             return True
 
         # A create response can arrive before the gateway event. reconcile()
@@ -6162,7 +6176,9 @@ class DaimonBot(commands.Bot):
             done, _ = await asyncio.wait(
                 {refresh, stop}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
             )
-            return refresh in done and not cancel.is_set() and refresh.result()
+            if refresh not in done or cancel.is_set() or not refresh.result():
+                return False
+            return await published()
         except Exception as exc:
             log.warning("discord.opened_thread_refresh_failed", error_type=type(exc).__name__)
             return False
@@ -6423,7 +6439,6 @@ class DaimonBot(commands.Bot):
             requester_id=message.author.id,
         )
         is_thread_mention = thread is not None
-        created_thread: discord.Thread | None = None
         if thread is None:
 
             def _answer_in(opened: discord.Thread) -> discord.Thread:
@@ -6436,9 +6451,7 @@ class DaimonBot(commands.Bot):
                 return opened
 
             async def _open_thread() -> discord.Thread:
-                nonlocal created_thread
-
-                # An edit added the mention to a message someone had already threaded.
+                # Another participant may have opened a thread from this message already.
                 started = message.thread
                 if started is not None and started.parent_id == message.channel.id:
                     return _answer_in(started)
@@ -6548,7 +6561,6 @@ class DaimonBot(commands.Bot):
                 if created_thread_ids is not None:
                     created_thread_ids.append(opened.id)
                 await recorder.opened_thread(opened)
-                created_thread = opened
                 return opened
 
             discord_settings = self.runtime.settings.discord
@@ -6830,38 +6842,75 @@ class DaimonBot(commands.Bot):
             destination: discord.Thread, bot_user: discord.ClientUser | None
         ) -> bool:
             return (
-                destination is created_thread
-                and destination.id == request.message_id
-                and destination.parent_id == request.channel_id
-                and str(destination.guild.id) == guild_id
+                opening_thread_matches(
+                    destination,
+                    message_id=request.message_id,
+                    channel_id=request.channel_id,
+                    guild_id=guild_id,
+                )
                 and bot_user is not None
-                and destination.owner_id == bot_user.id
                 and typed_mention(bot_user)
             )
 
         async def open_receiver_place(current: Admission) -> Admission:
-            if not is_opening_mention(thread, self.user) or not still_original():
+            def unbound(
+                reason: Literal["edited", "thread", "admission", "facts", "cancelled"],
+            ) -> Admission:
+                log.info("discord.opening_receiver_unbound", thread_id=thread.id, reason=reason)
                 return current
+
+            if not still_original():
+                return unbound("edited")
+            if not is_opening_mention(thread, self.user):
+                return unbound("thread")
             completed = complete_opened_thread_admission(current, thread_id=str(thread.id))
-            if (
-                completed is not None
-                and await self._opened_thread_facts(
-                    thread, current, tenant_id=tenant_id, cancel=cancel
-                )
-                and still_original()
-                and not cancel.is_set()
+            if completed is None:
+                return unbound("admission")
+            if cancel.is_set():
+                return unbound("cancelled")
+            if not await self._opened_thread_facts(
+                thread, current, tenant_id=tenant_id, cancel=cancel
             ):
-                return completed
-            return current
+                return unbound("cancelled" if cancel.is_set() else "facts")
+            if cancel.is_set():
+                return unbound("cancelled")
+            if not still_original():
+                return unbound("edited")
+            return completed
 
         receiver_settings = self.runtime.turn_deps.settings
         revision = admission.backend_revision
         hosted_receiver_backend = (
             revision is not None and revision.backend in DAIMON_RECORD_PROVIDERS
         )
+        opening_receiver_channel_mention = (
+            not is_thread_mention
+            and content_override is None
+            and has_explicit_mention(request.text, self.user.id)
+        )
+        opening_receiver_candidate = opening_receiver_channel_mention and live_typed_mention
+        if (
+            opening_receiver_channel_mention
+            and not live_typed_mention
+            and not request.edited
+            and message.edited_at is None
+            and not is_eval_tenant(tenant_id)
+            and receiver_settings is not None
+            and (
+                eligible_agent_doors(
+                    receiver_settings,
+                    agent,
+                    workspace=f"discord:{guild_id}",
+                    provider=revision.backend,
+                )
+                if hosted_receiver_backend and revision is not None
+                else eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
+            )
+        ):
+            log.info("discord.opening_receiver_unbound", thread_id=thread.id, reason="not_live")
         if (
             not hosted_receiver_backend
-            and is_opening_mention(thread, self.user)
+            and opening_receiver_candidate
             and receiver_settings is not None
             and eligible_agent_doors(receiver_settings, agent, workspace=f"discord:{guild_id}")
         ):
@@ -7260,8 +7309,19 @@ class DaimonBot(commands.Bot):
             session_id=prepared.ma_session_id,
         )
 
-        if prepared.hosted_reads_company_data:
+        if prepared.hosted_reads_company_data and opening_receiver_candidate:
             prepared = replace(prepared, admission=await open_receiver_place(prepared.admission))
+        elif (
+            hosted_receiver_backend
+            and opening_receiver_candidate
+            and revision is not None
+            and receiver_settings is not None
+            and is_opening_mention(thread, self.user)
+            and eligible_agent_doors(
+                receiver_settings, agent, workspace=f"discord:{guild_id}", provider=revision.backend
+            )
+        ):
+            log.info("discord.opening_receiver_unbound", thread_id=thread.id, reason="mount")
 
         direct_mention_message_id = (
             str(request.message_id)

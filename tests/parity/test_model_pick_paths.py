@@ -14,7 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-STATIC = {"selectable_models", "agent_catalog"}
+STATIC = {"selectable_models", "offered_models", "agent_catalog"}
 # Where the static lists are defined and merged with the offer.
 CATALOG = {
     "packages/core/daimon/core/agent_model_names.py",

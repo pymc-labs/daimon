@@ -424,7 +424,10 @@ async def full(switched_request, source_mcp, monkeypatch, tmp_path, request):
                         "name": name,
                         "bucket": "owned-offline",
                         "generation": "123",
-                        "retention": {"mode": "Locked", "retainUntilTime": "2027-01-01T00:00:00Z"},
+                        "retention": {
+                            "mode": "Locked",
+                            "retainUntilTime": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+                        },
                     }
                     for name in storage
                     if name.startswith(prefix)

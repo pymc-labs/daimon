@@ -109,6 +109,8 @@ def notice_text(watch: WatchRow, kind: str) -> str:
         )
     if kind == "access_revoked":
         return f"{label} paused: owner access was revoked."
+    if kind == "agent_archived":
+        return f"{label} paused: its agent was archived. Make a new watch with another agent."
     if kind == "failed":
         return (
             f"{label} stopped: it could not check its source for a day.\n"

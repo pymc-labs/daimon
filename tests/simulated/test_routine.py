@@ -217,9 +217,7 @@ async def test_a_gemini_routine_follows_its_channels_tool_rules_unattended(
     assert _mcp_results(w) == [DENIED], "the channel's deny decides the call, as on Claude"
 
 
-DENIED = (
-    f"Refused: this agent's tool rule denies {DAIMON_SERVER_NAME}/list_agents. Do not retry it."
-)
+DENIED = """Refused: this agent's tool rule denies "List agents". Do not retry it."""
 
 
 def _mcp_results(w: World) -> list[str]:
@@ -284,7 +282,7 @@ async def test_a_dm_routine_runs_on_gemini_under_its_agents_tool_rules(
     assert fired.last_error is None, f"it ran: {fired}"
     assert "Your plate is clear." in (fired.last_result_tail or ""), fired.last_result_tail
     assert _mcp_results(w) == [
-        f"Refused: this agent's tool rule requires approval for {DAIMON_SERVER_NAME}/list_agents, "
+        """Refused: this agent's tool rule requires approval for "List agents", """
         "and nobody is here to approve. Do not retry it."
     ], "the agent's ask is decided unattended, as on Claude"
 

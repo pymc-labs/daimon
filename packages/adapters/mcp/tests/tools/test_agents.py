@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -1241,6 +1242,22 @@ async def test_a_member_can_copy_with_one_connection(
         assert len(created) == 1
     finally:
         await engine.dispose()
+
+
+async def test_a_copy_may_name_its_sources_own_retired_model(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Argon resolves to Carbon, but an agent already on Argon still runs on it."""
+    _, auth, created, runtime = await _member_copy(db_session_factory, monkeypatch)
+    monkeypatch.setattr(agents_mod, "_runs_on_model", AsyncMock(return_value="gemini-4-argon"))
+    monkeypatch.setattr(agents_mod, "start_copy_on_source_backend", AsyncMock())
+    copy = partial(
+        _fork_agent_impl, runtime, auth, source_name="src", expected_ma_agent_id="ag_src"
+    )
+    with pytest.raises(ToolError, match="can't become Gemini 4 Neon"):
+        await copy(new_name="other", model="neon")
+    assert created == []
+    assert (await copy(new_name="mycopy", model="argon")).name == "mycopy"
 
 
 async def test_a_member_copy_keeps_every_tool_rule_its_source_has(
@@ -4933,7 +4950,7 @@ def test_create_spec_accepts_the_current_generation_models() -> None:
         _build_create_spec,  # pyright: ignore[reportPrivateUsage]
     )
 
-    for model in ("claude-sonnet-5-5", "claude-opus-5-5"):
+    for model in ("claude-sonnet-5-6", "claude-opus-5-6"):
         spec = _build_create_spec(
             name="a",
             model=model,

@@ -30,6 +30,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.specs import AgentSpec
@@ -240,9 +241,35 @@ async def test_archive_still_clears_scope_rows_when_the_policy_is_out_of_reach(
 async def test_archive_drops_rows_keyed_by_its_id(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """No agents table cascades, so rows keyed by the agent's id go explicitly."""
+    """No agents table cascades, so rows keyed by the agent's id go explicitly, and its
+    keys are revoked: no lookup finds it, so no rule would hold what they read."""
     tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
     agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_doomed")
+    keys: dict[str, uuid.UUID] = {}
+    for name, agent_id in (("doomed", agent_uuid), ("other", uuid.uuid4())):
+        token = await mint_agent_mcp_token(
+            db_session,
+            account_id=account.id,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            label=None,
+            secret=b"s" * 32,
+            now=datetime.now(UTC),
+            purpose="coding",
+        )
+        keys[name] = token_jti(token)
+    keys["running"] = uuid.uuid4()
+    await create_mcp_token_row(
+        db_session,
+        jti=keys["running"],
+        account_id=account.id,
+        tenant_id=tenant.id,
+        agent_id=str(agent_uuid),
+        label=None,
+        created_at=datetime.now(UTC),
+        purpose="internal",
+    )
     db_session.add(
         ThreadModelConsent(
             tenant_id=tenant.id,
@@ -263,6 +290,12 @@ async def test_archive_drops_rows_keyed_by_its_id(
     async with db_session_factory() as s:
         left = await s.scalar(select(func.count()).select_from(ThreadModelConsent))
         assert left == 0
+        doomed = await get_mcp_token(s, jti=keys["doomed"])
+        running = await get_mcp_token(s, jti=keys["running"])
+        other = await get_mcp_token(s, jti=keys["other"])
+        assert doomed is not None and doomed.revoked_at is not None
+        assert running is not None and running.revoked_at is not None
+        assert other is not None and other.revoked_at is None, "another agent's key stays"
 
 
 async def test_archive_ends_the_yeses_people_gave_the_agent(

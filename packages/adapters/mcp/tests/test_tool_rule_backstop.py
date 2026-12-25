@@ -394,16 +394,19 @@ async def test_the_search_proxies_are_never_refused_by_name(
         assert result.data == "listed"
 
 
+@pytest.mark.parametrize(
+    ("tool", "label"), [("post_update", "post_update"), ("publish_report", '"Publish a report"')]
+)
 async def test_a_failed_rule_read_refuses_the_call(
-    world: _World, monkeypatch: pytest.MonkeyPatch
+    world: _World, monkeypatch: pytest.MonkeyPatch, tool: str, label: str
 ) -> None:
     async def broken(*_a: object, **_k: object) -> list[store.AgentToolRule]:
         raise RuntimeError("database unavailable")
 
     monkeypatch.setattr(store, "deny_rules_for_trusted_tool", broken)
     _chat(monkeypatch, world)
-    with pytest.raises(ToolError, match="could not check this agent's tool rules"):
-        await _direct(world)
+    with pytest.raises(ToolError, match=f"could not check this agent's tool rules for {label}"):
+        await _direct(world, tool)
     assert world.ran == []
 
 
@@ -574,7 +577,7 @@ async def test_a_deny_on_an_older_tool_refuses_the_new_tool_call_that_stands_for
         tools=[toolset],
     )
     _chat(monkeypatch, world)
-    with pytest.raises(ToolError, match="tool rule denies create_routine"):
+    with pytest.raises(ToolError, match='tool rule denies "Create a routine"'):
         await _schedule(world, proxied=proxied, every="0 9 * * 1")
     assert world.ran == []
     assert await _schedule(world, proxied=proxied, at="2026-12-01T09:00:00+00:00") == "scheduled"
@@ -655,6 +658,6 @@ async def test_the_operators_deny_of_an_older_tool_refuses_the_new_tool_that_sta
     policy = ToolSafetyPolicy(enabled=True, denied=("daimon-mcp/create_routine",))
     _chat(monkeypatch, world)
     async with Client(world.app(policy=policy)) as client:
-        with pytest.raises(ToolError, match="an admin does not allow daimon-mcp/create_routine"):
+        with pytest.raises(ToolError, match='an admin does not allow "Create a routine"'):
             await client.call_tool("schedule", {"every": "day"})
     assert world.ran == []

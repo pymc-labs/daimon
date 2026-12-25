@@ -108,6 +108,7 @@ async def test_a_fire_runs_with_no_routine_row(
     assert store.failures == [], "a fire that succeeded records no failure"
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 async def test_a_failed_turn_is_recorded_through_the_store(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -122,6 +123,7 @@ async def test_a_failed_turn_is_recorded_through_the_store(
     assert store.told == [store.failures[0][1]], "the owner is told why it failed"
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 async def test_lead_intake_off_skips_a_bound_fire(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

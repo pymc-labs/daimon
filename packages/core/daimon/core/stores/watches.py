@@ -1834,7 +1834,7 @@ class PollFailure:
 
     tenant_id: uuid.UUID
     consecutive_errors: int
-    paused_reason: Literal["access_revoked", "failed"] | None
+    paused_reason: Literal["access_revoked", "agent_archived", "failed"] | None
 
 
 async def poll_failed(
@@ -1843,6 +1843,7 @@ async def poll_failed(
     lease: str,
     *,
     revoked: bool,
+    revoked_reason: Literal["access_revoked", "agent_archived"] = "access_revoked",
     now: datetime,
     capped: bool = False,
     daily_cap: DailyCap | None = None,
@@ -1859,8 +1860,8 @@ async def poll_failed(
     if row is None or row.lease_owner != lease:
         return None
     if revoked:
-        await pause_watch(session, watch_id, reason="access_revoked")
-        return PollFailure(row.tenant_id, row.consecutive_errors, "access_revoked")
+        await pause_watch(session, watch_id, reason=revoked_reason)
+        return PollFailure(row.tenant_id, row.consecutive_errors, revoked_reason)
     interval = int(row.source_state.get("interval", 60))
     if capped:
         # A capped poll read its source, so it ends any run of errors.
@@ -2493,6 +2494,7 @@ async def claim_import_notice(
             reason.in_(
                 (
                     "access_revoked",
+                    "agent_archived",
                     "cap_reached",
                     "failed",
                     "tool_unlisted",
@@ -2642,6 +2644,8 @@ def notice_kind(status: str, state: dict[str, object]) -> str:
         return "credential_missing"
     if reason == "access_revoked":
         return "access_revoked"
+    if reason == "agent_archived":
+        return "agent_archived"
     if status == "paused" and reason == "failed":
         return "failed"
     if state.get("notice_state") == "daily_cap":

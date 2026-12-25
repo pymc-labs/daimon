@@ -177,18 +177,18 @@ def test_every_card_names_a_tool_by_its_title_and_no_title_is_markup() -> None:
         web_steps = view_of(turn.content, durations_ms={}).steps
     for app, lines in cards.items():
         assert [lines[0], *lines[2:]] == [
-            "☑️ Find a book (library)",
+            "☑️ Find a book",
             "☑️ Read a thread",
             "☑️ Search issues (tracker)",
         ], app
-    assert cards["discord"][1] == ("☑️ **Find** [x](https://e.example) <@1> 'y' # now (library)"), (
+    assert cards["discord"][1] == "☑️ **Find** [x](https://e.example) <@1> 'y' # now", (
         "backslashes aside, Discord shows the title as it was written"
     )
-    plain = "☑️ ∗∗Find∗∗ [x] (https://e.example) <@1> 'y' # now (library)"
+    plain = "☑️ ∗∗Find∗∗ [x] (https://e.example) <@1> 'y' # now"
     assert cards["teams"][1] == plain.replace("<", "‹").replace(">", "›")
     assert cards["slack"][1] == plain.replace("<", "&lt;").replace(">", "&gt;")
     assert [(step.label, step.detail) for step in (web_steps[0], *web_steps[2:])] == [
-        ("Find a book", "library"),
+        ("Find a book", None),
         ("Read a thread", None),
         ("Search issues", "tracker"),
     ]

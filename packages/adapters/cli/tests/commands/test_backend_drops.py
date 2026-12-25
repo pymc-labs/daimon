@@ -969,24 +969,25 @@ async def test_revert_restores_the_previous_model(operator):
         )
         return json.loads(output.getvalue())
 
-    argon = await change(backend="gemini", model="gemini-4-argon")
-    assert argon["model"] == "gemini-4-argon"
-    assert argon["preview"]["target_model"] == "gemini-4-argon"
+    carbon = await change(backend="gemini", model="gemini-4-carbon")
+    assert carbon["model"] == "gemini-4-carbon"
+    assert carbon["preview"]["target_model"] == "gemini-4-carbon"
     await change(backend="openai")
     reverted = await change(backend=None, revert=True)
     # The revert's preview is the previous model's.
-    assert reverted["preview"]["target_model"] == "gemini-4-argon"
+    assert reverted["preview"]["target_model"] == "gemini-4-carbon"
     restored = await revisions(operator)
-    assert (restored.backend, restored.model) == ("gemini", "gemini-4-argon")
+    assert (restored.backend, restored.model) == ("gemini", "gemini-4-carbon")
 
 
 @pytest.mark.parametrize(
     "options",
     [
-        {"backend": None, "model": "gemini-4-argon"},
-        {"backend": None, "model": "gemini-4-argon", "revert": True},
+        {"backend": None, "model": "gemini-4-carbon"},
+        {"backend": None, "model": "gemini-4-carbon", "revert": True},
         {"backend": "gemini", "model": "gemini-3.5-flash-lite"},
-        {"backend": "openai", "model": "gemini-4-argon"},
+        {"backend": "gemini", "model": "gemini-4-argon"},  # retired
+        {"backend": "openai", "model": "gemini-4-carbon"},
     ],
 )
 async def test_model_is_refused_where_it_does_not_apply(operator, options):

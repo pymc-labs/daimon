@@ -218,7 +218,7 @@ services:
         [ "$${#DAIMON_NOTEBOOK__ADMIN_SECRET}" -ge 32 ] &&
         [ -n "$$DAIMON_NOTEBOOK__ALLOWED_ORIGINS" ] ||
         { echo 'notebook settings missing or unsafe' >&2; exit 1; };
-        exec uv run python -m notebook_host
+        exec python -m notebook_host
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8001/health"]
       interval: 15s

@@ -215,6 +215,7 @@ async def card_case(db_committing_engine, db_clean, request):
             "channel_scoped": False,
             "door": {
                 "tools": [["change", "write"]],
+                "titles": {"change": "Save a change"},
                 "cards": {
                     "change": {
                         "question": "Save this change?",
@@ -461,7 +462,7 @@ async def test_only_the_asker_can_answer_once(card_case, answer_index, state, no
     assert result.result().allow is (state == "approved")
     if state == "denied":
         reason = result.result().deny_message
-        assert reason is not None and reason.startswith("The user denied ")
+        assert reason is not None and reason.startswith('The user denied "Save a change";')
         assert (
             await card.case.commit(card.case.claim(), seconds=2)
         ).outcome is not proofs.Outcome.CLAIMED
@@ -703,7 +704,7 @@ async def test_turn_ends_with_the_stored_notice(card_case, end, monkeypatch):
     if end == "stop":
         assert result.deny_message == REFUSE_WRITE_NEEDS_PERSON
     else:
-        assert result.deny_message.startswith("Nobody approved ")
+        assert result.deny_message.startswith('Nobody approved "Save a change" in time,')
     assert not any(isinstance(event, proofs.Press) for event in card.events)
     assert (await card.stored()).status == ("retired" if end == "stop" else "expired")
     notice = "Nothing changed." if end == "stop" else "Expired"
@@ -2286,6 +2287,21 @@ def _size(texts):
         ("item-a", "plain"),
         ("2026-01-15", "plain"),
         ("2024-02-29", "plain"),
+        ("2026-12-24T09:00:00Z", "date-time"),
+        ("2026-12-24T17:00+08:00", "date-time"),
+        ("2026-12-24T09:00:00.250Z", "date-time"),
+        ("2026-12-24T09:00", "date-time"),
+        ("2026-12-24T09:00:00.123456-08:00", "date-time"),
+        ("2026-02-31T09:00:00Z", "box"),
+        ("2026-12-24T25:00:00Z", "box"),
+        ("2026-12-24T09:00.5Z", "box"),
+        ("2026-12-24T09:00:00Z call +63 917 555 0101", "box"),
+        ("09:00", "box"),
+        ("Meet at 09:00", "box"),
+        ("a:b", "box"),
+        ("2026-12-24T09:00:00Z\n2026-12-25T09:00:00Z", "box"),
+        ("２０２６-１２-２４T０９:００:００Z", "box"),
+        ("2026-12-24T09:00:00+08:00[Asia/Manila]", "box"),
         ("5550-99-99", "box"),
         ("Recorded 5550-99-99", "box"),
         ("Recorded 2026-02-29", "box"),
@@ -2471,7 +2487,7 @@ def test_a_value_is_plain_only_when_discord_cannot_change_it(irreversible, value
         if drawn == "refused":
             assert _refuses({"name": recorded}, irreversible=irreversible)
             continue
-        shown = _plain(recorded) if form == "plain" else _box(f'"{recorded}"')
+        shown = _plain(recorded) if form in ("plain", "date-time") else _box(f'"{recorded}"')
         assert _drawn({"name": recorded}, irreversible=irreversible) == [
             (_TITLE, f"**Name**\n{shown}")
         ]

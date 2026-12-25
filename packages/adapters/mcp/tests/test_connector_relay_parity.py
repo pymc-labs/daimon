@@ -788,15 +788,15 @@ async def test_a_held_turn_sees_only_allowlisted_connectors(rig: Rig) -> None:
 
 
 @pytest.mark.parametrize(
-    ("mode", "room_fact", "private", "blocked_on"),
+    ("mode", "room_fact", "private", "blocked_on", "blocked_off"),
     [
-        ("on", RoomFacts(False, False, team_by_mark=True), False, True),
-        ("on", RoomFacts(True, False), False, True),
-        ("on", None, False, True),
-        ("on", RoomFacts(False, False), False, False),
-        ("on", RoomFacts(False, False, team_by_mark=True), True, False),
-        ("shadow", RoomFacts(False, False, team_by_mark=True), False, False),
-        ("off", RoomFacts(False, False, team_by_mark=True), False, False),
+        ("on", RoomFacts(False, False, team_by_mark=True), False, True, False),
+        ("on", RoomFacts(True, False), False, True, True),
+        ("on", None, False, True, True),
+        ("on", RoomFacts(False, False), False, False, False),
+        ("on", RoomFacts(False, False, team_by_mark=True), True, False, False),
+        ("shadow", RoomFacts(False, False, team_by_mark=True), False, False, False),
+        ("off", RoomFacts(False, False, team_by_mark=True), False, False, False),
     ],
 )
 async def test_an_existing_provider_turn_loses_its_identity_connector_in_a_team_room(
@@ -805,6 +805,7 @@ async def test_an_existing_provider_turn_loses_its_identity_connector_in_a_team_
     room_fact: RoomFacts | None,
     private: bool,
     blocked_on: bool,
+    blocked_off: bool,
 ) -> None:
     rig = await _make_rig(committing_sessionmaker, attended=True, private=private)
     key = "records"
@@ -828,7 +829,7 @@ async def test_an_existing_provider_turn_loses_its_identity_connector_in_a_team_
                 session, tenant_id=rig.tenant_id, target=FeatureTarget("workspace"),
                 key="spaces", value=spaces, set_by=None, surface="cli",
             )  # fmt: skip
-        blocked = blocked_on and spaces == "on"
+        blocked = blocked_on if spaces == "on" else blocked_off
         response = await rig.send("tools/list", key=key, relay=relay)
         assert bool(_result(response)["tools"]) is not blocked
         if blocked:

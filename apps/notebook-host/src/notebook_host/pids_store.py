@@ -19,6 +19,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -34,6 +35,8 @@ _log = logging.getLogger(__name__)
 _REGISTRY_MODE = 0o600
 """Explicit mode for pids.json — host-owned process state, not meant to be
 readable by any jailed slug now that ``data_dir`` is traversable (0711)."""
+
+_PYTHON_EXECUTABLE = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 
 
 class PidRecord(BaseModel):
@@ -96,14 +99,45 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _matches_notebook_argv(argv: list[str], slug: str) -> bool:
+    """Recognize only commands used by this host, with their own base URL."""
+    if not argv or argv.count("--base-url") != 1:
+        return False
+    base_url = argv.index("--base-url")
+    if base_url + 1 >= len(argv) or argv[base_url + 1] != f"/n/{slug}":
+        return False
+
+    executable = Path(argv[0]).name
+    if executable == "marimo":
+        command = argv[1:]
+    elif (
+        _PYTHON_EXECUTABLE.fullmatch(executable)
+        and len(argv) > 1
+        and "/" in argv[1]
+        and Path(argv[1]).name == "marimo"
+    ):
+        command = argv[2:]
+    elif (
+        executable == "uv"
+        and len(argv) >= 5
+        and argv[1:3] == ["run", "--with"]
+        and argv[3].startswith("marimo==")
+        and argv[4] == "marimo"
+    ):
+        command = argv[5:]
+    else:
+        return False
+    return len(command) >= 2 and command[0] == "-q" and command[1] in ("edit", "run")
+
+
 def _pid_matches_record(rec: PidRecord) -> bool:
     """True when ``/proc/<pid>/cmdline`` still identifies the process as ``rec``'s marimo.
 
     Liveness alone is not identity — PIDs are recycled by the OS, so a
     persisted record can point at a number the kernel has since handed to an
-    unrelated process. This reads the live process's argv and requires both
-    the ``marimo`` token and the exact ``/n/<slug>`` value passed to
-    ``--base-url`` (``spawn_marimo``), so the check is specific to *that*
+    unrelated process. This reads the live process's argv and requires one
+    of the host's command prefixes and the exact ``/n/<slug>`` value directly
+    after ``--base-url`` (``spawn_marimo``), so the check is specific to *that*
     slug's subprocess, not merely "some marimo". A PID we cannot identify —
     ``/proc`` entry gone, or unreadable — must not be signalled.
 
@@ -118,7 +152,7 @@ def _pid_matches_record(rec: PidRecord) -> bool:
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         return False
     argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
-    return "marimo" in argv and f"/n/{rec.slug}" in argv
+    return _matches_notebook_argv(argv, rec.slug)
 
 
 def reap_orphans(path: Path, *, term_wait_seconds: float = 5.0) -> list[PidRecord]:

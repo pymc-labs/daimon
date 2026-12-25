@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 import anthropic
@@ -44,6 +45,7 @@ from daimon.core.stores.access_policy import (
     set_access_policy,
 )
 from daimon.core.stores.agent_avatars import normalize_agent_name
+from daimon.core.stores.mcp_tokens import revoke_agent_tokens
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -216,6 +218,12 @@ async def archive_channel_copy(
             raise ChannelCopyArchiveRefused(refusal)
         await archive_agent(
             client, live.id, scope=resource_scope(tenant_id=str(tenant_id)), records=records
+        )
+        await revoke_agent_tokens(
+            session,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=live.id),
+            now=datetime.now(UTC),
         )
         updated = without_agent_rules(policy, remaining)
         if updated != policy:

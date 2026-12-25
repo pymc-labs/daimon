@@ -16,6 +16,12 @@ CASES: list[tuple[str, dict[str, object], str, str]] = [
     ("paused", {"reason": "source_changed"}, "source_changed", "changed on its server"),
     ("paused", {"reason": "credential_missing"}, "credential_missing", "read-only key"),
     ("paused", {"reason": "access_revoked"}, "access_revoked", "owner access was revoked"),
+    (
+        "paused",
+        {"reason": "agent_archived"},
+        "agent_archived",
+        "its agent was archived. Make a new watch with another agent.",
+    ),
     ("paused", {"reason": "failed"}, "failed", "could not check its source for a day"),
     (
         "active",

@@ -219,8 +219,9 @@ MCP checks admin or owner status on every request. Demotion or removal stops
 the key on the next request. Leaving the server alone doesn't revoke access.
 An admin must remove ownership. Running sessions keep their one-hour credential.
 
-**Details → Coding keys** lists live keys. Owners can view and revoke their own.
-Admins can manage all of them. Copy the token at creation. It's shown once.
+**Details → Coding keys** lists live keys. Owners can view and revoke their own;
+admins manage all. Copy each token when shown; it appears once.
+Archiving an agent or channel copy revokes its keys.
 
 After a [workspace move](operations.md#move-to-another-anthropic-workspace),
 MCP uses `workspace_move_map` to recognize keys issued before the agent was

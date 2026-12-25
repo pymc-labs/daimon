@@ -1,11 +1,13 @@
 {
   "description": [
-    "Read every message from since up to (not including) until, oldest first.",
+    "Read permitted messages from since up to (not including) until, oldest first.",
     "",
     "Takes up to 20 channel ids and ISO 8601 times with a time zone. With threads, it",
     "also reads each thread under them, active or archived, that you can open; exclude",
     "names channels or threads to leave out. Returns the whole window or fails: never",
-    "part of it. It fails over 5,000 messages or 4 MiB, so read a shorter window.",
+    "part of it. Sealed thread notices and forwarded text are withheld. An unreadable",
+    "channel or public thread fails the window. It fails over 5,000 messages or 4 MiB,",
+    "so read a shorter window.",
     "Discord only."
   ],
   "parameters": {

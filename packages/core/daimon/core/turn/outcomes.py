@@ -127,7 +127,7 @@ class TurnObservation:
     progress_plans: bool = field(default=False, kw_only=True)
     """Progress plans resolved on for this turn: its card draws the agent's plan."""
     tool_server_names: bool = field(default=True, kw_only=True)
-    """Whether tool lines name the MCP server a tool belongs to."""
+    """Whether tool lines for untitled tools include their MCP server name."""
     tool_titles: Mapping[str, Mapping[str, str]] = field(
         default_factory=dict[str, Mapping[str, str]], kw_only=True
     )
@@ -494,7 +494,7 @@ def observe_turn(
 
 
 def tool_server_names_shown() -> bool:
-    """Whether the running turn's tool lines name the MCP server (unless a setting hides it)."""
+    """Whether the running turn's tool lines can include MCP server names."""
     observation = current_outcome.get()
     return observation is None or observation.tool_server_names
 

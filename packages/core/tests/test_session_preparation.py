@@ -5020,7 +5020,7 @@ async def test_a_conversations_model_choice_is_frozen_kept_and_dropped_by_replac
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "the frozen session can't change model"
     assert second.continuity.applied == ("model",), "the work is carried over as for any model edit"
-    assert transport.state.sessions[second.ma_session_id].agent.model.id == "claude-opus-5-5"
+    assert transport.state.sessions[second.ma_session_id].agent.model.id == "claude-opus-5-6"
     assert transport.state.ma.agents[_AGENT_ID]["model"] == {"id": _MODEL}, (
         "the stored agent is never edited"
     )

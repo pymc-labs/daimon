@@ -6,10 +6,11 @@ order `CARD_SECTIONS` gives; this module owns the words and that order so the
 cards cannot drift, and each adapter adds only its own markup.
 
 A tool line names the tool: by its title where Daimon knows one (its own tools and an
-attached server's reviewed ones, `_named`), else by its code name spelled out. The icon
-alone says whether it runs, finished or failed. Its arguments stay off the card, because they can
-hold anything a model or a person typed, keys included. One exception is a call to a
-connection, which names the connection and its tool. The other is a short
+attached server's reviewed ones, `_named`), else by its code name spelled out with the
+server name when enabled. The icon alone says whether it runs, finished or failed.
+Its arguments stay off the card, because they can hold anything a model or a person
+typed, keys included. One exception is a call to a connection, which names the
+connection and its tool. The other is a short
 allowlist of the sandbox's own built-in tools, each showing one field
 that says where it looked and cannot carry a secret on its own: the search
 query, the web page's host name, the file's base name (`_DETAILS`).
@@ -25,7 +26,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, PROXY_TOOL_NAME
-from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line
+from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line, reviewed_tool_title
 from daimon.core.turn.outcomes import (
     current_outcome,
     server_tool_title,
@@ -308,27 +309,26 @@ def _named(call: ToolUseBlock) -> tuple[str, str, str | None]:
     printable characters, and each adapter escapes its own markup. Daimon's search proxy
     shows the tool it runs, only ever in Daimon's own words for it.
     """
-    name, title = call.name, None
+    name = call.name
     ran, server = called_tool(call)
     if server != call.mcp_server_name:  # a connection's tool, by the names the agent gave
         name = one_line(ran)
-        title = server_tool_title((server or "").strip().casefold(), ran)
+        title = one_line(server_tool_title((server or "").strip().casefold(), ran) or "")
         server = _one_line(server or "", _DETAIL_MAX_CHARS)
-    elif server == DAIMON_SERVER_NAME:
+    else:
         inner: object = call.input.get("name")
-        if name == PROXY_TOOL_NAME and isinstance(inner, str) and inner in DAIMON_TOOL_TITLES:
+        if (
+            server == DAIMON_SERVER_NAME
+            and name == PROXY_TOOL_NAME
+            and isinstance(inner, str)
+            and inner in DAIMON_TOOL_TITLES
+        ):
             name = inner
-        title = DAIMON_TOOL_TITLES.get(name)
-        if title is not None:
-            server = None
-    elif server:
-        title = server_tool_title(server, name)
+        title = reviewed_tool_title(server, name)
     icon, spelled_out = _humanize(name)
-    return (
-        icon,
-        _clip(one_line(title or "") or spelled_out),
-        (server if server and tool_server_names_shown() else None),
-    )
+    if title:
+        return icon, _clip(title), None
+    return icon, _clip(spelled_out), server if server and tool_server_names_shown() else None
 
 
 def _humanize(name: str) -> tuple[str, str]:

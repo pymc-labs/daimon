@@ -6,6 +6,7 @@ import asyncio
 import re
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 import anthropic
@@ -26,10 +27,12 @@ from daimon.core.channel_changes import ChannelActor
 from daimon.core.channel_copies import ChannelCopyArchiveRefused
 from daimon.core.channel_settings import retire_channel_copy
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import Role
+from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.testing.factories import make_account, make_tenant
@@ -139,12 +142,33 @@ async def test_a_closing_channels_copy_is_archived_with_its_rule_and_default(
         )
     assert not world.archived(COPY), "a refusal archives nothing"
 
+    copy_id = next(
+        agent_id for agent_id, agent in world.state.agents.items() if agent["name"] == COPY
+    )
+    key_id = uuid.uuid4()
+    other_key_id = uuid.uuid4()
+    async with committing_sessionmaker.begin() as session:
+        for jti, agent_id in ((key_id, copy_id), (other_key_id, "agent_shared")):
+            await create_mcp_token_row(
+                session,
+                jti=jti,
+                account_id=world.account_id,
+                tenant_id=world.tenant_id,
+                agent_id=str(derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=agent_id)),
+                label=None,
+                created_at=datetime.now(UTC),
+                purpose="coding",
+            )
     done = await _archive_channel_copy_impl(runtime, world.auth(), name=COPY, channel_id=ROOM)
     assert (done.name, done.closed_channel_id) == (COPY, ROOM), done
     assert world.archived(COPY), "the copy is archived"
     async with committing_sessionmaker() as session:
         policy = await load_access_policy(session, tenant_id=world.tenant_id)
         _, channels = await list_propagations_for_tenant(session, tenant_id=world.tenant_id)
+        copy_key = await get_mcp_token(session, jti=key_id)
+        other_key = await get_mcp_token(session, jti=other_key_id)
+    assert copy_key is not None and copy_key.revoked_at is not None
+    assert other_key is not None and other_key.revoked_at is None
     assert COPY not in policy.agent_rules, "its rule is gone"
     assert policy.channel_rules == {ROOM: OWN}, "the channel keeps its rule, answering nothing"
     assert {row.channel_id: row.agent_name for row in channels} == {OTHER: "shared"}, (

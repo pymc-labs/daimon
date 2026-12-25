@@ -22,6 +22,7 @@ from typing import cast
 import discord
 import structlog
 from anthropic import NotFoundError, PermissionDeniedError
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
@@ -134,6 +135,10 @@ from starlette.responses import Response
 
 class PollAccessRevoked(ValueError):
     pass
+
+
+class PollAgentArchived(PollAccessRevoked):
+    """The watch's executing agent was archived."""
 
 
 class CredentialMissing(Exception):
@@ -492,6 +497,18 @@ async def authorize_poll(
     return auth, read
 
 
+async def _checked_watch_agent(runtime: McpRuntime, watch: WatchRow) -> BetaManagedAgentsAgent:
+    agent = await retrieve_agent(
+        runtime.client,
+        watch.agent_id,
+        scope=resource_scope(tenant_id=str(watch.tenant_id)),
+        records=runtime.session_factory,
+    )
+    if agent.archived_at is not None:
+        raise PollAgentArchived("Agent archived")
+    return agent
+
+
 async def authorize_source(
     runtime: McpRuntime,
     watch: WatchRow,
@@ -532,12 +549,7 @@ async def authorize_source(
         raise ToolFailedForNow("Daimon couldn't check the watch owner's membership. Try again.")
     if not subject.verified_membership:
         raise PollAccessRevoked("Watch membership revoked")
-    agent = await retrieve_agent(
-        runtime.client,
-        watch.agent_id,
-        scope=resource_scope(tenant_id=str(watch.tenant_id)),
-        records=runtime.session_factory,
-    )
+    agent = await _checked_watch_agent(runtime, watch)
     ref = build_agent_ref(agent.name, agent.metadata)
     auth = AuthIdentity(
         account_id=watch.owner_account_id,
@@ -716,12 +728,7 @@ async def _authorize_web_poll(
         or visitor
     ):
         raise PollAccessRevoked("Watch owner unavailable")
-    agent = await retrieve_agent(
-        runtime.client,
-        watch.agent_id,
-        scope=resource_scope(tenant_id=str(watch.tenant_id)),
-        records=runtime.session_factory,
-    )
+    agent = await _checked_watch_agent(runtime, watch)
     auth = AuthIdentity(
         account_id=watch.owner_account_id,
         tenant_id=watch.tenant_id,
@@ -1088,6 +1095,9 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
                         AccessPolicyUnreadable,
                     ),
                 ),
+                revoked_reason="agent_archived"
+                if isinstance(exc, PollAgentArchived)
+                else "access_revoked",
                 now=datetime.now(UTC),
             )
             if floor:

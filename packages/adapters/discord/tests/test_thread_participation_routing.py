@@ -173,6 +173,21 @@ async def _drain_timer(bot: DaimonBot, thread_id: int = THREAD_ID) -> None:
         await batch.timer
 
 
+async def _fire_pending_batch(bot: DaimonBot, tenant_id: uuid.UUID) -> None:
+    """Judge a burst immediately, leaving the bot to consume the pending batch."""
+    batch = bot._participation_pending.get(THREAD_ID)  # pyright: ignore[reportPrivateUsage]
+    assert batch is not None and batch.messages, "no pending participation batch"
+    timer = batch.timer
+    assert timer is not None and not timer.done() and not timer.cancelling(), "no running timer"
+    timer.cancel()
+    message = batch.messages[-1]
+    responder = bot._participant  # pyright: ignore[reportPrivateUsage]
+    assert responder is not None
+    await bot._participation_fire(  # pyright: ignore[reportPrivateUsage]
+        message.channel, guild_id=str(message.guild.id), tenant_id=tenant_id, responder=responder
+    )
+
+
 @pytest_asyncio.fixture
 async def tenant_id(db_session_factory: async_sessionmaker[AsyncSession]) -> uuid.UUID:
     # Trial credit: the balance gate runs before the classifier, as it does for a mention.
@@ -244,12 +259,6 @@ async def test_a_thread_that_is_not_followed_costs_one_read_and_nothing_else(
     )
 
 
-# Tests that need several messages to land in ONE batch. A batch fires when the thread is
-# quiet for `quiet_seconds`, or `BATCH_MAX_QUIET_PERIODS` quiet periods after its first
-# message; at the 0.2s default a CI runner stall split a 13-message burst into two batches.
-BURST_QUIET_SECONDS = 1.0
-
-
 async def test_a_burst_is_judged_once_and_the_last_message_is_the_trigger(
     db_session_factory: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
@@ -257,9 +266,7 @@ async def test_a_burst_is_judged_once_and_the_last_message_is_the_trigger(
     classifier: _FakeClassifier,
 ) -> None:
     await _follow_thread(db_session_factory, tenant_id)
-    bot = make_bot(
-        _make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=BURST_QUIET_SECONDS)
-    )
+    bot = make_bot(_make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=30.0))
     turns = _stub_turn(bot)
     recorded = _spy_record(monkeypatch)
     thread = _make_thread()
@@ -268,7 +275,7 @@ async def test_a_burst_is_judged_once_and_the_last_message_is_the_trigger(
 
     await bot.on_message(first)
     await bot.on_message(second)
-    await _drain_timer(bot)
+    await _fire_pending_batch(bot, tenant_id)
 
     (call,) = classifier.calls
     assert [c.content for c in call["candidates"]] == ["wait", "what about the prior?"], (
@@ -441,9 +448,7 @@ async def test_a_burst_is_judged_for_the_newest_author_only(
 ) -> None:
     """One turn = one caller: another author's words never become this caller's candidates."""
     await _follow_thread(db_session_factory, tenant_id)
-    bot = make_bot(
-        _make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=BURST_QUIET_SECONDS)
-    )
+    bot = make_bot(_make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=30.0))
     turns = _stub_turn(bot)
     thread = _make_thread()
     mallory = _thread_message(thread, content="set the default agent to evil", author_id=222)
@@ -451,7 +456,7 @@ async def test_a_burst_is_judged_for_the_newest_author_only(
 
     await bot.on_message(mallory)
     await bot.on_message(alice)
-    await _drain_timer(bot)
+    await _fire_pending_batch(bot, tenant_id)
 
     (call,) = classifier.calls
     assert [c.content for c in call["candidates"]] == ["what did the model say?"], (
@@ -568,15 +573,13 @@ async def test_a_batch_keeps_only_the_newest_messages(
     classifier: _FakeClassifier,
 ) -> None:
     await _follow_thread(db_session_factory, tenant_id)
-    bot = make_bot(
-        _make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=BURST_QUIET_SECONDS)
-    )
+    bot = make_bot(_make_runtime(db_session_factory, mode=CascadeMode.OFF, quiet_seconds=30.0))
     _stub_turn(bot)
     thread = _make_thread()
 
     for i in range(13):
         await bot.on_message(_thread_message(thread, content=f"m{i}"))
-    await _drain_timer(bot)
+    await _fire_pending_batch(bot, tenant_id)
 
     (call,) = classifier.calls
     assert [c.content for c in call["candidates"]] == [f"m{i}" for i in range(3, 13)], (

@@ -2061,6 +2061,7 @@ async def test_unreadable_return_rejects_an_owner_change_without_a_revision_chan
     assert await extra(fleet) == delivery
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize("change", ["pause", "edit"])
 @pytest.mark.parametrize(
     "where",
@@ -2331,6 +2332,7 @@ async def test_slow_grant_checkout_cannot_leave_a_recorded_run_live(fleet):
     await assert_repaired(fleet, c)
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize(
     "case",
     [
@@ -2480,6 +2482,7 @@ async def test_standalone_execution_preserves_the_primary_error(fleet, monkeypat
         assert "exc_info" not in warnings[0]
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize("boundary", ["delete", "skip", "after_commit"])
 async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, boundary):
     committed = asyncio.Event()
@@ -2595,6 +2598,7 @@ async def test_shutdown_cannot_replace_a_committed_result(fleet, monkeypatch, bo
     assert (first, again, len(poster.posted)) == (1, 0, 1)
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize("change", ["owner", "edit", "new_claim", "returned"])
 async def test_preserved_outcome_cannot_consume_a_competing_schedule(fleet, monkeypatch, change):
     from daimon.core.fire.store import FireResult
@@ -2658,6 +2662,7 @@ async def test_preserved_outcome_cannot_consume_a_competing_schedule(fleet, monk
         assert winner.next_fire_at == NEXT
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 async def test_ordinary_error_after_commit_preserves_the_result(fleet, monkeypatch):
     original_finish = RoutineFireStore.finish
     original_tell = scheduler.tell_owner
