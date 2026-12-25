@@ -13,14 +13,18 @@ from daimon.core.stores.domain import SelfHostedSetupRow, TenantBackendPolicy
 from mux.contracts.ids import ModelRef
 
 
+def _models(offer, **kwargs):
+    return _list_models_impl(offer, **kwargs)["models"]
+
+
 def _offer(*enabled):
     policy = TenantBackendPolicy(tenant_id=uuid.uuid4(), revision="1", enabled_backends=enabled)
     return ModelOffer(policy=policy, selfhosted=None)
 
 
 def test_list_models_names_every_enabled_model_with_its_price_and_every_name_resolves():
-    listed = _list_models_impl(_offer("anthropic", "openai", "gemini"))
-    by_id = {row["id"]: row for row in listed if isinstance(row, dict)}
+    listed = _models(_offer("anthropic", "openai", "gemini"), limit=100)
+    by_id = {row["id"]: row for row in listed}
     assert by_id["gpt-6-luna"]["name"] == "GPT-6 Luna" and "$" in str(by_id["gpt-6-luna"]["price"])
     for model_id in ("claude-opus-5-5", "gpt-6-astra", "gemini-4-carbon"):
         assert model_id in by_id
@@ -41,8 +45,8 @@ def test_list_models_names_every_enabled_model_with_its_price_and_every_name_res
     ],
 )
 def test_list_models_lists_only_the_tenants_enabled_providers(enabled, providers):
-    listed = _list_models_impl(_offer(*enabled))
-    assert {row["provider"] for row in listed if isinstance(row, dict)} == providers
+    listed = _models(_offer(*enabled), limit=100)
+    assert {row["provider"] for row in listed} == providers
 
 
 def test_list_models_lists_the_gateway_models_its_harness_offers_with_their_price():
@@ -79,9 +83,9 @@ def test_list_models_lists_the_gateway_models_its_harness_offers_with_their_pric
         tenant_id=tenant_id, revision="1", enabled_backends=("anthropic", "selfhosted")
     )
 
-    listed = _list_models_impl(ModelOffer(policy, SelfhostedOffer(setup, (flash,))))
+    listed = _models(ModelOffer(policy, SelfhostedOffer(setup, (flash,))), limit=100)
 
-    rows = [row for row in listed if isinstance(row, dict) and row["provider"] == "selfhosted"]
+    rows = [row for row in listed if row["provider"] == "selfhosted"]
     assert rows == [
         {
             "name": "Flash",
@@ -90,3 +94,17 @@ def test_list_models_lists_the_gateway_models_its_harness_offers_with_their_pric
             "price": "~$1 input / $2 output per million tokens",
         }
     ]
+
+
+def test_list_models_narrows_by_query_and_says_how_many_more_it_left_out():
+    offer = _offer("anthropic", "openai", "gemini")
+    everything = _list_models_impl(offer, limit=100)
+    total = len(everything["models"])
+    assert total > 3 and everything["more"] == 0
+
+    cut = _list_models_impl(offer, limit=3)
+    assert len(cut["models"]) == 3 and cut["more"] == total - 3
+    assert _list_models_impl(offer)["more"] == max(total - 25, 0)
+
+    luna = _list_models_impl(offer, query="LUNA")
+    assert [row["id"] for row in luna["models"]] == ["gpt-6-luna"] and luna["more"] == 0

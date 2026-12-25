@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -28,13 +29,21 @@ Operation = Literal["list", "read", "delete"]
 STATUS = {"not_found": 404, "changed": 409, "too_large": 413}
 
 
+def own_paths(text: str, work: Path) -> str:
+    """`text`, written for every kind of agent, naming this computer's folders instead of the
+    managed ones, which do not exist here."""
+    outputs = str(work / OUTPUT_DIRECTORY)
+    folders = {"/mnt/session/outputs": outputs, "/workspace/outputs": outputs, "/root/work": work}
+    named = "|".join(folders)
+    return re.sub(rf"(?<![\w./-])(?:{named})(?![\w-])", lambda m: str(folders[m[0]]), text)
+
+
 def outputs_note(work: Path) -> str:
-    """Map the shared output guidance onto this harness's directories."""
     outputs = work / OUTPUT_DIRECTORY
     return (
-        f"On this computer, /mnt/session/outputs is {outputs} and /root/work is {work}. "
-        f"Files you save in {outputs} are attached to your reply; "
-        f"file tools take paths relative to {work}, such as {OUTPUT_DIRECTORY}/report.pdf."
+        f"Files you save in {outputs} are attached to your reply; keep working files in {work}. "
+        f"File tools take paths relative to {work}, such as {OUTPUT_DIRECTORY}/report.pdf. "
+        "A skill that names /mnt/session/outputs or /root/work means these two folders."
     )
 
 

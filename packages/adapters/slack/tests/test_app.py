@@ -64,6 +64,7 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.stores.turn_card_intents import list_recoverable_turn_card_intents
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.ceiling import TURN_CEILING_S
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import Billed, BillingPosture
 from daimon.core.turn.prepare import ContinuityOutcome
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
@@ -3329,6 +3330,53 @@ async def test_orchestrate_tenant_cap_when_exhausted_sends_ephemeral_and_skips_t
     assert shed_logs[0]["in_flight"] == cap and shed_logs[0]["cap"] == cap, (
         "the shed log must carry the in-flight count and cap for the operator"
     )
+
+
+@pytest.mark.parametrize(
+    ("refused", "event_name"),
+    [
+        (AdmissionDenied(reason="cap_exceeded"), "turn.skipped.over_cap"),
+        (AdmissionDenied(reason="membership_unavailable"), "turn.skipped.membership_unavailable"),
+        (
+            AdmissionDenied(reason="backend_unsupported", cause="agent_backend", provider="openai"),
+            "turn.skipped.backend_unsupported",
+        ),
+    ],
+)
+async def test_a_refusal_is_logged_as_its_own_reason(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    refused: AdmissionDenied,
+    event_name: str,
+) -> None:
+    await provision_tenant(db_session_factory, platform="slack", workspace_id="T_REFUSED")
+    app, _ = make_orchestrate_app(db_session_factory)
+    event = {
+        "type": "app_mention",
+        "ts": "9.1",
+        "event_ts": "9.1",
+        "channel": "C_REFUSED",
+        "user": "U_REFUSED",
+        "text": "<@U_BOT> hi",
+    }
+    with (
+        patch("daimon.adapters.slack.app.admit", new_callable=AsyncMock, side_effect=refused),
+        structlog.testing.capture_logs() as captured,
+    ):
+        await app._run_thread_turn(  # pyright: ignore[reportPrivateUsage]
+            event,
+            channel="C_REFUSED",
+            web_client=fake_slack_web_client.client,
+            tenant_id=derive_tenant_uuid(platform="slack", workspace_id="T_REFUSED"),
+            thread_id="9.1",
+            team_id="T_REFUSED",
+        )
+    skipped = [row for row in captured if row["event"].startswith("turn.skipped.")]
+    assert [row["event"] for row in skipped] == [event_name]
+    assert (skipped[0].get("cause"), skipped[0].get("provider")) == (
+        refused.cause,
+        refused.provider,
+    ), "the cause says what to fix"
 
 
 async def test_orchestrate_first_turn_when_no_agent_configured_posts_guidance_and_skips_turn(

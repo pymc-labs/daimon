@@ -7,7 +7,9 @@ import contextlib
 
 import pytest
 import structlog
+from daimon.core.tool_safety import ToolCall
 from daimon.core.turn import driver
+from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.turn_fakes import (
@@ -18,7 +20,13 @@ from daimon.testing.turn_fakes import (
     run_turn_on_leg,
 )
 
-from .conftest import make_agent_message, make_end_turn, make_status_idle, make_tool_use
+from .conftest import (
+    make_agent_message,
+    make_end_turn,
+    make_requires_action,
+    make_status_idle,
+    make_tool_use,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -77,6 +85,32 @@ async def test_silence_with_a_tool_call_open_is_logged_as_such() -> None:
     stalls = [entry for entry in logs if entry["event"] == "turn.would_stall"]
     assert len(stalls) == 2
     assert all(entry["tool_open"] is True for entry in stalls)
+
+
+async def test_the_wait_for_an_approval_is_no_silence() -> None:
+    """The provider waits for the person there; it is measured again once they answered."""
+    fake = FakeAnthropic()
+    fake.beta.sessions.events.stream_scripts = [
+        [
+            YieldEvent(make_tool_use(event_id="tu_1", name="bash")),
+            YieldEvent(
+                make_status_idle(
+                    event_id="i1", stop_reason=make_requires_action(event_ids=["tu_1"])
+                )
+            ),
+            YieldEvent(make_status_idle(event_id="end", stop_reason=make_end_turn())),
+        ],
+    ]
+
+    async def slowly(_call: ToolCall) -> ToolConfirmationResult:
+        await asyncio.sleep(0.3)
+        return ToolConfirmationResult(allow=True)
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            await run_turn_on_leg(fake, tool_confirmation=PolicyApproval(decide=slowly))
+
+    assert _would_stall(logs) == []
 
 
 async def test_each_step_is_logged_once_a_turn() -> None:

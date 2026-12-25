@@ -409,7 +409,13 @@ def _admission_refusal(
     if isinstance(err, MAResolverMissError):
         log.warning("teams.resolver.miss", kind=err.kind, daimon_tag=err.daimon_tag)
         return _resolver_miss(nouns)
-    log.info(_DENIALS[err.reason], tenant_id=str(tenant_id))
+    log.info(
+        _DENIALS[err.reason],
+        tenant_id=str(tenant_id),
+        cause=err.cause,
+        provider=err.provider,
+        site=err.site,
+    )
     # A protected channel hears nothing, a refusal included.
     if err.reason == "writers_none":
         return None

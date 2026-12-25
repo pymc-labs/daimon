@@ -279,6 +279,14 @@ def test_unavailable_membership_asks_the_mcp_caller_to_retry() -> None:
     assert "Ask an admin" not in text
 
 
+def test_a_busy_agent_server_asks_the_mcp_caller_to_retry() -> None:
+    denied = AdmissionDenied(
+        reason="backend_unsupported", cause="provider_busy", provider="selfhosted"
+    )
+    text = agent_chat._denied_text(denied, "Nothing was sent.")
+    assert "agent server is busy" in text and text.endswith("in a minute. Nothing was sent.")
+
+
 def _auth(agent_id: uuid.UUID | None = _AGENT_UUID) -> AuthIdentity:
     return auth_identity(_ACCOUNT_ID, _TENANT_ID, role=Role.USER, agent_id=agent_id)
 

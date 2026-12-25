@@ -20,6 +20,7 @@ from daimon_harness.relay import (
     USAGE_UNKNOWN,
     ModelRelay,
     Usage,
+    fields,
     forward,
     input_estimate,
     meter,
@@ -78,7 +79,7 @@ async def call(
     path: str | None = None,
     requests: int = 1,
     target: Provider | None = None,
-    options: dict[str, str | bool | None] | None = None,
+    options: dict[str, str | bool | int | None] | None = None,
 ) -> Call:
     """Serve a relay for provider `fake` and post `requests` times as the loop would.
 
@@ -343,6 +344,25 @@ MESSAGES_EXPECTED = Usage(50, 4, 9, 3, 6, 1, "0.01", "Anthropic", "gen-m")
             ),
             id="chat-own-key-adds-the-upstream-cost",
         ),
+        pytest.param(  # DeepInfra behind OpenRouter counts more reasoning than output
+            "chat_completions",
+            "application/json",
+            json.dumps(
+                {
+                    "id": "gen-c",
+                    "provider": "DeepInfra",
+                    "usage": {
+                        "prompt_tokens": 1200,
+                        "completion_tokens": 238,
+                        "cost": 0.0002,
+                        "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 300},
+                        "completion_tokens_details": {"reasoning_tokens": 274},
+                    },
+                }
+            ).encode(),
+            Usage(1200, 900, 238, 238, 300, 0, "0.0002", "DeepInfra", "gen-c"),
+            id="chat-more-reasoning-than-output",
+        ),
         pytest.param(
             "responses",
             "text/event-stream",
@@ -391,6 +411,33 @@ async def test_meters_read_gateway_usage(
     result = await call(httpx.MockTransport(respond), style)
     assert result.response is not None and result.response.content == answer
     assert usage_of(result) == expected
+
+
+@pytest.mark.parametrize("cached,written", [(101, 0), (0, 101), (60, 41)])
+@pytest.mark.parametrize("price", ["table", "reported"])
+@pytest.mark.parametrize("cost", ["0.5", None])
+async def test_more_cached_input_than_input_bills_only_by_a_reported_cost(
+    cached: int, written: int, price: PriceSource, cost: str | None
+) -> None:
+    """Such a split would price wrong, so the estimate stands in for it."""
+    details: JsonValue = {"cached_tokens": cached, "cache_write_tokens": written}
+    counts: JsonValue = {
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "cost": cost,
+        "prompt_tokens_details": details,
+    }
+    body = {"id": "gen-c", "choices": [{"finish_reason": "stop"}], "usage": counts}
+    result = await call(
+        httpx.MockTransport(lambda _: httpx.Response(200, json=body)),
+        "chat_completions",
+        price=price,
+    )
+    usage = usage_of(result)
+    if price == "reported" and cost is not None:
+        assert usage == Usage(100, 0, 20, 0, None, 0, cost, None, "gen-c")
+    else:
+        assert usage.estimated and (usage.input_tokens, usage.cost_usd) != (100, cost)
 
 
 async def test_free_provider_reports_zero_cost() -> None:
@@ -536,7 +583,7 @@ def extras_provider(style: ApiStyle) -> Provider:
 
 
 async def sent_upstream(
-    style: ApiStyle, body: dict[str, JsonValue], options: dict[str, str | bool | None]
+    style: ApiStyle, body: dict[str, JsonValue], options: dict[str, str | bool | int | None]
 ) -> dict[str, JsonValue]:
     """The body the fake model server received for `body` posted under a grant with `options`."""
     fake = FakeModelServer()
@@ -561,6 +608,20 @@ async def test_a_grant_with_search_appends_the_search_tool(style: ApiStyle) -> N
     assert got == {**sent, "tools": [READ, SEARCH]}
     only = await sent_upstream(style, {"model": "m"}, {"web_search": True})
     assert only == {"model": "m", "tools": [SEARCH]}
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_a_request_asks_for_at_least_the_grants_output(style: ApiStyle) -> None:
+    """pi trims a limit by guessing tokens from characters; a guess too high left one token."""
+    limit = {
+        "chat_completions": "max_completion_tokens",
+        "responses": "max_output_tokens",
+        "messages": "max_tokens",
+    }[style]
+    for asked, sent in ((1, 4096), (8192, 8192)):
+        got = await sent_upstream(style, {"model": "m", limit: asked}, {"min_output": 4096})
+        assert got == {"model": "m", limit: sent}
+    assert await sent_upstream(style, {"model": "m"}, {"min_output": 4096}) == {"model": "m"}
 
 
 @pytest.mark.parametrize("style", STYLES)
@@ -641,6 +702,10 @@ RECORD: dict[str, JsonValue] = {
         (
             {**RECORD, "num_search_results": 5, "is_byok": True, "upstream_inference_cost": 0.01},
             Usage(40, 8, 11, 3, None, 1, "0.010123", "Upstream", "gen-1"),
+        ),
+        (
+            {**RECORD, "native_tokens_completion": 150, "native_tokens_reasoning": 161},
+            Usage(40, 8, 150, 150, None, 0, "0.000123", "Upstream", "gen-1"),
         ),
         ({**RECORD, "native_tokens_completion": None}, None),
     ],
@@ -733,10 +798,13 @@ async def test_an_estimate_is_replaced_by_the_record_that_appears_later(
         events.append(data)
 
     gateway = replace(provider("chat_completions"), usage_lookup="generation")
-    relay_module.keep_looking(provider("chat_completions"), {}, emit, "r1", "m", "gen-1")
+    estimate = relay_module.usage_record(
+        "r1", "m", Usage(50, 0, 9, 0, generation_id="gen-1", estimated=True)
+    )
+    relay_module.keep_looking(provider("chat_completions"), {}, emit, estimate)
     assert "r1" not in relay_module.settling, "a provider without a lookup is never asked"
-    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1", age=0.0015)
-    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1")  # once per request
+    relay_module.keep_looking(gateway, {}, emit, estimate, age=0.0015)  # a start
+    relay_module.keep_looking(gateway, {}, emit, estimate)  # once per request
     await relay_module.settling["r1"]
     assert "r1" not in relay_module.settling
     if recorded:
@@ -749,7 +817,39 @@ async def test_an_estimate_is_replaced_by_the_record_that_appears_later(
             }
         ]
     else:
-        assert (len(asks), events) == (2, []), "only the marks past its age are asked"
+        assert (len(asks), events) == (3, []), "at once, then at the marks past its age"
+
+
+@pytest.mark.parametrize("bad", [{"native_tokens_reasoning": -1}, {"native_tokens_cached": 41}])
+async def test_an_unusable_record_ends_the_asking_with_one_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad: dict[str, JsonValue]
+) -> None:
+    """A record that is whole but whose counts can't bill is not asked for again: not by the quick
+    lookups, not at a settle mark, and its estimate names no generation to wait for."""
+    asks: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        asks.append(request)
+        return httpx.Response(200, json={"data": {**RECORD, **bad}})
+
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: httpx.MockTransport(upstream))
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0, 0, 0))
+    monkeypatch.setattr(relay_module, "SETTLE_AT_S", (0.001, 0.002, 0.003))
+    events: list[dict[str, JsonValue]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append(data)
+
+    gateway = replace(provider("chat_completions", "table"), usage_lookup="generation")
+    estimate = Usage(50, 0, 9, 0, generation_id="gen-1", estimated=True)
+    await relay_module.report(gateway, {}, emit, "r1", "m", estimate)
+    assert events == [relay_module.usage_record("r1", "m", replace(estimate, generation_id=None))]
+    assert (len(asks), len(caplog.records)) == (1, 1)
+    waiting = relay_module.usage_record("r2", "m", replace(estimate, generation_id="gen-2"))
+    relay_module.keep_looking(gateway, {}, emit, waiting)
+    await relay_module.settling["r2"]
+    assert (len(asks), len(caplog.records)) == (2, 2)
+    assert events[1:] == [{**waiting, "generation_id": None}], "so no later start asks again"
 
 
 async def test_a_failed_lookup_still_reports_the_estimate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1085,3 +1185,120 @@ def test_an_attached_clip_is_estimated_by_its_length_not_as_an_image() -> None:
     assert input_estimate(sent) - input_estimate(body) in range(3000, 3030), (
         "3000 and the parts around it"
     )
+
+
+@pytest.mark.parametrize("status", [429, 502, 503])
+async def test_a_refused_request_is_sent_again_and_each_try_is_metered(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loop sees only the answer. A wait the provider names replaces the relay's own."""
+    monkeypatch.setattr(relay_module, "RETRY_WAITS_S", (0, 60))
+    answers = [
+        httpx.Response(status, json={"error": {"code": status}}),
+        httpx.Response(status, headers={"retry-after": "0"}),
+        httpx.Response(200, json={"usage": {"prompt_tokens": 5, "completion_tokens": 1}}),
+    ]
+    result = await call(httpx.MockTransport(lambda _: answers.pop(0)), "chat_completions")
+    assert result.response is not None and result.response.status_code == 200
+    starts = [d["request_id"] for kind, d in result.events if kind == "model_request_started"]
+    usages = [d for kind, d in result.events if kind == "usage"]
+    assert len(set(starts)) == 3 and [d["request_id"] for d in usages] == starts
+    assert [d["input_tokens"] for d in usages] == [0, 0, 5]
+    assert result.relay.grants[result.capability].failure is None
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body", "tries", "kind"),
+    [
+        pytest.param(429, {}, {"error": {"code": 429}}, 3, "model_rate_limited", id="busy"),
+        pytest.param(429, {"retry-after": "60"}, {}, 1, "model_rate_limited", id="busy-for-long"),
+        pytest.param(
+            429,
+            {},
+            {"error": {"code": "insufficient_quota"}},
+            1,
+            "model_no_credit",
+            id="no-credit-as-429",
+        ),
+        pytest.param(402, {}, {"error": {"code": 402}}, 1, "model_no_credit", id="no-credit"),
+        pytest.param(401, {}, {"error": {"code": 401}}, 1, "model_key_refused", id="bad-key"),
+        pytest.param(503, {}, {}, 3, "model_failed", id="down"),
+        pytest.param(500, {}, {}, 1, "model_failed", id="other"),
+        pytest.param(200, {}, {"error": {"code": 429}}, 1, "model_rate_limited", id="in-answer"),
+    ],
+)
+async def test_why_a_provider_refused_is_kept_and_logged_without_its_words(
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, JsonValue],
+    tries: int,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(relay_module, "RETRY_WAITS_S", (0, 0))
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        error = {"message": f"no money left for {ACCOUNT}", **fields(body.get("error"))}
+        return httpx.Response(status, headers=headers, json={"error": error})
+
+    result = await call(httpx.MockTransport(respond), "chat_completions")
+    failure = result.relay.grants[result.capability].failure
+    assert failure is not None and failure.kind == kind
+    assert len(seen) == tries
+    assert caplog.text.count("relay.model_refused") == tries
+    assert f"status={status}" in caplog.text
+    assert ACCOUNT not in caplog.text and ACCOUNT not in str(failure)
+
+
+def ending(style: ApiStyle, usage: dict[str, JsonValue] | None) -> list[JsonValue]:
+    """A whole streamed answer's events in one API style, with `usage` where it belongs."""
+    match style:
+        case "chat_completions":
+            return [
+                {"id": "gen-1", "choices": [{"delta": {"content": "Hi"}}]},
+                {"id": "gen-1", "choices": [{"delta": {}, "finish_reason": "stop"}]},
+                {"id": "gen-1", "choices": [], "usage": usage},
+            ]
+        case "responses":
+            response: dict[str, JsonValue] = {"id": "gen-1", "status": "completed", "usage": usage}
+            return [
+                {"type": "response.output_text.delta", "delta": "Hi"},
+                {"type": "response.completed", "response": response},
+            ]
+        case "messages":
+            return [
+                {"type": "message_start", "message": {"id": "gen-1"}},
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage},
+                {"type": "message_stop"},
+            ]
+
+
+@pytest.mark.parametrize("style", LOOP_PATHS)
+@pytest.mark.parametrize("odd", [False, True])
+async def test_a_whole_answer_whose_usage_is_missing_or_odd_is_billed_its_estimate(
+    style: ApiStyle, odd: bool
+) -> None:
+    """A negative count is no usage to bill by; the answer still reaches the loop."""
+    counts: dict[str, JsonValue] = {
+        "prompt_tokens": 9,
+        "completion_tokens": 1,
+        "completion_tokens_details": {"reasoning_tokens": -1},
+        "input_tokens": 9,
+        "output_tokens": 1,
+        "output_tokens_details": {"reasoning_tokens": -1, "thinking_tokens": -1},
+    }
+    answer = b"".join(sse(event) for event in ending(style, counts if odd else None))
+    stream = {"content-type": "text/event-stream"}
+    result = await call(
+        httpx.MockTransport(lambda _: httpx.Response(200, headers=stream, content=answer)), style
+    )
+    assert result.response is not None and result.response.content == answer
+    assert result.relay.failure is None and relay_module.lookups == {}
+    assert [kind for kind, _ in result.events] == ["model_request_started", "usage"]
+    usage = result.events[1][1]
+    assert usage["estimated"] is True
+    assert (usage["input_tokens"], usage["output_tokens"]) == (len(b'{"model": "m"}') // 4 + 1, 1)

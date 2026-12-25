@@ -396,6 +396,20 @@ async def test_the_next_slack_dm_message_keeps_the_files_unless_the_space_change
         assert "question 1" in framing(second)
 
 
+async def test_a_model_change_in_a_room_that_changed_space_leaves_the_conversation_behind(thread):
+    """A model change alone keeps the session; the Space decides first."""
+    archives = workspace_route(thread)
+    await thread.run(await prepare_selfhosted(replace(thread.request, space_binding="north")))
+    before = (await thread.binding()).native_refs["session"]
+    archives[before] = notes_archive()
+    thread.switch_model(NEW_MODEL, NEW_REVISION)
+    second = await prepare_selfhosted(replace(thread.request, space_binding="south"))
+    after = (await thread.binding()).native_refs
+    assert after["session"] != before and after["space_binding"] == "south"
+    assert second.continuity.crossed_space and framing(second) == ""
+    assert after["session"] not in archives, "the files stay with the old Space"
+
+
 async def test_working_files_too_large_to_carry_fall_back_to_the_output_files(thread):
     workspace_route(thread, refuse=wire.WORKSPACE_TOO_LARGE)
     await thread.turn()

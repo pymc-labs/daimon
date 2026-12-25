@@ -533,7 +533,7 @@ def step_decider(
                 # Its two tools are its step tools: each serves only the step it names, and
                 # the server checks the mail is this item's. Nothing else is open to it.
                 if inner.key not in DECIDE_STEP_TOOLS:
-                    return _deny(f"Refused {inner.key}: {DECIDE_ONLY}")
+                    return _deny(f"Refused {inner.label}: {DECIDE_ONLY}")
                 if inner.input.get("step") != str(attempt_id):
                     return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
                 return ToolConfirmationResult(allow=True)
@@ -542,7 +542,7 @@ def step_decider(
                 if inner.server_name is None and inner.tool_name in RESEARCH_STEP_BUILTINS:
                     return await base.decide(call)
                 if inner.key not in RESEARCH_STEP_TOOLS:
-                    return _deny(f"Refused {inner.key}: {RESEARCH_ONLY}")
+                    return _deny(f"Refused {inner.label}: {RESEARCH_ONLY}")
                 if inner.input.get("step") != str(attempt_id):
                     return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
                 return ToolConfirmationResult(allow=True)

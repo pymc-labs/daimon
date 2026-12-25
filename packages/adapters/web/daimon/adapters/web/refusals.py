@@ -13,10 +13,10 @@ from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_lines,
-    lost_files_copy,
     provider_name,
-    stale_approval_copy,
+    selfhosted_copy,
 )
+from mux.profiles.selfhosted import LOOP
 
 # Every way spending is stopped reads the same to the person: ask an admin for credit.
 _OUT_OF_CREDIT = frozenset(
@@ -69,6 +69,8 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
                 "Switch back to Claude, or turn it on." if admin else ask,
                 way_back,
             )
+        case "provider_not_configured" if err.provider == LOOP.provider:
+            return _shared(err)
         case "provider_not_configured":
             return _refusal(
                 f"{named} isn't set up here yet.",
@@ -120,6 +122,10 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
                 else ask,
                 way_back,
             )
+        case "harness_unreachable" | "certificate_unverified":
+            return _shared(err)
+        case "provider_busy" if err.provider == LOOP.provider:
+            return _shared(err)
         case "provider_busy":
             return _refusal(
                 f"{named} is busy with other chats.", _NO_ANSWER, "Try again in a minute."
@@ -145,8 +151,8 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
 
 
 def failed(error: BaseException | None = None) -> WebRefusalCard:
-    if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
-        return _refusal(lost[0], _NO_ANSWER, lost[1])
+    if (told := selfhosted_copy(error)) is not None:
+        return _refusal(told[0], _NO_ANSWER, told[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")
 
 

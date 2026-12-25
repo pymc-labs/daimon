@@ -1589,7 +1589,6 @@ class SelfHostedSetupRow(_Facts):
     infrastructure_usd: Decimal = Decimal(0)
     reply_limit_cents: int = 50
     max_tool_calls: int = 100
-    deadline_s: float = 300
 
 
 class SelfHostedModelRow(_Facts):

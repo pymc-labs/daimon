@@ -38,6 +38,7 @@ from typing import cast
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsVault
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.mcp_vault import RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX
 from daimon.core.mux_backend import platform_scope
 from daimon.core.mux_compat import archive_vault, delete_vault, list_vaults
@@ -171,7 +172,11 @@ async def archive_idle_relay_vaults(
     client: AsyncAnthropic, *, session_factory: async_sessionmaker[AsyncSession], now: dt.datetime
 ) -> list[str]:
     """Archive relay vaults no live session mounts, and delete shared-thread vaults with
-    no binding slot that none mounts; returns the archived relay vaults' ids."""
+    no binding slot that none mounts; returns the archived relay vaults' ids.
+
+    A keyless install has no vaults at Anthropic to list, so it makes no call."""
+    if not anthropic_configured(client):
+        return []
     scope = platform_scope("mcp_vault_janitor.archive_idle_relay_vaults")
     vaults = [v async for v in list_vaults(client, scope=scope)]
     relay = relay_vault_candidates(vaults, now=now)

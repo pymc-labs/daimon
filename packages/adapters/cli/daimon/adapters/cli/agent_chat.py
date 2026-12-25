@@ -26,6 +26,7 @@ from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_lines
 from mux.contracts.config import DEFAULT_BACKEND
 from pydantic import BaseModel
 
@@ -58,6 +59,15 @@ async def other_provider(rt: CliRuntime, *, tenant_id: uuid.UUID, agent_name: st
 
 
 def refusal(denied: AdmissionDenied) -> UserFacingError:
+    if denied.detail is None and denied.cause is not None:
+        nouns = RefusalNouns.for_caller(None)
+        return UserFacingError(
+            " ".join(
+                admission_refusal_lines(
+                    denied.reason, nouns, cause=denied.cause, provider=denied.provider
+                )
+            )
+        )
     why = denied.detail or "this reply is not allowed. Ask an admin."
     return UserFacingError(f"This agent cannot run here: {why}")
 

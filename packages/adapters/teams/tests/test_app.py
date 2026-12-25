@@ -1180,6 +1180,23 @@ async def test_a_denied_turn_says_why_without_a_card(
     assert await _open_intents(db_session_factory) == [], "no card, so no intent"
 
 
+async def test_a_refusal_logs_its_cause(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    teams = _app(db_session_factory, FakeSender())
+    refused = AdmissionDenied(
+        reason="backend_unsupported", cause="agent_backend", provider="openai"
+    )
+    with (
+        patch.object(app_module, "admit", AsyncMock(side_effect=refused)),
+        structlog.testing.capture_logs() as logs,
+    ):
+        await teams._run_turn(make_inbound(), TENANT)
+    (skipped,) = [row for row in logs if row["event"].startswith("turn.skipped.")]
+    assert skipped["event"] == "turn.skipped.backend_unsupported"
+    assert (skipped["cause"], skipped["provider"]) == ("agent_backend", "openai")
+
+
 @pytest.mark.usefixtures("provisioned_tenant")
 @pytest.mark.parametrize("named", [True, False])
 async def test_a_refusal_that_sends_the_person_to_an_admin_says_who_the_admins_are(
