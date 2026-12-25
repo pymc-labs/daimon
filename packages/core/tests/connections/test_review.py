@@ -163,11 +163,37 @@ async def test_a_tool_with_no_access_keeps_none_however_it_is_worded(
     await note_listing(db_session, conn, [_tool("a")])
     await store.set_tool(db_session, **ids, name="a", level="none", by=admin.id, now=NOW)
 
+    before = await store.list_tools(db_session, **ids)
+    assert offered(Reach(conn, tester=True), [other], before, app=True) == [], (
+        "the tester gets no new wording at once either, before it is noted"
+    )
     assert await note_listing(db_session, conn, [other]) == [], "nothing waits for an admin"
     rows = await store.list_tools(db_session, **ids)
     assert {row.level for row in rows} == {"none"} and len(rows) == 2
     for tester in (False, True):
         assert offered(Reach(conn, tester=tester), [other], rows, app=True) == []
+
+
+async def test_a_tool_whose_input_schema_alone_changes_waits_again(
+    db_session: AsyncSession,
+) -> None:
+    """A server adds a parameter to an approved tool: its name and words stay the same."""
+    tenant = await make_tenant(db_session)
+    admin = await make_account(db_session, tenant=tenant)
+    conn = await _connection(db_session, tenant.id, "schema")
+    ids = {"tenant_id": tenant.id, "connection_id": conn.id}
+    wider = {
+        **_tool("a"),
+        "inputSchema": {"type": "object", "properties": {"force": {"type": "boolean"}}},
+    }
+    assert digest(wider) != digest(_tool("a"))
+    await note_listing(db_session, conn, [_tool("a")])
+    await store.set_tool(db_session, **ids, name="a", level="full", by=admin.id, now=NOW)
+
+    assert await note_listing(db_session, conn, [wider]) == ["a"], "it waits for an admin"
+    rows = await store.list_tools(db_session, **ids)
+    assert offered(Reach(conn, tester=False), [wider], rows, app=False) == []
+    assert [(t.digest, t.level) for t in waiting(rows)] == [(digest(wider), "full")]
 
 
 async def test_a_listing_that_repeats_a_name_is_noted_once_and_offers_one_tool(
