@@ -8,21 +8,18 @@ to admins by private message, so a press names its workspace through the request
 from __future__ import annotations
 
 import re
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
 from daimon.adapters.discord.card import notice_card
-from daimon.adapters.discord.checks import is_member_guild_admin
+from daimon.adapters.discord.checks import guild_admin_of
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import chat_cards
-from daimon.core.connections.model import Actor, Person, Refused
+from daimon.core.connections.model import Refused
+from daimon.core.connections.presser import Presser
 from daimon.core.stores import connection_requests as queue
-from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.web_links import WebAt
 
 import discord
 
@@ -34,31 +31,6 @@ log = structlog.get_logger()
 _NONE = discord.AllowedMentions.none()
 
 
-def follower(
-    runtime: DiscordRuntime,
-    *,
-    send: chat_cards.CardSender,
-    links: WebAt,
-    workflow_round: Callable[[], Awaitable[int]],
-) -> Callable[[], Awaitable[int]]:
-    """One round of the workflow cards, then one of the connection requests."""
-
-    async def once() -> int:
-        moved = await workflow_round()
-        if runtime.connections is None:
-            return moved
-        return moved + await chat_cards.follow_connection_requests(
-            runtime.connections.changes,
-            runtime.settings,
-            platform="discord",
-            send=send,
-            links=links,
-            now=datetime.now(UTC),
-        )
-
-    return once
-
-
 async def _say(interaction: discord.Interaction, text: str) -> None:
     if interaction.response.is_done():
         await interaction.followup.send(view=notice_card(text), ephemeral=True)
@@ -66,9 +38,9 @@ async def _say(interaction: discord.Interaction, text: str) -> None:
         await interaction.response.send_message(view=notice_card(text), ephemeral=True)
 
 
-async def _actor(
+async def _presser(
     interaction: discord.Interaction, runtime: DiscordRuntime, custom_id: str
-) -> Actor | None:
+) -> Presser | None:
     """The presser in the workspace the request belongs to, who must still be in its server;
     whether they act as an admin is read now, as a workflow request press does."""
     parsed = chat_cards.parse_custom_id(custom_id)
@@ -77,23 +49,13 @@ async def _actor(
     async with runtime.sessionmaker() as session:
         tenant_id = await queue.tenant_of(session, parsed[0])
         tenant = None if tenant_id is None else await get_tenant(session, tenant_id)
-    guild = None if tenant is None else interaction.client.get_guild(int(tenant.external_id))
-    if tenant is None or guild is None:
+    if tenant is None:
         return None
-    member = guild.get_member(interaction.user.id)
-    if member is None:
-        try:
-            member = await guild.fetch_member(interaction.user.id)
-        except discord.HTTPException:
-            return None  # Left the server, or Discord would not say.
-    user = str(interaction.user.id)
-    async with runtime.sessionmaker.begin() as session:
-        principal = await get_or_create_platform_principal(
-            session, tenant_id=tenant.id, platform="discord", external_id=user
-        )
-    admin = is_member_guild_admin(member, guild_owner_id=guild.owner_id)
-    person = Person(tenant.id, principal.account_id, "discord", user, tenant.external_id)
-    return Actor(person, admin and principal.foreign_home_id is None)
+    user = interaction.user.id
+    admin = await guild_admin_of(interaction.client, tenant.external_id, user)
+    if admin is None:
+        return None
+    return Presser(tenant.id, "discord", str(user), tenant.external_id, admin)
 
 
 async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
@@ -110,11 +72,11 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
         return
     try:
         deps = runtime.connections
-        actor = None if deps is None else await _actor(interaction, runtime, custom_id)
-        if deps is None or actor is None:
+        presser = None if deps is None else await _presser(interaction, runtime, custom_id)
+        if deps is None or presser is None:
             await _say(interaction, chat_cards.UNAVAILABLE)
             return
-        pressed = await chat_cards.press(deps.changes, runtime.settings, actor, custom_id)
+        pressed = await chat_cards.press(deps.changes, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("connection_card.press_failed", custom_id=custom_id)
@@ -156,4 +118,4 @@ class ConnectionCardControl(
         await press_card(interaction, self.item.custom_id or "")
 
 
-__all__ = ["ConnectionCardControl", "follower", "press_card"]
+__all__ = ["ConnectionCardControl", "press_card"]

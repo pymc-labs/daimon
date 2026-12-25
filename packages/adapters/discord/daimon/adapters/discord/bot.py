@@ -145,6 +145,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import drain_budget_notices, run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
 from daimon.core.config import Settings, env_dm_policy, serves_discord_guild
+from daimon.core.connections import chat_cards as connection_chat_cards
 from daimon.core.continuity.continuation import (
     ContinuationDecision,
     check_wake_responder,
@@ -4683,8 +4684,10 @@ class DaimonBot(commands.Bot):
         )
         if self.runtime.connections is None:
             return workflows
-        return connection_cards.follower(
-            self.runtime,
+        return connection_chat_cards.follower(
+            lambda: self.runtime.connections,
+            self.runtime.settings,
+            platform="discord",
             send=send,
             links=links,
             workflow_round=workflows,

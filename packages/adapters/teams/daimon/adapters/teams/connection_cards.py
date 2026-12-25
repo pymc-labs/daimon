@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
 import structlog
@@ -29,15 +28,14 @@ from daimon.adapters.teams.private_replies import targeted
 from daimon.core.connections import chat_cards, connect
 from daimon.core.connections.connect import Step
 from daimon.core.connections.connect_card import Choice
-from daimon.core.connections.model import Actor, Person, Refused
+from daimon.core.connections.model import Refused
+from daimon.core.connections.presser import Presser
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.posted_controls import CardState, PostedCard
 from daimon.core.posted_controls.teams_card import build_adaptive_card
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores.domain import CredentialRequestRow
-from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.teams_bot_framework import SERVICE_URL
-from daimon.core.web_links import WebAt
 from microsoft_teams.api import MessageActivityInput
 from microsoft_teams.cards import AdaptiveCard, OpenUrlAction, TextBlock
 
@@ -175,8 +173,8 @@ class TeamsConnectionCards:
                 tenant_id = await queue.tenant_of(session, parsed[0])
             if tenant_id != clicker.tenant_id:
                 return Refused(chat_cards.UNAVAILABLE)
-            actor = await self._actor(clicker.tenant_id, clicker.user_id, clicker.is_platform_admin)
-            return await chat_cards.press(deps.changes, self._runtime.settings, actor, custom_id)
+            presser = self._presser(clicker.tenant_id, clicker.user_id, clicker.is_platform_admin)
+            return await chat_cards.press(deps.changes, self._runtime.settings, presser, custom_id)
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
             log.exception("teams.connection.request_press_failed", custom_id=custom_id)
@@ -205,23 +203,19 @@ class TeamsConnectionCards:
         if (deps := self._runtime.connections) is None:
             return Step("refused", connect.UNAVAILABLE)
         try:
-            actor = await self._actor(tenant_id, user_id, admin)
-            return await connect.press(deps, actor, row.token, choice=choice, key=key)
+            presser = self._presser(tenant_id, user_id, admin)
+            return await connect.press(deps, presser, row.token, choice=choice, key=key)
         except Exception as err:
             # Boundary: class name only, as the exception may carry the submitted key.
             log.warning("teams.connection.press_failed", err_type=type(err).__name__)
             return Step("refused", connect.FAILED)
 
-    async def _actor(self, tenant_id: uuid.UUID, user_id: str, admin: bool) -> Actor:
+    def _presser(self, tenant_id: uuid.UUID, user_id: str, admin: bool) -> Presser:
         """Who presses, `admin` their standing on the admin team read now."""
-        async with self._runtime.sessionmaker.begin() as session:
-            principal = await get_or_create_platform_principal(
-                session, tenant_id=tenant_id, platform="teams", external_id=user_id
-            )
         teams = self._runtime.settings.teams
-        workspace = None if teams is None else teams.tenant_id
-        person = Person(tenant_id, principal.account_id, "teams", user_id, workspace)
-        return Actor(person, admin and principal.foreign_home_id is None)
+        return Presser(
+            tenant_id, "teams", user_id, None if teams is None else teams.tenant_id, admin
+        )
 
     async def _in_time[T](
         self,
@@ -273,40 +267,11 @@ class TeamsConnectionCards:
             log.warning("teams.connection.tell_failed", err_type=type(err).__name__)
 
 
-def follower(
-    runtime: TeamsRuntime,
-    *,
-    send: chat_cards.CardSender,
-    links: WebAt,
-    workflow_round: Callable[[], Awaitable[int]],
-    resume: Callable[[], Awaitable[int]],
-) -> Callable[[], Awaitable[int]]:
-    """One round of the workflow cards, one of the presses a dead process kept, then one of the
-    connection requests."""
-
-    async def once() -> int:
-        moved = await workflow_round()
-        if runtime.connections is None:
-            return moved
-        moved += await resume()
-        return moved + await chat_cards.follow_connection_requests(
-            runtime.connections.changes,
-            runtime.settings,
-            platform="teams",
-            send=send,
-            links=links,
-            now=datetime.now(UTC),
-        )
-
-    return once
-
-
 __all__ = [
     "ANSWER_S",
     "BUSY",
     "REQUEST_CARD_PREFIX",
     "WORKING",
     "TeamsConnectionCards",
-    "follower",
     "link_card",
 ]

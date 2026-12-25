@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 from daimon.core import stores
 from daimon.core._models import ConnectionRequest, PlatformPrincipal
 from daimon.core.connections import chat_cards, inbox, requests
-from daimon.core.connections.model import Decided, Done, Waiting
+from daimon.core.connections.model import ADMIN_ONLY, Decided, Done, Refused, Waiting
+from daimon.core.connections.presser import Presser
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores import connection_moves
 from daimon.core.stores import connection_requests as queue
@@ -18,6 +19,7 @@ from daimon.core.stores.connections import ConnectionToolRow, Level, ToolKind
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.identity import find_platform_principal, mark_principal_foreign
 from daimon.core.web_links import TenantLinks
 from daimon.testing.shared_connections import moved_row
 from daimon.testing.workflows import make_settings
@@ -117,6 +119,32 @@ async def test_a_new_request_sends_each_admin_one_card_and_is_not_sent_again(wor
 
     assert await chat.round() == 0
     assert len(chat.sent) == 2
+
+
+async def test_the_press_of_a_guest_of_another_workspace_decides_nothing(world: World) -> None:
+    """Whatever the chat app calls them, a guest is no admin here; the same press by an admin
+    who is at home decides."""
+    await _chat(world)
+    request_id = await _share_request(world)
+    person = world.admin.person
+    async with world.deps.sessions.begin() as session:
+        principal = await find_platform_principal(
+            session, tenant_id=person.tenant_id, platform="discord", external_id="u0"
+        )
+        assert principal is not None
+        await mark_principal_foreign(session, principal_id=principal.id, home_id="other-workspace")
+    approve = f"cnr:{request_id}:approve"
+
+    def pressed(user: str) -> Presser:
+        return Presser(person.tenant_id, "discord", user, "123", admin=True)
+
+    guest = await chat_cards.press(world.deps, make_settings(), pressed("u0"), approve)
+    assert guest == Refused(ADMIN_ONLY), "a guest"
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
+    assert entry is not None and entry.request.state == "open"
+
+    home = await chat_cards.press(world.deps, make_settings(), pressed("u1"), approve)
+    assert isinstance(home, PostedCard) and "Approved by" in home.facts[-1]
 
 
 async def test_a_server_nobody_can_decide_about_asks_who_may_use_it(world: World) -> None:

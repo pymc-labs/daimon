@@ -17,7 +17,7 @@ import pytest
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
-from daimon.adapters.discord.connection_cards import follower
+from daimon.core.connections.chat_cards import follower
 from daimon.adapters.discord.connection_forms import ConnectionKeyModal
 from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.posted_controls import build_card_view
@@ -254,7 +254,14 @@ class Scene:
         async def no_round() -> int:
             return 0
 
-        await follower(self.runtime, send=send, links=nothing, workflow_round=no_round)()
+        await follower(
+            lambda: self.runtime.connections,
+            self.runtime.settings,
+            platform="discord",
+            send=send,
+            links=nothing,
+            workflow_round=no_round,
+        )()
         return sent
 
 

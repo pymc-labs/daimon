@@ -269,6 +269,7 @@ from daimon.core.anthropic_guard import guard_selfhosted_channel
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
+from daimon.core.connections import chat_cards as connection_chat_cards
 from daimon.core.continuity.continuation import (
     WATCH_REASONS,
     check_wake_responder,
@@ -1026,8 +1027,10 @@ class SlackApp:
                 platform="slack",
                 post=routine_poster(sm, results, platform="slack", settings=settings),
                 workflow=make_slack_workflow_poster(self.runtime),
-                run_cards=connection_cards.follower(
-                    self.runtime,
+                run_cards=connection_chat_cards.follower(
+                    lambda: self.runtime.connections,
+                    settings,
+                    platform="slack",
                     send=card_sender(self.runtime),
                     links=web_at(self.runtime),
                     workflow_round=chat_cards.follower(

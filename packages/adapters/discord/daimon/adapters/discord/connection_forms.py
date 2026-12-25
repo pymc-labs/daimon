@@ -20,12 +20,11 @@ from daimon.adapters.discord.credential_origin import is_credential_interaction_
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.connections import connect
-from daimon.core.connections.model import Actor, Person
+from daimon.core.connections.presser import Presser
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
 from daimon.core.membership_subject import membership_refusal, resolve_subject
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE
 from daimon.core.stores.domain import CredentialRequestRow
-from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.errors import AdmissionDenied
 
@@ -46,32 +45,36 @@ async def _say(interaction: discord.Interaction, text: str) -> None:
 
 async def _presser(
     interaction: discord.Interaction, runtime: DiscordRuntime, row: CredentialRequestRow
-) -> Actor:
+) -> Presser:
     """Who presses, in the workspace of the card, with their admin standing read now."""
     user = str(interaction.user.id)
-    async with runtime.sessionmaker.begin() as session:
-        principal = await get_or_create_platform_principal(
-            session, tenant_id=row.tenant_id, platform="discord", external_id=user
-        )
     if interaction.guild_id is not None:
-        guild, admin = str(interaction.guild_id), is_platform_admin(interaction)
-    else:
-        # A private chat says nothing of the server: ask it who they are there now.
-        async with runtime.sessionmaker() as session:
-            tenant = await get_tenant(session, row.tenant_id)
-        guild = None if tenant is None else tenant.external_id
-        subject = await resolve_subject(
-            runtime.sessionmaker,
-            runtime.turn_deps.membership_resolver,
-            tenant_id=row.tenant_id,
-            user_id=user,
-            require_fresh=True,
+        return Presser(
+            row.tenant_id,
+            "discord",
+            user,
+            str(interaction.guild_id),
+            is_platform_admin(interaction),
         )
-        if subject.verified_membership is not True:
-            raise AdmissionDenied(reason=membership_refusal(subject))
-        admin = subject.is_admin
-    person = Person(row.tenant_id, principal.account_id, "discord", user, guild)
-    return Actor(person, admin and principal.foreign_home_id is None)
+    # A private chat says nothing of the server: ask it who they are there now.
+    async with runtime.sessionmaker() as session:
+        tenant = await get_tenant(session, row.tenant_id)
+    subject = await resolve_subject(
+        runtime.sessionmaker,
+        runtime.turn_deps.membership_resolver,
+        tenant_id=row.tenant_id,
+        user_id=user,
+        require_fresh=True,
+    )
+    if subject.verified_membership is not True:
+        raise AdmissionDenied(reason=membership_refusal(subject))
+    return Presser(
+        row.tenant_id,
+        "discord",
+        user,
+        None if tenant is None else tenant.external_id,
+        subject.is_admin,
+    )
 
 
 class ConnectionKeyModal(discord.ui.Modal):
@@ -132,8 +135,8 @@ async def _answer(
         await _say(interaction, connect.UNAVAILABLE)
         return
     try:
-        actor = await _presser(interaction, runtime, row)
-        step = await connect.press(deps, actor, row.token, choice=choice, key=key)
+        presser = await _presser(interaction, runtime, row)
+        step = await connect.press(deps, presser, row.token, choice=choice, key=key)
     except AdmissionDenied as err:
         await _say(interaction, admission_refusal_message(err.reason, runtime.settings, in_dm=True))
         return

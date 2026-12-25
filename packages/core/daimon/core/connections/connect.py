@@ -45,6 +45,7 @@ from daimon.core.connections.model import (
     manages,
     shown_host,
 )
+from daimon.core.connections.presser import Presser, actor_of
 from daimon.core.connections.review import Listed
 from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
@@ -306,15 +307,16 @@ def wants_key(row: CredentialRequestRow, choice: str | None) -> bool:
 
 async def press(
     deps: CallDeps,
-    actor: Actor,
+    who: Actor | Presser,
     token: str,
     *,
     choice: str | None = None,
     key: str | None = None,
 ) -> Step:
-    """Answer one press on a connection's card, as `actor` (who pressed, their admin standing
-    read now). `choice` is the button's, and `key` what they typed into the form that followed
-    it. It may contact the server, so the adapter answers the chat app first."""
+    """Answer one press on a connection's card, as `who` pressed (their admin standing read
+    now). `choice` is the button's, and `key` what they typed into the form that followed it.
+    It may contact the server, so the adapter answers the chat app first."""
+    actor = await actor_of(deps.upstream.sessions, who)
     now = deps.upstream.clock()
     async with deps.upstream.sessions() as session:
         row = await forms.peek_credential_request(session, token=token)

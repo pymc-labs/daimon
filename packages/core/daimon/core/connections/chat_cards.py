@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Final, Literal, Protocol
 
@@ -21,10 +21,12 @@ import structlog
 from daimon.core.config import Settings, env_admits
 from daimon.core.connections import inbox, requests, run_cards, words
 from daimon.core.connections.access import NO_CODING_TOOL_SIGN_IN
+from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.deps import hub_address
 from daimon.core.connections.inbox import Asked
 from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
 from daimon.core.connections.move_notices import tell_admins
+from daimon.core.connections.presser import Presser, actor_of
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.posted_controls import CardButton, PostedCard
@@ -231,14 +233,15 @@ async def enabled(
 async def press(
     deps: Deps,
     settings: Settings | None,
-    actor: Actor,
+    presser: Actor | Presser,
     custom_id: str,
 ) -> PostedCard | Refused:
-    """Decide the request a card names, as `actor` (their admin standing read now). The card
-    shown in place of the pressed one; a refusal, to show only the presser, leaves it."""
+    """Decide the request a card names, as `presser` pressed (their admin standing read now). The
+    card shown in place of the pressed one; a refusal, to show only the presser, leaves it."""
     parsed = parse_custom_id(custom_id)
     if parsed is None:
         return Refused(UNAVAILABLE)
+    actor = await actor_of(deps.sessions, presser)
     request_id, action = parsed
     tenant_id = actor.person.tenant_id
     if not await enabled(deps.sessions, settings, tenant_id, actor.person.platform):
@@ -319,6 +322,38 @@ async def follow_connection_requests(
             now,
         )
     return moved + await tell_admins(sm, settings, platform=platform, send=send, now=now)
+
+
+def follower(
+    connections: Callable[[], CallDeps | None],
+    settings: Settings,
+    *,
+    platform: str,
+    send: CardSender,
+    links: WebAt,
+    workflow_round: Callable[[], Awaitable[int]],
+    resume: Callable[[], Awaitable[int]] | None = None,
+) -> Callable[[], Awaitable[int]]:
+    """One round of the workflow cards, one of the presses a dead process kept where the
+    platform keeps them (`resume`), then one of the connection requests, for the delivery
+    poller. Without connections set up, the workflow cards alone."""
+
+    async def once() -> int:
+        moved = await workflow_round()
+        if (deps := connections()) is None:
+            return moved
+        if resume is not None:
+            moved += await resume()
+        return moved + await follow_connection_requests(
+            deps.changes,
+            settings,
+            platform=platform,
+            send=send,
+            links=links,
+            now=datetime.now(UTC),
+        )
+
+    return once
 
 
 async def _tell_run(
@@ -549,6 +584,7 @@ __all__ = [
     "CardSender",
     "enabled",
     "follow_connection_requests",
+    "follower",
     "outcome_card",
     "parse_custom_id",
     "press",

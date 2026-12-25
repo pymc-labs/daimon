@@ -18,7 +18,6 @@ from aioresponses.core import CallbackResult
 from cryptography.fernet import Fernet
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.connection_cards import (
-    follower,
     press_connection_card,
     press_request_card,
     run_connect_submission,
@@ -31,6 +30,7 @@ from daimon.adapters.slack.workflow_cards import card_sender
 from daimon.core.config import CryptoSettings, McpIdentitySettings, SlackSettings
 from daimon.core.connections import connect, requests
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.chat_cards import follower
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -253,7 +253,12 @@ class Scene:
             return None
 
         await follower(
-            self.runtime, send=card_sender(self.runtime), links=nowhere, workflow_round=no_round
+            lambda: self.runtime.connections,
+            self.runtime.settings,
+            platform="slack",
+            send=card_sender(self.runtime),
+            links=nowhere,
+            workflow_round=no_round,
         )()
         return self.posted()[before:]
 

@@ -11,8 +11,6 @@ key form opens first of all.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -24,7 +22,8 @@ from daimon.adapters.slack.posted_controls import edit_posted_card
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.connections import chat_cards, connect
-from daimon.core.connections.model import Actor, Person, Refused
+from daimon.core.connections.model import Refused
+from daimon.core.connections.presser import Presser
 from daimon.core.credential_requests import build_button_value, read_button_value
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL
@@ -33,8 +32,6 @@ from daimon.core.posted_controls.slack_blocks import build_card_blocks, card_not
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import CredentialRequestRow
-from daimon.core.stores.identity import get_or_create_platform_principal
-from daimon.core.web_links import WebAt
 from daimon.core.workflows.views import obj, seq
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -63,16 +60,11 @@ def _located(row: CredentialRequestRow, channel_id: str, message_ts: str) -> boo
 
 
 async def _presser(
-    runtime: SlackRuntime, client: AsyncWebClient, *, tenant_id: uuid.UUID, team_id: str, user: str
-) -> Actor:
+    client: AsyncWebClient, *, tenant_id: uuid.UUID, team_id: str, user: str
+) -> Presser:
     """Who presses, in the workspace of the card, with their admin standing read now."""
-    async with runtime.sessionmaker.begin() as session:
-        principal = await get_or_create_platform_principal(
-            session, tenant_id=tenant_id, platform="slack", external_id=user
-        )
     admin = bool(await resolve_admin_status(client, user_id=user, host_team_id=team_id))
-    person = Person(tenant_id, principal.account_id, "slack", user, team_id)
-    return Actor(person, admin and principal.foreign_home_id is None)
+    return Presser(tenant_id, "slack", user, team_id, admin)
 
 
 def _link_blocks(text: str, link: str) -> dict[str, Any]:
@@ -123,10 +115,8 @@ async def answer(
         await say(connect.UNAVAILABLE, error=True)
         return
     try:
-        actor = await _presser(
-            runtime, client, tenant_id=row.tenant_id, team_id=team_id, user=user_id
-        )
-        step = await connect.press(deps, actor, row.token, choice=choice, key=key)
+        presser = await _presser(client, tenant_id=row.tenant_id, team_id=team_id, user=user_id)
+        step = await connect.press(deps, presser, row.token, choice=choice, key=key)
     except Exception as err:
         # Boundary: class name only, as the exception may carry the submitted key.
         log.warning("connection_cards.press_failed", err_type=type(err).__name__)
@@ -240,8 +230,8 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
         ):
             await say(chat_cards.UNAVAILABLE)
             return
-        actor = await _presser(runtime, client, tenant_id=tenant_id, team_id=team_id, user=user_id)
-        pressed = await chat_cards.press(deps.changes, runtime.settings, actor, custom_id)
+        presser = await _presser(client, tenant_id=tenant_id, team_id=team_id, user=user_id)
+        pressed = await chat_cards.press(deps.changes, runtime.settings, presser, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("connection_card.press_failed", custom_id=custom_id)
@@ -264,33 +254,7 @@ async def press_request_card(runtime: SlackRuntime, payload: dict[str, Any]) -> 
         )
 
 
-def follower(
-    runtime: SlackRuntime,
-    *,
-    send: chat_cards.CardSender,
-    links: WebAt,
-    workflow_round: Callable[[], Awaitable[int]],
-) -> Callable[[], Awaitable[int]]:
-    """One round of the workflow cards, then one of the connection requests."""
-
-    async def once() -> int:
-        moved = await workflow_round()
-        if runtime.connections is None:
-            return moved
-        return moved + await chat_cards.follow_connection_requests(
-            runtime.connections.changes,
-            runtime.settings,
-            platform="slack",
-            send=send,
-            links=links,
-            now=datetime.now(UTC),
-        )
-
-    return once
-
-
 __all__ = [
-    "follower",
     "is_request_card_action",
     "press_connection_card",
     "press_request_card",

@@ -16,7 +16,6 @@ import structlog
 from daimon.adapters.teams import (
     billing_panel,
     card,
-    connection_cards,
     credential_requests,
     own_cards,
     personal_chat,
@@ -83,6 +82,7 @@ from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.adapters.teams.wizard import TeamsWizards
 from daimon.adapters.teams.workflow_delivery import make_teams_workflow_poster
 from daimon.core.config import TeamsSettings
+from daimon.core.connections import chat_cards as connection_chat_cards
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.fire.delivery import routine_poster
 from daimon.core.logging_setup import mark_shutting_down
@@ -475,8 +475,10 @@ def create_teams_http_service(
             client=runtime.anthropic,
             default_agent_name=runtime.deployment_default.agent_name,
         ),
-        run_cards=connection_cards.follower(
-            runtime,
+        run_cards=connection_chat_cards.follower(
+            lambda: runtime.connections,
+            runtime.settings,
+            platform="teams",
             send=send_card,
             links=workflow_cards.web_at(runtime),
             workflow_round=chat_cards.follower(
