@@ -14,10 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import httpx
 import pytest
-import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
-from daimon.core.connections.chat_cards import follower
 from daimon.adapters.discord.connection_forms import ConnectionKeyModal
 from daimon.adapters.discord.credential_button import CredentialRequestButton
 from daimon.adapters.discord.posted_controls import build_card_view
@@ -25,6 +23,7 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import connect
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.chat_cards import follower
 from daimon.core.connections.connect import Proposed
 from daimon.core.connections.here import Here
 from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Person
@@ -37,7 +36,6 @@ from daimon.core.credential_requests import (
     build_custom_id,
     mint_request_token,
 )
-from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -358,6 +356,10 @@ class _Chat:
     scene: Scene
     platform = "discord"
     drawn: discord.ui.LayoutView | None = None
+    calls: list[str] = field(default_factory=list[str])
+
+    def sent(self) -> str:
+        return "".join(self.calls)
 
     @property
     def deps(self) -> CallDeps:
@@ -401,6 +403,7 @@ class _Chat:
             modal = interactions[0].response.send_modal.call_args.args[0]
             interactions.append(await self.scene.enter(user, row, key, modal))
         for interaction in interactions:
+            self.calls.append(repr(interaction.mock_calls))
             message = interaction.client.get_partial_messageable.return_value
             edits = message.get_partial_message.return_value.edit.call_args_list
             self.drawn = edits[-1].kwargs["view"] if edits else self.drawn
@@ -461,29 +464,6 @@ class _Private(_Chat):
 @pytest.mark.parametrize("rule", (*CONTRACT, *PRIVATE_CONTRACT), ids=lambda rule: rule.__name__)
 async def test_a_private_chat_does_what_a_channel_does_and_goes_on(scene: Scene, rule: Any) -> None:
     await rule(await _Private.of(scene))
-
-
-async def test_a_key_is_stored_for_the_connection_and_shown_nowhere(scene: Scene) -> None:
-    scene.server.wants = "key"
-    row = await scene.card(OWNER)
-    with structlog.testing.capture_logs() as logs:
-        wrong = await scene.enter(OWNER, row, "sk-wrong-and-secret")
-        right = await scene.enter(OWNER, row)
-    conn, fernet = await scene.connection(), scene.deps.upstream.fernet
-    assert conn is not None and conn.key_ciphertext is not None and fernet is not None
-    assert decrypt_token(fernet, conn.key_ciphertext) == KEY and await scene.used(row)
-    assert _private(wrong) and not _public_card(wrong), "a refused key is typed again"
-    for said in (wrong, right):
-        everything = repr(logs) + _private(said) + _public_card(said) + repr(said.mock_calls)
-        assert KEY not in everything and "sk-wrong-and-secret" not in everything
-
-
-async def test_someone_elses_press_changes_nothing(scene: Scene) -> None:
-    scene.server.wants = "key"
-    row = await scene.card(OWNER)
-    other = await scene.enter(MEMBER, row)
-    assert _private(other) and KEY not in _private(other) and not _public_card(other)
-    assert await scene.connection() is None and not await scene.used(row), "the card still works"
 
 
 async def test_a_requester_who_no_longer_manages_the_connection_is_refused(scene: Scene) -> None:

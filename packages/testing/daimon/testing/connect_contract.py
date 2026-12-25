@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict
 
 import httpx
+import structlog
 from anthropic.types.beta.sessions import (
     BetaManagedAgentsAgentMCPToolUseEvent,
     BetaManagedAgentsSessionRequiresAction,
@@ -29,15 +30,20 @@ from daimon.core.connections.here import Here
 from daimon.core.connections.model import Actor, Person
 from daimon.core.credential_requests import CredentialRequestKind, mint_request_token
 from daimon.core.direct_messages import start_dm
+from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE, WRONG_REQUESTER_MESSAGE
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.connection_consents import ConsentKey
-from daimon.core.stores.credential_requests import create_credential_request
+from daimon.core.stores.credential_requests import (
+    create_credential_request,
+    peek_credential_request,
+)
 from daimon.core.stores.direct_messages import (
     DirectMessageRow,
     delete_conversations_for_account,
@@ -85,6 +91,7 @@ EVERYONE: Final = "For everyone here"
 ME: Final = "Only for me"
 CANCEL: Final = "Cancel"
 SOURCE: Final = "chan-source"
+WRONG: Final = "sk-wrong-and-secret"
 ANSWER: Final = "The bug is filed."
 READERS: Final = "People in #growth can read the answers."
 
@@ -129,6 +136,10 @@ class ConnectChat(Protocol):
         ...
 
     async def card(self, row: CredentialRequestRow) -> Card: ...
+    def sent(self) -> str:
+        """Everything the chat app was asked to send so far, as text."""
+        ...
+
     async def press(
         self, who: Who, row: CredentialRequestRow, label: str, key: str | None = None
     ) -> Told:
@@ -256,17 +267,33 @@ async def with_no_readers_to_name(chat: ConnectChat) -> None:
     assert "can read" not in card.words and card.buttons == (EVERYONE, ME, CANCEL)
 
 
+async def _used(chat: ConnectChat, row: CredentialRequestRow) -> bool:
+    async with chat.deps.upstream.sessions() as session:
+        found = await peek_credential_request(session, token=row.token)
+    assert found is not None
+    return found.used_at is not None
+
+
 async def with_a_key(chat: ConnectChat) -> None:
-    """The form follows the press, and keeps what the press chose."""
+    """The form follows the press, and keeps what the press chose. The key is stored for the
+    connection and is nowhere else: not in a log, a message or the card."""
     chat.server.wants = "key"
     row = await asked(chat, "member")
-    wrong = await chat.press("member", row, EVERYONE, "sk-wrong")
-    assert wrong.words and await _left(chat, "member") == _NOTHING, "a wrong key saves nothing"
-    assert (await chat.card(row)).buttons == (EVERYONE, ME, CANCEL), "and is typed again"
-    assert await chat.press("member", row, EVERYONE, KEY) == Told()
+    with structlog.testing.capture_logs() as logs:
+        wrong = await chat.press("member", row, EVERYONE, WRONG)
+        assert wrong.words and await _left(chat, "member") == _NOTHING, "a wrong key saves nothing"
+        assert (await chat.card(row)).buttons == (EVERYONE, ME, CANCEL), "and is typed again"
+        right = await chat.press("member", row, EVERYONE, KEY)
+    assert right == Told()
     left = await _left(chat, "member")
     assert left == _done(chat, "member", ("everyone", "pending"), requests=1)
-    assert KEY not in (await chat.card(row)).words
+    async with chat.deps.upstream.sessions() as session:
+        [conn] = await store.list_connections(session, tenant_id=chat.person("member").tenant_id)
+    fernet = chat.deps.upstream.fernet
+    assert conn.key_ciphertext is not None and fernet is not None
+    assert decrypt_token(fernet, conn.key_ciphertext) == KEY and await _used(chat, row)
+    everything = repr(logs) + wrong.words + (await chat.card(row)).words + chat.sent()
+    assert KEY not in everything and WRONG not in everything
 
 
 async def with_a_sign_in(chat: ConnectChat) -> None:
@@ -292,14 +319,22 @@ async def pressed_twice(chat: ConnectChat) -> None:
 
 
 async def pressed_by_another_person(chat: ConnectChat) -> None:
-    """An admin neither: a yes is the asker's own."""
+    """An admin neither: a yes is the asker's own. The card still works for the asker, and
+    nobody's key is shown."""
     chat.server.wants = "key"
     row = await asked(chat, "member")
-    for label in (EVERYONE, ME, CANCEL):
-        assert (await chat.press("admin", row, label, KEY)).words
+    before = await chat.card(row)
+    said = [await chat.press("admin", row, label, KEY) for label in (EVERYONE, ME, CANCEL)]
+    assert all(told.words for told in said)
+    refusals = (WRONG_REQUESTER_MESSAGE, NO_LONGER_VALID_MESSAGE)
+    assert any(words in said[0].words for words in refusals), (
+        "the first press says it is not theirs"
+    )
     for who in ("admin", "member"):
         assert await _left(chat, who) == _NOTHING
-    assert (await chat.card(row)).buttons == (EVERYONE, ME, CANCEL), "it still waits for them"
+    assert await chat.card(row) == before, "it still waits for them"
+    assert not await _used(chat, row)
+    assert KEY not in "".join(told.words for told in said) + chat.sent()
 
 
 async def pressed_too_late(chat: ConnectChat) -> None:
