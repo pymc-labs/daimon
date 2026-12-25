@@ -124,6 +124,19 @@ async def test_usage_is_settled_once_at_the_listed_price_with_the_markup(e2e: E2
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
 
 
+async def test_a_whole_answer_with_usage_that_adds_up_wrong_completes_and_bills(e2e: E2E) -> None:
+    e2e.pi.script(replying("Done"))
+    odd = Usage(input_tokens=1000, cached_input_tokens=1001, output_tokens=200)
+    e2e.gateway.script([say("Done", usage=odd)])
+
+    reply = await e2e.reply("Work")
+
+    assert reply.outcome.state.error is None and "Done" in reply.text
+    [debit] = await e2e.ledger()
+    assert debit.reason == "turn_debit" and debit.delta_usd < 0
+    assert await e2e.estimated()
+
+
 async def test_a_stopped_request_without_a_gateway_record_is_charged_its_estimate(
     e2e: E2E, monkeypatch: pytest.MonkeyPatch
 ) -> None:

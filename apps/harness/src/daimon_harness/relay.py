@@ -405,6 +405,21 @@ RETRY_WAITS_S = (1.0, 3.0)
 RETRY_AFTER_MAX_S = 10.0
 
 
+def finished(event: Mapping[str, object]) -> bool:
+    """Whether this body or stream event ends its answer, so none of the answer is missing."""
+    if event.get("type") in {"response.completed", "response.incomplete", "message_stop"}:
+        return True
+    choices = event.get("choices")
+    return (
+        event.get("type") == "message"
+        or event.get("object") == "response"
+        or (
+            isinstance(choices, list)
+            and any(fields(choice).get("finish_reason") for choice in cast(list[object], choices))
+        )
+    )
+
+
 class Reply:
     """The upstream answer to one request. Read `chunks()` to the end for its usage."""
 
@@ -430,6 +445,7 @@ class Reply:
         )
         self.meter = meter(style)
         self.errored = False  # the stream reported a failure
+        self.whole = False  # the answer reached its end, with no failure
         self.code: str | int | None = None  # what the provider called its failure
         self.output = 0  # characters of model output seen, for an estimate
         # A gateway that records generations names this one before the body: a request cut
@@ -478,13 +494,15 @@ class Reply:
     def read(self, payload: bytes) -> bytes | None:
         """Meter one event or body; a failure's scrubbed bytes, or None to pass it as sent."""
         if (event := parse(payload)) is None:
+            self.whole = self.whole or (payload.strip() == b"[DONE]" and not self.errored)
             return None
         self.meter.feed(event)
         if not str(event.get("type", "")).endswith(".done"):  # a `.done` event repeats deltas
             self.output += generated(event)
         if not failed(event):
+            self.whole = self.whole or (finished(event) and not self.errored)
             return None
-        self.errored = True
+        self.errored, self.whole = True, False
         self.code = error_code(event.get("error") or fields(event.get("response")).get("error"))
         scrubbed = {key: value for key, value in event.items() if key != "metadata"}
         if "error" in scrubbed:
@@ -949,8 +967,9 @@ async def forward(
     usage lookup at the provider no record can come, so none is kept and no estimate names one.
     `web_search` adds the provider's search tool to the body (see `with_extras`); a refused
     search raises before anything is recorded. On exit exactly one usage outcome is emitted: a
-    request that never connected is a zero `usage`, and one that ended without usage is
-    `usage_unavailable`, followed by its usage from `report`. Transport failures raise
+    request that never connected is a zero `usage`, a whole answer whose usage is missing or
+    adds up wrong is its estimate, and one cut before its end is `usage_unavailable`, followed
+    by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """
     body = with_extras(provider, body, web_search)
@@ -990,16 +1009,20 @@ async def forward(
     finally:
         usage = REFUSED if unsent else reply.usage() if reply is not None else None
         if usage is None:
-            logger.warning("relay.usage_unavailable request_id=%s", request_id)
             estimate = (
                 reply.estimate(sent) if reply is not None else Usage(sent, 0, 0, 0, estimated=True)
             )
             if provider.usage_lookup is None:
                 estimate = replace(estimate, generation_id=None)
-            try:
-                await settle(emit("error", unavailable(request_id, estimate)))
-            finally:
-                report(provider, auth, emit, request_id, model, estimate)
+            if reply is not None and reply.whole:
+                logger.warning("relay.usage_estimated request_id=%s", request_id)
+                await settle(emit("usage", usage_event(provider, request_id, model, estimate)))
+            else:
+                logger.warning("relay.usage_unavailable request_id=%s", request_id)
+                try:
+                    await settle(emit("error", unavailable(request_id, estimate)))
+                finally:
+                    report(provider, auth, emit, request_id, model, estimate)
         else:
             await settle(emit("usage", usage_event(provider, request_id, model, usage)))
 
@@ -1193,14 +1216,14 @@ class ModelRelay:
                         if not reply.refused:
                             async for chunk in reply.chunks():
                                 await downstream.write(chunk)
+                grant.failure = reply.failure
                 if wait is not None:
                     tried += 1
                     await asyncio.sleep(wait)
-            grant.failure = reply.failure
-            if reply.usage() is None and grant.failure is not None:
-                raise grant.failure  # the provider failed mid-answer
-            if reply.usage() is None:
-                raise HarnessError("usage_unavailable", "Model request ended without usage")
+                elif reply.usage() is None and not reply.whole:
+                    raise grant.failure or HarnessError(
+                        "usage_unavailable", "Model request ended without usage"
+                    )
             # The answer is whole and metered; a loop may hang up before the closing chunk
             # (the OpenAI SDK does once it reads `[DONE]`).
             with suppress(ConnectionResetError):

@@ -1152,3 +1152,54 @@ async def test_why_a_provider_refused_is_kept_and_logged_without_its_words(
     assert caplog.text.count("relay.model_refused") == tries
     assert f"status={status}" in caplog.text
     assert ACCOUNT not in caplog.text and ACCOUNT not in str(failure)
+
+
+def ending(style: ApiStyle, usage: dict[str, JsonValue] | None) -> list[JsonValue]:
+    """A whole streamed answer's events in one API style, with `usage` where it belongs."""
+    match style:
+        case "chat_completions":
+            return [
+                {"id": "gen-1", "choices": [{"delta": {"content": "Hi"}}]},
+                {"id": "gen-1", "choices": [{"delta": {}, "finish_reason": "stop"}]},
+                {"id": "gen-1", "choices": [], "usage": usage},
+            ]
+        case "responses":
+            response: dict[str, JsonValue] = {"id": "gen-1", "status": "completed", "usage": usage}
+            return [
+                {"type": "response.output_text.delta", "delta": "Hi"},
+                {"type": "response.completed", "response": response},
+            ]
+        case "messages":
+            return [
+                {"type": "message_start", "message": {"id": "gen-1"}},
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage},
+                {"type": "message_stop"},
+            ]
+
+
+@pytest.mark.parametrize("style", LOOP_PATHS)
+@pytest.mark.parametrize("odd", [False, True])
+async def test_a_whole_answer_whose_usage_is_missing_or_odd_is_billed_its_estimate(
+    style: ApiStyle, odd: bool
+) -> None:
+    """More reasoning than output is no usage to bill by; the answer still reaches the loop."""
+    counts: dict[str, JsonValue] = {
+        "prompt_tokens": 9,
+        "completion_tokens": 1,
+        "completion_tokens_details": {"reasoning_tokens": 2},
+        "input_tokens": 9,
+        "output_tokens": 1,
+        "output_tokens_details": {"reasoning_tokens": 2, "thinking_tokens": 2},
+    }
+    answer = b"".join(sse(event) for event in ending(style, counts if odd else None))
+    stream = {"content-type": "text/event-stream"}
+    result = await call(
+        httpx.MockTransport(lambda _: httpx.Response(200, headers=stream, content=answer)), style
+    )
+    assert result.response is not None and result.response.content == answer
+    assert result.relay.failure is None and relay_module.lookups == {}
+    assert [kind for kind, _ in result.events] == ["model_request_started", "usage"]
+    usage = result.events[1][1]
+    assert usage["estimated"] is True
+    assert (usage["input_tokens"], usage["output_tokens"]) == (len(b'{"model": "m"}') // 4 + 1, 1)

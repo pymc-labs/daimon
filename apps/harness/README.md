@@ -188,8 +188,9 @@ Its generated request ID is reused by exactly one measured usage or
 `usage_unavailable` error record, including cancellation and restart recovery,
 which only a late usage (below) may follow.
 The driver can hold unmatched starts as unknown usage if the process crashes.
-Successful model responses must include usage; one event is recorded immediately
-per response. Missing usage fails the turn with `usage_missing`. A request the provider
+One usage event is recorded immediately per response. On the pi loop, a whole answer whose
+usage is missing or adds up wrong is recorded with its estimate; on the other loops missing
+usage fails the turn with `usage_missing`. A request the provider
 refused (an error status) or never received is a zero usage, on every loop. A
 timed-out, cut or cancelled request with no measurement emits `usage_unavailable` with its request identifier, its generation
 and an estimate from the bytes sent and received. When its provider has a usage
