@@ -53,9 +53,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends bash g++ git ri
     && install -d -o harness -g harness -m 711 /home/harness
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=codex /opt/codex/ /usr/local/bin/
-COPY apps/harness/licenses/codex-* /usr/local/share/licenses/codex/
+COPY --chmod=644 apps/harness/licenses/codex-* /usr/local/share/licenses/codex/
 COPY --from=pi /opt/pi /opt/pi
-COPY apps/harness/licenses/pi/LICENSE /usr/local/share/licenses/pi/LICENSE
+COPY --chmod=644 apps/harness/licenses/pi/LICENSE /usr/local/share/licenses/pi/LICENSE
 RUN ln -s /opt/pi/pi /usr/local/bin/pi
 ENV PATH="/opt/venv/bin:$PATH" HOME="/home/harness" PYTHONUNBUFFERED=1
 ARG HARNESS_VERSION=development

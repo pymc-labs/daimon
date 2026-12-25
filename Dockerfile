@@ -50,6 +50,15 @@ COPY --chmod=644 uv.lock* ./
 RUN uv sync --frozen --no-dev --extra billing --extra gemini --no-install-workspace
 
 # ---------------------------------------------------------------------------
+# Stage: generators — what the runtime stage's non-root page build reads, made
+# readable whatever umask the checkout was made with
+# ---------------------------------------------------------------------------
+FROM scratch AS generators
+COPY --chmod=755 scripts/ /scripts/
+COPY --chmod=755 apps/ /apps/
+COPY --chmod=755 mkdocs.yml /mkdocs.yml
+
+# ---------------------------------------------------------------------------
 # Stage 2: runtime — slim image, no build tools
 # ---------------------------------------------------------------------------
 FROM mirror.gcr.io/library/python:3.12-slim
@@ -100,9 +109,9 @@ RUN --mount=type=bind,from=builder,source=/app/uv.lock,target=/app/uv.lock \
 
 # The self_knowledge tools serve the generated reference pages too, which are
 # never committed: build them, and the llms.txt index that describes them.
-RUN --mount=type=bind,source=scripts,target=/app/scripts \
-    --mount=type=bind,source=apps,target=/app/apps \
-    --mount=type=bind,source=mkdocs.yml,target=/app/mkdocs.yml \
+RUN --mount=type=bind,from=generators,source=/scripts,target=/app/scripts \
+    --mount=type=bind,from=generators,source=/apps,target=/app/apps \
+    --mount=type=bind,from=generators,source=/mkdocs.yml,target=/app/mkdocs.yml \
     python scripts/generate_config_reference.py \
     && python scripts/generate_feature_reference.py \
     && python scripts/generate_mcp_tool_catalogue.py \
