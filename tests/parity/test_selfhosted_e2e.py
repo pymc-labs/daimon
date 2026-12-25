@@ -199,6 +199,7 @@ async def test_a_call_that_needs_approval_waits_for_the_person(
     # Like a Claude agent: a denial is an error result to the loop, and the reply completes.
     [result] = [sent for sent in e2e.pi.records("command") if sent.get("id") == "dialog-1"]
     assert json.loads(result["value"])["is_error"] is (answer == "denied")
+    assert ("The user denied write" in result["value"]) is (answer == "denied"), "and says why"
     assert reply.outcome.state.error is None
 
 

@@ -187,8 +187,8 @@ web_search_price = "0.01"
   internet access.
 - **Spend limit.** Each reply and side call checks the balance and limits
   first. A reply stops once its bill before markup, infrastructure included,
-  passes the setup's reply limit, or at its tool-call or time limit. The time
-  limit is the one other agents have there, 45 minutes by default. A
+  passes the setup's reply limit, at its tool-call limit, or
+  at the time limit other agents have there, 45 minutes by default. A
   [long job](long-jobs.md) stops at its own limit.
   The daily limits above stop a team's turns on one model, and
   all teams' turns, for the day.
@@ -199,8 +199,7 @@ web_search_price = "0.01"
   estimate; own keys add provider charges.
   [Billing](billing.md#what-is-metered) says when a gateway record replaces one.
 - **Commands.** A command stops after 300 seconds, or its turn's limit, and at
-  the turn's deadline. Its processes, background ones included, are killed when
-  it ends.
+  the turn's deadline. Its processes, background ones too, end with it.
 - **Disk.** A conversation's files stay under `HARNESS_DISK_MB`. Over it,
   commands only read and delete; attachments are refused. A command or clone
   still writing stops within a second, plus two seconds per 100,000 files, as
@@ -210,30 +209,29 @@ web_search_price = "0.01"
   sees neither. A connector that fails leaves out only its own tools. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
   with an App token that ends with the reply. Only the harness holds it,
   so commands cannot read it. A server with a
-  `credential_ref` is called directly with the operator's own credential.
+  `credential_ref` is called directly with the operator's credential.
 - **Skills.** Custom, channel, GitHub-synced and pinned library skills (copied
   once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only
   inside its workspace. Server skills are kept there too. Office skills are
   Daimon's open copies; skill settings apply.
-- **Agent edits.** Edits reach an open thread's next message in the same harness
+- **Agent edits.** Edits reach an open thread's next message in the same
   session; a running reply finishes unchanged, a message sent meanwhile waits. A
   new environment, account scope or archived agent needs a new session, which
   keeps up to 20 MiB of working files within one account scope.
-- **Files.** Files a person attaches, and the files of a conversation that moves
-  here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
+- **Files.** Files a person attaches, or that move here with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
-  `~/.daimon/.env` unless `provider_keys_file` is off. Files the agent saves in its
+  `~/.daimon/.env` unless `provider_keys_file` is off. Files saved in its
   `outputs` folder are attached to its reply, then removed from the harness. A file
   over 32 MB stays on the harness; the reply says so.
 
 The pool adds these limits:
 
 - **Root on the host.** Whoever takes over the manager, which starts containers, is root on the host. Rootless Docker narrows it.
-- **Public internet.** A container can send its own data to any public address
+- **Public internet.** A container can send data to any public address
   on ports 80 and 443, or in names resolved by the host's DNS. Tools that ignore
   proxy variables, SSH git remotes and raw sockets get no network. A container
-  holds 64 connections at most; an idle one closes after five minutes. Unknown
+  holds 64 connections; idle ones close after five minutes. Unknown
   names are refused.
 - **Shared host.** Containers share the kernel.
 - **Restarts.** Stopping the manager removes every container and ends running
