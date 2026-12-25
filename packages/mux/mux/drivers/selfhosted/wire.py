@@ -55,6 +55,7 @@ __all__ = [
     "OUTPUT_FILE_MAX_BYTES",
     "PROTOCOL",
     "SANDBOX_LOST",
+    "THREAD_TOO_LONG",
     "SKILL_MAX_BYTES",
     "TURN_SKILLS_MAX_BYTES",
     "WORKSPACE_MAX_BYTES",
@@ -140,6 +141,8 @@ SANDBOX_LOST = "sandbox_lost"
 MODEL_RATE_LIMITED = "model_rate_limited"
 MODEL_NO_CREDIT = "model_no_credit"
 MODEL_KEY_REFUSED = "model_key_refused"
+# Error kind for a turn whose conversation or message is longer than its model can read.
+THREAD_TOO_LONG = "thread_too_long"
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"

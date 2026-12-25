@@ -212,7 +212,10 @@ side-effect summaries are checkpointed during the turn, so interrupted turns
 remain in future context. A context-window rejection retries once after removing
 older history and compacting large tool outputs, with a `context_truncated`
 notice; reasoning items and their paired calls/results from the current turn
-are retained together.
+are retained together. pi summarizes older history once it fills half the model's
+window. If that fails, a turn that has done nothing yet runs once more without the older
+history, with the same notice. A message too long by itself ends the turn with
+`thread_too_long` and is left out of the history.
 
 ## Foundry hosted agents
 

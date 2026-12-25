@@ -232,6 +232,7 @@ class TurnContext:
         default_factory=asyncio.Queue[PendingInput], repr=False
     )
     deliver: Callable[[str], Awaitable[None]] = discard_input
+    steered: bool = False  # the model got a steer input
     # Approvals that outlive the process: the loop's `on_ask(action_id, call_id)` parks one
     # through `park` and says whether it did; `resume` holds decisions taken after a restart.
     park: Callable[[list[JsonValue], Parked], Awaitable[None]] = discard_park

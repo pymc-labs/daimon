@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
     OPEN_EVENT_TYPES,
+    THREAD_TOO_LONG,
     WORKSPACE_TOO_LARGE,
     ActionRequest,
     CancelResponse,
@@ -1111,6 +1112,7 @@ class Supervisor:
         state_dir = self.state_dir(request.session_id)
         workers_stopped = False
         price: ModelPrice | None = None
+        previous: list[JsonValue] = []
         try:
             if request.limits.max_cost_usd is not None:
                 price = await self.price_of(request.model)
@@ -1188,6 +1190,9 @@ class Supervisor:
             kind = exc.kind if isinstance(exc, HarnessError) else type(exc).__name__
             if isinstance(exc, HarnessError):
                 failure = {"kind": kind, "message": str(exc)}
+            if kind == THREAD_TOO_LONG and context is not None and not context.tool_calls:
+                # The message itself was too long: kept, it would fail every later one too.
+                await self.io(self.journal.save_history, request.session_id, previous)
             if failure is None and outcome == "errored":
                 await emit(
                     "error",

@@ -79,7 +79,7 @@ async def call(
     path: str | None = None,
     requests: int = 1,
     target: Provider | None = None,
-    options: dict[str, str | bool | None] | None = None,
+    options: dict[str, str | bool | int | None] | None = None,
 ) -> Call:
     """Serve a relay for provider `fake` and post `requests` times as the loop would.
 
@@ -537,7 +537,7 @@ def extras_provider(style: ApiStyle) -> Provider:
 
 
 async def sent_upstream(
-    style: ApiStyle, body: dict[str, JsonValue], options: dict[str, str | bool | None]
+    style: ApiStyle, body: dict[str, JsonValue], options: dict[str, str | bool | int | None]
 ) -> dict[str, JsonValue]:
     """The body the fake model server received for `body` posted under a grant with `options`."""
     fake = FakeModelServer()
@@ -562,6 +562,20 @@ async def test_a_grant_with_search_appends_the_search_tool(style: ApiStyle) -> N
     assert got == {**sent, "tools": [READ, SEARCH]}
     only = await sent_upstream(style, {"model": "m"}, {"web_search": True})
     assert only == {"model": "m", "tools": [SEARCH]}
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_a_request_asks_for_at_least_the_grants_output(style: ApiStyle) -> None:
+    """pi trims a limit by guessing tokens from characters; a guess too high left one token."""
+    limit = {
+        "chat_completions": "max_completion_tokens",
+        "responses": "max_output_tokens",
+        "messages": "max_tokens",
+    }[style]
+    for asked, sent in ((1, 4096), (8192, 8192)):
+        got = await sent_upstream(style, {"model": "m", limit: asked}, {"min_output": 4096})
+        assert got == {"model": "m", limit: sent}
+    assert await sent_upstream(style, {"model": "m"}, {"min_output": 4096}) == {"model": "m"}
 
 
 @pytest.mark.parametrize("style", STYLES)

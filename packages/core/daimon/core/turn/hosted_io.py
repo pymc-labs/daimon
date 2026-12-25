@@ -68,6 +68,7 @@ from mux.drivers.selfhosted.wire import (
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
     SANDBOX_LOST,
+    THREAD_TOO_LONG,
 )
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
@@ -104,7 +105,14 @@ class HostedPersistence(Protocol):
 
 #: A failed self-hosted root's reasons a person is told of (`notices.selfhosted_copy`).
 _TOLD_REASONS = frozenset(
-    {CLEANUP_EXHAUSTED, SANDBOX_LOST, MODEL_RATE_LIMITED, MODEL_NO_CREDIT, MODEL_KEY_REFUSED}
+    {
+        CLEANUP_EXHAUSTED,
+        SANDBOX_LOST,
+        MODEL_RATE_LIMITED,
+        MODEL_NO_CREDIT,
+        MODEL_KEY_REFUSED,
+        THREAD_TOO_LONG,
+    }
 )
 
 

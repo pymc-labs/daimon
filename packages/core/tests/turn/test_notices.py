@@ -494,6 +494,21 @@ def test_a_refused_submit_to_a_sealed_conversation_shows_the_same_words() -> Non
     assert notice is not None and notice.next_step == "Start a new conversation to carry on."
 
 
+def test_a_selfhosted_thread_its_model_cannot_read_says_so() -> None:
+    from daimon.core.errors import TurnError
+    from daimon.core.turn.hosted_io import root_failed
+    from daimon.core.turn.termination import termination_reason
+
+    cause = root_failed("thread_too_long")
+    error = TurnError(kind="upstream", message=str(cause), cause=cause)
+    notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
+    assert notice is not None
+    assert (notice.title, notice.next_step) == (
+        "This thread is too long.",
+        "Start a new one, or send a shorter message.",
+    )
+
+
 @pytest.mark.parametrize("failed_root", [True, False])
 def test_a_selfhosted_reply_that_lost_its_working_files_says_the_next_message_starts_fresh(
     failed_root: bool,

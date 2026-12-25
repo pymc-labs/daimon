@@ -1041,6 +1041,10 @@ def provider_auth(
     return {pid: auth_headers(provider, environ) for pid, provider in registry.providers.items()}
 
 
+# What the three request styles call their limit on output tokens.
+OUTPUT_LIMITS = ("max_completion_tokens", "max_output_tokens", "max_tokens")
+
+
 @dataclass
 class Grant:
     """What one capability may do: call this model of this provider, metered to `emit`.
@@ -1056,6 +1060,7 @@ class Grant:
     # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
     videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
     named: Named | None = None  # keeps each request's generation id (`forward`)
+    min_output: int = 0  # a request that asks for fewer output tokens asks for this many
     failure: HarnessError | None = None  # why its last request got no answer
 
 
@@ -1080,6 +1085,7 @@ class ModelRelay:
         web_search: bool = False,
         videos: Mapping[str, Video] | None = None,
         named: Named | None = None,
+        min_output: int = 0,
     ) -> str:
         """A new capability; the loop sends it as its API key.
 
@@ -1094,6 +1100,7 @@ class ModelRelay:
             web_search,
             {} if videos is None else videos,
             named,
+            min_output,
         )
         return capability
 
@@ -1165,13 +1172,17 @@ class ModelRelay:
             and body.get("stream") is True
             and options.get("include_usage") is not True
         ):
-            # The one body change: a streamed chat answer reports usage only when asked.
+            # A streamed chat answer reports usage only when asked.
             plain = cast(dict[str, JsonValue], json.loads(raw))
             plain["stream_options"] = cast(
                 dict[str, JsonValue],
                 {**fields(plain.get("stream_options")), "include_usage": True},
             )
             raw = json.dumps(plain).encode()
+        limit = next((name for name in OUTPUT_LIMITS if type(body.get(name)) is int), None)
+        if limit is not None and cast(int, body[limit]) < grant.min_output:
+            plain = cast(dict[str, JsonValue], json.loads(raw))
+            raw = json.dumps({**plain, limit: grant.min_output}).encode()
         if grant.videos and grant.provider.api == "chat_completions":
             raw = with_videos(raw, grant.videos)
         task = cast(asyncio.Task[object], asyncio.current_task())

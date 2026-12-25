@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -23,7 +24,14 @@ from pathlib import Path
 from typing import Literal, cast
 
 import httpx
-from mux.drivers.selfhosted.wire import ImagePart, ModelEntry, Part, TextPart, TurnRequest
+from mux.drivers.selfhosted.wire import (
+    THREAD_TOO_LONG,
+    ImagePart,
+    ModelEntry,
+    Part,
+    TextPart,
+    TurnRequest,
+)
 from pydantic import JsonValue
 
 from .catalog import DEFAULT_CONTEXT_WINDOW, Catalog, ModelsUnavailableError
@@ -69,8 +77,32 @@ PI_SETTINGS: dict[str, JsonValue] = {
     "retry": {"enabled": False, "provider": {"maxRetries": 0}},
     "transport": "sse",
     "httpIdleTimeoutMs": 0,
-    "compaction": {"enabled": True},
 }
+
+
+def compaction(window: int) -> JsonValue:
+    """When pi summarizes a conversation: once it fills half the window, all but the last eighth.
+
+    The summary request carries the whole conversation plus room for the summary, and pi and
+    some gateways guess its tokens from its characters, up to twice too many or too few."""
+    keep = min(20_000, window // 8)
+    return {"enabled": True, "reserveTokens": window - window // 2, "keepRecentTokens": keep}
+
+
+# pi trims a request's output limit to the room its guess leaves, with 4096 tokens to spare. A
+# guess too high left a summary one token, so no request asks for less than the spare.
+MIN_OUTPUT_TOKENS = 4096
+# A provider's refusal of a request that does not fit its model, as pi passes it on.
+TOO_LONG = re.compile(
+    r"context[_ ]?(length|window|size)|(prompt|input|request)[ _](is )?too[ _](long|large)"
+    r"|(maximum|max) (prompt |input |allowed input )?length|input (token count|length)"
+    r"|too many tokens|token limit|reduce the length|^\D{0,40}413\b",
+    re.IGNORECASE,
+)
+FORGOTTEN = (
+    "The earlier messages of this conversation are too long for you to read, so you do not see "
+    "them. If the person refers to them, say so and ask for what you need."
+)
 
 # Dialog methods pi waits on; the others (notify, status, widgets, titles) need no answer.
 DIALOGS = frozenset({"select", "confirm", "input", "editor"})
@@ -153,6 +185,22 @@ def pi_env(directory: Path) -> dict[str, str]:
 UNKNOWN_OUTPUT_TOKENS = (8192, 32000)
 
 
+def window_of(provider: Provider, entry: ModelEntry) -> int:
+    return entry.context_window or provider.defaults.context_window or DEFAULT_CONTEXT_WINDOW
+
+
+def reasons(provider: Provider, entry: ModelEntry) -> bool:
+    return "effort" in (entry.supports or provider.defaults.supports or [])
+
+
+def output_limit(provider: Provider, entry: ModelEntry) -> int:
+    """The most output tokens pi asks for: the model's own limit, else a bound common gateways
+    accept, at most a quarter of the window, which a summary of half of it leaves free."""
+    known = entry.max_output_tokens or provider.defaults.max_output_tokens
+    limit = known or UNKNOWN_OUTPUT_TOKENS[reasons(provider, entry)]
+    return min(limit, window_of(provider, entry) // 4)
+
+
 def pi_models(
     provider: Provider, entry: ModelEntry, base_url: str, capability: str
 ) -> dict[str, JsonValue]:
@@ -160,22 +208,16 @@ def pi_models(
 
     Prices are zero because the relay meters; pi's own cost figures are never used. pi
     always sends `maxTokens`, trimmed to the room the window has left, and cannot send no
-    limit; with no known output limit it is a bound common gateways accept (see
-    `UNKNOWN_OUTPUT_TOKENS`), since asking for the whole window is refused.
+    limit (see `output_limit`).
     """
-    defaults = provider.defaults
     upstream = upstream_model(entry.id)
-    window = entry.context_window or defaults.context_window or DEFAULT_CONTEXT_WINDOW
-    model_reasons = "effort" in (entry.supports or defaults.supports or [])
     model: dict[str, JsonValue] = {
         "id": upstream,
         "name": entry.name or upstream,
-        "reasoning": model_reasons,
+        "reasoning": reasons(provider, entry),
         "input": ["text", "image"] if "image" in entry.input else ["text"],
-        "contextWindow": window,
-        "maxTokens": entry.max_output_tokens
-        or defaults.max_output_tokens
-        or min(window, UNKNOWN_OUTPUT_TOKENS[model_reasons]),
+        "contextWindow": window_of(provider, entry),
+        "maxTokens": output_limit(provider, entry),
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
     }
     return {
@@ -209,11 +251,16 @@ def bridge_manifest(cwd: Path, tools: Iterable[HarnessTool], resume: str) -> dic
 
 
 def pi_files(
-    models: dict[str, JsonValue], manifest: dict[str, JsonValue], system: str
+    models: dict[str, JsonValue],
+    manifest: dict[str, JsonValue],
+    system: str,
+    window: int = DEFAULT_CONTEXT_WINDOW,
 ) -> dict[str, bytes]:
     """The harness-written files of a process directory, by relative path."""
     return {
-        "agent/settings.json": json.dumps(PI_SETTINGS).encode(),
+        "agent/settings.json": json.dumps(
+            {**PI_SETTINGS, "compaction": compaction(window)}
+        ).encode(),
         "agent/models.json": json.dumps(models).encode(),
         "bridge.json": json.dumps(manifest).encode(),
         "system.md": system.encode(),
@@ -547,11 +594,13 @@ class PiModelAdapter:
                     web_search=request.web_search,
                     videos=context.videos if thread_id is None and "video" in entry.input else None,
                     named=context.named,
+                    min_output=min(MIN_OUTPUT_TOKENS, output_limit(provider, entry)),
                 )
                 files = pi_files(
                     pi_models(provider, entry, relay.base_url(provider), capability),
                     bridge_manifest(context.work, granted.values(), resume),
                     system,
+                    window_of(provider, entry),
                 )
                 nonlocal session
                 with process_directory(self.root, files, self.uid, history) as directory:
@@ -578,9 +627,14 @@ class PiModelAdapter:
                     if relay.failure is not None:
                         raise relay.failure
                     if last.get("stopReason") == "error":
-                        raise relay.grants[capability].failure or HarnessError(
+                        failure = relay.grants[capability].failure or HarnessError(
                             "model_failed", "The model answered with an error"
                         )
+                        if failure.kind == "model_failed" and TOO_LONG.search(
+                            str(last.get("errorMessage"))
+                        ):
+                            raise HarnessError(THREAD_TOO_LONG, "The model cannot read this much")
+                        raise failure
                     if last.get("stopReason") == "aborted":
                         raise HarnessError("pi_protocol", "pi aborted a turn nobody stopped")
                     if thread_id is not None:
@@ -647,7 +701,24 @@ class PiModelAdapter:
                     held.append(context.inputs.get_nowait())
                 parts = [part for item in held for part in item.parts]
                 initial = pi_message(parts) if held else cast(Message, {"message": f"/{resume}"})
-            _, entries = await launch(None, initial, tools, history)
+            try:
+                _, entries = await launch(None, initial, tools, history)
+            except HarnessError as error:
+                # Older messages no summary could shorten must not fail every later one. A reply
+                # that has done something already is never started over.
+                started = context.resumed or context.tool_calls or context.steered
+                if error.kind != THREAD_TOO_LONG or not history or started:
+                    raise
+                await context.emit(
+                    "error",
+                    {
+                        "kind": "context_truncated",
+                        "message": "Context limit reached; older history was removed",
+                        "retryable": True,
+                    },
+                )
+                system = f"{system}\n\n{FORGOTTEN}"
+                _, entries = await launch(None, initial, tools, [])
             return entries
         raise AssertionError("unreachable")
 
@@ -722,6 +793,7 @@ class PiModelAdapter:
                         (i for i, (t, _) in enumerate(prompts) if started_as(text, t)), None
                     )
                     started = take(sent, text) if match is None else prompts.pop(match)[1]
+                    context.steered = context.steered or bool(started)
                     for item in started:
                         await context.deliver(item.input_id)
                 elif kind == "message_start" and message.get("role") == "assistant":

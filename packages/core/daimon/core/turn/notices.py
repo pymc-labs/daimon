@@ -25,6 +25,7 @@ from mux.drivers.selfhosted.wire import (
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
     SANDBOX_LOST,
+    THREAD_TOO_LONG,
 )
 from mux.errors import ProviderError
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
@@ -692,6 +693,7 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
         "Daimon's AI provider didn't accept its key.",
         "Ask whoever runs Daimon to check the key.",
     ),
+    THREAD_TOO_LONG: ("This thread is too long.", "Start a new one, or send a shorter message."),
 }
 
 

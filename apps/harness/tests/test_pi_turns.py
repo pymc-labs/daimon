@@ -74,7 +74,7 @@ class Fake:
         self.binary.write_text(f"#!{sys.executable}\n" + FAKE.read_text())
         self.binary.chmod(0o755)
 
-    def script(self, steps: list[JsonValue]) -> None:
+    def script(self, steps: JsonValue) -> None:
         (self.directory / "fake_pi.json").write_text(json.dumps(steps))
 
     def records(self, kind: str) -> list[dict[str, JsonValue]]:
@@ -430,6 +430,65 @@ async def test_model_and_protocol_failures_end_errored(tmp_path, monkeypatch, st
     assert_one_usage_outcome_each(events)
 
 
+TOO_LONG_TEXT = "This endpoint's maximum context length is 131072 tokens."
+REFUSED = [
+    {"expect": "prompt"},
+    REQUEST,
+    {
+        "emit": {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": f"400: {TOO_LONG_TEXT}",
+            },
+        }
+    },
+    SETTLED,
+]
+
+
+async def test_a_thread_too_long_to_summarize_goes_on_without_its_old_messages(
+    tmp_path, monkeypatch
+):
+    """History pi could not shorten fails one attempt, never the reply: it runs once more on the
+    message alone, told what is missing. The next turn carries on from there."""
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("One"), fail(400, TOO_LONG_TEXT), say("Two")])
+        fake.script([{"expect": "prompt"}, REQUEST, *reply("One"), session("a", "One"), SETTLED])
+        await client.post("/v0/turns", json=pi_turn("a"))
+        answer = [{"expect": "prompt"}, REQUEST, *reply("Two"), session("b", "Two"), SETTLED]
+        fake.script({"continued": REFUSED, "fresh": answer})
+        body = {**pi_turn("b"), "turn_id": "turn-2", "idempotency_key": "key-2"}
+        events = stream_events(await client.post("/v0/turns", json=body))
+        _, first, second = fake.records("start")
+        history = json.dumps(Journal(tmp_path / "home").history("session-1"))
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "the person is answered"
+    assert [e["kind"] for e in of(events, "error")] == ["context_truncated"]
+    assert "session" in first and "session" not in second, "the second try starts empty"
+    assert "do not see them" in str(second["system"]), "and says so to the model"
+    assert "Two" in history and "One" not in history
+    assert_one_usage_outcome_each(events)
+
+
+async def test_a_message_too_long_by_itself_says_so_and_leaves_the_thread_as_it_was(
+    tmp_path, monkeypatch
+):
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("One"), fail(400, TOO_LONG_TEXT), fail(400, TOO_LONG_TEXT)])
+        fake.script([{"expect": "prompt"}, REQUEST, *reply("One"), session("a", "One"), SETTLED])
+        await client.post("/v0/turns", json=pi_turn("a"))
+        before = Journal(tmp_path / "home").history("session-1")
+        fake.script(REFUSED)
+        body = {**pi_turn("huge"), "turn_id": "turn-2", "idempotency_key": "key-2"}
+        events = stream_events(await client.post("/v0/turns", json=body))
+        after = Journal(tmp_path / "home").history("session-1")
+    (ended,) = of(events, "turn_ended")
+    assert ended["error"]["kind"] == "thread_too_long"  # type: ignore[index]
+    assert after == before, "the next message does not carry the one that was too long"
+
+
 async def test_relay_failure_ends_errored_whatever_pi_says(tmp_path, monkeypatch):
     """An upstream that cannot be reached fails the turn even when pi answers; one outcome."""
     async with pi_loop(tmp_path, monkeypatch, reachable=False) as (client, _, fake):
@@ -562,3 +621,28 @@ async def test_real_pi_compacts_a_long_conversation_through_the_relay(tmp_path, 
     assert len(of(first, "usage")) == 2, "the summary request is metered too"
     assert any(entry.get("type") == "compaction" for entry in history), "pi kept its summary"
     assert "summary-5e1f" in json.dumps(server.requests[-1].body), "and sends it on"
+
+
+async def test_real_pi_leaves_room_for_a_summary_of_text_with_long_words(tmp_path, monkeypatch):
+    """pi guesses a request's tokens from its characters. Text with many characters per token
+    looks like a full window, so the summary request asked for one token and every later message
+    failed. The summary has room, and the thread goes on."""
+    binary = real_binary()
+    extras = '[[provider.model]]\nid = "up-model"\ncontext_window = 131072\n'
+    async with pi_loop(tmp_path, monkeypatch, binary=binary, extras=extras) as (client, server, _):
+        server.script(
+            [
+                say("got block 0", usage=Usage(input_tokens=60_000)),
+                say("got block 1", usage=Usage(input_tokens=72_000)),  # past half the window
+                say("summary-5e1f"),
+                say("Done"),
+            ]
+        )
+        for number, text in enumerate(("internationalization " * 21_500, "word " * 16_000, "go")):
+            keys = {"turn_id": f"turn-{number}", "idempotency_key": f"key-{number}"}
+            response = await client.post("/v0/turns", json={**pi_turn(text), **keys})
+            assert of(stream_events(response), "turn_ended") == [{"outcome": "completed"}]
+    summary, last = server.requests[2:]
+    limit = summary.body.get("max_completion_tokens") or summary.body.get("max_tokens")
+    assert limit == 4096, "the summary request has room for a summary"
+    assert "summary-5e1f" in json.dumps(last.body), "and the next message carries it"
