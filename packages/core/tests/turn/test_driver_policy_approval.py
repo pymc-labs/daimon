@@ -24,6 +24,8 @@ from daimon.core.place_decision import Restriction
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
+    PAGE_OPENS_WIDER,
+    PagePublishDecision,
     ResolvedAgentToolRule,
     ToolCall,
     ToolSafetyPolicy,
@@ -447,6 +449,114 @@ async def test_with_safety_off_asking_before_publishing_runs_no_other_held_call(
     assert not unseen.allow
     assert "unknown/unknown" not in str(unseen.deny_message), "names no fake tool to the agent"
     assert "call the tool again" in str(unseen.deny_message)
+
+
+@pytest.mark.parametrize(
+    ("asks", "needs_card", "carded", "runs"),
+    [(True, True, True, True), (True, False, False, True), (False, False, False, False)],
+    ids=["beyond_the_team", "team_page", "held_by_the_agents_own_definition"],
+)
+async def test_with_safety_off_a_held_page_is_decided_only_where_publishing_asks(
+    asks: bool, needs_card: bool, carded: bool, runs: bool
+) -> None:
+    """Daimon holds the page tool only there; any other hold is the agent's own definition."""
+    prompts: list[ConfirmationPrompt] = []
+
+    async def card(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        prompts.append(prompt)
+        return "approved"
+
+    async def page(_: ToolCall) -> PagePublishDecision:
+        return PagePublishDecision(needs_card, "Votes", "The team", needs_card)
+
+    posture = chat_tool_confirmation(
+        OPEN_TOOL_SAFETY,
+        requester_platform_user_id="U1",
+        confirm=card,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        asks_before_publishing=asks,
+        confirmed_tools=frozenset({"add_skill"}),
+        page_publish_for=page,
+    )
+    assert isinstance(posture, PolicyApproval)
+    call = ToolCall(tool_use_id="t1", server_name=DAIMON_SERVER_NAME, tool_name="artifact_publish")
+
+    decided = await posture.decide(call)
+
+    assert (bool(prompts), decided.allow) == (carded, runs)
+
+
+@pytest.mark.parametrize(
+    ("said", "now", "denied"),
+    [
+        (("guest 1",), PagePublishDecision(True, "Votes", "", True), PAGE_OPENS_WIDER),
+        (
+            ("guest 1",),
+            PagePublishDecision(True, "Votes", "", True, readers=("guest 1", "guest 2")),
+            PAGE_OPENS_WIDER,
+        ),
+        (("guest 1",), PagePublishDecision(True, "Votes", "", True, "Ask the owner."), "Ask the"),
+        (("guest 1",), None, "The page could not be checked."),
+        (("public",), PagePublishDecision(False, "Votes", "", False, readers=("team",)), None),
+        (("team",), PagePublishDecision(False, "Votes", "", False, readers=("member",)), None),
+        (
+            ("guest 1", "member", "team"),
+            PagePublishDecision(True, "Votes", "", True, readers=("guest 1", "guest member")),
+            PAGE_OPENS_WIDER,
+        ),
+        (("guest 1",), PagePublishDecision(False, "Votes", "", False, readers=("1",)), None),
+        (
+            ("guest team",),
+            PagePublishDecision(False, "Votes", "", False, readers=("team",)),
+            PAGE_OPENS_WIDER,
+        ),
+    ],
+    ids=[
+        "public",
+        "another_guest",
+        "no_longer_theirs",
+        "unreadable",
+        "team",
+        "a_member",
+        "a_member_now_a_guest",
+        "a_guest_now_a_member",
+        "the_team_for_a_guest_called_team",
+    ],
+)
+async def test_a_page_opened_further_while_its_card_waited_does_not_publish(
+    said: tuple[str, ...], now: PagePublishDecision | None, denied: str | None
+) -> None:
+    """The press covers whom the card named, so the page is read again after it."""
+    reads = 0
+
+    async def card(_: ConfirmationPrompt) -> ConfirmationAnswer:
+        return "approved"
+
+    async def page(_: ToolCall) -> PagePublishDecision:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return PagePublishDecision(True, "Votes", "Guest", True, readers=said)
+        if now is None:
+            raise OSError("the database is away")
+        return now
+
+    posture = chat_tool_confirmation(
+        OPEN_TOOL_SAFETY,
+        requester_platform_user_id="U1",
+        confirm=card,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        asks_before_publishing=True,
+        confirmed_tools=frozenset({"add_skill"}),
+        page_publish_for=page,
+    )
+    assert isinstance(posture, PolicyApproval)
+    call = ToolCall(tool_use_id="t1", server_name=DAIMON_SERVER_NAME, tool_name="artifact_publish")
+
+    decided = await posture.decide(call)
+
+    assert decided.allow is (denied is None)
+    assert (decided.deny_message or "").startswith(denied or "")
 
 
 _ORDINARY_WRITE = ("tu_write", "linear", "delete_issue")

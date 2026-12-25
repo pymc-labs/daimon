@@ -299,7 +299,7 @@ async def _recorded_as_gated(
     A session bound before `update_watch` was gated proves every other card it
     gated, never an edit. Likewise one bound before `CARDED_TOOLS` proves the
     other cards, never a carded tool, and one bound before the server skill
-    tools were gated proves every card but theirs.
+    tools or the page tool were gated proves every card but theirs.
     """
     recorded = live.effective_config
     if recorded is None:
@@ -487,8 +487,13 @@ async def _recorded_as_gated_for(
                     # older template for other actions only; no old hash can authorize
                     # watch enrollment, rotation, a carded tool or a reach approval.
                     tools = _without_configs(tools, stripped)
-                if hash_tools(tools) == recorded.tools_sha256 and has_confirmation_gate(
-                    [tool.model_dump(mode="json") for tool in tools], tool_name=tool_name
-                ):
-                    return True
+                templates = [tools]
+                if asks_before_publishing and tool_name != "artifact_publish":
+                    # Bound before a page asked: it proves every other card, never a page's.
+                    templates.append(_without_configs(tools, frozenset({"artifact_publish"})))
+                for template in templates:
+                    if hash_tools(template) == recorded.tools_sha256 and has_confirmation_gate(
+                        [tool.model_dump(mode="json") for tool in template], tool_name=tool_name
+                    ):
+                        return True
     return False

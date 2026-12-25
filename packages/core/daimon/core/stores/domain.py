@@ -1506,6 +1506,8 @@ class SourceRepresentation(_Facts):
     target: AgentSpec
     credential_refs: tuple[str, ...] = ()
     unavailable_mcp_tools: tuple[str, ...] = ()
+    # Captured for this turn's provider and deployment; never stored as consent.
+    carded_publish_tools: bool = False
     unavailable_builtin_tools: tuple[str, ...] = ()
     environment: EnvironmentSpec | None = None
     # Whole capabilities a partial representation (an agent template) leaves out;

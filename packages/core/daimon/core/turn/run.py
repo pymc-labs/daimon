@@ -134,6 +134,7 @@ from daimon.core.turn.approvals import (
     DOOR_CHECK_UNAVAILABLE,
     DOOR_WRITE_DENIED,
     RoomWriteHost,
+    admitted_page_publish,
     agent_rule_lookup,
     channel_for_tool_rules,
     chat_tool_confirmation,
@@ -3414,6 +3415,9 @@ async def run_prepared_turn_impl(
                 confirm=confirm_write,
                 trusted_servers=trusted_servers,
                 asks_before_publishing=prepared.admission.asks_before_publishing,
+                page_publish_for=lambda call: admitted_page_publish(
+                    deps.sessionmaker, prepared.admission, call
+                ),
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),

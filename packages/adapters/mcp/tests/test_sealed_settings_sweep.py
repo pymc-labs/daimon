@@ -252,6 +252,7 @@ _TENANT = "tenant-wide: people, admins, credits, allowances, promo codes, invite
 _OWN = "the caller's own data or preference"
 _NEW = "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup"
 _PAGES = "a workspace page of the caller: tenant-scoped, a person-gated publish or a page-data read or write; no channel or agent setting"
+_PAGE_SOURCE = "a 15-minute read link to a page its caller may already open, so no approval card; no channel or agent setting"
 _MEMORY = "memory or files of the caller's own session; the isolation view hides a private channel's own agent from an outside caller"
 _CARD = "needs live provider (a request card posted into a channel); the agent and channel go through the isolation view and the caller's origin"
 
@@ -290,7 +291,7 @@ EXEMPT: dict[str, str] = {
     "artifact_delete": _PAGES,
     "artifact_list": _PAGES,
     "artifact_publish": _PAGES,
-    "artifact_source": _PAGES,
+    "artifact_source": _PAGE_SOURCE,
     "artifact_transfer": _PAGES,
     "artifact_upload_url": _PAGES,
     "ask": _TURN,
