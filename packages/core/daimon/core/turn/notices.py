@@ -41,6 +41,7 @@ from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "ai_failure_copy",
     "ai_service_copy",
     "RefusalNouns",
     "TerminationNotice",
@@ -85,6 +86,8 @@ _CARRY = "@mention Daimon to carry on."
 _TOP_UP = "{Who} can top up with {billing}."
 
 _BUSY = ("Daimon's AI service is busy.", "Try again in a minute.")
+_UNREACHABLE = ("Daimon couldn't reach its AI service.", "Try again in a minute.")
+_REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to check it.")
 _NO_CREDIT = (
     "Daimon's account with its AI provider is out of credit.",
     "Ask whoever runs Daimon to top it up.",
@@ -812,6 +815,27 @@ def ai_service_copy(error: BaseException | None) -> tuple[str, str] | None:
     if (told := provider_quota_copy(error) or selfhosted_copy(error)) is not None:
         return told
     return _BUSY if _is_busy(error) else None
+
+
+def ai_failure_copy(error: BaseException) -> tuple[str, str] | None:
+    """`ai_service_copy`, and for any other error of the AI service whether it couldn't be
+    reached or refused the request; None when something else failed. Discord and Slack end a
+    turn that raised with these words."""
+    if (told := ai_service_copy(error)) is not None:
+        return told
+    if isinstance(error, anthropic.APIStatusError):
+        return _REFUSED if 400 <= error.status_code < 500 else _UNREACHABLE
+    if isinstance(error, anthropic.APIError):
+        # Connection failures, timeouts and errors with no status.
+        return _UNREACHABLE
+    if isinstance(error, ProviderError):
+        # Any provider behind the neutral driver layer (Gemini, OpenAI...).
+        if error.category == "transient_network" or (
+            error.category == "upstream" and error.retryable
+        ):
+            return _UNREACHABLE
+        return _REFUSED
+    return None
 
 
 def _is_busy(error: BaseException | None) -> bool:

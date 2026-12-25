@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-import anthropic
 import structlog
 from daimon.core.audience_refusal import (
     AUDIENCE_UNCONFIRMED,
@@ -29,8 +28,7 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed, SessionAgentMismatch
-from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_service_copy, short_ref
-from mux.errors import ProviderError
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_failure_copy, short_ref
 from ulid import ULID
 
 import discord
@@ -73,8 +71,6 @@ SETUP_OUT_OF_DATE_NOTICE = (
 # Daimon's own short-lived contention (an admin's settings write held the policy
 # fence past the wait): nothing is wrong, and the same message works in a moment.
 _DAIMON_BUSY = ("Daimon is busy right now.", "Try again in a moment.")
-_AI_UNREACHABLE = ("Daimon couldn't reach its AI service.", "Try again in a minute.")
-_AI_REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to check it.")
 _PLATFORM_REFUSED = ("Discord didn't accept that.", "Try again.")
 _OUR_SIDE = (
     "Something went wrong on our side.",
@@ -149,20 +145,8 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         isinstance(exc, AdmissionDenied) and exc.detail == AUDIENCE_UNCONFIRMED
     ):
         return AUDIENCE_UNCONFIRMED_LINES
-    if (service := ai_service_copy(exc)) is not None:
+    if (service := ai_failure_copy(exc)) is not None:
         return service
-    if isinstance(exc, anthropic.APIStatusError):
-        if 400 <= exc.status_code < 500:
-            return _AI_REFUSED
-        return _AI_UNREACHABLE
-    if isinstance(exc, anthropic.APIError):
-        # Connection failures, timeouts and errors with no status.
-        return _AI_UNREACHABLE
-    if isinstance(exc, ProviderError):
-        # Any provider behind the neutral driver layer (Gemini, OpenAI...).
-        if exc.category == "transient_network" or (exc.category == "upstream" and exc.retryable):
-            return _AI_UNREACHABLE
-        return _AI_REFUSED
     if isinstance(exc, discord.HTTPException):
         return _PLATFORM_REFUSED
     return _OUR_SIDE

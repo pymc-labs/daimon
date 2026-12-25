@@ -31,7 +31,7 @@ from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
 from daimon.core.turn.errors import AdmissionDenied, SessionAgentMismatch
-from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_service_copy, short_ref
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES, ai_failure_copy, short_ref
 from mux.errors import MuxError
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -113,8 +113,6 @@ def setup_out_of_date_notice(*, foreign: bool = False) -> str:
 # Daimon's own short-lived contention (an admin's settings write held the policy
 # fence past the wait): nothing is wrong, and the same message works in a moment.
 _DAIMON_BUSY = ("Daimon is busy right now.", "Try again in a moment.")
-_AI_UNREACHABLE = ("Daimon couldn't reach its AI service.", "Try again in a minute.")
-_AI_REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to check it.")
 _NO_PERMISSION = (
     "Daimon doesn't have permission to do that in Slack.",
     "Ask a workspace admin to check Daimon's permissions and reinstall it.",
@@ -176,15 +174,8 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         return PUBLISHING_HOLD_LINES
     if isinstance(exc, (PolicyBusyError, FenceUnavailable)):
         return _DAIMON_BUSY
-    if (service := ai_service_copy(exc)) is not None:
+    if (service := ai_failure_copy(exc)) is not None:
         return service
-    if isinstance(exc, anthropic.APIStatusError):
-        if 400 <= exc.status_code < 500:
-            return _AI_REFUSED
-        return _AI_UNREACHABLE
-    if isinstance(exc, anthropic.APIError):
-        # Connection failures, timeouts and errors with no status.
-        return _AI_UNREACHABLE
     if isinstance(exc, SlackApiError):
         response = cast(Any, exc.response)  # pyright: ignore[reportUnknownMemberType]  # SlackApiError.response is untyped
         if response.get("error") == "missing_scope":

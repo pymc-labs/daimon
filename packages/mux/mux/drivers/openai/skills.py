@@ -64,7 +64,7 @@ async def _retry[T](call: Callable[[], Awaitable[T]], passes: Callable[[Provider
             return await call()
         except ProviderError as error:
             asked = error.retry_after_s or 0.0
-            if not passes(error) or asked > left:
+            if not passes(error) or left <= 0 or asked > left:
                 raise
             wait = min(max(delay, asked), left)
             left -= wait

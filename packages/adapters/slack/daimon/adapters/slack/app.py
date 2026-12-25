@@ -1943,7 +1943,7 @@ class SlackApp:
             # nothing is posted into a thread that may never have mentioned it.
             try:
                 bot_user_id = await self._bot_user_id(team_id, client)
-            except SlackApiError as exc:
+            except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
                 log.error(
                     "slack.event_dropped.bot_user_id_unresolved",
                     team_id=team_id,
@@ -2053,7 +2053,8 @@ class SlackApp:
         """This app's bot user in `team_id`, resolved via auth.test once per workspace.
 
         Empty when Slack names no user; that result is not cached, so the next
-        event asks again. Raises `SlackApiError` when auth.test fails.
+        event asks again. Raises what auth.test raises: `SlackApiError`, or a
+        network error or timeout.
         """
         bot_user_id = self._bot_user_ids.get(team_id)
         if bot_user_id is not None:
@@ -2231,6 +2232,7 @@ class SlackApp:
         # (3) Run turn + (4) drain loop, (5) finally release.
         with holding(ticket):
             self._processing.add(thread_key)
+            error: Exception | None = None
             try:
                 # A protected channel hears nothing from the agent: no reply, no
                 # acknowledgement, role, refusal or error notice. Checked right after
@@ -2278,11 +2280,18 @@ class SlackApp:
                     thread_id=thread_id,
                     team_id=team_id,
                 )
+            except TURN_ERRORS as exc:
+                error = exc
+                raise
             finally:
                 self._release_thread(thread_key)
                 still_pending = self._pending.pop(thread_key, [])
                 await self._notify_undrained_mentions(
-                    still_pending, channel=channel, web_client=web_client, thread_id=thread_id
+                    still_pending,
+                    channel=channel,
+                    web_client=web_client,
+                    thread_id=thread_id,
+                    error=error,
                 )
 
     @property
@@ -2410,17 +2419,24 @@ class SlackApp:
         channel: str,
         web_client: AsyncWebClient,
         thread_id: str,
+        error: Exception | None,
     ) -> None:
-        """Apologise to mentions queued (⌛) but never drained because the owner raised.
+        """Tell mentions queued (⌛) but never drained why: `error`, when the owner raised a
+        known one.
 
         Best-effort: posting failures are ignored.
         """
+        notice = (
+            notice_fields("Something went wrong handling that.\n\nTry again.")
+            if error is None or not events
+            else render_error_notice(error, request_id=bound_request_id())
+        )
         for queued_event in events:
             q_channel: str = queued_event.get("channel") or channel
-            with contextlib.suppress(SlackApiError):
+            with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                 await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                     channel=q_channel,
-                    **notice_fields("Something went wrong handling that.\n\nTry again."),
+                    **notice,
                     thread_ts=thread_id,
                 )
         await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
@@ -3422,8 +3438,12 @@ class SlackApp:
                 requester_user_id=author_id,
             )
         except TURN_ERRORS as exc:
-            if not lifecycle_holder[0].ended:
-                failure = failure or TurnFailure()
+            failure = failure or TurnFailure()
+            if lifecycle_holder[0].ended:
+                # The card already says how the turn ended, or holds the answer: whoever
+                # started the turn logs this and posts nothing under it.
+                failure.shown = lifecycle_holder[0].told
+            else:
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await lifecycle_holder[0].end_unstarted(
                         stopped=False, text=render_error(exc, request_id=failure.request_id)
@@ -3632,12 +3652,29 @@ class SlackApp:
                 deadline=follow_deadline,
             )
         except (MuxError, anthropic.APIError) as exc:
-            # No card is up yet, and the dispatcher only settles the row.
-            with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
-                await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-                    channel=channel,
-                    thread_ts=thread_id,
-                    **render_error_notice(exc, request_id=bound_request_id()),
+            # No card is up yet, and the dispatcher only settles the row. The bind can be
+            # slow, so whether the agent may post here is asked again now.
+            notice = render_error_notice(exc, request_id=bound_request_id())
+            state = await protection_state(
+                self.runtime.sessionmaker,
+                tenant_id=tenant_id,
+                channel_id=channel,
+                thread_id=thread_id,
+            )
+            if state.may_post:
+                with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
+                    await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                        channel=channel,
+                        # A direct message's conversation id is not a Slack thread.
+                        thread_ts=None if in_dm else thread_id,
+                        **notice,
+                    )
+            else:
+                log.info(
+                    "slack.continuation.notice_withheld",
+                    thread_id=thread_id,
+                    reason="dispatch_failed",
+                    state=state.value,
                 )
             raise
         async with self.runtime.sessionmaker() as intent_session:
@@ -4023,6 +4060,7 @@ class SlackApp:
             request,
         ):
             return
+        error: Exception | None = None
         try:
             await dispatch_and_drain(
                 lambda: self._dispatch_continuations(
@@ -4041,6 +4079,9 @@ class SlackApp:
                     team_id=team_id,
                 ),
             )
+        except TURN_ERRORS as exc:
+            error = exc
+            raise
         finally:
             self._release_thread(thread_key)
             await self._notify_undrained_mentions(
@@ -4048,6 +4089,7 @@ class SlackApp:
                 channel=channel,
                 web_client=web_client,
                 thread_id=thread_id,
+                error=error,
             )
 
     def _release_thread(self, thread_key: tuple[str, str, str]) -> None:

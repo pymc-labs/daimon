@@ -252,6 +252,7 @@ class SlackTurnLifecycle(OutputGate):
         self._status_ts: str | None = adopt_status_ts
         self._last_flush: float = 0.0
         self._terminal: bool = False
+        self._last_words_shown = False
         # Opt-out answers per mentioned person, so a streamed card asks once per
         # new mention rather than on every flush.
         self._opted_out: dict[str, bool] = {}
@@ -525,6 +526,7 @@ class SlackTurnLifecycle(OutputGate):
                 blocks=blocks,
                 text=text,
             )
+        self._last_words_shown = self._terminal
 
     async def _apply_balance(self) -> None:
         """Put the money left on the footer, or hide the footer where an admin did."""
@@ -763,6 +765,12 @@ class SlackTurnLifecycle(OutputGate):
     def ended(self) -> bool:
         """Whether this turn's card was given its last words, so nothing may replace them."""
         return self._terminal or self.final_ts is not None
+
+    @property
+    def told(self) -> bool:
+        """Whether Slack took those last words. Refused edits leave the person with a card
+        that still shows a running turn."""
+        return self._last_words_shown or self.final_ts is not None
 
     async def end_unstarted(self, *, stopped: bool, text: str = QUEUE_TIMED_OUT_TEXT) -> None:
         """End a card whose turn never started: Stop while it waited for a slot

@@ -408,6 +408,7 @@ class OpenAIAPI(StrictFake):
         if self.busy_skill_uploads <= 0:
             return None
         self.busy_skill_uploads -= 1
+        # The status, the message and the code are observed; the type and the param are synthetic.
         error = {
             "message": "Skill archive validation is busy. Please try again shortly.",
             "type": "invalid_request_error",

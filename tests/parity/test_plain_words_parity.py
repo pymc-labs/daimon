@@ -178,6 +178,10 @@ def test_a_busy_or_spent_ai_service_reads_the_same_everywhere(
     assert (web.title, web.help) == lines
 
 
+_UNREACHABLE = ("Daimon couldn't reach its AI service.", "Try again in a minute.")
+_REFUSED = ("Daimon's AI service couldn't accept the request.", "Ask an admin to check it.")
+
+
 @pytest.mark.parametrize("category", ["auth", "permission", "invalid_request"])
 def test_a_refusing_ai_service_never_reads_as_busy(category: ProviderErrorCategory) -> None:
     refused = ProviderError(category, retryable=False)
@@ -190,3 +194,21 @@ def test_a_refusing_ai_service_never_reads_as_busy(category: ProviderErrorCatego
         web_failed(refused).title,
     ):
         assert limited.title not in shown
+
+
+@pytest.mark.parametrize(
+    ("error", "lines"),
+    [
+        (ProviderError("transient_network", retryable=True), _UNREACHABLE),
+        (ProviderError("upstream", retryable=True), _UNREACHABLE),
+        (ProviderError("upstream", retryable=False), _REFUSED),
+        (ProviderError("auth", retryable=False), _REFUSED),
+        (ProviderError("invalid_request", retryable=False), _REFUSED),
+    ],
+    ids=["network", "outage", "upstream", "auth", "invalid"],
+)
+def test_slack_and_discord_word_a_provider_failure_alike(
+    error: ProviderError, lines: tuple[str, str]
+) -> None:
+    assert discord_error_lines(error) == lines
+    assert slack_error_text(error, request_id="") == "\n\n".join(lines)

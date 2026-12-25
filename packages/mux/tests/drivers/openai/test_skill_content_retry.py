@@ -245,6 +245,14 @@ async def test_the_waits_asked_for_never_add_up_past_the_backoff(monkeypatch, re
     assert error is not None and waited == waits and sum(waited) <= 15.5
 
 
+async def test_an_upload_with_no_wait_left_is_not_sent_again(monkeypatch):
+    """The first answer asks for all the time there is; the later ones ask for none."""
+    first = _refused(429, ARCHIVE_BUSY, {"retry-after": "15.5"})
+    busy = [_refused(429, ARCHIVE_BUSY) for _ in range(20)]
+    error, keys, waits = await _upload(monkeypatch, [first, *busy])
+    assert error is not None and waits == [15.5] and len(keys) == 2
+
+
 @pytest.mark.parametrize(
     ("status", "code"),
     [

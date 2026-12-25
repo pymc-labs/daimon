@@ -155,14 +155,16 @@ def _native_error_details(error: APIStatusError) -> dict[str, str | None]:
 def suppress_mcp_error_details(secrets: Collection[str] | None) -> Iterator[None]:
     """MCP errors can echo credentials from an earlier vault request: mask this
     flow's MCP secrets (and fragments) in the native fields. A flow on an existing
-    vault (rotation, turns, deletes) can't know every bearer it held: None keeps none."""
+    vault (rotation, turns, deletes) can't know every bearer it held: None keeps nothing
+    but our own constant for an account with no credit."""
     known = _flow_secrets.get() | frozenset(secrets or ())
     active = _flow_secrets.set(known)
     try:
         yield
     except ProviderError as error:
         if secrets is None:
-            error.native_message = error.native_error_code = error.native_param = None
+            error.native_message = error.native_param = None
+            error.native_error_code = NO_CREDIT if error.native_error_code == NO_CREDIT else None
         else:
             error.native_message = _redact(error.native_message, known)
             error.native_error_code = _redact(error.native_error_code, known, identifier=True)

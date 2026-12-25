@@ -390,7 +390,7 @@ def _exempt(value: str | None) -> ExemptReason | None:
 
 
 def _described(error: BaseException) -> str:
-    """What the conversation shows of a failure: a self-hosted reply's own words,
+    """What the conversation shows of a failure: the AI service's own fixed words,
     a turn's own renderable message or authored guidance, else a fixed line (the
     detail is logged)."""
     if isinstance(error, AdmissionDenied) and error.reason == "membership_unavailable":

@@ -320,6 +320,31 @@ async def test_an_mcp_secret_that_looks_like_a_key_is_masked_whole(
     assert caught.value.native_param == "[redacted]"
 
 
+@pytest.mark.parametrize(
+    ("code", "kept"), [("insufficient_quota", "insufficient_quota"), ("bearer-1a2b3c", None)]
+)
+async def test_a_vault_with_unknown_secrets_keeps_only_the_no_credit_code(
+    code: str, kept: str | None
+) -> None:
+    """The one fixed code that tells an account without credit from a busy service."""
+    from mux.drivers.openai.transport import suppress_mcp_error_details
+
+    def handle(_: httpx.Request) -> httpx.Response:
+        error = {"message": "bearer-1a2b3c", "param": "bearer-1a2b3c", "code": code}
+        return httpx.Response(429, json={"error": error})
+
+    async with build_async_openai(
+        transport=httpx.MockTransport(handle),
+        api_key="offline-placeholder",
+        base_url="https://openai.invalid/v1",
+    ) as sdk:
+        with pytest.raises(ProviderError) as caught, suppress_mcp_error_details(None):
+            await SDKTransport(sdk).request("POST", "/agents/sessions", body={})
+    error = caught.value
+    assert (error.category, error.native_error_code) == ("rate_limited", kept)
+    assert (error.native_message, error.native_param) == (None, None)
+
+
 async def test_an_mcp_secret_is_known_only_inside_its_flow() -> None:
     from mux.drivers.openai.transport import suppress_mcp_error_details
 
