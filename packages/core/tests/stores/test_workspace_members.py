@@ -330,6 +330,68 @@ async def test_foreign_slack_guest_and_known_discord_bot_have_no_roster_fact(
     )
 
 
+@pytest.mark.parametrize("gone", ["oldest", "newest"])
+async def test_a_turns_credential_follows_the_id_its_account_stands_by(
+    db_session: AsyncSession, gone: str
+) -> None:
+    """An account with two ids on the platform: standing, renewal and removal all read the oldest."""
+    tenant = await make_tenant(db_session, workspace_id="two-ids")
+    account = await make_account(db_session, tenant=tenant)
+    for name, age in (("newest", 1), ("oldest", 2)):
+        principal = await make_platform_principal(
+            db_session, platform="discord", external_id=name, tenant=tenant, account=account
+        )
+        await db_session.execute(
+            update(PlatformPrincipal)
+            .where(PlatformPrincipal.id == principal.id)
+            .values(created_at=_NOW - timedelta(days=age))
+        )
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account.id,
+        tenant_id=tenant.id,
+        agent_id=account.id,
+        label="turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    jti = token_jti(token)
+
+    async def reload(*names: str) -> None:
+        await members_store.replace_members(
+            db_session,
+            tenant_id=tenant.id,
+            members=dict.fromkeys(names, False),
+            workspace_name="Guild",
+            now=_NOW,
+        )
+
+    async def renewed() -> bool:
+        return await renew_provider_turn_token(
+            db_session, jti=jti, now=_NOW, ttl=timedelta(seconds=150)
+        )
+
+    async def admitted() -> bool:
+        key = (tenant.id, account.id)
+        return (await members_store.list_chat_standings(db_session, people=[key]))[key].admitted
+
+    stays = gone == "newest"
+    await reload("oldest" if stays else "newest")
+    assert await admitted() is stays
+    assert await renewed() is stays
+
+    await reload("oldest", "newest")
+    await members_store.delete_member(
+        db_session, tenant_id=tenant.id, platform_user_id=gone, now=_NOW
+    )
+    assert await admitted() is stays
+    row = await get_mcp_token(db_session, jti=jti)
+    assert row is not None and (row.revoked_at is None) is stays
+
+
 async def test_replace_members_swaps_the_whole_list_and_marks_it_loaded(
     db_session: AsyncSession,
 ) -> None:

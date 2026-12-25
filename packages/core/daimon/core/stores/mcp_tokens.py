@@ -39,11 +39,9 @@ from daimon.core._models import (
     DiscordMemberFacts,
     McpToken,
     PlatformPrincipal,
-    Tenant,
-    WorkspaceMember,
-    WorkspaceMemberSync,
 )
 from daimon.core.stores import read_persisted_columns
+from daimon.core.stores.chat_standing import chat_standings
 from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
 from sqlalchemy import (
     ColumnElement,
@@ -58,6 +56,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 
 async def create_mcp_token_row(
@@ -141,49 +140,33 @@ async def renew_provider_turn_token(
     An unloaded roster, a Teams tenant without one, a foreign Slack principal,
     a known Discord bot, and an account with no principal for this chat platform
     have no membership fact to disqualify them.
+    An account with two ids stands by its oldest, as for its next request (`chat_standings`).
     Unattended turns act for an owner rather than a listed requester.
     """
-    loaded = (
-        select(WorkspaceMemberSync.tenant_id)
-        .where(WorkspaceMemberSync.tenant_id == McpToken.tenant_id)
-        .exists()
+    standing = (
+        chat_standings(
+            PlatformPrincipal.tenant_id == McpToken.tenant_id,
+            PlatformPrincipal.account_id == McpToken.account_id,
+        )
+        .correlate(McpToken)
+        .subquery()
     )
     known_bot = (
         select(DiscordMemberFacts.user_id)
         .where(
-            DiscordMemberFacts.tenant_id == PlatformPrincipal.tenant_id,
-            DiscordMemberFacts.user_id == PlatformPrincipal.external_id,
+            DiscordMemberFacts.tenant_id == standing.c.tenant_id,
+            DiscordMemberFacts.user_id == standing.c.platform_user_id,
             DiscordMemberFacts.is_bot.is_(True),
         )
         .exists()
     )
-    principal = (
-        select(PlatformPrincipal.id)
-        .join(Tenant, PlatformPrincipal.tenant_id == Tenant.id)
+    left = (
+        select(standing.c.account_id)
         .where(
-            PlatformPrincipal.tenant_id == McpToken.tenant_id,
-            PlatformPrincipal.account_id == McpToken.account_id,
-            PlatformPrincipal.platform == Tenant.platform,
-            PlatformPrincipal.foreign_home_id.is_(None),
+            standing.c.synced,
+            ~standing.c.member,
+            standing.c.foreign_home_id.is_(None),
             ~known_bot,
-        )
-        .exists()
-    )
-    member = (
-        select(WorkspaceMember.tenant_id)
-        .select_from(PlatformPrincipal)
-        .join(Tenant, PlatformPrincipal.tenant_id == Tenant.id)
-        .join(
-            WorkspaceMember,
-            and_(
-                WorkspaceMember.tenant_id == PlatformPrincipal.tenant_id,
-                WorkspaceMember.platform_user_id == PlatformPrincipal.external_id,
-            ),
-        )
-        .where(
-            PlatformPrincipal.tenant_id == McpToken.tenant_id,
-            PlatformPrincipal.account_id == McpToken.account_id,
-            PlatformPrincipal.platform == Tenant.platform,
         )
         .exists()
     )
@@ -194,7 +177,7 @@ async def renew_provider_turn_token(
             McpToken.surface == "provider_turn",
             McpToken.revoked_at.is_(None),
             McpToken.expires_at > now,
-            or_(~loaded, ~principal, member) if not unattended else true(),
+            true() if unattended else ~left,
         )
         .values(renewed_until=func.greatest(func.coalesce(McpToken.renewed_until, now), now + ttl))
         .returning(McpToken.jti)
@@ -205,18 +188,21 @@ async def renew_provider_turn_token(
 async def revoke_member_turn_tokens(
     session: AsyncSession, *, tenant_id: uuid.UUID, user_ids: Collection[str], now: datetime
 ) -> int:
-    """Revoke live provider and vault chat rows when their workspace member leaves."""
+    """Revoke live provider and vault chat rows when their workspace member leaves.
+
+    Whoever started the turn, or whatever did: a routine, timer or watch of theirs too."""
     if not user_ids:
         return 0
-    accounts = (
-        select(PlatformPrincipal.account_id)
-        .join(Tenant, PlatformPrincipal.tenant_id == Tenant.id)
-        .where(
-            PlatformPrincipal.tenant_id == tenant_id,
-            PlatformPrincipal.external_id.in_(user_ids),
-            PlatformPrincipal.platform == Tenant.platform,
-        )
-    )
+    named = aliased(PlatformPrincipal)
+    standing = chat_standings(
+        PlatformPrincipal.tenant_id == tenant_id,
+        PlatformPrincipal.account_id.in_(
+            select(named.account_id).where(
+                named.tenant_id == tenant_id, named.external_id.in_(user_ids)
+            )
+        ),
+    ).subquery()
+    accounts = select(standing.c.account_id).where(standing.c.platform_user_id.in_(user_ids))
     revoked = await session.execute(
         update(McpToken)
         .where(

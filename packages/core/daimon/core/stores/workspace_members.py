@@ -12,7 +12,8 @@ from typing import cast
 
 from daimon.core._models import PlatformPrincipal, Tenant, WorkspaceMember, WorkspaceMemberSync
 from daimon.core.member_reloads import MemberState, MemberValue
-from daimon.core.stores.domain import CHAT_PLATFORMS, ChatStandingRow
+from daimon.core.stores.chat_standing import chat_standings
+from daimon.core.stores.domain import ChatStandingRow
 from daimon.core.stores.mcp_tokens import revoke_member_turn_tokens
 from sqlalchemy import bindparam, delete, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
@@ -294,54 +295,25 @@ async def list_chat_standings(
     session: AsyncSession, *, people: Collection[tuple[uuid.UUID, uuid.UUID]]
 ) -> dict[tuple[uuid.UUID, uuid.UUID], ChatStandingRow]:
     """For each `(tenant id, account id)`, the account's chat account in that workspace
-    and whether the member list has it. Pairs with no chat account are left out.
-
-    An account with two ids on the workspace's platform stands by the oldest, the one
-    its turns run as (`web_identity.linked_identity`).
-    """
+    and whether the member list has it (`chat_standings`). Pairs with no chat account are
+    left out."""
     if not people:
         return {}
     rows = await session.execute(
-        select(
-            PlatformPrincipal.tenant_id,
-            PlatformPrincipal.account_id,
-            PlatformPrincipal.platform,
-            PlatformPrincipal.external_id,
-            WorkspaceMemberSync.tenant_id.is_not(None),
-            WorkspaceMember.platform_user_id.is_not(None),
-            WorkspaceMember.is_admin,
-            PlatformPrincipal.foreign_home_id,
+        chat_standings(
+            tuple_(PlatformPrincipal.tenant_id, PlatformPrincipal.account_id).in_(list(people))
         )
-        .join(
-            Tenant,
-            (Tenant.id == PlatformPrincipal.tenant_id)
-            & (Tenant.platform == PlatformPrincipal.platform),
-        )
-        .outerjoin(
-            WorkspaceMemberSync, WorkspaceMemberSync.tenant_id == PlatformPrincipal.tenant_id
-        )
-        .outerjoin(
-            WorkspaceMember,
-            (WorkspaceMember.tenant_id == PlatformPrincipal.tenant_id)
-            & (WorkspaceMember.platform_user_id == PlatformPrincipal.external_id),
-        )
-        .where(
-            tuple_(PlatformPrincipal.tenant_id, PlatformPrincipal.account_id).in_(list(people)),
-            PlatformPrincipal.platform.in_(CHAT_PLATFORMS),
-        )
-        .order_by(PlatformPrincipal.created_at.desc())
     )
-    standings: dict[tuple[uuid.UUID, uuid.UUID], ChatStandingRow] = {}
-    # Newest first, so the oldest is written last and wins.
-    for tenant_id, account_id, platform, user_id, synced, member, is_admin, home in rows.tuples():
-        standings[(tenant_id, account_id)] = ChatStandingRow(
-            tenant_id=tenant_id,
-            account_id=account_id,
-            platform=platform,
-            platform_user_id=user_id,
-            synced=synced,
-            member=member,
-            is_admin=bool(is_admin),
-            foreign_home_id=home,
+    return {
+        (row.tenant_id, row.account_id): ChatStandingRow(
+            tenant_id=row.tenant_id,
+            account_id=row.account_id,
+            platform=row.platform,
+            platform_user_id=row.platform_user_id,
+            synced=row.synced,
+            member=row.member,
+            is_admin=bool(row.is_admin),
+            foreign_home_id=row.foreign_home_id,
         )
-    return standings
+        for row in rows
+    }

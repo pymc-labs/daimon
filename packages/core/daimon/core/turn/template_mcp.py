@@ -195,7 +195,7 @@ class TemplateMCPCredential:
             try:
                 return await self._bind(self._minted[0], agent_id=agent_id)
             except (OSError, ValueError):
-                await self.finalize()
+                await self._discard()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
         step = current_workflow_step()
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
@@ -259,7 +259,7 @@ class TemplateMCPCredential:
                 raise ValueError("target MCP catalogue differs from captured source")
             token = await self._bind(token, agent_id=agent_id)
         except (OSError, ValueError):
-            await self.finalize()
+            await self._discard()
             raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
         return token
 
@@ -316,8 +316,14 @@ class TemplateMCPCredential:
         return token
 
     async def finalize(self) -> None:
-        """Revoke this turn's MCP credential and close what the relay opened under it."""
+        """The turn ended: discard its credential and renew no other."""
         self._running = False
+        await self._discard()
+
+    async def _discard(self) -> None:
+        """Revoke this turn's MCP credential and close what the relay opened under it.
+
+        A mint that failed ends here too; a later one in the same turn is renewed."""
         if self._renewal is not None:
             self._renewal.cancel()
             try:
