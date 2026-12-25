@@ -7351,6 +7351,7 @@ class DaimonBot(commands.Bot):
                         if content_override is not None
                         else message.content
                     ),
+                    request_attachments_text=attachment_prefix,
                     lifecycle=lifecycle,
                     turn_card_intent_id=turn_card_intent.id,
                     cancel=cancel,

@@ -1573,11 +1573,13 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
 @pytest.mark.parametrize("current_space", ["north", "south"])
+@pytest.mark.parametrize("proof", ["lease", "binding"])
 async def test_hosted_handoff_summary_uses_the_source_sessions_space(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     provider: str,
     current_space: str,
+    proof: str,
 ) -> None:
     from daimon.core._models import TurnOrigin
     from daimon.core.stores import mux_state
@@ -1601,30 +1603,41 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
             thread=slot.thread,
             provider=provider,
             profile=f"{provider}.persistent_workspace",
-            native_refs={"session": "hosted-source-session", "space_binding": "north"},
+            native_refs={
+                "session": "hosted-source-session",
+                "space_binding": "north",
+                **({"daimon_chat_session_id": "openai-grant"} if provider == "openai" else {}),
+            },
             generation=1,
             config_revision=0,
             legacy_account_id=slot.account_id,
         ),
         expected_generation=0,
     )
-    lease = await mux_state.acquire_lease(
-        db_session,
-        slot,
-        holder="hosted-turn",
-        turn_id="hosted-turn",
-        clock=mux_state.fixed_clock(datetime.now(UTC)),
-        ttl=timedelta(minutes=10),
+    lease = (
+        await mux_state.acquire_lease(
+            db_session,
+            slot,
+            holder="hosted-turn",
+            turn_id="hosted-turn",
+            clock=mux_state.fixed_clock(datetime.now(UTC)),
+            ttl=timedelta(minutes=10),
+        )
+        if proof == "lease"
+        else None
     )
     await db_session.commit()
     runtime = _runtime(committing_sessionmaker, _client([_destination(tenant.id)]))
     async with discord_turn_origin(committing_sessionmaker, tenant, caller) as origin:
-        grant = str(origin.id)
+        grant = "openai-grant" if provider == "openai" and proof == "binding" else str(origin.id)
         async with committing_sessionmaker.begin() as db:
             await db.execute(
                 update(TurnOrigin)
                 .where(TurnOrigin.id == origin.id)
-                .values(chat_session_id=grant, lease_holder=lease.holder, lease_fence=lease.fence)
+                .values(
+                    chat_session_id=grant,
+                    **({"lease_holder": lease.holder, "lease_fence": lease.fence} if lease else {}),
+                )
             )
         auth = auth_identity(
             caller.id,

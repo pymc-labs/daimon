@@ -2166,6 +2166,126 @@ async def test_signed_read_reply_after_signing_deadline(
     assert await read_setup.stored() == (None, None)
 
 
+@pytest.mark.parametrize("read_setup", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("change", "released"),
+    [
+        ("none", True),
+        ("fire-ended", False),
+        ("credential-revoked", False),
+        ("readers-changed", False),
+        ("facts-unknown", False),
+        ("owner-lost", False),
+        ("thread-sealed", False),
+    ],
+)
+async def test_room_routine_read_rechecks_after_a_slow_reply(
+    signed_call, read_setup, wire, monkeypatch, change, released
+):
+    from daimon.core.routine_approval import revision_now
+    from daimon.core.stores.lead_intake import retire_routine_execution
+    from daimon.core.stores.routines import create_routine
+    from daimon.testing.builders import new_routine_execution
+
+    setup = read_setup
+    now = 100.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    async with setup.sessions.begin() as db:
+        routine = await create_routine(
+            db,
+            tenant_id=setup.room.tenant_id,
+            created_by_user_id=ASKER,
+            agent_id=AGENT,
+            agent_name="reader",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="Summarize",
+            destination_kind="channel",
+            destination_id=GENERAL,
+            channel_id=GENERAL,
+        )
+        execution = await new_routine_execution(
+            db,
+            tenant_id=routine.tenant_id,
+            routine_id=routine.id,
+            expires_at=_at(90),
+            revision=await revision_now(db, routine),
+        )
+    signed_call.credential = replace(
+        setup.issued.credential, routine_execution=(routine.id, execution)
+    )
+    setup.queue(agent_only=True)
+
+    async def respond(_request):
+        nonlocal now
+        now = 121.0
+        if change == "fire-ended":
+            async with setup.sessions.begin() as db:
+                await retire_routine_execution(db, routine.tenant_id, routine.id, execution)
+        elif change == "credential-revoked":
+            await setup.change_token(revoked_at=_at(3))
+        elif change == "readers-changed":
+            raw = replace(
+                setup.room.raw,
+                roles={**setup.room.raw.roles, "91": VR},
+                members=tuple(
+                    replace(member, role_ids=("91",)) if member.id == OTHER else member
+                    for member in setup.room.raw.members
+                ),
+            )
+            await setup.room.publish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+            setup.discord.load(raw)
+            await mark_material_change(setup.sessions, setup.room.tenant_id)
+        elif change == "facts-unknown":
+            from daimon.core import discord_admission
+
+            monkeypatch.setattr(discord_admission, "_MAX_SENDS", 1)
+            monkeypatch.setattr(discord_admission, "_POLL_S", 0.001)
+            monkeypatch.setattr(discord_admission, "_SCAN_S", 0.01)
+            await mark_material_change(setup.sessions, setup.room.tenant_id)
+
+            async def unavailable(_request):
+                return httpx.Response(503, json={"message": "unavailable"})
+
+            setup.discord.before = unavailable
+        elif change == "owner-lost":
+            raw = replace(
+                setup.room.raw,
+                members=tuple(
+                    replace(member, role_ids=()) if member.id == ASKER else member
+                    for member in setup.room.raw.members
+                ),
+            )
+            await setup.room.publish(raw, _ordinary(raw, team_rooms=(GENERAL,)))
+            setup.discord.load(raw)
+            await mark_material_change(setup.sessions, setup.room.tenant_id)
+        elif change == "thread-sealed":
+            await _set_spaces(
+                setup.room,
+                {
+                    "north": {
+                        "member_roles": [TEAM],
+                        "rooms": [GENERAL],
+                        "mcp_servers": ["tools"],
+                    }
+                },
+                sealed_channel_ids=(GENERAL,),
+            )
+        return _json_reply(RESULT)
+
+    _serve_provider(setup)
+    wire.replies.append(respond)
+    with capture_logs() as logs:
+        response = await signed_call.request(CALL)
+    assert len(wire.calls) == 1
+    assert len(_read_events(logs, "door.read_released")) == released
+    if released:
+        assert response.content == RESULT
+    else:
+        assert response.json()["result"]["isError"] is True
+
+
 async def test_untyped_decision_failure_propagates(signed_call, read_setup, wire, monkeypatch):
     failure = ConnectionRefusedError("private-decision-failure")
 

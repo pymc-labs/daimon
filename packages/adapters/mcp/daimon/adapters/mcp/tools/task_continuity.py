@@ -293,7 +293,7 @@ async def _hand_off_task_impl(
                     if source.effective_config is not None
                     else None
                 )
-            elif origin.lease_holder is not None and origin.lease_fence is not None:
+            else:
                 from daimon.core.stores import mux_state
                 from daimon.core.thread_release import caller_slot
 
@@ -304,13 +304,21 @@ async def _hand_off_task_impl(
                     thread_id=origin.thread_id,
                     account_id=auth.account_id,
                 )
-                active = await mux_state.current_lease(session, slot, lock=False)
-                if not isinstance(active, str) and (active[0].holder, active[0].fence) == (
-                    origin.lease_holder,
-                    origin.lease_fence,
-                ):
-                    binding = await mux_state.get_binding(session, slot)
-                    if binding is not None:
+                binding = await mux_state.get_binding(session, slot)
+                if binding is not None:
+                    grant = binding.native_refs.get("daimon_chat_session_id")
+                    source_matches = origin.chat_session_id == str(origin.id) or (
+                        binding.provider == "openai" and grant == origin.chat_session_id
+                    )
+                    if origin.lease_holder is not None and origin.lease_fence is not None:
+                        active = await mux_state.current_lease(session, slot, lock=False)
+                        source_matches = (
+                            source_matches
+                            and not isinstance(active, str)
+                            and (active[0].holder, active[0].fence)
+                            == (origin.lease_holder, origin.lease_fence)
+                        )
+                    if source_matches:
                         summary_space = binding.native_refs.get("space_binding")
 
     # We cannot know whether the checkout is dirty without spending a turn in

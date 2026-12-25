@@ -296,6 +296,13 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
             thread_id="thread-clean-recovery",
             user_message="Earlier conversation context. Please continue my request",
             request_text="Please continue my request",
+            request_attachments_text="[attachment] current-report.txt: https://files.example/current",
+            image_blocks=[
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"},
+                }
+            ],
             recovery_space_check=current_space,
         )
     assert outcome.recovered and outcome.state.error is None
@@ -316,6 +323,11 @@ async def test_recovery_sends_only_the_persons_request_after_a_space_change(
     assert f'"origin_context_id": "{origin.id}"' in sent
     assert '"old session conversation"' in sent and '"files"' in sent
     assert "Earlier messages posted in this room that its readers can open now" in sent
+    assert "current-report.txt: https://files.example/current" in sent
+    recovered_events = [events for sid, events in batches if sid == "sess_1"]
+    assert any(
+        block["type"] == "image" for event in recovered_events[0] for block in event["content"]
+    )
 
 
 async def test_replacement_keeps_visible_room_history_without_old_session_context(

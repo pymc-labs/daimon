@@ -10,6 +10,7 @@ from typing import Final
 from uuid import UUID
 
 from anthropic import AnthropicError, APIStatusError, AsyncAnthropic
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
 from daimon.core.authz import Action, Surface, authorize, build_agent_ref
 from daimon.core.caller import SessionTurn
@@ -753,6 +754,23 @@ async def _decide_room_routine_read(
         routine.agent_id, registration.name, registration.local_url, tool=tool_name
     )
 
+    def require_owner(policy: TenantAccessPolicy, current: RoutineRow, observed: LiveGuild) -> None:
+        owner = live_member_subject(observed.snapshot.members, current.created_by_user_id)
+        member = next((m for m in observed.raw.members if m.id == current.created_by_user_id), None)
+        if owner is None or member is None:
+            raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+        owner = replace(owner, is_admin=certified_platform_admin(member, raw=observed.raw))
+        if not authorize(
+            policy, subject=owner, action=Action.ACT_FOR_CREATOR, surface=Surface.ROUTINE
+        ) or not routine_agent_decision(
+            policy,
+            owner=owner,
+            agent=build_agent_ref(agent.name, agent.metadata, current.agent_name),
+            routine=current,
+            channel_id=thread_id or room_id,
+        ):
+            raise ReadRefused("access")
+
     async def room_proof(
         db: AsyncSession, now: datetime, observed: LiveGuild
     ) -> tuple[CallerProof, datetime, RoutineRow]:
@@ -808,21 +826,7 @@ async def _decide_room_routine_read(
         current_proof, expires_at, current = await room_proof(db, now, live)
         if proof != current_proof:
             raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        owner = live_member_subject(live.snapshot.members, current.created_by_user_id)
-        member = next((m for m in live.raw.members if m.id == current.created_by_user_id), None)
-        if owner is None or member is None:
-            raise ReadRefused("access", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-        owner = replace(owner, is_admin=certified_platform_admin(member, raw=live.raw))
-        if not authorize(
-            policy, subject=owner, action=Action.ACT_FOR_CREATOR, surface=Surface.ROUTINE
-        ) or not routine_agent_decision(
-            policy,
-            owner=owner,
-            agent=build_agent_ref(agent.name, agent.metadata, current.agent_name),
-            routine=current,
-            channel_id=thread_id or room_id,
-        ):
-            raise ReadRefused("access")
+        require_owner(policy, current, live)
         if not operator_permits_door_read(
             settings.tool_safety, server=registration.name, tool=tool_name, arguments=arguments
         ):
@@ -846,6 +850,26 @@ async def _decide_room_routine_read(
             )
             if isinstance(fresh_live, str):
                 raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+            # Room evidence requires a read-only snapshot. The locked transaction below
+            # repeats its proof and confirms that this observation is still current.
+            async with read_only_snapshot(sessions) as scope_db:
+                scoped_proof, _, _ = await room_proof(
+                    scope_db, await database_clock(scope_db), fresh_live
+                )
+                if proof != scoped_proof:
+                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
+                current_scope = await room_read_scope(
+                    scope_db,
+                    proof=scoped_proof,
+                    room_id=room_id,
+                    thread_id=thread_id,
+                    operation=operation,
+                    live=fresh_live,
+                )
+            if isinstance(current_scope, CallerRefused):
+                raise ReadRefused("access", current_scope.message)
+            if room_read_document(current_scope) != document:
+                raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
             async with sessions.begin() as release_db:
                 token = await read_locked_door_token(release_db, jti=credential.jti)
                 if token is None or not live_session_token_row(
@@ -857,20 +881,8 @@ async def _decide_room_routine_read(
                     raise ReadRefused("access")
                 sampled_at = loop.time()
                 now = await database_clock(release_db)
-                current_proof, expires_at, _current = await room_proof(release_db, now, fresh_live)
+                current_proof, expires_at, current = await room_proof(release_db, now, fresh_live)
                 if proof != current_proof:
-                    raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
-                current_scope = await room_read_scope(
-                    release_db,
-                    proof=current_proof,
-                    room_id=room_id,
-                    thread_id=thread_id,
-                    operation=operation,
-                    live=fresh_live,
-                )
-                if isinstance(current_scope, CallerRefused):
-                    raise ReadRefused("access", current_scope.message)
-                if room_read_document(current_scope) != document:
                     raise ReadRefused("changed", REFUSE_UNVERIFIED_ROUTINE_DESTINATION)
                 policy = await current_read_policy(
                     release_db, tenant_id=tenant_id, revision=scope.policy_rev
@@ -879,6 +891,7 @@ async def _decide_room_routine_read(
                     release_db, tenant_id, deadline=release_by
                 ):
                     raise ReadRefused("unavailable", REFUSE_DISCORD_ACCESS_UNAVAILABLE)
+                require_owner(policy, current, fresh_live)
                 release_by = _room_routine_release_by(
                     sampled_at=sampled_at,
                     checked_at=now,

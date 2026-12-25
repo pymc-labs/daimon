@@ -1596,6 +1596,7 @@ async def run_prepared_turn(
     watch_row: TaskContinuationRow | None = None,
     job_row: TaskContinuationRow | None = None,
     request_text: str | None = None,
+    request_attachments_text: str = "",
     request_ref: str | None = None,
     continues: TaskContinuationRow | None = None,
     steerable: bool = False,
@@ -1628,6 +1629,8 @@ async def run_prepared_turn(
     # This turn may edit the thread's earlier footers.
     LATE_TURN_COSTS.release(tenant_id, platform, thread_id)
     clean_user_message = request_text if request_text is not None else user_message
+    if request_attachments_text:
+        clean_user_message = request_attachments_text + "\n" + clean_user_message
     prepared, carry_over_pending = await _with_pending_carry_over(
         deps, prepared, tenant_id=tenant_id
     )
@@ -3719,7 +3722,7 @@ async def run_prepared_turn_impl(
                             render_interval_s=render_interval_s,
                             billing=Billed(record=new_record),
                             tool_confirmation=recovery_confirmation,
-                            image_blocks=None if recovery.crossed_space else image_blocks,
+                            image_blocks=image_blocks,
                             system_blocks=loss_system_blocks,
                             context_hook=context_hook_for(
                                 recovery.admission or prepared.admission, recovery.model_id
