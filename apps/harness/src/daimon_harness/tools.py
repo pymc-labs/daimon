@@ -298,15 +298,20 @@ async def harness_tools(
         raise HarnessError("ambiguous_tool_name", "Host tool names collide")
     for config in context.request.mcp_servers:
         headers = mcp_headers(config, context.credentials, context.credential_bindings)
+        # No limit of their own: a call cut short still happens on its server.
+        limit = context.request.limits.deadline_s
         server = await stack.enter_async_context(
             MCPServerStreamableHttp(
                 name=config.name,
                 params={
                     "url": config.url,
                     "headers": headers,
+                    "timeout": 30,
+                    "sse_read_timeout": limit,
                     "httpx_client_factory": bound_mcp_http_client,
                 },
                 cache_tools_list=True,
+                client_session_timeout_seconds=limit,
             )
         )
         for remote in await server.list_tools():
