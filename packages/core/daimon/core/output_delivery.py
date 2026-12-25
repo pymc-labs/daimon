@@ -165,11 +165,17 @@ def render_skip_notice(
         return render_oversize_notice(skipped, max_bytes=max_bytes, for_whom=for_whom)
     prefix = f"For {for_whom}: " if for_whom else ""
     if skipped.reason == "count":
-        return f"{prefix}This reply can send at most 10 files. More remain with the agent."
+        return f"{prefix}This reply can send at most 10 files. Ask me for the rest."
     if skipped.reason == "listing_limit":
-        return f"{prefix}I could check only the first {skipped.size_bytes:,} files; more remain."
+        return (
+            f"{prefix}I could check only the first {skipped.size_bytes:,} files; "
+            "ask me to check the rest."
+        )
     noun = "a link" if skipped.reason == "link" else "not a plain file"
-    return f"{prefix}`{sanitize_title(skipped.filename)}` could not be sent because it was {noun}."
+    return (
+        f"{prefix}`{sanitize_title(skipped.filename)}` could not be sent because it was "
+        f"{noun}. Ask me to save it as a regular file."
+    )
 
 
 class NoticedFiles:
@@ -370,16 +376,26 @@ async def sweep_outputs(
     ):
         limit_id = f"listing-limit:{session_id}:{runtime.listing_limit}"
         if noticed is None or limit_id not in noticed:
-            await on_skip(
-                SkippedFile(
-                    file_id=limit_id,
-                    filename="",
-                    size_bytes=runtime.listing_limit,
-                    reason="listing_limit",
+            try:
+                await on_skip(
+                    SkippedFile(
+                        file_id=limit_id,
+                        filename="",
+                        size_bytes=runtime.listing_limit,
+                        reason="listing_limit",
+                    )
                 )
-            )
-            if noticed is not None:
-                noticed.add(limit_id)
+            except OutputPostingUnavailable:
+                raise
+            except Exception as exc:
+                _log.warning(
+                    "output_delivery.listing_notice_failed",
+                    session_id=session_id,
+                    error=str(exc)[:300],
+                )
+            else:
+                if noticed is not None:
+                    noticed.add(limit_id)
 
     for path, kind in runtime.skipped_output_entries:
         skip_id = "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest()
@@ -405,8 +421,9 @@ async def sweep_outputs(
                 noticed.add(skip_id)
 
     posted = 0
+    allowance_used = 0
     chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
-    count_notice_id = f"count:{session_id}"
+    count_noticed = False
     for meta in listed:
         if exclude_filename_prefixes and meta.filename.startswith(exclude_filename_prefixes):
             # Left listed on purpose: the owner of this file deletes it.
@@ -428,18 +445,17 @@ async def sweep_outputs(
         # The provider's own download limit applies too: a larger file only fails to read.
         limit = max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
         try:
-            if chat_limit is not None and posted >= chat_limit:
-                if on_skip is not None and (noticed is None or count_notice_id not in noticed):
+            if chat_limit is not None and allowance_used >= chat_limit:
+                if on_skip is not None and not count_noticed:
+                    count_noticed = True
                     await on_skip(
                         SkippedFile(
-                            file_id=count_notice_id,
+                            file_id=f"count:{session_id}",
                             filename="",
                             size_bytes=0,
                             reason="count",
                         )
                     )
-                    if noticed is not None:
-                        noticed.add(count_notice_id)
                 continue
             if meta.size_bytes > limit:
                 _log.info(
@@ -479,7 +495,9 @@ async def sweep_outputs(
                     content=await runtime.read_output(meta.id),
                 )
             )
+            allowance_used += 1
         except OutputDeliveryDeferred:
+            allowance_used += 1
             _log.info("output_delivery.deferred", session_id=session_id, file_id=meta.id)
             continue
         except OutputPostingUnavailable as exc:

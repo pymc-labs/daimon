@@ -9,6 +9,8 @@ from daimon.core.headless_runner import LaneFiles
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.routine_files import (
     PREFIX,
+    ROUTINE_FILES_FAILED,
+    STEP_FILES_FAILED,
     RoutinePayload,
     decode_payload,
     deliver_routine_files,
@@ -46,6 +48,11 @@ class _SkippedOutputs(_Outputs):
     skipped_output_entries = (("outputs/linked.csv", "link"),)
 
 
+class _BrokenOutputs(_Outputs):
+    async def list_outputs(self) -> tuple[SessionOutput, ...]:
+        raise RuntimeError("listing database failed")
+
+
 async def test_lane_snapshot_remembers_skipped_links() -> None:
     saved: list[frozenset[str]] = []
 
@@ -69,7 +76,9 @@ async def test_staging_keeps_plain_file_and_names_skipped_link(
         tenant_id=world.tenant_id,  # type: ignore[arg-type]
     )
     assert [file.filename for file in files] == ["report.csv"]
-    assert notes == ["`linked.csv` could not be sent because it was a link."]
+    assert notes == [
+        "`linked.csv` could not be sent because it was a link. Ask me to save it as a regular file."
+    ]
 
 
 async def test_staging_does_not_repeat_a_link_held_before_the_step(
@@ -81,6 +90,17 @@ async def test_staging_does_not_repeat_a_link_held_before_the_step(
         world.sm, _SkippedOutputs(), tenant_id=world.tenant_id, step=True, earlier=earlier
     )
     assert files == [] and notes == []
+
+
+async def test_any_listing_failure_keeps_the_routine_or_step_reply(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    for step, expected in ((False, ROUTINE_FILES_FAILED), (True, STEP_FILES_FAILED)):
+        files, notes = await stage_files(
+            world.sm, _BrokenOutputs(), tenant_id=world.tenant_id, step=step
+        )
+        assert files == [] and notes == [expected]
 
 
 async def test_staged_files_when_posted_twice_then_stay_until_their_run_is_deleted(

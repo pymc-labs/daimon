@@ -783,8 +783,8 @@ async def _gemini_session(storage, scope, *, key="session"):
     return driver, transport, session
 
 
-async def test_postgres_gemini_lists_four_thousand_output_files(postgres_state) -> None:
-    """The real records store accepts a listing above one INSERT's parameter limit."""
+async def test_postgres_gemini_lists_eight_thousand_output_files(postgres_state) -> None:
+    """The real records store accepts a listing above a Postgres lookup batch."""
     from mux.contracts.ids import PageRequest
 
     sessions, scope, _, _ = postgres_state
@@ -792,7 +792,7 @@ async def test_postgres_gemini_lists_four_thousand_output_files(postgres_state) 
     driver, transport, session = await _gemini_session(storage, scope)
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-        for n in range(4000):
+        for n in range(8001):
             member = tarfile.TarInfo(f"outputs/file-{n:04}.txt")
             member.size = 1
             tar.addfile(member, io.BytesIO(b"x"))

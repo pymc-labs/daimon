@@ -34,7 +34,7 @@ gives up. Busy is safely retryable only before the provider POST."""
 # Nine values per upsert and two per row-id pair; both stay below asyncpg's
 # 32,767-query-argument limit, including the owner and conflict values.
 _WRITE_BATCH = 1000
-_ID_BATCH = 8000
+_ID_BATCH = 1000
 
 
 async def complete(operation: Awaitable[None]) -> None:

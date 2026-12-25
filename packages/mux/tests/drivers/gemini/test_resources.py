@@ -506,6 +506,91 @@ async def test_work_folder_fallback_excludes_a_cloned_repository(resources: Reso
     assert [a.filename for a in page.data] == ["work/report.csv"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("files", "links", "expected_files", "expected_links"),
+    [
+        (
+            {".git/config": b"repo", "outputs/report.csv": b"ok", "report2.csv": b"old"},
+            ("outputs/linked.csv", "linked2.csv"),
+            ["outputs/report.csv"],
+            (("outputs/linked.csv", "link"),),
+        ),
+        (
+            {
+                "outputs/build/site.zip": b"ok",
+                "outputs/dist/archive.zip": b"ok",
+                "outputs/.hidden/report.csv": b"ok",
+                "outputs/repo/.git/config": b"repo",
+                "outputs/repo/report.csv": b"ok",
+                "notes.txt": b"old",
+            },
+            ("outputs/dist/linked.zip", "notes-link.txt"),
+            [
+                "outputs/.hidden/report.csv",
+                "outputs/build/site.zip",
+                "outputs/dist/archive.zip",
+                "outputs/repo/.git/config",
+                "outputs/repo/report.csv",
+            ],
+            (("outputs/dist/linked.zip", "link"),),
+        ),
+        (
+            {
+                ".git/config": b"repo",
+                "report.csv": b"ok",
+                ".hidden/data.csv": b"no",
+                "build/site.zip": b"no",
+                "repo/.git/config": b"repo",
+                "repo/other.csv": b"no",
+            },
+            ("linked.csv", ".hidden/linked.csv", "repo/linked.csv"),
+            ["report.csv"],
+            (("linked.csv", "link"),),
+        ),
+    ],
+)
+async def test_workspace_selection_applies_output_priority_after_common_exclusions(
+    resources: Resources,
+    files: dict[str, bytes],
+    links: tuple[str, ...],
+    expected_files: list[str],
+    expected_links: tuple[tuple[str, str], ...],
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.snapshots["e1"] = snapshot_with_links(files, links)
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == expected_files
+    assert page.skipped_entries == expected_links
+
+
+@pytest.mark.asyncio
+async def test_delivered_output_does_not_hide_work_made_on_the_next_turn(
+    resources: Resources,
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.snapshots["e1"] = snapshot({"outputs/old.csv": b"old"})
+    first = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in first.data] == ["outputs/old.csv"]
+    await ma.artifacts.delete(SCOPE, first.data[0].ref, key="delivered-old")
+    await send(ma, transport, s, "second", "i2")
+    transport.snapshots["e1"] = snapshot({"outputs/old.csv": b"old", "report.csv": b"new"})
+    second = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in second.data] == ["report.csv"]
+
+
 def test_snapshot_rejects_duplicate_normalized_paths_and_malformed_archives() -> None:
     with pytest.raises(ProviderError, match="invalid_snapshot"):
         parse_snapshot(snapshot({"same": b"1", "./same": b"2"}))

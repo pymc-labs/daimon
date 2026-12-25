@@ -14,7 +14,6 @@ from mux.contracts.receipts import DeletionReceipt
 from mux.contracts.resources import Artifact, Skill, SkillUpload, SkillVersion
 from mux.drivers.gemini.bundles import (
     SKILL_SOURCE,
-    MountedFiles,
     fits_inline,
     mounted_files,
     mounted_skill_ids,
@@ -54,42 +53,30 @@ def _output_path(path: str) -> bool:
     return path.startswith(("outputs/", "mnt/session/outputs/"))
 
 
-def _workspace_outputs(
-    files: dict[str, bytes],
-    skipped: tuple[tuple[str, str], ...],
-    mounted: MountedFiles,
-    placed: dict[str, str],
-) -> tuple[dict[str, bytes], tuple[tuple[str, str], ...]]:
-    """Choose new work files once, before making artifact ids or rows."""
-    all_paths = (*files, *(path for path, _ in skipped))
-    repo_roots = {
-        "/".join(parts[: parts.index(".git")])
-        for path in all_paths
-        if ".git" in (parts := path.split("/"))
-    }
-
-    def blocked(path: str) -> bool:
-        folders = path.split("/")[:-1]
-        return (
-            path in placed
-            or any(part.startswith(".") or part in _NON_OUTPUT_FOLDERS for part in folders)
-            or any(not root or path == root or path.startswith(root + "/") for root in repo_roots)
-        )
-
-    kept = {
-        path: data
-        for path, data in files.items()
-        if not blocked(path) and not mounted.covers(path, hashlib.sha256(data).hexdigest())
-    }
-    skipped = tuple(
-        (path, kind)
-        for path, kind in skipped
-        if not blocked(path) and not mounted.covers_skipped(path)
+def _fallback_path(path: str, repo_roots: set[str]) -> bool:
+    folders = path.split("/")[:-1]
+    return not (
+        any(part.startswith(".") or part in _NON_OUTPUT_FOLDERS for part in folders)
+        or any(path.startswith(root + "/") for root in repo_roots)
     )
-    if any(_output_path(path) for path in kept):
-        kept = {path: data for path, data in kept.items() if _output_path(path)}
+
+
+def _workspace_path(path: str, repo_roots: set[str]) -> bool:
+    """Outputs paths keep their contents; fallback paths exclude workspace clutter."""
+    if "__pycache__" in path.split("/")[:-1]:
+        return False
+    return _output_path(path) or _fallback_path(path, repo_roots)
+
+
+def _workspace_outputs(
+    files: dict[str, tuple[str, bytes]],
+    skipped: tuple[tuple[str, str], ...],
+) -> tuple[dict[str, tuple[str, bytes]], tuple[tuple[str, str], ...]]:
+    """Select after delivered files are removed, before any artifact row is stored."""
+    if any(_output_path(path) for path in files) or any(_output_path(path) for path, _ in skipped):
+        files = {path: value for path, value in files.items() if _output_path(path)}
         skipped = tuple((path, kind) for path, kind in skipped if _output_path(path))
-    return kept, skipped
+    return files, skipped
 
 
 def parse_snapshot(
@@ -435,17 +422,12 @@ class GeminiArtifacts(Base):
             ids: list[str] = []
             async with self._storage.read(session_keys(session.id)) as records:
                 request = self._record(records, scope, session).request
-            async with self._storage.read(
-                Keys(
-                    read=(
-                        session_key(session.id),
-                        *(("skill", id_) for id_ in mounted_skill_ids(request.get("environment"))),
-                    )
-                )
-            ) as records:
-                current = self._record(records, scope, session)
-                mounted = mounted_files(current.request.get("environment"), records.skills)
-                files, skipped = _workspace_outputs(files, skipped, mounted, current.placed)
+            repo_roots = {
+                root_path
+                for path in (*files, *(path for path, _ in skipped))
+                if ".git" in (parts := path.split("/"))
+                if (root_path := "/".join(parts[: parts.index(".git")]))
+            }
             # Not the turn: an unchanged file keeps its id on every later turn.
             candidates = {
                 path: (
@@ -460,6 +442,7 @@ class GeminiArtifacts(Base):
                     data,
                 )
                 for path, data in files.items()
+                if _workspace_path(path, repo_roots)
             }
             keys = Keys(
                 lock=(session_key(session.id),),
@@ -475,19 +458,24 @@ class GeminiArtifacts(Base):
                     raise ProviderError(
                         "conflict", retryable=False, native_code="snapshot_turn_changed"
                     )
-                # The first snapshot holds every file Daimon mounted (skills, inputs);
-                # those were never the agent's work, so they are never outputs. Nor is
-                # the bytecode Python caches when a skill script imports a sibling.
+                mounted = mounted_files(current.request.get("environment"), records.skills)
+                candidates = {
+                    path: (id_, data)
+                    for path, (id_, data) in candidates.items()
+                    if path not in current.placed
+                    and not mounted.covers(path, hashlib.sha256(data).hexdigest())
+                    and id_ not in records.delivered_artifacts
+                }
+                skipped = tuple(
+                    (path, kind)
+                    for path, kind in skipped
+                    if _workspace_path(path, repo_roots)
+                    and path not in current.placed
+                    and not mounted.covers_skipped(path)
+                )
+                candidates, skipped = _workspace_outputs(candidates, skipped)
                 for path, (id_, data) in sorted(candidates.items(), reverse=order == "desc"):
                     sha = hashlib.sha256(data).hexdigest()
-                    if (
-                        mounted.covers(path, sha)
-                        or "__pycache__" in path.split("/")
-                        or path in current.placed
-                    ):
-                        continue
-                    if id_ in records.delivered_artifacts:
-                        continue
                     artifact = Artifact(
                         ref=self._ref(scope, id_, "artifact"),
                         filename=path,

@@ -66,9 +66,15 @@ def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
     extra = f" and {len(entries) - 3} more" if len(entries) > 3 else ""
     if len(entries) == 1:
         reason = "a link" if entries[0][1] == "link" else "not a plain file"
-        return f"{shown} could not be sent because it was {reason}."
+        return (
+            f"{shown} could not be sent because it was {reason}. "
+            "Ask me to save it as a regular file."
+        )
     reason = "links" if all(kind == "link" for _, kind in entries) else "not plain files"
-    return f"{shown}{extra} could not be sent because they were {reason}."
+    return (
+        f"{shown}{extra} could not be sent because they were {reason}. "
+        "Ask me to save them as regular files."
+    )
 
 
 def too_large_to_keep(filename: str, size_bytes: int) -> str:
@@ -82,7 +88,7 @@ def files_cut_note(made: int, kept: int) -> str:
 
 
 def listing_limit_note(limit: int) -> str:
-    return f"I could check only the first {limit:,} files; more remain."
+    return f"I could check only the first {limit:,} files; ask me to check the rest."
 
 
 class RoutineFile(BaseModel):
@@ -239,12 +245,13 @@ async def stage_files(
             notices.append(skipped_entries_notice(skipped))
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send
         return files, notices
-    except MuxError as error:
+    except Exception as error:
         listed = []
         log.exception(
             "routine.files_staging_failed",
             session_id=outputs.session_id,
-            causes=backend_refusal_causes(error),
+            causes=backend_refusal_causes(error) if isinstance(error, MuxError) else (),
+            error_type=type(error).__name__,
         )
         notices.append(failed)
     try:

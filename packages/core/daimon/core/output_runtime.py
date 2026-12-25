@@ -23,6 +23,7 @@ from daimon.core.output_ports_compat import (
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
 from mux.contracts.ports import Artifacts
 from mux.errors import ProviderError, UnsupportedCapability
+from mux.profiles import chat_output_file_limit_for
 
 _log = structlog.get_logger(__name__)
 
@@ -122,7 +123,7 @@ class ArtifactOutputRuntime:
         self._scope = scope
         self._refs: dict[str, ResourceRef] = {}
         self.session_id = session.id
-        self.chat_file_limit = 10 if session.provider == "gemini" else None
+        self.chat_file_limit = chat_output_file_limit_for(session.provider)
         self._page_limit, self._max_pages = page_limit, max_pages
         self.listing_limit: int | None = None
         self.skipped_output_entries: tuple[tuple[str, str], ...] = ()
@@ -137,11 +138,7 @@ class ArtifactOutputRuntime:
                 self._scope, self._session, page=PageRequest(cursor=cursor, limit=self._page_limit)
             )
             if page.skipped_entries:
-                self.skipped_output_entries += tuple(
-                    (path, kind)
-                    for path, kind in page.skipped_entries
-                    if path.startswith(("outputs/", "mnt/session/outputs/"))
-                )
+                self.skipped_output_entries += tuple(page.skipped_entries)
             for artifact in page.data:
                 if artifact.size_bytes is None:
                     # Without a size the cap cannot apply and an empty file cannot be told apart.

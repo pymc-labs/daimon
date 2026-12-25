@@ -298,6 +298,7 @@ Google keeps agents and conversations per Google project. After a key from
 another project replaces it, Daimon makes each template agent again on its next
 message. Each conversation continues in a fresh session that starts from Daimon's
 transcript.
+
 Gemini sends new files under `outputs/` when the run put any there. Otherwise
 it can send new work files outside hidden, dependency, build and cloned
 repository folders. A chat reply sends at most ten files.

@@ -22,6 +22,7 @@ import pytest
 from daimon.core.output_delivery import (
     DeliverableFile,
     NoticedFiles,
+    OutputDeliveryDeferred,
     SkippedFile,
     render_oversize_notice,
     sweep_outputs,
@@ -217,7 +218,7 @@ async def test_gemini_workspace_rule_reaches_staging_and_chat(
 async def test_gemini_chat_caps_files_and_names_skipped_link_once() -> None:
     runtime, transport = await _gemini()
     transport.snapshots["e1"] = _snapshot(
-        {f"outputs/file-{n:02}.csv": b"x" for n in range(12)},
+        {f"outputs/file-{n:02}.csv": b"x" for n in range(25)},
         ("outputs/linked.csv",),
     )
     posted: list[str] = []
@@ -235,16 +236,51 @@ async def test_gemini_chat_caps_files_and_names_skipped_link_once() -> None:
     assert {file.reason for file in skipped} == {"count", "link"}
     assert len(skipped) == 2
     await sweep_outputs(runtime, post=post, on_skip=on_skip, noticed=noticed, sleep=_no_sleep)
+    assert len(posted) == 20
+    assert sum(file.reason == "count" for file in skipped) == 2
     assert sum(file.reason == "link" for file in skipped) == 1
+
+
+async def test_gemini_chat_counts_deferred_offers_and_notices_once() -> None:
+    runtime, transport = await _gemini()
+    transport.snapshots["e1"] = _snapshot({f"outputs/file-{n:02}.csv": b"x" for n in range(12)})
+    offered: list[str] = []
+    skipped: list[SkippedFile] = []
+
+    async def offer(file: DeliverableFile) -> None:
+        offered.append(file.filename)
+        if len(offered) > 5:
+            raise OutputDeliveryDeferred("waiting for consent")
+
+    async def on_skip(file: SkippedFile) -> None:
+        skipped.append(file)
+
+    posted = await sweep_outputs(runtime, post=offer, on_skip=on_skip, sleep=_no_sleep)
+    assert posted == 5
+    assert len(offered) == 10
+    assert [file.reason for file in skipped] == ["count"]
 
 
 async def test_plain_work_file_reaches_staging_and_chat(db_session: AsyncSession) -> None:
     runtime, transport = await _gemini()
-    transport.snapshots["e1"] = _snapshot({"report.csv": b"ok"})
+    transport.snapshots["e1"] = _snapshot({"report.csv": b"ok"}, ("linked.csv",))
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
-    assert [file.filename for file in staged] == ["report.csv"] and notes == []
+    assert [file.filename for file in staged] == ["report.csv"]
+    assert notes == [
+        "`linked.csv` could not be sent because it was a link. Ask me to save it as a regular file."
+    ]
     assert await _deliver(runtime) == {"report.csv": b"ok"}
+    skipped: list[SkippedFile] = []
+
+    async def post(file: DeliverableFile) -> None:
+        pass
+
+    async def on_skip(file: SkippedFile) -> None:
+        skipped.append(file)
+
+    await sweep_outputs(runtime, post=post, on_skip=on_skip, sleep=_no_sleep)
+    assert [(file.filename, file.reason) for file in skipped] == [("linked.csv", "link")]
 
 
 async def test_artifact_listing_names_its_page_bound(db_session: AsyncSession) -> None:
@@ -253,7 +289,7 @@ async def test_artifact_listing_names_its_page_bound(db_session: AsyncSession) -
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
     assert len(staged) == 4
-    assert "I could check only the first 4 files; more remain." in notes
+    assert "I could check only the first 4 files; ask me to check the rest." in notes
     skipped: list[SkippedFile] = []
 
     async def on_skip(file: SkippedFile) -> None:
@@ -264,6 +300,21 @@ async def test_artifact_listing_names_its_page_bound(db_session: AsyncSession) -
 
     await sweep_outputs(runtime, post=post, on_skip=on_skip, sleep=_no_sleep)
     assert [file.reason for file in skipped] == ["listing_limit"]
+
+
+async def test_listing_limit_notice_failure_keeps_sending_files() -> None:
+    runtime, transport = await _gemini(page_limit=2, max_pages=2)
+    transport.snapshots["e1"] = _snapshot({f"outputs/file-{n}.csv": b"x" for n in range(5)})
+    posted: list[str] = []
+
+    async def post(file: DeliverableFile) -> None:
+        posted.append(file.filename)
+
+    async def broken_notice(file: SkippedFile) -> None:
+        raise RuntimeError("notice unavailable")
+
+    await sweep_outputs(runtime, post=post, on_skip=broken_notice, sleep=_no_sleep)
+    assert posted == [f"outputs/file-{n}.csv" for n in range(4)]
 
 
 async def test_gemini_runtime_keeps_plain_output_and_reports_skipped_link() -> None:

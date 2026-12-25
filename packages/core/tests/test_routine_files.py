@@ -59,10 +59,10 @@ def test_skipped_output_notice_names_three_links_and_counts_the_rest() -> None:
     notice = skipped_entries_notice([(f"outputs/file-{n}.csv", "link") for n in range(5)])
     assert notice == (
         "`file-0.csv`, `file-1.csv`, `file-2.csv` and 2 more "
-        "could not be sent because they were links."
+        "could not be sent because they were links. Ask me to save them as regular files."
     )
     assert skipped_entries_notice([("outputs/@everyone`\n.csv", "link")]) == (
-        "`everyone_.csv` could not be sent because it was a link."
+        "`everyone_.csv` could not be sent because it was a link. Ask me to save it as a regular file."
     )
 
 
