@@ -65,6 +65,7 @@ from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    DAIMON_UNREACHABLE,
     MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
@@ -115,6 +116,7 @@ _TOLD_REASONS = frozenset(
         MODEL_KEY_REFUSED,
         THREAD_TOO_LONG,
         MODEL_INCOMPLETE,
+        DAIMON_UNREACHABLE,
     }
 )
 

@@ -22,6 +22,7 @@ from mux.contracts.config import DEFAULT_BACKEND
 from mux.drivers.selfhosted.wire import (
     ACTION_NOT_PENDING,
     CLEANUP_EXHAUSTED,
+    DAIMON_UNREACHABLE,
     MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
@@ -715,6 +716,7 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
         "Daimon reached its length limit before it finished.",
         "Ask it to carry on, or for a shorter answer.",
     ),
+    DAIMON_UNREACHABLE: ("Daimon's own tools didn't answer.", "Try again in a minute."),
 }
 
 

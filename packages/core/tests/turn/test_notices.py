@@ -494,19 +494,27 @@ def test_a_refused_submit_to_a_sealed_conversation_shows_the_same_words() -> Non
     assert notice is not None and notice.next_step == "Start a new conversation to carry on."
 
 
-def test_a_selfhosted_thread_its_model_cannot_read_says_so() -> None:
+@pytest.mark.parametrize(
+    ("reason", "title", "next_step"),
+    [
+        (
+            "thread_too_long",
+            "This thread is too long.",
+            "Start a new one, or send a shorter message.",
+        ),
+        ("daimon_unreachable", "Daimon's own tools didn't answer.", "Try again in a minute."),
+    ],
+)
+def test_a_selfhosted_reply_says_why_it_failed(reason: str, title: str, next_step: str) -> None:
     from daimon.core.errors import TurnError
     from daimon.core.turn.hosted_io import root_failed
     from daimon.core.turn.termination import termination_reason
 
-    cause = root_failed("thread_too_long")
+    cause = root_failed(reason)
     error = TurnError(kind="upstream", message=str(cause), cause=cause)
     notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
     assert notice is not None
-    assert (notice.title, notice.next_step) == (
-        "This thread is too long.",
-        "Start a new one, or send a shorter message.",
-    )
+    assert (notice.title, notice.next_step) == (title, next_step)
 
 
 @pytest.mark.parametrize("failed_root", [True, False])

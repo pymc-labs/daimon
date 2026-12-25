@@ -43,6 +43,7 @@ __all__ = [
     "CALL_META",
     "CAPABILITIES",
     "CLEANUP_EXHAUSTED",
+    "DAIMON_UNREACHABLE",
     "DATA_MODELS",
     "FILE_PARTS_MAX_BYTES",
     "FILE_PART_MAX_BYTES",
@@ -147,6 +148,8 @@ THREAD_TOO_LONG = "thread_too_long"
 # Error kind for a turn whose answer the model's output limit cut short: what it wrote stays in
 # the conversation, so the next message can carry on from it.
 MODEL_INCOMPLETE = "model_incomplete"
+# Error kind for a turn that ended because Daimon's own MCP server did not answer.
+DAIMON_UNREACHABLE = "daimon_unreachable"
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"

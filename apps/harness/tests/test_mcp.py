@@ -12,13 +12,17 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
-from agents.exceptions import UserError
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK
 from daimon_harness import tools
+from daimon_harness.errors import HarnessError
 from daimon_harness.runtime import TurnContext, discard_event
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent
 from mux.drivers.selfhosted.wire import MCPServer, TurnRequest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from .conftest import turn
 from .mcp_probe import mcp_turn_probe
@@ -151,8 +155,90 @@ async def test_a_connector_that_is_down_costs_its_tools_and_daimons_own_the_turn
         request, tmp_path, discard_event, credentials={"DAIMON_MCP_AUTHORIZATION": "Bearer test"}
     )
     async with AsyncExitStack() as stack:
-        with pytest.raises(UserError):
+        with pytest.raises(HarnessError) as failed:
             await tools.harness_tools(context, stack)
+    assert failed.value.kind == "daimon_unreachable"
+
+
+@asynccontextmanager
+async def breaking(answers: dict[str, int | None], home: Path) -> AsyncIterator[TurnContext]:
+    """A turn with a connector whose method answers that status, or (None) never answers."""
+
+    async def handle(request: Request) -> Response:
+        message = await request.json() if request.method == "POST" else {"method": "stream"}
+        method = message["method"]
+        status = answers.get(method, 200)
+        if status is None:
+            await asyncio.sleep(60)
+        if status != 200 or "id" not in message:
+            return Response(status_code=405 if request.method != "POST" else status or 200)
+        tool = {"name": "find", "inputSchema": {"type": "object"}}
+        result = {
+            "initialize": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "notes", "version": "1"},
+            },
+            "tools/list": {"tools": [tool]},
+            "tools/call": {"content": [{"type": "text", "text": "found"}]},
+        }[method]
+        return JSONResponse({"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    app = Starlette(routes=[Route("/mcp", handle, methods=["GET", "POST", "DELETE"])])
+    server = uvicorn.Server(uvicorn.Config(app, log_level="critical", timeout_graceful_shutdown=1))
+    serving = asyncio.create_task(server.serve(sockets=[listener]))
+    request = TurnRequest.model_validate({**turn(), "tool_policy": {"notes/*": "auto"}})
+    request.limits.max_tool_calls = 10
+    request.mcp_servers = [
+        MCPServer(name="notes", url=f"http://127.0.0.1:{listener.getsockname()[1]}/mcp")
+    ]
+    try:
+        async with asyncio.timeout(15):
+            while not server.started:
+                await asyncio.sleep(0.01)
+            yield TurnContext(request, home, discard_event)
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, 10)
+        listener.close()
+
+
+@pytest.mark.parametrize("status", [None, 401, 500], ids=["silent", "401", "500"])
+@pytest.mark.parametrize("method", ["initialize", "tools/list"])
+async def test_a_connector_that_never_lists_its_tools_costs_the_reply_only_those(
+    method: str, status: int | None, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(tools, "MCP_OPEN_S", 1.0)
+    async with breaking({method: status}, tmp_path) as context, AsyncExitStack() as stack:
+        found = {tool.name for tool in await tools.harness_tools(context, stack)}
+        assert "bash" in found and "notes__find" not in found
+        assert context.unavailable == ["notes"]
+
+
+@pytest.mark.parametrize("status", [401, 500])
+async def test_a_connector_lost_in_a_reply_makes_its_calls_errors_not_a_stop(
+    status: int, tmp_path
+) -> None:
+    answers: dict[str, int | None] = {}
+    async with breaking(answers, tmp_path) as context, AsyncExitStack() as stack:
+        found = {tool.name: tool for tool in await tools.harness_tools(context, stack)}
+        assert "found" in (await found["notes__find"].invoke("call-1", {})).text
+        answers["tools/call"] = status
+        for call in ("call-2", "call-3"):
+            output = await found["notes__find"].invoke(call, {})
+            assert output.is_error and "notes stopped answering" in output.text
+
+
+async def test_stopping_the_reply_during_a_connector_call_still_stops_it(tmp_path) -> None:
+    async with breaking({"tools/call": None}, tmp_path) as context, AsyncExitStack() as stack:
+        found = {tool.name: tool for tool in await tools.harness_tools(context, stack)}
+        call = asyncio.create_task(found["notes__find"].invoke("call-1", {}))
+        await asyncio.sleep(0.3)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
 
 
 async def test_credential_http_client_does_not_follow_redirects(monkeypatch) -> None:

@@ -100,6 +100,11 @@ values are redacted if an upstream tool echoes them. A replay needs no header.
 The Foundry gateway's allowlist does not include this header, so MCP turns
 need direct ACA ingress.
 
+Each server has 30 seconds to connect and list its tools, all at once; a tool call has only the
+turn's deadline. A server that fails to, or is lost later, takes only its own tools away: the
+model is told, and a call to a lost one is an error result. `daimon-mcp` failing at the start
+ends the turn with kind `daimon_unreachable`.
+
 Startup credentials are captured in memory, removed from `os.environ`, and
 Linux `prctl(PR_SET_DUMPABLE, 0)` blocks same-UID reads of harness environment
 and memory through `/proc`. Startup refuses if this protection cannot be set.
