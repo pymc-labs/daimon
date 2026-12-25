@@ -29,7 +29,7 @@ from daimon.core.output_delivery import (
     poll_output_files,
     render_oversize_notice,
 )
-from daimon.core.output_runtime import OutputRuntime
+from daimon.core.output_runtime import ArtifactOutputRuntime, OutputRuntime
 from daimon.core.stores.file_uploads import (
     MAX_UPLOAD_BYTES,
     ROUTINE_OUTPUT_TITLE,
@@ -56,6 +56,7 @@ STEP_FILES_FAILED = "I couldn't check whether this step made files."
 ROUTINE_FILES_FAILED = "I couldn't check whether this run made files."
 STEP_FILES_UNREADABLE = "This step's files could not be read, so it went without them."
 ROUTINE_FILES_UNREADABLE = "Generated files could not be attached."
+STEP_FILE_COLLECTION_FAILURES = frozenset({STEP_FILES_FAILED, STEP_FILES_UNREADABLE})
 
 
 def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
@@ -63,6 +64,9 @@ def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
     names = [sanitize_title(path.rsplit("/", 1)[-1]) for path, _ in entries[:3]]
     shown = ", ".join(f"`{name}`" for name in names)
     extra = f" and {len(entries) - 3} more" if len(entries) > 3 else ""
+    if len(entries) == 1:
+        reason = "a link" if entries[0][1] == "link" else "not a plain file"
+        return f"{shown} could not be sent because it was {reason}."
     reason = "links" if all(kind == "link" for _, kind in entries) else "not plain files"
     return f"{shown}{extra} could not be sent because they were {reason}."
 
@@ -75,6 +79,10 @@ def too_large_to_keep(filename: str, size_bytes: int) -> str:
 def files_cut_note(made: int, kept: int) -> str:
     """The run's warning for files a workflow step made past the most it keeps."""
     return f"Kept {kept} of the {made} files this step made, the most a step keeps."
+
+
+def listing_limit_note(limit: int) -> str:
+    return f"I could check only the first {limit:,} files; more remain."
 
 
 class RoutineFile(BaseModel):
@@ -220,6 +228,8 @@ async def stage_files(
         return files, notices
     try:
         listed = [m for m in await outputs.list_outputs() if file_key(m.id) not in earlier]
+        if isinstance(outputs, ArtifactOutputRuntime) and outputs.listing_limit is not None:
+            notices.append(listing_limit_note(outputs.listing_limit))
         skipped = [
             (path, kind)
             for path, kind in outputs.skipped_output_entries

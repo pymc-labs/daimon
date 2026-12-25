@@ -29,6 +29,7 @@ from daimon.core.output_delivery import (
     SkippedFile,
     download_output_file,
     render_oversize_notice,
+    render_skip_notice,
     sweep_outputs,
 )
 from daimon.core.output_runtime import AnthropicOutputRuntime
@@ -45,6 +46,16 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 8, 25, 12, 0, 0, tzinfo=UTC)
+
+
+def test_chat_skip_notice_names_one_link_and_the_gemini_file_cap() -> None:
+    assert (
+        render_skip_notice(SkippedFile("link", "linked.csv", 0, reason="link"))
+        == "`linked.csv` could not be sent because it was a link."
+    )
+    assert render_skip_notice(SkippedFile("cap", "", 0, reason="count")) == (
+        "This reply can send at most 10 files. More remain with the agent."
+    )
 
 
 async def _sweep(client: AsyncAnthropic, *, session_id: str, **kwargs: Any) -> int:

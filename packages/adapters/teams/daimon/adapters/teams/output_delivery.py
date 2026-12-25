@@ -172,7 +172,8 @@ async def _log_channel_skip(file: SkippedFile) -> None:
 
 
 async def _log_skip(file: SkippedFile) -> None:
-    log.info("teams.output.oversize", file_id=file.file_id, size_bytes=file.size_bytes)
+    event = "teams.output.oversize" if file.reason == "oversize" else "teams.output.skipped"
+    log.info(event, file_id=file.file_id, size_bytes=file.size_bytes, reason=file.reason)
 
 
 def _tenant(inbound: TeamsInbound) -> uuid.UUID:

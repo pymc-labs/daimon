@@ -32,10 +32,12 @@ silently loses files instead.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -45,7 +47,12 @@ from daimon.core.errors import DaimonError
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_ports_compat import list_output_records, read_output_record
-from daimon.core.output_runtime import AnthropicOutputRuntime, OutputRuntime, SessionOutput
+from daimon.core.output_runtime import (
+    AnthropicOutputRuntime,
+    ArtifactOutputRuntime,
+    OutputRuntime,
+    SessionOutput,
+)
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -97,6 +104,7 @@ class SkippedFile:
     mime_type: str = "application/octet-stream"
     max_bytes: int | None = None
     """The limit that skipped it, when lower than the caller's own."""
+    reason: Literal["oversize", "link", "other", "count", "listing_limit"] = "oversize"
 
 
 class OutputPostingUnavailable(DaimonError):
@@ -149,8 +157,23 @@ def render_oversize_notice(
     )
 
 
+def render_skip_notice(
+    skipped: SkippedFile, *, max_bytes: int = MAX_BYTES_PER_FILE, for_whom: str | None = None
+) -> str:
+    """The chat card's words for a file the sweep could not send."""
+    if skipped.reason == "oversize":
+        return render_oversize_notice(skipped, max_bytes=max_bytes, for_whom=for_whom)
+    prefix = f"For {for_whom}: " if for_whom else ""
+    if skipped.reason == "count":
+        return f"{prefix}This reply can send at most 10 files. More remain with the agent."
+    if skipped.reason == "listing_limit":
+        return f"{prefix}I could check only the first {skipped.size_bytes:,} files; more remain."
+    noun = "a link" if skipped.reason == "link" else "not a plain file"
+    return f"{prefix}`{sanitize_title(skipped.filename)}` could not be sent because it was {noun}."
+
+
 class NoticedFiles:
-    """Bounded app-lifetime record of the kept oversize outputs already announced.
+    """Bounded app-lifetime record of output notices already announced.
 
     A kept file is listed on every later sweep of its session; this stops each
     of those sweeps repeating the notice. Least recently seen ids fall out
@@ -340,7 +363,50 @@ async def sweep_outputs(
     if order is not None:
         listed = [listed[index] for index in order([meta.filename for meta in listed])]
 
+    if (
+        isinstance(runtime, ArtifactOutputRuntime)
+        and runtime.listing_limit is not None
+        and on_skip is not None
+    ):
+        limit_id = f"listing-limit:{session_id}:{runtime.listing_limit}"
+        if noticed is None or limit_id not in noticed:
+            await on_skip(
+                SkippedFile(
+                    file_id=limit_id,
+                    filename="",
+                    size_bytes=runtime.listing_limit,
+                    reason="listing_limit",
+                )
+            )
+            if noticed is not None:
+                noticed.add(limit_id)
+
+    for path, kind in runtime.skipped_output_entries:
+        skip_id = "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest()
+        if on_skip is None or (noticed is not None and skip_id in noticed):
+            continue
+        try:
+            await on_skip(
+                SkippedFile(
+                    file_id=skip_id,
+                    filename=path.rsplit("/", 1)[-1],
+                    size_bytes=0,
+                    reason="link" if kind == "link" else "other",
+                )
+            )
+        except OutputPostingUnavailable:
+            raise
+        except Exception as exc:
+            _log.warning(
+                "output_delivery.link_notice_failed", session_id=session_id, error=str(exc)[:300]
+            )
+        else:
+            if noticed is not None:
+                noticed.add(skip_id)
+
     posted = 0
+    chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
+    count_notice_id = f"count:{session_id}"
     for meta in listed:
         if exclude_filename_prefixes and meta.filename.startswith(exclude_filename_prefixes):
             # Left listed on purpose: the owner of this file deletes it.
@@ -362,6 +428,19 @@ async def sweep_outputs(
         # The provider's own download limit applies too: a larger file only fails to read.
         limit = max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
         try:
+            if chat_limit is not None and posted >= chat_limit:
+                if on_skip is not None and (noticed is None or count_notice_id not in noticed):
+                    await on_skip(
+                        SkippedFile(
+                            file_id=count_notice_id,
+                            filename="",
+                            size_bytes=0,
+                            reason="count",
+                        )
+                    )
+                    if noticed is not None:
+                        noticed.add(count_notice_id)
+                continue
             if meta.size_bytes > limit:
                 _log.info(
                     "output_delivery.skipped_oversize",

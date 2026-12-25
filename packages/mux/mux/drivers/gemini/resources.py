@@ -14,6 +14,7 @@ from mux.contracts.receipts import DeletionReceipt
 from mux.contracts.resources import Artifact, Skill, SkillUpload, SkillVersion
 from mux.drivers.gemini.bundles import (
     SKILL_SOURCE,
+    MountedFiles,
     fits_inline,
     mounted_files,
     mounted_skill_ids,
@@ -44,6 +45,51 @@ MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 # Workspace members may exceed an upload; the expanded snapshot still caps their sum.
 MAX_SNAPSHOT_MEMBER_BYTES = MAX_SNAPSHOT_BYTES
+_NON_OUTPUT_FOLDERS = frozenset(
+    {"node_modules", "__pycache__", "site-packages", "venv", "build", "dist", "target"}
+)
+
+
+def _output_path(path: str) -> bool:
+    return path.startswith(("outputs/", "mnt/session/outputs/"))
+
+
+def _workspace_outputs(
+    files: dict[str, bytes],
+    skipped: tuple[tuple[str, str], ...],
+    mounted: MountedFiles,
+    placed: dict[str, str],
+) -> tuple[dict[str, bytes], tuple[tuple[str, str], ...]]:
+    """Choose new work files once, before making artifact ids or rows."""
+    all_paths = (*files, *(path for path, _ in skipped))
+    repo_roots = {
+        "/".join(parts[: parts.index(".git")])
+        for path in all_paths
+        if ".git" in (parts := path.split("/"))
+    }
+
+    def blocked(path: str) -> bool:
+        folders = path.split("/")[:-1]
+        return (
+            path in placed
+            or any(part.startswith(".") or part in _NON_OUTPUT_FOLDERS for part in folders)
+            or any(not root or path == root or path.startswith(root + "/") for root in repo_roots)
+        )
+
+    kept = {
+        path: data
+        for path, data in files.items()
+        if not blocked(path) and not mounted.covers(path, hashlib.sha256(data).hexdigest())
+    }
+    skipped = tuple(
+        (path, kind)
+        for path, kind in skipped
+        if not blocked(path) and not mounted.covers_skipped(path)
+    )
+    if any(_output_path(path) for path in kept):
+        kept = {path: data for path, data in kept.items() if _output_path(path)}
+        skipped = tuple((path, kind) for path, kind in skipped if _output_path(path))
+    return kept, skipped
 
 
 def parse_snapshot(
@@ -387,6 +433,19 @@ class GeminiArtifacts(Base):
             if turn_id is not None and turn_id != root:
                 refuse("historical_workspace_snapshot")
             ids: list[str] = []
+            async with self._storage.read(session_keys(session.id)) as records:
+                request = self._record(records, scope, session).request
+            async with self._storage.read(
+                Keys(
+                    read=(
+                        session_key(session.id),
+                        *(("skill", id_) for id_ in mounted_skill_ids(request.get("environment"))),
+                    )
+                )
+            ) as records:
+                current = self._record(records, scope, session)
+                mounted = mounted_files(current.request.get("environment"), records.skills)
+                files, skipped = _workspace_outputs(files, skipped, mounted, current.placed)
             # Not the turn: an unchanged file keeps its id on every later turn.
             candidates = {
                 path: (
@@ -402,8 +461,6 @@ class GeminiArtifacts(Base):
                 )
                 for path, data in files.items()
             }
-            async with self._storage.read(session_keys(session.id)) as records:
-                request = self._record(records, scope, session).request
             keys = Keys(
                 lock=(session_key(session.id),),
                 read=(
@@ -421,7 +478,6 @@ class GeminiArtifacts(Base):
                 # The first snapshot holds every file Daimon mounted (skills, inputs);
                 # those were never the agent's work, so they are never outputs. Nor is
                 # the bytecode Python caches when a skill script imports a sibling.
-                mounted = mounted_files(current.request.get("environment"), records.skills)
                 for path, (id_, data) in sorted(candidates.items(), reverse=order == "desc"):
                     sha = hashlib.sha256(data).hexdigest()
                     if (

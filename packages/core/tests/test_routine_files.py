@@ -62,7 +62,7 @@ def test_skipped_output_notice_names_three_links_and_counts_the_rest() -> None:
         "could not be sent because they were links."
     )
     assert skipped_entries_notice([("outputs/@everyone`\n.csv", "link")]) == (
-        "`everyone_.csv` could not be sent because they were links."
+        "`everyone_.csv` could not be sent because it was a link."
     )
 
 

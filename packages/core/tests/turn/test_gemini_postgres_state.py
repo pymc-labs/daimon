@@ -1,7 +1,9 @@
 """Real state-DB transactions behind the existing Gemini record/hold owners."""
 
 import asyncio
+import io
 import json
+import tarfile
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -779,6 +781,25 @@ async def _gemini_session(storage, scope, *, key="session"):
         scope, session.ref, (UserMessage(content=(TextPart(text="hi"),)),), key="send"
     )
     return driver, transport, session
+
+
+async def test_postgres_gemini_lists_four_thousand_output_files(postgres_state) -> None:
+    """The real records store accepts a listing above one INSERT's parameter limit."""
+    from mux.contracts.ids import PageRequest
+
+    sessions, scope, _, _ = postgres_state
+    storage = PostgresGeminiStorage(sessions, scope=scope, project="project")
+    driver, transport, session = await _gemini_session(storage, scope)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for n in range(4000):
+            member = tarfile.TarInfo(f"outputs/file-{n:04}.txt")
+            member.size = 1
+            tar.addfile(member, io.BytesIO(b"x"))
+    transport.snapshots["e1"] = archive.getvalue()
+    page = await driver.artifacts.list(scope, session.ref, page=PageRequest(limit=1))
+    assert [item.filename for item in page.data] == ["outputs/file-0000.txt"]
+    assert page.has_more
 
 
 async def test_usage_and_event_listing_never_wait_behind_the_accounts_records_writer(

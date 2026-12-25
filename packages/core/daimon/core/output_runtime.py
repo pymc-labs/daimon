@@ -108,21 +108,33 @@ class ArtifactOutputRuntime:
 
     settles = False
 
-    def __init__(self, artifacts: Artifacts, session: ResourceRef, *, scope: Scope) -> None:
+    def __init__(
+        self,
+        artifacts: Artifacts,
+        session: ResourceRef,
+        *,
+        scope: Scope,
+        page_limit: int = _PAGE_LIMIT,
+        max_pages: int = _MAX_PAGES,
+    ) -> None:
         self._artifacts = artifacts
         self._session = session
         self._scope = scope
         self._refs: dict[str, ResourceRef] = {}
         self.session_id = session.id
+        self.chat_file_limit = 10 if session.provider == "gemini" else None
+        self._page_limit, self._max_pages = page_limit, max_pages
+        self.listing_limit: int | None = None
         self.skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> tuple[SessionOutput, ...]:
         found: list[SessionOutput] = []
         self.skipped_output_entries = ()
+        self.listing_limit = None
         cursor: str | None = None
-        for _ in range(_MAX_PAGES):
+        for index in range(self._max_pages):
             page = await self._artifacts.list(
-                self._scope, self._session, page=PageRequest(cursor=cursor, limit=_PAGE_LIMIT)
+                self._scope, self._session, page=PageRequest(cursor=cursor, limit=self._page_limit)
             )
             if page.skipped_entries:
                 self.skipped_output_entries += tuple(
@@ -146,6 +158,9 @@ class ArtifactOutputRuntime:
                     )
                 )
             if not page.has_more or page.next_cursor is None:
+                break
+            if index + 1 == self._max_pages:
+                self.listing_limit = self._max_pages * self._page_limit
                 break
             cursor = page.next_cursor
         return tuple(found)

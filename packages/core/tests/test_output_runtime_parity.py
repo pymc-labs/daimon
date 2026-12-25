@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast
 
 import httpx
+import pytest
 from daimon.core.output_delivery import (
     DeliverableFile,
     NoticedFiles,
@@ -26,7 +27,9 @@ from daimon.core.output_delivery import (
     sweep_outputs,
 )
 from daimon.core.output_runtime import AnthropicOutputRuntime, ArtifactOutputRuntime, OutputRuntime
+from daimon.core.routine_files import stage_files
 from daimon.testing.builders import file_meta
+from daimon.testing.workflows import make_world
 from mux.contracts.actions import UserMessage
 from mux.contracts.events import TextPart
 from mux.contracts.extensions import ExtensionConfig
@@ -52,6 +55,7 @@ from mux.state.memory import MemoryStateStore
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.gemini.fake import FakeTransport, MemoryStorage
 from openai import AsyncOpenAI
+from sqlalchemy.ext.asyncio import AsyncSession
 
 SCOPE = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="allowed")
 NOW = datetime(2026, 8, 25, 12, 0, 0, tzinfo=UTC)
@@ -110,17 +114,23 @@ def test_anthropic_runtime_declares_no_skipped_entries() -> None:
     assert runtime.skipped_output_entries == ()
 
 
-def _snapshot(files: dict[str, bytes]) -> bytes:
+def _snapshot(files: dict[str, bytes], links: tuple[str, ...] = ()) -> bytes:
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as archive:
         for path, data in files.items():
             info = tarfile.TarInfo(path)
             info.size = len(data)
             archive.addfile(info, io.BytesIO(data))
+        for path in links:
+            info = tarfile.TarInfo(path)
+            info.type, info.linkname = tarfile.SYMTYPE, "../../elsewhere"
+            archive.addfile(info)
     return out.getvalue()
 
 
-async def _gemini() -> tuple[OutputRuntime, FakeTransport]:
+async def _gemini(
+    *, page_limit: int = 200, max_pages: int = 50
+) -> tuple[OutputRuntime, FakeTransport]:
     transport = FakeTransport()
     ma = GeminiManagedAgents(
         transport, storage=MemoryStorage(), state_store=MemoryStateStore(), account_scope_id="p"
@@ -170,7 +180,90 @@ async def _gemini() -> tuple[OutputRuntime, FakeTransport]:
         SCOPE, session.ref, (UserMessage(content=(TextPart(text="hi"),)),), key="s"
     )
     transport.snapshots["e1"] = _snapshot(FILES)
-    return ArtifactOutputRuntime(ma.artifacts, session.ref, scope=SCOPE), transport
+    return (
+        ArtifactOutputRuntime(
+            ma.artifacts, session.ref, scope=SCOPE, page_limit=page_limit, max_pages=max_pages
+        ),
+        transport,
+    )
+
+
+@pytest.mark.parametrize("output_file", [True, False])
+async def test_gemini_workspace_rule_reaches_staging_and_chat(
+    db_session: AsyncSession, output_file: bool
+) -> None:
+    runtime, transport = await _gemini()
+    files = {f".venv/lib/{n}.py": b"x" for n in range(3000)}
+    if output_file:
+        files["outputs/report.csv"] = b"ok"
+    transport.snapshots["e1"] = _snapshot(files, (".venv/bin/python",))
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
+    expected = ["outputs/report.csv"] if output_file else []
+    assert [file.filename for file in staged] == expected and notes == []
+    posted: list[str] = []
+    skipped: list[SkippedFile] = []
+
+    async def post(file: DeliverableFile) -> None:
+        posted.append(file.filename)
+
+    async def on_skip(file: SkippedFile) -> None:
+        skipped.append(file)
+
+    await sweep_outputs(runtime, post=post, on_skip=on_skip, sleep=_no_sleep)
+    assert posted == expected and skipped == []
+
+
+async def test_gemini_chat_caps_files_and_names_skipped_link_once() -> None:
+    runtime, transport = await _gemini()
+    transport.snapshots["e1"] = _snapshot(
+        {f"outputs/file-{n:02}.csv": b"x" for n in range(12)},
+        ("outputs/linked.csv",),
+    )
+    posted: list[str] = []
+    skipped: list[SkippedFile] = []
+    noticed = NoticedFiles()
+
+    async def post(file: DeliverableFile) -> None:
+        posted.append(file.filename)
+
+    async def on_skip(file: SkippedFile) -> None:
+        skipped.append(file)
+
+    await sweep_outputs(runtime, post=post, on_skip=on_skip, noticed=noticed, sleep=_no_sleep)
+    assert len(posted) == 10
+    assert {file.reason for file in skipped} == {"count", "link"}
+    assert len(skipped) == 2
+    await sweep_outputs(runtime, post=post, on_skip=on_skip, noticed=noticed, sleep=_no_sleep)
+    assert sum(file.reason == "link" for file in skipped) == 1
+
+
+async def test_plain_work_file_reaches_staging_and_chat(db_session: AsyncSession) -> None:
+    runtime, transport = await _gemini()
+    transport.snapshots["e1"] = _snapshot({"report.csv": b"ok"})
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
+    assert [file.filename for file in staged] == ["report.csv"] and notes == []
+    assert await _deliver(runtime) == {"report.csv": b"ok"}
+
+
+async def test_artifact_listing_names_its_page_bound(db_session: AsyncSession) -> None:
+    runtime, transport = await _gemini(page_limit=2, max_pages=2)
+    transport.snapshots["e1"] = _snapshot({f"outputs/file-{n}.csv": b"x" for n in range(5)})
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
+    assert len(staged) == 4
+    assert "I could check only the first 4 files; more remain." in notes
+    skipped: list[SkippedFile] = []
+
+    async def on_skip(file: SkippedFile) -> None:
+        skipped.append(file)
+
+    async def post(file: DeliverableFile) -> None:
+        pass
+
+    await sweep_outputs(runtime, post=post, on_skip=on_skip, sleep=_no_sleep)
+    assert [file.reason for file in skipped] == ["listing_limit"]
 
 
 async def test_gemini_runtime_keeps_plain_output_and_reports_skipped_link() -> None:

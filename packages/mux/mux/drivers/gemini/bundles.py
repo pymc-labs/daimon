@@ -284,6 +284,14 @@ class MountedFiles:
             or any(path == d or path.startswith(d + "/") for d in self.directories)
         )
 
+    def covers_skipped(self, path: str) -> bool:
+        """A skipped entry has no bytes to hash, but mounted paths are still inputs."""
+        return (
+            path in self.paths
+            or path in self.files
+            or any(path == d or path.startswith(d + "/") for d in self.directories)
+        )
+
 
 def _mounts(environment: JsonValue) -> Iterator[tuple[dict[str, JsonValue], str]]:
     """Each source of a saved request with its path in the snapshot."""

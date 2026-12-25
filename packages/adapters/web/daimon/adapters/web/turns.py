@@ -741,7 +741,8 @@ class WebTurns:
             )
 
         async def skip(file: SkippedFile) -> None:
-            log.info("web.output.too_large", size=file.size_bytes)
+            event = "web.output.too_large" if file.reason == "oversize" else "web.output.skipped"
+            log.info(event, size=file.size_bytes, reason=file.reason)
 
         try:
             await sweep_outputs(

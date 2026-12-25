@@ -41,7 +41,7 @@ from daimon.core.lead_intake_execution import (
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.routine_files import STEP_FILES_FAILED, file_key
+from daimon.core.routine_files import STEP_FILES_FAILED, STEP_FILES_UNREADABLE, file_key
 from daimon.core.skill_zip import build_skill_zip
 from daimon.core.stores import (
     workflow_deliveries,
@@ -569,8 +569,10 @@ async def test_a_provider_step_on_a_shared_lane_skips_the_files_earlier_steps_ma
     )
 
 
-async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn_staged(
+@pytest.mark.parametrize("failure", [STEP_FILES_FAILED, STEP_FILES_UNREADABLE])
+async def test_a_later_turn_whose_file_collection_failed_keeps_earlier_staged_files(
     db_session: AsyncSession,
+    failure: str,
 ) -> None:
     world = await make_world(db_session, COLLECT, "collect")
     run = await world.run()
@@ -582,12 +584,12 @@ async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn
         lane.reply = LaneReply(files=refs)
 
     async def fails_to_list(lane: Lane, work: StepWork, message: str) -> None:
-        lane.reply = LaneReply(files=(), dropped=(STEP_FILES_FAILED,))
+        lane.reply = LaneReply(files=(), dropped=(failure,))
         await completes({"risky_count": 0, "deals": []})(lane, work, message)
 
     await drive(world, run.id, Lane(world, [stages, fails_to_list]))
     assert (await world.steps(run.id))["collect"].files == list(refs), "the earlier files stay"
-    assert [w["message"] for w in await world.warnings()] == [STEP_FILES_FAILED]
+    assert [w["message"] for w in await world.warnings()] == [failure]
 
 
 async def test_finish_early_ends_the_run_with_nothing_to_do(db_session: AsyncSession) -> None:

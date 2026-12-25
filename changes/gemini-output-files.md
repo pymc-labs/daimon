@@ -1,5 +1,6 @@
-- **Gemini files beside links still reach you.** Hard links to files in the
-  workspace are sent as files; other links and unusual entries do not stop
-  plain files from being sent. A skipped output link is named once. When
-  Daimon cannot check for files, it says so instead of guessing that an
-  attachment failed.
+- **Gemini sends the files a run meant to share.** Files in `outputs/` take
+  priority; hidden, dependency, build and cloned repository folders stay out
+  of fallback delivery. A chat reply sends at most ten files. Unsent output
+  links get a notice in Discord and Slack, and in routines and workflow runs;
+  Teams and web only log file skips. A failed listing says Daimon could not
+  check whether the run made files.

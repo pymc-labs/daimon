@@ -69,7 +69,7 @@ async def test_staging_keeps_plain_file_and_names_skipped_link(
         tenant_id=world.tenant_id,  # type: ignore[arg-type]
     )
     assert [file.filename for file in files] == ["report.csv"]
-    assert notes == ["`linked.csv` could not be sent because they were links."]
+    assert notes == ["`linked.csv` could not be sent because it was a link."]
 
 
 async def test_staging_does_not_repeat_a_link_held_before_the_step(

@@ -130,6 +130,20 @@ def snapshot(files: dict[str, bytes]) -> bytes:
     return out.getvalue()
 
 
+def snapshot_with_links(files: dict[str, bytes], links: tuple[str, ...]) -> bytes:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as archive:
+        for path, data in files.items():
+            info = tarfile.TarInfo(path)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        for path in links:
+            info = tarfile.TarInfo(path)
+            info.type, info.linkname = tarfile.SYMTYPE, "../../elsewhere"
+            archive.addfile(info)
+    return out.getvalue()
+
+
 @pytest.mark.asyncio
 async def test_pinned_bundle_survives_publish_restart_and_mounts_exact_sources(
     resources: Resources,
@@ -419,6 +433,79 @@ async def test_output_listing_reports_skipped_link_and_keeps_plain_file(
     assert page.skipped_entries == (("outputs/missing.csv", "link"),)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_file", [True, False])
+async def test_workspace_ignores_dependency_files_and_links(
+    resources: Resources, output_file: bool
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    files = {f".venv/lib/{n}.py": b"x" for n in range(3000)}
+    if output_file:
+        files["outputs/report.csv"] = b"ok"
+    transport.snapshots["e1"] = snapshot_with_links(files, (".venv/bin/python",))
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == (["outputs/report.csv"] if output_file else [])
+    assert page.skipped_entries == ()
+
+
+@pytest.mark.asyncio
+async def test_skipped_entries_obey_mount_placed_and_cache_exclusions(resources: Resources) -> None:
+    ma, transport, storage, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    async with storage.transaction() as records:
+        record = records.sessions[s.ref.id]
+        record.request["environment"] = {
+            "type": "remote",
+            "sources": [
+                {
+                    "type": "repository",
+                    "source": "https://example.com/r",
+                    "target": "outputs/source",
+                }
+            ],
+        }
+        record.placed["outputs/placed.csv"] = "e1:placed"
+    transport.snapshots["e1"] = snapshot_with_links(
+        {"outputs/report.csv": b"ok"},
+        (
+            "outputs/source/linked.csv",
+            "outputs/placed.csv",
+            "outputs/__pycache__/cache.pyc",
+            "outputs/linked.csv",
+        ),
+    )
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == ["outputs/report.csv"]
+    assert page.skipped_entries == (("outputs/linked.csv", "link"),)
+
+
+@pytest.mark.asyncio
+async def test_work_folder_fallback_excludes_a_cloned_repository(resources: Resources) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.snapshots["e1"] = snapshot(
+        {"repo/.git/config": b"x", "repo/report.csv": b"x", "work/report.csv": b"ok"}
+    )
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == ["work/report.csv"]
+
+
 def test_snapshot_rejects_duplicate_normalized_paths_and_malformed_archives() -> None:
     with pytest.raises(ProviderError, match="invalid_snapshot"):
         parse_snapshot(snapshot({"same": b"1", "./same": b"2"}))
@@ -700,10 +787,9 @@ async def test_first_turn_lists_the_agents_files_but_never_its_mounted_skills(
         }
     )
     listed = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
-    assert [a.filename for a in listed.data] == [
-        f".agents/skills/{own.id}/dashboard.html",
-        "report.md",
-    ], "installed skill files, even edited ones, and Python caches are not outputs"
+    assert [a.filename for a in listed.data] == ["report.md"], (
+        "installed skills, hidden skill folders, and Python caches are not outputs"
+    )
 
 
 @pytest.mark.asyncio
@@ -787,7 +873,6 @@ async def test_session_saved_before_the_rule_stops_listing_its_installed_files(
         }
     )
     listed = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
-    assert [a.filename for a in listed.data] == [
-        f".agents/skills/{own.id}/dashboard.html",
-        "chart.png",
-    ], f"an existing session must not deliver its installed files: {listed.data}"
+    assert [a.filename for a in listed.data] == ["chart.png"], (
+        f"an existing session must not deliver its installed or hidden files: {listed.data}"
+    )

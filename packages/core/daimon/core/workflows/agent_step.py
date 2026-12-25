@@ -52,6 +52,7 @@ from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
 from daimon.core.routine_files import (
     MAX_FILES,
+    STEP_FILE_COLLECTION_FAILURES,
     STEP_FILES_FAILED,
     RoutineFile,
     file_key,
@@ -253,7 +254,11 @@ def _latest_staged(staged: LaneReply | None, reply: LaneReply) -> LaneReply | No
     and adds its warning."""
     if reply.files is None:
         return staged
-    if staged is None or reply.files or STEP_FILES_FAILED not in reply.dropped:
+    if (
+        staged is None
+        or reply.files
+        or not STEP_FILE_COLLECTION_FAILURES.intersection(reply.dropped)
+    ):
         return reply
     return replace(staged, dropped=(*staged.dropped, *reply.dropped))
 
