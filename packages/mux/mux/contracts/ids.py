@@ -137,6 +137,7 @@ class Page[T](Contract):
     data: tuple[T, ...]
     has_more: bool = False
     next_cursor: str | None = None
+    skipped_entries: tuple[tuple[str, str], ...] = ()
 
     @model_validator(mode="after")
     def _cursor_matches(self) -> Page[T]:

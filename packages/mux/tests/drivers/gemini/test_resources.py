@@ -350,14 +350,58 @@ def test_snapshot_rejects_unsafe_paths(path: str) -> None:
 
 
 @pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE])
-def test_snapshot_rejects_links_and_special_files(kind: bytes) -> None:
+def test_snapshot_skips_links_and_special_files_beside_plain_file(kind: bytes) -> None:
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w") as archive:
         info = tarfile.TarInfo("unsafe")
         info.type, info.linkname = kind, "../../outside"
         archive.addfile(info)
+        plain = tarfile.TarInfo("report.csv")
+        plain.size = 4
+        archive.addfile(plain, io.BytesIO(b"data"))
+    assert parse_snapshot(out.getvalue()) == {"report.csv": b"data"}
+
+
+def test_snapshot_keeps_file_after_three_thousand_other_entries() -> None:
+    # Synthetic archive: the real snapshot endpoint's tar shape is exercised by the SDK test.
+    files = {f"cache/{n}.txt": b"x" for n in range(3000)}
+    files["outputs/report.csv"] = b"ok"
+    assert parse_snapshot(snapshot(files))["outputs/report.csv"] == b"ok"
+
+
+def test_snapshot_refuses_link_with_escaping_name() -> None:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as archive:
+        link = tarfile.TarInfo("../outside")
+        link.type, link.linkname = tarfile.SYMTYPE, "report.csv"
+        archive.addfile(link)
     with pytest.raises(ProviderError, match="invalid_snapshot"):
         parse_snapshot(out.getvalue())
+
+
+@pytest.mark.asyncio
+async def test_output_listing_reports_skipped_link_and_keeps_plain_file(
+    resources: Resources,
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as archive:
+        link = tarfile.TarInfo("outputs/missing.csv")
+        link.type, link.linkname = tarfile.SYMTYPE, "../../outside"
+        archive.addfile(link)
+        plain = tarfile.TarInfo("outputs/report.csv")
+        plain.size = 2
+        archive.addfile(plain, io.BytesIO(b"ok"))
+    transport.snapshots["e1"] = out.getvalue()
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == ["outputs/report.csv"]
+    assert page.skipped_entries == (("outputs/missing.csv", "link"),)
 
 
 def test_snapshot_rejects_duplicate_normalized_paths_and_malformed_archives() -> None:

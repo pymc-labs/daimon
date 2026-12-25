@@ -13,6 +13,7 @@ from daimon.core.routine_files import (
     collect_routine_files,
     decode_payload,
     deliver_routine_files,
+    skipped_entries_notice,
     stage_routine_files,
 )
 from daimon.core.stores.file_uploads import get_upload
@@ -52,6 +53,17 @@ def file_client(sizes: list[int]):
 
 async def no_sleep(_: float) -> None:
     pass
+
+
+def test_skipped_output_notice_names_three_links_and_counts_the_rest() -> None:
+    notice = skipped_entries_notice([(f"outputs/file-{n}.csv", "link") for n in range(5)])
+    assert notice == (
+        "`file-0.csv`, `file-1.csv`, `file-2.csv` and 2 more "
+        "could not be sent because they were links."
+    )
+    assert skipped_entries_notice([("outputs/@everyone`\n.csv", "link")]) == (
+        "`everyone_.csv` could not be sent because they were links."
+    )
 
 
 @pytest.mark.parametrize("text", ["Result", ""], ids=["result", "quiet"])

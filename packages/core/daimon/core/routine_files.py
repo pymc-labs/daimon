@@ -19,6 +19,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
+from daimon.core.media.filenames import sanitize_title
 from daimon.core.output_delivery import (
     MAX_BYTES_CEILING,
     DeliverableFile,
@@ -50,8 +51,20 @@ log = structlog.get_logger(__name__)
 PREFIX = "\x1eroutine-files-v1\n"
 MAX_FILES = 10
 OUTBOX_FILES = "generated_files"
-#: A workflow step's files could not be listed or read: the run's warning.
-STEP_FILES_FAILED = "This step's files could not be read, so it went without them."
+#: A workflow step's files could not be listed: the run's warning.
+STEP_FILES_FAILED = "I couldn't check whether this step made files."
+ROUTINE_FILES_FAILED = "I couldn't check whether this run made files."
+STEP_FILES_UNREADABLE = "This step's files could not be read, so it went without them."
+ROUTINE_FILES_UNREADABLE = "Generated files could not be attached."
+
+
+def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
+    """Name up to three workspace entries that could not be sent."""
+    names = [sanitize_title(path.rsplit("/", 1)[-1]) for path, _ in entries[:3]]
+    shown = ", ".join(f"`{name}`" for name in names)
+    extra = f" and {len(entries) - 3} more" if len(entries) > 3 else ""
+    reason = "links" if all(kind == "link" for _, kind in entries) else "not plain files"
+    return f"{shown}{extra} could not be sent because they were {reason}."
 
 
 def too_large_to_keep(filename: str, size_bytes: int) -> str:
@@ -117,12 +130,7 @@ async def collect_routine_files(
             session_id=session_id,
             causes=backend_refusal_causes(error),
         )
-        return (
-            plain_payload(
-                "\n\n".join(filter(None, [text, "Generated files could not be attached."]))
-            )
-            or ""
-        )
+        return plain_payload("\n\n".join(filter(None, [text, ROUTINE_FILES_FAILED]))) or ""
     files: list[RoutineFile] = []
     notices: list[str] = []
     for meta in listed.values():
@@ -201,12 +209,15 @@ async def stage_files(
     """
     files: list[RoutineFile] = []
     notices: list[str] = []
-    failed = STEP_FILES_FAILED if step else "Generated files could not be attached."
+    failed = STEP_FILES_FAILED if step else ROUTINE_FILES_FAILED
     more = 0
     if outputs is None:
         return files, notices
     try:
         listed = [m for m in await outputs.list_outputs() if file_key(m.id) not in earlier]
+        skipped = getattr(outputs, "skipped_output_entries", ())
+        if skipped:
+            notices.append(skipped_entries_notice(skipped))
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send
         return files, notices
     except MuxError as error:
@@ -270,7 +281,7 @@ async def stage_files(
             session_id=outputs.session_id,
             causes=backend_refusal_causes(error),
         )
-        notices.append(failed)
+        notices.append(STEP_FILES_UNREADABLE if step else ROUTINE_FILES_UNREADABLE)
     if more:
         notices.append(files_cut_note(len(files) + more, len(files)))
     return files, notices

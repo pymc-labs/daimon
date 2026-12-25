@@ -168,6 +168,22 @@ async def _gemini() -> tuple[OutputRuntime, FakeTransport]:
     return ArtifactOutputRuntime(ma.artifacts, session.ref, scope=SCOPE), transport
 
 
+async def test_gemini_runtime_keeps_plain_output_and_reports_skipped_link() -> None:
+    runtime, transport = await _gemini()
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as archive:
+        link = tarfile.TarInfo("outputs/linked.csv")
+        link.type, link.linkname = tarfile.SYMTYPE, "../../outside"
+        archive.addfile(link)
+        plain = tarfile.TarInfo("outputs/report.csv")
+        plain.size = 4
+        archive.addfile(plain, io.BytesIO(b"data"))
+    transport.snapshots["e1"] = out.getvalue()
+    assert [item.filename for item in await runtime.list_outputs()] == ["outputs/report.csv"]
+    assert isinstance(runtime, ArtifactOutputRuntime)
+    assert runtime.skipped_output_entries == (("outputs/linked.csv", "link"),)
+
+
 class _Record:
     """An agent or environment port that only answers `retrieve`."""
 

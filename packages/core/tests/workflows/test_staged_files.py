@@ -40,6 +40,23 @@ class _Outputs:
         pass
 
 
+class _SkippedOutputs(_Outputs):
+    skipped_output_entries = (("outputs/linked.csv", "link"),)
+
+
+async def test_staging_keeps_plain_file_and_names_skipped_link(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    files, notes = await stage_files(
+        world.sm,
+        _SkippedOutputs(),
+        tenant_id=world.tenant_id,  # type: ignore[arg-type]
+    )
+    assert [file.filename for file in files] == ["report.csv"]
+    assert notes == ["`linked.csv` could not be sent because they were links."]
+
+
 async def test_staged_files_when_posted_twice_then_stay_until_their_run_is_deleted(
     db_session: AsyncSession,
 ) -> None:

@@ -111,14 +111,22 @@ class ArtifactOutputRuntime:
         self._scope = scope
         self._refs: dict[str, ResourceRef] = {}
         self.session_id = session.id
+        self.skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> tuple[SessionOutput, ...]:
         found: list[SessionOutput] = []
+        self.skipped_output_entries = ()
         cursor: str | None = None
         for _ in range(_MAX_PAGES):
             page = await self._artifacts.list(
                 self._scope, self._session, page=PageRequest(cursor=cursor, limit=_PAGE_LIMIT)
             )
+            if page.skipped_entries:
+                self.skipped_output_entries += tuple(
+                    (path, kind)
+                    for path, kind in page.skipped_entries
+                    if path.startswith(("outputs/", "mnt/session/outputs/"))
+                )
             for artifact in page.data:
                 if artifact.size_bytes is None:
                     # Without a size the cap cannot apply and an empty file cannot be told apart.

@@ -1,5 +1,6 @@
 """Inline host catalogues and binary workspace snapshots; no fictional native resources."""
 
+import asyncio
 import gzip
 import hashlib
 import io
@@ -45,7 +46,9 @@ MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 MAX_SNAPSHOT_MEMBER_BYTES = MAX_SNAPSHOT_BYTES
 
 
-def parse_snapshot(body: bytes) -> dict[str, bytes]:
+def parse_snapshot(
+    body: bytes, *, skipped: list[tuple[str, str]] | None = None
+) -> dict[str, bytes]:
     """Never extract to disk, follow links, or accept incomplete/oversized archives."""
     if len(body) > MAX_SNAPSHOT_BYTES:
         raise ProviderError("upstream", retryable=False, native_code="snapshot_too_large")
@@ -57,10 +60,11 @@ def parse_snapshot(body: bytes) -> dict[str, bytes]:
                 raise ProviderError("upstream", retryable=False, native_code="snapshot_too_large")
         files: dict[str, bytes] = {}
         total, members = 0, 0
+        seen: set[str] = set()
         with tarfile.open(fileobj=io.BytesIO(body), mode="r:") as archive:
             for member in archive:
                 members += 1
-                if members > 2048:
+                if members > 20000:
                     raise ValueError("too many archive members")
                 if member.isdir():
                     if member.size != 0:
@@ -69,14 +73,17 @@ def parse_snapshot(body: bytes) -> dict[str, bytes]:
                         relative_path(member.name)
                     continue
                 path = relative_path(member.name)
+                if path in seen or member.size < 0 or member.size > MAX_SNAPSHOT_MEMBER_BYTES:
+                    raise ValueError("unsafe archive member")
+                seen.add(path)
+                if not member.isfile():
+                    if skipped is not None:
+                        skipped.append(
+                            (path, "link" if member.issym() or member.islnk() else "other")
+                        )
+                    continue
                 total += member.size
-                if (
-                    not member.isfile()
-                    or path in files
-                    or member.size < 0
-                    or member.size > MAX_SNAPSHOT_MEMBER_BYTES
-                    or total > MAX_SNAPSHOT_BYTES
-                ):
+                if total > MAX_SNAPSHOT_BYTES:
                     raise ValueError("unsafe archive member")
                 source = archive.extractfile(member)
                 if source is None:
@@ -325,13 +332,13 @@ class GeminiArtifacts(Base):
 
     async def _snapshot(
         self, scope: Scope, session: ResourceRef
-    ) -> tuple[str | None, str | None, dict[str, bytes]]:
+    ) -> tuple[str | None, str | None, dict[str, bytes], tuple[tuple[str, str], ...]]:
         async with self._storage.read(session_keys(session.id)) as records:
             record = self._record(records, scope, session)
             env, root, binding = record.environment_id, record.root, record.session.binding.id
             if env is None:
                 if record.current is None:
-                    return None, None, {}
+                    return None, None, {}, ()
                 raise ContinuityLost(binding, ("Gemini did not identify the existing workspace.",))
         try:
             data = await self._transport.download_snapshot(env)
@@ -341,7 +348,8 @@ class GeminiArtifacts(Base):
                     binding, ("Gemini workspace snapshot is unavailable.",)
                 ) from None
             raise
-        files = parse_snapshot(data)
+        skipped: list[tuple[str, str]] = []
+        files = await asyncio.to_thread(parse_snapshot, data, skipped=skipped)
         async with self._storage.read(session_keys(session.id)) as records:
             current = self._record(records, scope, session)
             if current.environment_id != env:
@@ -350,14 +358,15 @@ class GeminiArtifacts(Base):
                 raise ProviderError(
                     "conflict", retryable=False, native_code="snapshot_turn_changed"
                 )
-        return env, root, files
+        return env, root, files, tuple(skipped)
 
     async def list(
         self, scope: Scope, session: ResourceRef, *, page: PageRequest, turn_id: str | None = None
     ) -> Page[Artifact]:
         order = page.order or "asc"
+        skipped: tuple[tuple[str, str], ...] = ()
         if page.cursor is None:
-            env, root, files = await self._snapshot(scope, session)
+            env, root, files, skipped = await self._snapshot(scope, session)
             if turn_id is not None and turn_id != root:
                 refuse("historical_workspace_snapshot")
             ids: list[str] = []
@@ -453,6 +462,7 @@ class GeminiArtifacts(Base):
                 data=tuple(records.artifacts[id_].artifact for id_ in ids[start:end]),
                 has_more=end < len(ids),
                 next_cursor=f"{snapshot}:{end}" if end < len(ids) else None,
+                skipped_entries=skipped if start == 0 and page.cursor is None else (),
             )
 
     async def download(self, scope: Scope, ref: ResourceRef) -> AsyncIterator[bytes]:
@@ -468,7 +478,7 @@ class GeminiArtifacts(Base):
                 raise ProviderError(
                     "upstream", retryable=False, native_code="missing_artifact_session"
                 )
-            env, _, files = await self._snapshot(scope, artifact.session)
+            env, _, files, _ = await self._snapshot(scope, artifact.session)
             if artifact.native is None or not isinstance(artifact.native, dict):
                 raise ProviderError(
                     "upstream", retryable=False, native_code="invalid_artifact_metadata"

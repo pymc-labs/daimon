@@ -170,7 +170,7 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
         await poll_deliveries_once(
             db_session_factory, platform="discord", post=post, now=datetime.now(UTC)
         )
-        assert posted == ["Finished reply\n\nGenerated files could not be attached."]
+        assert posted == ["Finished reply\n\nI couldn't check whether this run made files."]
     elif case == "heal_refused":
         assert saved.agent_id == "old_agent"
         assert saved.last_error == "routine_changed"
