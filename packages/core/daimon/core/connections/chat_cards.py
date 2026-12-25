@@ -140,16 +140,18 @@ def request_card(
     review Daimon raised, `who` names the person a share is for, `owner` is whose key a `key`
     connection holds. A first share offers both approvals; they differ in what skills do.
     `used_by` are the agents that used a server nobody can say who could use
-    (`connections.move`): the admin lets everyone here use it, or picks people in the web app."""
+    (`connections.move`): the admin lets everyone here use it, picks people in the web app,
+    or leaves it with nobody for now."""
     rid = entry.request.id
     if used_by:
         url = None if web is None else web.connections()
         choose = () if url is None else (CardButton(label="Choose", style="link", url=url),)
+        later = CardButton(label="Not now", style="secondary", custom_id=_id(rid, "decline"))
         everyone = CardButton(label="Everyone here", style="primary", custom_id=_id(rid, "approve"))
         return _card(
             f"{' and '.join(used_by)} used {entry.name}. Who may use it?",
             tuple(map(_fit, inbox.tool_lines(inbox.TOOLS_IT_APPROVES, entry.tools))),
-            (*choose, everyone),
+            (*choose, later, everyone),
         )
     approve = (
         tuple(
@@ -186,6 +188,8 @@ def outcome_card(
     """What the pressed card shows once decided: who decided, and what."""
     facts = _facts(entry, asker=None, who=who, owner=None)
     facts.append(f"{'Approved' if approved else 'Declined'} by {decider}.")
+    if not approved and entry.request.payload.get("moved"):
+        facts.append("Nobody can use it until an admin shares it.")
     if approved and skills is not None:
         facts.append(f"Skills: {words.SKILLS[skills].lower()}")
     return _card(f"{'✅' if approved else '🚫'} {_ask(entry)}", tuple(facts))
@@ -298,7 +302,9 @@ async def follow_connection_requests(
             partial(store.unclaim_share, share_id=share.id),
             now,
         )
-    return moved + await tell_admins(sm, settings, platform=platform, send=send, now=now)
+    return moved + await tell_admins(
+        sm, settings, platform=platform, send=send, links=links, now=now
+    )
 
 
 async def _tell_run(

@@ -144,6 +144,12 @@ async def test_a_server_nobody_can_decide_about_asks_who_may_use_it(world: World
     assert card.buttons[-1].label == "Everyone here"
     assert chat_cards.parse_custom_id(card.buttons[-1].custom_id or "") == (request_id, "approve")
 
+    said = await chat_cards.press(
+        world.deps, make_settings(), world.admin, card.buttons[-2].custom_id or ""
+    )
+    assert card.buttons[-2].label == "Not now" and isinstance(said, PostedCard)
+    assert said.facts[-1] == "Nobody can use it until an admin shares it."
+
 
 async def test_a_failed_round_is_tried_again(world: World) -> None:
     chat = await _chat(world)

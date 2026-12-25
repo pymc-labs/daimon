@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from daimon.core._models import PlatformPrincipal, Tenant
-from daimon.core.connections.move_notices import tell_admins
+from daimon.core.connections.move_notices import card, tell_admins
 from daimon.core.posted_controls import PostedCard, card_text
 from daimon.core.stores import connection_moves, connections
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.connections import ShareState
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import Role
+from daimon.core.web_links import TenantLinks
 from daimon.testing.shared_connections import moved_row
 from daimon.testing.workflows import make_settings
 from sqlalchemy import update
@@ -83,31 +84,74 @@ async def test_each_admin_hears_once_what_went_where(world: World) -> None:
     async with world.deps.sessions.begin() as session:
         await session.execute(update(Tenant).values(servers_open_until=NOW + timedelta(days=1)))
     sent: list[tuple[str, str]] = []
-    down = True
+    failed: list[str] = []
+    down = False
 
     async def send(_: uuid.UUID, user: str, card: PostedCard) -> object | None:
         if down:
+            failed.append(user)
             raise RuntimeError("the chat is down")
         sent.append((user, card_text(card)))
         return object()
 
-    async def round_() -> int:
+    async def links(*_: object) -> TenantLinks | None:
+        return None
+
+    async def round_(now: datetime = NOW) -> int:
         return await tell_admins(
-            world.deps.sessions, make_settings(), platform="discord", send=send, now=NOW
+            world.deps.sessions,
+            make_settings(),
+            platform="discord",
+            send=send,
+            links=links,
+            now=now,
         )
 
-    down = False
     assert await round_() == 0, "the first sweep is not over: one message, not one per agent"
+    down = True
+    assert await round_(NOW + timedelta(hours=1)) == 0
+    assert failed == ["u0", "u1"], "an agent that waits for days does not hold it back"
     async with world.deps.sessions.begin() as session:
         await connection_moves.set_open_until(session, None)
-    down = True
-    assert await round_() == 0
     down = False
     assert (await round_(), await round_()) == (2, 0), "again after a failure, then never"
     assert sorted(user for user, _ in sent) == ["u0", "u1"], "the admins only"
-    text = sent[0][1]
-    assert "Docs, used by helper, reader. Who may use it: everyone here." in text
-    assert "Docs: It has no https address." in text
-    assert "Tickets: Enter its key again" in text
-    assert "Wiki, used by helper. Who may use it: nobody until an admin picks who." in text
-    assert "the person they run for may not use it: Weekly notes." in text
+    lines = sent[0][1].splitlines()[1:]
+    may = "Who may use it:"
+    assert lines == [
+        "People who may use one can use it from any agent here, and from their own coding tools.",
+        f"Docs, used by helper, reader. {may} everyone here.",
+        "Docs: It has no https address, so nobody can use it yet. "
+        'Once it has one, tell Daimon "add a connection" and the address.',
+        f"Tickets, used by helper. {may} everyone here.",
+        "Tickets: It needs its key again, so nobody can use it yet. "
+        'Tell Daimon "enter the key for Tickets".',
+        f"Wiki, used by helper. {may} nobody until an admin picks who. "
+        'Tell Daimon "share Wiki with" and who.',
+        "These stop using Wiki, as the person they run for may not use it: Weekly notes. "
+        'Tell Daimon "share Wiki with" and who.',
+    ]
+
+
+async def test_the_next_step_is_in_the_web_app_where_there_is_one(world: World) -> None:
+    await _moved(world, "tickets", ("helper",), "key", share="pending")
+    async with world.deps.sessions() as session:
+        [conn] = await connections.list_connections(session, tenant_id=world.tenant_id)
+        rows = await connection_moves.list_moves(
+            session, tenant_id=world.tenant_id, connection_id=conn.id
+        )
+    url = "https://daimon.example.com/connections"
+
+    told = card(rows, {conn.id: conn.name}, [], platform="teams", url=url)
+
+    assert [button.url for button in told.buttons] == [url]
+    assert (
+        told.facts
+        == (
+            "People who may use one can use it from any agent here.",  # no sign-in for coding tools there
+            "Tickets, used by helper. Who may use it: nobody until an admin picks who. "
+            "Share it under Connections.",
+            "Tickets: It needs its key again, so nobody can use it yet. "
+            "Enter its key again under Connections.",
+        )
+    )
