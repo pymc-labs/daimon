@@ -798,10 +798,13 @@ async def test_an_estimate_is_replaced_by_the_record_that_appears_later(
         events.append(data)
 
     gateway = replace(provider("chat_completions"), usage_lookup="generation")
-    relay_module.keep_looking(provider("chat_completions"), {}, emit, "r1", "m", "gen-1")
+    estimate = relay_module.usage_record(
+        "r1", "m", Usage(50, 0, 9, 0, generation_id="gen-1", estimated=True)
+    )
+    relay_module.keep_looking(provider("chat_completions"), {}, emit, estimate)
     assert "r1" not in relay_module.settling, "a provider without a lookup is never asked"
-    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1", age=0.0015)  # a start
-    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1")  # once per request
+    relay_module.keep_looking(gateway, {}, emit, estimate, age=0.0015)  # a start
+    relay_module.keep_looking(gateway, {}, emit, estimate)  # once per request
     await relay_module.settling["r1"]
     assert "r1" not in relay_module.settling
     if recorded:
@@ -817,16 +820,17 @@ async def test_an_estimate_is_replaced_by_the_record_that_appears_later(
         assert (len(asks), events) == (3, []), "at once, then at the marks past its age"
 
 
+@pytest.mark.parametrize("bad", [{"native_tokens_reasoning": -1}, {"native_tokens_cached": 41}])
 async def test_an_unusable_record_ends_the_asking_with_one_line(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad: dict[str, JsonValue]
 ) -> None:
-    """A record that is whole but whose count is none is not asked for again: not by the quick
+    """A record that is whole but whose counts can't bill is not asked for again: not by the quick
     lookups, not at a settle mark, and its estimate names no generation to wait for."""
     asks: list[httpx.Request] = []
 
     def upstream(request: httpx.Request) -> httpx.Response:
         asks.append(request)
-        return httpx.Response(200, json={"data": {**RECORD, "native_tokens_reasoning": -1}})
+        return httpx.Response(200, json={"data": {**RECORD, **bad}})
 
     monkeypatch.setattr(relay_module, "upstream_transport", lambda: httpx.MockTransport(upstream))
     monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0, 0, 0))
@@ -836,14 +840,16 @@ async def test_an_unusable_record_ends_the_asking_with_one_line(
     async def emit(kind: str, data: dict[str, JsonValue]) -> None:
         events.append(data)
 
-    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    gateway = replace(provider("chat_completions", "table"), usage_lookup="generation")
     estimate = Usage(50, 0, 9, 0, generation_id="gen-1", estimated=True)
     await relay_module.report(gateway, {}, emit, "r1", "m", estimate)
     assert events == [relay_module.usage_record("r1", "m", replace(estimate, generation_id=None))]
     assert (len(asks), len(caplog.records)) == (1, 1)
-    relay_module.keep_looking(gateway, {}, emit, "r2", "m", "gen-2")
+    waiting = relay_module.usage_record("r2", "m", replace(estimate, generation_id="gen-2"))
+    relay_module.keep_looking(gateway, {}, emit, waiting)
     await relay_module.settling["r2"]
-    assert (len(asks), len(caplog.records), len(events)) == (2, 2, 1)
+    assert (len(asks), len(caplog.records)) == (2, 2)
+    assert events[1:] == [{**waiting, "generation_id": None}], "so no later start asks again"
 
 
 async def test_a_failed_lookup_still_reports_the_estimate(monkeypatch: pytest.MonkeyPatch) -> None:

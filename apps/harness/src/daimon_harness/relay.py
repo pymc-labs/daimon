@@ -880,16 +880,17 @@ def keep_looking(
     provider: Provider,
     auth: Mapping[str, str],
     emit: Emit,
-    request_id: str,
-    model: str,
-    generation_id: str,
+    estimate: Mapping[str, JsonValue],
     age: float | None = None,
 ) -> None:
-    """Ask again, at each `SETTLE_AT_S` mark since a request was billed by its estimate, for the
-    provider's record of it, and emit it as the request's usage when found. A harness that
+    """Ask again, at each `SETTLE_AT_S` mark since a request was billed by its `estimate` (that
+    `usage` event's data), for the provider's record of the generation it names, and emit it as
+    the request's usage when found. For an unusable record it emits the estimate naming no
+    generation, so no later start asks for it either. A harness that
     starts gives the estimate's `age` in seconds: it asks at once, as it may stop before the
     next mark, then at the marks left. Once per request, in its own task; a provider with no
     lookup is never asked."""
+    request_id, model = str(estimate["request_id"]), str(estimate["model"])
     if provider.usage_lookup is None or request_id in settling:
         return
     since = age or 0.0
@@ -900,7 +901,12 @@ def keep_looking(
 
     async def ask() -> None:
         try:
-            if (found := await look_up(provider, auth, generation_id, delays)) is not None:
+            try:
+                found = await look_up(provider, auth, str(estimate["generation_id"]), delays)
+            except UnusableRecord:
+                await emit("usage", {**estimate, "generation_id": None})
+                raise
+            if found is not None:
                 await emit("usage", usage_event(provider, request_id, model, found))
         except Exception as exc:
             logger.warning(

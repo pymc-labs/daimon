@@ -588,11 +588,10 @@ class Supervisor:
     ) -> None:
         """Ask on, for about a day, for the provider's record of a request billed by an
         estimate that names its generation (`relay.keep_looking`)."""
-        generation, model = usage.get("generation_id"), str(usage.get("model"))
-        if usage.get("estimated") is not True or not isinstance(generation, str):
+        if usage.get("estimated") is not True or not isinstance(usage.get("generation_id"), str):
             return
         try:
-            provider = self.registry.resolve(model).provider
+            provider = self.registry.resolve(str(usage.get("model"))).provider
         except UnknownModelError:
             return
 
@@ -600,9 +599,7 @@ class Supervisor:
             await self.io(self.durable_append, request, kind, data, thread_id)
             self.changed.set()
 
-        keys = self.provider_keys.get(provider.id, {})
-        request_id = str(usage.get("request_id"))
-        keep_looking(provider, keys, emit, request_id, model, generation, age)
+        keep_looking(provider, self.provider_keys.get(provider.id, {}), emit, usage, age)
 
     def refresh_unhealthy(self) -> None:
         self.unhealthy = any(
