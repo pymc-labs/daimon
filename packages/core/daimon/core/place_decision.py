@@ -64,7 +64,7 @@ from daimon.core.stores.access_policy import (
 from daimon.core.stores.audience_facts import StoredChannelFact, list_channel_facts, read_status
 from daimon.core.stores.discord_raw_facts import StoredRawFacts, raw_facts_in
 from daimon.core.stores.identity import list_platform_principals_for_account
-from daimon.core.stores.spaces import RuleScope, RuleValue, rule_rows, space_ids
+from daimon.core.stores.spaces import RuleScope, RuleValue, SpaceIds, rule_rows, space_ids
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -331,6 +331,40 @@ async def decide_operation(
         return Unreadable(caller, operation, "snapshot", retryable=True)
 
 
+async def room_space_binding(
+    sessions: async_sessionmaker[AsyncSession],
+    caller: CallPlace,
+    *,
+    clock: Callable[[], datetime],
+) -> str | None:
+    """The Space of the caller's room (`spaces.room_space_name`), whoever asks: `""` when it
+    fits none, None when its facts are unknown or unreadable or Spaces is not On.
+
+    It runs before each post and edit, so it is not a whole place decision: it reads the
+    switch, the server's facts, the policy and the pins, on connections of its own as
+    `decide_operation` does. The hold mode narrows what is read in a room, never its Space."""
+    if not caller.known:
+        return None
+    own = _own_factory(sessions)
+    try:
+        if not await _switch_on(own, caller.tenant_id):
+            return None
+        async with read_only_snapshot(own) as session:
+            if not await spaces_on(session, caller.tenant_id):
+                return None
+            now = clock()
+            raw = await raw_facts_in(session, caller.tenant_id)
+            policy, _ = await load_access_policy_and_revision(session, tenant_id=caller.tenant_id)
+            ids = await space_ids(session, tenant_id=caller.tenant_id)
+        facts = {**_server_facts(raw, policy, now), "audience_hold": "off"}
+        return spaces.room_space_name(
+            facts, caller.spaces_call(None), stored_named_pins=_named_pins(ids)
+        )
+    except Exception as err:  # boundary: any failure leaves the Space unknown, never ""
+        log.warning("place_decision.room_space_unreadable", error_type=type(err).__name__)
+        return None
+
+
 def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmaker[AsyncSession]:
     """`sessions`, or for a factory bound to one connection (a caller's, as tests bind
     theirs) the same factory on that connection's engine: a decision reads on connections of
@@ -443,13 +477,7 @@ async def calculate_place_in(
     tenant_id = caller.tenant_id
     discord = await _asker_discord(session, caller)
     facts: dict[str, Any] = {
-        "now": now.isoformat(),
-        "state": {"complete": False, "fresh_until": None},
-        "rooms": [],
-        "members": [],
-        "roles": {},
-        **(raw.snapshot(now) if raw is not None else {}),
-        "policy": policy.model_dump(mode="json"),
+        **_server_facts(raw, policy, now),
         "audience_hold": mode,
         "room_facts": room_facts,
         "public_threads": public_threads,
@@ -460,11 +488,7 @@ async def calculate_place_in(
     }
     call = caller.spaces_call(discord)
     ids = await space_ids(session, tenant_id=tenant_id)
-    names = {space_id: name for name, space_id in ids.named.items()}
-    stored_named_pins = {
-        room: names[space_id] for room, space_id in ids.pinned.items() if space_id in names
-    }
-    found, rules = spaces.decide_with_rules(facts, call, stored_named_pins=stored_named_pins)
+    found, rules = spaces.decide_with_rules(facts, call, stored_named_pins=_named_pins(ids))
     if rules is None or found.reason == spaces.UNREADABLE:
         raise AccessPolicyUnreadable(tenant_id=tenant_id)
     workspace = spaces_from(ids, policy, on=True)
@@ -481,6 +505,26 @@ async def calculate_place_in(
     else:
         place = place.decided(found)
     return PlaceCalculation(facts, found, rules, workspace, place, room, discord)
+
+
+def _server_facts(
+    raw: StoredRawFacts | None, policy: TenantAccessPolicy, now: datetime
+) -> dict[str, Any]:
+    return {
+        "now": now.isoformat(),
+        "state": {"complete": False, "fresh_until": None},
+        "rooms": [],
+        "members": [],
+        "roles": {},
+        **(raw.snapshot(now) if raw is not None else {}),
+        "policy": policy.model_dump(mode="json"),
+    }
+
+
+def _named_pins(ids: SpaceIds) -> dict[str, str]:
+    """Each pinned room's Space, by the name its row holds."""
+    names = {space_id: name for name, space_id in ids.named.items()}
+    return {room: names[space_id] for room, space_id in ids.pinned.items() if space_id in names}
 
 
 def _effective_room(caller: CallPlace) -> str | None:
@@ -618,5 +662,6 @@ __all__ = [
     "Unreadable",
     "decide_operation",
     "room_facts_for",
+    "room_space_binding",
     "rule_for",
 ]

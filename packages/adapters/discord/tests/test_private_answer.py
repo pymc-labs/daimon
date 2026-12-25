@@ -9,6 +9,7 @@ registry has no `on` value yet.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,7 @@ from daimon.adapters.discord import private_answer
 from daimon.adapters.discord.bot import (
     _private_offer_for,  # pyright: ignore[reportPrivateUsage]
     _TurnFailureSurface,  # pyright: ignore[reportPrivateUsage]
+    stopped_for_outsiders,
 )
 from daimon.adapters.discord.commands import direct_messages
 from daimon.adapters.discord.commands.direct_messages import (
@@ -46,7 +48,11 @@ from daimon.adapters.discord.thread_handoff import HandOverButton
 from daimon.adapters.discord.thread_handoff import build_custom_id as handover_id
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
+from daimon.core.audience_refusal import (
+    AUDIENCE_CONTAINED,
+    AUDIENCE_UNCONFIRMED,
+    ROOM_ACCESS_CHANGED,
+)
 from daimon.core.authz import AgentRef, Subject
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.discord_card import component_text
@@ -54,6 +60,7 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -61,6 +68,7 @@ from structlog.testing import capture_logs
 
 from .harness import make_bot
 from .test_continuation_dispatch_entry import _make_runtime  # pyright: ignore[reportPrivateUsage]
+from .test_lifecycle import _make_lifecycle  # pyright: ignore[reportPrivateUsage]
 
 INTERNAL = "9001"
 OTHER_ROLE = "9002"
@@ -554,6 +562,48 @@ async def test_an_answer_gets_the_offer_through_the_turns_sender(
     card = discord.ui.LayoutView()
     await shown.await_args.kwargs["send"](card)
     assert turn_send.await_args.kwargs["view"] is card
+
+
+@pytest.mark.parametrize(
+    ("stop", "offered"),
+    [
+        (AUDIENCE_CONTAINED, True),
+        (ROOM_ACCESS_CHANGED, False),
+        (AUDIENCE_UNCONFIRMED, False),
+        ("closed", False),
+        (None, False),
+    ],
+)
+async def test_only_the_outsider_stop_offers_a_private_answer(
+    db_session_factory: async_sessionmaker[AsyncSession], stop: str | None, offered: bool
+) -> None:
+    """The room's facts say that outsiders read it, and the asker is on the team, so nothing
+    but the reason of the stop decides."""
+    tenant_id = await _tenant(db_session_factory, "720000977")
+    bot, _cog = _world(db_session_factory)
+    lifecycle, _sends, _edits = _make_lifecycle()
+
+    async def authorize() -> None:
+        if stop is not None:
+            raise AdmissionDenied(reason="invoker_not_allowed", detail=stop)
+
+    latch = OutputAuthorization(authorize)
+    lifecycle.set_audience_latch(latch)
+    if stop == "closed":
+        latch.close()
+    else:
+        with contextlib.suppress(AdmissionDenied):
+            await latch.check()
+    thread = MagicMock(spec=discord.Thread)
+    thread.id = int(THREAD)
+    surface = _TurnFailureSurface(
+        private_offer=_offer(tenant_id), audience_refused=lambda: stopped_for_outsiders(lifecycle)
+    )
+    await bot._offer_after_answer(  # pyright: ignore[reportPrivateUsage]
+        surface, thread=thread, answered=False, send=AsyncMock()
+    )
+    posted = [_text(call.kwargs["view"]) for call in thread.send.await_args_list]
+    assert posted == ([OFFER_AFTER_REFUSAL] if offered else [])
 
 
 def test_the_button_template_overlaps_no_other_button() -> None:

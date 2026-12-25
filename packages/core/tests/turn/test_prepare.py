@@ -563,6 +563,7 @@ def test_prepared_turn_public_fields_exclude_recorder() -> None:
         "snapshot",
         "env_sha256",
         "model_input",
+        "space_binding",
         "observe_unbilled",
     }, "PreparedTurn must expose exactly the documented public fields"
     assert next(f for f in dataclasses.fields(PreparedTurn) if f.name == "runtime").default is None

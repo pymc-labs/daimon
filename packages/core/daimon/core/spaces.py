@@ -1085,6 +1085,60 @@ def space_fits(
     )
 
 
+def room_space_name(
+    facts: Mapping[str, Any],
+    call: Call,
+    *,
+    stored_named_pins: Mapping[str, str] | None = None,
+) -> str | None:
+    """The room's named Space, independent of the person who asked.
+
+    None means the room facts or policy are not usable yet. An empty name means the
+    known room fits no single named Space.
+    """
+    pol = _policy(facts)
+    f = SpacesSnapshot(facts).parsed
+    if pol is None or f is None:
+        return None
+    channel = call.channel
+    if channel not in f.rooms and call.public_thread and call.parent in f.rooms:
+        channel = call.parent
+    if channel is None or channel not in f.rooms:
+        return None
+    here = f.here(channel)
+    viewer_roles = f.audience(here).roles
+    internal_roles = frozenset(pol.rules.internal_role_ids)
+    pinned = pol.pinned_rooms
+    sp = pol.pinned_at(here)
+    if sp is not None:
+        return (
+            sp.name
+            if space_fits(
+                sp,
+                here,
+                viewer_roles,
+                internal_roles,
+                pinned,
+                stored_named_pins=stored_named_pins,
+            )
+            else ""
+        )
+    if home_of(pol.rules, channel, here if here != channel else None) is not None:
+        return ""
+    matched = _matched_unpinned(pol, viewer_roles)
+    if len(matched) != 1:  # as `decide`: a second Space whose guests fit is ambiguous too
+        return ""
+    fits = space_fits(
+        matched[0],
+        here,
+        viewer_roles,
+        internal_roles,
+        pinned,
+        stored_named_pins=stored_named_pins,
+    )
+    return matched[0].name if fits else ""
+
+
 def _may_use(pol: _Policy, f: _Facts, asker: str | None, sp: SpaceSpec) -> bool:
     """Whether the person asking may use the Space in its room: a member, or a guest whose
     guest role is some Space's member role."""

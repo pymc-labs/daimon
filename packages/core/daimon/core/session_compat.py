@@ -56,6 +56,7 @@ type ChangeReason = Literal[
     "vault",
     "credential_hold",
     "memory_scope",
+    "space_binding",
     "tools",
     "mcp_servers",
     "env_file",
@@ -239,8 +240,40 @@ def identity_change_reasons(
         # Independent of the store ids: a held place whose store failed to
         # provision mounts nothing, yet the session is still that place's.
         (recorded.memory_scope != desired.memory_scope, "memory_scope"),
+        (space_binding_changed(recorded.space_binding, desired.space_binding), "space_binding"),
     )
     return tuple(reason for differs, reason in checks if differs)
+
+
+def space_binding_changed(recorded: str | None, desired: str | None) -> bool:
+    """Only two known room states can prove a Space boundary was crossed."""
+    return recorded is not None and desired is not None and recorded != desired
+
+
+def work_may_enter(recorded: str | None, room: str | None) -> bool:
+    """Whether finished or queued work may enter a room, by the Space it was made in.
+
+    Work with no recorded Space enters only a room whose own Space is unknown too: nothing
+    shows that it belongs to the one the room has.
+    """
+    return room is None or recorded == room
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceLabel:
+    value: str | None
+    changed: bool
+
+
+def resolve_space_label(recorded: str | None, observed: str | None) -> SpaceLabel:
+    """Use a known room label, retain one when facts are unknown, and detect a crossing.
+
+    A legacy session has no recorded label and adopts a known room label in place.
+    """
+    return SpaceLabel(
+        value=recorded if observed is None else observed,
+        changed=space_binding_changed(recorded, observed),
+    )
 
 
 def _token_scopes_changed(

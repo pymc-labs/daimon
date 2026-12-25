@@ -64,6 +64,7 @@ from daimon.core.mcp_auth import (
 from daimon.core.mcp_identity import IdentitySigner
 from daimon.core.mcp_rpc import PROTOCOL_VERSION
 from daimon.core.stores import door_offers
+from daimon.core.stores.audience_facts import FACTS_WAIT_S
 from daimon.core.stores.file_grants import Conversation, forget_offer, save_offer, settle
 from daimon.core.stores.thread_sessions import thread_id_for_chat_grant
 from daimon.core.workflows.runs import fail_change, send_change
@@ -723,20 +724,22 @@ def build_door_handler(
 
                 if expiry := _expiry_reason(monotonic(), request_deadline):
                     return refuse(503, expiry)
-                if (
-                    isinstance(dispatch, PrivateReadDecision)
-                    and dispatch.confirm_release is not None
-                ):
+                if dispatch.confirm_release is not None:
                     try:
                         authority_deadline = await confirm_private_read_release(
-                            dispatch.confirm_release, ready_by=sign_by
+                            dispatch.confirm_release,
+                            # The reply may take longer than the signing window. A room read
+                            # checks its access anew from here; a private one keeps its window.
+                            ready_by=min(request_deadline, monotonic() + FACTS_WAIT_S),
                         )
                     except ReadRefused as refusal:
                         return refuse_read(
                             refusal.reason,
                             admitted,
                             detail=(
-                                "This run was stopped before I could return the answer."
+                                _WRITE_UNCERTAIN
+                                if change is not None
+                                else "This run was stopped before I could return the answer."
                                 if refusal.reason == "cancelled"
                                 else refusal.message
                             ),

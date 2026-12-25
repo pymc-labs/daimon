@@ -47,6 +47,7 @@ from daimon.core.door_comparison import (
 )
 from daimon.core.door_execution import (
     ExecutionFacts,
+    ExecutionPin,
     ExecutionRefused,
     Phase,
     ReadPin,
@@ -135,6 +136,7 @@ class _Decision:
     lease: Lease
     checked_at: datetime
     sampled_at: float
+    confirm_release: Callable[[float], Awaitable[float]] | None = None
 
     def execution(self) -> ExecutionFacts:
         return ExecutionFacts(
@@ -206,6 +208,10 @@ class ReadDecision:
     @property
     def deadline(self) -> float:
         return _issued[self].deadline
+
+    @property
+    def confirm_release(self) -> Callable[[float], Awaitable[float]] | None:
+        return _issued[self].confirm_release
 
 
 _issued: WeakKeyDictionary[ReadDecision, _Decision] = WeakKeyDictionary()
@@ -632,8 +638,70 @@ async def decide_read(
 
             if decision is not None:
                 _check_deadline(loop.time(), ready_by, decision.deadline)
+
+                async def confirm_release(
+                    by: float,
+                    *,
+                    decision: _Decision = decision,
+                    execution: ExecutionPin = execution,
+                    guild_id: str = guild_id,
+                    pin: ReadPin = pin,
+                    original_facts: DoorTokenFacts = original_facts,
+                    original: ExecutionFacts = original,
+                    operation: Operation = operation,
+                    saved: BetaManagedAgentsAgent = saved,
+                ) -> float:
+                    # Nothing from the dispatch is trusted here: the turn, its credential and the
+                    # room's readers are all read again under the lock, so its deadline is over.
+                    deadline = by
+                    fresh_live = await discord.read_for_room(
+                        tenant_id=execution.tenant_id,
+                        guild_id=guild_id,
+                        parent_id=execution.parent_id,
+                        thread_id=execution.thread_id,
+                        ready_by=deadline,
+                    )
+                    if isinstance(fresh_live, str):
+                        raise ReadRefused(
+                            "unavailable" if fresh_live == "unavailable" else "access"
+                        )
+                    async with locked_read(
+                        sessions,
+                        pin=pin,
+                        phase="release",
+                        deadline=deadline,
+                        verified_hold=original_facts.authority.hold,
+                        read_snapshot=partial(
+                            _read_snapshot,
+                            pin=pin,
+                            original=original,
+                            operation=operation,
+                            live=fresh_live,
+                        ),
+                    ) as (locked, (candidate, _connections)):
+                        token_deadline = await confirm_door_token_in(
+                            locked.outer, settings=settings, facts=original_facts
+                        )
+                        if token_deadline is None:
+                            raise ReadRefused("access")
+                        evidence = (
+                            candidate
+                            if isinstance(candidate, EvidenceRefused)
+                            else await confirm_signed_evidence(locked.outer, candidate=candidate)
+                        )
+                        if isinstance(evidence, EvidenceRefused):
+                            raise ReadRefused(
+                                "unavailable" if evidence.reason == "unavailable" else "access"
+                            )
+                        if _document_bytes(evidence) != decision.document_bytes:
+                            raise ReadRefused("changed")
+                        require_current_permission(locked.facts.origin, evidence, saved)
+                        deadline = min(deadline, token_deadline, evidence.deadline)
+                        _check_deadline(loop.time(), by, deadline)
+                        return deadline
+
                 issued = object.__new__(ReadDecision)
-                _issued[issued] = decision
+                _issued[issued] = replace(decision, confirm_release=confirm_release)
                 return issued
 
             if loop.time() + FACTS_WAIT_POLL_S >= ready_by:

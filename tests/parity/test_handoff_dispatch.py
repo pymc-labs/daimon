@@ -29,11 +29,12 @@ Teams runs the Discord half with its own stub (`unsuperseded_continuations`).
 
 from __future__ import annotations
 
+import json
 import uuid
 from contextlib import AbstractContextManager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -42,6 +43,7 @@ from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.task_continuations import get_continuation, record_continuation
 from daimon.core.stores.thread_agent_bindings import upsert_responder_binding
 from daimon.testing.factories import make_tenant
+from daimon.testing.room_spaces import put_room_in_space
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import AGENT_ID, AGENT_TEXT, build_turn_router
@@ -172,6 +174,110 @@ async def test_handoff_continuation_dispatches_exactly_one_follow_up_turn(
     # Turn 1 + turn 2 + the dispatched continuation's own turn -- three billed
     # turns, never a fourth (a double-dispatch would bill a fourth here).
     assert len(events) == 3, f"expected exactly 3 billed turns, got {len(events)}"
+
+
+@pytest.mark.parametrize(
+    ("source", "room_space", "crosses"),
+    [
+        (None, "south", False),
+        (None, None, False),
+        (None, "facts unknown", True),
+        ("north", "south", False),
+        ("north", None, False),
+        ("south", "south", True),
+    ],
+    ids=[
+        "unlabelled",
+        "unlabelled-no-space",
+        "unlabelled-unknown",
+        "other-space",
+        "room-lost-its-space",
+        "same-space",
+    ],
+)
+async def test_queued_handoff_words_stay_out_of_a_room_of_another_space(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    source: str | None,
+    room_space: str | None,
+    crosses: bool,
+) -> None:
+    """The room's facts are real rows, and the turn binds and sends for real. Work queued
+    with no recorded Space may come from any, so a room with known facts never gets it."""
+    workspace_id, user_id, parent_channel_id, thread_id = thread_ids(
+        "discord", workspace=900003011, user=555000343, thread=300010
+    )
+    tenant = await make_tenant(db_session, platform="discord", workspace_id=workspace_id)
+    await tenant_ledger.insert_entry(
+        db_session,
+        tenant_id=tenant.id,
+        delta_usd=Decimal("100.00"),
+        reason="trial",
+        idempotency_key=f"trial:{tenant.id}",
+    )
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="discord", external_id=user_id
+    )
+    now = datetime.now(UTC)
+    unknown = room_space == "facts unknown"
+    await put_room_in_space(
+        db_session,
+        tenant_id=tenant.id,
+        guild_id=workspace_id,
+        room=parent_channel_id,
+        space="south" if unknown else room_space,
+        people=[user_id],
+        threads=[thread_id],
+        now=now - timedelta(hours=1) if unknown else now,
+    )
+    await upsert_responder_binding(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        parent_channel_id=parent_channel_id,
+        thread_id=thread_id,
+        responder_ma_agent_id=AGENT_ID,
+        responder_name="test-agent",
+        created_by_account_id=principal.account_id,
+        now=now,
+    )
+    key = uuid.uuid4()
+    await record_continuation(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        parent_channel_id=parent_channel_id,
+        thread_id=thread_id,
+        requester_account_id=principal.account_id,
+        requester_external_user_id=user_id,
+        target_ma_agent_id=AGENT_ID,
+        target_name="test-agent",
+        reason="task_handoff",
+        attended=True,
+        idempotency_key=key,
+        requested_work="summarize the north numbers",
+        source_space_binding=source,
+    )
+    await db_session.commit()
+
+    bodies: list[dict[str, Any]] = []
+    await DiscordDriver().dispatch_turn(
+        sessionmaker=db_session_factory,
+        router=build_turn_router(str(tenant.id), fresh_event_ids=True, sent_event_bodies=bodies),
+        tenant_id=tenant.id,
+        workspace_id=workspace_id,
+        channel_id=thread_id,
+        user_id=user_id,
+        text="still there?",
+    )
+
+    async with db_session_factory() as session:
+        row = await get_continuation(session, idempotency_key=key)
+    assert row is not None and row.status == "delivered"
+    sent = json.dumps(bodies)
+    assert ("summarize the north numbers" in sent) is crosses, sent
+    assert ("earlier hand-off details" in sent) is not crosses, sent
+    assert ("Ask the person what they wanted to continue" in sent) is not crosses, sent
 
 
 async def test_slack_handoff_continuation_dispatches_exactly_one_follow_up_turn(

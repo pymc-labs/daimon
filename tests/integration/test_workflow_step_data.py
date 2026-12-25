@@ -719,6 +719,34 @@ async def test_a_step_sends_the_same_change_again_only_after_a_certain_failure(
     assert got[2] == _OK, f"another change is no repeat: {got}"
 
 
+@pytest.mark.parametrize("change", [_cannot_read_room, _step_ends])
+async def test_an_answer_is_withheld_when_access_ends_while_it_is_on_its_way(
+    world: World, change: Callable[[Flow], Awaitable[None]]
+) -> None:
+    flow = await _flow(world, writes_to=[_SCOPE])
+    raw = world.room.raw
+    got: list[tuple[bool, str]] = []
+
+    async def answer_late(_request: Any) -> Any:
+        await change(flow)
+        return relay._json_reply(relay.RESULT)
+
+    async def calls() -> None:
+        got.append(await flow.call("move_item", _ARGS, reply=answer_late))
+        if change is _cannot_read_room:
+            await _change_room(flow, raw)
+            got.append(await flow.call("move_item", _ARGS))
+            got.append(await flow.call(reply=answer_late))
+
+    _script(world, calls, tool="move_item", **_ARGS)
+    await flow.start()
+
+    assert got[0] == (True, _MAY_BE_MADE), f"a change that left is never called undone: {got}"
+    if change is _cannot_read_room:
+        assert got[1] == (False, REFUSE_STEP_REPEAT), f"it is not sent again: {got}"
+        assert got[2][0] and "28" not in got[2][1], f"a read's answer is withheld: {got}"
+
+
 async def test_of_two_same_changes_at_once_one_leaves(world: World) -> None:
     flow = await _flow(world, writes_to=[_SCOPE])
     got: list[tuple[bool, str]] = []
