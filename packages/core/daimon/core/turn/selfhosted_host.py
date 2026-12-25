@@ -32,6 +32,7 @@ from daimon.core.shared_threads import shared_owner
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_answering import ANSWERS_REF
+from daimon.core.thread_release import settle_release
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import (
     carry_on_adoption,
@@ -840,6 +841,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 binding, continuity = replacement.binding, replacement.continuity
             else:
                 binding = advanced
+    if current.settles_release is not None:
+        await settle_release(request.deps.sessionmaker, slot, generation=current.settles_release)
     runtime = await _with_checkout(request, runtime)
     backend = driver(runtime, revision, scope, binding, store=store)
     ref = session_ref(binding)

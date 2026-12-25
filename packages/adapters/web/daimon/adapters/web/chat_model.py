@@ -43,9 +43,9 @@ async def thread_model(
 ) -> str | None:
     """The model this chat's next message runs on, or None for an agent that is gone.
 
-    A model someone picked for this chat comes first. A chat bound to a provider keeps it
-    until its next message, so the header shows that provider's model, not the agent's
-    newest setting. A binding that can't be read shows the agent's own model.
+    A model someone picked for this chat comes first, else the one its next message runs
+    on (`effective_thread_backend`): the agent's newest setting, or the provider the chat
+    is on where it can't move. A binding that can't be read shows the agent's own model.
     """
     if agent is None:
         return None
@@ -86,8 +86,8 @@ async def listed_models(
 ) -> dict[uuid.UUID, str | None]:
     """`thread_model` for a page of chats in two reads, for the list.
 
-    A pick comes first, else the model its agent is pointed at now; a chat still bound to
-    an earlier provider shows that one once it is opened (`thread_model`).
+    A pick comes first, else the model its agent is pointed at now; a chat that stays on
+    another provider shows that one once it is opened (`thread_model`).
     """
     tenant_id = caller.person.tenant_id
     live = [a for a in agents.values() if a is not None]

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from daimon.core.turn.carry_over import SessionReader
     from daimon.core.turn.io import TurnCodecFactory
     from daimon.core.turn.prepare import ProviderPreparation, ProviderPreparationRequest
+    from mux.contracts.config import ConfigRevision
     from mux.contracts.ids import Provider
 
 RuntimeFactory = Callable[["ProviderPreparationRequest"], TurnRuntime]
@@ -29,6 +30,7 @@ RuntimeFactory = Callable[["ProviderPreparationRequest"], TurnRuntime]
 RuntimePreparation = Callable[
     ["ProviderPreparationRequest"], Awaitable["ProviderPreparationRequest"]
 ]
+ReadingRuntime = Callable[["ProviderPreparationRequest", "ConfigRevision"], Awaitable[TurnRuntime]]
 
 
 class RuntimeDeployment(Protocol):
@@ -64,6 +66,9 @@ class HostedBackend:
     reader: SessionReader | None = None
     authorizations: DeploymentLoader | None = None
     prepare_runtime: RuntimePreparation | None = None
+    # A runtime that only reads an old session of a revision this turn does not run on.
+    # Without one, `runtime` builds it as for a turn on that revision.
+    reading_runtime: ReadingRuntime | None = None
     # Its host runs an agent's own copy in a shared thread as the thread's owner.
     shares_agent_threads: bool = False
     # Side calls for installs without an Anthropic key, offered while its key is set.
@@ -217,6 +222,7 @@ class ScopedTurnRuntimes(Mapping[str, TurnRuntime]):
         self._request = request
         self._factory = factory
         self._runtimes = dict(request.deps.turn_runtimes)
+        self.injected = frozenset(self._runtimes)
         revision = request.admission.backend_revision
         self._profile = revision.profile if revision is not None else None
 

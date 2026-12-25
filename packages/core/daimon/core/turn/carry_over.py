@@ -25,6 +25,7 @@ from typing import Literal
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes, channel_ref
 from daimon.core.errors import DaimonError
+from daimon.core.media.files import MAX_FILES
 from daimon.core.mux_backend import TurnRuntime, managed_agents, resource_ref
 from daimon.core.stores.thread_sessions import get_thread_session_at
 from daimon.core.turn.admission import Admission
@@ -40,10 +41,11 @@ from daimon.core.turn.replace_binding import (
     hold_slot,
     read_turns,
 )
-from daimon.core.turn.runtimes import hosted_backend
+from daimon.core.turn.runtimes import ScopedTurnRuntimes, hosted_backend
 from mux.contracts.config import ConfigRevision
-from mux.contracts.ids import ChannelRef, Scope
+from mux.contracts.ids import ChannelRef, PageRequest, Scope
 from mux.contracts.resources import ProviderBinding, ResourceBinding
+from mux.drivers.anthropic import AnthropicManagedAgents
 from mux.errors import MuxError
 from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
@@ -140,14 +142,30 @@ async def thread_predecessor(
     return None
 
 
+def _held_runtime(
+    request: ProviderPreparationRequest, revision: ConfigRevision
+) -> TurnRuntime | None:
+    """The runtime this turn holds for `revision`: its own when it runs on that very
+    revision, or an injected one. One it holds for another model of the same provider
+    refuses the old session, so that session's is built (`_runtime`)."""
+    runtimes = request.deps.turn_runtimes
+    if (
+        isinstance(runtimes, ScopedTurnRuntimes)
+        and revision.profile not in runtimes.injected
+        and revision != request.admission.backend_revision
+    ):
+        return None
+    with contextlib.suppress(KeyError):
+        return runtimes[revision.profile]
+    return None
+
+
 def _runtime(
     request: ProviderPreparationRequest,
     revision: ConfigRevision,
     origin: Literal["channel", "agent"] | None = None,
     store: StateStore | None = None,
 ) -> TurnRuntime:
-    with contextlib.suppress(KeyError):
-        return request.deps.turn_runtimes[revision.profile]
     factory = request.deps.turn_runtime_factory
     if factory is None:
         raise KeyError(revision.profile)
@@ -201,6 +219,29 @@ async def replaced_session(
     return own if own is not None else await _old_session(request, store, binding)
 
 
+async def _claude_backend(
+    request: ProviderPreparationRequest, session_id: str
+) -> AnthropicManagedAgents:
+    """A client that reads one Claude session and the files that session lists as its own."""
+    session = ("session", session_id)
+
+    def granted(*resources: tuple[str, str]) -> AnthropicManagedAgents:
+        return managed_agents(
+            request.deps.anthropic,
+            scope=request.scope,
+            resources=frozenset(resources),
+            leaving=True,
+        )
+
+    lister = granted(session)
+    ref = resource_ref(lister, *session, scope=request.scope)
+    try:
+        listed = await lister.artifacts.list(request.scope, ref, page=PageRequest(limit=MAX_FILES))
+    except MuxError:
+        return lister
+    return granted(session, *(("file", file.ref.id) for file in listed.data))
+
+
 async def _old_session(
     request: ProviderPreparationRequest, store: StateStore, binding: ProviderBinding
 ) -> OldSession:
@@ -210,11 +251,7 @@ async def _old_session(
         return unread
     try:
         if binding.provider == MANAGED_AGENTS.provider:
-            backend = managed_agents(
-                request.deps.anthropic,
-                scope=request.scope,
-                resources=frozenset({("session", session_id)}),
-            )
+            backend = await _claude_backend(request, session_id)
             ref = resource_ref(backend, "session", session_id, scope=request.scope)
             return OldSession(binding=binding, ref=ref, backend=backend)
         hosted = hosted_backend(binding.profile)
@@ -223,16 +260,14 @@ async def _old_session(
         if reader is None or revision is None:
             log.warning("carry_over.reader_missing", profile=binding.profile)
             return unread
-        # Only a runtime built here takes an admission; one the turn holds already is used as is.
-        origin = (
-            None
-            if revision.profile in request.deps.turn_runtimes
-            or request.deps.turn_runtime_factory is None
-            else await _predecessor_origin(request, revision)
-        )
-        return reader(
-            _runtime(request, revision, origin, store), revision, request.scope, binding, store
-        )
+        runtime = _held_runtime(request, revision)
+        if runtime is None and hosted is not None and hosted.reading_runtime is not None:
+            runtime = await hosted.reading_runtime(request, revision)
+        if runtime is None:
+            built = request.deps.turn_runtime_factory is not None
+            origin = await _predecessor_origin(request, revision) if built else None
+            runtime = _runtime(request, revision, origin, store)
+        return reader(runtime, revision, request.scope, binding, store)
     except (DaimonError, MuxError, KeyError) as error:
         log.warning(
             "carry_over.reader_unavailable",
@@ -378,9 +413,16 @@ async def carry_into_managed_agents(
     session = resource_ref(mounting, "session", session_id, scope=request.scope)
     mounted: list[ResourceBinding] = []
     for mount in carried.mounts:
+        if mount.resource is None:
+            continue
+        # Each client names its workspace itself: the file is referred to as this one's.
+        file = resource_ref(mounting, "file", mount.resource.id, scope=request.scope)
         try:
             await mounting.session_admin.add_file(
-                request.scope, session, mount, key=f"carry-over:{session_id}:{mount.id}"
+                request.scope,
+                session,
+                mount.model_copy(update={"resource": file}),
+                key=f"carry-over:{session_id}:{mount.id}",
             )
         except MuxError as error:
             log.warning(

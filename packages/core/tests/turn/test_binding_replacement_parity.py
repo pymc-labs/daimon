@@ -103,6 +103,10 @@ class _Backend:
     def __post_init__(self) -> None:
         self.events = SimpleNamespace(list=self._list)
         self.sessions = SimpleNamespace(archive=self._archive, delete=self._delete)
+        self.artifacts = SimpleNamespace(list=self._files)
+
+    async def _files(self, scope: Scope, ref: ResourceRef, *, page: object) -> object:
+        return SimpleNamespace(data=())
 
     async def _list(self, scope: Scope, ref: ResourceRef, *, page: object) -> object:
         events = [SimpleNamespace(typed_payload=lambda p=p: p) for p in self.payloads]
