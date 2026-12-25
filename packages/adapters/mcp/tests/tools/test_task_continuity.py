@@ -1594,13 +1594,13 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
     current_space: str,
     proof: str,
 ) -> None:
-    from daimon.core._models import TurnOrigin
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.shared_threads import shared_slot
     from daimon.core.stores import agent_backends, mux_state
+    from daimon.core.stores.turn_origins import bind_origin_session
     from daimon.core.thread_release import caller_slot
+    from daimon.testing.factories import bind_origin_to_lease
     from mux.contracts.resources import ProviderBinding
-    from sqlalchemy import update
 
     tenant = await make_tenant(db_session)
     caller = await make_account(db_session, tenant=tenant)
@@ -1662,14 +1662,11 @@ async def test_hosted_handoff_summary_uses_the_source_sessions_space(
     async with discord_turn_origin(committing_sessionmaker, tenant, caller) as origin:
         grant = "openai-grant" if provider == "openai" and proof == "binding" else str(origin.id)
         async with committing_sessionmaker.begin() as db:
-            await db.execute(
-                update(TurnOrigin)
-                .where(TurnOrigin.id == origin.id)
-                .values(
-                    chat_session_id=grant,
-                    **({"lease_holder": lease.holder, "lease_fence": lease.fence} if lease else {}),
+            await bind_origin_session(db, origin_id=origin.id, chat_session_id=grant)
+            if lease:
+                await bind_origin_to_lease(
+                    db, origin_id=origin.id, holder=lease.holder, fence=lease.fence
                 )
-            )
         auth = auth_identity(
             caller.id,
             tenant.id,
