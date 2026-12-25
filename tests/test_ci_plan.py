@@ -65,6 +65,8 @@ def _ci() -> dict[str, Any]:
         ("alembic.ini", "migrations"),
         ("tests/test_ci_plan.py", "repo"),
         ("scripts/check_probe_line.py", "repo"),
+        ("scripts/check_report_host_lock.py", "host-lock-check"),
+        ("scripts/check_notebook_host_image.py", "notebook-host"),
         ("scripts/nightly_probes.py", "repo"),
         ("tests/conftest.py", "tests"),
         (".github/workflows/docs.yml", "repo"),
@@ -98,6 +100,14 @@ def _ci() -> dict[str, Any]:
 )
 def test_area(path: str, expected: str) -> None:
     assert plan.area(path) == expected
+
+
+def test_shared_host_lock_check_routes_both_image_builds() -> None:
+    suites, jobs = _tests(["scripts/check_report_host_lock.py"])
+    assert {"image-notebook-host", "image-report-host"} <= suites
+    assert "docker-build" in jobs
+    deploy = plan.plan_deploy(["scripts/check_report_host_lock.py"])
+    assert deploy["notebook_image"] == deploy["report_image"] == "true"
 
 
 def _tests(paths: list[str] | None) -> tuple[set[str], set[str]]:

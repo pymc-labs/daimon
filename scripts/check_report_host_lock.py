@@ -1,4 +1,4 @@
-"""Compare the report-host environment with its locked uv requirements export."""
+"""Compare an installed host environment with its locked uv requirements export."""
 
 from __future__ import annotations
 
@@ -71,9 +71,9 @@ def main() -> int:
     expected = expected_versions(Path(requirements).read_text(), project)
     errors = differences(expected, installed_versions(python))
     if errors:
-        print("report-host lock mismatch:\n" + "\n".join(errors), file=sys.stderr)
+        print(f"{project['name']} lock mismatch:\n" + "\n".join(errors), file=sys.stderr)
         return 1
-    print(f"report-host lock matches {len(expected)} installed distributions")
+    print(f"{project['name']} lock matches {len(expected)} installed distributions")
     return 0
 
 

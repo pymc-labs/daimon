@@ -11,8 +11,7 @@ dependencies = [
     "websockets>=13",
     "pydantic>=2.7",
     "pydantic-settings>=2.4",
-    # Exact: the Docker image installs from this file without uv.lock, and
-    # the per-notebook token auth depends on marimo's session behaviour.
+    # Exact because per-notebook token auth depends on marimo's session behaviour.
     "marimo==0.23.8",
 ]
 
@@ -22,11 +21,12 @@ dependencies = [
 # ("pandas, numpy, scikit-learn, matplotlib available") to hold must install
 # the [ds] extra into the same venv marimo subprocesses use.
 ds = [
-    "pandas>=2",
-    "numpy>=2",
-    "scikit-learn>=1.5",
-    "matplotlib>=3.8",
-    "scipy>=1.13",
+    "pandas>=3.1.2",
+    # Newer NumPy breaks pymc-marketing 0.18.2 at import; raise this with that library.
+    "numpy>=2.4.6",
+    "scikit-learn>=1.10.0",
+    "matplotlib>=3.11.2",
+    "scipy>=1.18.1",
 ]
 
 # PyMC + ArviZ Bayesian stack. Pinned to the stable line (PyMC 5.x + ArviZ
@@ -39,8 +39,9 @@ ds = [
 # notebooks we ship + the agent's notebook skill have been updated to the
 # new ArviZ entry points.
 pymc = [
-    "pymc>=5.20,<6",
-    "arviz>=0.20,<1",
+    "pymc>=5.28.5,<6",
+    "arviz>=0.23.4,<1",
+    "pytensor>=2.38.2",
 ]
 
 [project.urls]
