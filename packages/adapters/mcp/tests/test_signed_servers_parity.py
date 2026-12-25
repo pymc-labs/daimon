@@ -327,6 +327,22 @@ async def test_a_listed_agent_reaches_the_server_and_its_request_is_signed(
             assert claims["agent_name"] == AGENT and claims["wake"] == "turn", claims
 
 
+@pytest.mark.parametrize("spaces", ["off", "on"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_a_person_s_own_private_chat_is_open_on_every_provider(
+    db_session_factory: Sessions, provider: Provider, spaces: str
+) -> None:
+    async with _case(db_session_factory, provider, thread="dm:user-1") as case:
+        await _sql(case, "UPDATE turn_origins SET platform_channel_id = 'dm-channel-1'")
+        await _switch(case.sessions, case.person, "spaces", spaces)
+        assert await case.ask(), case.seen
+        token = case.upstream.requests[-1].headers["authorization"].removeprefix("Bearer ")
+        claims = pyjwt.decode(
+            token, case.key.public_key(), algorithms=["EdDSA"], audience=LISTED.audience
+        )
+        assert (claims["sub"], claims["room"]) == ("discord:user-1", "dm"), claims
+
+
 async def _other_agents_server(case: Case) -> None:
     case.server = LISTED.model_copy(update={"agents": ("Someone Else",)})
 
