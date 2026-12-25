@@ -1240,7 +1240,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             tool_input = (
                 {"name": "get_current_time", "arguments": {}}
                 if scenario.startswith("proxy")
-                else {"slug": "votes", "access": "public" if scenario == "page_public" else None}
+                else {
+                    "slug": "votes",
+                    "title": "Votes",
+                    "upload": "upload-1",
+                    "access": "public" if scenario == "page_public" else None,
+                }
                 if scenario.startswith("page")
                 else {"path": "result.txt"}
             )

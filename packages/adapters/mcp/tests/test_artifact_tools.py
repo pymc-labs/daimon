@@ -18,6 +18,7 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.adapters.mcp.tools import artifacts as artifact_tools
 from daimon.adapters.mcp.tools import watches as watch_tools
@@ -408,6 +409,12 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
             shut = await decide(slug="team", agent=named, **nobody)
             assert shut.needs_card and shut.title == "team", nobody
             assert shut.audience == "Everyone on the team, People already on the page", nobody
+        # The held channel lets no page tool through, so nobody is asked: its own words.
+        for client in (False, True):
+            held = await decide(
+                slug="votes", agent=named, hold=TurnHold("discord", "4241", client=client)
+            )
+            assert held.refusal == held_tool_refusal("artifact_publish") is not None
         await roles_store.set_workspace_role(
             db,
             tenant_id=world.tenant.id,
@@ -431,6 +438,7 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
         ("teammate", "people", False),
         ("chat admin", "people", True),
         ("owner", "locked", False),
+        ("owner", "locked dm", True),
     ],
 )
 async def test_a_page_card_names_the_page_only_to_those_its_tools_answer(
@@ -472,12 +480,12 @@ async def test_a_page_card_names_the_page_only_to_those_its_tools_answer(
         if asker == "suspended":
             person = await make_web_person(db, tenant=world.tenant, account=other)
             await web_people.update_person(db, person_id=person.id, status="suspended")
-    locked = access == "locked"
+    locked = access.startswith("locked")
     shared = "people" if locked else access
     await put_page(world, access=shared, data="read", people=(guest.id,))
     if locked:
         await _lock(world, also=(guest.id,))
-    auth = world.auth
+    auth = _chat(world)
     if asker != "owner":
         async with world.factory() as db:
             chats = await chat_identities(db, tenant_id=world.tenant.id, account_ids=[other.id])
@@ -487,7 +495,7 @@ async def test_a_page_card_names_the_page_only_to_those_its_tools_answer(
             platform_user_id=chats[other.id][1],
             is_admin=asker == "chat admin",
         )
-    async with turn(world) as origin_id:
+    async with turn(world, dm=access.endswith("dm")) as origin_id:
         origin = (await person_call(world.runtime, world.auth, origin_id)).turn_origin
         assert origin is not None
         card = await hosted_page_publish_requires_approval(
@@ -598,6 +606,63 @@ _ASKS: dict[str, tuple[str, str, dict[str, object], str | None]] = {
         {"editors": []},
         None,
     ),
+    "owner_closes_it_and_repeats_its_title": (
+        "owner",
+        "locked dm",
+        {"editors": [], "title": " Votes "},
+        None,
+    ),
+    "owner_retitles_a_locked_page": ("owner", "locked dm", {"title": "New"}, "This page is locked"),
+    "owner_republishes_a_locked_page": (
+        "owner",
+        "locked dm",
+        {"upload": "unused"},
+        "This page is locked",
+    ),
+    "owner_changes_nothing": ("owner", "public", {"title": None}, "Nothing to change"),
+    "owner_takes_a_link_to_a_team_page": (
+        "owner",
+        "guest",
+        {"new_link": True, "title": None},
+        "Only a public page has a link",
+    ),
+    "owner_closes_a_page_and_takes_its_new_link": (
+        "owner",
+        "public",
+        {"new_link": True, "access": "workspace"},
+        "Only a public page has a link",
+    ),
+    "owner_opens_a_page_and_takes_its_new_link": (
+        "owner",
+        "workspace",
+        {"new_link": True, "access": "public"},
+        None,
+    ),
+    "owner_emails_a_reader_of_a_team_page": (
+        "owner",
+        "workspace",
+        {"people": ["new@example.com"]},
+        "People are added by email",
+    ),
+    "owner_emails_a_reader_of_a_new_team_page": (
+        "owner",
+        "none",
+        {"people": ["new@example.com"]},
+        "People are added by email",
+    ),
+    "owner_asks_for_a_new_page_with_no_upload": (
+        "owner",
+        "none",
+        {"access": "public", "upload": None},
+        "A new page needs an upload",
+    ),
+    "owner_asks_for_a_new_page_with_no_title": (
+        "owner",
+        "none",
+        {"access": "public", "title": None},
+        "A new page needs a title",
+    ),
+    "owner_gives_a_title_too_long": ("owner", "public", {"title": "x" * 500}, "A title is 1-"),
 }
 
 
@@ -668,6 +733,7 @@ async def test_no_card_asks_for_a_page_change_the_page_tools_refuse(
         else value
         for key, value in args.items()
     }
+    args = {"title": "Votes"} | ({"upload": "unused"} if page == "none" else {}) | args
     auth = replace(_chat(world), account_id=accounts[asker], platform_user_id=asker)
     if asker == "owner":
         auth = _chat(world)
@@ -679,15 +745,13 @@ async def test_no_card_asks_for_a_page_change_the_page_tools_refuse(
             world.runtime, auth, origin, {"slug": "votes", **args}
         )
         impl_args = {("access_mode" if k == "access" else k): v for k, v in args.items()}
-        if page == "none":
-            impl_args |= {"upload": "unused", "title": "Votes"}
         try:
             await publish_impl(
                 world.runtime,
                 auth,
                 by=PersonCall(agent_id="agent-bound", origin=None),
                 slug="votes",
-                **({"title": "Votes"} | impl_args),
+                **impl_args,
             )
             said = None
         except ToolError as error:

@@ -79,6 +79,7 @@ from daimon.core.stores.turn_origins import (
     create_origin,
     get_session_origin,
 )
+from daimon.core.stores.workspace_members import upsert_member
 from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
     CONFIRMED_DAIMON_TOOLS,
@@ -101,6 +102,7 @@ from daimon.testing.factories import (
     make_web_person,
 )
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience, link_discord_member
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -868,13 +870,15 @@ async def test_ask_refuses_when_the_host_call_gate_is_off(rig: Rig) -> None:
     assert rig.ran == [], "the tool does not run with the gate off"
 
 
-async def _tie_agent(rig: Rig, name: str = "Researcher") -> None:
+async def _tie_agent(rig: Rig, name: str = "Researcher", **policy: Any) -> None:
     """The agent answers in its own channel only, so a page open wider asks first."""
     async with rig.sessions.begin() as session:
         await set_access_policy(
             session,
             tenant_id=rig.tenant_id,
-            policy=TenantAccessPolicy(agent_channel_pins={name: (_CHANNEL, _TEAMS_CHANNEL)}),
+            policy=TenantAccessPolicy(
+                agent_channel_pins={name: (_CHANNEL, _TEAMS_CHANNEL)}, **policy
+            ),
         )
 
 
@@ -927,6 +931,10 @@ def _publish(rig: Rig, access: str, **more: Any) -> dict[str, Any]:
     return {"slug": "page", "origin_context_id": str(rig.turn.id), "access": access, **more}
 
 
+#: What a new page needs beside its name; the upload is looked up only as the page publishes.
+_NEW = {"title": "Votes", "upload": "upload-1"}
+
+
 async def test_a_hosted_page_stays_with_the_team_or_waits_for_a_public_card(rig: Rig) -> None:
     await _tie_agent(rig)
     await _put_page(rig, access="public")
@@ -954,13 +962,13 @@ async def test_a_hosted_page_stays_with_the_team_or_waits_for_a_public_card(rig:
 async def test_page_rule_under_another_agent_name_still_cards(rig: Rig) -> None:
     await _tie_agent(rig, "seeded")
     _attach(rig, host_call_gate="on", agent_alias="seeded")
-    await _call(rig, rig.identity(), "artifact_publish", _publish(rig, "public"))
+    await _call(rig, rig.identity(), "artifact_publish", _publish(rig, "public", **_NEW))
     assert await _page(rig) is None
     card = await _card(rig)
     assert card.tool_name == "artifact_publish"
     shown = host_calls.requested_call_card(card)
     assert shown.headline == "Publish a page?"
-    assert shown.facts == ("Page: page", "Who can open it: Anyone with the link")
+    assert shown.facts == ("Page: Votes", "Who can open it: Anyone with the link")
 
 
 async def test_an_independent_page_tool_rule_keeps_its_card_for_a_team_page(rig: Rig) -> None:
@@ -970,7 +978,7 @@ async def test_an_independent_page_tool_rule_keeps_its_card_for_a_team_page(rig:
         host_call_gate="on",
         safety=ToolSafetyPolicy(enabled=True, agent_rules=True),
     )
-    await _call(rig, rig.identity(), "artifact_publish", _publish(rig, "workspace"))
+    await _call(rig, rig.identity(), "artifact_publish", _publish(rig, "workspace", **_NEW))
     assert await _page(rig) is None
     assert (await _card(rig)).tool_name == "artifact_publish"
 
@@ -1217,6 +1225,54 @@ async def test_a_page_opened_further_after_the_card_asks_again(
         assert (saved.access, saved.current_version, card.status) == (opens, 2, "applied"), told
 
 
+@pytest.mark.parametrize(
+    ("page", "listed_as", "internal", "publishes"),
+    [
+        ("workspace", "people", True, False),
+        ("people", "people", True, False),
+        ("workspace", "editors", True, False),
+        ("workspace", "people", False, True),
+        ("people", "people", False, True),
+    ],
+)
+async def test_a_member_who_became_a_guest_is_nobody_the_card_named(
+    rig: Rig, page: str, listed_as: str, internal: bool, publishes: bool
+) -> None:
+    """The card named Mia as one of the team; the press covers no guest it did not name as a
+    guest. A guest who joined the team since is still who it named."""
+
+    async def join(session: AsyncSession, discord_id: str, *, member: bool) -> None:
+        await upsert_member(
+            session, tenant_id=rig.tenant_id, platform_user_id=discord_id, is_admin=False,
+            now=dt.datetime.now(dt.UTC), role_ids=[INTERNAL_ROLE] if member else ["9002"],
+        )  # fmt: skip
+
+    async with rig.sessions.begin() as session:
+        await hold_audience(session, rig.tenant_id)
+        mia = await make_account(session, tenant=await get_tenant(session, rig.tenant_id))
+        await join(session, _USER, member=True)
+        discord_id = await link_discord_member(
+            session, tenant_id=rig.tenant_id, account_id=mia.id, internal=internal
+        )
+    await _tie_agent(rig, internal_role_ids=(INTERNAL_ROLE,))
+    guest = await _guest(rig)
+    named = {"people": (guest,)}
+    named[listed_as] = (*named.get(listed_as, ()), mia.id)
+    await _put_page(rig, access=page, **named)
+    _attach(rig, host_call_gate="on")
+    asked = _publish(rig, page, upload=await _upload(rig, rig.identity()))
+    await _call(rig, rig.identity(), "artifact_publish", asked)
+    pressed = await _press(rig, await _card(rig))
+    assert pressed is not None and pressed.approved
+    async with rig.sessions.begin() as session:
+        await join(session, discord_id, member=not internal)
+
+    told = await _wake(rig)
+
+    assert (tool_safety.PAGE_OPENS_WIDER in told) is not publishes, told
+    assert await _saved(rig) == (page, 2 if publishes else 1)
+
+
 @pytest.mark.parametrize("case", ["member", "quiet_editor", "reader"])
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams", "web"])
 async def test_a_page_the_person_may_not_open_further_posts_no_card(
@@ -1323,6 +1379,31 @@ async def test_a_turn_no_person_started_posts_no_card(
         assert why in str(refused.value)
     assert await _cards(rig) == [] and rig.posted == [], "nobody is asked"
     assert rig.ran == [] and await _saved(rig) == ("workspace", 1), "and nothing changed"
+
+
+@pytest.mark.parametrize(
+    ("started_by", "attended"), [("timer", True), ("watch_fired", False), ("routine", False)]
+)
+async def test_a_turn_no_person_started_learns_nothing_of_a_closed_page(
+    rig: Rig, started_by: str, attended: bool
+) -> None:
+    """A page closed to its person and a name no page has get the same answer."""
+    async with rig.sessions.begin() as session:
+        owner = await make_account(session, tenant=await get_tenant(session, rig.tenant_id))
+    rig = await _on(rig, "discord", started_by=started_by, attended=attended)
+    await _tie_agent(rig)
+    await _put_page(replace(rig, account_id=owner.id), access="people")
+    _attach(rig, host_call_gate="on")
+    said: list[str] = []
+    for slug in ("page", "missing"):
+        with pytest.raises(ToolError) as refused:
+            await _call(
+                rig, rig.identity(), "artifact_publish", {**_publish(rig, "public"), "slug": slug}
+            )
+        said.append(str(refused.value))
+
+    assert said[0] == said[1] and "Only a person in this conversation" in said[0], said
+    assert await _cards(rig) == [] and rig.posted == []
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams", "web"])
@@ -1438,7 +1519,10 @@ async def test_a_key_or_a_note_a_rule_made_ask_runs_after_the_press(rig: Rig, to
 @pytest.mark.parametrize(
     ("tool", "args"),
     [
-        ("artifact_publish", {"slug": "page", "access": "public", "origin_context_id": "x"}),
+        (
+            "artifact_publish",
+            {"slug": "page", "access": "public", "origin_context_id": "x", **_NEW},
+        ),
         ("delete_allowance", {"allowance_id": "a1"}),
     ],
 )

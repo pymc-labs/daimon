@@ -35,8 +35,10 @@ from .chat_support import (
     build_turns,
     funded_workspace,
     one_session,
+    own_transactions,  # noqa: F401
     signed_in,
     sse_frames,
+    turn_ended,
 )
 from .conftest import PUBLIC_URL, WebClientFactory, web_settings
 
@@ -132,6 +134,7 @@ async def _chat(
                 f"/api/chat/sessions/{sid}/messages",
                 json={"id": str(uuid.uuid4()), "content": "log my hours"},
             )
+            await turn_ended(turns, sid)
             result = await script(client, sid, first)
             await turns.drain(10)
     return result, asked, ws

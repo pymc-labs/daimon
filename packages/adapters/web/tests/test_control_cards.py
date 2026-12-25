@@ -26,7 +26,15 @@ from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, build_turn_router
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .chat_support import Workspace, build_turns, funded_workspace, one_session, signed_in
+from .chat_support import (
+    Workspace,
+    build_turns,
+    funded_workspace,
+    one_session,
+    own_transactions,  # noqa: F401
+    signed_in,
+    turn_ended,
+)
 from .conftest import PUBLIC_URL, WebClientFactory, web_settings
 
 
@@ -153,6 +161,7 @@ async def _press(
                 f"/api/chat/sessions/{sid}/messages",
                 json={"id": str(uuid.uuid4()), "content": "publish it"},
             )
+            await turn_ended(turns, sid)
             pressed = await client.post(
                 f"/api/chat/sessions/{sid}/cards/{card['id']}", json={"answer": answer}
             )

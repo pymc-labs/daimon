@@ -284,8 +284,16 @@ class HostCallGate:
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)
+        no_person = (
+            person_refusal(origin.human_invocation, helper=origin.helper_of is not None)
+            if name in PERSON_CALL_TOOLS
+            else None
+        )
         page_decision = None
         if name == "artifact_publish":
+            # Before the page is read, so such a turn learns nothing of a closed one.
+            if no_person is not None:
+                raise _refuse("no_person", no_person)
             from daimon.adapters.mcp.tools.artifacts import hosted_page_publish_requires_approval
 
             page_decision = await hosted_page_publish_requires_approval(
@@ -308,10 +316,8 @@ class HostCallGate:
             raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
         if off:
             raise _refuse("off")
-        if name in PERSON_CALL_TOOLS and (
-            refusal := person_refusal(origin.human_invocation, helper=origin.helper_of is not None)
-        ):
-            raise _refuse("no_person", refusal)
+        if no_person is not None:
+            raise _refuse("no_person", no_person)
         presser = await self._presser(identity, origin)
         if presser is None:
             raise _refuse("no_claim")

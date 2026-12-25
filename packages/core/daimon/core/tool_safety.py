@@ -443,15 +443,15 @@ PAGE_OPENS_WIDER: Final = (
 
 
 def page_opens_wider(now: Sequence[str], said: Collection[str]) -> bool:
-    """Whether a page opens to anyone the card did not name; a member is named by the team."""
-    if "public" in said:
-        return False
-    named = {who.removeprefix("guest ") for who in said}
-    return any(
-        who.removeprefix("guest ") not in named
-        and not ("team" in said and who != "public" and not who.startswith("guest "))
-        for who in now
-    )
+    """Whether a page opens to anyone the card did not name. The team names every member; a
+    guest is named only as a guest, who may be a member by now."""
+
+    def named(who: str) -> bool:
+        if who in said or who == "public" or who.startswith("guest "):
+            return who in said
+        return "team" in said or f"guest {who}" in said
+
+    return "public" not in said and not all(map(named, now))
 
 
 #: The names a page card lists before it says how many more there are.
@@ -509,6 +509,7 @@ async def page_publish_decision(
     from daimon.core.artifact_pages import access as page_access
     from daimon.core.artifact_pages.standing import visitor_accounts
     from daimon.core.authz import Action, authorize
+    from daimon.core.mcp_hold import held_tool_refusal
     from daimon.core.stores import artifact_pages, identity, tenants, web_people
 
     try:
@@ -520,7 +521,7 @@ async def page_publish_decision(
         existing = None
         current_access = "unknown"
     typed_title, typed_access = args.get("title"), args.get("access")
-    title = typed_title if isinstance(typed_title, str) else None
+    title = (typed_title or None) if isinstance(typed_title, str) else None
     access = typed_access if isinstance(typed_access, str) else None
     final_access = access or current_access or "workspace"
     listed, listed_editors = (_typed_refs(args.get(key)) for key in ("people", "editors"))
@@ -531,7 +532,9 @@ async def page_publish_decision(
         closed_to_requester = True
     elif existing is not None:
         closed_to_requester = (
-            await artifact_pages.tool_role(db, existing, account_id, chat_admin=chat_admin)
+            await artifact_pages.tool_role(
+                db, existing, account_id, chat_admin=chat_admin, own_dm=own_dm
+            )
             == "none"
         )
     else:
@@ -631,7 +634,9 @@ async def page_publish_decision(
         if beyond and decision.reason not in (None, "needs_approval") and agent.resolved
         else None
     )
-    if refusal is None and subject.client:
+    if hold is not None:
+        refusal = held_tool_refusal("artifact_publish")
+    elif refusal is None and subject.client:
         refusal = page_access.MEMBERS_ONLY
     elif refusal is None and current_access != "unknown" and account_id is not None:
         # Someone the call names whom nobody here is yet: a new reader or editor all the same.
@@ -657,9 +662,10 @@ async def page_publish_decision(
                 chat_admin=chat_admin,
                 own_dm=own_dm,
                 days=days if isinstance(days, int) else None,
+                title=title,
+                upload=args.get("upload") is not None,
                 new_link=args.get("new_link") is True,
-                rewrites=args.get("upload") is not None
-                or (existing is not None and title not in (None, existing.title)),
+                by_email=any(map(page_ref_is_email, listed or ())),
                 now=datetime.now(UTC),
             )
     return PagePublishDecision(

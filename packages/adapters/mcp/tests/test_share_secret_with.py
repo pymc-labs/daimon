@@ -98,10 +98,10 @@ def _auth() -> Any:
     )
 
 
-async def _call(recipient_id: str | None, auth: Any = None) -> tool.ShareSecretResult:
+async def _call(recipient_id: str | None) -> tool.ShareSecretResult:
     return await tool.share_secret_with_impl(
         _runtime(),
-        auth or _auth(),
+        _auth(),
         origin_context_id=str(uuid.uuid4()),
         label="Toggl",
         key_name="TOGGL_API_TOKEN",

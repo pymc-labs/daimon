@@ -613,6 +613,7 @@ async def publish_impl(
     caller = await _admit(runtime, auth)
     limits = runtime.settings.artifact_pages
     now = datetime.now(UTC)
+    title = title or None
     asked: dict[str, object] = {
         "title": title,
         "access": access_mode,
@@ -673,10 +674,7 @@ async def publish_impl(
                 "data_scale": data_scale,
                 "collection_rules": rules,
             }
-            final = access_mode or (existing.access if existing else "workspace")
             if people is not None:
-                if final != "people" and any(map(page_ref_is_email, people)):
-                    raise ToolError('People are added by email to a page with access "people".')
                 fields["people"] = tuple(
                     [
                         await _person_by_email(runtime, db, auth, p)
@@ -688,6 +686,21 @@ async def publish_impl(
             if editors is not None:
                 fields["editors"] = await _accounts(db, auth, editors)
             change = access.change_of(existing, fields, days=expires_in_days, now=now)
+            await store.check_publish(
+                db,
+                existing,
+                change,
+                tenant_id=auth.tenant_id,
+                slug=slug,
+                role="owner" if existing is None else role,
+                account_id=auth.account_id,
+                is_admin=caller.is_admin,
+                title=title,
+                upload=upload is not None,
+                new_link=new_link,
+                by_email=any(map(page_ref_is_email, people or ())),
+                now=now,
+            )
             if upload is not None:
                 row = await get_upload(db, tenant_id=auth.tenant_id, handle_id=upload)
                 if row is None:
@@ -696,9 +709,6 @@ async def publish_impl(
                     raise ToolError(
                         "Nothing has been uploaded to that handle yet; PUT the file first."
                     )
-                title = title or (existing.title if existing else None)
-                if title is None:
-                    raise ToolError("A new page needs a title.")
                 saved = await store.publish(
                     db,
                     tenant_id=auth.tenant_id,
@@ -706,7 +716,8 @@ async def publish_impl(
                     account_id=auth.account_id,
                     is_admin=caller.is_admin,
                     slug=slug,
-                    title=title,
+                    # `check_publish` asks a new page for its title.
+                    title=title or (existing.title if existing is not None else ""),
                     html=content.decode_html(row.content, limits.html_bytes),
                     change=change,
                     origin=by.origin,
@@ -715,8 +726,7 @@ async def publish_impl(
                     limits=limits,
                 )
             else:
-                if existing is None:
-                    raise ToolError("A new page needs an upload: call artifact_upload_url first.")
+                assert existing is not None  # `check_publish` asks a new page for an upload
                 saved = await _change_settings(
                     db, caller, auth, existing, change, role=role, title=title,
                     new_link=new_link, now=now,
@@ -739,8 +749,6 @@ async def _change_settings(
     """A settings-only change to a published page: nothing is republished."""
     if title is not None:
         change = change.model_copy(update={"title": title}, deep=False)
-    if not change.model_fields_set and not new_link:
-        raise ToolError("Nothing to change: pass an upload to republish or a setting to change.")
     saved = artifact
     if change.model_fields_set:
         saved = await store.update_settings(

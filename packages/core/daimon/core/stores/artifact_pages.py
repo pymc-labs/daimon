@@ -222,18 +222,25 @@ async def tool_standing(
 
 
 async def tool_role(
-    session: AsyncSession, artifact: ArtifactRow, account_id: uuid.UUID, *, chat_admin: bool
+    session: AsyncSession,
+    artifact: ArtifactRow,
+    account_id: uuid.UUID,
+    *,
+    chat_admin: bool,
+    own_dm: bool = False,
 ) -> Role:
     """The account's role when tools may use the page now, else `none`: a suspended person,
     a visitor or an outsider never may (`access.can_use_with_tools` for the rest), and a
     workspace page's members are its viewers. Page watches are made and fed under this one
-    rule."""
+    rule. `own_dm`: a turn in the person's own DM, the one place a locked page's tools answer
+    them in chat."""
     standing = await tool_standing(
         session, tenant_id=artifact.tenant_id, account_id=account_id, chat_admin=chat_admin
     )
-    # A locked page's tools are the tool layer's own narrow path; nothing here feeds it.
-    if artifact.lock is not None or standing is None:
+    if standing is None:
         return "none"
+    if artifact.lock is not None:
+        return access.lock_role(artifact, artifact.lock, account_id) if own_dm else "none"
     role = access.role_of(artifact, account_id, is_admin=is_admin(standing), visitor=False)
     if not access.can_use_with_tools(artifact, role):
         return "none"
@@ -373,8 +380,8 @@ async def publish(
             is_admin=is_admin,
             now=now,
         )
-        if new_link and not access.can_share(current, role):
-            raise ArtifactError("forbidden", access.ASK_OWNER)
+        if new_link:
+            _check_new_link(current, role, has_link=True)
         _set_settings(session, orm, settings, rotate=new_link)
         orm.title = title
         orm.agent_id = agent_id
@@ -500,6 +507,65 @@ async def checked_settings(
     return settings
 
 
+async def check_publish(
+    session: AsyncSession,
+    current: ArtifactRow | None,
+    change: PageChange,
+    *,
+    tenant_id: uuid.UUID,
+    slug: str,
+    role: Role,
+    account_id: uuid.UUID,
+    is_admin: bool,
+    title: str | None,
+    upload: bool,
+    new_link: bool,
+    by_email: bool,
+    now: datetime,
+) -> None:
+    """Refuse a page tool's publish for whatever its uploaded file cannot change: the one
+    check for the tool itself and for the card that asks first. `current` is None for a new
+    page; `upload`: the call brings a file; `by_email`: it adds people by their address."""
+    check_slug(slug)
+    if title is not None:
+        title = check_title(title)
+    if current is None:
+        if not upload:
+            raise ArtifactError(
+                "invalid", "A new page needs an upload: call artifact_upload_url first."
+            )
+        if title is None:
+            raise ArtifactError("invalid", "A new page needs a title.")
+    elif upload or title not in (None, current.title):
+        access.check_unlocked(current)
+    elif title is None and not change.model_fields_set and not new_link:
+        raise ArtifactError(
+            "invalid", "Nothing to change: pass an upload to republish or a setting to change."
+        )
+    settings = await checked_settings(
+        session,
+        current,
+        change,
+        tenant_id=tenant_id,
+        role=role,
+        account_id=account_id,
+        is_admin=is_admin,
+        now=now,
+    )
+    if by_email and settings.access != "people":
+        raise ArtifactError("invalid", 'People are added by email to a page with access "people".')
+    if new_link and current is not None:
+        # A new version of a page with no link just leaves it without one.
+        _check_new_link(current, role, has_link=upload or settings.access == "public")
+
+
+def _check_new_link(current: ArtifactRow, role: Role, *, has_link: bool) -> None:
+    if not access.can_share(current, role):
+        raise ArtifactError("forbidden", access.ASK_OWNER)
+    if not has_link:
+        raise ArtifactError("invalid", "Only a public page has a link.")
+
+
 async def tool_refusal(
     session: AsyncSession,
     current: ArtifactRow | None,
@@ -511,14 +577,15 @@ async def tool_refusal(
     chat_admin: bool,
     own_dm: bool,
     days: int | None,
+    title: str | None,
+    upload: bool,
     new_link: bool,
-    rewrites: bool,
+    by_email: bool,
     now: datetime,
 ) -> str | None:
     """Why the page tools would refuse the account this publish, in their words, or None.
-    Asked before a card, so nobody approves a call that can only fail. `own_dm`: the turn is
-    in the person's own DM, the one place a locked page's tools answer them. `rewrites`: it
-    changes the title or the page itself."""
+    Asked before a card, so nobody approves a call that can only fail. `own_dm` is
+    `tool_role`'s, the rest `check_publish`'s."""
     standing = await tool_standing(
         session, tenant_id=tenant_id, account_id=account_id, chat_admin=chat_admin
     )
@@ -526,29 +593,27 @@ async def tool_refusal(
         return access.MEMBERS_ONLY
     role: Role = "owner"
     if current is not None:
-        if current.lock is None:
-            role = access.role_of(current, account_id, is_admin=is_admin(standing), visitor=False)
-        else:
-            role = access.lock_role(current, current.lock, account_id) if own_dm else "none"
-        if not access.can_use_with_tools(current, role):
+        role = await tool_role(session, current, account_id, chat_admin=chat_admin, own_dm=own_dm)
+        if role == "none":
             return access.NO_PAGE.format(slug=slug)
     try:
-        if current is not None and rewrites:
-            access.check_unlocked(current)
-        await checked_settings(
+        await check_publish(
             session,
             current,
             access.change_of(current, fields, days=days, now=now),
             tenant_id=tenant_id,
+            slug=slug,
             role=role,
             account_id=account_id,
             is_admin=is_admin(standing),
+            title=title,
+            upload=upload,
+            new_link=new_link,
+            by_email=by_email,
             now=now,
         )
     except ArtifactError as refused:
         return str(refused)
-    if new_link and current is not None and not access.can_share(current, role):
-        return access.ASK_OWNER
     return None
 
 
@@ -592,10 +657,7 @@ async def rotate_link(
     """Replace a public page's link: the old link and every ticket minted from it stop."""
     orm = await _locked(session, artifact.id)
     current = _row(session, orm)
-    if not access.can_share(current, role):
-        raise ArtifactError("forbidden", access.ASK_OWNER)
-    if current.access != "public":
-        raise ArtifactError("invalid", "Only a public page has a link.")
+    _check_new_link(current, role, has_link=current.access == "public")
     _set_settings(session, orm, access.settings_of(current), rotate=True)
     orm.updated_at = now
     await session.flush()

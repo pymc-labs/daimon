@@ -499,8 +499,23 @@ async def test_with_safety_off_a_held_page_is_decided_only_where_publishing_asks
         (("guest 1",), None, "The page could not be checked."),
         (("public",), PagePublishDecision(False, "Votes", "", False, readers=("team",)), None),
         (("team",), PagePublishDecision(False, "Votes", "", False, readers=("member",)), None),
+        (
+            ("guest 1", "member", "team"),
+            PagePublishDecision(True, "Votes", "", True, readers=("guest 1", "guest member")),
+            PAGE_OPENS_WIDER,
+        ),
+        (("guest 1",), PagePublishDecision(False, "Votes", "", False, readers=("1",)), None),
     ],
-    ids=["public", "another_guest", "no_longer_theirs", "unreadable", "team", "a_member"],
+    ids=[
+        "public",
+        "another_guest",
+        "no_longer_theirs",
+        "unreadable",
+        "team",
+        "a_member",
+        "a_member_now_a_guest",
+        "a_guest_now_a_member",
+    ],
 )
 async def test_a_page_opened_further_while_its_card_waited_does_not_publish(
     said: tuple[str, ...], now: PagePublishDecision | None, denied: str | None
