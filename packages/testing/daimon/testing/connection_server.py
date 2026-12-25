@@ -1,4 +1,11 @@
-"""The other end of a connection: an MCP server that wants no sign-in, a key or a person's own."""
+"""The other end of a connection: an MCP server that wants no sign-in, a key or a person's own.
+
+Its answers are shaped on a public server that wants no sign-in, recorded by
+`probes/read/mcp_public_server.py`: each answer is one event of an event stream, a
+notification is answered 202 with no body, no session id is sent, the tools come in one
+page, and a result has `content`, `structuredContent` and `isError`. Observed: those keys, the
+protocol version and the server's capabilities. Synthetic: every name and text.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +29,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 URL: Final = "https://mcp.tracker.example.com/mcp"
 AUTH: Final = "https://auth.example.com"
 KEY: Final = "sk-very-secret"
+PROTOCOL_VERSION: Final = "2025-06-18"
+CAPABILITIES: Final = {
+    "logging": {},
+    "prompts": {"listChanged": True},
+    "resources": {"subscribe": False, "listChanged": True},
+    "tools": {"listChanged": True},
+}
 Wants = Literal["none", "key", "person"]
 
 
@@ -48,6 +62,8 @@ class ConnectionServer:
     """The sign-in server the MCP server names, and the address its metadata is read from."""
     says: str | None = None
     """What that metadata calls itself, when it is not `issuer`: a server naming another's."""
+    instructions: str | None = None
+    """What the server tells of using it when it opens, as the public one does."""
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if isinstance(self.answer, Exception):
@@ -79,10 +95,32 @@ class ConnectionServer:
         if request.method != "POST":
             return httpx.Response(405)
         message = json.loads(request.content)
-        if message["method"] == "notifications/initialized":
-            return httpx.Response(202)
-        result = {"tools": self.tools} if message["method"] == "tools/list" else {}
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if "id" not in message:
+            return httpx.Response(202, headers={"content-type": "application/json"})
+        method = message["method"]
+        result: dict[str, object] = {}
+        if method == "initialize":
+            result = {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": CAPABILITIES,
+                "serverInfo": {"name": "Tracker", "version": "1.0.0"},
+                **({"instructions": self.instructions} if self.instructions else {}),
+            }
+        elif method == "tools/list":
+            result = {"tools": self.tools}
+        elif method == "tools/call":
+            said = f"Done {message['params']['name']}."
+            result = {
+                "content": [{"type": "text", "text": said}],
+                "structuredContent": {"result": said},
+                "isError": False,
+            }
+        reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"event: message\ndata: {json.dumps(reply)}\n\n".encode(),
+        )
 
 
 async def public_address(_host: str, _port: int) -> str:

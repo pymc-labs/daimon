@@ -58,12 +58,17 @@ def base_url(default: str) -> str:
     return url.rstrip("/")
 
 
+def no_redirect() -> urllib.request.OpenerDirector:
+    """An opener that returns a redirect as the answer instead of following it."""
+    return urllib.request.build_opener(_NoRedirect())
+
+
 def get_json(url: str, headers: Mapping[str, str] | None = None) -> tuple[int, object]:
     """Get one status and read at most 1 MiB of JSON from a 200 response."""
     if not _is_http_url(url):
         sys.exit("Invalid probe request URL")
     request = urllib.request.Request(url, headers={"User-Agent": "daimon-probe", **(headers or {})})
-    opener = urllib.request.build_opener(_NoRedirect())
+    opener = no_redirect()
     try:
         with opener.open(request, timeout=HTTP_TIMEOUT) as response:
             if response.status != 200:
