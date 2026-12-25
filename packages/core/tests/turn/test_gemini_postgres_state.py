@@ -1,9 +1,7 @@
 """Real state-DB transactions behind the existing Gemini record/hold owners."""
 
 import asyncio
-import io
 import json
-import tarfile
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -791,16 +789,22 @@ async def test_postgres_gemini_lists_eight_thousand_output_files(postgres_state)
     sessions, scope, _, _ = postgres_state
     storage = PostgresGeminiStorage(sessions, scope=scope, project="project")
     driver, transport, session = await _gemini_session(storage, scope)
-    archive = io.BytesIO()
-    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-        for n in range(8001):
-            member = tarfile.TarInfo(f"outputs/file-{n:04}.txt")
-            member.size = 1
-            tar.addfile(member, io.BytesIO(b"x"))
-    transport.snapshots["e1"] = archive.getvalue()
+    transport.leave("e1", {f"outputs/file-{n:04}.txt": b"x" for n in range(8001)})
     page = await driver.artifacts.list(scope, session.ref, page=PageRequest(limit=1))
     assert [item.filename for item in page.data] == ["outputs/file-0000.txt"]
     assert page.has_more
+    # What was read is remembered in the database: the first file came back with a new
+    # stamp and the same bytes, the second with new bytes.
+    files = {f"outputs/file-{n:04}.txt": b"x" for n in range(2)}
+    second = await driver.artifacts.list(
+        scope, session.ref, page=PageRequest(limit=1, cursor=page.next_cursor)
+    )
+    for item in (*page.data, *second.data):
+        assert [part async for part in driver.artifacts.download(scope, item.ref)] == [b"x"]
+        await driver.artifacts.delete(scope, item.ref, key=item.ref.id)
+    transport.leave("e1", {**files, "outputs/file-0001.txt": b"y"}, renew_stamps=True)
+    again = await driver.artifacts.list(scope, session.ref, page=PageRequest())
+    assert [item.filename for item in again.data] == ["outputs/file-0001.txt"]
 
 
 async def test_usage_and_event_listing_never_wait_behind_the_accounts_records_writer(

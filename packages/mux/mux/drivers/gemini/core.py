@@ -1228,7 +1228,7 @@ class GeminiSessions(Base):
                 # The environment was made for this session, so a conflict is only ever
                 # an earlier try of ours: replace it.
                 await self._transport.upload_archive(environment_id, path, archive, overwrite=True)
-                listed = await self._transport.list_files(environment_id, path)
+                listed = (await self._transport.list_files(environment_id, path)).sizes
                 if all(listed.get(file) == size for file, size in expected.items()):
                     return True
             except ProviderError as error:
