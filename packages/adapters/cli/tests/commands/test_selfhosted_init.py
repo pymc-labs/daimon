@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import json
 import re
+import ssl
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -16,6 +17,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
 from daimon.adapters.cli.commands import selfhosted
 from daimon.adapters.cli.main import app
+from daimon.core import selfhosted_models
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -298,6 +300,36 @@ def test_init_refuses_two_or_more_tenants_and_lists_them(cli_db, harness):
     assert result.exit_code == 2
     assert all(str(tenant) in _plain(result.output) for tenant in tenants)
     assert _stored(cli_db, tenants[0]) == (None, []) and harness.calls == []
+
+
+def test_init_names_its_team_when_it_logs_the_models_it_skips(cli_db, harness, monkeypatch):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    harness.models.append(_entry("nobody/unpriced", input="-1"))
+    logged: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        selfhosted_models.log, "info", lambda event, **fields: logged.append({event: fields})
+    )
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    [skipped] = [each for each in logged if "selfhosted.catalog_items_skipped" in each]
+    assert skipped["selfhosted.catalog_items_skipped"]["tenant_id"] == str(tenant)
+
+
+def test_init_says_that_the_harness_certificate_does_not_verify(cli_db, monkeypatch):
+    def unverified(request: httpx.Request) -> httpx.Response:
+        error = httpx.ConnectError("certificate verify failed", request=request)
+        raise error from ssl.SSLCertVerificationError(1, "self-signed certificate")
+
+    _seed_tenants(cli_db, 1)
+    monkeypatch.setenv(TOKEN_VAR, TOKEN)
+    monkeypatch.setattr(
+        selfhosted,
+        "_http_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(unverified)),
+    )
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 2
+    assert "certificate_unverified" in _plain(result.output)
 
 
 def test_init_with_no_team_makes_the_local_team_the_cli_uses(cli_db, harness):

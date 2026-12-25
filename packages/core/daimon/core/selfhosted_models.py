@@ -40,7 +40,7 @@ from mux.contracts.ids import Provider
 from mux.contracts.profile import Effort
 from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions
 from mux.drivers.selfhosted.wire import HealthResponse, ModelEntry, ModelsResponse
-from mux.errors import ProviderError
+from mux.errors import CERTIFICATE_UNVERIFIED, ProviderError
 from mux.profiles import selectable_models, valid_model_id
 from mux.profiles.selfhosted import LOOP
 from pydantic import ValidationError
@@ -200,6 +200,14 @@ async def harness_transport(
         raise CatalogRefreshFailed("harness_auth_refused") from None
 
 
+def harness_failed(error: ProviderError) -> CatalogRefreshFailed:
+    """The refusal naming why the harness did not answer."""
+    certificate = error.native_code == CERTIFICATE_UNVERIFIED
+    return CatalogRefreshFailed(
+        CERTIFICATE_UNVERIFIED if certificate else f"harness_{error.category}"
+    )
+
+
 async def read_health(transport: DirectTransport) -> HealthResponse:
     """The harness's health answer; `CatalogRefreshFailed` when it is not a harness we can use."""
     try:
@@ -207,7 +215,7 @@ async def read_health(transport: DirectTransport) -> HealthResponse:
             await transport.request_sessionless("GET", "/v0/healthz")
         )
     except ProviderError as error:
-        raise CatalogRefreshFailed(f"harness_{error.category}") from error
+        raise harness_failed(error) from error
     except ValidationError:
         raise CatalogRefreshFailed("health_malformed") from None
 
@@ -219,7 +227,7 @@ async def read_models(transport: DirectTransport) -> ModelsResponse:
             await transport.request_sessionless("GET", "/v0/models")
         )
     except ProviderError as error:
-        raise CatalogRefreshFailed(f"harness_{error.category}") from error
+        raise harness_failed(error) from error
     except ValidationError:
         raise CatalogRefreshFailed("models_malformed") from None
     if listed.stale:

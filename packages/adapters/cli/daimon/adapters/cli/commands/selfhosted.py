@@ -176,7 +176,7 @@ async def _only_tenant(session: AsyncSession) -> UUID:
 
 
 async def _read_harness(
-    harness: HarnessConfig, token: str, now: datetime
+    harness: HarnessConfig, token: str, tenant: UUID, now: datetime
 ) -> dict[str, SelfHostedModelRow]:
     """The harness's usable models by id, after checking its protocol."""
     async with _http_client() as http:
@@ -196,8 +196,8 @@ async def _read_harness(
             raise typer.BadParameter(f"The harness model list is unusable ({error}).") from None
         except (ValidationError, ValueError):
             raise typer.BadParameter("The harness is not a Daimon harness we can use.") from None
-    # The tenant and environment are not known yet; the caller stamps them on.
-    return catalog_rows(listed, tenant_id=UUID(int=0), environment_id="", now=now)
+    # The environment is not known yet; the caller stamps it on.
+    return catalog_rows(listed, tenant_id=tenant, environment_id="", now=now)
 
 
 def _decimal(value: str, flag: str) -> Decimal:
@@ -549,7 +549,7 @@ def selfhosted_init_command(
                     )
                 existing = await selfhosted_catalog.get_setup(session, tenant_id=tenant)
             # Everything the harness must prove comes before the first write.
-            rows = await _read_harness(harness, token, datetime.now(UTC))
+            rows = await _read_harness(harness, token, tenant, datetime.now(UTC))
             if not rows:
                 raise typer.BadParameter("The harness offers no usable model.")
             _member(default_model, rows, "--default-model")
@@ -642,9 +642,7 @@ def selfhosted_init_command(
                     tenant_id=tenant,
                     environment_id=environment_id,
                     rows=[
-                        row.model_copy(
-                            update={"tenant_id": tenant, "environment_id": environment_id}
-                        )
+                        row.model_copy(update={"environment_id": environment_id})
                         for row in rows.values()
                     ],
                 )
