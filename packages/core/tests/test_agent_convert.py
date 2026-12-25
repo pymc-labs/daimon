@@ -4,8 +4,9 @@ import io
 import re
 import uuid
 import zipfile
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, cast
 
 import anthropic
@@ -22,6 +23,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CONVERTED_FROM,
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
+    tenant_scoped_display_title,
 )
 from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.errors import UserFacingError
@@ -38,6 +40,7 @@ from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import catalog_row
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import SkillAddResult
+from daimon.core.skills.ingest import SkillIngestError, bundle_from_upload
 from daimon.core.stores import agent_memory_stores as bindings
 from daimon.core.stores import selfhosted_catalog, selfhosted_memory
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
@@ -63,6 +66,7 @@ from mux.testing.drivers.anthropic.ma import (
     json_body,
     list_response,
     make_fake_memory_store_handler,
+    skill_response,
 )
 from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -369,11 +373,16 @@ def _skill_router(tenant_id: uuid.UUID, *, fail_archive: int = 0) -> MARouter:
     return router
 
 
-def _downloads(monkeypatch: pytest.MonkeyPatch, *, refuse: str | None = None) -> None:
+def _downloads(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    refuse: str | None = None,
+    names: Mapping[str, str] = MappingProxyType({}),
+) -> None:
     async def download(_client: object, *, skill_id: str, version: str, scope: object) -> bytes:
         if skill_id == refuse:
             raise SkillVersionNotFoundError(skill_id)
-        return _skill_zip(f"{skill_id.replace('_', '-')}-v{version}")
+        return _skill_zip(names.get(skill_id, f"{skill_id.replace('_', '-')}-v{version}"))
 
     monkeypatch.setattr(selfhosted, "download_skill_version", download)
 
@@ -466,6 +475,29 @@ async def test_convert_lists_a_skill_it_could_not_download(
     assert converted.dropped_skills == ("skill_b (couldn't be downloaded)",), (
         f"the refused one is named in plain words: {converted.dropped_skills}"
     )
+
+
+async def test_convert_keeps_a_stored_skills_name_and_says_what_it_left_off(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Daimon's own `marimo_notebooks` has a name a new upload may not take; a copy keeps it."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    _downloads(monkeypatch, names={"skill_a": "marimo_notebooks", "skill_b": "-up"})
+    router = _skill_router(tenant.id)
+    title = tenant_scoped_display_title(tenant_id=tenant.id, name="old-one")
+    listed = list_response([skill_response("skill_b", title)])
+    router.add("GET", r"/v1/skills", lambda _req, _match: listed)
+
+    converted = await _to_daimon(db_session_factory, router, tenant.id, None)
+
+    assert converted.copied_skills == ("marimo_notebooks",), converted.dropped_skills
+    [left_off] = converted.dropped_skills
+    assert left_off == "old-one (SKILL.md name '-up' can't name a folder)"
+    with pytest.raises(SkillIngestError):
+        bundle_from_upload(_skill_zip("marimo_notebooks"), filename="new.zip")
 
 
 async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
