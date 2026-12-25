@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from typing import Final
 
 import httpx
@@ -314,18 +315,25 @@ class ReviewRunner:
         async with self.sm.begin() as db:
             await store.note(db, ask.id, status_comment_id=made)
 
+    async def _working(self, ask: GithubAskRow, sha: str) -> None:
+        what = "review" if ask.kind == "review" else "answer"
+        text = (
+            f"Working on the {what} of `{sha[:8]}`. To stop it, comment "
+            f"`{self.settings.github_app.app_slug} stop` with an @ in front."
+        )
+        await self._quietly(ask, self._say(ask, text))
+
+    async def _under_way(self, ask: GithubAskRow, sha: str) -> None:
+        """An ask that waited says so in its comment until a run has started."""
+        if ask.status_comment_id is not None:
+            await self._working(ask, sha)
+
     async def _work(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> None:
         await self._quietly(ask, client.react(ask.comment_path))
         pr = await client.pull_request(ask.pr_number)
         what = "review" if ask.kind == "review" else "answer"
-        await self._quietly(
-            ask,
-            self._say(
-                ask,
-                f"Working on the {what} of `{pr.head_sha[:8]}`. To stop it, comment "
-                f"`{self.settings.github_app.app_slug} stop` with an @ in front.",
-            ),
-        )
+        if ask.status_comment_id is None:
+            await self._working(ask, pr.head_sha)
         if self._left(ask) < _CHECK_MIN_USD:
             await self._ended(ask, pr.head_sha, "over_budget")
             return
@@ -452,6 +460,7 @@ class ReviewRunner:
                 deadline=deadline,
                 stop=stop,
                 follow_up=not_read if step == "review" else lambda _text: None,
+                started=partial(self._under_way, ask, sha),
             )
 
         places = material.places(self.reviewer)
@@ -564,6 +573,7 @@ class ReviewRunner:
                 max_usd=self._left(ask),
                 deadline=deadline,
                 stop=stop,
+                started=partial(self._under_way, ask, material.pr.head_sha),
             ),
         )
         outcome: Outcome = (

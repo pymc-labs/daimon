@@ -14,7 +14,7 @@ import base64
 import os
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,7 +41,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.usage_recording import record_auxiliary_usage
 from mux.contracts.ids import Provider
 from mux.drivers.gemini import EnvironmentTransport, Transport
-from mux.drivers.selfhosted import DirectTransport, SelfHostedCompletions
+from mux.drivers.selfhosted import UNREACHED, DirectTransport, SelfHostedCompletions
 from mux.drivers.selfhosted.wire import (
     AgentMessageData,
     Event,
@@ -76,6 +76,9 @@ _ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 type Outcome = Literal["done", "stopped", "over_budget", "timed_out", "failed"]
 
 
+async def _nothing() -> None: ...
+
+
 @dataclass(frozen=True)
 class Order:
     """One model run. `files` is a .tar.gz of `repo/` and `pr/`; None: text only."""
@@ -90,6 +93,8 @@ class Order:
     stop: asyncio.Event
     #: Asked with the first answer; a text it returns is sent as one more turn.
     follow_up: Callable[[str], str | None] = lambda _text: None
+    #: Called once a run that had to wait for room, or might have, is under way.
+    started: Callable[[], Awaitable[None]] = _nothing
 
 
 @dataclass(frozen=True)
@@ -303,6 +308,8 @@ class DeepSeekWorker:
             zero_retention=True,
         )
         await session.start(request, order.stop, self.room_s)
+        if prompt is order.prompt:
+            await order.started()
         return await session.follow(turn_id, metered, order)
 
 
@@ -325,14 +332,17 @@ class _HarnessSession:
     async def start(self, request: TurnRequest, stop: asyncio.Event, room_s: float) -> None:
         """Submit a turn; one the harness has already is not run twice. Waits for room."""
         body = request.model_dump(mode="json")
-        until = time.monotonic() + room_s
+        until, lost = time.monotonic() + room_s, False
         while True:
             try:
                 await self._call("POST", "/v0/turns", body)
                 return
             except ProviderError as error:
                 late = time.monotonic() >= until or stop.is_set()
-                if late and error.category == "transient_network":
+                lost = lost or (
+                    error.category == "transient_network" and error.native_code != UNREACHED
+                )
+                if late and lost and error.category == "transient_network":
                     raise  # an answer that got lost may have started it
                 if not error.retryable or late:
                     why = error.native_code or error.category

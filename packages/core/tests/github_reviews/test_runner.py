@@ -518,6 +518,18 @@ async def test_a_worker_that_cannot_start_costs_nothing(
     assert words in world.github.comments[100], "and the comment says which"
 
 
+async def test_a_review_that_waited_says_working_only_once_it_runs(world: World) -> None:
+    await world.ask()
+    await world.drain(world.runner(Model([], error=NotStarted("full", later=True))))
+    model = Model([], wait_for_stop=True)
+    runner = world.runner(model)
+    await world.started(runner, model)
+    assert "starts by itself" in world.github.comments[100], "a new try may wait again"
+    await model.orders[0].started()
+    assert "Working on the review" in world.github.comments[100], "now it runs"
+    await runner.close()
+
+
 async def test_a_paid_review_is_posted_when_its_check_cannot_start(world: World) -> None:
     ask_id = await world.ask()
     refused = NotStarted("full", later=True)

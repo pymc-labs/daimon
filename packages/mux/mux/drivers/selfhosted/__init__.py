@@ -42,6 +42,7 @@ from mux.drivers.selfhosted.options import (
 )
 from mux.drivers.selfhosted.sessions import SelfHostedSessions
 from mux.drivers.selfhosted.transport import (
+    UNREACHED,
     DirectTransport,
     FoundryInvocationsTransport,
     TokenProvider,
@@ -53,6 +54,7 @@ from mux.errors import UnsupportedCapability
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "UNREACHED",
     "FILE_NAMESPACE",
     "SESSION_POOL_AUDIENCE",
     "Abilities",

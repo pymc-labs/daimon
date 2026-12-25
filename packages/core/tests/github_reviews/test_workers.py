@@ -34,6 +34,7 @@ from mux.drivers.selfhosted.wire import (
     ModelPrice,
     TurnRequest,
 )
+from mux.errors import ProviderError
 from mux.testing.drivers.gemini.fake import FakeTransport
 from pydantic import JsonValue, PostgresDsn, SecretStr
 from sqlalchemy import text
@@ -127,6 +128,8 @@ class Harness:
     turns: list[list[tuple[str, dict[str, JsonValue]]]]
     running: bool = False
     refusals: list[int] = field(default_factory=list[int])
+    broken: httpx.TransportError | None = None
+    """What every submit ends in."""
     late: list[tuple[str, dict[str, JsonValue]]] = field(
         default_factory=list[tuple[str, dict[str, JsonValue]]]
     )
@@ -157,6 +160,8 @@ class Harness:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/v0/turns":
+            if self.broken is not None:
+                raise self.broken
             if self.refusals:
                 return httpx.Response(self.refusals.pop(0), json={"detail": "pool_full"})
             self.requests.append(TurnRequest.model_validate_json(request.content))
@@ -318,6 +323,19 @@ async def test_a_run_the_harness_refuses_did_not_start(
         await harness.worker(committing_sessionmaker).run(given)
     assert refused.value.later is later, "only a full harness is worth another try"
     assert await ledger(committing_sessionmaker) == [], "and nothing is charged"
+
+
+async def test_only_a_submit_that_never_left_is_free(committing_sessionmaker: Sessions) -> None:
+    given = await order(committing_sessionmaker)
+    await harness_setup(committing_sessionmaker, given.tenant_id)
+    away = Harness([], broken=httpx.ConnectError("refused"))
+    with pytest.raises(NotStarted) as refused:
+        await away.worker(committing_sessionmaker).run(given)
+    assert refused.value.later, "a harness that is down is worth another try"
+    lost = Harness([], broken=httpx.ReadTimeout("no answer"))
+    with pytest.raises(ProviderError):
+        await lost.worker(committing_sessionmaker).run(given)
+    assert lost.deleted, "a run that may have started is ended"
 
 
 async def test_a_deepseek_run_nobody_reads_is_deleted_and_paid(
