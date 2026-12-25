@@ -21,8 +21,8 @@ A rotated token reaches every caller too: each credential this module writes
 carries a version stamp, and a vault whose stamp is stale (or missing) gets an
 in-place update on the next turn.
 
-Detaching a server deletes its copies from every vault of the agent
-(``forget_mirrored_mcp_token``), since the mirror itself never deletes.
+Removing a token deletes its copies from every vault of the agent too
+(``remove_agent_mcp_token``), since the mirror itself never deletes.
 
 A shared thread has no caller to mirror into, so its session mounts a vault of
 the thread's own (``sync_shared_mcp_credentials``) that holds these tokens and
@@ -44,10 +44,14 @@ import anthropic
 import structlog
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.db import allow_provider_lock_wait
+from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
+from daimon.core.errors import DaimonError
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_attach import McpServerReplaceRefusedError
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_personal_servers import hidden_mcp_server_names
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.mcp_vault import (
@@ -756,6 +760,67 @@ async def mirror_grants_into_vault(
         )
 
 
+class SharedTokenCopiesLeftError(DaimonError):
+    """The stored token is deleted, but a vault may still hold a copy; run the removal again."""
+
+
+def shared_token_refusal(
+    *, server_name: str, url: str, public_url: str | None, door_names: frozenset[str]
+) -> str | None:
+    """Why an agent can hold no shared token for this server, or None when it can.
+
+    Daimon signs in to its own server and to the data servers itself, so a vault credential
+    there is never a copy of a shared token.
+    """
+    if server_name in door_names:
+        return DOOR_CONNECTION_REFUSAL
+    return get_reserved_mcp_rejection(server_name=server_name, url=url, public_url=public_url)
+
+
+async def remove_agent_mcp_token(
+    client: AsyncAnthropic,
+    *,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    server_name: str,
+    mcp_server_url: str,
+    public_url: str | None,
+    door_names: frozenset[str],
+) -> None:
+    """Remove the agent's shared token for one server, with every vault copy of it.
+
+    Every way to remove a shared token goes through here. The stored token goes first, so the
+    relay stops using it at once and a mirror that starts later has nothing to copy. Raises
+    `SharedTokenCopiesLeftError` while a copy may be left; running it again finishes, with the
+    stored token already gone. A person's own sign-in at that URL stays, and so does every
+    vault credential for a server that takes no shared token (`shared_token_refusal`).
+    """
+    async with agent_mcp_write_lock(
+        sessionmaker, tenant_id=tenant_id, agent_id=agent_id
+    ) as session:
+        await cred_store.delete_credential(
+            session, tenant_id=tenant_id, agent_id=agent_id, mcp_server_url=mcp_server_url
+        )
+    refused = shared_token_refusal(
+        server_name=server_name, url=mcp_server_url, public_url=public_url, door_names=door_names
+    )
+    if refused is not None or not anthropic_configured(client):
+        return  # no copies to clear, or with no Anthropic key no vault that could hold one
+    try:
+        failed = await forget_mirrored_mcp_token(
+            client,
+            sessionmaker=sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            mcp_server_url=mcp_server_url,
+        )
+    except anthropic.APIError as err:
+        raise SharedTokenCopiesLeftError(type(err).__name__) from err
+    if failed:
+        raise SharedTokenCopiesLeftError(f"{len(failed)} vaults")
+
+
 async def forget_mirrored_mcp_token(
     client: AsyncAnthropic,
     *,
@@ -814,6 +879,8 @@ async def forget_mirrored_mcp_token(
                     except anthropic.NotFoundError:
                         continue
                     deleted += 1
+        except anthropic.NotFoundError:
+            continue  # the vault was deleted since it was listed, with everything in it
         except anthropic.APIError as err:
             log.warning(
                 "mcp_credentials.copy_delete_failed",

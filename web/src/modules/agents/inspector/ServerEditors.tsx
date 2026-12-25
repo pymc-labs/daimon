@@ -10,7 +10,7 @@ import { useServerToken } from "../api"
 import { cn } from "@/lib/utils"
 import { Dot, Locked, NotSupported } from "../bits"
 import { NOTHING } from "../unsupported"
-import { RULE } from "../lib"
+import { DAIMON, RULE } from "../lib"
 import type { McpServer, ToolRule } from "../types"
 import { Field, Section, type Props } from "./parts"
 import { useLocal } from "./useLocal"
@@ -47,19 +47,18 @@ export function ServerEditor({ agent, ro, update, select, server: s, changed, un
                   <span className="flex items-center gap-3">
                     {s.credential === "connected" ? <StatusDot status="healthy" label="Connected" />
                       : s.credential === "expired" ? <StatusDot status="failing" label="Expired" /> : <StatusDot status="setup" label="Not signed in" />}
-                    {!ro && s.auth === "token" && (
-                      <Button variant="outline" size="xs" className="ml-auto" disabled={token.remove.isPending} onClick={() => token.remove.mutate()}>
-                        <Trash2 />Remove
-                      </Button>
-                    )}
                   </span>
                 </Field>
               )}
-              {saved && !ro && (
+              {saved && !ro && s.key !== DAIMON && (
                 <Field label="Token">
                   <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (secret.trim()) token.save.mutate(secret.trim(), { onSuccess: () => setSecret("") }) }}>
                     <Input type="password" autoComplete="off" value={secret} placeholder={s.auth === "token" ? "*****" : "Not set"} onChange={(e) => setSecret(e.target.value)} className="h-8 font-mono text-[12.5px]" />
                     <Button type="submit" variant="outline" size="sm" disabled={!secret.trim() || token.save.isPending}>Save</Button>
+                    {/* Offered with no token saved too: a removal that failed can leave copies, and only this clears them. */}
+                    <Button type="button" variant="outline" size="sm" disabled={token.remove.isPending} onClick={() => token.remove.mutate()}>
+                      <Trash2 />Remove
+                    </Button>
                   </form>
                 </Field>
               )}

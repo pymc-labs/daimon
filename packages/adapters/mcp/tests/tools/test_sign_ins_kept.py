@@ -13,10 +13,10 @@ import pytest
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from daimon.core.agent_lifecycle import archive_agent_and_cleanup
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+from daimon.core.agent_mcp_credentials import remove_agent_mcp_token, save_agent_mcp_credential
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
-from daimon.core.stores import agent_mcp_credentials, connector_tokens, workspace_members
+from daimon.core.stores import connector_tokens, workspace_members
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.web_admin import WebAdmin, change_person
 from daimon.testing.crypto import make_fernet
@@ -67,13 +67,16 @@ async def _shared_key_saved(p: Place) -> None:
 
 async def _shared_key_removed(p: Place) -> None:
     await _shared_key_saved(p)
-    async with p.sessions.begin() as db:
-        assert await agent_mcp_credentials.delete_credential(
-            db,
-            tenant_id=p.person.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=p.person.tenant_id, ma_agent_id=_AGENT),
-            mcp_server_url=SIGN_IN_URL,
-        )
+    await remove_agent_mcp_token(
+        p.client,
+        sessionmaker=p.sessions,
+        tenant_id=p.person.tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=p.person.tenant_id, ma_agent_id=_AGENT),
+        server_name="docs",
+        mcp_server_url=SIGN_IN_URL,
+        public_url=None,
+        door_names=frozenset(),
+    )
 
 
 async def _agent_archived(p: Place) -> None:

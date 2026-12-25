@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from datetime import timedelta
 
 import httpx
@@ -22,6 +23,7 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_usage_event
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.mcp_sign_ins import SignInVaults
 from mux.testing.drivers.anthropic.ma import json_body
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -588,6 +590,7 @@ async def test_the_owner_stores_and_removes_a_servers_token(
 ) -> None:
     server = {"type": "url", "name": "notes", "url": "https://notes.example.com/mcp"}
     agents, owner, _other = await _people(db_session, mcp_servers=[server])
+    SignInVaults(agents.router)
     token = await _token(db_session_factory, owner)
     owner_id = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")
 
@@ -614,11 +617,66 @@ async def test_the_owner_stores_and_removes_a_servers_token(
     assert removed.json() == {"ok": True} and after_remove == [], "removing it signs the agent out"
 
 
+async def test_removing_a_servers_token_clears_every_vault_copy_or_says_it_did_not(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    url = "https://notes.example.com/mcp"
+    server = {"type": "url", "name": "notes", "url": url}
+    agents, owner, other = await _people(db_session, mcp_servers=[server])
+    vaults = SignInVaults(agents.router)
+    agent_id = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")
+    vaults.hold(owner.account_id, agent_id, url, kind="static_bearer")
+    vaults.hold(other.account_id, agent_id, url + "/", kind="static_bearer")
+    kept = {
+        vaults.hold(owner.account_id, uuid.uuid4(), url, kind="static_bearer"),
+        vaults.hold(owner.account_id, agent_id, "https://b.example/mcp", kind="static_bearer"),
+        vaults.hold(other.account_id, agent_id, url),
+    }
+    stuck = next(
+        v for v, held in vaults.vaults.items() if str(owner.account_id) in held["display_name"]
+    )
+    token = await _token(db_session_factory, owner)
+    path = "/api/agents/ag_w/mcp/notes/token"
+    async with _client(agents, owner.tenant_id, db_session_factory, token) as client:
+        assert (await client.put(path, json={"token": "secret"}, headers=_OWN)).status_code == 200
+        vaults.refused = {stuck}
+        partly = await client.delete(path, headers=_OWN)
+        assert partly.status_code == 502, f"a copy is left: {partly.text}"
+        assert "Choose Remove again" in partly.json()["detail"]
+        assert len(vaults.credentials) == len(kept) + 1, "the other vault is cleared meanwhile"
+        vaults.refused, vaults.refusing = set(), True
+        assert (await client.delete(path, headers=_OWN)).status_code == 502, "no vault is read"
+        vaults.refusing = False
+        done = await client.delete(path, headers=_OWN)
+    assert done.json() == {"ok": True}, "trying again finishes, with the stored key already gone"
+    assert set(vaults.credentials) == kept, "sign-ins, other servers and other agents stay"
+
+
 async def test_reserved_server_token_put_refuses_after_resolution_but_delete_works(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    server = {"type": "url", "name": "orchard-ledger", "url": "https://elsewhere.example/mcp"}
-    agents, owner, other = await _people(db_session, mcp_servers=[server])
+    """Its vault credentials are not copies of a shared token, so a removal leaves them."""
+    servers = [
+        {"type": "url", "name": "orchard-ledger", "url": "https://elsewhere.example/mcp"},
+        {"type": "url", "name": "daimon-mcp", "url": "https://daimon.example/mcp"},
+    ]
+    agents, owner, other = await _people(db_session, mcp_servers=servers)
+    agent_id = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")
+    vaults = SignInVaults(agents.router)
+    held = {
+        vaults.hold(person.account_id, agent_id, server["url"], kind="static_bearer")
+        for person in (owner, other)
+        for server in servers
+    }
+    async with db_session_factory.begin() as db:
+        for server in servers:  # stored before the server's name was reserved
+            await credentials_store.upsert_credential(
+                db,
+                tenant_id=owner.tenant_id,
+                agent_id=agent_id,
+                mcp_server_url=server["url"],
+                encrypted_token=b"old",
+            )
     settings = Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://example:example@localhost/example"},
@@ -647,7 +705,13 @@ async def test_reserved_server_token_put_refuses_after_resolution_but_delete_wor
         unknown = await client.put(
             "/api/agents/ag_w/mcp/nope/token", json={"token": "synthetic"}, headers=_OWN
         )
-        removed = await client.delete("/api/agents/ag_w/mcp/orchard-ledger/token", headers=_OWN)
+        own = await client.put(
+            "/api/agents/ag_w/mcp/daimon-mcp/token", json={"token": "synthetic"}, headers=_OWN
+        )
+        removed = [
+            await client.delete(f"/api/agents/ag_w/mcp/{server['name']}/token", headers=_OWN)
+            for server in servers
+        ]
     async with _client(
         agents, owner.tenant_id, db_session_factory, other_token, settings=settings
     ) as client:
@@ -658,13 +722,15 @@ async def test_reserved_server_token_put_refuses_after_resolution_but_delete_wor
         stored = await credentials_store.list_credentials(
             db,
             tenant_id=owner.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w"),
+            agent_id=agent_id,
         )
     assert refused.status_code == 422 and refused.json()["detail"] == (
         "This connection isn’t ready yet. Nothing was changed."
     )
     assert unknown.status_code == 404
-    assert removed.status_code == 200
+    assert [answer.status_code for answer in removed] == [200, 200]
+    assert set(vaults.credentials) == held, "Daimon's own credentials for people stay"
+    assert own.status_code == 422, "Daimon's own server takes no saved token either"
     assert no_access.status_code in (403, 404)
     assert stored == ()
 

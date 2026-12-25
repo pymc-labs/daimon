@@ -31,9 +31,14 @@ from daimon.core import (
 )
 from daimon.core.agent_catalog import CatalogModel
 from daimon.core.agent_changes import AgentChangeDeps, Change, Draft
-from daimon.core.agent_editing import DOOR_CONNECTION_REFUSAL, AgentEditError
+from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_identity import queue_agent_face
-from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+from daimon.core.agent_mcp_credentials import (
+    SharedTokenCopiesLeftError,
+    remove_agent_mcp_token,
+    save_agent_mcp_credential,
+    shared_token_refusal,
+)
 from daimon.core.agent_view import (
     AgentConfigDoc,
     AgentSummary,
@@ -57,7 +62,6 @@ from daimon.core.models_catalog import (
 )
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_drafts as drafts_store
-from daimon.core.stores import agent_mcp_credentials as credentials_store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.tenant_summary import load_tenant_summary
@@ -76,6 +80,12 @@ class Catalog(BaseModel):
     skills: list[SkillDoc]
     channels: list[agent_view.PlaceDoc]
     tools: list[ToolLabel]
+
+
+COPIES_LEFT = (
+    "Daimon no longer uses this token, but copies of it at Anthropic could not all be deleted, "
+    "so Claude agents may still use it. Choose Remove again to finish."
+)
 
 
 class Template(BaseModel):
@@ -521,8 +531,11 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             owner_id, url = await server_url(caller, agent_id, key)
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-        if key in runtime.settings.mcp_identity.door_names:
-            raise HTTPException(status_code=422, detail=DOOR_CONNECTION_REFUSAL)
+        edit = deps().edit
+        if refusal := shared_token_refusal(
+            server_name=key, url=url, public_url=edit.public_url, door_names=edit.door_names
+        ):
+            raise HTTPException(status_code=422, detail=refusal)
         await save_agent_mcp_credential(
             sessionmaker=runtime.sessionmaker,
             fernet=runtime.fernet,
@@ -541,13 +554,20 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             owner_id, url = await server_url(caller, agent_id, key)
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-        async with runtime.sessionmaker.begin() as session:
-            await credentials_store.delete_credential(
-                session,
+        edit = deps().edit
+        try:
+            await remove_agent_mcp_token(
+                edit.client,
+                sessionmaker=runtime.sessionmaker,
                 tenant_id=caller.person.tenant_id,
                 agent_id=owner_id,
+                server_name=key,
                 mcp_server_url=url,
+                public_url=edit.public_url,
+                door_names=edit.door_names,
             )
+        except SharedTokenCopiesLeftError as exc:
+            raise HTTPException(status_code=502, detail=COPIES_LEFT) from exc
         return {"ok": True}
 
     @router.get("/{agent_id}/versions")

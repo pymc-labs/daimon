@@ -20,6 +20,9 @@ export const priceLine = (m: { in_usd: number; out_usd: number; web_search?: boo
 
 export const EFFORT_LABEL = { low: "Low", medium: "Medium", high: "High", xhigh: "X-high", max: "Max" } as const
 
+/** Daimon's own MCP server, on every agent: it takes no token from people. */
+export const DAIMON = "daimon-mcp"
+
 export const RULE: Record<ToolRule, { label: string; cls: string }> = {
   allow: { label: "Allow", cls: "bg-muted text-muted-foreground" },
   ask: { label: "Ask", cls: "bg-warning/10 text-warning" },
