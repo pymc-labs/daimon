@@ -1,31 +1,27 @@
 """Migration 0273 deletes the hand-offs routing ignored: a helper's, in its agent's thread."""
 
-import importlib.util
-from pathlib import Path
-
+import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.core.stores.thread_agent_bindings import create_binding
 from daimon.testing.factories import make_tenant, make_thread_session
+from daimon.testing.migrations import load_migration
 from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-async def _upgrade(db: AsyncSession) -> None:
-    path = Path(__file__).parents[1] / "alembic/versions/0273_drop_helper_handoffs.py"
-    spec = importlib.util.spec_from_file_location("migration_0273", path)
-    assert spec and spec.loader
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
+async def _run(db: AsyncSession, step: str, slug: str) -> None:
+    migration = load_migration(slug)
     conn = await db.connection()
 
     def run(sync_conn: Connection) -> None:
         with Operations.context(MigrationContext.configure(sync_conn)):
-            migration.upgrade()
+            getattr(migration, step)()
 
     await conn.run_sync(run)
 
 
+@pytest.mark.fresh_schema
 async def test_upgrade_deletes_only_a_helpers_hand_off_in_its_agents_thread(
     db_session: AsyncSession,
 ) -> None:
@@ -79,6 +75,8 @@ async def test_upgrade_deletes_only_a_helpers_hand_off_in_its_agents_thread(
     await db_session.execute(
         text("UPDATE thread_agent_bindings SET deleted = true WHERE thread_id = 'gone'")
     )
+    # The fixture schema no longer has the table; the later drop's downgrade brings it back.
+    await _run(db_session, "downgrade", "drop_agent_helpers")
     await db_session.execute(
         text(
             "INSERT INTO agent_helpers (tenant_id, agent_id, helper_agent_id, created_at) "
@@ -86,7 +84,7 @@ async def test_upgrade_deletes_only_a_helpers_hand_off_in_its_agents_thread(
         ),
         {"t": t},
     )
-    await _upgrade(db_session)
+    await _run(db_session, "upgrade", "drop_helper_handoffs")
     left = (
         await db_session.scalars(
             text("SELECT thread_id FROM thread_agent_bindings WHERE tenant_id = :t"), {"t": t}

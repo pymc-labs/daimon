@@ -138,6 +138,12 @@ def room_admission_db_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("daimon.core.discord_admission._SEND_MARGIN_S", 3.0)
 
 
+@pytest.fixture
+def fire_error_write_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the write of a failed run room on a slow machine; no test waits this limit out."""
+    monkeypatch.setattr("daimon.core.fire.failure.FIRE_ERROR_WRITE_TIMEOUT_S", 10.0)
+
+
 @pytest.fixture(autouse=True)
 def _cancel_background_work() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
     """Card edits and agent face renders finish in the background; one test's stalled

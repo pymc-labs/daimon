@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .test_main import _make_test_settings  # pyright: ignore[reportPrivateUsage]
 
 
+@pytest.mark.usefixtures("fire_error_write_budget")
 @pytest.mark.parametrize(
     "case",
     [
