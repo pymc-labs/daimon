@@ -51,8 +51,8 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
   thread turns a built-in off. Workspace export and import.
   Switching off one of bash, read, edit, write, grep or glob removes all six,
   since the provider has one execution tool. A connector that
-  OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
-  is off there, as is a web search that must ask first. They lack
+  OpenAI's size limit cannot hold (said once), or whose tool names clash with
+  Gemini's, is off there, as is web search that asks first. They lack
   repository checkouts.
 - **Without an Anthropic key:** memory, except on self-hosted.
 
@@ -156,10 +156,6 @@ OpenAI and Gemini memory shows as needing setup.
   except one made before this release for an agent on Claude, which needs one
   last Reconnect. `github` reaches the agent's repositories with App tokens for
   that reply. Self-hosted agents get them too.
-  A server that checks [who is calling](mcp-servers.md#let-a-server-verify-who-is-calling)
-  works on OpenAI and Gemini when it names the agent, and never when self-hosted.
-  OpenAI holds only so many connection names: those that do not fit are left out, and the
-  agent says so once.
   The provider receives what the connectors return, their briefing included;
   the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's

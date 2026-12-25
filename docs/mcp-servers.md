@@ -187,20 +187,8 @@ Set `channel_scoped: false` when the server checks the asker and place on every 
 When all their relays set it, agents keep normal memory and sessions and can recall information in other channels.
 Existing conversations keep their limits until `/new`. Remove the key before rolling back to a release that rejects it.
 
-Agents on OpenAI and Gemini use the relay too, with the `mcp_connector_relay` feature on.
-Daimon checks the reply's own credential and signs inside Daimon, so neither the provider nor
-the model gets a second credential or the signature. The rules are Claude's, and stricter in
-these ways:
-
-- The server must name the agent in `agents`. Without a list it stays closed there.
-- The caller must be proven: a person's own message, a queued turn in its own thread, or a
-  live routine or workflow step that posts in a room. A held reply, a shared thread, a
-  helper and a run into a private chat are refused.
-- A write waits for Daimon's Approve card, and an unattended run makes only the calls its
-  rules allow.
-
-Self-hosted agents can't use the relay. `daimon mcp signed-pairs` lists each agent and server,
-and whether the pair opens on OpenAI or Gemini. It only reads.
+[Stricter rules](outside-people.md#signed-servers-on-openai-and-gemini) apply on OpenAI
+and Gemini.
 
 ### Prepare and check a signed receiver
 

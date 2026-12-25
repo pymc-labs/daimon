@@ -74,6 +74,7 @@ from structlog.testing import capture_logs
 from .test_identity_relay import OWNER, QUICK, SECRET, SERVER, _Person, _person, _routine, _token
 from .test_identity_relay_access import _switch
 from .test_identity_relay_room import BY_MARK, CONTAINED, TEAM, _facts
+from .test_identity_relay_wake import _continuation
 from .test_identity_relay_workflow import _person as _workflow_person
 from .test_identity_relay_workflow import _running
 
@@ -665,6 +666,25 @@ async def test_a_routines_run_is_signed_as_that_routine_while_it_stays_as_it_beg
         await _facts(case.sessions, case.person, {ROOM: TEAM})
         await _sql(case, "UPDATE routines SET trigger_message = 'something else'")
         assert not await case.ask() and len(case.upstream.requests) == sent, "edited since"
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_a_queued_turn_in_its_own_thread_is_signed_with_its_reason_and_no_person(
+    db_session_factory: Sessions, provider: Provider
+) -> None:
+    async with _case(db_session_factory, provider) as case:
+        await _continuation(case.sessions, case.person, grant="g-wake")
+        case.credential = await _provider_token(
+            case.sessions, case.person, provider, grant="g-wake"
+        )
+        case.server = LISTED.model_copy(update={"agents": ("Helper",)})
+        await _facts(case.sessions, case.person, {ROOM: TEAM, "thr-1": TEAM})
+        await case.rpc("tools/list")
+        token = case.upstream.requests[-1].headers["authorization"].removeprefix("Bearer ")
+        claims = pyjwt.decode(
+            token, case.key.public_key(), algorithms=["EdDSA"], audience=LISTED.audience
+        )
+        assert claims["wake"] == "timer" and claims.get("sub") != "discord:user-1", claims
 
 
 async def _fire_over(case: Case) -> None:
