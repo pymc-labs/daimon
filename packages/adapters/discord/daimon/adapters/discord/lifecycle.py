@@ -66,7 +66,11 @@ from daimon.adapters.discord.tables import render_discord_tables
 from daimon.adapters.discord.thread_gone import ThreadStopped
 from daimon.core.agent_post_identity import fallback_name_prefix
 from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
+from daimon.core.audience_refusal import (
+    AUDIENCE_CONTAINED,
+    AUDIENCE_UNCONFIRMED,
+    ROOM_ACCESS_CHANGED,
+)
 from daimon.core.channel_budget import balance_footer
 from daimon.core.cost_footer import cost_footer_shown
 from daimon.core.features.model_input import ANSWER_MESSAGES
@@ -138,7 +142,7 @@ DeleteFn = Callable[[discord.Message], Awaitable[None]]
 
 _DEBOUNCE_S = 10.0
 #: Room-gate refusals that end a turn's output quietly: the turn's end renders them once.
-_GATE_STOPS = frozenset({AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED})
+_GATE_STOPS = frozenset({AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED, ROOM_ACCESS_CHANGED})
 _PROGRESS_SETTLE_S = 5.0
 _TERMINAL_EDIT_S = 10.0
 _REPAIR_EDIT_S = 120.0

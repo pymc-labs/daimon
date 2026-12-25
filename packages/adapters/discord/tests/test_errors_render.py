@@ -340,16 +340,24 @@ def test_neutral_provider_failures_map_to_their_cause(
     assert render_error(wrapped, request_id=TEST_RID) == f"{expected}\n\n{REF}"
 
 
-def test_a_turn_stopped_by_a_room_that_became_contained_gets_a_short_notice_not_an_error() -> None:
-    from daimon.adapters.discord.errors import AUDIENCE_STOPPED
-    from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        ("audience_contained", "Answer stopped: people outside the team can see this room now."),
+        (
+            "room_access_changed",
+            "Answer stopped: this room's data access changed while I was answering. Ask again to continue.",
+        ),
+    ],
+)
+def test_a_room_stop_shows_its_own_reason_without_an_error_ref(detail: str, expected: str) -> None:
     from daimon.core.turn.errors import AdmissionDenied
 
-    denied = AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+    denied = AdmissionDenied(reason="invoker_not_allowed", detail=detail)
 
     for error in (denied, TurnError(kind="upstream", cause=denied)):
         text = render_error(error, request_id=TEST_RID)
-        assert text == AUDIENCE_STOPPED
+        assert text == expected
         assert "went wrong" not in text and "Ref" not in text
     # Any other admission refusal keeps the generic text.
     other = AdmissionDenied(reason="invoker_not_allowed")

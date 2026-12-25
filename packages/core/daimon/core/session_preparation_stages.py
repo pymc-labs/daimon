@@ -160,6 +160,7 @@ class FreshSessionFactory(Protocol):
         transfer_file_id: str | None = None,
         transfer_kind: TransferKind | None = None,
         fresh_start: bool = False,
+        space_binding: str | None = None,
     ) -> FreshSession: ...
 
 

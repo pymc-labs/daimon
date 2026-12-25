@@ -114,9 +114,11 @@ def test_unsettled_lists_each_estimated_loss_not_billed_since_with_its_model(
         journal.close()
 
 
+@pytest.mark.parametrize("unusable", [False, True])
 def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once(
-    tmp_path: Path,
+    tmp_path: Path, unusable: bool
 ) -> None:
+    """Or, for an unusable record, the estimate naming no generation: nothing asks again."""
     journal = Journal(tmp_path)
     request = TurnRequest.model_validate(turn())
     usage: dict[str, JsonValue] = {
@@ -129,6 +131,8 @@ def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once
         "generation_id": "gen-1",
     }
     estimate, record = {**usage, "estimated": True}, {**usage, "output_tokens": 2}
+    if unusable:
+        record = {**estimate, "generation_id": None}
     try:
         journal.claim(request)
         journal.append(request, "model_request_started", {"request_id": "r1", "model": "m"})

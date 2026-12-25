@@ -27,6 +27,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
 from daimon.testing.stopped_clock import stopped_clock
+from mux.contracts.ids import Page
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -664,7 +665,7 @@ class _SavedFiles:
     def __init__(self) -> None:
         self.deleted: list[str] = []
 
-    async def list(self, scope: Any, session: Any, *, page: Any) -> SimpleNamespace:
+    async def list(self, scope: Any, session: Any, *, page: Any) -> Page[Any]:
         ref = SimpleNamespace(id="out_1")
         report = SimpleNamespace(
             ref=ref,
@@ -673,7 +674,7 @@ class _SavedFiles:
             size_bytes=3,
             max_download_bytes=None,
         )
-        return SimpleNamespace(data=[] if self.deleted else [report], has_more=False)
+        return Page[Any](data=() if self.deleted else (report,))
 
     async def download(self, scope: Any, ref: Any) -> AsyncIterator[bytes]:
         yield b"a,b"

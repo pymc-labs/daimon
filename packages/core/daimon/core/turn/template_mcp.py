@@ -5,8 +5,8 @@ MCP toolset without any operator credential. Each turn mints one registered call
 credential in memory: the requesting person's account with the agent's
 chat-execution authority (an admin acts as themselves, as on a native chat
 turn; roles are re-read live by the server), surface `provider_turn` (the server
-refuses it gated and publishing tools), living at most min(turn deadline + 60 s,
-900 s). It is checked against the consented catalogue before use, and `finalize`
+refuses it gated and publishing tools), living at most the turn's remaining time
+plus 60 seconds. It is checked against the consented catalogue before use, and `finalize`
 revokes it and reads that back.
 
 An operator-pinned credential file cannot carry a turn's own flags, so a held or
@@ -18,11 +18,19 @@ the held allowlist), the Slack turn context, and the origin's read-only stamp.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+from daimon.core.lead_intake_execution import (
+    WorkflowExecution,
+    current_intake_execution,
+    current_routine_fire,
+)
+from daimon.core.own_tools import ROOM_WINDOW_TOOLS, ROUTINE_RUN_TOOLS
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.turn.ceiling import PROVIDER_TURN_TOKEN_MAX_TTL_S
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_origin import current_execution_origin_id
 from mux.errors import ScopeViolation
@@ -35,6 +43,10 @@ if TYPE_CHECKING:
     from mux.contracts.ids import Provider, Scope
     from mux.contracts.resources import AgentSpec
     from pydantic import JsonValue
+
+
+RENEW_INTERVAL_S = 30
+RENEW_TTL = timedelta(seconds=150)
 
 
 def needs_turn_credential(admission: Admission) -> bool:
@@ -110,6 +122,7 @@ class TemplateMCPCredential:
 
     The host sets `catalogue` once the counterpart is verified (`consented_catalogue`)
     and clears it whenever verification restarts; nothing resolves without it.
+    `label` is the host's own for a template, and another for a pinned deployment.
     `scope` is the asker's; `session_scope`, a shared thread's owner's, keys the session.
     """
 
@@ -125,7 +138,22 @@ class TemplateMCPCredential:
         self._session_scope = session_scope or scope
         self.catalogue: frozenset[str] | None = None
         self._minted: tuple[str, UUID] | None = None
+        self._renewal: asyncio.Task[None] | None = None
+        self._running = False
+        self._unattended = False
         self._bound = False
+
+    def start_turn(self, unattended: bool) -> None:
+        """Start renewal only inside the runner's finalizer-guarded block."""
+        self._running = True
+        self._unattended = unattended
+        self._start_renewal()
+
+    def _start_renewal(self) -> None:
+        if self._running and self._minted is not None and self._renewal is None:
+            self._renewal = asyncio.create_task(
+                self._renew(), name="provider_turn.credential_renew"
+            )
 
     async def resolve(self, authorized: Scope, reference: str, destination: str) -> str:
         from daimon.core.ma_identity import derive_agent_uuid
@@ -145,6 +173,7 @@ class TemplateMCPCredential:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP."""
         from daimon.core.connector_relay import daimon_destination
         from daimon.core.mcp_auth import (
+            TEMPLATE_TURN_LABELS,
             mint_agent_mcp_token,
             token_jti,
             validate_agent_mcp_token,
@@ -173,7 +202,7 @@ class TemplateMCPCredential:
             try:
                 return await self._bind(self._minted[0], agent_id=agent_id)
             except (OSError, ValueError):
-                await self.finalize()
+                await self._discard()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
         step = current_workflow_step()
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
@@ -183,8 +212,15 @@ class TemplateMCPCredential:
             expected = expected | step_tools_for(admission.hold)
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = admission.toolset.hidden_daimon_tools
+        fire = current_routine_fire()
+        if fire is not None:
+            # A run is listed a few tools no chat is; the catalogue was read as a chat's.
+            hidden = hidden | ROUTINE_RUN_TOOLS | ROOM_WINDOW_TOOLS
         now = request.now()
-        ttl_s = min(int(max((request.deadline - now).total_seconds(), 0.0)) + 60, 900)
+        ttl_s = min(
+            int(max((request.deadline - now).total_seconds(), 0.0)) + 60,
+            PROVIDER_TURN_TOKEN_MAX_TTL_S,
+        )
         secret = request.deps.mcp.jwt_secret.get_secret_value().encode()
         tenant, account = UUID(scope.tenant_id), UUID(scope.account_id)
         async with request.deps.sessionmaker.begin() as db:
@@ -208,8 +244,12 @@ class TemplateMCPCredential:
                 host_builtins=host_builtins_allowed(),
                 # An agent step's run and lane, so its decider and claims apply.
                 workflow_execution=step,
+                # A routine's fire, so the server knows the run for one.
+                routine_fire=fire,
+                template_turn=self._label in TEMPLATE_TURN_LABELS,
             )
         self._minted = token, token_jti(token)
+        self._start_renewal()
         try:
             await validate_agent_mcp_token(
                 request.deps.sessionmaker,
@@ -233,9 +273,35 @@ class TemplateMCPCredential:
                 raise ValueError("target MCP catalogue differs from captured source")
             token = await self._bind(token, agent_id=agent_id)
         except (OSError, ValueError):
-            await self.finalize()
+            await self._discard()
             raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
         return token
+
+    async def _renew(self) -> None:
+        """Renew only while this turn owns the credential; a missed write retries next tick."""
+        import structlog
+        from daimon.core.stores.mcp_tokens import renew_provider_turn_token
+
+        assert self._minted is not None
+        jti = self._minted[1]
+        while True:
+            await asyncio.sleep(RENEW_INTERVAL_S)
+            try:
+                async with self._request.deps.sessionmaker.begin() as db:
+                    await renew_provider_turn_token(
+                        db,
+                        jti=jti,
+                        now=self._request.now(),
+                        ttl=RENEW_TTL,
+                        unattended=self._unattended,
+                    )
+                # A roster replacement can briefly omit a member whose join
+                # event is still being replayed. Keep trying until finalize;
+                # the conditional UPDATE cannot revive a revoked row.
+            except Exception as error:
+                structlog.get_logger(__name__).warning(
+                    "template_mcp.renew_failed", error_type=type(error).__name__
+                )
 
     async def _bind(self, token: str, *, agent_id: UUID) -> str:
         """Bind `token` to the executing turn, if one runs (unchanged otherwise)."""
@@ -264,7 +330,23 @@ class TemplateMCPCredential:
         return token
 
     async def finalize(self) -> None:
-        """Revoke this turn's MCP credential and close what the relay opened under it."""
+        """The turn ended: discard its credential and renew no other."""
+        self._running = False
+        await self._discard()
+
+    async def _discard(self) -> None:
+        """Revoke this turn's MCP credential and close what the relay opened under it.
+
+        A mint that failed ends here too; a later one in the same turn is renewed."""
+        if self._renewal is not None:
+            self._renewal.cancel()
+            try:
+                await self._renewal
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
+            self._renewal = None
         if self._minted is None:
             return
         await end_turn_credential(self._request, self._minted[1])

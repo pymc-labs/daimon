@@ -51,8 +51,8 @@ An OpenAI, Gemini or self-hosted agent that has them gets short open equivalents
   thread turns a built-in off. Workspace export and import.
   Switching off one of bash, read, edit, write, grep or glob removes all six,
   since the provider has one execution tool. A connector that
-  OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
-  is off there, as is a web search that must ask first. They lack
+  OpenAI's size limit cannot hold (said once), or whose tool names clash with
+  Gemini's, is off there, as is web search that asks first. They lack
   repository checkouts.
 - **Without an Anthropic key:** memory, except on self-hosted.
 
@@ -277,30 +277,33 @@ for OpenAI:
 ]
 ```
 
-`platform`, `channel_id` and `account_id` accept `"*"`. A row with `"*"` on all
-three covers every channel and account in its tenant, which is what
-`daimon openai init` writes. `tenant_id` and `profile` never accept `"*"`, so a
-row can never serve another tenant. A narrower row wins over a wildcard row.
-Two equally specific rows, or rows naming different fields, are refused as
-ambiguous. Unknown fields, a stale digest or a missing resource are refused too.
+`platform`, `channel_id` and `account_id` accept `"*"`; `daimon openai init`
+writes a wildcard row for one tenant. `tenant_id` and `profile` require exact
+values. A narrower row wins. Equally specific rows, or rows naming different
+fields, are refused as ambiguous. So are unknown fields, stale digests and
+missing resources.
 
 An optional `spend_limit_usd_cents` caps each reply, not the whole session. OpenAI
 refuses a native session spend limit, so the host enforces it: it prices the reply's
-usage while it runs (container time not counted), stops it once the limit is passed
-and tells the agent next time. A reply sums its requests, so it counts at the base
+usage while it runs (container time not counted), stops it past the limit and tells
+the person, then the agent. A reply sums its requests, so it counts at the base
 rates past 272k input tokens; only one request known to pass that takes the model's
 long-context rates. The host refuses `OPENAI_CUSTOM_HEADERS` for configured OpenAI
 runtimes so ambient headers cannot replace the channel's key or project.
 
 ## Run on Gemini
 
-Gemini has no provisioning command. The published image includes the
-`daimon-mux[gemini]` extra.
-With `DAIMON_CHANNEL_GEMINI_KEY` set, Gemini runs with no runtime file row.
+Gemini needs no provisioning command or runtime file row when
+`DAIMON_CHANNEL_GEMINI_KEY` is set. The image includes `daimon-mux[gemini]`.
 Google keeps agents and conversations per Google project. After a key from
 another project replaces it, Daimon makes each template agent again on its next
 message. Each conversation continues in a fresh session that starts from Daimon's
 transcript.
+
+Gemini sends a run's new files under `outputs/`, or else new visible
+work files outside dependency, build and cloned repository folders. A chat reply
+sends at most ten. Other work files never follow: ask for them in `outputs/`.
+
 Add a row to the runtime file, which can hold both providers, only to override
 project, spend holds or storage:
 

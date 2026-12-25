@@ -99,6 +99,7 @@ class _Outputs:
     """A provider session's workspace: `FILE` when the turn made files."""
 
     session_id = "ses_p"
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     def __init__(self, files: bool) -> None:
         self.files = files

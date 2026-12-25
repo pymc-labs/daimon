@@ -94,6 +94,7 @@ from daimon.core.turn.io import (
     TurnConnectionLost,
     TurnIO,
     TurnStream,
+    WaitsForRoom,
     turn_io,
 )
 from daimon.core.turn.lifecycle import (
@@ -152,6 +153,7 @@ log = structlog.get_logger(__name__)
 # user's message is handed to the provider, so the caller knows whether a failed
 # turn ever sent it (and may put back what it would have carried).
 SEND_ATTEMPTED: ContextVar[list[bool] | None] = ContextVar("turn_send_attempted", default=None)
+SEND_SUCCEEDED: ContextVar[list[bool] | None] = ContextVar("turn_send_succeeded", default=None)
 
 # Nested executions can inherit this value while sharing the same restrictions.
 # Only the execution with this exact flags object owns the binding.
@@ -548,10 +550,14 @@ async def _send_decision_batch(
     try:
         if cancel.is_set():
             raise _InterruptInConsume()
-        if (gate := unattended_gate.get()) is not None:
+        gate, room = unattended_gate.get(), io if isinstance(io, WaitsForRoom) else None
+        if gate is not None or room is not None:
 
             async def run_gate() -> None:
-                await gate()
+                if room is not None:
+                    await room.wait_for_room()
+                if gate is not None:
+                    await gate()
 
             cancel_task = asyncio.create_task(cancel.wait(), name="turn.gate_cancel_waiter")
             try:
@@ -644,11 +650,23 @@ class _Silence:
     last_native: float = dataclasses.field(default_factory=time.monotonic)
     # The last status a read returned: a rescheduling session is not silent.
     status: str | None = None
+    # A decision the provider waits for, not one it owes: nothing is measured meanwhile.
+    deciding: bool = False
 
     def heard(self, *, native: bool) -> None:
         self.last_frame = time.monotonic()
         if native:
             self.last_native = self.last_frame
+
+    @contextlib.contextmanager
+    def on_us(self) -> Iterator[None]:
+        """The provider is waiting for this turn's decision; its silence starts after it."""
+        self.deciding = True
+        try:
+            yield
+        finally:
+            self.deciding = False
+            self.heard(native=True)
 
 
 def _tool_open(state: TurnState) -> bool:
@@ -661,14 +679,16 @@ async def _watch_silence(
     """Log `turn.would_stall` once per step per turn, at that much provider silence.
 
     Silence is time since the last event the provider sent; usage-only frames
-    do not count. Every step is logged, with whether a tool call was open and
-    the last status read, so a long healthy tool run or a rescheduling session
-    can be told apart when the numbers are read. A backend that hides its own
-    tool previews (OpenAI's provider-side tools) shows `tool_open` false.
+    do not count, nor does the wait for an approval. Every step is logged, with
+    whether a tool call was open and the last status read, so a long healthy tool
+    run or a rescheduling session can be told apart when the numbers are read. A
+    backend that hides its own tool previews (OpenAI's provider-side tools) shows `tool_open` false.
     """
     fired = set[float]()
     while True:
         await asyncio.sleep(_WOULD_STALL_TICK_S)
+        if silence.deciding:
+            continue
         now = time.monotonic()
         silent_s = now - silence.last_native
         for step in _WOULD_STALL_STEPS_S:
@@ -1055,6 +1075,9 @@ async def run_turn(
             send_check_token = initial_send_check.set(before_send)
             try:
                 await io.send(batch)
+                succeeded = SEND_SUCCEEDED.get()
+                if succeeded is not None:
+                    succeeded.append(True)
                 context_input.accepted()
             except _anthropic.BadRequestError as err:
                 if _AWAITING_CONFIRMATIONS in str(err) and unwedge_attempts[0] == 0:
@@ -1537,37 +1560,38 @@ async def _pump(
                                     pending_confirmation_reconnects = 0
                                     pending_confirmation_retry_ids = frozenset()
                                     confirmed_tool_use_ids.update(fresh)
-                                    decisions = await _decide_or_refuse_on_cancel(
-                                        tool_confirmation,
-                                        state_cell[0],
-                                        fresh,
-                                        cancel=cancel,
-                                        io=io,
-                                        session_id=session_id,
-                                    )
-                                    # Safe to send here (and only here on this
-                                    # branch): `status` just came back
-                                    # `idle` from the `sessions.retrieve` above,
-                                    # i.e. the session is NOT running — the same
-                                    # not-running precondition the live loop's
-                                    # send documents (a bare `user.*` event sent
-                                    # into a RUNNING session returns HTTP 200 and
-                                    # is silently ignored). A `terminated`
-                                    # session cannot accept events at all, so it
-                                    # is deliberately excluded from this branch
-                                    # and keeps the unchanged finalize path.
-                                    #
-                                    # The fresh-ids guard prevents a
-                                    # confirm-reconnect-confirm spin. A later
-                                    # duplicate has no fresh ids and enters
-                                    # the bounded echo wait below.
-                                    await _send_decision_batch(
-                                        decisions,
-                                        fresh=fresh,
-                                        cancel=cancel,
-                                        io=io,
-                                        session_id=session_id,
-                                    )
+                                    with silence.on_us():
+                                        decisions = await _decide_or_refuse_on_cancel(
+                                            tool_confirmation,
+                                            state_cell[0],
+                                            fresh,
+                                            cancel=cancel,
+                                            io=io,
+                                            session_id=session_id,
+                                        )
+                                        # Safe to send here (and only here on this
+                                        # branch): `status` just came back
+                                        # `idle` from the `sessions.retrieve` above,
+                                        # i.e. the session is NOT running — the same
+                                        # not-running precondition the live loop's
+                                        # send documents (a bare `user.*` event sent
+                                        # into a RUNNING session returns HTTP 200 and
+                                        # is silently ignored). A `terminated`
+                                        # session cannot accept events at all, so it
+                                        # is deliberately excluded from this branch
+                                        # and keeps the unchanged finalize path.
+                                        #
+                                        # The fresh-ids guard prevents a
+                                        # confirm-reconnect-confirm spin. A later
+                                        # duplicate has no fresh ids and enters
+                                        # the bounded echo wait below.
+                                        await _send_decision_batch(
+                                            decisions,
+                                            fresh=fresh,
+                                            cancel=cancel,
+                                            io=io,
+                                            session_id=session_id,
+                                        )
                                     log.info(
                                         "turn.tool_confirmation.sent",
                                         session_id=session_id,
@@ -1617,6 +1641,7 @@ async def _pump(
                 render_once=_render_once,
                 session_id=session_id,
                 phase=err.phase,
+                cause=err.__cause__,
                 renders_failed=renders_failed_cell[0],
             )
         except _InterruptInConsume:
@@ -2015,7 +2040,7 @@ async def _consume_with_reconnect(
     billed_event_ids: set[str],
     stream_read_timeout_s: float,
     now: Callable[[], datetime],
-    silence: _Silence | None = None,
+    silence: _Silence,
 ) -> None:
     """One attempt at the consume leg. On retry, replay + re-fold first."""
     if cancel.is_set():
@@ -2166,8 +2191,7 @@ async def _consume_with_reconnect(
                         causes=backend_refusal_causes(error),
                     )
                     continue
-                if silence is not None:
-                    silence.status = status
+                silence.status = status
                 if status in {"running", "rescheduling"}:
                     # A provider whose stream omits what a status read stores
                     # (Gemini: a running interaction's usage) replays it from
@@ -2184,8 +2208,7 @@ async def _consume_with_reconnect(
             try:
                 item = fetched.result()
                 event = item.native
-                if silence is not None:
-                    silence.heard(native=event is not None)
+                silence.heard(native=event is not None)
             except StopAsyncIteration:
                 # Clean close, no terminal event: not itself completion.
                 # The `finally` below closes the abandoned stream; hand the
@@ -2300,27 +2323,28 @@ async def _consume_with_reconnect(
                             # wait races the cancel signal. Stop leaves calls
                             # paused for unattended or read-bound executions
                             # and refuses pending calls for other executions.
-                            decisions = await _decide_or_refuse_on_cancel(
-                                tool_confirmation,
-                                state_cell[0],
-                                fresh,
-                                cancel=cancel,
-                                io=io,
-                                session_id=session_id,
-                            )
-                            # Safe to send here (and ONLY here): this is a
-                            # `requires_action` idle, i.e. the session is
-                            # NOT running. A bare `user.*` event sent into a
-                            # RUNNING session returns HTTP 200 and is
-                            # silently ignored (measured 2026-08-26) -- never
-                            # move this send to a running-session position.
-                            await _send_decision_batch(
-                                decisions,
-                                fresh=fresh,
-                                cancel=cancel,
-                                io=io,
-                                session_id=session_id,
-                            )
+                            with silence.on_us():
+                                decisions = await _decide_or_refuse_on_cancel(
+                                    tool_confirmation,
+                                    state_cell[0],
+                                    fresh,
+                                    cancel=cancel,
+                                    io=io,
+                                    session_id=session_id,
+                                )
+                                # Safe to send here (and ONLY here): this is a
+                                # `requires_action` idle, i.e. the session is
+                                # NOT running. A bare `user.*` event sent into a
+                                # RUNNING session returns HTTP 200 and is
+                                # silently ignored (measured 2026-08-26) -- never
+                                # move this send to a running-session position.
+                                await _send_decision_batch(
+                                    decisions,
+                                    fresh=fresh,
+                                    cancel=cancel,
+                                    io=io,
+                                    session_id=session_id,
+                                )
                             log.info(
                                 "turn.tool_confirmation.sent",
                                 session_id=session_id,
@@ -2616,10 +2640,11 @@ async def _finalize_interrupted(
     render_once: RenderOnce,
     session_id: str,
     phase: InterruptPhase,
+    cause: BaseException | None,
     renders_failed: int,
 ) -> TurnState:
     log.info("turn.interrupt.during_reconnect", session_id=session_id, phase=phase)
-    turn_err = TurnError(kind="interrupted", message=f"interrupted during {phase}")
+    turn_err = TurnError(kind="interrupted", message=f"interrupted during {phase}", cause=cause)
     state_cell[0] = dataclasses.replace(
         state_cell[0],
         error=turn_err,

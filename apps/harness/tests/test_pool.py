@@ -48,7 +48,7 @@ from daimon_harness.relay import MAX_BODY_BYTES, USAGE_UNKNOWN, VIDEO_BODY_BYTES
 from daimon_harness.service import capabilities, create_app
 from fastapi import HTTPException
 from mux.drivers.selfhosted.transport import sandbox_id
-from mux.drivers.selfhosted.wire import ModelEntry
+from mux.drivers.selfhosted.wire import IF_ROOM, ModelEntry
 from mux.testing.fake_model_server import say
 from mux.testing.fake_model_server.runner import serve
 from starlette.requests import ClientDisconnect, Request
@@ -127,6 +127,8 @@ class Containers:
     seen: list[Seen] = field(default_factory=list[Seen])
     started: list[str] = field(default_factory=list[str])
     broken: bool = False
+    held: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
+    """Each key's paths that do not answer while they are here, and "launch" for its start."""
     adapter: Callable[[Mapping[str, str]], ModelAdapter] = lambda env: FakeModelAdapter()
 
     async def launch(self, key: str, env: Mapping[str, str]) -> Callable[[], Awaitable[None]]:
@@ -136,6 +138,7 @@ class Containers:
             async def nothing() -> None: ...
 
             return nothing
+        await self.wait(key, "launch")
         app = create_app(
             home=self.root / "homes" / key, token=env["HARNESS_TOKEN"], adapter=self.adapter(env)
         )
@@ -152,16 +155,22 @@ class Containers:
                 await asyncio.sleep(0.01)
 
         async def stop() -> None:
+            self.held = {(held, path) for held, path in self.held if held != key}
             server.should_exit = True
             await asyncio.wait_for(task, timeout=10)
 
         return stop
+
+    async def wait(self, key: str, path: str) -> None:
+        while (key, path) in self.held:
+            await asyncio.sleep(0.01)
 
     def recording(self, app: ASGIApp, key: str) -> ASGIApp:
         async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
             if scope["type"] == "http":
                 headers = {k.decode(): v.decode() for k, v in scope["headers"]}
                 self.seen.append(Seen(key, scope["path"], headers))
+                await self.wait(key, scope["path"])
             await app(scope, receive, send)
 
         return wrapped
@@ -397,6 +406,41 @@ async def test_a_turn_runs_in_its_own_container_behind_a_derived_bearer(setup: S
     reply = await setup.client.get(events())
     assert [e["type"] for e in reply.json()["events"]][-1] == "turn_ended"
     assert setup.containers.started == [KEY], "a running conversation is reused"
+
+
+@pytest.mark.parametrize(
+    ("pin", "url", "status"),
+    [
+        (None, "https://mcp.example/mcp", 202),
+        ("https://mcp.example/mcp", "https://mcp.example/mcp", 202),
+        ("https://mcp.example/mcp", "https://other.example/mcp", 422),
+    ],
+)
+async def test_a_turn_with_daimons_mcp_server_runs_on_what_the_pool_passes(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, pin: str | None, url: str, status: int
+) -> None:
+    """A conversation takes Daimon's MCP address from the turn, or only the manager's pin."""
+    name = "HARNESS_DAIMON_MCP_URL"
+    setup.pool.passed = passed_environment({} if pin is None else {name: pin})
+
+    def adapter(env: Mapping[str, str]) -> FakeModelAdapter:
+        monkeypatch.delenv(name, raising=False)  # the container's environment, and nothing else
+        for passed in {name} & set(env):
+            monkeypatch.setenv(passed, env[passed])
+        return FakeModelAdapter()
+
+    setup.containers.adapter = adapter
+    headers = {"Authorization": "DAIMON_MCP_AUTHORIZATION"}
+    body = {
+        **turn("hello"),
+        "mcp_servers": [{"name": "daimon-mcp", "url": url, "headers_env": headers}],
+    }
+    reply = await setup.client.post(
+        "/v0/turns?session_id=session-1",
+        json=body,
+        headers={**JSON, "X-Daimon-MCP-Authorization": "Bearer mcp-grant"},
+    )
+    assert reply.status_code == status, reply.text
 
 
 async def test_healthz_answers_without_starting_and_forwards_when_running(setup: Setup) -> None:
@@ -686,12 +730,15 @@ async def test_a_container_asks_only_for_what_its_conversations_requests_named(
         assert (reply.status_code, reply.json()) == (403, {"detail": "model_not_requested"})
     assert setup.upstream.seen == [], "nothing refused reached a provider"
     setup.upstream.answer = lambda _: httpx.Response(
-        200, json={**CHAT_REPLY, "id": "gen-body"}, headers={"x-generation-id": "gen-head"}
+        200,
+        json={**CHAT_REPLY, "id": "gen-body"},
+        headers={"x-generation-id": "gen-head", "retry-after": "2"},
     )
     reply = await setup.conversations.post(
         f"/p/{key(1)}/local/{chat}", json={"model": "tiny"}, headers=own
     )
     assert reply.status_code == 200 and reply.headers["x-generation-id"] == "gen-head"
+    assert reply.headers["retry-after"] == "2", "the container waits as the provider asked"
     record = {"total_cost": 0.5}
     setup.upstream.answer = lambda _: httpx.Response(200, json={"data": record})
     other = {"Authorization": f"Bearer {setup.token(key(2), 'pool')}"}
@@ -920,6 +967,36 @@ async def test_a_busy_container_is_kept_and_a_crashed_one_removed(setup: Setup) 
     assert KEY not in setup.runtime.containers and setup.pool.running() == []
 
 
+async def test_a_container_that_died_is_started_again_for_the_next_message(setup: Setup) -> None:
+    """The message that finds it gone runs, once, and requests beside it share the start."""
+    url = "/v0/turns?session_id=session-1"
+    await setup.client.post(url, json=turn("hello"), headers=SSE)
+    await until_state(setup, KEY, "idle")
+    await setup.runtime.crash(KEY)
+    reply, listed = await asyncio.gather(
+        setup.client.post(url, json=turn("hello", turn_id="turn-2", key="key-2"), headers=SSE),
+        setup.client.get(events()),
+    )
+    assert (reply.status_code, listed.status_code) == (200, 200)
+    assert "turn_ended" in reply.text
+    assert setup.containers.started == [KEY, KEY], "started again once"
+    after = (await setup.client.get(events())).json()["events"]
+    ended = [e["turn_id"] for e in after if e["type"] == "turn_ended"]
+    assert ended == ["turn-1", "turn-2"], "each message ran once, with the first still there"
+    assert setup.pool.conversations[KEY].in_flight == 0
+
+
+async def test_a_container_that_does_not_come_back_gives_the_slot_back(setup: Setup) -> None:
+    await setup.client.get(events())
+    await setup.runtime.crash(KEY)
+    setup.pool.config = replace(setup.pool.config, start_timeout_s=0.3)
+    setup.containers.broken = True
+    reply = await setup.client.get(events())
+    assert (reply.status_code, reply.json()["detail"]) == (503, "pool_start_failed")
+    assert setup.containers.started == [KEY, KEY], "tried once"
+    assert setup.pool.conversations[KEY].in_flight == 0
+
+
 async def test_a_container_busy_past_every_deadline_is_reaped_and_evicted(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -976,7 +1053,7 @@ async def test_a_background_pass_that_fails_is_retried_at_the_next(
 
 
 async def test_the_cap_evicts_the_least_recently_used_idle_container(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
     async with running(root, max_running=2) as setup:
@@ -992,10 +1069,91 @@ async def test_the_cap_evicts_the_least_recently_used_idle_container(
             await until_state(setup, key(n), "busy")
         reply = await setup.client.get(events(4))
         assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
-        assert reply.headers["retry-after"] == "30"
+        assert reply.headers["retry-after"] == "3"
+        assert f"pool.start_refused key={key(4)} error=pool_full" in caplog.text
         assert set(setup.runtime.containers) == {key(2), key(3)}
         for n in (2, 3):
             await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+
+
+def background(n: int) -> str:
+    """The events read nobody waits for."""
+    return f"{events(n)}&{IF_ROOM}=true"
+
+
+async def test_a_read_nobody_waits_for_leaves_the_last_free_slot(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=3) as setup:
+        for n in (1, 2):
+            assert (await setup.client.get(background(n))).json()["events"] == []
+        reply = await setup.client.get(background(3))
+        assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
+        assert set(setup.runtime.containers) == {key(1), key(2)}, "no idle one makes room"
+        assert (await setup.client.get(background(1))).status_code == 200, "a running one answers"
+        assert (await setup.client.get(events(3))).status_code == 200, "a person takes the last"
+        await setup.runtime.crash(key(1))
+        reply = await setup.client.get(background(1))
+        assert reply.json()["detail"] == "pool_full", "starting one again follows the same rule"
+        for n in (1, 4):
+            assert (await setup.client.get(events(n))).status_code == 200, "a person's makes room"
+
+
+@pytest.mark.parametrize("slots", [1, 2, 3])
+@pytest.mark.parametrize("phase", ["launch", "/readiness", "/v0/sessions/session-9/events"])
+async def test_a_persons_start_takes_the_slot_of_a_read_nobody_waits_for(
+    root: Path, monkeypatch: pytest.MonkeyPatch, slots: int, phase: str
+) -> None:
+    """While that read's container starts or answers, the other slots mid-reply."""
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=slots) as setup:
+        busy = range(1, slots)
+
+        async def send(n: int) -> int:
+            path, body = f"/v0/turns?session_id=session-{n}", turn_for(n, "wait")
+            return (await setup.client.post(path, json=body, headers=JSON)).status_code
+
+        held = setup.containers.held = {(key(9), phase)}
+        reread = asyncio.create_task(setup.client.get(background(9)))
+        async with asyncio.timeout(5):
+            while key(9) not in setup.containers.started or (
+                phase != "launch" and phase not in [s.path for s in setup.containers.seen]
+            ):
+                await asyncio.sleep(0.01)
+        reply = await setup.client.get(background(8))
+        assert reply.json()["detail"] == "pool_full", "one at a time"
+        for n in busy:
+            assert await send(n) == 202
+
+        person = asyncio.create_task(send(slots))
+        if phase == "launch":  # a start already sent to Docker ends before its container goes
+            await asyncio.sleep(0.05)
+            assert not person.done()
+            held.clear()
+        async with asyncio.timeout(5):
+            assert await person == 202
+            reply = await reread
+        assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
+        assert set(setup.runtime.containers) == {key(n) for n in (*busy, slots)}
+        assert setup.pool.conversations[key(9)].in_flight == 0
+        for n in (*busy, slots):
+            await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+
+
+async def test_a_container_being_started_takes_one_slot(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=2) as setup:
+        setup.containers.held = {(key(1), "/readiness")}
+        first = asyncio.create_task(setup.client.get(events(1)))
+        async with asyncio.timeout(5):
+            while not setup.containers.seen:
+                await asyncio.sleep(0.01)
+            assert (await setup.client.get(events(2))).status_code == 200
+            setup.containers.held.clear()
+            assert (await first).status_code == 200
 
 
 async def test_eviction_passes_over_a_conversation_locked_while_it_probes(
@@ -1020,7 +1178,7 @@ async def test_eviction_passes_over_a_conversation_locked_while_it_probes(
         try:
             async with asyncio.timeout(5), pool.capacity:
                 with pytest.raises(HTTPException) as refused:
-                    await pool.evict()
+                    await pool.evict(key(3))
         finally:
             later.lock.release()
         assert refused.value.detail == "pool_full"

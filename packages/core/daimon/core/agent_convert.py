@@ -26,11 +26,12 @@ from daimon.core.anthropic_guard import require_anthropic_key
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
-from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
+from daimon.core.defaults.ma_index import find_agents_by_daimon_tag, list_skills_lenient
 from daimon.core.defaults.mcp_merge import merge_default_mcp_server, merge_default_mcp_toolset
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CONVERTED_FROM,
     MA_METADATA_KEY_READER_OF,
+    strip_tenant_prefix,
     tenant_scoped_display_title,
 )
 from daimon.core.defaults.owned import create_owned_record, keyless_model, owned_scope
@@ -41,7 +42,7 @@ from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import create_agent, legacy_call, retrieve_agent, source_agent_record
 from daimon.core.routine_sandbox import clear_agent_opt_ins
 from daimon.core.skills.add import add_agent_skill
-from daimon.core.skills.ingest import SkillIngestError
+from daimon.core.skills.ingest import left_off_reason
 from daimon.core.skills.selfhosted import download_version
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores import thread_models
@@ -317,6 +318,7 @@ async def _copy_skills_to_record(
     record = await records.retrieve(writer, records.record_ref(writer, record_id))
     copied: dict[str, SkillRef] = {}
     kept: list[str] = []
+    names: dict[str, str] | None = None
     for skill_id, version in custom:
         held = None if account_id is None else await _held_copy(catalog, writer, record, skill_id)
         if held is not None:
@@ -332,7 +334,9 @@ async def _copy_skills_to_record(
             library=account_id is None,
         )
         if isinstance(outcome, str):
-            dropped.append(f"{skill_id} ({outcome})")
+            if names is None:
+                names = await _library_names(anthropic, tenant_id)
+            dropped.append(f"{names.get(skill_id, skill_id)} ({outcome})")
         else:
             copied[outcome[0]] = outcome[1]
     if not copied and all(pin in (record.spec.skills or ()) for pin in built_in):
@@ -372,6 +376,32 @@ async def _held_copy(
     return None
 
 
+def _skipped(skill_id: str, error: Exception, fallback: str) -> str:
+    """Log why a skill is left off, and return it in the person's words."""
+    why = left_off_reason(error, fallback)
+    _log.warning(
+        "agent.convert_skill_skipped",
+        causes=backend_refusal_causes(error),
+        skill_id=skill_id,
+        error=type(error).__name__,
+        why=why,
+    )
+    return why
+
+
+async def _library_names(anthropic: AsyncAnthropic, tenant_id: uuid.UUID) -> dict[str, str]:
+    """The team's Anthropic library skills by id, as people name them; {} when unreadable."""
+    try:
+        rows, _ = await list_skills_lenient(anthropic)
+    except _SKILL_ERRORS:
+        return {}
+    return {
+        row.id: name
+        for row in rows
+        if (name := strip_tenant_prefix(tenant_id=tenant_id, display_title=row.display_title or ""))
+    }
+
+
 async def _copy_one_to_catalog(
     anthropic: AsyncAnthropic,
     catalog: PostgresNeutralCatalog,
@@ -387,17 +417,8 @@ async def _copy_one_to_catalog(
         version, bundle = await download_version(
             anthropic, tenant_id=person.tenant_id, skill_id=skill_id, version=version
         )
-    except (SkillIngestError, zipfile.BadZipFile) as error:
-        _log.warning("agent.convert_skill_skipped", skill_id=skill_id, error=type(error).__name__)
-        return "too large" if "at most" in str(error) else "couldn't be read"
     except _SKILL_ERRORS as error:
-        _log.warning(
-            "agent.convert_skill_skipped",
-            causes=backend_refusal_causes(error),
-            skill_id=skill_id,
-            error=type(error).__name__,
-        )
-        return "couldn't be downloaded"
+        return _skipped(skill_id, error, "couldn't be downloaded")
     try:
         if library:
             await catalog.put_library_skill(
@@ -417,13 +438,7 @@ async def _copy_one_to_catalog(
                 bundle=bundle,
             )
     except _SKILL_ERRORS as error:
-        _log.warning(
-            "agent.convert_skill_skipped",
-            causes=backend_refusal_causes(error),
-            skill_id=skill_id,
-            error=type(error).__name__,
-        )
-        return "couldn't be copied"
+        return _skipped(skill_id, error, "couldn't be copied")
     return bundle.preview.name, SkillRef(id=skill_id, version=version, source="custom")
 
 
@@ -499,12 +514,7 @@ async def _copy_skills_to_claude(
         try:
             stored = await catalog.get_agent_skill(person, record, ref)
         except _SKILL_ERRORS as error:
-            _log.warning(
-                "agent.convert_skill_skipped",
-                causes=backend_refusal_causes(error),
-                skill_id=ref.id,
-                error=type(error).__name__,
-            )
+            _skipped(ref.id, error, "couldn't be found")
             stored = None
         if stored is None:
             dropped.append(f"{ref.id} (couldn't be found)")
@@ -522,13 +532,8 @@ async def _copy_skills_to_claude(
                 recheck=_no_recheck,
             )
         except _SKILL_ERRORS as error:
-            _log.warning(
-                "agent.convert_skill_skipped",
-                causes=backend_refusal_causes(error),
-                skill_id=ref.id,
-                error=type(error).__name__,
-            )
-            dropped.append(f"{stored.bundle.preview.name} (couldn't be added)")
+            why = _skipped(ref.id, error, "couldn't be added")
+            dropped.append(f"{stored.bundle.preview.name} ({why})")
             continue
         copied.append(added.name)
     return tuple(copied), tuple(dropped)

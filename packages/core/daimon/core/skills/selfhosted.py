@@ -265,7 +265,7 @@ async def download_version(
     data = await download_skill_version(
         anthropic, skill_id=skill_id, version=version, scope=service
     )
-    return version, bundle_from_files(retained_archive_files(data))
+    return version, bundle_from_files(retained_archive_files(data), stored=True)
 
 
 async def copy_library_version(

@@ -254,8 +254,11 @@ def failure_notice(exc: BaseException) -> str:
     from daimon.core.errors import TurnError
     from daimon.core.session_fence_retry import FenceUnavailable
     from daimon.core.stores.access_policy import PolicyBusyError
+    from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
 
     cause = exc.cause if isinstance(exc, TurnError) else exc
+    if isinstance(cause, AdmissionDenied) and cause.cause == "publishing_hold_unavailable":
+        return "\n\n".join(PUBLISHING_HOLD_LINES)
     return _DAIMON_BUSY if isinstance(cause, (PolicyBusyError, FenceUnavailable)) else _FAILED
 
 
@@ -406,7 +409,13 @@ def _admission_refusal(
     if isinstance(err, MAResolverMissError):
         log.warning("teams.resolver.miss", kind=err.kind, daimon_tag=err.daimon_tag)
         return _resolver_miss(nouns)
-    log.info(_DENIALS[err.reason], tenant_id=str(tenant_id))
+    log.info(
+        _DENIALS[err.reason],
+        tenant_id=str(tenant_id),
+        cause=err.cause,
+        provider=err.provider,
+        site=err.site,
+    )
     # A protected channel hears nothing, a refusal included.
     if err.reason == "writers_none":
         return None

@@ -1,8 +1,7 @@
-"""Offline binary snapshot and immutable inline bundle proofs."""
+"""Offline workspace file and immutable inline bundle proofs."""
 
-import io
-import tarfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -10,6 +9,7 @@ from mux.contracts.actions import UserMessage
 from mux.contracts.events import TextPart
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, PageRequest, Scope, SkillRef
+from mux.contracts.ports import DismissesArtifacts
 from mux.contracts.resources import (
     AgentSpec,
     EnvironmentSpec,
@@ -20,8 +20,9 @@ from mux.contracts.resources import (
     WorkspaceSource,
 )
 from mux.drivers.gemini import GeminiManagedAgents
-from mux.drivers.gemini.resources import parse_snapshot
 from mux.drivers.gemini.skill_deployment import GCSBundleDeployment, file_manifest
+from mux.drivers.gemini.storage import ALL, Keys, Records
+from mux.drivers.gemini.transport import EnvironmentListing, Object
 from mux.errors import (
     ContinuityLost,
     OperationConflict,
@@ -120,16 +121,6 @@ async def chunks(body: bytes) -> AsyncIterator[bytes]:
     yield body[3:]
 
 
-def snapshot(files: dict[str, bytes]) -> bytes:
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:gz") as archive:
-        for path, data in files.items():
-            info = tarfile.TarInfo(path)
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-    return out.getvalue()
-
-
 @pytest.mark.asyncio
 async def test_pinned_bundle_survives_publish_restart_and_mounts_exact_sources(
     resources: Resources,
@@ -224,7 +215,7 @@ async def test_host_upload_exact_binary_replay_and_scope_without_provider_io(
         )
     receipt = await ma.artifacts.delete(SCOPE, first.ref, key="delete")
     assert await ma.artifacts.delete(SCOPE, first.ref, key="delete") == receipt
-    assert not transport.requests and not transport.snapshot_reads
+    assert not transport.requests and not transport.listed
 
 
 @pytest.mark.asyncio
@@ -270,7 +261,7 @@ async def test_inline_uploaded_text_mount_and_binary_mount_refusal(resources: Re
 
 
 @pytest.mark.asyncio
-async def test_output_snapshot_pagination_is_stable_and_download_revalidates_bytes(
+async def test_output_pagination_is_stable_and_download_revalidates_the_file(
     resources: Resources,
 ) -> None:
     ma, transport, storage, state = resources
@@ -281,41 +272,41 @@ async def test_output_snapshot_pagination_is_stable_and_download_revalidates_byt
     )
     await send(ma, transport, s)
     data = b"\x00\xff" + bytes(range(256)) * 300
-    transport.snapshots["e1"] = snapshot({"a.bin": data, "nested/b.txt": b"B"})
+    transport.leave("e1", {"a.bin": data, "nested/b.txt": b"B"})
+    filtered = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1), turn_id="i1")
     first = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
     assert first.has_more and first.next_cursor is not None
-    filtered = await ma.artifacts.list(
-        SCOPE, s.ref, page=PageRequest(limit=1), turn_id=first.data[0].turn_id
-    )
     assert filtered.next_cursor != first.next_cursor
     ma = GeminiManagedAgents(
         transport, storage=storage, state_store=state.restart(), account_scope_id="project"
     )
-    transport.snapshots["e1"] = snapshot({"a.bin": data, "c.txt": b"new"})
+    transport.leave("e1", {"a.bin": data, "c.txt": b"new"})
     second = await ma.artifacts.list(
         SCOPE, s.ref, page=PageRequest(limit=1, cursor=first.next_cursor)
     )
     assert second.data[0].filename == "nested/b.txt" and not second.has_more
-    assert transport.snapshot_reads == ["e1", "e1"]
+    assert transport.listed == ["workspace", "workspace"]
     assert (
         b"".join([part async for part in ma.artifacts.download(SCOPE, first.data[0].ref)]) == data
     )
     with pytest.raises(ProviderError, match="artifact_unavailable"):
         _ = [part async for part in ma.artifacts.download(SCOPE, second.data[0].ref)]
-    transport.snapshots["e1"] = snapshot({"a.bin": b"changed"})
+    transport.leave("e1", {"a.bin": b"changed"})
     with pytest.raises(ProviderError, match="artifact_changed"):
         _ = [part async for part in ma.artifacts.download(SCOPE, first.data[0].ref)]
     # A workspace file cannot be removed: deleting records it as delivered.
     await ma.artifacts.delete(SCOPE, first.data[0].ref, key="delete")
-    transport.snapshots["e1"] = snapshot({"a.bin": b"changed", "c.txt": b"new"})
+    transport.leave("e1", {"a.bin": b"changed", "c.txt": b"new"})
     relisted = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     assert [a.filename for a in relisted.data] == ["a.bin", "c.txt"], (
         "a changed file is a new artifact; the delivered original is not listed"
     )
-    transport.snapshots["e1"] = snapshot({"a.bin": data, "c.txt": b"new"})
+    transport.leave("e1", {"a.bin": data, "c.txt": b"new"})
     relisted = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
-    assert [a.filename for a in relisted.data] == ["c.txt"], "delivered file left the listing"
-    transport.snapshots["e1"] = ProviderError("not_found", retryable=False)
+    assert [a.filename for a in relisted.data] == ["a.bin", "c.txt"], (
+        "bytes that came back are the agent's newest work"
+    )
+    transport.workspaces["e1"] = ProviderError("not_found", retryable=False)
     with pytest.raises(ContinuityLost) as lost:
         _ = [part async for part in ma.artifacts.download(SCOPE, first.data[0].ref)]
     assert lost.value.binding_id == "binding"
@@ -331,10 +322,10 @@ async def test_an_unchanged_file_keeps_its_id_on_a_later_turn(resources: Resourc
         EnvironmentSpec(name="e"),
     )
     await send(ma, transport, s)
-    transport.snapshots["e1"] = snapshot({"kept.csv": b"a", "edited.csv": b"1"})
+    transport.leave("e1", {"kept.csv": b"a", "edited.csv": b"1"})
     first = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     await send(ma, transport, s, "next-turn", "i2")
-    transport.snapshots["e1"] = snapshot({"kept.csv": b"a", "edited.csv": b"2", "new.csv": b"n"})
+    transport.leave("e1", {"kept.csv": b"a", "edited.csv": b"2", "new.csv": b"n"})
     later = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     before = {a.filename: a.ref.id for a in first.data}
     after = {a.filename: a.ref.id for a in later.data}
@@ -343,28 +334,266 @@ async def test_an_unchanged_file_keeps_its_id_on_a_later_turn(resources: Resourc
     assert b"".join([p async for p in ma.artifacts.download(SCOPE, later.data[0].ref)])
 
 
-@pytest.mark.parametrize("path", ["../escape", "/absolute", "a/../b", "a\\b"])
-def test_snapshot_rejects_unsafe_paths(path: str) -> None:
-    with pytest.raises(ProviderError, match="invalid_snapshot"):
-        parse_snapshot(snapshot({path: b"data"}))
+@pytest.mark.asyncio
+async def test_a_file_names_its_turn_only_when_every_earlier_turn_was_listed_at_its_end(
+    resources: Resources,
+) -> None:
+    """A turn listed while it still ran may have left more files afterwards."""
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    transport.leave("e1", {"a.csv": b"1"})
+    stamp = datetime.now(UTC).isoformat()
+    running: Object = {
+        "id": "i1",
+        "status": "in_progress",
+        "created": stamp,
+        "updated": stamp,
+        "environment_id": "e1",
+        "steps": [],
+        "usage": None,
+    }
+    transport.responses.append(running)
+    text = (UserMessage(content=(TextPart(text="hello"),)),)
+    await ma.events.send(SCOPE, s.ref, text, key="send")
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert (page.turn_id, [a.turn_id for a in page.data]) == ("i1", ["i1"])
+    call: Object = {"type": "code_execution_call", "id": "c", "arguments": {"code": "ls"}}
+    transport.saved["i1"] = {**running, "status": "completed", "steps": [call]}
+    await ma.sessions.retrieve(SCOPE, s.ref)
+    await send(ma, transport, s, "second", "i2")
+    transport.leave("e1", {"a.csv": b"1", "b.csv": b"1"})
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert (page.turn_id, [a.turn_id for a in page.data]) == ("i2", ["i1", None])
+    await send(ma, transport, s, "third", "i3")
+    transport.leave("e1", {"a.csv": b"1", "b.csv": b"1", "c.csv": b"1"})
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert (page.turn_id, [a.turn_id for a in page.data]) == ("i3", ["i1", None, "i3"])
 
 
-@pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE])
-def test_snapshot_rejects_links_and_special_files(kind: bytes) -> None:
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w") as archive:
-        info = tarfile.TarInfo("unsafe")
-        info.type, info.linkname = kind, "../../outside"
-        archive.addfile(info)
-    with pytest.raises(ProviderError, match="invalid_snapshot"):
-        parse_snapshot(out.getvalue())
+@pytest.mark.asyncio
+async def test_output_listing_reports_skipped_link_and_keeps_plain_file(
+    resources: Resources,
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.leave("e1", {"outputs/report.csv": b"ok"}, ("outputs/missing.csv", "work.csv"))
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == ["outputs/report.csv"]
+    assert page.skipped_entries == (("outputs/missing.csv", "other"), ("work.csv", "other"))
 
 
-def test_snapshot_rejects_duplicate_normalized_paths_and_malformed_archives() -> None:
-    with pytest.raises(ProviderError, match="invalid_snapshot"):
-        parse_snapshot(snapshot({"same": b"1", "./same": b"2"}))
-    with pytest.raises(ProviderError, match="invalid_snapshot"):
-        parse_snapshot(b"not a tar archive")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_file", [True, False])
+async def test_workspace_ignores_dependency_files_and_links(
+    resources: Resources, output_file: bool
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    files = {f".venv/lib/{n}.py": b"x" for n in range(3000)}
+    if output_file:
+        files["outputs/report.csv"] = b"ok"
+    transport.leave("e1", files, (".venv/bin/python",))
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == (["outputs/report.csv"] if output_file else [])
+    assert page.skipped_entries == ()
+
+
+@pytest.mark.asyncio
+async def test_skipped_entries_obey_mount_placed_and_cache_exclusions(resources: Resources) -> None:
+    ma, transport, storage, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    async with storage.transaction() as records:
+        record = records.sessions[s.ref.id]
+        record.request["environment"] = {
+            "type": "remote",
+            "sources": [
+                {
+                    "type": "repository",
+                    "source": "https://example.com/r",
+                    "target": "outputs/source",
+                }
+            ],
+        }
+        record.placed["outputs/placed.csv"] = "e1:placed"
+    transport.leave(
+        "e1",
+        {"outputs/report.csv": b"ok"},
+        (
+            "outputs/source/linked.csv",
+            "outputs/placed.csv",
+            "outputs/__pycache__/cache.pyc",
+            "outputs/linked.csv",
+        ),
+    )
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == ["outputs/report.csv"]
+    assert page.skipped_entries == (("outputs/linked.csv", "other"),)
+
+
+@pytest.mark.asyncio
+async def test_work_folder_fallback_excludes_a_cloned_repository(resources: Resources) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.leave(
+        "e1", {"repo/.git/config": b"x", "repo/report.csv": b"x", "work/report.csv": b"ok"}
+    )
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == ["work/report.csv"]
+
+
+@pytest.mark.asyncio
+async def test_listing_leaves_out_tool_folders_but_keeps_the_outputs_folder_whole(
+    resources: Resources,
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.leave(
+        "e1",
+        {
+            ".git/config": b"the workspace root is not a clone",
+            ".hidden/data.csv": b"no",
+            ".netrc": b"no",
+            "build/site.zip": b"no",
+            "env/pyvenv.cfg": b"no",
+            "env/notes.txt": b"no",
+            "outputs/.env": b"ok",
+            "outputs/.hidden/report.csv": b"ok",
+            "outputs/build/site.zip": b"ok",
+            "outputs/repo/.git/config": b"no",
+            "outputs/repo/report.csv": b"ok",
+            "repo/.git": b"gitdir: elsewhere",
+            "repo/other.csv": b"no",
+            "report.csv": b"ok",
+            "src/.secret": b"no",
+        },
+        (".profile", "env/bin/python", "linked.csv", "outputs/dist/linked.zip", "repo/linked.csv"),
+    )
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == [
+        "outputs/.env",
+        "outputs/.hidden/report.csv",
+        "outputs/build/site.zip",
+        "outputs/repo/report.csv",
+        "report.csv",
+    ]
+    assert page.skipped_entries == (("outputs/dist/linked.zip", "other"), ("linked.csv", "other"))
+
+
+@pytest.mark.asyncio
+async def test_a_session_saves_only_its_newest_listing(resources: Resources) -> None:
+    """Its row is read and written on every turn. One that already holds many shrinks."""
+    ma, transport, storage, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    async with storage.transaction() as records:
+        for n in range(6):
+            records.artifact_pages[f"old-{n}"] = s.ref.id, None, "asc", ("a", "b")
+    files = {"a.csv": b"1", "b.csv": b"1"}
+    for n in range(3):
+        files[f"new-{n}.csv"] = b"1"
+        transport.leave("e1", files)
+        page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
+        async with storage.transaction() as records:
+            assert [len(saved[3]) for saved in records.artifact_pages.values()] == [len(files)]
+        assert page.next_cursor is not None
+        rest = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(cursor=page.next_cursor))
+        assert len(rest.data) == len(files) - 1
+
+
+@pytest.mark.asyncio
+async def test_a_listing_ends_an_older_ones_cursor_but_never_its_first_page() -> None:
+    class Overtaken(MemoryStorage):
+        """Runs `then` once, right after the next listing is saved."""
+
+        then: Callable[[], Awaitable[object]] | None = None
+
+        @asynccontextmanager
+        async def transaction(
+            self, keys: Keys = ALL, *, after_dispatch: bool = False
+        ) -> AsyncIterator[Records]:
+            async with super().transaction(keys, after_dispatch=after_dispatch) as records:
+                yield records
+            then, self.then = self.then, None
+            if then is not None:
+                await then()
+
+    transport, storage = FakeTransport(), Overtaken()
+    ma = GeminiManagedAgents(
+        transport, storage=storage, state_store=MemoryStateStore(), account_scope_id="project"
+    )
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.leave("e1", {"a.csv": b"1", "b.csv": b"1"})
+
+    async def list_again() -> None:
+        transport.leave("e1", {"a.csv": b"1", "b.csv": b"1", "c.csv": b"1"})
+        await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
+
+    storage.then = list_again
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
+    assert [a.filename for a in page.data] == ["a.csv"] and page.turn_id == "i1"
+    with pytest.raises(ScopeViolation, match="snapshot cursor"):
+        await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(cursor=page.next_cursor))
+
+
+@pytest.mark.asyncio
+async def test_dismissed_files_leave_later_listings_until_they_change(
+    resources: Resources,
+) -> None:
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.leave("e1", {"a.csv": b"1", "b.csv": b"1", "c.csv": b"1"})
+    first = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert isinstance(ma.artifacts, DismissesArtifacts)
+    await ma.artifacts.dismiss(SCOPE, s.ref, [a.ref for a in first.data[:2]])
+    transport.leave("e1", {"a.csv": b"1", "b.csv": b"2", "c.csv": b"1"})
+    second = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert [a.filename for a in second.data] == ["b.csv", "c.csv"]
+    other = SCOPE.model_copy(update={"tenant_id": "another"})
+    with pytest.raises(ScopeViolation):
+        await ma.artifacts.dismiss(other, s.ref, [first.data[2].ref])
 
 
 @pytest.mark.asyncio
@@ -425,21 +654,6 @@ async def test_oversized_upload_closes_input_and_commits_nothing(
     assert valid.size_bytes == 4 and not transport.requests
 
 
-def test_snapshot_enforces_compressed_and_expanded_limits(monkeypatch: pytest.MonkeyPatch) -> None:
-    archive = snapshot({"large": b"x" * 1000})
-    monkeypatch.setattr("mux.drivers.gemini.resources.MAX_SNAPSHOT_BYTES", len(archive) - 1)
-    with pytest.raises(ProviderError, match="snapshot_too_large"):
-        parse_snapshot(archive)
-    monkeypatch.setattr("mux.drivers.gemini.resources.MAX_SNAPSHOT_BYTES", 20000)
-    monkeypatch.setattr("mux.drivers.gemini.resources.MAX_SNAPSHOT_MEMBER_BYTES", 999)
-    with pytest.raises(ProviderError, match="invalid_snapshot"):
-        parse_snapshot(archive)
-    monkeypatch.setattr("mux.drivers.gemini.resources.MAX_SNAPSHOT_MEMBER_BYTES", 1000)
-    monkeypatch.setattr("mux.drivers.gemini.resources.MAX_SNAPSHOT_BYTES", 1999)
-    with pytest.raises(ProviderError, match="snapshot_too_large"):
-        parse_snapshot(snapshot({"a": b"a" * 1000, "b": b"b" * 1000}))
-
-
 @pytest.mark.asyncio
 async def test_mount_alias_overlap_with_pinned_skills_refuses_before_io(
     resources: Resources,
@@ -481,7 +695,7 @@ async def test_foreign_snapshot_query_and_cursor_fail_before_io(resources: Resou
         EnvironmentSpec(name="e"),
     )
     await send(ma, transport, s)
-    transport.snapshots["e1"] = snapshot({"a": b"A", "b": b"B"})
+    transport.leave("e1", {"a": b"A", "b": b"B"})
     first = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest(limit=1))
     assert first.next_cursor is not None
     for ref in (
@@ -494,12 +708,12 @@ async def test_foreign_snapshot_query_and_cursor_fail_before_io(resources: Resou
         await ma.artifacts.list(
             SCOPE, s.ref, page=PageRequest(cursor=first.next_cursor, order="desc")
         )
-    assert transport.snapshot_reads == ["e1"]
+    assert transport.listed == ["workspace"]
 
 
 @pytest.mark.asyncio
 async def test_snapshot_turn_race_refuses_catalogue_commit(
-    resources: Resources, monkeypatch: pytest.MonkeyPatch
+    resources: Resources,
 ) -> None:
     ma, transport, storage, _ = resources
     s = await session(
@@ -509,12 +723,14 @@ async def test_snapshot_turn_race_refuses_catalogue_commit(
     )
     await send(ma, transport, s)
 
-    async def raced_download(environment_id: str) -> bytes:
-        assert environment_id == "e1"
-        await send(ma, transport, s, "new-turn", "i2")
-        return snapshot({"stale": b"old"})
+    transport.leave("e1", {"stale": b"old"})
+    listed = transport.list_files
 
-    monkeypatch.setattr(transport, "download_snapshot", raced_download)
+    async def raced(environment_id: str, path: str) -> EnvironmentListing:
+        await send(ma, transport, s, "new-turn", "i2")
+        return await listed(environment_id, path)
+
+    vars(transport)["list_files"] = raced
     with pytest.raises(ProviderError, match="snapshot_turn_changed"):
         await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     async with storage.transaction() as records:
@@ -532,24 +748,14 @@ async def test_snapshot_network_failure_returns_typed_error_without_partial_byte
         EnvironmentSpec(name="e"),
     )
     await send(ma, transport, s)
-    transport.snapshots["e1"] = snapshot({"binary": bytes(range(256))})
+    transport.leave("e1", {"binary": bytes(range(256))})
     found = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
-    transport.snapshots["e1"] = ProviderError("transient_network", retryable=True)
+    transport.workspaces["e1"] = ProviderError("transient_network", retryable=True)
     emitted: list[bytes] = []
     with pytest.raises(ProviderError) as exc:
         async for part in ma.artifacts.download(SCOPE, found.data[0].ref):
             emitted.append(part)
     assert exc.value.category == "transient_network" and not emitted
-
-
-def test_snapshot_refuses_directory_payload_before_skipping_it() -> None:
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w") as archive:
-        info = tarfile.TarInfo("directory")
-        info.type, info.size = tarfile.DIRTYPE, 10
-        archive.addfile(info, io.BytesIO(b"1234567890"))
-    with pytest.raises(ProviderError, match="invalid_snapshot"):
-        parse_snapshot(out.getvalue())
 
 
 @pytest.mark.asyncio
@@ -613,7 +819,7 @@ async def test_session_skills_mount_beside_the_agents_own(resources: Resources) 
 async def test_first_turn_lists_the_agents_files_but_never_its_mounted_skills(
     resources: Resources,
 ) -> None:
-    """Every installed skill sits in the first snapshot; none of it is an output."""
+    """Every installed skill is there on the first turn; none of it is an output."""
     ma, transport, _, _ = resources
     own = await ma.skills.create(SCOPE, bundle(), key="own")
     extra = await ma.skills.create(SCOPE, bundle(b"# Extra", "extra"), key="extra")
@@ -629,7 +835,8 @@ async def test_first_turn_lists_the_agents_files_but_never_its_mounted_skills(
         skills=(extra.latest_version,),
     )
     await send(ma, transport, s)
-    transport.snapshots["e1"] = snapshot(
+    transport.leave(
+        "e1",
         {
             f".agents/skills/{own.id}/SKILL.md": b"# Original",
             f".agents/skills/{own.id}/scripts/run.py": b"print(1)\n",
@@ -638,13 +845,12 @@ async def test_first_turn_lists_the_agents_files_but_never_its_mounted_skills(
             f".agents/skills/{own.id}/dashboard.html": b"<html>",
             f".agents/skills/{own.id}/scripts/__pycache__/run.cpython-312.pyc": b"\x00",
             "report.md": b"# Report",
-        }
+        },
     )
     listed = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
-    assert [a.filename for a in listed.data] == [
-        f".agents/skills/{own.id}/dashboard.html",
-        "report.md",
-    ], "installed skill files, even edited ones, and Python caches are not outputs"
+    assert [a.filename for a in listed.data] == ["report.md"], (
+        "installed skills, hidden skill folders, and Python caches are not outputs"
+    )
 
 
 @pytest.mark.asyncio
@@ -667,13 +873,13 @@ async def test_mounted_input_file_is_an_output_only_once_the_agent_changes_it(
         ),
     )
     await send(ma, transport, s)
-    transport.snapshots["e1"] = snapshot(
-        {"inputs/input.txt": b"hello\n", "top.txt": b"hello\n", "notes.txt": b"n"}
+    transport.leave(
+        "e1", {"inputs/input.txt": b"hello\n", "top.txt": b"hello\n", "notes.txt": b"n"}
     )
     listed = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     assert [a.filename for a in listed.data] == ["notes.txt"], "unchanged mounts are not outputs"
-    transport.snapshots["e1"] = snapshot(
-        {"inputs/input.txt": b"hello, edited\n", "top.txt": b"hello\n", "notes.txt": b"n"}
+    transport.leave(
+        "e1", {"inputs/input.txt": b"hello, edited\n", "top.txt": b"hello\n", "notes.txt": b"n"}
     )
     listed = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     assert [a.filename for a in listed.data] == ["inputs/input.txt", "notes.txt"], (
@@ -716,7 +922,8 @@ async def test_session_saved_before_the_rule_stops_listing_its_installed_files(
     ma = GeminiManagedAgents(
         transport, storage=storage, state_store=state.restart(), account_scope_id="project"
     )
-    transport.snapshots["e1"] = snapshot(
+    transport.leave(
+        "e1",
         {
             f".agents/skills/{own.id}/SKILL.md": b"# Edited",
             f".agents/skills/{own.id}/scripts/run.py": b"print(1)\n",
@@ -725,10 +932,9 @@ async def test_session_saved_before_the_rule_stops_listing_its_installed_files(
             ".agents/skills/s1/dashboard/app.js": b"js",
             "repo/README.md": b"readme",
             "chart.png": b"png",
-        }
+        },
     )
     listed = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
-    assert [a.filename for a in listed.data] == [
-        f".agents/skills/{own.id}/dashboard.html",
-        "chart.png",
-    ], f"an existing session must not deliver its installed files: {listed.data}"
+    assert [a.filename for a in listed.data] == ["chart.png"], (
+        f"an existing session must not deliver its installed or hidden files: {listed.data}"
+    )

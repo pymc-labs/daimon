@@ -40,6 +40,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resourc
     BetaManagedAgentsGitHubRepositoryResource,
 )
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.anthropic_guard import settle_selfhosted_guard
 from daimon.core.authz import Surface
 from daimon.core.channel_backend import BackendUnsupported, backend_refusal_causes
 from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
@@ -75,7 +76,12 @@ from daimon.core.receiver_offer_history import (
     record_receiver_offers,
 )
 from daimon.core.relay_scope import identity_relay_server_names
-from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES, ChangeReason, MaCapabilities
+from daimon.core.session_compat import (
+    DEFAULT_MA_CAPABILITIES,
+    ChangeReason,
+    MaCapabilities,
+    space_binding_changed,
+)
 from daimon.core.session_exit import (
     ReleaseFailed,
     check_forward,
@@ -199,6 +205,8 @@ class ContinuityOutcome:
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     # The replaced session, whose framing may still wait for its first send.
     predecessor_session_id: str | None = None
+    crossed_space: bool = False
+    """The known room Space changed, independent of why this session was replaced."""
     # A moved conversation's files for a self-hosted workspace, sent with the first
     # message (`daimon.core.media.files`). Held in memory, never stored.
     files: tuple[WorkspaceFile, ...] = field(default=(), repr=False)
@@ -212,7 +220,18 @@ class ContinuityOutcome:
         says what did not survive; that keeps the controls' "say what is
         missing" instruction accurate.
         """
-        lost = _LOST_BY_TRANSFER.get(self.transfer_kind, ())
+        lost = (
+            (
+                "earlier conversation",
+                "tool results",
+                "files",
+                "pending retry text",
+                "hand-off summary",
+                "carried context",
+            )
+            if self.crossed_space
+            else _LOST_BY_TRANSFER.get(self.transfer_kind, ())
+        )
         return SessionState(state=self.state, applied=self.applied, lost=lost)
 
     def announces_replacement(self) -> bool:
@@ -273,6 +292,9 @@ class PreparedTurn:
     _finalize: Callable[[], Awaitable[None]] | None = field(
         default=None, kw_only=True, compare=False, repr=False
     )
+    _start_credential_renewal: Callable[[bool], None] | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
     # Populated only by a provider-native preparation hook. Anthropic's
     # existing field values and preparation remain unchanged.
     backend: ManagedAgents | None = None
@@ -280,6 +302,8 @@ class PreparedTurn:
     runtime: TurnRuntime | None = None
     native_chat_session_id: str | None = field(default=None, kw_only=True)
     hosted_receiver_names: tuple[str, ...] = field(default=(), kw_only=True)
+    # None outside a Space-decided room; an empty name records a room with no fitting Space.
+    space_binding: str | None = field(default=None, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
     # The admitted model's input kinds, where the backend lists them (self-hosted).
@@ -322,11 +346,17 @@ class ProviderPreparationRequest:
     selfhosted: SelfhostedTurnSetup | None = field(
         default=None, kw_only=True, compare=False, repr=False
     )
+    # Daimon's own tool names by caller, read once for the captures of one preparation: the
+    # credential the turn runs with is checked against them again.
+    tools_read: dict[tuple[uuid.UUID, uuid.UUID], frozenset[str]] | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
     # Set by `provider_gate.gated_turn`: where preparation enters its provider key's gate.
     gate: GateHold | None = field(default=None, kw_only=True, compare=False, repr=False)
     # A channel-less preview: every platform the agent answers on. Per-platform
     # features resolve as the strictest across them; empty reads `platform` alone.
     answers_on: tuple[str, ...] = field(default=(), kw_only=True)
+    space_binding: str | None = field(default=None, kw_only=True)
 
 
 ProviderPreparation = Callable[[ProviderPreparationRequest], Awaitable[PreparedTurn]]
@@ -678,6 +708,46 @@ def _door_request(
     return DoorRequest(settings, candidates, caller)
 
 
+async def room_space_for_turn(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    now: Callable[[], dt.datetime],
+) -> str | None:
+    """The Space this room's data access belongs to; None when Spaces do not decide it."""
+    from daimon.core.access_policy import place_thread_id
+    from daimon.core.call_place import CallPlace
+    from daimon.core.place_decision import room_space_binding
+
+    grant = admission.grant
+    if (
+        platform != "discord"
+        or grant is None
+        or grant.platform != platform
+        or grant.tenant_id != tenant_id
+        or grant.surface != Surface.CHANNEL
+        or grant.is_dm
+        or not grant.channel_id
+    ):
+        return None
+    caller = CallPlace(
+        tenant_id,
+        "turn",
+        "discord",
+        "channel",
+        admission.account_id,
+        grant.subject.platform_user_id,
+        grant.channel_id,
+        place_thread_id(grant.thread_id),
+        public_thread=grant.public_thread,
+        held=admission.hold.channel_id if admission.hold else None,
+        attended=True,
+    )
+    return await room_space_binding(deps.sessionmaker, caller, clock=now)
+
+
 def _unchanged_mount_admission(
     deps: TurnDeps,
     built: Admission,
@@ -807,6 +877,7 @@ async def create_ma_session(
     predecessor_session_id: str | None = None,
     platform: str,
     door_candidates: tuple[DoorRegistration, ...] = (),
+    space_binding: str | None = None,
 ) -> CreatedSession:
     """Create a brand-new MA session and snapshot the configuration it froze.
 
@@ -1226,7 +1297,7 @@ async def create_ma_session(
                     raise ValueError("receiver adoption mismatch") from None
             return CreatedSession(
                 ma_session_id=ma_session.id,
-                snapshot=snapshot,
+                snapshot=snapshot.model_copy(update={"space_binding": space_binding}),
                 admission=admission,
                 seal_ids=frozenset(seal),
                 mapping_id=mapping_id,
@@ -1358,6 +1429,7 @@ async def create_fresh_session(
     transfer_file_id: str | None = None,
     transfer_kind: TransferKind | None = None,
     fresh_start: bool = False,
+    space_binding: str | None = None,
     door_candidates: tuple[DoorRegistration, ...] = (),
     receiver_offer: ReceiverOffer | None = None,
 ) -> FreshSession:
@@ -1439,6 +1511,10 @@ async def create_fresh_session(
             extra_resources=extra_resources,
             predecessor_session_id=predecessor_session_id,
             platform=platform,
+        )
+        created = replace(
+            created,
+            snapshot=created.snapshot.model_copy(update={"space_binding": space_binding}),
         )
         if not created.snapshot.receiver_bindings:
             check_forward(guarded)
@@ -1611,6 +1687,7 @@ async def bind_session(
                     backend_revision=shared.revision,
                     backend_revision_origin=origin,
                 )
+                settle_selfhosted_guard(admission.origin_channel_id, shared.revision.backend)
                 session_account_id = shared.owner
             publish: Callable[[PreparedTurn], Awaitable[None]] | None = None
             if (
@@ -1995,6 +2072,12 @@ async def bind_session_impl(
                 selected = await read_preparation_counterpart(request)
             else:
                 selected = await with_recorded(request)
+            selected = replace(
+                selected,
+                space_binding=await room_space_for_turn(
+                    deps, selected.admission, tenant_id=tenant_id, platform=platform, now=now
+                ),
+            )
             result = await prepare(selected)
             # Unattended execution must inspect actual provider tools, not the
             # source's Anthropic representation or a retained origin grant.
@@ -2041,7 +2124,14 @@ async def bind_session_impl(
                 raise ScopeViolation("preparation", "provider returned a foreign prepared session")
             if runtimes is not None:
                 result = replace(result, runtime=result.runtime or runtimes.resolved)
-            return result
+            return replace(
+                result,
+                space_binding=(
+                    result.space_binding
+                    if result.space_binding is not None
+                    else selected.space_binding
+                ),
+            )
 
         try:
             timeout = remaining_s(effective_deadline, now=now(), refuse_expired=False)
@@ -2095,29 +2185,42 @@ async def bind_session_impl(
             else None,
         )
 
-        async def find_carry_over() -> Callable[[str], Awaitable[ContinuityOutcome]] | None:
+        async def find_carry_over(
+            space_binding: str | None,
+        ) -> tuple[Callable[[str], Awaitable[ContinuityOutcome]], str | None] | None:
             # A thread moved here from another provider starts with its conversation.
             from daimon.core.stores.mux_state import PostgresStateStore
             from daimon.core.turn.carry_over import (
-                adoption_predecessor,
                 carry_into_managed_agents,
                 carry_over_channel,
+                thread_predecessor,
             )
             from mux.contracts.ids import ThreadRef
             from mux.state.lease import Slot
 
             channel = carry_over_channel(current, tenant_id=tenant_id, platform=platform)
-            if channel is None or not deps.channel_backends:
+            if channel is None or not deps.channel_backends or not reuse_existing:
                 return None
-            carrying = replace(request, admission=current)
+            carrying = replace(request, admission=current, space_binding=space_binding)
             store = deps.state_store or PostgresStateStore(deps.sessionmaker)
             slot = Slot(
                 thread=ThreadRef(channel=channel, thread_id=thread_id),
                 account_id=str(session_account_id),
             )
-            predecessor = await adoption_predecessor(carrying, store, slot)
+            predecessor = await thread_predecessor(carrying, store, slot)
             if predecessor is None:
                 return None
+
+            if space_binding_changed(predecessor.native_refs.get("space_binding"), space_binding):
+
+                async def clean(_session_id: str) -> ContinuityOutcome:
+                    return ContinuityOutcome(
+                        state="replaced",
+                        predecessor_session_id=predecessor.native_refs.get("session"),
+                        crossed_space=True,
+                    )
+
+                return clean, space_binding
 
             async def seed(session_id: str) -> ContinuityOutcome:
                 carried = await carry_into_managed_agents(
@@ -2131,7 +2234,8 @@ async def bind_session_impl(
                 )
                 return carried.continuity
 
-            return seed
+            inherited_space = predecessor.native_refs.get("space_binding")
+            return seed, inherited_space
 
         settings = deps.settings
         candidates = (

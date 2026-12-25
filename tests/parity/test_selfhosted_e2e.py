@@ -59,20 +59,26 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.turn_usage import list_turn_usage
-from daimon.core.turn import selfhosted_records, steering
+from daimon.core.turn import hosted_io, selfhosted_records, steering
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.notices import lost_files_copy, render_termination_notice
+from daimon.core.turn.notices import render_termination_notice, selfhosted_copy
+from daimon.core.turn.state import extract_final_response
 from daimon.core.turn.steering import Attached
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_harness import relay, workspace_archive
 from mux.contracts.config import BackendConfig
+from mux.contracts.errors import ProviderError
 from mux.contracts.events import Event
 from mux.contracts.ids import ModelRef, SkillRef
 from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
-from mux.testing.fake_model_server import Usage, say
+from mux.drivers.selfhosted.transport import DirectTransport
+from mux.testing.fake_model_server import Usage, fail, say
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from structlog.testing import capture_logs
 
+from . import selfhosted_e2e as kit
 from .selfhosted_e2e import (
     ASK,
     CHANNEL,
@@ -82,6 +88,7 @@ from .selfhosted_e2e import (
     PERSON,
     PLATFORM,
     PROMPT,
+    asking,
     cost,
     replying,
     selfhosted_e2e,
@@ -96,8 +103,8 @@ async def e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[E2E]:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as kit:
-        yield kit
+    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as running:
+        yield running
 
 
 async def test_a_reply_reaches_the_conversation(e2e: E2E) -> None:
@@ -122,6 +129,70 @@ async def test_usage_is_settled_once_at_the_listed_price_with_the_markup(e2e: E2
     [debit] = await e2e.ledger()
     assert (debit.reason, debit.estimate) == ("turn_debit", None)
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
+
+
+async def test_a_listed_price_never_bills_an_answer_with_more_cached_than_input(e2e: E2E) -> None:
+    """No split of such counts is right: the estimate bills, then the gateway's record."""
+    e2e.pi.script(replying("Done"))
+    odd = Usage(input_tokens=1000, cached_input_tokens=1001, output_tokens=200, id="gen-odd")
+    e2e.gateway.script([say("Done", usage=odd)])
+
+    reply = await e2e.reply("Work")
+
+    assert reply.outcome.state.error is None and "Done" in reply.text
+    async with e2e.sessionmaker() as db:
+        since = datetime.now(UTC) - timedelta(hours=1)
+        [turn] = await list_turn_usage(db, tenant_id=e2e.tenant_id, since=since)
+    assert (turn.output_tokens, turn.cache_read_input_tokens) == (1, 0), "of the text it saw"
+    assert turn.input_tokens and await e2e.paid() == cost(turn.input_tokens, 1) * MARKUP
+    assert await e2e.estimated()
+
+    e2e.gateway.generations["gen-odd"] = {
+        "native_tokens_prompt": 2000,
+        "native_tokens_cached": 1000,
+        "native_tokens_completion": 200,
+        "total_cost": 0.0042,
+    }
+    await e2e.start_harness()  # asks at once
+    await asyncio.gather(*relay.settling.values())
+    await e2e.late_usage()
+
+    assert await e2e.paid() == cost(2000, 200, cached=1000) * MARKUP
+    assert not await e2e.estimated()
+
+
+async def test_a_reported_cost_bills_an_answer_with_more_cached_than_input(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prices = kit.PROVIDERS.replace('price = "table"', 'price = "reported"')
+    monkeypatch.setattr(kit, "PROVIDERS", prices)
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with selfhosted_e2e(sm, tmp_path, monkeypatch) as e2e:
+        e2e.pi.script(replying("Done"))
+        charged = Decimal("0.0042")
+        odd = Usage(input_tokens=1000, cached_input_tokens=1001, output_tokens=200, cost=charged)
+        e2e.gateway.script([say("Done", usage=odd)])
+
+        await e2e.reply("Work")
+
+        assert await e2e.paid() == charged * MARKUP, "the gateway's own number"
+        assert not await e2e.estimated()
+
+
+async def test_a_turn_the_harness_refuses_logs_the_harnesss_reason(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_DAIMON_MCP_URL", "https://other.example/mcp")
+    with capture_logs() as logs:
+        reply = await e2e.reply("Work")
+    assert reply.outcome.state.error is not None
+    [failed] = [log for log in logs if log["event"] == "turn.failed"]
+    reason = "Daimon MCP URL does not match harness configuration"
+    assert reason in [cause.get("native_error_code") for cause in failed["causes"]]
+    assert "other.example" not in repr(logs)
 
 
 async def test_a_stopped_request_without_a_gateway_record_is_charged_its_estimate(
@@ -185,6 +256,7 @@ async def test_a_call_that_needs_approval_waits_for_the_person(
     # Like a Claude agent: a denial is an error result to the loop, and the reply completes.
     [result] = [sent for sent in e2e.pi.records("command") if sent.get("id") == "dialog-1"]
     assert json.loads(result["value"])["is_error"] is (answer == "denied")
+    assert ("The user denied write" in result["value"]) is (answer == "denied"), "and says why"
     assert reply.outcome.state.error is None
 
 
@@ -319,6 +391,57 @@ async def test_a_harness_restart_mid_reply_fails_it_with_the_usual_notice_and_bi
     assert [c["type"] for c in e2e.pi.records("command")].count("prompt") == 1
     [debit] = await e2e.ledger()
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
+
+
+@pytest.mark.parametrize(
+    ("status", "title", "next_step"),
+    [
+        (429, "Daimon's AI service is busy.", "Try again in a minute."),
+        (
+            402,
+            "Daimon's account with its AI provider is out of credit.",
+            "Ask whoever runs Daimon to top it up.",
+        ),
+        (
+            401,
+            "Daimon's AI provider didn't accept its key.",
+            "Ask whoever runs Daimon to check the key.",
+        ),
+        (500, "Daimon's AI service failed on this reply.", "@mention Daimon to try again."),
+    ],
+)
+async def test_a_model_provider_that_refuses_is_told_apart(
+    e2e: E2E, status: int, title: str, next_step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relay, "RETRY_WAITS_S", (0.0, 0.0))
+    failed = {"role": "assistant", "content": [], "stopReason": "error"}
+    e2e.pi.script(
+        [PROMPT, ASK, {"emit": {"type": "message_end", "message": failed}}, *replying("")[-1:]]
+    )
+    e2e.gateway.script([fail(status, "the provider's own words")] * 3)
+
+    reply = await e2e.reply("Work")
+
+    [(state, error)] = reply.lifecycle.terminal_failures
+    notice = render_termination_notice(state.termination or termination_reason(error), state=state)
+    assert notice is not None and (notice.title, notice.next_step) == (title, next_step)
+
+
+async def test_an_answer_cut_at_the_output_limit_stays_and_says_so(e2e: E2E) -> None:
+    steps = replying("Half a sentence")
+    [ended] = [s["emit"] for s in steps if s.get("emit", {}).get("type") == "message_end"]
+    ended["message"]["stopReason"] = "length"
+    e2e.pi.script(steps)
+    e2e.gateway.script([say("Half a sentence")])
+
+    reply = await e2e.reply("Write a story")
+
+    [(state, error)] = reply.lifecycle.terminal_failures
+    notice = render_termination_notice(state.termination or termination_reason(error), state=state)
+    assert notice is not None
+    assert notice.title == "Daimon reached its length limit before it finished."
+    assert "Half a sentence" in extract_final_response(state.content)
+    assert len(await e2e.ledger()) == 1
 
 
 class CardProvider:
@@ -483,6 +606,46 @@ async def test_a_replaced_conversation_keeps_its_working_files(
         assert TOO_LARGE_TO_CARRY not in framed
 
 
+async def test_an_approval_decided_after_its_container_made_room_continues_the_reply(
+    e2e: E2E, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pool removes an idle conversation's container for another one and keeps its files."""
+    monkeypatch.setenv("HARNESS_CHECKPOINT_DIR", str(tmp_path / "checkpoints"))
+    await e2e.start_harness()
+    call = {"call_id": "c1", "name": "write", "arguments": {"path": "a.txt", "content": "x"}}
+    e2e.pi.script([PROMPT, ASK, asking(call), {"tool": call}, *replying("Done")[2:]])
+    e2e.gateway.script([say("Writing"), say("Done")])
+
+    full = 0
+    send = DirectTransport.request
+
+    async def request(transport: DirectTransport, *args: Any, **kwargs: Any) -> JsonValue:
+        nonlocal full
+        if full:  # the replies that took its place are not done yet
+            full -= 1
+            code = "pool_full"
+            raise ProviderError(
+                "rate_limited", retryable=True, native_code="503", native_error_code=code
+            )
+        return await send(transport, *args, **kwargs)
+
+    monkeypatch.setattr(DirectTransport, "request", request)
+    monkeypatch.setattr(hosted_io, "_ROOM_POLL_S", 0.01)
+
+    async def make_room_then_approve(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        nonlocal full
+        await e2e.start_harness()
+        e2e.pi.script(replying("Done"))
+        full = 3
+        return "approved"
+
+    reply = await e2e.reply("Write a file", confirm=make_room_then_approve)
+
+    assert reply.outcome.state.error is None and not reply.lifecycle.terminal_failures
+    assert [path.read_text() for path in e2e.home.rglob("work/a.txt")] == ["x"]
+    assert "Done" in reply.text
+
+
 async def test_an_approval_decided_after_the_files_are_gone_says_so_and_the_next_message_runs(
     e2e: E2E,
 ) -> None:
@@ -499,7 +662,7 @@ async def test_an_approval_decided_after_the_files_are_gone_says_so_and_the_next
     lost = await e2e.reply("Write a file", confirm=lose_the_volume_then_approve)
 
     [(_, error)] = lost.lifecycle.terminal_failures
-    assert lost_files_copy(error) is not None, error
+    assert selfhosted_copy(error) is not None, error
     e2e.pi.script(replying("Fresh"))
     fresh = await e2e.reply("Try again")
     assert fresh.outcome.state.error is None
@@ -705,7 +868,9 @@ def _loopback(url: str, **_: object) -> str:
 SELFHOSTED = ModelRef(provider="selfhosted", id=MODEL)
 
 
-async def _pin_scribe(e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef) -> Any:
+async def _pin_scribe(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef, *connectors: MCPConnection
+) -> Any:
     """`scribe`, another of the team's own agents on `model`, answering the channel pinned to
     the self-hosted model."""
     # Daimon's MCP server listens on loopback here; a deployment's is public HTTPS.
@@ -718,7 +883,10 @@ async def _pin_scribe(e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef
             model=model,
             system="You are Scribe, who signs every answer.",
             # As the defaults seed a record: Daimon's server listed, no tools of its own.
-            mcp_servers=(MCPConnection(name="daimon-mcp", url=str(e2e.deps.public_url)),),
+            mcp_servers=(
+                MCPConnection(name="daimon-mcp", url=str(e2e.deps.public_url)),
+                *connectors,
+            ),
             skills=(SkillRef(id="marimo_notebooks"),),
         ),
         key="scribe",
@@ -778,6 +946,23 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
     e2e.gateway.script([say("Again")])
     assert (await e2e.reply("Hello again")).outcome.state.error is None
     await e2e.assert_answered_by(e2e.agent_id)
+
+
+async def test_an_agent_with_a_connector_of_its_own_replies(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its connector is mounted at Daimon's relay, under the turn's own Daimon credential. Nobody
+    signed in to it here, which costs the reply that connector's tools and nothing else."""
+    notes = MCPConnection(name="notes", url="https://notes.example/mcp")
+    await _pin_scribe(e2e, monkeypatch, SELFHOSTED, notes)
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
+
+    reply = await e2e.reply("Hello")
+
+    assert reply.outcome.state.error is None, reply.outcome.state.error
+    assert "Hi" in reply.text
+    assert "their tools are missing: notes." in e2e.pi.records("start")[-1]["system"]
 
 
 async def _seal_channel_on(

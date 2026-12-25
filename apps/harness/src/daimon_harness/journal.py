@@ -552,7 +552,8 @@ class Journal:
     def late_usage(db: sqlite3.Connection, turn_id: str, data: dict[str, JsonValue]) -> bool:
         """Whether an ended turn takes this `usage`: once, for a request it closed as
         `usage_unavailable` that its provider reported later (`relay.report_late`), and once
-        more, measured, for one billed by its estimate (`relay.keep_looking`)."""
+        more for one billed by its estimate: measured, or the estimate naming no generation when
+        the provider's record is unusable (`relay.keep_looking`)."""
         found = db.execute(
             "SELECT type, json_extract(body, '$.data.kind'), "
             "json_extract(body, '$.data.estimated') FROM events WHERE turn_id=? "
@@ -562,7 +563,8 @@ class Journal:
         ).fetchall()
         usages = [bool(estimated) for kind, _, estimated in found if kind == "usage"]
         if usages:
-            return usages == [True] and data.get("estimated") is not True
+            final = data.get("estimated") is not True or data.get("generation_id") is None
+            return usages == [True] and final
         return ("error", "usage_unavailable", None) in found
 
     def events(

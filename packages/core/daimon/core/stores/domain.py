@@ -509,6 +509,7 @@ class TaskContinuationRow(BaseModel):
     target_ma_agent_id: str
     target_name: str
     requested_work: str | None
+    source_space_binding: str | None = None
     reason: ContinuationReason
     status: ContinuationStatus
     skip_reason: str | None
@@ -1251,6 +1252,7 @@ class McpTokenRow(BaseModel):
     revoked_at: datetime | None
     max_issued_usd: Decimal | None
     issued_usd: Decimal
+    renewed_until: datetime | None = None
     # The channel the token was minted in (`mcp_auth.coding_token_channel`).
     platform: str | None = None
     channel_id: str | None = None
@@ -1504,6 +1506,8 @@ class SourceRepresentation(_Facts):
     target: AgentSpec
     credential_refs: tuple[str, ...] = ()
     unavailable_mcp_tools: tuple[str, ...] = ()
+    # Captured for this turn's provider and deployment; never stored as consent.
+    carded_publish_tools: bool = False
     unavailable_builtin_tools: tuple[str, ...] = ()
     environment: EnvironmentSpec | None = None
     # Whole capabilities a partial representation (an agent template) leaves out;
@@ -1519,6 +1523,8 @@ class SourceRepresentation(_Facts):
     # `environment` (None: the provider's default). `finer_drops.sandbox_losses`
     # names what the source's environment had beyond it.
     provider_execution: bool = False
+    # Connections left out because the provider holds only so many connection names.
+    over_limit_connectors: tuple[str, ...] = ()
 
 
 class BackendAgent(_Facts):
@@ -1583,7 +1589,6 @@ class SelfHostedSetupRow(_Facts):
     infrastructure_usd: Decimal = Decimal(0)
     reply_limit_cents: int = 50
     max_tool_calls: int = 100
-    deadline_s: float = 300
 
 
 class SelfHostedModelRow(_Facts):
@@ -2219,6 +2224,8 @@ class WebMessageBlocks(BaseModel):
     card: WebCard | None = None
     # Artifacts this reply's turn published (`artifact_pages.published_in`).
     artifacts: tuple[WebArtifactRef, ...] = ()
+    # What this reply could not send, in the core words (`render_skip_notice`).
+    notices: tuple[str, ...] = ()
     # A page's code wrote this message (`daimon.ask`), not the person: untrusted text.
     from_page: bool = False
 

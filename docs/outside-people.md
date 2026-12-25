@@ -65,6 +65,28 @@ A release without team rooms cannot read a server's settings while one is set. S
 the first team room when every service runs a release with them. Before you go back
 to an older release, run `clear` with `--all` in place of the channel id.
 
+## Signed servers on OpenAI and Gemini
+
+An agent on OpenAI or Gemini uses a
+[signed server](mcp-servers.md#let-a-server-verify-who-is-calling) while the
+`mcp_connector_relay` feature is on. Daimon checks the reply's own credential and signs
+inside Daimon, so neither the provider nor the model gets the signature. Claude's rules
+apply, and these are stricter:
+
+- The server must name the agent in `agents`. Without a list it stays closed there.
+- Daimon must be able to prove the caller: a person's own message, a queued turn in its own
+  thread, or a live routine or workflow step that posts in a room.
+- A held reply, a shared thread, a helper and a run into a private chat are refused.
+- An agent with a server left at `channel_scoped: true` is held in every room, so there its
+  signed servers open in private chats only. Set `channel_scoped: false` on a server that
+  checks each person itself, and it opens in rooms too.
+- A write waits for Daimon's Approve card. The approved call is signed as the person who
+  asked, in that place; every rule is checked again when it runs. An unattended run makes
+  only the calls its rules allow.
+
+Self-hosted agents can't use these servers. `daimon mcp signed-pairs` lists each agent and
+server, and whether the pair opens on OpenAI or Gemini, or in private chats only. It only reads.
+
 ## Data servers in rooms
 
 With Spaces On, a staff member of the one fitting Space can call its attached data server
@@ -79,7 +101,24 @@ roles can grant access to data.
 Everything listed for a guest room can reach its guests, including progress text.
 Writes and staff-only tools stay closed in rooms with outside viewers.
 After taking away someone's Space role, also remove their view of the room and start new
-threads there, since open threads keep what they already read.
+threads there, since an open thread can still show earlier messages to its viewers.
+
+If the fitting Space changes during an answer, Daimon stops posting it. The next
+request starts a clean conversation for the room's current Space. A conversation
+with no Space recorded keeps its earlier work and takes the room's current Space
+on its next turn. While room facts are unavailable, Daimon keeps that conversation;
+its usual checks still decide whether a read or post may finish.
+
+Data that Daimon fetches from an attached server is checked twice: before the request
+and before the result reaches the agent. Daimon's own reads of Discord messages are
+checked once, before the read.
+
+A routine's result is not posted in a room that Daimon knows has another Space, or none.
+While the room's facts are unavailable, the result is posted. A result with
+no Space recorded is posted only while the room has no known Space facts. A withheld
+result shows as skipped, with the reason, in `/routines`. The same rule covers work that
+one agent hands to another. Workflow posts, and messages an
+agent sends with its own tools, have no Space check.
 
 Contained rooms cannot use these servers. Data-server reads use the definition of narrow
 above when checking memory access.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -29,26 +30,50 @@ from daimon.adapters.web.stream import Event
 from daimon.adapters.web.turns import WebTurns
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.artifact_pages.access import PageChange
+from daimon.core.authz import Surface
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.errors import TurnError
 from daimon.core.handoff_context import TranscriptTurn, render_previous_session
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import accounts, spend_allowances, tenants, turn_outcomes, usage_events
+from daimon.core.stores import (
+    accounts,
+    agent_backends,
+    mux_state,
+    spend_allowances,
+    tenants,
+    turn_outcomes,
+    usage_events,
+)
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_memory_stores import insert_memory_store, insert_personal_memory_store
-from daimon.core.stores.domain import FeatureTarget, Role, WebMessageBlocks, WebThreadRow
+from daimon.core.stores.domain import (
+    FeatureTarget,
+    Role,
+    WebMessageBlocks,
+    WebMessageRow,
+    WebThreadRow,
+)
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared
 from daimon.core.stores.thread_models import set_thread_model
 from daimon.core.stores.thread_sessions import get_live_thread_session
+from daimon.core.tool_safety import ToolCall
+from daimon.core.turn.admission import admit
+from daimon.core.turn.approvals import admitted_page_publish
+from daimon.core.turn.invocation import human_invocation
+from daimon.core.turn.notices import PUBLISHING_HOLD_LINES
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.web_identity import place_of, principal_of, thread_key
 from daimon.core.workspace_transfer import TranscriptOnly
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
+from mux.contracts.config import ConfigRevision
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.contracts.resources import ProviderBinding
+from mux.profiles import backend_selection
 from mux.testing.drivers.anthropic.ma import MARouter, json_body, sse_response
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, ma_model_usage, ma_session
 from pydantic import SecretStr
@@ -63,6 +88,7 @@ from .chat_support import (
     funded_workspace,
     new_thread,
     one_session,
+    own_transactions,  # noqa: F401
     visitor_of,
 )
 
@@ -73,6 +99,16 @@ async def _run(
     turns: WebTurns, factory: async_sessionmaker[AsyncSession], ws: Workspace, text: str = "hi"
 ) -> tuple[WebThreadRow, list[Event]]:
     thread, message = await new_thread(factory, ws, text)
+    return thread, await _answer(turns, factory, ws, thread, message)
+
+
+async def _answer(
+    turns: WebTurns,
+    factory: async_sessionmaker[AsyncSession],
+    ws: Workspace,
+    thread: WebThreadRow,
+    message: WebMessageRow,
+) -> list[Event]:
     async with factory() as session:
         principal = await principal_of(
             session, ws.person, "visitor" if ws.person.kind == "visitor" else "member"
@@ -80,7 +116,7 @@ async def _run(
     stream = turns.start(person=ws.person, principal=principal, thread=thread, message=message)
     events = [event async for _, event in stream.segment(0)]
     await turns.drain(10)
-    return thread, events
+    return events
 
 
 def _tool_script() -> list[dict[str, Any]]:
@@ -537,6 +573,168 @@ async def test_a_channel_bound_agent_is_refused_with_a_card(
 
     card = events[-1]["message"]["card"]
     assert card["kind"] == "refusal" and "own channels" in card["title"], events
+
+
+@pytest.mark.parametrize("continued", [False, True], ids=["new", "continued"])
+async def test_a_turn_whose_publishing_hold_is_unavailable_says_what_to_do(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path, continued: bool
+) -> None:
+    """A visitor's turn asks before publishing, and this install has no Daimon tools to bind.
+    Admission finds that in a new chat, the bind in one that already runs on the provider."""
+    member = await funded_workspace(db_session_factory)
+    ws = Workspace(
+        member.tenant_id, await visitor_of(db_session_factory, member, agent_ids=(AGENT_ID,))
+    )
+    await _exhaust(db_session_factory, ws, str(ws.person.id), spent=False)
+    thread, message = await new_thread(db_session_factory, ws)
+    async with db_session_factory.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=ws.tenant_id,
+            policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai")),
+        )
+        setting = await agent_backends.put_revision(
+            session,
+            tenant_id=ws.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID),
+            local=1,
+            backend="openai",
+            model="gpt-6-astra",
+            digest="d",
+            previous_local=None,
+            agent_name=DEFAULT_AGENT_NAME,
+            preview_digest="p",
+        )
+        if continued:
+            place = ChannelRef(
+                tenant_id=str(ws.tenant_id), platform="web", channel_id=place_of(ws.person.id)
+            )
+            revision = ConfigRevision.create(place, 1, backend_selection("openai"))
+            await mux_state.put_config_revision(
+                session, revision, origin="agent", agent_revision=setting
+            )
+            await mux_state.put_binding(
+                session,
+                ProviderBinding(
+                    id="continued",
+                    thread=ThreadRef(channel=place, thread_id=thread_key(thread.id)),
+                    provider=revision.backend,
+                    profile=revision.profile,
+                    native_refs={"session": "earlier"},
+                    generation=1,
+                    config_revision=1,
+                    legacy_account_id=str(ws.person.account_id),
+                ),
+                expected_generation=0,
+            )
+    turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    turns.deps = replace(turns.deps, channel_backends=True, agent_backends=True)
+
+    events = await _answer(turns, db_session_factory, ws, thread, message)
+
+    card = events[-1]["message"]["card"]
+    assert (card["title"], card["help"]) == PUBLISHING_HOLD_LINES, events
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["linked", "email_only"])
+async def test_a_web_turns_page_card_knows_its_person_and_the_people_they_name(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path, linked: bool
+) -> None:
+    """The person is the turn's own account, and a chat mention is the workspace's member."""
+    ws = await funded_workspace(db_session_factory)
+    async with db_session_factory.begin() as session:
+        tenant = await tenants.get_tenant(session, ws.tenant_id)
+        assert tenant is not None
+        mate = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="444", tenant=tenant, account=mate
+        )
+        if linked:
+            await make_platform_principal(
+                session,
+                platform="discord",
+                external_id="d-ada",
+                tenant=tenant,
+                account=await accounts.get_account(session, ws.person.account_id),
+            )
+        await artifact_store.publish(
+            session,
+            tenant_id=ws.tenant_id,
+            agent_id=AGENT_ID,
+            account_id=ws.person.account_id,
+            is_admin=False,
+            slug="votes",
+            title="Team votes",
+            html="<html><body>Votes</body></html>",
+            change=PageChange(access="people"),
+            origin=None,
+            new_link=False,
+            now=datetime.now(UTC),
+            limits=ArtifactPagesSettings(workspaces="*"),
+        )
+    async with db_session_factory() as session:
+        principal = await principal_of(session, ws.person, "member")
+    turns = build_turns(db_session_factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    admission = await admit(
+        turns.deps,
+        tenant_id=ws.tenant_id,
+        platform="web",
+        external_user_id=principal.external_id,
+        channel_id=place_of(ws.person.id),
+        thread_id="web:thread",
+        role=principal.role,
+        now=datetime.now(UTC),
+        requester_org=principal.org,
+        surface=Surface.WEB,
+        principal_platform=principal.platform,
+        origin="chat",
+    )
+
+    call = ToolCall(
+        tool_use_id="page",
+        server_name="daimon-mcp",
+        tool_name="artifact_publish",
+        input={"slug": "votes", "people": ["<@444>"]},
+    )
+    card = await admitted_page_publish(db_session_factory, admission, call)
+
+    assert card.title == "Team votes", "their own page"
+    assert not card.beyond_team, "a named member is no guest"
+    assert card.refusal is None, "their own message asks for it"
+
+    async with db_session_factory.begin() as session:
+        await artifact_store.publish(
+            session,
+            tenant_id=ws.tenant_id,
+            agent_id=AGENT_ID,
+            account_id=mate.id,
+            is_admin=False,
+            slug="theirs",
+            title="Their page",
+            html="<html><body>Theirs</body></html>",
+            change=PageChange(),
+            origin=None,
+            new_link=False,
+            now=datetime.now(UTC),
+            limits=ArtifactPagesSettings(workspaces="*"),
+        )
+    opened = call.model_copy(update={"input": {"slug": "theirs", "access": "public"}})
+    refused = await admitted_page_publish(db_session_factory, admission, opened)
+    assert refused.refusal == "Ask the owner or an admin.", "a member may not open it"
+
+    grant = admission.grant
+    assert grant is not None
+    for changed, why in (
+        # A page's own ask box, or any wake: nobody's message.
+        ({"human_invocation": human_invocation("page", True)}, "Only a person in this"),
+        ({"asked_by": "agent_asking"}, "You are helping another agent"),
+    ):
+        nobody = replace(admission, grant=replace(grant, **changed))
+        # A page the call names badly is refused the same way, not put on a card.
+        for slug in ({"slug": "votes"}, {}, {"slug": 7}):
+            named = call.model_copy(update={"input": slug})
+            refused = await admitted_page_publish(db_session_factory, nobody, named)
+            assert refused.refusal is not None and refused.refusal.startswith(why), named
 
 
 async def test_stop_saves_the_reply_as_stopped(

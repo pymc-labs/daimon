@@ -14,7 +14,8 @@ import hashlib
 import json
 import math
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import ClassVar, Protocol, cast
 
@@ -31,6 +32,7 @@ from daimon.core.ma import REPLAY_TIMEOUT_S
 from daimon.core.media.video import MediaBlockParam
 from daimon.core.turn import openai_state, selfhosted_state, steering
 from daimon.core.turn.ceiling import ceiling_error
+from daimon.core.turn.errors import HARNESS_UNREACHABLE
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.hosted_codec import (
     OPENAI,
@@ -62,7 +64,17 @@ from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
-from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, SANDBOX_LOST
+from mux.drivers.selfhosted.wire import (
+    CLEANUP_EXHAUSTED,
+    DAIMON_UNREACHABLE,
+    MODEL_INCOMPLETE,
+    MODEL_KEY_REFUSED,
+    MODEL_NO_CREDIT,
+    MODEL_RATE_LIMITED,
+    POOL_FULL,
+    SANDBOX_LOST,
+    THREAD_TOO_LONG,
+)
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -72,6 +84,9 @@ _INPUTS = TypeAdapter(list[dict[str, JsonValue]])
 # The OpenAI journal keeps 100,000 events (`openai_state`); a page is the largest allowed.
 _HISTORY_PAGE = 1000
 _PAGE_BOUND = 100
+#: How long a decided approval waits for a place in a full pool: other replies end within it.
+_ROOM_WAIT_S = 600.0
+_ROOM_POLL_S = 3.0
 _BUFFER_BOUND = 1000
 
 
@@ -96,12 +111,28 @@ class HostedPersistence(Protocol):
     ) -> T: ...
 
 
+#: A failed self-hosted root's reasons a person is told of (`notices.selfhosted_copy`).
+_TOLD_REASONS = frozenset(
+    {
+        CLEANUP_EXHAUSTED,
+        SANDBOX_LOST,
+        MODEL_RATE_LIMITED,
+        MODEL_NO_CREDIT,
+        MODEL_KEY_REFUSED,
+        THREAD_TOO_LONG,
+        MODEL_INCOMPLETE,
+        DAIMON_UNREACHABLE,
+    }
+)
+
+
 def root_failed(native_reason: str | None) -> ProviderError:
-    """The error for an errored root; a sealed self-hosted conversation, or one whose working
-    files were lost, keeps its reason."""
-    kept = native_reason in (CLEANUP_EXHAUSTED, SANDBOX_LOST)
-    code = native_reason if kept and native_reason else "host_root_failed"
-    return ProviderError("upstream", retryable=False, native_code=code)
+    """The error for an errored root; a reason the person is told of keeps its code."""
+    return ProviderError(
+        "rate_limited" if native_reason == MODEL_RATE_LIMITED else "upstream",
+        retryable=False,
+        native_code=native_reason if native_reason in _TOLD_REASONS else "host_root_failed",
+    )
 
 
 def _timeout(value: float) -> float:
@@ -350,13 +381,8 @@ class HostedTurnIO:
             over = await guard.exceeded(self.replay_usage)
         except (ProviderError, TurnConnectionLost, TimeoutError) as error:
             over = guard.unread(error)
-        if not over:
-            return
-        await self.interrupt(timeout_s=30.0)
-        await guard.notify()
-        from daimon.core.turn.driver import InterruptedDuringRecovery
-
-        raise InterruptedDuringRecovery(phase="replay")
+        if over:
+            await guard.stop(self.interrupt)
 
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         raise NotImplementedError
@@ -1059,10 +1085,52 @@ class SelfHostedTurnIO(HostedTurnIO):
         # Stopped by the harness at the reply's time limit: what a Claude reply shows there.
         return ceiling_error() if native_reason == "deadline" else root_failed(native_reason)
 
+    @contextmanager
+    def _nothing_sent(self) -> Generator[None]:
+        """A harness lost before it was sent the person's message is not still working on it,
+        and a retry only replays: the reply fails at once, as any failed service does."""
+        try:
+            yield
+        except (TurnConnectionLost, TimeoutError) as error:
+            if self._input_started or self._root is not None:
+                raise
+            raise ProviderError(
+                "upstream", retryable=True, native_code=HARNESS_UNREACHABLE
+            ) from error
+        except ProviderError as error:
+            # No room for the conversation's container is a full pool's own notice.
+            if self._input_started or not error.retryable or error.category != "upstream":
+                raise
+            raise ProviderError(
+                "upstream",
+                retryable=True,
+                native_code=HARNESS_UNREACHABLE,
+                native_error_code=error.native_error_code,
+            ) from error
+
+    async def open_stream(self, *, read_timeout_s: float) -> TurnStream:
+        with self._nothing_sent():
+            return await super().open_stream(read_timeout_s=read_timeout_s)
+
     async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
-        await super().send(events)
+        with self._nothing_sent():
+            await super().send(events)
         if (reply := steering.current.get()) is not None:
             reply.open(self._session.id, self._steer, self._end)
+
+    async def wait_for_room(self) -> None:
+        """A reply waiting on an approval holds no place in the harness's pool: once decided, it
+        starts again when a place is free. Any other failure is the send's to report."""
+        clock = asyncio.get_running_loop().time
+        until = clock() + _ROOM_WAIT_S
+        while clock() < until:
+            try:
+                await self._backend.events.reconcile(self._scope, self._session)
+                return
+            except ProviderError as error:
+                if error.native_error_code != POOL_FULL:
+                    return
+            await asyncio.sleep(_ROOM_POLL_S)
 
     async def _end(self) -> None:
         """End this reply's turn, which nobody reads any more, unless it ended or its own

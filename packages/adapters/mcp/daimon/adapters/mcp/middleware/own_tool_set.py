@@ -13,9 +13,9 @@ from typing import Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.own_tools import (
-    ACTION_STEP_ONLY_TOOLS,
     LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
+    ROOM_WINDOW_TOOLS,
     ROUTINE_RUN_TOOLS,
     hidden_for_set,
     replacement_of,
@@ -27,6 +27,15 @@ __all__ = ["DENIAL_REASON", "hidden_from", "narrow_to_own_tool_set", "own_tool_s
 
 DENIAL_REASON: Final = "own_tool_set"
 
+_NO_WINDOW: Final = (
+    "Only a scheduled routine or a workflow's Action step can read everything said in a room "
+    "over a period of time. Here, read the room a page at a time instead. Nothing was done."
+)
+_NO_WINDOW_HELD: Final = (
+    "This routine is kept to the room it posts in, so it can't read everything said in a room "
+    "over a period of time. Read its own room a page at a time instead. Nothing was done."
+)
+
 
 def _hidden(identity: AuthIdentity) -> frozenset[str]:
     return hidden_for_set(
@@ -34,7 +43,13 @@ def _hidden(identity: AuthIdentity) -> frozenset[str]:
         in_routine_run=identity.routine_id is not None,
         in_workflow_step=identity.workflow_run_id is not None,
         action_step=identity.action_step,
+        held=_held(identity),
     )
+
+
+def _held(identity: AuthIdentity) -> bool:
+    """Kept to one room, or another organisation's person: the held listing serves both."""
+    return identity.hold is not None or identity.foreign_home_id is not None
 
 
 async def narrow_to_own_tool_set(ctx: Context, identity: AuthIdentity) -> None:
@@ -67,8 +82,9 @@ def own_tool_set_refusal(
         return None if proxied else (f"Unknown tool: {tool_name!r}", False)
     if tool_name in ROUTINE_RUN_TOOLS:
         return ("Only a running routine can report a routine problem. Nothing was done.", True)
-    if tool_name in ACTION_STEP_ONLY_TOOLS:
-        return ("Only a workflow's Action step can use this tool. Nothing was done.", True)
+    if tool_name in ROOM_WINDOW_TOOLS:
+        held_run = identity.routine_id is not None and _held(identity)
+        return (_NO_WINDOW_HELD if held_run else _NO_WINDOW, True)
     if tool_name in LEAD_INTAKE_STEP_TOOLS:
         return ("Only a lead intake workflow's step can use this tool. Nothing was done.", True)
     replacement = replacement_of(tool_name)

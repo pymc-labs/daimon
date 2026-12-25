@@ -24,7 +24,13 @@ from mux.drivers import isolated_ssl_context
 from mux.drivers.clients import LoopClients, key_digest
 from mux.drivers.gemini.catalog_transport import AgentCatalogTransport, SDKAgentCatalogTransport
 from mux.drivers.gemini.mcp_auth import RedactedCredential
-from mux.drivers.gemini.transport import MountEchoBook, Object, SDKTransport, Transport
+from mux.drivers.gemini.transport import (
+    EnvironmentListing,
+    MountEchoBook,
+    Object,
+    SDKTransport,
+    Transport,
+)
 
 if TYPE_CHECKING:
     from google import genai
@@ -56,14 +62,14 @@ def _require_clean_environment() -> None:
         raise ValueError("Gemini transport refuses ambient SDK/TLS/proxy configuration")
 
 
-class _OwnedStream(AsyncIterator[Object]):
-    def __init__(self, source: AsyncIterator[Object], close: Callable[[], Awaitable[None]]) -> None:
+class _OwnedStream[T](AsyncIterator[T]):
+    def __init__(self, source: AsyncIterator[T], close: Callable[[], Awaitable[None]]) -> None:
         self._source, self._close, self._closed = source, close, False
 
-    def __aiter__(self) -> _OwnedStream:
+    def __aiter__(self) -> _OwnedStream[T]:
         return self
 
-    async def __anext__(self) -> Object:
+    async def __anext__(self) -> T:
         if self._closed:
             raise StopAsyncIteration
         try:
@@ -254,9 +260,8 @@ class _ConfiguredTransport:
         async with self._client() as client:
             return await self._sdk(client).cancel(interaction_id)
 
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        async with self._client() as client:
-            return await self._sdk(client).download_snapshot(environment_id)
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        return await self._owned(lambda sdk: sdk.open_file(environment_id, path))
 
     async def create_environment(self, config: Mapping[str, JsonValue]) -> str:
         async with self._client() as client:
@@ -274,7 +279,7 @@ class _ConfiguredTransport:
                 environment_id, path, archive, overwrite=overwrite
             )
 
-    async def list_files(self, environment_id: str, path: str) -> dict[str, int]:
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
         async with self._client() as client:
             return await self._sdk(client).list_files(environment_id, path)
 
@@ -288,10 +293,16 @@ class _ConfiguredTransport:
         *,
         after: str | None = None,
     ) -> AsyncIterator[Object]:
+        return await self._owned(lambda sdk: sdk.open_stream(interaction_id, after=after))
+
+    async def _owned[T](
+        self, open_: Callable[[SDKTransport], Awaitable[AsyncIterator[T]]]
+    ) -> AsyncIterator[T]:
+        """What `open_` opens, with the client it reads from closed after it."""
         lifetime = self._client()
         client = await lifetime.__aenter__()
         try:
-            source = await self._sdk(client).open_stream(interaction_id, after=after)
+            source = await open_(self._sdk(client))
         except BaseException:
             await lifetime.__aexit__(None, None, None)
             raise

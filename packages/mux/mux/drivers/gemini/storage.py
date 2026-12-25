@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Literal, NamedTuple, Protocol
 
 from mux.contracts.events import Event
 from mux.contracts.ids import ModelRef, Scope, SkillRef
@@ -35,6 +35,20 @@ Kind = Literal["account", "session", "agent", "environment", "skill", "artifact"
 RowKey = tuple[Kind, str]
 ACCOUNT: RowKey = ("account", "")
 KINDS: tuple[Kind, ...] = ("account", "session", "agent", "environment", "skill", "artifact")
+
+
+class WorkspaceFile(NamedTuple):
+    """What a listing last saw at a path. Gemini gives no hash, only a size and a
+    `modified` stamp, so a file is the same one while both stay as they were; the driver
+    compares hashes where only the stamp moved (`GeminiArtifacts._same_files`)."""
+
+    size: int
+    modified: str
+    first: str
+    """`modified` when these bytes were first seen, or that turn and their hash where the
+    API gave none: part of the artifact's id."""
+    sha256: str | None = None
+    """Known once the file was read, for a delivery or a comparison."""
 
 
 @dataclass
@@ -74,6 +88,12 @@ class SessionRecord:
     pruned: bool = False
     # Workspace path -> "environment_id:sha256" of a private file `place_file` put there.
     placed: dict[str, str] = field(default_factory=dict[str, str])
+    # The last turn whose workspace files were listed after it ended.
+    listed_root: str | None = None
+    # Workspace path -> what its last listing saw there, the longest uncompared first.
+    # None: no listing since files are identified by it; `delivered_artifacts` may then
+    # name files by their content.
+    files: dict[str, WorkspaceFile] | None = None
 
 
 @dataclass(frozen=True)
@@ -115,10 +135,9 @@ class Records:
     artifact_pages: dict[str, tuple[str, str | None, str, tuple[str, ...]]] = field(
         default_factory=dict[str, tuple[str, str | None, str, tuple[str, ...]]]
     )
-    # Workspace snapshot files the host reports as delivered, by artifact id ->
-    # session id. Gemini cannot delete a file from a workspace, so this is the
-    # delete: a listing leaves these out. The id covers the content digest, so a
-    # rewritten file is listed again.
+    # Workspace files the host reports as delivered, by artifact id -> session id. The
+    # file stays where the agent works, so this is the delete: a listing leaves these
+    # out. A rewritten file has another id (`WorkspaceFile`), so it is listed again.
     delivered_artifacts: dict[str, str] = field(default_factory=dict[str, str])
     deletions: dict[tuple[str, str, str], tuple[str, str, DeletionReceipt]] = field(
         default_factory=dict[tuple[str, str, str], tuple[str, str, DeletionReceipt]]

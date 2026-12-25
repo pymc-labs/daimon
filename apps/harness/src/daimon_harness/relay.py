@@ -36,7 +36,12 @@ from uuid import uuid4
 
 import httpx
 from aiohttp import web
-from mux.drivers.selfhosted.wire import EventType
+from mux.drivers.selfhosted.wire import (
+    MODEL_KEY_REFUSED,
+    MODEL_NO_CREDIT,
+    MODEL_RATE_LIMITED,
+    EventType,
+)
 from openai import APIStatusError
 from pydantic import JsonValue
 
@@ -134,21 +139,24 @@ def gateway_cost(usage: Mapping[str, object], cost: str = "cost") -> str | None:
     return None if upstream is None else str(Decimal(reported) + Decimal(upstream))
 
 
-def checked(usage: Usage) -> Usage:
-    """Refuse counts the driver would reject: subsets larger than their total."""
-    if (
-        usage.cached_input_tokens > usage.input_tokens
-        or (usage.cache_write_tokens or 0) > usage.input_tokens
-        or usage.reasoning_tokens > usage.output_tokens
-    ):
-        raise ValueError("usage subset exceeds its total")
-    return usage
+def checked(usage: Usage, reported: bool) -> Usage:
+    """Counts the driver takes. Some upstreams count more reasoning than output, which no price
+    reads: it is cut to the output. More cached or cache-write input than input is refused, as
+    any split of it would price wrong, unless the provider's own cost is the bill (`reported`):
+    then that split is left out and the cost stands."""
+    usage = replace(usage, reasoning_tokens=min(usage.reasoning_tokens, usage.output_tokens))
+    if usage.cached_input_tokens + (usage.cache_write_tokens or 0) <= usage.input_tokens:
+        return usage
+    if not reported or usage.cost_usd is None:
+        raise ValueError("cached input exceeds the input")
+    return replace(usage, cached_input_tokens=0, cache_write_tokens=None)
 
 
 class Meter(ABC):
     """Reads one response's usage from its parsed body or stream events, in order."""
 
     generation_id: str | None = None  # known before the usage, when the stream names it
+    reported = False  # the provider's own cost is the bill
 
     @abstractmethod
     def feed(self, event: Mapping[str, object]) -> None: ...
@@ -198,7 +206,8 @@ class ChatCompletionsMeter(Meter):
                 cost_usd=gateway_cost(usage),
                 upstream_provider=self.provider,
                 generation_id=self.generation_id,
-            )
+            ),
+            self.reported,
         )
 
 
@@ -240,7 +249,8 @@ class ResponsesMeter(Meter):
                 cost_usd=gateway_cost(usage),
                 upstream_provider=text(response.get("provider")),
                 generation_id=text(response.get("id")),
-            )
+            ),
+            self.reported,
         )
 
 
@@ -293,7 +303,8 @@ class MessagesMeter(Meter):
                 cost_usd=gateway_cost(usage),
                 upstream_provider=text(self.message.get("provider")),
                 generation_id=text(self.message.get("id")),
-            )
+            ),
+            self.reported,
         )
 
 
@@ -375,9 +386,44 @@ def error_body(raw: bytes) -> bytes:
 USAGE_UNKNOWN = "x-harness-usage-unknown"
 
 
+def error_code(error: object) -> str | int | None:
+    """An upstream error's code when it is one word, so it can be logged."""
+    found = fields(error).get("code")
+    if isinstance(found, str):
+        return found if re.fullmatch(r"[\w.-]{1,64}", found) else None
+    return found if type(found) is int else None
+
+
 def failed(event: Mapping[str, object]) -> bool:
     """A stream event that reports an upstream failure in place of the answer."""
     return event.get("type") in {"error", "response.failed"} or isinstance(event.get("error"), dict)
+
+
+REFUSALS = {
+    429: (MODEL_RATE_LIMITED, "The model provider is limiting requests"),
+    402: (MODEL_NO_CREDIT, "The model provider's account has no credit"),
+    401: (MODEL_KEY_REFUSED, "The model provider refused the key"),
+}
+# A refused request is sent again, twice at most, after these waits or the provider's own
+# `Retry-After`; a longer one is not waited for.
+RETRIED = frozenset({429, 502, 503})
+RETRY_WAITS_S = (1.0, 3.0)
+RETRY_AFTER_MAX_S = 10.0
+
+
+def finished(event: Mapping[str, object]) -> bool:
+    """Whether this body or stream event ends its answer, so none of the answer is missing."""
+    if event.get("type") in {"response.completed", "response.incomplete", "message_stop"}:
+        return True
+    choices = event.get("choices")
+    return (
+        event.get("type") == "message"
+        or event.get("object") == "response"
+        or (
+            isinstance(choices, list)
+            and any(fields(choice).get("finish_reason") for choice in cast(list[object], choices))
+        )
+    )
 
 
 class Reply:
@@ -386,7 +432,7 @@ class Reply:
     def __init__(
         self,
         upstream: httpx.Response,
-        style: ApiStyle,
+        provider: Provider,
         named: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.upstream = upstream
@@ -403,8 +449,11 @@ class Reply:
             if self.refused
             else upstream.headers.get("content-type", "application/json")
         )
-        self.meter = meter(style)
+        self.meter = meter(provider.api)
+        self.meter.reported = provider.price == "reported"
         self.errored = False  # the stream reported a failure
+        self.whole = False  # the answer reached its end, with no failure
+        self.code: str | int | None = None  # what the provider called its failure
         self.output = 0  # characters of model output seen, for an estimate
         # A gateway that records generations names this one before the body: a request cut
         # before its first byte still has it, and a messages body names the upstream message.
@@ -420,7 +469,9 @@ class Reply:
         """The answer as sent; a body or stream event that reports a failure keeps only its
         error's code, message and type."""
         if self.refused:
-            yield error_body(await self.upstream.aread())
+            scrubbed = error_body(await self.upstream.aread())
+            self.code = error_code(json.loads(scrubbed).get("error"))
+            yield scrubbed
             return
         if "text/event-stream" not in self.content_type:
             body = b"".join([chunk async for chunk in self.upstream.aiter_bytes()])
@@ -450,13 +501,16 @@ class Reply:
     def read(self, payload: bytes) -> bytes | None:
         """Meter one event or body; a failure's scrubbed bytes, or None to pass it as sent."""
         if (event := parse(payload)) is None:
+            self.whole = self.whole or (payload.strip() == b"[DONE]" and not self.errored)
             return None
         self.meter.feed(event)
         if not str(event.get("type", "")).endswith(".done"):  # a `.done` event repeats deltas
             self.output += generated(event)
         if not failed(event):
+            self.whole = self.whole or (finished(event) and not self.errored)
             return None
-        self.errored = True
+        self.errored, self.whole = True, False
+        self.code = error_code(event.get("error") or fields(event.get("response")).get("error"))
         scrubbed = {key: value for key, value in event.items() if key != "metadata"}
         if "error" in scrubbed:
             scrubbed["error"] = upstream_error(scrubbed["error"])
@@ -464,6 +518,34 @@ class Reply:
             inner = fields(scrubbed["response"])
             scrubbed["response"] = {**inner, "error": upstream_error(inner.get("error"))}
         return json.dumps(scrubbed, default=str).encode()
+
+    @property
+    def failure(self) -> HarnessError | None:
+        """Why the provider gave no answer, once read; None when it answered."""
+        if not (self.refused or self.errored):
+            return None
+        # A gateway sends an error it meets mid-answer with the status it stands for.
+        status = self.status if self.refused else self.code
+        if self.code == "insufficient_quota":  # OpenAI's 429 for an account with no credit
+            status = 402
+        return HarnessError(
+            *REFUSALS.get(cast(int, status), ("model_failed", "The model provider failed"))
+        )
+
+    def retry_wait(self, tried: int) -> float | None:
+        """Seconds before a refused request is sent again; None to pass the refusal on. A
+        request the provider may have answered (`unknown`) is never sent twice."""
+        if (
+            self.status not in RETRIED
+            or self.unknown
+            or self.code == "insufficient_quota"
+            or tried >= len(RETRY_WAITS_S)
+        ):
+            return None
+        asked = self.upstream.headers.get("retry-after", "")
+        seconds = re.fullmatch(r"\d+(\.\d+)?", asked)
+        wait = float(asked) if seconds else RETRY_WAITS_S[tried]
+        return wait if wait <= RETRY_AFTER_MAX_S else None
 
     def estimate(self, sent: int) -> Usage:
         """This request's usage estimated from the tokens sent and the output seen."""
@@ -480,7 +562,7 @@ class Reply:
 
 
 async def settle(write: Awaitable[None]) -> None:
-    """Finish a journal write even when cancelled meanwhile, then pass the cancellation on."""
+    """Finish `write` even when cancelled meanwhile, then pass the cancellation on."""
     task = asyncio.ensure_future(write)
     cancelled = False
     while not task.done():
@@ -514,6 +596,8 @@ lookups: dict[str, asyncio.Task[None]] = {}
 # A request billed by its estimate is asked about again 1, 2, 4 ... 1024 minutes after it, and
 # a day after it: the gateway's record replaces the estimate when it appears (`keep_looking`).
 SETTLE_AT_S = (*(60.0 * 2**n for n in range(11)), 86_400.0)
+# A harness that starts asks at once about each estimate up to this old, whatever the mark.
+SETTLE_FOR_S = 2 * SETTLE_AT_S[-1]
 # Those estimates still asked about, by request id. The journal keeps them (an estimated `usage`
 # naming its generation), so a restart asks on; they never hold the harness busy.
 settling: dict[str, asyncio.Task[None]] = {}
@@ -624,9 +708,17 @@ def recorded_estimate(error: Mapping[str, object]) -> Usage | None:
         return None
 
 
-def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage | None:
-    """A gateway's record of one generation as usage, or None when a count is missing. It
+class UnusableRecord(ValueError):
+    """A gateway's record is whole, but its counts can't bill: asking again changes nothing."""
+
+
+def generation_usage(
+    record: Mapping[str, object], generation_id: str, reported: bool
+) -> Usage | None:
+    """A gateway's record of one generation as usage, or None while a count is missing. It
     counts search results, not searches: any result is at least one search."""
+    if None in (record.get("native_tokens_prompt"), record.get("native_tokens_completion")):
+        return None
     results = record.get("num_search_results")
     try:
         return checked(
@@ -639,10 +731,11 @@ def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage 
                 cost_usd=gateway_cost(record, "total_cost"),
                 upstream_provider=text(record.get("provider_name")),
                 generation_id=generation_id,
-            )
+            ),
+            reported,
         )
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise UnusableRecord(str(exc)) from None
 
 
 async def look_up(
@@ -652,7 +745,7 @@ async def look_up(
     delays: Sequence[float] | None = None,
 ) -> Usage | None:
     """Ask the provider what one request cost, after each delay (`LOOKUP_DELAYS_S`) until it
-    has recorded it in full."""
+    has recorded it in full. Raises `UnusableRecord` for a record that no later ask mends."""
     assert provider.usage_lookup is not None
     url = provider.base_url.rstrip("/") + "/" + provider.usage_lookup
     async with httpx.AsyncClient(
@@ -664,7 +757,8 @@ async def look_up(
                 found = await client.get(url, params={"id": generation_id}, headers=dict(auth))
                 if found.status_code == 200:
                     record = fields((parse(found.content) or {}).get("data"))
-                    if (usage := generation_usage(record, generation_id)) is not None:
+                    usage = generation_usage(record, generation_id, provider.price == "reported")
+                    if usage is not None:
                         return usage  # a record still being filled in is asked again
     return None
 
@@ -744,7 +838,8 @@ async def report_late(
 ) -> None:
     """The `usage` of a request already closed as `usage_unavailable`: the provider's record of
     it when the provider keeps one, else the estimate. It may land after the turn ended; the
-    host bills it then. A lookup that fails reports the estimate. A cancelled report emits
+    host bills it then. A lookup that fails reports the estimate, which names its generation
+    unless the record is unusable, so nothing asks for it again. A cancelled report emits
     nothing: the journal still shows the request open, and the next start reports it
     (`Supervisor.report_unsettled`)."""
     found = None
@@ -755,6 +850,8 @@ async def report_late(
             logger.warning(
                 "relay.lookup_failed request_id=%s error=%s", request_id, type(exc).__name__
             )
+            if isinstance(exc, UnusableRecord):
+                estimate = replace(estimate, generation_id=None)
     try:
         await emit("usage", usage_event(provider, request_id, model, found or estimate))
     except Exception as exc:
@@ -783,29 +880,40 @@ def keep_looking(
     provider: Provider,
     auth: Mapping[str, str],
     emit: Emit,
-    request_id: str,
-    model: str,
-    generation_id: str,
-    age: float = 0.0,
+    estimate: Mapping[str, JsonValue],
+    age: float | None = None,
 ) -> None:
-    """Ask again, at each `SETTLE_AT_S` mark past `age` seconds since a request was billed by
-    its estimate, for the provider's record of it, and emit it as the request's usage when
-    found. Once per request, in its own task; a provider with no lookup is never asked."""
+    """Ask again, at each `SETTLE_AT_S` mark since a request was billed by its `estimate` (that
+    `usage` event's data), for the provider's record of the generation it names, and emit it as
+    the request's usage when found. For an unusable record it emits the estimate naming no
+    generation, so no later start asks for it either. A harness that
+    starts gives the estimate's `age` in seconds: it asks at once, as it may stop before the
+    next mark, then at the marks left. Once per request, in its own task; a provider with no
+    lookup is never asked."""
+    request_id, model = str(estimate["request_id"]), str(estimate["model"])
     if provider.usage_lookup is None or request_id in settling:
         return
-    marks = [at for at in SETTLE_AT_S if at > age]
-    delays = [mark - before for before, mark in zip((age, *marks), marks, strict=False)]
+    since = age or 0.0
+    marks = [at for at in SETTLE_AT_S if at > since]
+    delays = [mark - before for before, mark in zip((since, *marks), marks, strict=False)]
+    if age is not None and age < SETTLE_FOR_S:
+        delays.insert(0, 0.0)
 
     async def ask() -> None:
         try:
-            if (found := await look_up(provider, auth, generation_id, delays)) is not None:
+            try:
+                found = await look_up(provider, auth, str(estimate["generation_id"]), delays)
+            except UnusableRecord:
+                await emit("usage", {**estimate, "generation_id": None})
+                raise
+            if found is not None:
                 await emit("usage", usage_event(provider, request_id, model, found))
         except Exception as exc:
             logger.warning(
                 "relay.settle_failed request_id=%s error=%s", request_id, type(exc).__name__
             )
 
-    if marks:
+    if delays:
         settling[request_id] = task = asyncio.create_task(ask())
         task.add_done_callback(lambda _: settling.pop(request_id, None))
 
@@ -892,8 +1000,9 @@ async def forward(
     usage lookup at the provider no record can come, so none is kept and no estimate names one.
     `web_search` adds the provider's search tool to the body (see `with_extras`); a refused
     search raises before anything is recorded. On exit exactly one usage outcome is emitted: a
-    request that never connected is a zero `usage`, and one that ended without usage is
-    `usage_unavailable`, followed by its usage from `report`. Transport failures raise
+    request that never connected is a zero `usage`, a whole answer whose usage is missing or
+    malformed is its estimate, and one cut before its end is `usage_unavailable`, followed
+    by its usage from `report`. Transport failures raise
     `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """
     body = with_extras(provider, body, web_search)
@@ -916,25 +1025,37 @@ async def forward(
             headers={"content-type": "application/json", **(headers or {}), **auth},
         ) as upstream:
             kept = named if provider.usage_lookup is not None else None
-            reply = Reply(upstream, provider.api, kept and partial(kept, request_id))
+            reply = Reply(upstream, provider, kept and partial(kept, request_id))
             await reply.tell()  # a header names it before the body
             yield reply
+            if reply.refused or reply.errored:
+                logger.warning(
+                    "relay.model_refused request_id=%s model=%r status=%s code=%s",
+                    request_id,
+                    model[:128],
+                    reply.status,
+                    reply.code,
+                )
     except httpx.HTTPError as exc:
         unsent = reply is None and isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
         raise HarnessError("model_failed", "Model request failed", sent=not unsent) from None
     finally:
         usage = REFUSED if unsent else reply.usage() if reply is not None else None
         if usage is None:
-            logger.warning("relay.usage_unavailable request_id=%s", request_id)
             estimate = (
                 reply.estimate(sent) if reply is not None else Usage(sent, 0, 0, 0, estimated=True)
             )
             if provider.usage_lookup is None:
                 estimate = replace(estimate, generation_id=None)
-            try:
-                await settle(emit("error", unavailable(request_id, estimate)))
-            finally:
-                report(provider, auth, emit, request_id, model, estimate)
+            if reply is not None and reply.whole:
+                logger.warning("relay.usage_estimated request_id=%s", request_id)
+                await settle(emit("usage", usage_event(provider, request_id, model, estimate)))
+            else:
+                logger.warning("relay.usage_unavailable request_id=%s", request_id)
+                try:
+                    await settle(emit("error", unavailable(request_id, estimate)))
+                finally:
+                    report(provider, auth, emit, request_id, model, estimate)
         else:
             await settle(emit("usage", usage_event(provider, request_id, model, usage)))
 
@@ -953,7 +1074,11 @@ def provider_auth(
     return {pid: auth_headers(provider, environ) for pid, provider in registry.providers.items()}
 
 
-@dataclass(frozen=True)
+# What the three request styles call their limit on output tokens.
+OUTPUT_LIMITS = ("max_completion_tokens", "max_output_tokens", "max_tokens")
+
+
+@dataclass
 class Grant:
     """What one capability may do: call this model of this provider, metered to `emit`.
 
@@ -968,6 +1093,8 @@ class Grant:
     # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
     videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
     named: Named | None = None  # keeps each request's generation id (`forward`)
+    min_output: int = 0  # a request that asks for fewer output tokens asks for this many
+    failure: HarnessError | None = None  # why its last request got no answer
 
 
 class ModelRelay:
@@ -991,6 +1118,7 @@ class ModelRelay:
         web_search: bool = False,
         videos: Mapping[str, Video] | None = None,
         named: Named | None = None,
+        min_output: int = 0,
     ) -> str:
         """A new capability; the loop sends it as its API key.
 
@@ -1005,6 +1133,7 @@ class ModelRelay:
             web_search,
             {} if videos is None else videos,
             named,
+            min_output,
         )
         return capability
 
@@ -1076,13 +1205,17 @@ class ModelRelay:
             and body.get("stream") is True
             and options.get("include_usage") is not True
         ):
-            # The one body change: a streamed chat answer reports usage only when asked.
+            # A streamed chat answer reports usage only when asked.
             plain = cast(dict[str, JsonValue], json.loads(raw))
             plain["stream_options"] = cast(
                 dict[str, JsonValue],
                 {**fields(plain.get("stream_options")), "include_usage": True},
             )
             raw = json.dumps(plain).encode()
+        limit = next((name for name in OUTPUT_LIMITS if type(body.get(name)) is int), None)
+        if limit is not None and cast(int, body[limit]) < grant.min_output:
+            plain = cast(dict[str, JsonValue], json.loads(raw))
+            raw = json.dumps({**plain, limit: grant.min_output}).encode()
         if grant.videos and grant.provider.api == "chat_completions":
             raw = with_videos(raw, grant.videos)
         task = cast(asyncio.Task[object], asyncio.current_task())
@@ -1093,32 +1226,48 @@ class ModelRelay:
             self.handlers.discard(task)
 
     async def relay(self, request: web.Request, grant: Grant, body: bytes) -> web.StreamResponse:
+        """Answer one of the loop's model requests. A refusal worth a second try is sent again
+        before the loop sees anything of it, each try metered as a request of its own."""
         downstream: web.StreamResponse | None = None
+        tried = 0
         try:
-            async with forward(
-                self.client,
-                grant.provider,
-                self.auth.get(grant.provider.id, {}),
-                grant.model,
-                body,
-                grant.emit,
-                query=request.query_string,
-                headers={
-                    name: request.headers[name] for name in LOOP_HEADERS if name in request.headers
-                },
-                web_search=grant.web_search,
-                named=grant.named,
-            ) as reply:
-                downstream = web.StreamResponse(
-                    status=reply.status, headers={"Content-Type": reply.content_type}
-                )
-                await downstream.prepare(request)
-                async for chunk in reply.chunks():
-                    await downstream.write(chunk)
-            if reply.usage() is None and reply.errored:  # the provider failed mid-answer
-                raise HarnessError("model_failed", "Model request failed")
-            if reply.usage() is None:
-                raise HarnessError("usage_unavailable", "Model request ended without usage")
+            while downstream is None:
+                async with forward(
+                    self.client,
+                    grant.provider,
+                    self.auth.get(grant.provider.id, {}),
+                    grant.model,
+                    body,
+                    grant.emit,
+                    query=request.query_string,
+                    headers={
+                        name: request.headers[name]
+                        for name in LOOP_HEADERS
+                        if name in request.headers
+                    },
+                    web_search=grant.web_search,
+                    named=grant.named,
+                ) as reply:
+                    refusal = [chunk async for chunk in reply.chunks()] if reply.refused else []
+                    wait = reply.retry_wait(tried) if reply.refused else None
+                    if wait is None:
+                        downstream = web.StreamResponse(
+                            status=reply.status, headers={"Content-Type": reply.content_type}
+                        )
+                        await downstream.prepare(request)
+                        for chunk in refusal:
+                            await downstream.write(chunk)
+                        if not reply.refused:
+                            async for chunk in reply.chunks():
+                                await downstream.write(chunk)
+                grant.failure = reply.failure
+                if wait is not None:
+                    tried += 1
+                    await asyncio.sleep(wait)
+                elif reply.usage() is None and not reply.whole:
+                    raise grant.failure or HarnessError(
+                        "usage_unavailable", "Model request ended without usage"
+                    )
             # The answer is whole and metered; a loop may hang up before the closing chunk
             # (the OpenAI SDK does once it reads `[DONE]`).
             with suppress(ConnectionResetError):

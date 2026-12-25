@@ -230,6 +230,7 @@ AFTER_MERGE_COLUMNS = {
     ("compute_sessions", "wake_turns"),
     ("mcp_tokens", "renewal_root"),
     ("mcp_tokens", "eval_item_id"),
+    ("mcp_tokens", "renewed_until"),
     ("tenant_access_policies", "selfhosted_models"),
 }
 AFTER_MERGE_OBJECTS = {

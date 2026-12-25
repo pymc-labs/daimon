@@ -3,9 +3,12 @@
 import asyncio
 import io
 import tarfile
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 
 from pydantic import JsonValue
 
@@ -19,7 +22,14 @@ from mux.drivers.gemini.storage import (
     scoped,
     view,
 )
-from mux.drivers.gemini.transport import Object, OwnedStream
+from mux.drivers.gemini.transport import (
+    MAX_LISTED_FILES,
+    PATH_NOT_FOUND,
+    EnvironmentEntry,
+    EnvironmentListing,
+    Object,
+    OwnedStream,
+)
 from mux.errors import ProviderError
 
 
@@ -56,6 +66,19 @@ class MemoryStorage:
         yield view(loaded, resolved, copy_rows=False)
 
 
+@dataclass(frozen=True)
+class FakeFile:
+    """A workspace entry: its bytes, only their number, or None for a link, which the API
+    lists as a file with neither size nor type (observed)."""
+
+    content: bytes | int | None
+    modified: str
+
+    @property
+    def size(self) -> int | None:
+        return len(self.content) if isinstance(self.content, bytes) else self.content
+
+
 class FakeTransport:
     def __init__(self) -> None:
         self.requests: list[Object] = []
@@ -69,8 +92,12 @@ class FakeTransport:
         # Runs whose stream stays open after its last event, as while a run works.
         self.held_streams: set[str] = set()
         self._attached: set[str] = set()
-        self.snapshots: dict[str, bytes | ProviderError] = {}
-        self.snapshot_reads: list[str] = []
+        # Each environment's workspace folder as the agent left it, or what reading it raises.
+        self.workspaces: dict[str, dict[str, FakeFile] | ProviderError] = {}
+        self.listed: list[str] = []
+        self.opened: list[str] = []
+        self.bytes_read = 0
+        self._stamp = datetime(2026, 12, 25, tzinfo=UTC)
         # Environments made before any interaction: config and files (path -> size).
         self.environments: dict[str, Object] = {}
         self.environment_files: dict[str, dict[str, int]] = {}
@@ -105,25 +132,91 @@ class FakeTransport:
             raise ProviderError("conflict", retryable=False, native_error_code="http_409")
         files.update(new)
 
-    async def list_files(self, environment_id: str, path: str) -> dict[str, int]:
-        files = self.environment_files.get(environment_id)
-        if files is None:
-            raise ProviderError("not_found", retryable=False)
-        return {k.removeprefix(path + "/"): v for k, v in files.items() if k.startswith(path + "/")}
+    def leave(
+        self,
+        environment_id: str,
+        files: Mapping[str, bytes | int],
+        links: Iterable[str] = (),
+        *,
+        renew_stamps: bool = False,
+    ) -> None:
+        """The workspace folder now holds exactly these. A file with the bytes it had keeps
+        its stamp, as observed after a resume, unless `renew_stamps`.
+        A number stands for a file of that many zero bytes."""
+        before = self.workspaces.get(environment_id)
+        self._stamp += timedelta(seconds=1)
+        now = self._stamp.isoformat().replace("+00:00", "Z")
+        left: dict[str, FakeFile] = {}
+        for path, content in (*files.items(), *((link, None) for link in links)):
+            old = before.get(path) if isinstance(before, dict) else None
+            kept = old is not None and old.content == content and not renew_stamps
+            left[path] = old if old is not None and kept else FakeFile(content, now)
+        self.workspaces[environment_id] = left
+
+    async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
+        if path.split("/")[0] != "workspace":  # what `upload_archive` placed
+            uploaded = self.environment_files.get(environment_id)
+            if uploaded is None:
+                raise ProviderError("not_found", retryable=False)
+            return EnvironmentListing(
+                tuple(
+                    EnvironmentEntry(k.removeprefix(path + "/"), False, v, "")
+                    for k, v in uploaded.items()
+                    if k.startswith(path + "/")
+                )
+            )
+        self.listed.append(path)
+        prefix = f"{path}/"
+        under = {
+            f"workspace/{name}".removeprefix(prefix): file
+            for name, file in self._workspace(environment_id).items()
+            if f"workspace/{name}".startswith(prefix)
+        }
+        if not under:
+            # Observed: an agent that used no tool has no workspace folder.
+            raise ProviderError("not_found", retryable=False, native_code=PATH_NOT_FOUND)
+        files = [
+            EnvironmentEntry(name, False, file.size, file.modified) for name, file in under.items()
+        ]
+        shown = files[:MAX_LISTED_FILES]
+        parents = {str(parent) for file in shown for parent in PurePosixPath(file.path).parents}
+        return EnvironmentListing(
+            (
+                *(EnvironmentEntry(name, True, None, "") for name in sorted(parents - {"."})),
+                *shown,
+            ),
+            stopped=len(files) > MAX_LISTED_FILES,
+        )
+
+    async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
+        self.opened.append(path)
+        file = self._workspace(environment_id).get(path.removeprefix("workspace/"))
+        if file is None or file.size is None:
+            raise ProviderError("not_found", retryable=False, native_code=PATH_NOT_FOUND)
+        size, content = file.size, file.content
+
+        async def body() -> AsyncIterator[bytes]:
+            for start in range(0, size, 65536):
+                length = min(65536, size - start)
+                self.bytes_read += length
+                yield (
+                    content[start : start + length] if isinstance(content, bytes) else bytes(length)
+                )
+
+        return body()
+
+    def _workspace(self, environment_id: str) -> dict[str, FakeFile]:
+        found = self.workspaces.get(environment_id)
+        if found is None:
+            raise AssertionError("unscripted workspace read")
+        if isinstance(found, ProviderError):
+            raise found
+        return found
 
     async def delete_environment(self, environment_id: str) -> None:
         self.deleted_environments.append(environment_id)
         if self.environment_files.pop(environment_id, None) is None:
             raise ProviderError("not_found", retryable=False)
-
-    async def download_snapshot(self, environment_id: str) -> bytes:
-        self.snapshot_reads.append(environment_id)
-        response = self.snapshots.get(environment_id)
-        if response is None:
-            raise AssertionError("unscripted workspace snapshot read")
-        if isinstance(response, ProviderError):
-            raise response
-        return response
 
     async def create(self, request: Mapping[str, JsonValue]) -> Object:
         self.requests.append(deepcopy(dict(request)))

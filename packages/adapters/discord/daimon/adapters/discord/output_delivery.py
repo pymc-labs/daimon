@@ -29,7 +29,7 @@ from daimon.core.output_delivery import (
     NoticedFiles,
     OutputPostingUnavailable,
     SkippedFile,
-    render_oversize_notice,
+    render_skip_notice,
     sweep_outputs,
 )
 from daimon.core.output_runtime import OutputRuntime
@@ -187,15 +187,15 @@ async def deliver_session_outputs(
         if already_posted is None:
             already_posted = await _own_attachments(thread, window=turn_window)
         name = sanitize_title(skipped.filename)
-        if already_posted.get((_attachment_key(name), skipped.size_bytes)):
+        if skipped.reason == "oversize" and already_posted.get(
+            (_attachment_key(name), skipped.size_bytes)
+        ):
             # A tool may have delivered the file before the output sweep.
             # Do not claim that it couldn't be attached after it arrived.
             log.info("discord.output_delivery.skipped_already_posted", filename=name)
             return
         await thread.send(
-            view=notice_card(
-                render_oversize_notice(skipped, max_bytes=max_bytes, for_whom=mention)
-            ),
+            view=notice_card(render_skip_notice(skipped, max_bytes=max_bytes, for_whom=mention)),
             **attributed,
         )
 

@@ -49,6 +49,12 @@ DAIMON_RECORD_PROVIDERS: tuple[Provider, ...] = (
 )
 """Providers whose agent definitions Daimon stores and serves itself, not the provider."""
 
+
+def chat_output_file_limit_for(provider: Provider) -> int | None:
+    """The provider's per-reply attachment limit, when it has one."""
+    return 10 if provider == INLINE_REUSE.provider else None
+
+
 PROVIDER_LABELS: Mapping[Provider, str] = {
     "anthropic": "Anthropic",
     "openai": "OpenAI",
@@ -248,6 +254,7 @@ __all__ = [
     "PROFILES",
     "PROVIDER_LABELS",
     "backend_profile",
+    "chat_output_file_limit_for",
     "carried_environment",
     "get_profile",
     "meters_cache_writes_for",

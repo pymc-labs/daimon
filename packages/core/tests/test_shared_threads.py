@@ -656,7 +656,7 @@ async def test_unconfigured_and_per_caller_binds_read_nothing_new(
     # tables (`turn/prepare.py` `prepared_persistence`), shared or not, so
     # those are written there and only there. Both paths read the thread's
     # binding slot first, to carry over a conversation from a provider the
-    # thread was moved off (`turn/carry_over.py` `adoption_predecessor`). The
+    # thread was moved off (`turn/carry_over.py` `thread_predecessor`). The
     # traces above are identical for the unconfigured, per-caller and
     # reconfigured channels either way.
     published = ("provider_binding", "journal_session")

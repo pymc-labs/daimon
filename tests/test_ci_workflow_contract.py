@@ -1032,10 +1032,19 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     position = names.index("Refresh harness VM")
     assert names.index("Register the IAP SSH key") < position
     assert names.index("Wait for staging IAP SSH key registration") < position
-    # After Daimon's own services roll, before the gates and the records.
+    # After Daimon's own services roll, pass the gates and record their digests.
     assert names.index("Refresh worker VM containers (recreate in place)") < position
     assert names.index("Wait for notebook-host VM refresh") < position
-    assert position < names.index("Health gate") < names.index(_RECORD_STEP)
+    assert names.index("Health gate") < names.index(_RECORD_STEP) < position
+    assert names.index("Post-deploy smoke turn") < position
+    assert (
+        position
+        < names.index(_RECORD_HARNESS_STEP)
+        < names.index("Mark tested staging images promotable")
+    )
+    assert without_freshness(by_name[_RECORD_HARNESS_STEP]["if"]) == (
+        "steps.images.outputs.harness != ''"
+    )
     run = refresh["run"]
     skip = run.index('echo "harness config unchanged: nothing to recreate"')
     # First, a bounded wait for the VM's startup script (Docker, registry login).
@@ -1044,18 +1053,67 @@ def test_every_harness_step_skips_without_a_harness_and_gates_before_promotion()
     assert "for i in $(seq 1 60); do" in remote.split("config()")[0]
     assert run.index("before=$(config)") < run.index("daimon-refresh-env") < skip
     assert skip < run.index("compose pull") < run.index("/readiness") < run.index("image prune")
-    # The gate wants a container that never restarted, so a changed config always recreates it.
+    # The gate wants a container that has not restarted, so a changed config always recreates it.
     assert 'if [ "$after" = "$before" ]; then\n' in run
     assert run.index("compose up -d --remove-orphans --force-recreate") < run.index("/readiness")
     assert "--env-file /etc/daimon/daimon.env -f /etc/daimon/compose.harness.yml" in run
     # The record and the promotable tag carry the harness only when it was refreshed.
-    assert by_name[_RECORD_STEP]["env"]["HARNESS_IMAGE"] == "${{ steps.images.outputs.harness }}"
+    assert "HARNESS_IMAGE" not in by_name[_RECORD_STEP]["env"]
+    assert "harness" not in by_name[_RECORD_STEP]["run"]
+    recorded = by_name[_RECORD_HARNESS_STEP]
+    assert recorded["env"]["HARNESS_IMAGE"] == "${{ steps.images.outputs.harness }}"
     promotable = by_name["Mark tested staging images promotable"]
-    assert promotable["env"]["HARNESS_IMAGE"] == "${{ steps.record.outputs.harness }}"
+    assert promotable["env"]["HARNESS_IMAGE"] == "${{ steps.record_harness.outputs.harness }}"
     assert 'if [ -n "$HARNESS_IMAGE" ]; then' in promotable["run"]
 
 
+@pytest.mark.parametrize(
+    ("ready", "restarts", "code"),
+    [(False, "0", 1), (True, "0", 0), (True, "$(cat $S/tries)", 1), (True, "3", 0)],
+    ids=["not_ready", "ready", "crash_loop", "restarted_long_ago"],
+)
+def test_a_rerun_with_the_harness_already_running_still_checks_it(
+    tmp_path: Path, ready: bool, restarts: str, code: int
+) -> None:
+    """A deploy that failed at the readiness gate left its image running, so the rerun
+    recreates nothing; it must not record that harness as deployed unless it works."""
+    run = next(step for step in _deploy_steps() if step.get("name") == "Refresh harness VM")["run"]
+    start = run.rindex("--command '\n") + len("--command '\n")
+    remote = run[start : run.rindex("\n'")]
+    remote = remote.replace("${{ steps.images.outputs.harness }}", "image@sha256:1")
+    remote = remote.replace("${{ vars.GCP_AR_REPO }}", "vm")
+    fakes = {
+        "sudo": '[ "$1" = -E ] && shift; [ "$1" = docker ] || exit 0; exec "$@"',
+        "docker": f"""case "$*" in
+  *" ps "*) echo id ;;
+  *" up "*|*" pull"*) echo "$*" >> $S/recreated ;;
+  *Config.Image*) echo image@sha256:1 ;;
+  *State.Running*) echo true ;;
+  *RestartCount*) echo x >> $S/n; wc -l < $S/n | tr -d " " > $S/tries; echo {restarts} ;;
+  "exec "*) exit {0 if ready else 1} ;;
+esac""",
+        "systemctl": "echo inactive",
+        "sleep": ":",
+        "sha256sum": "cat",
+    }
+    for name, body in fakes.items():
+        path = tmp_path / name
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o700)
+    done = subprocess.run(
+        ["bash", "-c", remote],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "S": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "nothing to recreate" in done.stdout, done.stderr
+    assert not (tmp_path / "recreated").exists()
+    assert done.returncode == code, done.stdout + done.stderr
+
+
 _RECORD_STEP = "Record deployed image digests for VM boot"
+_RECORD_HARNESS_STEP = "Record deployed harness image for VM boot"
 _FAKE_GCLOUD = r"""
 gcloud() {
   printf '%s\n' "$*" >> "$FAKE_LOG"
@@ -1102,15 +1160,13 @@ def test_boot_digests_write_only_the_deploy_owned_keys() -> None:
         "daimon-image",
         "notebook-image",
         "report-image",
-        "harness-image",
-        "deployed-sha",
         "deployed-sha",
     ]
 
 
-@pytest.mark.parametrize(("fail_write", "harness"), [(False, True), (False, False), (True, True)])
+@pytest.mark.parametrize("fail_write", [False, True])
 def test_boot_digests_script_records_full_digest_references(
-    tmp_path: Path, fail_write: bool, harness: bool
+    tmp_path: Path, fail_write: bool
 ) -> None:
     step = _record_step()
     base = "example.test/proj/images"
@@ -1125,8 +1181,6 @@ def test_boot_digests_script_records_full_digest_references(
         "DAIMON_IMAGE": f"{base}/daimon:abc1234",
         "NOTEBOOK_IMAGE": f"{base}/notebook-host@sha256:{'b' * 64}",
         "REPORT_IMAGE": f"{base}/report-host:abc1234",
-        # Empty when the deploy skipped the harness.
-        "HARNESS_IMAGE": f"{base}/daimon-harness:abc1234" if harness else "",
     }
     if fail_write:
         env["FAKE_FAIL_WRITE"] = "1"
@@ -1154,10 +1208,6 @@ def test_boot_digests_script_records_full_digest_references(
         vm, key, value = line.split(" ")
         written[(vm, key)] = value
     assert written.pop(("env-daimon-workers", "deployed-sha")) == sha
-    recorded_harness = written.pop(("env-daimon-harness", "harness-image"), "")
-    assert bool(recorded_harness) is harness
-    # The harness VM records the commit it took, so one stopped through a deploy is rebuilt.
-    assert written.pop(("env-daimon-harness", "deployed-sha"), "") == (sha if harness else "")
     assert set(written) == {
         ("env-daimon-workers", "daimon-image"),
         ("env-daimon-notebook", "notebook-image"),
@@ -1173,12 +1223,55 @@ def test_boot_digests_script_records_full_digest_references(
         "daimon": written[("env-daimon-workers", "daimon-image")],
         "notebook": written[("env-daimon-notebook", "notebook-image")],
         "report": written[("env-daimon-notebook", "report-image")],
-        **({"harness": recorded_harness} if harness else {}),
     }
-    if harness:
-        assert re.fullmatch(
-            rf"{re.escape(base)}/daimon-harness@sha256:[0-9a-f]{{64}}", recorded_harness
-        )
+
+
+@pytest.mark.parametrize("fail_write", [False, True])
+def test_harness_boot_image_is_recorded_with_the_commit_it_took(
+    tmp_path: Path, fail_write: bool
+) -> None:
+    steps = _workflow("deploy.yml")["jobs"]["deploy"]["steps"]
+    step = next(step for step in steps if step.get("name") == _RECORD_HARNESS_STEP)
+    base = "example.test/proj/images"
+    sha = "0123456789abcdef" * 2 + "01234567"
+    env = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+        "FAKE_LOG": str(tmp_path / "log"),
+        "FAKE_STATE": str(tmp_path / "state"),
+        "ZONE": "zone-a",
+        "VM_PREFIX": "env-daimon",
+        "HARNESS_IMAGE": f"{base}/daimon-harness:abc1234",
+    }
+    if fail_write:
+        env["FAKE_FAIL_WRITE"] = "1"
+    result = subprocess.run(
+        [
+            "bash",
+            "-e",
+            "-o",
+            "pipefail",
+            "-c",
+            "sleep() { :; }\n" + _FAKE_GCLOUD + step["run"].replace("${{ inputs.sha }}", sha),
+        ],  # fmt: skip
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if fail_write:
+        assert result.returncode != 0
+        assert "Could not record harness-image on env-daimon-harness" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    written = dict(
+        (tuple(line.split(" ")[:2]), line.split(" ")[2])
+        for line in (tmp_path / "state").read_text().splitlines()
+    )
+    recorded = written.pop(("env-daimon-harness", "harness-image"))
+    assert written == {("env-daimon-harness", "deployed-sha"): sha}
+    assert re.fullmatch(rf"{re.escape(base)}/daimon-harness@sha256:[0-9a-f]{{64}}", recorded)
+    assert (tmp_path / "outputs").read_text() == f"harness={recorded}\n"
 
 
 @pytest.mark.parametrize(

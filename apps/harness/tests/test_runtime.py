@@ -551,3 +551,5 @@ async def test_host_tool_when_called_then_it_waits_for_the_host_result_and_never
                      ("tool_result", None)], kinds  # fmt: skip
     assert events[-1][1]["is_error"] is True, "the host's failure reaches the model"
     assert await answer(ActionRequest(action_id="a", decision="allow")) == "Tool execution denied"
+    why = "Nobody approved this in time, so it did not run. Do not retry it."
+    assert await answer(ActionRequest(action_id="a", decision="deny", message=why)) == why

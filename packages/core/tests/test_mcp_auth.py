@@ -16,13 +16,16 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import jwt as pyjwt
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.mcp_auth import (
     HOST_BUILTINS_CLAIM,
+    TEMPLATE_TURN_LABELS,
     authorize_coding_token,
     coding_key_ttl_days,
     coding_token_channel,
@@ -31,6 +34,7 @@ from daimon.core.mcp_auth import (
     mint_jwt,
     mint_operator_mcp_token,
     registered_agent_claims_match,
+    token_jti,
 )
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.testing.legacy_mcp_tokens import mint_internal_mcp_token
@@ -528,6 +532,36 @@ async def test_mint_agent_mcp_token_records_what_the_key_is_for(db_session: Asyn
         await purpose_of(chat_execution=True, ttl_days=600 / 86400, purpose="coding")
 
 
+@pytest.mark.parametrize("label", sorted(TEMPLATE_TURN_LABELS))
+async def test_only_a_templates_own_turn_is_labelled_as_one(
+    db_session: AsyncSession, label: str
+) -> None:
+    """The relay opens a signed server on this label, so no operator's credential has it."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+
+    async def mint(name: str, **kwargs: object) -> str:
+        return await mint_agent_mcp_token(
+            db_session,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=uuid.uuid4(),
+            label=name,
+            secret=b"e" * 32,
+            now=dt.datetime(2026, 6, 23, 12, 0, 0, tzinfo=dt.UTC),
+            **kwargs,  # pyright: ignore[reportArgumentType]
+        )
+
+    turn: dict[str, object] = {
+        "chat_execution": True, "surface": "provider_turn", "ttl_days": 600 / 86400
+    }  # fmt: skip
+    assert await mint(label, template_turn=True, **turn)
+    for refused in ({}, {"purpose": "report"}, turn):
+        with pytest.raises(ValueError, match="template"):
+            await mint(label, **refused)
+    with pytest.raises(ValueError, match="template"):
+        await mint("operator-file", template_turn=True, **turn)
+
+
 # ---- mint_operator_mcp_token / mint_cli_mcp_token ----
 
 
@@ -585,12 +619,12 @@ async def test_mint_cli_mcp_token_registers_an_expiring_row(db_session: AsyncSes
     assert row.scopes == () and row.max_issued_usd is None, "cli tokens carry no scopes"
 
 
-@pytest.mark.parametrize("ttl_s", [0, -1, 901, 90 * 86400])
+@pytest.mark.parametrize("ttl_s", [0, -1, 2761, 90 * 86400])
 async def test_registered_chat_execution_refuses_unbounded_or_expanded_lifetime(
     db_session: AsyncSession, ttl_s: int
 ) -> None:
     tenant_id, account_id = await _seed_tenant_and_account(db_session)
-    with pytest.raises(ValueError, match="at most 900 seconds"):
+    with pytest.raises(ValueError, match="at most 2760 seconds"):
         await mint_agent_mcp_token(
             db_session,
             account_id=account_id,
@@ -601,7 +635,147 @@ async def test_registered_chat_execution_refuses_unbounded_or_expanded_lifetime(
             now=dt.datetime.now(dt.UTC),
             ttl_days=ttl_s / 86400,
             chat_execution=True,
+            surface="provider_turn",
         )
+
+
+@pytest.mark.parametrize("ttl_s", [0, -1, 901, 90 * 86400])
+async def test_pinned_chat_execution_keeps_fifteen_minute_limit(
+    db_session: AsyncSession, ttl_s: int
+) -> None:
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    with pytest.raises(ValueError, match="at most 900 seconds"):
+        await mint_agent_mcp_token(
+            db_session,
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=uuid.uuid4(),
+            label="pinned",
+            secret=b"s" * 32,
+            now=dt.datetime.now(dt.UTC),
+            ttl_days=ttl_s / 86400,
+            chat_execution=True,
+        )
+
+
+async def test_provider_turn_credential_lasts_past_minute_twenty(db_session: AsyncSession) -> None:
+    from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S, PROVIDER_TURN_TOKEN_MAX_TTL_S
+
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = dt.datetime(2026, 12, 25, tzinfo=dt.UTC)
+    agent_id = uuid.uuid4()
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        label="turn",
+        secret=b"s" * 32,
+        now=now,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    claims = pyjwt.decode(token, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+    assert PROVIDER_TURN_TOKEN_MAX_TTL_S == LONGEST_TURN_CEILING_S + 60
+    assert claims["exp"] == int((now + dt.timedelta(minutes=41)).timestamp())
+    assert registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=14), chat_execution=True
+    )
+    unrenewed = row.model_copy(update={"renewed_until": None})
+    assert not registered_agent_claims_match(
+        unrenewed, claims, now=now + dt.timedelta(minutes=20), chat_execution=True
+    )
+    renewed = row.model_copy(update={"renewed_until": now + dt.timedelta(minutes=22, seconds=30)})
+    assert registered_agent_claims_match(
+        renewed, claims, now=now + dt.timedelta(minutes=20), chat_execution=True
+    )
+    assert not registered_agent_claims_match(
+        renewed, claims, now=now + dt.timedelta(minutes=22, seconds=30), chat_execution=True
+    )
+    assert not registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=15), chat_execution=True
+    )
+    assert not registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=41), chat_execution=True
+    )
+    overlong = row.model_copy(update={"expires_at": now + dt.timedelta(seconds=2761)})
+    overlong_claims = {**claims, "exp": int((now + dt.timedelta(seconds=2761)).timestamp())}
+    assert not registered_agent_claims_match(
+        overlong, overlong_claims, now=now, chat_execution=True
+    )
+    pinned = row.model_copy(update={"surface": None})
+    assert not registered_agent_claims_match(pinned, claims, now=now, chat_execution=True)
+    confirmed = {**claims, "chat_session_id": "turn", "confirmed_call": str(uuid.uuid4())}
+    assert not registered_agent_claims_match(
+        row, confirmed, now=now, chat_execution=True, allow_session_grant=True
+    )
+    assert not registered_agent_claims_match(
+        row,
+        confirmed,
+        now=now + dt.timedelta(minutes=39),
+        chat_execution=True,
+        allow_session_grant=True,
+    )
+    one_call = row.model_copy(update={"expires_at": now + dt.timedelta(seconds=120)})
+    one_call_claims = {
+        **confirmed,
+        "exp": int((now + dt.timedelta(seconds=120)).timestamp()),
+    }
+    assert registered_agent_claims_match(
+        one_call, one_call_claims, now=now, chat_execution=True, allow_session_grant=True
+    )
+
+
+async def test_provider_turn_renewal_stops_after_revocation_or_expiry(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.stores.mcp_tokens import renew_provider_turn_token, revoke_mcp_token
+
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = dt.datetime(2026, 12, 25, tzinfo=dt.UTC)
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account_id,
+        tenant_id=tenant_id,
+        agent_id=uuid.uuid4(),
+        label="turn",
+        secret=b"s" * 32,
+        now=now,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    jti = token_jti(token)
+    at_five = now + dt.timedelta(minutes=5)
+    assert await renew_provider_turn_token(
+        db_session, jti=jti, now=at_five, ttl=dt.timedelta(seconds=150)
+    )
+    row = await get_mcp_token(db_session, jti=jti)
+    assert row is not None and row.renewed_until == at_five + dt.timedelta(seconds=150)
+    claims = pyjwt.decode(token, b"s" * 32, algorithms=["HS256"], options=_NO_EXP)
+    assert not registered_agent_claims_match(
+        row, claims, now=now + dt.timedelta(minutes=15), chat_execution=True
+    )
+    at_twenty = now + dt.timedelta(minutes=20)
+    assert await renew_provider_turn_token(
+        db_session, jti=jti, now=at_twenty, ttl=dt.timedelta(seconds=150)
+    )
+    row = await get_mcp_token(db_session, jti=jti)
+    assert row is not None and row.renewed_until == at_twenty + dt.timedelta(seconds=150)
+    assert registered_agent_claims_match(row, claims, now=at_twenty, chat_execution=True)
+    assert registered_agent_claims_match(
+        row, claims, now=at_twenty + dt.timedelta(seconds=120), chat_execution=True
+    ), "one through four missed 30-second renewals leave the healthy turn admitted"
+    assert not registered_agent_claims_match(
+        row, claims, now=at_twenty + dt.timedelta(seconds=150), chat_execution=True
+    )
+    await revoke_mcp_token(db_session, jti=jti, now=at_twenty)
+    assert not await renew_provider_turn_token(
+        db_session, jti=jti, now=at_twenty + dt.timedelta(seconds=30), ttl=dt.timedelta(seconds=150)
+    )
 
 
 async def test_registered_chat_execution_claims_and_registry_share_exact_agent(
@@ -667,6 +841,55 @@ async def test_native_chat_credential_grant_keeps_source_expiry_and_revocation(
         "daimon.core.mcp_oauth.discovery.list_mcp_tools",
         AsyncMock(return_value=frozenset({"hand_off_task"})),
     )
+    async with db_session_factory.begin() as db:
+        overlong = await mint_agent_mcp_token(
+            db,
+            account_id=account.id,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            label="pinned-provider",
+            secret=b"s" * 32,
+            now=now,
+            ttl_days=901 / 86400,
+            chat_execution=True,
+            surface="provider_turn",
+        )
+    path.write_text(overlong)
+    with pytest.raises(ValueError, match="invalid scoped agent token"):
+        await resolve_agent_mcp_credential(
+            db_session_factory,
+            path=path,
+            secret=b"s" * 32,
+            scope=resource_scope(
+                tenant_id=str(tenant.id),
+                account_id=str(account.id),
+                authorization_id="native-test",
+            ),
+            agent_id=agent_id,
+            destination="https://daimon.example/mcp",
+            tools=("hand_off_task",),
+            now=now,
+            chat_execution=True,
+            surface="provider_turn",
+        )
+    with pytest.raises(ValueError, match="invalid scoped agent token"):
+        await resolve_agent_mcp_credential(
+            db_session_factory,
+            path=path,
+            secret=b"s" * 32,
+            scope=resource_scope(
+                tenant_id=str(tenant.id),
+                account_id=str(account.id),
+                authorization_id="native-test",
+            ),
+            agent_id=agent_id,
+            destination="https://daimon.example/mcp",
+            tools=("hand_off_task",),
+            now=now + dt.timedelta(seconds=2),
+            chat_execution=True,
+            surface="provider_turn",
+        )
+    path.write_text(source)
     async with turn_origin(
         db_session_factory,
         tenant_id=tenant.id,
@@ -794,6 +1017,51 @@ async def test_a_provider_turn_surface_is_registry_only_and_needs_chat_execution
             now=now,
             surface="provider_turn",
         )
+
+
+async def test_a_routine_fire_is_signed_whole_and_on_a_provider_turn_only(
+    db_session: AsyncSession,
+) -> None:
+    """Its routine and its execution come together, alone, and never beside a workflow step."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    secret = b"a" * 32
+    now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    fire = (uuid.uuid4(), uuid.uuid4())
+
+    async def mint(**flags: Any) -> dict[str, Any]:
+        token = await mint_agent_mcp_token(
+            db_session, account_id=account_id, tenant_id=tenant_id,
+            agent_id=uuid.uuid4(), label="gemini-agent-turn", secret=secret, now=now,
+            ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
+            chat_execution=True, template_turn=True, **flags,
+        )  # fmt: skip
+        return pyjwt.decode(token, secret, algorithms=["HS256"], options=_NO_EXP)
+
+    for refused in (
+        {"routine_fire": fire},
+        {
+            "surface": "provider_turn",
+            "routine_fire": fire,
+            "workflow_execution": WorkflowExecution(*fire),
+        },
+    ):
+        with pytest.raises(ValueError):
+            await mint(**refused)
+    claims = await mint(surface="provider_turn", routine_fire=fire)
+    assert (claims["routine_id"], claims["execution_id"]) == tuple(map(str, fire))
+    row = await get_mcp_token(db_session, jti=uuid.UUID(claims["jti"]))
+    assert row is not None
+
+    def admitted(changed: dict[str, Any], *, surface: str = "provider_turn") -> bool:
+        return registered_agent_claims_match(
+            row.model_copy(update={"surface": surface}), changed, now=now, chat_execution=True
+        )
+
+    assert admitted(claims)
+    assert not admitted({k: v for k, v in claims.items() if k != "execution_id"})
+    assert not admitted({k: v for k, v in claims.items() if k != "routine_id"})
+    assert not admitted({**claims, "workflow_run_id": str(uuid.uuid4())})
+    assert not admitted(claims, surface="")
 
 
 async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:

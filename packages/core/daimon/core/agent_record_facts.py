@@ -16,6 +16,7 @@ from anthropic.types.beta.beta_managed_agents_agent_tool_config import (
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from mux.contracts.resources import Agent, Environment, ToolSpec
 from mux.profiles.anthropic import BUILTIN_SKILL_SOURCE
+from mux.profiles.selfhosted import LOOP
 from pydantic import JsonValue
 
 # Toolset entries outside the SDK's closed name set have no MA-shaped equivalent.
@@ -28,23 +29,43 @@ def _policy(tool: ToolSpec) -> dict[str, JsonValue]:
     return {"type": "always_ask" if tool.permission == "ask" else "always_allow"}
 
 
-def project_tools(tools: tuple[ToolSpec, ...]) -> list[dict[str, JsonValue]]:
-    """Builtins group into one toolset entry, as the MA driver compiles them."""
-    builtin: list[JsonValue] = [
-        {"name": tool.name, "enabled": True, "permission_policy": _policy(tool)}
-        for tool in tools
+def project_tools(
+    tools: tuple[ToolSpec, ...] | None, *, gateway_search: bool = False
+) -> list[dict[str, JsonValue]]:
+    """Builtins group into one toolset entry, as the MA driver compiles them.
+
+    `gateway_search`: web search runs in the model gateway, not as a record's tool, so a
+    self-hosted record says nothing of it, as a new Claude agent does; the places decide.
+    """
+    named = {
+        tool.name: tool
+        for tool in tools or ()
         if tool.kind == "builtin" and tool.name in _TOOLSET_NAMES
+    }
+    configs: list[JsonValue] = [
+        {"name": name, "enabled": True, "permission_policy": _policy(tool)}
+        for name, tool in named.items()
     ]
+    # Without a tool list every built-in is allowed, as the driver does.
+    allowed = tools is None or gateway_search
+    if gateway_search and tools is not None:
+        for name in sorted(_TOOLSET_NAMES - named.keys() - {"web_search"}):
+            configs.append(
+                {"name": name, "enabled": False, "permission_policy": {"type": "always_ask"}}
+            )
     projected: list[dict[str, JsonValue]] = []
-    if builtin:
+    if configs or gateway_search:
         projected.append(
             {
                 "type": "agent_toolset_20260401",
-                "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
-                "configs": builtin,
+                "default_config": {
+                    "enabled": allowed,
+                    "permission_policy": {"type": "always_allow" if allowed else "always_ask"},
+                },
+                "configs": configs,
             }
         )
-    for tool in tools:
+    for tool in tools or ():
         if tool.kind == "custom":
             projected.append(
                 {
@@ -84,7 +105,7 @@ def agent_facts(agent: Agent, *, tenant_id: str) -> BetaManagedAgentsAgent:
                 MA_METADATA_KEY_NAME: spec.name,
                 MA_METADATA_KEY_TENANT: tenant_id,
             },
-            "tools": project_tools(spec.tools or ()),
+            "tools": project_tools(spec.tools, gateway_search=spec.model.provider == LOOP.provider),
             "mcp_servers": [
                 {"type": "url", "name": server.name, "url": server.url}
                 for server in spec.mcp_servers or ()

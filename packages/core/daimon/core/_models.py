@@ -2065,6 +2065,8 @@ class McpToken(Base):
     created_at: Mapped[TsNow]
     expires_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
+    # A running provider turn renews this while it owns its credential.
+    renewed_until: Mapped[datetime | None]
     max_issued_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     issued_usd: Mapped[Decimal] = mapped_column(Numeric(12, 2), server_default=text("0"))
     # A provider turn's skill calls and the bytes `skill_read` returned, against
@@ -3682,6 +3684,7 @@ class TaskContinuation(Base):
     # NULL means the handoff carried no work to continue: the switch is
     # recorded, and nothing is ever dispatched (never a billed turn).
     requested_work: Mapped[str | None]
+    source_space_binding: Mapped[str | None]
     reason: Mapped[str]
     status: Mapped[str] = mapped_column(server_default=text("'pending'"))
     skip_reason: Mapped[str | None]
@@ -6282,6 +6285,7 @@ class SelfHostedSetup(Base):
     infrastructure_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default=text("0"))
     reply_limit_cents: Mapped[int] = mapped_column(server_default=text("50"))
     max_tool_calls: Mapped[int] = mapped_column(server_default=text("100"))
+    # Unread: a reply runs as long as its place lets any agent's (`turn_ceiling_s`).
     deadline_s: Mapped[float] = mapped_column(Double, server_default=text("300"))
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]

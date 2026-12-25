@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+import ssl
 from collections.abc import Collection
 from typing import Literal
 
@@ -135,6 +136,26 @@ class MigrationUnsupported(MuxError):
     def __init__(self, thread_id: str) -> None:
         super().__init__(f"thread {thread_id} cannot move to another backend")
         self.thread_id = thread_id
+
+
+#: A server's certificate that could not be verified: nothing was sent, no retry helps.
+CERTIFICATE_UNVERIFIED = "certificate_unverified"
+
+
+def certificate_unverified(error: BaseException | None) -> bool:
+    """Whether `error`, or anything it came from, is a certificate that did not verify."""
+    pending, seen = [error], set[int]()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError) or (
+            isinstance(current, ProviderError) and current.native_code == CERTIFICATE_UNVERIFIED
+        ):
+            return True
+        pending += (current.__cause__, current.__context__)
+    return False
 
 
 DEFAULT_RETRY_AFTER_S = 30.0

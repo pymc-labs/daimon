@@ -9,13 +9,14 @@ from uuid import UUID, uuid4
 import pytest
 from daimon.core._models import GeminiRuntimeState
 from daimon.core.stores import gemini_runtime_state
+from daimon.core.stores.gemini_runtime_state import PostgresRecordsDatabase
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.gemini_state import PostgresFlashAccounting, PostgresGeminiStorage
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import ModelRef, ResourceRef, Scope
 from mux.contracts.resources import Artifact
 from mux.drivers.gemini.flash import FLASH_PRIMARY, FlashAttempt
-from mux.drivers.gemini.storage import ArtifactRecord
+from mux.drivers.gemini.storage import ArtifactRecord, Keys
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -781,6 +782,31 @@ async def _gemini_session(storage, scope, *, key="session"):
     return driver, transport, session
 
 
+async def test_postgres_gemini_lists_eight_thousand_output_files(postgres_state) -> None:
+    """The real records store accepts a listing above a Postgres lookup batch."""
+    from mux.contracts.ids import PageRequest
+
+    sessions, scope, _, _ = postgres_state
+    storage = PostgresGeminiStorage(sessions, scope=scope, project="project")
+    driver, transport, session = await _gemini_session(storage, scope)
+    transport.leave("e1", {f"outputs/file-{n:04}.txt": b"x" for n in range(8001)})
+    page = await driver.artifacts.list(scope, session.ref, page=PageRequest(limit=1))
+    assert [item.filename for item in page.data] == ["outputs/file-0000.txt"]
+    assert page.has_more
+    # What was read is remembered in the database: the first file came back with a new
+    # stamp and the same bytes, the second with new bytes.
+    files = {f"outputs/file-{n:04}.txt": b"x" for n in range(2)}
+    second = await driver.artifacts.list(
+        scope, session.ref, page=PageRequest(limit=1, cursor=page.next_cursor)
+    )
+    for item in (*page.data, *second.data):
+        assert [part async for part in driver.artifacts.download(scope, item.ref)] == [b"x"]
+        await driver.artifacts.delete(scope, item.ref, key=item.ref.id)
+    transport.leave("e1", {**files, "outputs/file-0001.txt": b"y"}, renew_stamps=True)
+    again = await driver.artifacts.list(scope, session.ref, page=PageRequest())
+    assert [item.filename for item in again.data] == ["outputs/file-0001.txt"]
+
+
 async def test_usage_and_event_listing_never_wait_behind_the_accounts_records_writer(
     postgres_state,
 ):
@@ -956,7 +982,7 @@ async def test_postgres_shared_state_is_the_threads_own_and_needs_no_account(pos
 
 async def test_two_sessions_in_one_account_write_at_once(postgres_state):
     """Each session is its own row: a turn holding one never waits on another's."""
-    from mux.drivers.gemini.storage import Keys, session_key
+    from mux.drivers.gemini.storage import session_key
 
     sessions, scope, _, _ = postgres_state
     storage = PostgresGeminiStorage(sessions, scope=scope, project="project")
@@ -988,13 +1014,25 @@ async def test_two_sessions_in_one_account_write_at_once(postgres_state):
         )
 
 
+async def test_a_transaction_past_one_batch_locks_its_rows_in_the_one_order(postgres_state):
+    """Account, then resources, then sessions, however the caller named them."""
+    sessions, scope, _, _ = postgres_state
+    storage = PostgresGeminiStorage(sessions, scope=scope, project="project")
+    _, _, session = await _gemini_session(storage, scope)
+    database = PostgresRecordsDatabase(sessions, scope=scope, project="project", empty_account="{}")
+    missing = [("artifact", f"none-{n:04}") for n in range(1500)]
+    keys = Keys(lock=(("session", session.ref.id), *missing, ("account", "")))
+    async with database.transaction(keys) as loaded:
+        assert [kind for kind, _ in loaded.rows] == ["account", "session"]
+
+
 async def test_first_touch_drains_the_legacy_blob_and_old_code_refuses_it(postgres_state):
     """The blob's rows move out once, sends go to their session, and older code (whose
     `_load` sees only the tombstone) fails before it could write state again."""
     from copy import deepcopy
 
     from daimon.core.turn.gemini_state import TOMBSTONE, _dump, _load, _ProcessRecords
-    from mux.drivers.gemini.storage import Keys, session_key
+    from mux.drivers.gemini.storage import session_key
     from mux.testing.drivers.gemini.fake import MemoryStorage
 
     sessions, scope, _, _ = postgres_state

@@ -150,6 +150,8 @@ def prepare(work: Path, payload: Payload) -> dict[str, object]:
     saved: list[str] = []
     keys = ""
     try:
+        with suppress(OSError):  # there from an earlier turn, or replaced by the agent's own
+            os.mkdir("outputs", 0o700, dir_fd=root)
         if payload["files"]:
             uploads = open_directory(root, "uploads", create=True)
             assert uploads is not None

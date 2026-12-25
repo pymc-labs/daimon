@@ -7,11 +7,11 @@ from types import MappingProxyType
 import pytest
 from daimon.core import own_tools
 from daimon.core.own_tools import (
-    ACTION_STEP_ONLY_TOOLS,
     LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
     REPLACED_BY,
     REPLACED_OWN_TOOLS,
+    ROOM_WINDOW_TOOLS,
     candidate_old_names,
     has_new_own_tools,
     hidden_own_tools,
@@ -59,11 +59,11 @@ def test_only_a_default_off_toolset_naming_a_new_tool_has_the_new_set() -> None:
 def test_hidden_tools_are_the_other_set_and_for_the_new_set_run_only_tools_outside_a_run() -> None:
     new = frozenset({"post"})
     step = {"in_workflow_step": True}
-    action = ACTION_STEP_ONLY_TOOLS
-    assert hidden_own_tools(new, in_routine_run=True, **step) == REPLACED_OWN_TOOLS | action
+    window = ROOM_WINDOW_TOOLS
+    assert hidden_own_tools(new, in_routine_run=True, **step) == REPLACED_OWN_TOOLS | window
     assert "report_routine_problem" in hidden_own_tools(new, in_routine_run=False)
     for in_run in (True, False):
-        assert hidden_own_tools(None, in_routine_run=in_run, **step) == NEW_OWN_TOOLS | action, (
+        assert hidden_own_tools(None, in_routine_run=in_run, **step) == NEW_OWN_TOOLS | window, (
             "the older set keeps every tool it has today"
         )
         # A lead intake workflow step's own tools are shown to such a step alone.
@@ -95,4 +95,29 @@ def test_chats_keep_an_action_step_tool_that_is_not_action_step_only(
     for new_set in (True, False):
         hidden = own_tools.hidden_for_set(new_set, in_routine_run=False)
         assert "shared_lookup" not in hidden, "a chat still sees it"
-        assert hidden >= ACTION_STEP_ONLY_TOOLS, "a chat never sees an action-step-only tool"
+        assert hidden >= ROOM_WINDOW_TOOLS, "a chat never sees a tool that reads a whole window"
+
+
+@pytest.mark.parametrize("in_routine_run", [True, False])
+@pytest.mark.parametrize("in_workflow_step", [True, False])
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("action_step", [True, False])
+def test_one_rule_says_who_reads_a_window_on_either_tool_set(
+    in_routine_run: bool, in_workflow_step: bool, held: bool, action_step: bool
+) -> None:
+    allowed = action_step or (in_routine_run and not in_workflow_step and not held)
+    for new_set in (True, False):
+        hidden = own_tools.hidden_for_set(
+            new_set,
+            in_routine_run=in_routine_run,
+            in_workflow_step=in_workflow_step,
+            action_step=action_step,
+            held=held,
+        )
+        assert hidden.isdisjoint(ROOM_WINDOW_TOOLS) is allowed
+
+
+def test_the_window_gate_is_not_the_new_sets_run_only_gate() -> None:
+    assert not own_tools.ROOM_WINDOW_TOOLS & own_tools.ROUTINE_RUN_TOOLS, (
+        "that gate leaves its tools in the older set's chats"
+    )

@@ -162,6 +162,24 @@ async def get_thread_consent(
     return AgentBackendRevision.model_validate(raw) if raw is not None else None
 
 
+async def named_thread_consent(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, thread_id: str, agent_name: str
+) -> AgentBackendRevision | None:
+    """The consent here of an agent named `agent_name`, as `agent_backends.current_by_name`."""
+    raw = await session.scalar(
+        select(ThreadModelConsent.revision)
+        .where(
+            ThreadModelConsent.tenant_id == tenant_id,
+            ThreadModelConsent.platform == platform,
+            ThreadModelConsent.thread_id == thread_id,
+            ThreadModelConsent.revision["agent_name"].astext == agent_name,
+        )
+        .order_by(ThreadModelConsent.created_at.desc())
+        .limit(1)
+    )
+    return AgentBackendRevision.model_validate(raw) if raw is not None else None
+
+
 async def put_thread_consent(
     session: AsyncSession, *, platform: str, thread_id: str, revision: AgentBackendRevision
 ) -> None:

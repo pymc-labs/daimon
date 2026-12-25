@@ -35,6 +35,7 @@ from daimon.core.stores import file_uploads, web_people
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
 from daimon.core.stores.domain import (
+    ContinuationReason,
     Role,
     WebAttachment,
     WebMessageBlocks,
@@ -537,16 +538,20 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         if answered.follow_up is None:
             settled = await settled_json(answered.message)
             return JSONResponse({"type": "settled", "message": settled})
-        return await carry_on(caller, thread, principal, answered.follow_up)
+        return await carry_on(
+            caller, thread, principal, answered.follow_up, "private_input_applied"
+        )
 
     async def carry_on(
         caller: WebCaller,
         thread: WebThreadRow,
         principal: WebPrincipal,
         content: str,
+        reason: ContinuationReason,
         prefix: Callable[[], Awaitable[str]] | None = None,
     ) -> Response:
-        """Carry the chat on in a new reply to `content`, the agent's cue."""
+        """Carry the chat on in a new reply to `content`, the agent's cue: the wake the chat
+        apps queue for `reason`, run at once."""
         live = turns()
         # Not saved: the follow-up's message is the agent's cue, not the person's words.
         message = WebMessageRow(
@@ -568,7 +573,11 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             # The turn's task copies the prefix hook as it starts (`send_prefix`).
             async with send_prefix(prefix):
                 stream = live.start(
-                    person=caller.person, principal=principal, thread=thread, message=message
+                    person=caller.person,
+                    principal=principal,
+                    thread=thread,
+                    message=message,
+                    wake=reason,
                 )
         except RuntimeError:
             raise HTTPException(status_code=409, detail="Wait for the answer to finish.") from None
@@ -612,7 +621,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         if prefix is None:
             settled = await settled_json(answered.message)
             return JSONResponse({"type": "settled", "message": settled})
-        return await carry_on(caller, thread, principal, WAKE_SEED, prefix)
+        return await carry_on(caller, thread, principal, WAKE_SEED, "confirmed_call", prefix)
 
     @router.post("/sessions/{session_id}/cards/{card_id}")
     async def answer(  # pyright: ignore[reportUnusedFunction]

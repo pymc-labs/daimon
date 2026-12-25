@@ -14,8 +14,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
-revision = "0296_github_asks"
-down_revision = "0295_drop_agent_helpers"
+revision = "0298_github_asks"
+down_revision = "0297_handoff_source_space"
 branch_labels = None
 depends_on = None
 
