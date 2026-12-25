@@ -463,6 +463,24 @@ def test_requested_work_is_bounded_and_json_encoded_never_interpolated() -> None
     )
 
 
+def test_a_late_loss_keeps_the_loss_the_controls_already_name() -> None:
+    from daimon.core.turn_origin import with_session_loss
+
+    rendered = render_turn_origin(
+        _origin(),
+        effective_is_admin=False,
+        session_state=SessionState(state="replaced", lost=("earlier hand-off details",)),
+    )
+
+    told = with_session_loss(
+        rendered, SessionState(state="replaced", lost=("checkout",)), ["hand-off summary"]
+    )
+
+    state = _controls(told)["session_state"]
+    assert isinstance(state, dict)
+    assert state["lost"] == ["earlier hand-off details", "checkout", "hand-off summary"]
+
+
 def test_rendering_the_same_facts_twice_produces_the_same_bytes() -> None:
     state = SessionState(state="updated", applied=("TOGGL_TOKEN",))
     notice = HandoffNotice(

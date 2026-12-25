@@ -613,10 +613,12 @@ def with_session_loss(message: str, state: SessionState, lost: list[str]) -> str
             if isinstance(parsed, dict):
                 current = cast("dict[str, object]", parsed)
                 tail = rest
+    named = current.get("session_state")
+    already = cast("dict[str, list[str]]", named).get("lost", []) if named is not None else []
     current["session_state"] = {
         "state": state.state,
         "applied": list(state.applied),
-        "lost": list(dict.fromkeys((*state.lost, *lost))),
+        "lost": list(dict.fromkeys((*already, *state.lost, *lost))),
     }
     if current and tail != message:
         if guidance not in tail:

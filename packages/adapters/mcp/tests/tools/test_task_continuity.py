@@ -44,13 +44,15 @@ from daimon.core.stores.thread_agent_bindings import (
 from daimon.core.stores.thread_sessions import create_thread_session, get_live_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn_origin import turn_origin
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
 from pydantic import HttpUrl, PostgresDsn, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 from packages.core.tests.test_signed_evidence import ASKER, GENERAL, THREAD, _at
 from packages.core.tests.test_signed_evidence import certified_room as certified_room
@@ -1775,7 +1777,10 @@ async def test_claude_handoff_summary_uses_the_session_grant(
         ) == ("daimon", _SUMMARY, "north")
 
 
-async def test_legacy_claude_handoff_adopts_the_known_room_space(certified_room) -> None:
+async def test_legacy_claude_handoff_adopts_the_known_room_space(
+    certified_room, db_committing_engine: AsyncEngine
+) -> None:
+    """Read with one connection in the pool: the room is looked up after the session's row."""
     from daimon.core.stores.accounts import get_account
     from daimon.core.stores.tenants import get_tenant
     from daimon.core.stores.thread_sessions import record_snapshot
@@ -1806,7 +1811,19 @@ async def test_legacy_claude_handoff_adopts_the_known_room_space(certified_room)
             mutable_fingerprint="mutable",
         )
         await _unsealed(db, "legacy-native-session")
-    runtime = _runtime(room.sessions, _client([_destination(tenant.id)]))
+    schema = isolated_test_schema(db_committing_engine)
+    assert schema is not None
+    one = build_test_engine(
+        db_committing_engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=0.05,
+    )
+    runtime = _runtime(
+        async_sessionmaker(one, expire_on_commit=False), _client([_destination(tenant.id)])
+    )
     async with discord_turn_origin(
         room.sessions,
         tenant,
@@ -1830,6 +1847,7 @@ async def test_legacy_claude_handoff_adopts_the_known_room_space(certified_room)
             summary=_SUMMARY,
             clock=lambda: _at(3),
         )
+    await one.dispose()
     async with room.sessions.begin() as db:
         assert await take_handoff_summary(
             db,

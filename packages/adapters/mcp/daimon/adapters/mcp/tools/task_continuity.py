@@ -302,28 +302,28 @@ async def _hand_off_task_impl(
                 if binding is not None:
                     source_found = True
                     summary_space = binding.native_refs.get("space_binding")
-        if source_found and summary_space is None and platform == "discord":
-            from daimon.core.access_policy import place_thread_id
-            from daimon.core.call_place import CallPlace
-            from daimon.core.place_decision import room_space_binding
+    if source_found and summary_space is None and platform == "discord":
+        from daimon.core.access_policy import place_thread_id
+        from daimon.core.call_place import CallPlace
+        from daimon.core.place_decision import room_space_binding
 
-            summary_space = await room_space_binding(
-                runtime.session_factory,
-                CallPlace(
-                    auth.tenant_id,
-                    "turn",
-                    "discord",
-                    "channel",
-                    auth.account_id,
-                    auth.platform_user_id,
-                    origin.parent_channel_id,
-                    place_thread_id(origin.thread_id),
-                    public_thread=origin.public_thread,
-                    held=auth.hold.channel_id if auth.hold is not None else None,
-                    attended=origin.attended,
-                ),
-                clock=clock,
-            )
+        summary_space = await room_space_binding(
+            runtime.session_factory,
+            CallPlace(
+                auth.tenant_id,
+                "turn",
+                "discord",
+                "channel",
+                auth.account_id,
+                auth.platform_user_id,
+                origin.parent_channel_id,
+                place_thread_id(origin.thread_id),
+                public_thread=origin.public_thread,
+                held=auth.hold.channel_id if auth.hold is not None else None,
+                attended=origin.attended,
+            ),
+            clock=clock,
+        )
 
     # We cannot know whether the checkout is dirty without spending a turn in
     # the session, so the rule is: ask only for a meaningful choice involving loss — when a
