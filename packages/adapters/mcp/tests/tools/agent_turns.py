@@ -11,20 +11,26 @@ from typing import Any
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core._models import HostCallCard
 from daimon.core.config import Settings
 from daimon.core.host_calls import ASKED_AT
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.domain import AccountRow, FeatureTarget, Role, TenantRow, TurnOriginRow
+from daimon.core.stores.domain import (
+    AccountRow,
+    FeatureTarget,
+    Platform,
+    Role,
+    TenantRow,
+    TurnOriginRow,
+)
 from daimon.core.stores.feature_values import set_feature_value
-from daimon.core.stores.host_call_cards import create_card
+from daimon.core.stores.host_call_cards import claim, create_card
 from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_helpers import settings as make_settings
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
-from sqlalchemy import text, update
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 AGENT = "agent_analyst"
@@ -121,9 +127,10 @@ class Turns:
                 expires_at=now + timedelta(hours=1),
             )
             assert made is not None, "the turn holds few open cards"
-            await session.execute(
-                update(HostCallCard).where(HostCallCard.id == made.row.id).values(status="approved")
+            approved = await claim(
+                session, tenant_id=self.tenant.id, card_id=made.row.id, to="approved", now=now
             )
+            assert approved is not None, "the card was just made"
         host_confirmed_call.set(made.row.id)
         return replace(auth, confirmed_call_id=made.row.id, no_confirmation_surface=True)
 
@@ -146,7 +153,7 @@ class Turns:
 async def agent_turns(
     sessions: async_sessionmaker[AsyncSession],
     settings: Settings | None = None,
-    platform: str = "discord",
+    platform: Platform = "discord",
 ) -> Turns:
     async with sessions.begin() as session:
         tenant = await make_tenant(session, platform=platform)

@@ -4,7 +4,7 @@ A connection is an outside server that people in a workspace reach through Daimo
 
 ## Turn Connections off
 
-Connections is on by default on Discord, Slack, Teams and the web app. An admin turns it off for the workspace, or an operator for the deployment:
+Connections is on by default. An admin turns it off for the workspace, or an operator for the deployment:
 
 ```bash
 daimon features set connections off --tier workspace
@@ -51,7 +51,11 @@ Only admins and the person who added a connection see its full address. Others s
 
 An operator adds a [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) with `connection` on its entry in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). It becomes a connection in each workspace the entry names when the MCP service restarts. A company data server always is one. Nobody can use it until admins review its tools and share it, unless [agents had the server before](self-hosting.md#move-agents-servers-to-connections). Without its entry nobody reaches it, and its shares and reviews stay. Nobody can add another connection with its name or address.
 
-A company data server is shared only with Spaces, for their members. The web app's chat has no company data. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere.
+A company data server is shared only with Spaces, for their members. An agent reads it in a private chat, in public threads of a Space's rooms, also where the Space's guests read, and in a routine that posts there. No card opens it elsewhere.
+
+<!-- knowledge: web -->
+The web app's chat has no company data.
+<!-- /knowledge -->
 
 A change shows the server's own card, or runs without one at Full access. A tool the operator marked `needs_a_person` or `file_edit` always asks. Routines, and rooms a guest reads, change nothing. A coding tool changes data in one call: keep its question on.
 
