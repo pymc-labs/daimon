@@ -765,3 +765,19 @@ async def test_a_workflows_step_is_signed_as_that_workflow_until_it_ends(
     assert '"read"' not in (await case.rpc("tools/list")).text
     assert len(case.upstream.requests) == sent, "its run is over"
     case.assert_nothing_leaks()
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_a_private_workflow_step_sends_the_server_nothing(
+    db_session: AsyncSession, provider: Provider
+) -> None:
+    world, run_id, lane = await _running(db_session, {"memory": "personal"})
+    person = _workflow_person(world)
+    await _facts(world.sm, person, {"555": TEAM, ROOM: TEAM})
+    case = Case(world.sm, provider, person)
+    case.server = LISTED.model_copy(update={"agents": ("helper",)})
+    case.credential, _ = await _turn(world.sm, person, provider, agent="helper")
+    await _claims(case, workflow_run_id=str(run_id), execution_id=str(lane_grant(run_id, lane)))
+    assert not await case.ask()
+    assert case.upstream.requests == [], case.upstream.methods()
+    case.assert_nothing_leaks()
