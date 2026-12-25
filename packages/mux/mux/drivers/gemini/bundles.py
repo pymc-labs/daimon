@@ -14,6 +14,7 @@ from mux.contracts.ids import Scope, SkillRef
 from mux.contracts.resources import SkillUpload, WorkspaceSource
 from mux.drivers.gemini.skill_deployment import validate_deployment
 from mux.drivers.gemini.storage import Records, SkillRecord, UploadedBundle, owner
+from mux.drivers.gemini.transport import relative_path
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from mux.profiles.gemini import INLINE_REUSE
 from mux.state.operations import request_digest
@@ -26,16 +27,6 @@ MAX_UPLOAD_BUNDLE_BYTES = 28 * 1024 * 1024
 SKILLS_ROOT = ".agents/skills"
 #: Where an uploaded skill's files land: the inline sources' root.
 UPLOAD_ROOT = SKILLS_ROOT
-
-
-def relative_path(path: str) -> str:
-    parsed = PurePosixPath(path)
-    if not path or "\\" in path or "\x00" in path or parsed.is_absolute() or ".." in parsed.parts:
-        raise ValueError("expected a relative resource path without traversal")
-    canonical = parsed.as_posix()
-    if canonical == ".":
-        raise ValueError("resource path must name a file")
-    return canonical
 
 
 def target_path(path: str) -> str:

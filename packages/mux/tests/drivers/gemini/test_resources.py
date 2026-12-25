@@ -388,9 +388,7 @@ async def test_output_listing_reports_skipped_link_and_keeps_plain_file(
     transport.leave("e1", {"outputs/report.csv": b"ok"}, ("outputs/missing.csv", "work.csv"))
     page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
     assert [a.filename for a in page.data] == ["outputs/report.csv"]
-    assert page.skipped_entries == (("outputs/missing.csv", "other"),), (
-        "in a work folder it could be an empty file, which nobody needs to hear of"
-    )
+    assert page.skipped_entries == (("outputs/missing.csv", "other"), ("work.csv", "other"))
 
 
 @pytest.mark.asyncio
@@ -507,7 +505,7 @@ async def test_listing_leaves_out_tool_folders_but_keeps_the_outputs_folder_whol
         "outputs/repo/report.csv",
         "report.csv",
     ]
-    assert page.skipped_entries == (("outputs/dist/linked.zip", "other"),)
+    assert page.skipped_entries == (("outputs/dist/linked.zip", "other"), ("linked.csv", "other"))
 
 
 @pytest.mark.asyncio

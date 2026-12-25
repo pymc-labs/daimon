@@ -45,7 +45,8 @@ class WorkspaceFile(NamedTuple):
     size: int
     modified: str
     first: str
-    """`modified` when these bytes were first seen: part of the artifact's id."""
+    """`modified` when these bytes were first seen, or their hash where the API gave none:
+    part of the artifact's id."""
     sha256: str | None = None
     """Known once the file was read, for a delivery or a comparison."""
 
@@ -89,8 +90,9 @@ class SessionRecord:
     placed: dict[str, str] = field(default_factory=dict[str, str])
     # The last turn whose workspace files were listed after it ended.
     listed_root: str | None = None
-    # Workspace path -> what its last listing saw there. None: no listing since files are
-    # identified by it; `delivered_artifacts` may then name files by their content.
+    # Workspace path -> what its last listing saw there, the longest uncompared first.
+    # None: no listing since files are identified by it; `delivered_artifacts` may then
+    # name files by their content.
     files: dict[str, WorkspaceFile] | None = None
 
 

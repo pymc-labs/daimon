@@ -69,7 +69,7 @@ class MemoryStorage:
 @dataclass(frozen=True)
 class FakeFile:
     """A workspace entry: its bytes, only their number, or None for a link, which the API
-    lists as a file with no size (observed)."""
+    lists as a file with neither size nor type (observed)."""
 
     content: bytes | int | None
     modified: str
@@ -136,7 +136,7 @@ class FakeTransport:
         renew_stamps: bool = False,
     ) -> None:
         """The workspace folder now holds exactly these. A file with the bytes it had keeps
-        its stamp, unless `renew_stamps`: nobody has seen what a resumed environment does.
+        its stamp, as observed after a resume, unless `renew_stamps`.
         A number stands for a file of that many zero bytes."""
         before = self.workspaces.get(environment_id)
         self._stamp += timedelta(seconds=1)
@@ -170,14 +170,15 @@ class FakeTransport:
         if not under:
             # Observed: an agent that used no tool has no workspace folder.
             raise ProviderError("not_found", retryable=False, native_code=PATH_NOT_FOUND)
-        folders = {str(parent) for name in under for parent in PurePosixPath(name).parents} - {"."}
         files = [
             EnvironmentEntry(name, False, file.size, file.modified) for name, file in under.items()
         ]
+        shown = files[:MAX_LISTED_FILES]
+        parents = {str(parent) for file in shown for parent in PurePosixPath(file.path).parents}
         return EnvironmentListing(
             (
-                *(EnvironmentEntry(name, True, None, "") for name in sorted(folders)),
-                *files[:MAX_LISTED_FILES],
+                *(EnvironmentEntry(name, True, None, "") for name in sorted(parents - {"."})),
+                *shown,
             ),
             stopped=len(files) > MAX_LISTED_FILES,
         )

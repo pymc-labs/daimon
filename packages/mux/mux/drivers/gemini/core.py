@@ -63,7 +63,6 @@ from mux.drivers.gemini.bundles import (
     file_archive,
     inline_files,
     owned_skill,
-    relative_path,
     skill_archive,
     skill_sources,
     target_path,
@@ -106,6 +105,7 @@ from mux.drivers.gemini.transport import (
     Transport,
     close_iterator,
     object_value,
+    relative_path,
     string,
 )
 from mux.drivers.gemini.usage import observation_from_interaction, provider_time
@@ -1295,6 +1295,10 @@ class GeminiSessions(Base):
                 return False
             return await self.place_file(scope, ref, path, content)
         archive = file_archive({name: content or b""}, mode=0o600)
+        if placed is None:
+            # Before the upload: a listing that ends meanwhile may already see the file.
+            async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
+                self._record(records, scope, ref).placed.setdefault(path, "")
         await environments.upload_archive(environment_id, directory, archive, overwrite=True)
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
             record = self._record(records, scope, ref)

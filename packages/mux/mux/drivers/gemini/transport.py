@@ -12,6 +12,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any, NoReturn, Protocol, cast, runtime_checkable
 from urllib.parse import quote
 
@@ -45,7 +46,9 @@ FILES_TIMEOUT = httpx.Timeout(30.0)
 """One listing page, or the wait for a file's next bytes. A page takes under a second."""
 MAX_LISTED_FILES = 20_000
 MAX_LISTING_PAGES = 50
-"""Google documents neither a largest page nor a largest folder, so both are bounded here."""
+MAX_LISTING_PAGE_BYTES = 8 * 1024 * 1024
+"""Google documents neither a largest page nor a largest folder, so both are bounded here.
+A page of 1,000 entries, which it honours, was 258 KB (observed 2026-12-25)."""
 PATH_NOT_FOUND = "path_not_found"
 """The `native_code` of a `not_found` for a path in an environment that does exist."""
 log = logging.getLogger(__name__)
@@ -56,7 +59,7 @@ type Object = dict[str, JsonValue]
 class EnvironmentEntry:
     """One entry of an environment's folder; `path` is relative to the folder listed.
 
-    `size` is None for a folder, and for a file the API gives no size: seen for a link.
+    `size` is None for a folder and for a link.
     """
 
     path: str
@@ -81,8 +84,8 @@ class Transport(Protocol):
     async def get(self, interaction_id: str) -> Object: ...
     async def cancel(self, interaction_id: str) -> Object: ...
     async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
-        """Everything under a folder. `not_found` is the environment's own, unless its
-        `native_code` is `PATH_NOT_FOUND`."""
+        """Everything under a folder, by its path there. `not_found` is the environment's
+        own, unless its `native_code` is `PATH_NOT_FOUND`: no such folder."""
         ...
 
     async def open_file(self, environment_id: str, path: str) -> AsyncIterator[bytes]:
@@ -716,6 +719,42 @@ async def close_iterator(source: AsyncIterator[object]) -> None:
         await close()
 
 
+def relative_path(path: str) -> str:
+    parsed = PurePosixPath(path)
+    if not path or "\\" in path or "\x00" in path or parsed.is_absolute() or ".." in parsed.parts:
+        raise ValueError("expected a relative resource path without traversal")
+    canonical = parsed.as_posix()
+    if canonical == ".":
+        raise ValueError("resource path must name a file")
+    return canonical
+
+
+async def _read_at_most(response: httpx.Response, limit: int) -> bytes | None:
+    """An unread body, or None when it is longer."""
+    body = bytearray()
+    try:
+        async for chunk in response.aiter_bytes(65536):
+            if len(body) + len(chunk) > limit:
+                return None
+            body += chunk
+    except httpx.HTTPError as error:
+        raise normalize_error(error) from None
+    finally:
+        await response.aclose()
+    return bytes(body)
+
+
+def _listed_size(entry: Object) -> int | None:
+    """An int64, sent as a string. The API lists an empty file without a size but with a
+    type, and a link, to a file or a folder, with neither (observed 2026-12-25)."""
+    size = entry.get("size_bytes")
+    if size is None:
+        return 0 if entry.get("mime_type") else None
+    if isinstance(size, bool) or not isinstance(size, str | int) or int(size) < 0:
+        raise ValueError("not a file size")
+    return int(size)
+
+
 class SDKTransport:
     """Caller supplies a no-retry SDK client; no keys or raw SDK values leave this boundary.
 
@@ -857,7 +896,7 @@ class SDKTransport:
         )
 
     async def list_files(self, environment_id: str, path: str) -> EnvironmentListing:
-        prefix = path.strip("/") + "/"
+        folder_path = path.strip("/")
         found: list[EnvironmentEntry] = []
         files = 0
         token: str | None = None
@@ -865,24 +904,44 @@ class SDKTransport:
             params = {"recursive": "true", "page_size": "1000"}
             if token:
                 params["page_token"] = token
-            response = await self._environment_get(environment_id, path, params)
             try:
-                body = object_value(cast(JsonValue, response.json()))
+                response = await self._environment_get(environment_id, path, params, stream=True)
+            except ProviderError as error:
+                if token is None or error.native_code != PATH_NOT_FOUND:
+                    raise
+                # The first page showed the folder: this is half a listing, not an empty one.
+                raise ProviderError(
+                    "upstream", retryable=True, native_code="file_list_interrupted"
+                ) from None
+            text = await _read_at_most(response, MAX_LISTING_PAGE_BYTES)
+            if text is None:
+                break
+            try:
+                body = object_value(cast(JsonValue, json.loads(text)))
                 page = body.get("files") or []
                 for item in page if isinstance(page, list) else ():
                     entry = object_value(item)
+                    # What was uploaded to `.agents` may be listed under the workspace.
                     listed = string(entry["path"]).lstrip("/")
+                    for parent in (folder_path, f"workspace/{folder_path}"):
+                        if listed == parent or listed.startswith(parent + "/"):
+                            listed = listed[len(parent) + 1 :]
+                            break
+                    if not listed:
+                        continue  # the folder itself, which may be a link
                     folder = entry.get("type", "FILE") != "FILE"
-                    size = entry.get("size_bytes")  # an int64, sent as a string
+                    size = None if folder else _listed_size(entry)
                     modified = entry.get("modified")
-                    if not folder and files == MAX_LISTED_FILES:
+                    if len(found) == 2 * MAX_LISTED_FILES or (
+                        not folder and files == MAX_LISTED_FILES
+                    ):
                         return EnvironmentListing(tuple(found), stopped=True)
                     files += not folder
                     found.append(
                         EnvironmentEntry(
-                            path=listed.partition(prefix)[2] or listed,
+                            path=listed,
                             folder=folder,
-                            size=int(size) if not folder and isinstance(size, str | int) else None,
+                            size=size,
                             modified=modified if isinstance(modified, str) else "",
                         )
                     )
@@ -917,9 +976,11 @@ class SDKTransport:
         async def get(path: str, params: Mapping[str, str], stream: bool) -> httpx.Response:
             # `cast_to=httpx.Response` leaves a streamed body unread.
             url = f"{self._environment_path(environment_id)}/files"
+            # A `..` would be resolved on the way, up to another environment.
+            address = f"{url}/{quote(relative_path(path))}" if path else url
             response: object = await provider_call(
                 self._raw.get(
-                    f"{url}/{quote(path)}" if path else url,
+                    address,
                     cast_to=httpx.Response,
                     options={
                         "headers": {"Api-Revision": API_REVISION},
@@ -938,6 +999,7 @@ class SDKTransport:
         except ProviderError as error:
             if error.category != "not_found":
                 raise
+        # Observed: an agent that used no tool has no workspace folder, and its root answers.
         await get("", {"page_size": "1"}, False)  # not found too: the environment is gone
         raise ProviderError("not_found", retryable=False, native_code=PATH_NOT_FOUND)
 

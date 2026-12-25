@@ -13,6 +13,7 @@ from google.genai.types import HttpOptions, HttpRetryOptions
 from mux.drivers.gemini.transport import (
     API_REVISION,
     MAX_LISTED_FILES,
+    MAX_LISTING_PAGE_BYTES,
     MAX_LISTING_PAGES,
     PATH_NOT_FOUND,
     EnvironmentEntry,
@@ -151,7 +152,8 @@ async def test_sdk_open_stream_closes_http_response_without_iteration() -> None:
         await client.aio.aclose()
 
 
-# Observed on a live environment, 2026-12-25: a folder, a file, and a link (no size).
+# Observed on a live environment, 2026-12-25: a folder, a file, an empty file (a type but no
+# size), and a link (neither).
 _ENTRIES = [
     {"name": "outputs", "path": "workspace/outputs", "type": "DIRECTORY"},
     {
@@ -163,7 +165,21 @@ _ENTRIES = [
         "created": "2026-12-25T13:56:45Z",
         "modified": "2026-12-25T13:56:45Z",
     },
-    {"name": "latest", "path": "workspace/latest", "type": "FILE"},
+    {
+        "name": "empty.txt",
+        "path": "workspace/empty.txt",
+        "type": "FILE",
+        "mime_type": "text/plain; charset=utf-8",
+        "created": "2026-12-25T13:56:45Z",
+        "modified": "2026-12-25T13:56:45Z",
+    },
+    {
+        "name": "latest",
+        "path": "workspace/latest",
+        "type": "FILE",
+        "created": "2026-12-25T13:56:45Z",
+        "modified": "2026-12-25T13:56:45Z",
+    },
 ]
 _FILES = "/v1beta/environments/e1/files"
 
@@ -198,7 +214,8 @@ async def test_sdk_lists_a_folder_page_by_page_with_sizes_and_stamps() -> None:
         (
             EnvironmentEntry("outputs", True, None, ""),
             EnvironmentEntry("outputs/chart.png", False, 22596, "2026-12-25T13:56:45Z"),
-            EnvironmentEntry("latest", False, None, ""),
+            EnvironmentEntry("empty.txt", False, 0, "2026-12-25T13:56:45Z"),
+            EnvironmentEntry("latest", False, None, "2026-12-25T13:56:45Z"),
         )
     )
     assert [r.url.path for r in asked] == [f"{_FILES}/workspace"] * 2
@@ -208,6 +225,26 @@ async def test_sdk_lists_a_folder_page_by_page_with_sizes_and_stamps() -> None:
         "page_token": "p2",
     }
     assert all(r.headers["api-revision"] == API_REVISION for r in asked)
+
+
+@pytest.mark.parametrize("size", [-1, "-1", True, "many", 1.5, {}])
+async def test_sdk_refuses_a_size_that_is_none(size: JsonValue) -> None:
+    entry = {"path": "workspace/a.csv", "type": "FILE", "size_bytes": size}
+    async with _sdk(lambda _: httpx.Response(200, json={"files": [entry]})) as transport:
+        with pytest.raises(ProviderError, match="malformed_file_list"):
+            await transport.list_files("e1", "workspace")
+
+
+async def test_sdk_strips_only_a_leading_folder_and_leaves_out_the_folder_itself() -> None:
+    paths = [
+        "workspace/outputs",
+        "workspace/outputs/x/workspace/outputs/a",
+        "b/workspace/outputs/c",
+    ]
+    entries = [{"path": path, "type": "FILE", "size_bytes": "1"} for path in paths]
+    async with _sdk(lambda _: httpx.Response(200, json={"files": entries})) as transport:
+        listing = await transport.list_files("e1", "workspace/outputs")
+    assert list(listing.sizes) == ["x/workspace/outputs/a", "b/workspace/outputs/c"]
 
 
 @pytest.mark.parametrize("size", [400, 1], ids=["too many files", "too many pages"])
@@ -227,13 +264,66 @@ async def test_sdk_listing_stops_at_a_bound_and_says_so(size: int) -> None:
     assert len(listing.entries) == min(MAX_LISTED_FILES, (size + 1) * MAX_LISTING_PAGES)
 
 
+async def test_sdk_listing_never_holds_a_page_past_its_cap() -> None:
+    """An API that ignores `page_size` could answer with every file of an install at once."""
+    taken = 0
+
+    async def endless() -> AsyncIterator[bytes]:
+        nonlocal taken
+        yield b'{"files": ['
+        while taken < 4 * MAX_LISTING_PAGE_BYTES:
+            taken += 65536
+            yield b" " * 65536
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "page_token" in request.url.params:
+            return httpx.Response(200, content=endless())
+        return httpx.Response(200, json={"files": _ENTRIES[:2], "next_page_token": "p2"})
+
+    async with _sdk(handler) as transport:
+        listing = await transport.list_files("e1", "workspace")
+    assert listing.stopped and list(listing.sizes) == ["outputs/chart.png"]
+    assert taken <= MAX_LISTING_PAGE_BYTES + 65536
+
+
+async def test_sdk_listing_of_folders_alone_is_bounded_too() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page_token", "0")
+        files = [{"path": f"workspace/{page}-{n}", "type": "DIRECTORY"} for n in range(2000)]
+        return httpx.Response(200, json={"files": files, "next_page_token": str(int(page) + 1)})
+
+    async with _sdk(handler) as transport:
+        listing = await transport.list_files("e1", "workspace")
+    assert listing.stopped and len(listing.entries) == 2 * MAX_LISTED_FILES
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["workspace/../../e2/files/a", "../escape", "/absolute", "a/../b", "a\\b", "workspace/.."],
+)
+async def test_sdk_never_asks_for_a_path_that_leaves_the_folder(path: str) -> None:
+    asked: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(200, json={"files": []})
+
+    async with _sdk(handler) as transport:
+        with pytest.raises(ValueError, match="without traversal"):
+            await transport.open_file("e1", path)
+        with pytest.raises(ValueError, match="without traversal"):
+            await transport.list_files("e1", path)
+    assert not asked
+
+
 @pytest.mark.parametrize("gone", [False, True], ids=["no such path", "no such environment"])
 @pytest.mark.parametrize("read", ["list", "open"])
 async def test_sdk_tells_a_missing_path_from_a_missing_environment(gone: bool, read: str) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == _FILES and not gone:
-            return httpx.Response(200, json={"files": []})
-        return httpx.Response(404, json={"error": {"code": "not_found", "message": "SECRET"}})
+            return httpx.Response(200, json={})  # observed, for an agent that used no tool
+        message = "Path 'workspace' not found in environment 'SECRET'."  # observed
+        return httpx.Response(404, json={"error": {"message": message, "code": "not_found"}})
 
     async with _sdk(handler) as transport:
         with pytest.raises(ProviderError) as refused:
@@ -287,13 +377,15 @@ async def test_sdk_streams_a_file_and_stops_when_its_reader_does() -> None:
         return httpx.Response(200, stream=body)
 
     async with _sdk(handler) as transport:
-        source = await transport.open_file("e1", "workspace/outputs/a b.csv")
+        source = await transport.open_file("e1", "workspace/outputs/a b%?#.csv")
         assert body.taken == 0, "nothing is read before the reader asks"
         assert len(await anext(source)) == 65536
         await close_iterator(source)
         assert body.closed and body.taken < 1024 * 1024
     [request] = asked
-    assert request.url.raw_path == f"{_FILES}/workspace/outputs/a%20b.csv?alt=media".encode()
+    assert (
+        request.url.raw_path == f"{_FILES}/workspace/outputs/a%20b%25%3F%23.csv?alt=media".encode()
+    )
 
 
 async def test_sdk_interrupted_file_body_is_typed_and_connection_is_closed() -> None:

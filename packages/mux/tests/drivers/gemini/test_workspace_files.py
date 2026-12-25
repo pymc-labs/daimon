@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx
@@ -249,18 +250,28 @@ async def test_comparing_rewritten_files_is_bounded() -> None:
     assert 0 < transport.bytes_read <= resources.MAX_COMPARED_BYTES
 
 
-async def test_files_past_the_comparing_bound_are_neither_repeated_nor_lost() -> None:
-    """Every stamp moved, and more files than one listing reads: the rest wait for the next."""
+@pytest.mark.parametrize("count", [25, 45])
+async def test_files_past_the_comparing_bound_are_neither_repeated_nor_lost(count: int) -> None:
+    """The worst case: every reply lists once, and every resume renews every stamp. The file
+    that waited longest is compared first, so each one's turn comes."""
     transport = FakeTransport()
     talk = await chat(transport)
-    files = {f"outputs/{n:02}.csv": b"old" for n in range(resources.MAX_COMPARED_FILES + 5)}
+    files = {f"outputs/{n:02}.csv": b"old" for n in range(count)}
     transport.leave("e1", files)
-    assert len(await talk.deliver()) == len(files)
-    last = f"outputs/{resources.MAX_COMPARED_FILES + 4:02}.csv"
-    transport.leave("e1", {**files, last: b"new"}, renew_stamps=True)
-    assert await talk.list() == {}, "not reached yet"
-    assert await talk.deliver() == [last]
-    assert await talk.deliver() == []
+    assert len(await talk.deliver()) == count
+    changed = {name: b"new" for name in files if name[-5] == "4"}
+    sent: list[str] = []
+    for _ in range(count // resources.MAX_COMPARED_FILES + 1):
+        await talk.turn()
+        transport.opened.clear()
+        transport.leave("e1", {**files, **changed}, renew_stamps=True)
+        found = await talk.list()
+        assert len(transport.opened) <= resources.MAX_COMPARED_FILES
+        assert list(found) == sorted(found), "the order a reply sends them in"
+        sent += found
+        for artifact in found.values():
+            await talk.ma.artifacts.delete(SCOPE, artifact.ref, key=artifact.ref.id)
+    assert sorted(sent) == sorted(changed)
 
 
 @pytest.mark.parametrize("path", ["outputs/sent.csv", "inputs/a.txt"], ids=["sent", "mounted"])
@@ -304,7 +315,7 @@ async def test_an_agent_that_ran_no_tool_has_no_files_and_a_lost_environment_is_
         await talk.list()
 
 
-async def test_a_listing_that_stopped_still_checks_the_outputs_folder() -> None:
+async def test_a_listing_that_stopped_offers_the_outputs_folder_alone() -> None:
     transport = FakeTransport()
     talk = await chat(transport)
     clutter = {f"node_modules/{n}.js": 1 for n in range(20_000)}
@@ -312,6 +323,11 @@ async def test_a_listing_that_stopped_still_checks_the_outputs_folder() -> None:
     page = await talk.ma.artifacts.list(SCOPE, talk.session.ref, page=PageRequest())
     assert [a.filename for a in page.data] == ["outputs/report.csv"]
     assert page.stopped_after == 20_000
+    # What marks a clone or a Python environment may lie past the bound.
+    transport.leave("e1", {f"repo/{n:05}.py": 1 for n in range(20_000)} | {"repo/.git/HEAD": 1})
+    page = await talk.ma.artifacts.list(SCOPE, talk.session.ref, page=PageRequest())
+    assert page.data == () and page.stopped_after == 20_000
+    transport.listed = transport.listed[:2]
     assert transport.listed == ["workspace", "workspace/outputs"]
 
 
@@ -328,13 +344,131 @@ async def test_a_listing_that_hangs_ends_as_a_failure(monkeypatch: pytest.Monkey
     assert late.value.retryable
 
 
-async def test_a_name_the_api_could_not_be_asked_for_costs_only_that_file() -> None:
+@pytest.mark.parametrize(
+    ("name", "named"),
+    [
+        ("outputs/a\\b.csv", True),
+        ("outputs/../escape", True),
+        ("c\\d", True),
+        ("../escape", False),
+        ("/absolute", True),
+        ("a/../b", False),
+    ],
+)
+async def test_a_name_the_api_could_not_be_asked_for_costs_only_that_file(
+    name: str, named: bool
+) -> None:
     transport = FakeTransport()
     talk = await chat(transport)
-    transport.leave("e1", {"outputs/a\\b.csv": b"1", "outputs/ok.csv": b"1", "c\\d": b"1"})
+    transport.leave("e1", {name: b"1", "outputs/ok.csv": b"1"})
     page = await talk.ma.artifacts.list(SCOPE, talk.session.ref, page=PageRequest())
     assert [a.filename for a in page.data] == ["outputs/ok.csv"]
-    assert page.skipped_entries == (("outputs/a\\b.csv", "other"),)
+    assert page.skipped_entries == (((name, "other"),) if named else ())
+
+
+async def test_a_private_file_placed_while_a_listing_runs_is_neither_offered_nor_named() -> None:
+    transport, storage = FakeTransport(), MemoryStorage()
+    transport.environment_files["e1"] = {}
+    talk = await chat(transport, storage)
+    listed = transport.list_files
+
+    async def raced(environment_id: str, path: str) -> EnvironmentListing:
+        for private in ("outputs/key.txt", "outputs/link"):
+            assert await talk.ma.sessions.place_file(SCOPE, talk.session.ref, private, b"secret")  # type: ignore[attr-defined]
+        files = {"outputs/key.txt": b"secret", "outputs/report.csv": b"1"}
+        transport.leave("e1", files, ("outputs/link",))
+        return await listed(environment_id, path)
+
+    vars(transport)["list_files"] = raced
+    page = await talk.ma.artifacts.list(SCOPE, talk.session.ref, page=PageRequest())
+    assert [a.filename for a in page.data] == ["outputs/report.csv"]
+    assert page.skipped_entries == ()
+    async with storage.transaction() as records:
+        assert set(records.sessions[talk.session.ref.id].files or ()) == {"outputs/report.csv"}
+
+
+async def test_a_private_file_is_not_offered_by_a_listing_that_ends_as_it_is_uploaded() -> None:
+    """The file is there before its upload returns, so its path is saved first."""
+    transport = FakeTransport()
+    transport.environment_files["e1"] = {}
+    talk = await chat(transport)
+    upload, seen = transport.upload_archive, list[dict[str, Artifact]]()
+
+    async def raced(environment_id: str, path: str, archive: bytes, *, overwrite: bool) -> None:
+        await upload(environment_id, path, archive, overwrite=overwrite)
+        transport.leave("e1", {"outputs/key.txt": b"secret"})
+        seen.append(await talk.list())
+
+    vars(transport)["upload_archive"] = raced
+    assert await talk.ma.sessions.place_file(  # type: ignore[attr-defined]
+        SCOPE, talk.session.ref, "outputs/key.txt", b"secret"
+    )
+    assert seen == [{}]
+
+
+def unstamp(transport: FakeTransport, *paths: str) -> None:
+    """The API leaves `modified` out for these."""
+    files = transport.workspaces["e1"]
+    assert isinstance(files, dict)
+    for path in paths:
+        files[path] = replace(files[path], modified="")
+
+
+async def test_a_sent_file_without_a_stamp_is_compared_every_time() -> None:
+    transport = FakeTransport()
+    talk = await chat(transport)
+    transport.leave("e1", {"outputs/a.csv": b"0"})
+    assert await talk.deliver() == ["outputs/a.csv"]
+    for body in (b"1", b"2"):
+        transport.leave("e1", {"outputs/a.csv": body})
+        unstamp(transport, "outputs/a.csv")
+        assert await talk.deliver() == ["outputs/a.csv"]
+        assert await talk.deliver() == []
+
+
+async def test_a_missing_stamp_does_not_show_that_stamps_hold() -> None:
+    transport = FakeTransport()
+    talk = await chat(transport)
+    files = {"a.csv": b"1", "b.csv": b"1"}
+    for renewed in (False, True):
+        transport.leave("e1", files, renew_stamps=renewed)
+        unstamp(transport, "b.csv")
+        found = await talk.list()
+        assert list(found) == ([] if renewed else ["a.csv", "b.csv"])
+        await talk.ma.artifacts.dismiss(SCOPE, talk.session.ref, [a.ref for a in found.values()])  # type: ignore[attr-defined]
+
+
+async def test_a_listing_broken_off_after_its_first_page_is_a_failure_and_changes_nothing() -> None:
+    turns, broken = 0, False
+    entry = {"type": "FILE", "size_bytes": "1", "modified": "2026-12-25T13:56:45Z"}
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        nonlocal turns
+        if "/interactions" in request.url.path:
+            turns += request.method == "POST"
+            return httpx.Response(200, json=completed(turns))
+        if request.url.path.endswith("/files"):
+            return httpx.Response(200, json={"files": []})  # the environment is there
+        if "page_token" in request.url.params:
+            return httpx.Response(404, json={"error": {"code": "not_found", "message": "gone"}})
+        name = "new" if broken else "old"
+        body: dict[str, object] = {"files": [{**entry, "path": f"workspace/outputs/{name}.csv"}]}
+        return httpx.Response(200, json={**body, "next_page_token": "p2"} if broken else body)
+
+    storage = MemoryStorage()
+    with build_gemini_client(transport=httpx.MockTransport(reply)) as client:
+        async with client.aio:
+            talk = await chat(SDKTransport(client), storage)
+            assert list(await talk.list()) == ["outputs/old.csv"]
+            await talk.turn()
+            broken = True
+            with pytest.raises(ProviderError, match="file_list_interrupted") as failed:
+                await talk.list()
+    assert failed.value.retryable
+    async with storage.transaction() as records:
+        record = records.sessions[talk.session.ref.id]
+        assert record.root == "i2" and record.listed_root == "i1"
+        assert set(record.files or ()) == {"outputs/old.csv"}
 
 
 @pytest.mark.parametrize("prefix", ["", "workspace/"], ids=["workspace root", "machine root"])

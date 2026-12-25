@@ -90,7 +90,7 @@ class GeminiAPI(StrictFake):
         self.route("DELETE", "/v1beta/agents/([^/]+)", self._delete_agent)
         self.route("POST", "/v1beta/environments", self._create_environment)
         self.route("PUT", "/upload" + env + "/files/(.*)", self._upload)
-        self.route("GET", env + "/files", lambda r, m: httpx.Response(200, json={"files": []}))
+        self.route("GET", env + "/files", lambda r, m: httpx.Response(200, json={}))
         self.route("GET", env + "/files/(.*)", self._files)
         self.route("DELETE", env, lambda r, m: httpx.Response(200, json={}))
         self.route("POST", "/v1beta/interactions", self._create)

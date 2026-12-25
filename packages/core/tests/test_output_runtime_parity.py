@@ -45,7 +45,7 @@ from mux.contracts.resources import (
     EnvironmentSpec,
     SessionSpec,
 )
-from mux.drivers.gemini.transport import MAX_LISTED_FILES
+from mux.drivers.gemini.transport import MAX_LISTED_FILES, EnvironmentListing
 from mux.drivers.openai import (
     MemoryRecoveryJournal,
     MemoryUsageRevisions,
@@ -258,7 +258,7 @@ async def test_only_a_file_that_can_be_sent_holds_work_files_back() -> None:
 
 async def test_a_reply_names_all_its_links_in_one_notice() -> None:
     runtime, transport = await gemini_outputs()
-    names = [f"outputs/link-{n:03}" for n in range(300)]
+    names = [f"link-{n:03}" for n in range(300)]
     transport.leave("e1", {}, tuple(names))
     noticed = NoticedFiles()
     _, skipped = await _reply(runtime, noticed)
@@ -514,31 +514,32 @@ async def test_an_excluded_file_is_never_dismissed_and_holds_nothing_back(
     assert await _reply(chat.runtime) == (["analysis.csv"], [])
 
 
-async def test_an_outputs_folder_full_of_links_keeps_other_sessions_notices() -> None:
-    """Naming thousands of links must not make another conversation repeat a notice it
-    already gave, nor repeat its own."""
+async def test_a_workspace_full_of_links_keeps_other_sessions_notices() -> None:
+    """A conda or Node install holds thousands of links. Naming them must not make another
+    conversation repeat a notice it already gave, nor repeat its own."""
     noticed = NoticedFiles()
     other = await gemini_chat()
     await other.turn({"outputs/big.csv": b"x" * 20})
     assert len((await _reply(other.runtime, noticed, max_bytes=10))[1]) == 1
     chat = await gemini_chat()
-    links = tuple(f"outputs/site/lib{n}.so" for n in range(5000))
+    links = tuple(f"miniconda3/lib/lib{n}.so" for n in range(5000))
     await chat.turn({}, links)
     assert len((await _reply(chat.runtime, noticed))[1]) == 1
     assert await _reply(chat.runtime, noticed) == ([], [])
     assert await _reply(other.runtime, noticed, max_bytes=10) == ([], [])
-
-
-async def test_links_an_install_left_in_a_work_folder_are_not_named() -> None:
-    """A conda or Node install holds thousands of links; nobody asked for those."""
-    noticed = NoticedFiles()
-    chat = await gemini_chat()
-    links = tuple(f"miniconda3/lib/lib{n}.so" for n in range(5000))
     await chat.turn({"outputs/report.csv": b"ok"}, links)
     assert await _reply(chat.runtime, noticed) == (["outputs/report.csv"], [])
     await chat.turn({"outputs/report.csv": b"ok"}, (*links, "outputs/new.csv"))
     _, skipped = await _reply(chat.runtime, noticed)
     assert [file.entries for file in skipped] == [_links("outputs/new.csv")]
+
+
+async def test_an_empty_file_is_neither_sent_nor_named_and_arrives_once_it_has_content() -> None:
+    chat, noticed = await gemini_chat(), NoticedFiles()
+    await chat.turn({"outputs/log.txt": b"", "pkg/__init__.py": b""})
+    assert await _reply(chat.runtime, noticed) == ([], [])
+    await chat.turn({"outputs/log.txt": b"done", "pkg/__init__.py": b""})
+    assert await _reply(chat.runtime, noticed) == (["outputs/log.txt"], [])
 
 
 async def test_a_step_whose_lane_could_not_be_listed_keeps_its_own_file(
@@ -583,7 +584,7 @@ def _links(*paths: str) -> tuple[tuple[str, str], ...]:
 
 async def test_plain_work_file_reaches_staging_and_chat(db_session: AsyncSession) -> None:
     runtime, transport = await gemini_outputs()
-    transport.leave("e1", {"report.csv": b"ok"}, ("outputs/linked.csv",))
+    transport.leave("e1", {"report.csv": b"ok"}, ("linked.csv",))
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     staged, notes = await stage_files(world.sm, runtime, tenant_id=world.tenant_id)
     assert [file.filename for file in staged] == ["report.csv"]
@@ -643,6 +644,25 @@ async def test_a_workspace_too_large_to_list_sends_its_outputs_and_says_so() -> 
     )
 
 
+async def test_a_listing_that_checked_nothing_does_not_count_to_zero() -> None:
+    """Its very first page was over the cap; `outputs/` alone could be listed."""
+    chat = await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"ok"})
+    listed = chat.transport.list_files
+
+    async def capped(environment_id: str, path: str) -> EnvironmentListing:
+        if path == "workspace":
+            return EnvironmentListing((), stopped=True)
+        return await listed(environment_id, path)
+
+    vars(chat.transport)["list_files"] = capped
+    posted, [notice] = await _reply(chat.runtime, NoticedFiles())
+    assert posted == ["outputs/report.csv"]
+    assert render_skip_notice(notice) == (
+        "I could not check every file. If one is missing, ask me to put it in `outputs/`."
+    )
+
+
 async def test_listing_limit_notice_failure_keeps_sending_files() -> None:
     runtime, transport = await gemini_outputs(page_limit=2, max_pages=2)
     transport.leave("e1", {f"outputs/file-{n}.csv": b"x" for n in range(5)})
@@ -681,7 +701,7 @@ async def test_gemini_runtime_keeps_plain_output_and_reports_skipped_link() -> N
     transport.leave("e1", {"outputs/report.csv": b"data"}, ("outputs/linked.csv", "work.csv"))
     assert [item.filename for item in await runtime.list_outputs()] == ["outputs/report.csv"]
     assert isinstance(runtime, ArtifactOutputRuntime)
-    assert runtime.skipped_output_entries == (("outputs/linked.csv", "other"),)
+    assert runtime.skipped_output_entries == _links("outputs/linked.csv", "work.csv")
 
 
 class _Record:

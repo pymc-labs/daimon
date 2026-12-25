@@ -23,7 +23,6 @@ from mux.drivers.gemini.bundles import (
     fits_inline,
     mounted_files,
     owned_skill,
-    relative_path,
     upload_manifest,
     validate_bundle,
 )
@@ -50,6 +49,7 @@ from mux.drivers.gemini.transport import (
     Object,
     Transport,
     close_iterator,
+    relative_path,
 )
 from mux.errors import ContinuityLost, OperationConflict, ProviderError, ScopeViolation
 from mux.state.operations import request_digest
@@ -120,7 +120,7 @@ type _Found = tuple[str, int, str]
 def _offered(
     entries: Iterable[EnvironmentEntry],
 ) -> tuple[list[_Found], tuple[tuple[str, str], ...]]:
-    """The files a listing may offer, and the entries in the outputs folder it cannot.
+    """The files a listing may offer, and the entries that are no plain files.
     Thousands of entries take a while: run it in a thread."""
     by_path = {entry.path: entry for entry in entries}
     roots = _tool_roots(by_path)
@@ -133,9 +133,7 @@ def _offered(
             continue
         if entry.size is not None and _plain(path):
             files.append((path, entry.size, entry.modified))
-        elif in_outputs_folder(path):
-            # A link has no size. An empty file may look the same, and a work folder can
-            # hold many of those: only what was put here for the person is named.
+        else:
             skipped.append((path, "other"))
     return files, tuple(skipped)
 
@@ -355,10 +353,13 @@ def _remembered(
     before: Mapping[str, WorkspaceFile], files: dict[str, WorkspaceFile], stopped: bool
 ) -> dict[str, WorkspaceFile]:
     """The files to save: those listed now, and of the others the ones that were read, or
-    all when the listing stopped early. Keeps a hash saved since `files` was read."""
-    kept = {path: old for path, old in before.items() if stopped or old.sha256}
+    all when the listing stopped early. Keeps a hash saved since `files` was read, and the
+    order of `files`, which is the queue for comparisons."""
+    kept = {
+        path: old for path, old in before.items() if path not in files and (stopped or old.sha256)
+    }
     for path, file in files.items():
-        old = kept.get(path)
+        old = before.get(path)
         if file.sha256 is None and old is not None and old[:3] == file[:3]:
             file = old
         kept[path] = file
@@ -516,25 +517,31 @@ class GeminiArtifacts(Base):
         """Each found file as this session knows it, and the paths that are still the
         mounted input.
 
+        `known` is a queue: the file that waited longest for a comparison is first, and
+        what is compared now goes last, so every file's turn comes.
+
         A size and stamp as before is the same file. Where only the stamp moved, the file
-        was rewritten, or the environment renewed every stamp as it resumed: Google does
-        not say it keeps them. A file whose hash is known is read and compared, within the
-        bounds; what a bound or a failed read leaves over waits for the next listing. Any
-        other counts as rewritten only if some file did keep its stamp.
+        was rewritten, or the environment renewed every stamp as it resumed: it kept them
+        when this was measured (2026-12-25), but Google does not promise it. A file whose
+        hash is known is read and compared, within the bounds; what a bound or a failed
+        read leaves over waits for the next listing. Any other counts as rewritten only if
+        some file did keep its stamp. A missing stamp shows neither.
         """
         stamps_hold = any(
-            (old := known.get(path)) is not None and old[:2] == (size, modified)
+            modified and (old := known.get(path)) is not None and old[:2] == (size, modified)
             for path, size, modified in found
         )
         deadline = asyncio.get_running_loop().time() + COMPARING_DEADLINE_S
         files: dict[str, WorkspaceFile] = {}
         mounted: set[str] = set()
-        compared = compared_bytes = waiting = 0
-        for path, size, modified in found:
+        compared: set[str] = set()
+        compared_bytes = waiting = 0
+        place = {path: index for index, path in enumerate(known)}
+        for path, size, modified in sorted(found, key=lambda file: place.get(file[0], -1)):
             old = known.get(path)
             if old is not None and old.size != size:
                 old = None
-            if old is not None and old.modified == modified:
+            if old is not None and modified and old.modified == modified:
                 files[path] = old
                 continue
             source = inputs.get(path)
@@ -546,13 +553,14 @@ class GeminiArtifacts(Base):
             comparable = expected is not None and size <= MAX_COMPARED_BYTES
             if (
                 comparable
-                and compared < MAX_COMPARED_FILES
+                and len(compared) < MAX_COMPARED_FILES
                 and compared_bytes + size <= MAX_COMPARED_BYTES
                 and asyncio.get_running_loop().time() < deadline
             ):
-                compared, compared_bytes = compared + 1, compared_bytes + size
+                compared.add(path)
+                compared_bytes += size
                 digest = await self._digest(environment, path, size, binding, deadline)
-            new = WorkspaceFile(size, modified, modified, digest)
+            new = WorkspaceFile(size, modified, modified or digest or "", digest)
             if digest is not None:
                 if digest != expected:
                     files[path] = new
@@ -572,7 +580,8 @@ class GeminiArtifacts(Base):
                 files[path] = old._replace(modified=modified)
         if waiting:
             log.warning("gemini_files_wait_for_comparison files=%d", waiting)
-        return files, mounted
+        queue = sorted(files, key=lambda path: path in compared)
+        return {path: files[path] for path in queue}, mounted
 
     async def list(
         self, scope: Scope, session: ResourceRef, *, page: PageRequest, turn_id: str | None = None
@@ -610,8 +619,12 @@ class GeminiArtifacts(Base):
             def ours(path: str) -> bool:
                 return path in placed or mounts.in_folder(path)
 
-            found = [file for file in found if not ours(file[0])]
-            skipped = tuple(e for e in skipped if not ours(e[0]) and e[0] not in mounts.inputs)
+            def offered(path: str) -> bool:
+                # What marks a clone or a Python environment may lie past the bound.
+                return not ours(path) and (not listing.stopped or in_outputs_folder(path))
+
+            found = [file for file in found if offered(file[0])]
+            skipped = tuple(e for e in skipped if offered(e[0]) and e[0] not in mounts.inputs)
             files, mounted = await self._same_files(env or "", found, known, mounts.inputs, binding)
             ids_of = await asyncio.to_thread(
                 lambda: {p: _file_id(session.id, env or "", p, file) for p, file in files.items()}
@@ -629,9 +642,9 @@ class GeminiArtifacts(Base):
                 )
             }
             candidates = {
-                path: file
-                for path, file in files.items()
-                if ids_of[path] not in delivered and ids_of[path] not in settled
+                path: files[path]
+                for path, _, _ in found
+                if path in files and ids_of[path] not in delivered and ids_of[path] not in settled
             }
             ids: list[str] = []
             keys = Keys(
@@ -646,17 +659,26 @@ class GeminiArtifacts(Base):
                         "conflict", retryable=False, native_code="snapshot_turn_changed"
                     )
                 records.delivered_artifacts.update(dict.fromkeys(settled, session.id))
+                # Again, as of now: a private file may have been placed while this ran.
                 new = [
                     (path, ids_of[path], file)
                     for path, file in candidates.items()
-                    if ids_of[path] not in records.delivered_artifacts
+                    if path not in current.placed
+                    and ids_of[path] not in records.delivered_artifacts
                 ]
+                skipped = tuple(entry for entry in skipped if entry[0] not in current.placed)
                 # A file first seen now is this turn's, unless an earlier turn could have left it.
                 carried = by_content and current.listed_root is not None
                 made_in = None if carried or _earlier_turn_unlisted(current) else root
                 if current.session.active_root_turn is None:
                     current.listed_root = root
-                current.files = _remembered(current.files or known, files, listing.stopped)
+                current.files = {
+                    path: file
+                    for path, file in _remembered(
+                        current.files or known, files, listing.stopped
+                    ).items()
+                    if path not in current.placed
+                }
                 for path, id_, file in new if order == "asc" else reversed(new):
                     artifact = Artifact(
                         ref=self._ref(scope, id_, "artifact"),
