@@ -701,8 +701,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "A run's step results hold up to 64 MiB in all": _W
     + "test_runs.py::test_a_result_past_the_runs_output_cap_fails_its_step",
-    "No chat agent sees this tool": "packages/adapters/mcp/tests/test_own_tool_set.py::"
-    "test_only_an_action_steps_credential_sees_or_calls_read_window",
+    "No chat sees this tool": "packages/adapters/mcp/tests/test_own_tool_set.py::"
+    "test_only_a_routine_run_or_an_action_step_lists_finds_or_calls_read_window",
     "`exclude` leaves out threads, or channels with their threads": (
         _WINDOW + "test_an_excluded_thread_is_left_out",
         _WINDOW + "test_an_excluded_channel_takes_its_threads_with_it",

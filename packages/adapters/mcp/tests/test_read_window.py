@@ -24,7 +24,7 @@ UNTIL = SINCE + timedelta(days=1)
 
 def _message(place: SimpleNamespace, at: datetime) -> SimpleNamespace:
     return SimpleNamespace(
-        id=time_snowflake(at), channel=place, author=SimpleNamespace(id=7, bot=False),
+        id=time_snowflake(at), channel=place, author=SimpleNamespace(id=7, bot=False, display_name="Ana"),
         webhook_id=None, type=discord.MessageType.default, reference=None,
         message_snapshots=[], created_at=at, content=f"at {at.isoformat()}",
     )  # fmt: skip
@@ -34,7 +34,9 @@ class _Place(SimpleNamespace):
     """A channel or thread: its messages, and pages that fail when `fail` is set. Each walk
     stops at `limit`, as discord.py's does."""
 
-    async def history(self, *, limit: int | None, **_: object) -> AsyncIterator[SimpleNamespace]:
+    async def history(
+        self, *, limit: int | None, after: discord.Object, before: datetime, **_: object
+    ) -> AsyncIterator[SimpleNamespace]:
         # synthetic: Discord documents an empty history, not a refusal, without this permission.
         if getattr(self, "history_forbidden", False):
             raise discord.Forbidden(
@@ -45,7 +47,9 @@ class _Place(SimpleNamespace):
             for message in self.messages[:limit]:
                 yield message
             return
-        for at in self.times[:limit]:
+        # As discord.py asks: ids after one id and before the start of a time's millisecond.
+        ids = range(after.id + 1, time_snowflake(before))
+        for at in [at for at in self.times if time_snowflake(at) in ids][:limit]:
             if self.fail:
                 raise discord.HTTPException(cast(Any, SimpleNamespace(status=500, reason="x")), "x")
             yield _message(self, at)
@@ -74,6 +78,8 @@ async def _walk(
     active: tuple[_Place, ...] = (),
     exclude: frozenset[str] = frozenset(),
     *,
+    since: datetime = SINCE,
+    until: datetime = UNTIL,
     read_policy: ChannelReadPolicy = OPEN_READ_POLICY,
     bot_read_status: Callable[[_Place, _Place | None], Awaitable[str | None]] | None = None,
 ) -> _window.Window:
@@ -87,13 +93,38 @@ async def _walk(
         parents,
         listed,
         lambda t: read_policy.allows(str(t.id), str(t.parent_id), public_thread=True),
-        since=SINCE,
-        until=UNTIL,
+        since=since,
+        until=until,
         exclude=exclude,
         threads=True,
         read_policy=read_policy,
         bot_read_status=bot_read_status or readable,
     )
+
+
+@pytest.mark.parametrize("microseconds", [0, 456])
+async def test_two_windows_that_meet_read_each_message_once(microseconds: int) -> None:
+    """Discord times are whole milliseconds; a workflow's own times are not."""
+    meet = SINCE + timedelta(days=1, microseconds=microseconds)
+    around = [SINCE + timedelta(days=1, milliseconds=n) for n in (-1, 0, 1)]
+    room = _place(1, *around)
+    later = meet + timedelta(hours=1)
+    windows = [await _walk([room], until=meet), await _walk([room], since=meet, until=later)]
+    assert [m.at for w in windows for m in w.messages] == [at.isoformat() for at in around]
+
+
+async def test_a_window_from_discords_first_moment_asks_for_a_real_id() -> None:
+    asked: list[int] = []
+
+    class Room(_Place):
+        async def history(self, **query: Any) -> AsyncIterator[SimpleNamespace]:
+            asked.append(query["after"].id)
+            async for message in super().history(**query):
+                yield message
+
+    room = Room(**vars(_place(1)))
+    await _walk([room], since=datetime(2015, 1, 1, tzinfo=UTC))
+    assert asked == [0]
 
 
 async def test_a_mixed_window_withholds_only_sealed_thread_notices() -> None:
