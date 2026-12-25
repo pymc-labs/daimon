@@ -1,0 +1,177 @@
+"""`daimon mcp signed-pairs`: which agents reach which signed server on OpenAI or Gemini."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import uuid
+from typing import Any
+
+import httpx
+import pytest
+from daimon.adapters.cli.commands.mcp_signed_pairs import show_pairs, signed_pairs
+from daimon.adapters.cli.runtime import CliRuntime
+from daimon.core._models import AgentBackendRevisionRecord
+from daimon.core.config import (
+    AnthropicSettings,
+    DatabaseSettings,
+    McpIdentitySettings,
+    McpSettings,
+    Settings,
+    SignedIdentityServer,
+)
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_MANAGED,
+    MA_METADATA_KEY_NAME,
+    MA_METADATA_KEY_TENANT,
+)
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import ResolverCache
+from daimon.core.scope import DeploymentDefault
+from daimon.testing.factories import make_tenant
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from pydantic import HttpUrl, PostgresDsn, SecretStr
+from rich.console import Console
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+PUBLIC = "https://daimon.example.com/mcp"
+
+
+def _server(
+    name: str, *, workspaces: tuple[str, ...], agents: tuple[str, ...], key: bool = False
+) -> SignedIdentityServer:
+    return SignedIdentityServer(
+        name=name,
+        url=f"https://{name}.example.com/mcp",
+        auth="bearer" if key else "signed",
+        issuer="" if key else "daimon",
+        audience="" if key else name,
+        workspaces=frozenset(workspaces),
+        agents=agents,
+    )
+
+
+def _agent(tenant_id: uuid.UUID, name: str, servers: list[str], **metadata: str) -> dict[str, Any]:
+    now = dt.datetime(2026, 6, 1, tzinfo=dt.UTC).isoformat()
+    return {
+        "id": f"agent_{name.replace(' ', '')}",
+        "type": "agent",
+        "name": name,
+        "model": {"id": "claude-sonnet-4-6"},
+        "metadata": {
+            MA_METADATA_KEY_TENANT: str(tenant_id), MA_METADATA_KEY_NAME: name, **metadata
+        },
+        "description": None, "archived_at": None, "created_at": now, "updated_at": now,
+        "version": 1, "skills": [], "system": "Help.",
+        "mcp_servers": [
+            # What the agent calls it is not what the server is called.
+            {"type": "url", "name": f"my-{s}", "url": f"https://daimon.example.com/mcp-identity/{s}"}
+            for s in servers
+        ],
+        "tools": [
+            {
+                "type": "mcp_toolset", "mcp_server_name": f"my-{s}", "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            }
+            for s in servers
+        ],
+    }  # fmt: skip
+
+
+async def _runtime(
+    sessions: async_sessionmaker[AsyncSession], *, relay: str = "on"
+) -> tuple[CliRuntime, list[httpx.Request]]:
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id="guild-1")
+        session.add(
+            AgentBackendRevisionRecord(
+                tenant_id=tenant.id,
+                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_Researcher"),
+                local=1, backend="openai", model=None, profile=None, agent_name="Researcher",
+                preview_digest="0" * 64, digest="0" * 64, previous_local=None,
+                created_at=dt.datetime.now(dt.UTC),
+            )
+        )  # fmt: skip
+    agents = [
+        _agent(tenant.id, "Researcher", ["records", "ledger", "open", "elsewhere", "gone"]),
+        _agent(tenant.id, "Writer", ["records"]),
+        _agent(tenant.id, "default", ["seeded"], **{MA_METADATA_KEY_MANAGED: "true"}),
+        _agent(tenant.id, "Plain", []),
+    ]
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"data": agents, "has_more": False})
+
+    here = ("discord:guild-1",)
+    settings = Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+        mcp=McpSettings(public_url=HttpUrl(PUBLIC)),
+        features={"mcp_connector_relay": relay},
+        mcp_identity=McpIdentitySettings(
+            servers=[
+                _server("records", workspaces=here, agents=("Researcher",)),
+                _server("ledger", workspaces=here, agents=("Researcher",), key=True),
+                _server("open", workspaces=here, agents=()),
+                _server("elsewhere", workspaces=("slack:T1",), agents=("Researcher",)),
+                _server("seeded", workspaces=here, agents=("daimon",)),
+            ]
+        ),
+    )  # fmt: skip
+    return (
+        CliRuntime(
+            settings=settings,
+            anthropic=build_fake_anthropic(handler),
+            sessionmaker=sessions,
+            deployment_default=DeploymentDefault(),
+            resolver_cache=ResolverCache(),
+        ),
+        seen,
+    )
+
+
+async def test_every_pair_is_listed_with_why_it_opens_or_not(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    rt, seen = await _runtime(schema_sessionmaker)
+    pairs = await signed_pairs(rt)
+    assert {(p.agent, p.server): (p.auth, p.closed) for p in pairs} == {
+        ("Researcher", "records"): ("signed", None),
+        ("Researcher", "ledger"): ("bearer", None),
+        ("Researcher", "open"): ("signed", "agent_list_missing"),
+        ("Researcher", "elsewhere"): ("signed", "workspace_not_allowed"),
+        ("Researcher", "gone"): ("unknown", "unknown_server"),
+        ("Writer", "records"): ("signed", "agent_not_allowed"),
+        ("default", "seeded"): ("signed", None),
+    }
+    assert {p.agent: p.answers_on for p in pairs} == {
+        "Researcher": "openai",
+        "Writer": "default",
+        "default": "default",
+    }
+    assert {p.workspace for p in pairs} == {"discord:guild-1"}
+    assert {r.method for r in seen} == {"GET"}, "it only reads"
+    assert {r.url.host for r in seen} == {"api.anthropic.com"}, "no signed server is asked"
+
+
+async def test_nothing_opens_while_the_connector_relay_is_off(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    rt, _ = await _runtime(schema_sessionmaker, relay="off")
+    assert None not in {p.closed for p in await signed_pairs(rt)}
+
+
+async def test_the_list_prints_as_a_table_and_as_json(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], capsys: pytest.CaptureFixture[str]
+) -> None:
+    rt, _ = await _runtime(schema_sessionmaker)
+    pairs = await signed_pairs(rt)
+    out = io.StringIO()
+    show_pairs(pairs, console=Console(file=out, width=200, highlight=False), as_json=False)
+    assert "3 of 7 pairs open. Nothing was changed." in out.getvalue()
+    assert "closed: the server names no agents" in out.getvalue()
+    show_pairs(pairs, console=Console(file=out), as_json=True)
+    assert len(json.loads(capsys.readouterr().out)) == 7

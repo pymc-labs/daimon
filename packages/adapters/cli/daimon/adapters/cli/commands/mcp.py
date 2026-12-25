@@ -9,6 +9,7 @@ Subcommands:
   * sweep-credentials  — delete+recreate stale is_admin creds (defense-in-depth).
   * identity-keygen, identity-public-key — the key for signed MCP caller identities.
   * identity-entry, identity-check-tools — prepare and check a signed receiver declaration.
+  * signed-pairs       — which agents reach which signed server on OpenAI or Gemini.
   * identity-erasure-pending, identity-erasure-acknowledge — review outstanding erasure requests.
 
 No `serve` subcommand; deployment invokes uvicorn against
@@ -25,6 +26,7 @@ from daimon.adapters.cli.commands.mcp_erasure import register_erasure_commands
 from daimon.adapters.cli.commands.mcp_registration import (
     register_registration_commands,
 )
+from daimon.adapters.cli.commands.mcp_signed_pairs import register_signed_pairs_command
 from daimon.adapters.cli.commands.mcp_tokens import register_token_commands
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
@@ -52,6 +54,7 @@ mcp_app = typer.Typer(help="Operator commands for the daimon-mcp adapter.")
 register_token_commands(mcp_app)
 register_erasure_commands(mcp_app)
 register_registration_commands(mcp_app)
+register_signed_pairs_command(mcp_app)
 
 
 @mcp_app.command("url")

@@ -22,6 +22,7 @@ from typing import Any, Final, Literal
 import httpx
 import jwt as pyjwt
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE, ConnectorRelay, RelayTurn
 from daimon.adapters.mcp.identity_relay import (
@@ -35,11 +36,13 @@ from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
     DoorServer,
+    DoorSettings,
     McpSettings,
     Settings,
     SignedIdentityServer,
 )
 from daimon.core.connector_relay import Connector
+from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.mcp_auth import (
     NO_CONFIRMATION_LABEL,
     OPENAI_TEMPLATE_MCP_LABEL,
@@ -52,11 +55,15 @@ from daimon.core.mcp_identity import (
     generate_signing_key,
     relay_url,
 )
+from daimon.core.routine_approval import revision_now
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
+from daimon.core.stores.routines import get_routine
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.ma_models import ma_agent
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -64,9 +71,11 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from structlog.testing import capture_logs
 
-from .test_identity_relay import QUICK, SECRET, SERVER, _Person, _person, _token
+from .test_identity_relay import OWNER, QUICK, SECRET, SERVER, _Person, _person, _routine, _token
 from .test_identity_relay_access import _switch
 from .test_identity_relay_room import BY_MARK, CONTAINED, TEAM, _facts
+from .test_identity_relay_workflow import _person as _workflow_person
+from .test_identity_relay_workflow import _running
 
 type Sessions = async_sessionmaker[AsyncSession]
 type Provider = Literal["claude", "openai", "gemini"]
@@ -77,6 +86,8 @@ AGENT: Final = "Agent A"
 #: The agent's own name for the server, which is not the server's name in its address.
 KEY: Final = "records"
 EMAIL: Final = "person.of.the.turn@example.com"
+#: What a server that takes a fixed key is sent, in place of a signature.
+STATIC_KEY: Final = "fixed-key-of-the-server"
 LISTED = SERVER.model_copy(
     update={"agents": (AGENT,), "workspaces": frozenset({"discord:guild-1"})}
 )
@@ -124,6 +135,7 @@ class Case:
     seen: list[str] = field(default_factory=list[str])
     logs: list[Any] = field(default_factory=list[Any])
     app: Starlette | None = None
+    anthropic: AsyncAnthropic | None = None
 
     def build(self) -> Starlette:
         """Both relays over one server declaration, as the MCP service mounts them."""
@@ -153,6 +165,8 @@ class Case:
             clock=lambda: dt.datetime.now(dt.UTC),
             public_url=PUBLIC,
             turn_wait=QUICK,
+            bearers={self.server.name: SecretStr(STATIC_KEY)},
+            anthropic=self.anthropic,
         )
         identity_relay = build_identity_relay_route(signed, auth=auth)
         connectors = ConnectorRelay(
@@ -203,7 +217,7 @@ class Case:
         signatures = [
             r.headers["authorization"].removeprefix("Bearer ") for r in self.upstream.requests
         ]
-        for secret in (self.credential, *signatures, EMAIL):
+        for secret in (self.credential, *signatures, EMAIL, STATIC_KEY):
             assert secret and secret not in shown, "a credential or an address was shown"
         for request in self.upstream.requests:
             assert self.credential not in str(request.headers) + request.content.decode()
@@ -263,7 +277,7 @@ async def _provider_token(
     *,
     grant: str,
     hold: TurnHold | None = None,
-    **claims: str,
+    **claims: Any,
 ) -> str:
     """What the turn mints and binds (`TemplateMCPCredential.mint`), with `claims` added."""
     async with sessions.begin() as db:
@@ -445,10 +459,29 @@ async def _anothers_grant(case: Case) -> None:
     case.credential = await _provider_token(case.sessions, colleague, case.provider, grant=grant)
 
 
+async def _shared_thread(case: Case) -> None:
+    """A shared thread's credential names who asked beside whose session it is."""
+    await _claims(case, requester_account_id=str(case.person.account_id))
+
+
+async def _claims(case: Case, **claims: Any) -> None:
+    grant = pyjwt.decode(case.credential, options={"verify_signature": False})["chat_session_id"]
+    case.credential = await _provider_token(
+        case.sessions, case.person, case.provider, grant=grant, **claims
+    )
+
+
+async def _helpers_turn(case: Case) -> None:
+    """A turn another agent asked for: it has the person's admission and no message of theirs."""
+    await _sql(
+        case, "UPDATE turn_origins SET helper_of = gen_random_uuid(), platform_message_id = NULL"
+    )
+
+
 async def _data_server(case: Case) -> None:
     case.server = DoorServer(
         name="tools", url="https://tools.example.com/mcp", issuer="daimon", audience="tools",
-        workspaces=["discord:guild-1"], agents=[AGENT], door={"tools": []},
+        workspaces=frozenset({"discord:guild-1"}), agents=(AGENT,), door=DoorSettings(tools=()),
     )  # fmt: skip
 
 
@@ -461,6 +494,8 @@ PROVIDER_REFUSALS = {
     "turn over": _turn_over,
     "credential reused after its turn": _reused_after_its_turn,
     "credential of another person": _anothers_grant,
+    "shared thread": _shared_thread,
+    "another agent's helper": _helpers_turn,
     "data server": _data_server,
 }
 
@@ -547,3 +582,150 @@ async def test_a_write_waits_for_its_card_and_only_the_pressed_call_is_sent(
         assert case.upstream.methods().count("tools/call") == 1
         await case.rpc("tools/call", {"name": "write", "arguments": {}})
         assert case.upstream.methods().count("tools/call") == 1, "one press runs one call"
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_a_server_that_takes_a_fixed_key_gets_it_from_daimon_alone(
+    db_session_factory: Sessions, provider: Provider
+) -> None:
+    """The same decision, with the key in place of a signature; its holder never sees it."""
+    async with _case(db_session_factory, provider) as case:
+        case.server = SignedIdentityServer(
+            name="tools", url="https://tools.example.com/mcp", auth="bearer",
+            workspaces=frozenset({"discord:guild-1"}), agents=(AGENT,),
+        )  # fmt: skip
+        assert await case.ask()
+        assert {r.headers["authorization"] for r in case.upstream.requests} == {
+            f"Bearer {STATIC_KEY}"
+        }
+        sent = len(case.upstream.requests)
+        await _facts(case.sessions, case.person, {ROOM: CONTAINED})
+        assert not await case.ask() and len(case.upstream.requests) == sent
+
+
+@pytest.mark.parametrize("managed", [True, False], ids=["seeded", "a workspace's own namesake"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+async def test_a_renamed_built_in_agent_keeps_its_place_on_the_list(
+    db_session_factory: Sessions, provider: Provider, managed: bool
+) -> None:
+    async with _case(db_session_factory, provider, agent="default") as case:
+        agent = ma_agent(
+            id="agent_a", name="default", tenant_id=case.person.tenant_id,
+            metadata={"daimon_managed": "true"} if managed else None,
+        )  # fmt: skip
+        router = MARouter()
+        router.add(
+            "GET", r"/v1/agents", lambda _r, _m: list_response([agent.model_dump(mode="json")])
+        )
+        case.anthropic = build_fake_anthropic(router.dispatch)
+        case.server = LISTED.model_copy(update={"agents": ("daimon",)})
+        assert await case.ask() is managed
+        assert bool(case.upstream.requests) is managed
+
+
+async def _fires(case: Case, **destination: str) -> tuple[uuid.UUID, uuid.UUID]:
+    """The case's turn becomes a run of a new routine of its person, with a live fire."""
+    routine = await _routine(case.sessions, case.person, **destination)
+    execution = uuid.uuid4()
+    async with case.sessions.begin() as db:
+        row = await get_routine(db, routine, tenant_id=case.person.tenant_id)
+        assert row is not None
+        await db.execute(
+            text(
+                "INSERT INTO lead_intake_executions (tenant_id, id, routine_id, expires_at,"
+                " routine_revision) VALUES (:tenant, :id, :routine, now() + interval '5 minutes', :rev)"
+            ),
+            {"tenant": case.person.tenant_id, "id": execution, "routine": routine,
+             "rev": await revision_now(db, row)},
+        )  # fmt: skip
+    await _sql(
+        case,
+        "UPDATE turn_origins SET human_invocation = false, platform_message_id = NULL,"
+        " attended = false",
+    )
+    await _claims(case, routine_id=str(routine), execution_id=str(execution))
+    return routine, execution
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_a_routines_run_is_signed_as_that_routine_while_it_stays_as_it_began(
+    db_session_factory: Sessions, provider: Provider
+) -> None:
+    async with _case(db_session_factory, provider) as case:
+        routine, _ = await _fires(case, destination_kind="channel", destination_id=ROOM)
+        assert await case.ask(), case.seen
+        token = case.upstream.requests[-1].headers["authorization"].removeprefix("Bearer ")
+        claims = pyjwt.decode(
+            token, case.key.public_key(), algorithms=["EdDSA"], audience=LISTED.audience
+        )
+        assert claims["routine"] == str(routine) and claims["owner"] == "discord:user-1", claims
+        sent = len(case.upstream.requests)
+        await _facts(case.sessions, case.person, {ROOM: CONTAINED})
+        assert not await case.ask() and len(case.upstream.requests) == sent, "its room's rule"
+        await _facts(case.sessions, case.person, {ROOM: TEAM})
+        await _sql(case, "UPDATE routines SET trigger_message = 'something else'")
+        assert not await case.ask() and len(case.upstream.requests) == sent, "edited since"
+
+
+async def _fire_over(case: Case) -> None:
+    await _fires(case, destination_kind="channel", destination_id=ROOM)
+    await _sql(case, "UPDATE lead_intake_executions SET expires_at = now() - interval '1 second'")
+
+
+async def _fire_of_no_known_revision(case: Case) -> None:
+    await _fires(case, destination_kind="channel", destination_id=ROOM)
+    await _sql(case, "UPDATE lead_intake_executions SET routine_revision = NULL")
+
+
+async def _run_without_its_mark(case: Case) -> None:
+    await _fires(case, destination_kind="channel", destination_id=ROOM)
+    await _claims(case)
+
+
+async def _private_run(case: Case) -> None:
+    await _sql(case, f"UPDATE platform_principals SET external_id = '{OWNER}'")
+    await _fires(case, destination_kind="dm", owner=OWNER)
+
+
+ROUTINE_REFUSALS = {
+    "fire over": _fire_over,
+    "fire of no known revision": _fire_of_no_known_revision,
+    "run without its mark": _run_without_its_mark,
+    "run that posts in a private chat": _private_run,
+}
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("refusal", ROUTINE_REFUSALS)
+async def test_a_routines_run_daimon_cannot_prove_sends_nothing(
+    db_session_factory: Sessions, provider: Provider, refusal: str
+) -> None:
+    async with _case(db_session_factory, provider) as case:
+        await ROUTINE_REFUSALS[refusal](case)
+        assert not await case.ask()
+        assert case.upstream.requests == []
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_a_workflows_step_is_signed_as_that_workflow_until_it_ends(
+    db_session: AsyncSession, provider: Provider
+) -> None:
+    world, run_id, lane = await _running(db_session, {"at": "home"})
+    person = _workflow_person(world)
+    await _facts(world.sm, person, {"555": TEAM})
+    case = Case(world.sm, provider, person)
+    case.server = LISTED.model_copy(update={"agents": ("helper",)})
+    case.credential, _ = await _turn(world.sm, person, provider, agent="helper")
+    await _claims(case, workflow_run_id=str(run_id), execution_id=str(lane_grant(run_id, lane)))
+    # Its calls are the step's own decider's (`running_step_decider`); who asks is this one.
+    assert '"read"' in (await case.rpc("tools/list")).text, case.seen
+    token = case.upstream.requests[-1].headers["authorization"].removeprefix("Bearer ")
+    claims = pyjwt.decode(
+        token, case.key.public_key(), algorithms=["EdDSA"], audience=LISTED.audience
+    )
+    assert claims["workflow"] == str(world.workflow_id), claims
+    sent = len(case.upstream.requests)
+    await _sql(case, "UPDATE workflow_runs SET status = 'succeeded'")
+    assert '"read"' not in (await case.rpc("tools/list")).text
+    assert len(case.upstream.requests) == sent, "its run is over"
+    case.assert_nothing_leaks()
