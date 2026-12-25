@@ -38,15 +38,6 @@ async def replace_members(
 
     Atomic in the caller's transaction, which also marks the list as loaded in full.
     """
-    removed = (
-        await session.scalars(
-            select(WorkspaceMember.platform_user_id).where(
-                WorkspaceMember.tenant_id == tenant_id,
-                WorkspaceMember.platform_user_id.not_in(members),
-            )
-        )
-    ).all()
-    await revoke_member_turn_tokens(session, tenant_id=tenant_id, user_ids=removed, now=now)
     await session.execute(delete(WorkspaceMember).where(WorkspaceMember.tenant_id == tenant_id))
     rows = [
         {
@@ -126,8 +117,10 @@ async def apply_changes(
 
     A change with no role ids leaves a stored list alone."""
     gone = [user_id for user_id, change in changes.items() if change is None]
-    await revoke_member_turn_tokens(session, tenant_id=tenant_id, user_ids=gone, now=now)
     for start in range(0, len(gone), _BATCH):
+        await revoke_member_turn_tokens(
+            session, tenant_id=tenant_id, user_ids=gone[start : start + _BATCH], now=now
+        )
         await session.execute(
             delete(WorkspaceMember).where(
                 WorkspaceMember.tenant_id == tenant_id,

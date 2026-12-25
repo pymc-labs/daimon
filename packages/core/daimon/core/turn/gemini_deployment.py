@@ -733,6 +733,7 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
         materialize_root=materialize_root if plan.root_materialization else None,
         # Revokes whatever the turn minted; nothing when it ran on the pinned file.
         end_of_turn=template_mcp.finalize if shared is None else None,
+        start_credential_renewal=template_mcp.start_turn if shared is None else None,
         journal=GeminiJournal(
             records,
             request.deps.state_store,

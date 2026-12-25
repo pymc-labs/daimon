@@ -44,6 +44,11 @@ Teams opens no 1:1 chat across organisations: people from another one are
 answered as members in channels and group chats, but a 1:1 chat naming their
 tenant is refused, and a command answered in the 1:1 chat tells them so.
 
+Teams has no persisted team member roster or person-removal sync. Its channel
+conversation update tracks bot presence only. A removed person's provider-turn
+credential therefore has no event revocation; renewal keeps its existing
+unknown-roster rule, while the credential expires with its turn.
+
 No platform parametrization, no database -- this is a scope check.
 """
 
@@ -93,6 +98,9 @@ from fastmcp.exceptions import ToolError
 from microsoft_teams.api import MessageActivity, MessageActivityInput, SentActivity
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+TEAMS_DELIBERATE_GAPS = {
+    "member_removal_revocation": "no persisted team roster or person-removal sync",
+}
 TENANT = "00000000-0000-0000-0000-000000000001"
 CONTENT_URL = "https://example.sharepoint.com/sites/team/Shared%20Documents/q3.xlsx"
 

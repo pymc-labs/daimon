@@ -1,6 +1,6 @@
 """A running provider turn can extend its credential's active window.
 
-downgrade: safe
+downgrade: destructive
 schema: expand
 """
 

@@ -35,7 +35,13 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
-from daimon.core._models import McpToken, PlatformPrincipal, Tenant
+from daimon.core._models import (
+    McpToken,
+    PlatformPrincipal,
+    Tenant,
+    WorkspaceMember,
+    WorkspaceMemberSync,
+)
 from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
 from sqlalchemy import (
@@ -47,6 +53,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    true,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -121,9 +128,52 @@ async def get_mcp_token(
 
 
 async def renew_provider_turn_token(
-    session: AsyncSession, *, jti: uuid.UUID, now: datetime, ttl: timedelta
+    session: AsyncSession,
+    *,
+    jti: uuid.UUID,
+    now: datetime,
+    ttl: timedelta,
+    unattended: bool = False,
 ) -> bool:
-    """Keep a running turn's row live without reviving a revoked or expired token."""
+    """Renew a live turn, if its known chat member remains in the workspace.
+
+    An unloaded roster, a Teams tenant without one, and an account with no
+    principal for this chat platform have no membership fact to disqualify it.
+    Unattended turns act for an owner rather than a listed requester.
+    """
+    loaded = (
+        select(WorkspaceMemberSync.tenant_id)
+        .where(WorkspaceMemberSync.tenant_id == McpToken.tenant_id)
+        .exists()
+    )
+    principal = (
+        select(PlatformPrincipal.id)
+        .join(Tenant, PlatformPrincipal.tenant_id == Tenant.id)
+        .where(
+            PlatformPrincipal.tenant_id == McpToken.tenant_id,
+            PlatformPrincipal.account_id == McpToken.account_id,
+            PlatformPrincipal.platform == Tenant.platform,
+        )
+        .exists()
+    )
+    member = (
+        select(WorkspaceMember.tenant_id)
+        .select_from(PlatformPrincipal)
+        .join(Tenant, PlatformPrincipal.tenant_id == Tenant.id)
+        .join(
+            WorkspaceMember,
+            and_(
+                WorkspaceMember.tenant_id == PlatformPrincipal.tenant_id,
+                WorkspaceMember.platform_user_id == PlatformPrincipal.external_id,
+            ),
+        )
+        .where(
+            PlatformPrincipal.tenant_id == McpToken.tenant_id,
+            PlatformPrincipal.account_id == McpToken.account_id,
+            PlatformPrincipal.platform == Tenant.platform,
+        )
+        .exists()
+    )
     result = await session.execute(
         update(McpToken)
         .where(
@@ -131,6 +181,7 @@ async def renew_provider_turn_token(
             McpToken.surface == "provider_turn",
             McpToken.revoked_at.is_(None),
             McpToken.expires_at > now,
+            or_(~loaded, ~principal, member) if not unattended else true(),
         )
         .values(renewed_until=func.greatest(func.coalesce(McpToken.renewed_until, now), now + ttl))
         .returning(McpToken.jti)

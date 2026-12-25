@@ -19,7 +19,6 @@ the held allowlist), the Slack turn context, and the origin's read-only stamp.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
@@ -134,7 +133,21 @@ class TemplateMCPCredential:
         self.catalogue: frozenset[str] | None = None
         self._minted: tuple[str, UUID] | None = None
         self._renewal: asyncio.Task[None] | None = None
+        self._running = False
+        self._unattended = False
         self._bound = False
+
+    def start_turn(self, unattended: bool) -> None:
+        """Start renewal only inside the runner's finalizer-guarded block."""
+        self._running = True
+        self._unattended = unattended
+        self._start_renewal()
+
+    def _start_renewal(self) -> None:
+        if self._running and self._minted is not None and self._renewal is None:
+            self._renewal = asyncio.create_task(
+                self._renew(), name="provider_turn.credential_renew"
+            )
 
     async def resolve(self, authorized: Scope, reference: str, destination: str) -> str:
         from daimon.core.ma_identity import derive_agent_uuid
@@ -222,7 +235,7 @@ class TemplateMCPCredential:
                 workflow_execution=step,
             )
         self._minted = token, token_jti(token)
-        self._renewal = asyncio.create_task(self._renew(), name="provider_turn.credential_renew")
+        self._start_renewal()
         try:
             await validate_agent_mcp_token(
                 request.deps.sessionmaker,
@@ -261,11 +274,16 @@ class TemplateMCPCredential:
             await asyncio.sleep(RENEW_INTERVAL_S)
             try:
                 async with self._request.deps.sessionmaker.begin() as db:
-                    live = await renew_provider_turn_token(
-                        db, jti=jti, now=self._request.now(), ttl=RENEW_TTL
+                    await renew_provider_turn_token(
+                        db,
+                        jti=jti,
+                        now=self._request.now(),
+                        ttl=RENEW_TTL,
+                        unattended=self._unattended,
                     )
-                if not live:
-                    return
+                # A roster replacement can briefly omit a member whose join
+                # event is still being replayed. Keep trying until finalize;
+                # the conditional UPDATE cannot revive a revoked row.
             except Exception as error:
                 structlog.get_logger(__name__).warning(
                     "template_mcp.renew_failed", error_type=type(error).__name__
@@ -299,10 +317,15 @@ class TemplateMCPCredential:
 
     async def finalize(self) -> None:
         """Revoke this turn's MCP credential and close what the relay opened under it."""
+        self._running = False
         if self._renewal is not None:
             self._renewal.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await self._renewal
+            except asyncio.CancelledError:
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
             self._renewal = None
         if self._minted is None:
             return

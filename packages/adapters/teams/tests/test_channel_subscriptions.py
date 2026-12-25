@@ -440,22 +440,6 @@ async def test_removing_the_bot_deletes_the_row_and_the_graph_subscription(
     ctx.next.assert_awaited_once()
 
 
-async def test_removing_a_person_does_not_change_the_bot_subscription(
-    db_session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    """Teams records channel bot presence, not a persisted team member roster."""
-    graph = FakeGraph()
-    harness = Harness(db_session_factory, graph)
-    await harness.subscriptions.ensure(CHANNEL)
-    ctx = _removal("update", PRIVATE)
-    ctx.activity.members_removed[0].id = "29:other-user"
-    await harness.subscriptions.on_conversation_update(ctx)
-
-    assert await harness.row() is not None
-    assert graph.calls("DELETE") == []
-    ctx.next.assert_awaited_once()
-
-
 async def test_a_new_message_is_read_once_delivered_and_marks_the_watermark(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from daimon.core.mcp_auth import mint_agent_mcp_token, mint_chat_mcp_token, token_jti
 from daimon.core.stores import workspace_members as members_store
-from daimon.core.stores.mcp_tokens import get_mcp_token
+from daimon.core.stores.mcp_tokens import get_mcp_token, renew_provider_turn_token
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _NOW = datetime(2026, 5, 1, tzinfo=UTC)
 
 
-@pytest.mark.parametrize("removal", ["event", "reload", "changes"])
+@pytest.mark.parametrize("removal", ["event", "changes"])
 async def test_member_removal_revokes_only_live_turn_credentials(
     db_session: AsyncSession, removal: str
 ) -> None:
@@ -105,6 +105,152 @@ async def test_member_removal_revokes_only_live_turn_credentials(
     fresh_row = await get_mcp_token(db_session, jti=token_jti(fresh))
     assert fresh_row is not None and fresh_row.revoked_at is None
     assert provider_row.jti != fresh_row.jti
+
+
+async def test_reload_does_not_revoke_a_member_who_joins_after_its_snapshot(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="late-join")
+    account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="joined", tenant=tenant, account=account
+    )
+    await members_store.upsert_member(
+        db_session, tenant_id=tenant.id, platform_user_id="joined", is_admin=False, now=_NOW
+    )
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account.id,
+        tenant_id=tenant.id,
+        agent_id=account.id,
+        label="turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    await members_store.replace_members(
+        db_session, tenant_id=tenant.id, members={}, workspace_name="Guild", now=_NOW
+    )
+    row = await get_mcp_token(db_session, jti=token_jti(token))
+    assert row is not None and row.revoked_at is None
+    await members_store.apply_changes(
+        db_session, tenant_id=tenant.id, changes={"joined": False}, now=_NOW
+    )
+    row = await get_mcp_token(db_session, jti=token_jti(token))
+    assert row is not None and row.revoked_at is None
+
+
+async def test_reload_accepts_more_than_32767_members(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, workspace_id="large-roster")
+    await members_store.replace_members(
+        db_session,
+        tenant_id=tenant.id,
+        members={str(user_id): False for user_id in range(32768)},
+        workspace_name="Guild",
+        now=_NOW,
+    )
+    assert await members_store.list_member_tenant_ids(
+        db_session, platform_user_id="32767", tenant_ids=[tenant.id]
+    ) == {tenant.id}
+    await members_store.apply_changes(
+        db_session,
+        tenant_id=tenant.id,
+        changes={str(user_id): None for user_id in range(32768)},
+        now=_NOW,
+    )
+    assert not await members_store.list_member_tenant_ids(
+        db_session, platform_user_id="32767", tenant_ids=[tenant.id]
+    )
+
+
+async def test_renewal_needs_loaded_member_but_keeps_unknown_and_unattended(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, workspace_id="renewal-standing")
+    account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="person", tenant=tenant, account=account
+    )
+    token = await mint_agent_mcp_token(
+        db_session,
+        account_id=account.id,
+        tenant_id=tenant.id,
+        agent_id=account.id,
+        label="turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    jti = token_jti(token)
+    later = _NOW + timedelta(seconds=30)
+    assert await renew_provider_turn_token(
+        db_session, jti=jti, now=later, ttl=timedelta(seconds=150)
+    )
+    await members_store.replace_members(
+        db_session, tenant_id=tenant.id, members={}, workspace_name="Guild", now=_NOW
+    )
+    assert not await renew_provider_turn_token(
+        db_session, jti=jti, now=later, ttl=timedelta(seconds=150)
+    )
+    await members_store.apply_changes(
+        db_session, tenant_id=tenant.id, changes={"person": False}, now=_NOW
+    )
+    assert await renew_provider_turn_token(
+        db_session, jti=jti, now=later, ttl=timedelta(seconds=150)
+    ), "a join replay after the reload keeps the running turn"
+    await members_store.replace_members(
+        db_session, tenant_id=tenant.id, members={}, workspace_name="Guild", now=_NOW
+    )
+    assert await renew_provider_turn_token(
+        db_session, jti=jti, now=later, ttl=timedelta(seconds=150), unattended=True
+    )
+    web_account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="web", external_id="web-only", tenant=tenant, account=web_account
+    )
+    web_token = await mint_agent_mcp_token(
+        db_session,
+        account_id=web_account.id,
+        tenant_id=tenant.id,
+        agent_id=web_account.id,
+        label="web turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    assert await renew_provider_turn_token(
+        db_session, jti=token_jti(web_token), now=later, ttl=timedelta(seconds=150)
+    )
+    teams = await make_tenant(db_session, platform="teams", workspace_id="teams-unknown")
+    teams_account = await make_account(db_session, tenant=teams)
+    await make_platform_principal(
+        db_session,
+        platform="teams",
+        external_id="teams-person",
+        tenant=teams,
+        account=teams_account,
+    )
+    teams_token = await mint_agent_mcp_token(
+        db_session,
+        account_id=teams_account.id,
+        tenant_id=teams.id,
+        agent_id=teams_account.id,
+        label="teams turn",
+        secret=b"s" * 32,
+        now=_NOW,
+        ttl_days=2460 / 86400,
+        chat_execution=True,
+        surface="provider_turn",
+    )
+    assert await renew_provider_turn_token(
+        db_session, jti=token_jti(teams_token), now=later, ttl=timedelta(seconds=150)
+    )
 
 
 async def test_replace_members_swaps_the_whole_list_and_marks_it_loaded(

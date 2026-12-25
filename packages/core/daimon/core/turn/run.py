@@ -1650,6 +1650,16 @@ async def run_prepared_turn(
     # Only this turn may open its reply; a turn it starts sees none.
     steering_token = steering.current.set(reply)
     try:
+        # A prepared session can outlive a cancelled caller. Renewal belongs to
+        # this guarded run, whose finally owns credential revocation.
+        start_renewal = getattr(prepared, "_start_credential_renewal", None)
+        if start_renewal is not None:
+            start_renewal(
+                origin not in _CHAT_RENDERED_ORIGINS
+                or attended is False
+                or watch_row is not None
+                or job_row is not None
+            )
         # Videos ride as native blocks only where the profile and the admitted model watch
         # them; elsewhere the link already in the message is all the agent gets
         # (`daimon.core.media.video`). Read inside the `try`, so a cancelled or stalled read
