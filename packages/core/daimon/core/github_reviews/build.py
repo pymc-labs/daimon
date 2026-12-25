@@ -10,6 +10,7 @@ from daimon.core.config import Settings
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import DeepSeekWorker, NeonWorker, Worker
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
+from mux.profiles import INLINE_REUSE
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -25,7 +26,7 @@ def build_runner(
     reviewer = DeepSeekWorker(sm, settings, http, environ)
     answerer: Worker = reviewer
     # The key chat turns on Gemini use; the scheduler has no other.
-    if key := environ.get(DEFAULT_KEY_ENV["gemini"], "").strip():
+    if key := environ.get(DEFAULT_KEY_ENV[INLINE_REUSE.provider], "").strip():
         # The provider's SDK is loaded only where it is used.
         from mux.drivers.gemini import configured_transport
 
