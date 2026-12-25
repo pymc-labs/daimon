@@ -481,7 +481,9 @@ async def load_turn_setup(
     """The tenant's setup and the offered `model_id`, or `AdmissionDenied` naming why not."""
     setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
     if setup is None or not harness_on(settings):
-        raise AdmissionDenied(reason="backend_unsupported", cause="provider_not_configured")
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="provider_not_configured", provider=_SELFHOSTED
+        )
     policy = await load_backend_policy(session, tenant_id=tenant_id)
     rows = await selfhosted_catalog.load_models(
         session, tenant_id=tenant_id, environment_id=setup.environment_id

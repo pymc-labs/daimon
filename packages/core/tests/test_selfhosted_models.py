@@ -391,6 +391,7 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
         with pytest.raises(AdmissionDenied) as refused:
             await load_turn_setup(db_session, tenant_id, ASTRA["id"], settings=settings, now=NOW)
         assert refused.value.cause == "provider_not_configured", "no harness, no turn"
+        assert refused.value.provider == "selfhosted", "the refusal says which provider"
 
 
 async def test_a_reader_without_settings_obeys_the_harness_switch(
