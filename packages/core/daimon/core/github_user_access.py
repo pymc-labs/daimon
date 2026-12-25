@@ -197,9 +197,11 @@ def _user_id(reply: Reply) -> int | None:
     return _number(cast(dict[str, object], user).get("id")) if isinstance(user, dict) else None
 
 
-def _level(reply: Reply) -> Level:
-    role = reply.body.get("role_name")
-    permission = reply.body.get("permission")
+def access_level(body: Mapping[str, object]) -> Level:
+    """What GitHub's answer about a collaborator lets them do. A custom role has a name of
+    its own, so its base permission counts."""
+    role = body.get("role_name")
+    permission = body.get("permission")
     for name in (role, permission):
         if isinstance(name, str) and name in LEVELS:
             return LEVELS[name]
@@ -261,7 +263,7 @@ async def _ask(
                 tenant_id=tenant_id,
                 due=due,
                 login=login,
-                level=_level(reply),
+                level=access_level(reply.body),
                 etag=reply.etag,
                 now=now,
                 fresh_until=fresh,

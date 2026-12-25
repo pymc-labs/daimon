@@ -410,6 +410,6 @@ async def test_github_spend_adds_up_by_person(
         CliRunner().invoke, app, ["github", "spend", "--by", "person", "--json"]
     )
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == [{"name": "ana", "asks": 1, "cost_usd": "1.25"}], (
-        "the paying workspace's asks only"
-    )
+    assert json.loads(result.stdout) == [
+        {"name": "ana", "asks": 1, "cost_usd": "1.25", "estimated": False}
+    ], "the paying workspace's asks only"

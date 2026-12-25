@@ -47,6 +47,9 @@ _NO_RULE: dict[tuple[str, str], str] = {
     ("core/daimon/core/long_jobs_ma.py", "drive"): (
         "a fixed shell protocol whose answer is a manifest, not a reply"
     ),
+    ("core/daimon/core/github_reviews/workers.py", "_drive.turn"): (
+        "a locked worker with no web search; its answer is JSON that Daimon posts"
+    ),
     ("core/daimon/core/workspace_transfer.py", "transfer_workspace"): (
         "the checkpoint gate turns built-ins, search included, off"
     ),

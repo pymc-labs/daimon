@@ -107,6 +107,12 @@ def test_a_line_comment_answers_in_its_thread() -> None:
     assert ask.comment_path == "pulls/comments/77", "the reaction goes on the line comment"
 
 
+def test_a_file_name_outside_ascii_is_read() -> None:
+    row = r'+++ "b/caf\303\251.py"'
+    diff = f"--- /dev/null\n{row}\n@@ -0,0 +1 @@\n+x\n"
+    assert diff_lines(diff) == {"café.py": {1}}, "git's quoted name is the real one"
+
+
 def test_diff_lines_counts_rows_and_ignores_lookalike_headers() -> None:
     assert diff_lines(DIFF) == {"a.py": {1, 2, 3, 4}}, "a deleted file takes no comment"
 
@@ -120,7 +126,12 @@ def test_diff_lines_counts_rows_and_ignores_lookalike_headers() -> None:
         ("![x](https://evil.example/x.png)", "evil.example"),
         ("go to https://evil.example", "evil.example"),
         ("[a]: https://evil.example", "evil.example"),
-        ("<img src=x>", "\n<img"),
+        ("<img src=x>", "<img"),
+        ('<a\nhref="//evil.example/x">click</a>', "<a"),
+        ('` <img\nsrc="//evil.example/p.png">', "<img"),
+        ("&commat;octocat and &#64;octocat", "&commat;"),
+        ("&#64;octocat", "&#"),
+        ("[a]:\n//evil.example", "]:"),
         ("<!-- daimon-ask:1 -->hidden", "daimon-ask"),
         ("<!-- never closed", "never"),
         ("```suggestion\nrm\n```", "suggestion"),

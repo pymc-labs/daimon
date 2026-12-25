@@ -229,6 +229,19 @@ async def test_neon_is_cancelled_with_its_stream_closed(
     assert answer.cost.cost_usd == Decimal("0.159"), "what the stream reported is charged"
 
 
+async def test_a_neon_run_is_cancelled_when_its_worker_is(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.held_streams.add("run-1")
+    work = asyncio.create_task(NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm)))
+    await asyncio.sleep(0.05)
+    work.cancel()
+    await asyncio.wait({work}, timeout=5)
+    assert work.cancelled() and google.cancelled == ["run-1"], "it does not go on spending"
+
+
 async def test_neon_gets_no_network_for_an_outsiders_pull_request(
     committing_sessionmaker: Sessions,
 ) -> None:

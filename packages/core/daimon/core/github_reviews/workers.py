@@ -23,6 +23,7 @@ from typing import Any, Final, Literal, Protocol, cast
 
 import anthropic
 import structlog
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
@@ -263,7 +264,10 @@ class ClaudeWorker:
                 },
                 budget={
                     "type": "limit",
-                    "max_list_cost": {"amount": str(int(order.max_usd * 100)), "currency": "USD"},
+                    "max_list_cost": {
+                        "amount": str(max(int(order.max_usd * 100), 1)),
+                        "currency": "USD",
+                    },
                 },
             )
             session_id = session.id
@@ -306,9 +310,10 @@ class ClaudeWorker:
         await settle_session(
             self.client, self.sm, session_id, record=record, scope=scope, streamed=True
         )
+        guessed: set[str | None] = set()
         async with self.sm() as db:
             spent = await usage_events.cost_for_session(
-                db, tenant_id=order.tenant_id, session_id=session_id
+                db, tenant_id=order.tenant_id, session_id=session_id, estimated=guessed
             )
         totals = [state.usage_totals for state in states]
         cost = RunCost(
@@ -322,6 +327,7 @@ class ClaudeWorker:
             cache_write_tokens=sum(t.cache_creation_input_tokens for t in totals),
             output_tokens=sum(t.output_tokens for t in totals),
             cost_usd=Decimal(str(round(spent, 6))),
+            cost_estimated=bool(guessed),
             seconds=round(time.monotonic() - started, 1),
         )
         return Answer(outcome, text, cost)
@@ -412,9 +418,11 @@ class NeonWorker:
                             live.update(usage)
                         if isinstance(event.get("event_id"), str):
                             after = cast(str, event["event_id"])
-                    return
-                except ProviderError:
-                    await asyncio.sleep(self.poll_s)
+                except Exception as error:  # without it the money stop sees nothing
+                    log.warning(
+                        "github_reviews.stream_lost", run_id=run_id, error=type(error).__name__
+                    )
+                await asyncio.sleep(self.poll_s)
 
         watcher = asyncio.create_task(watch())
         why: Outcome | None = None
@@ -445,6 +453,13 @@ class NeonWorker:
                     await asyncio.gather(watcher, return_exceptions=True)
                     run = await self._cancel(run_id)
                     break
+        except BaseException:
+            # Nobody will read this run, so it must not go on spending.
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+            with suppress(ProviderError):
+                await self._cancel(run_id)
+            raise
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
@@ -488,6 +503,7 @@ class NeonWorker:
             output_tokens=output,
             # With nothing reported the cost is unknown, so it counts as the most it can be.
             cost_usd=_spent(usage) or order.max_usd,
+            cost_estimated=not _spent(usage),
             seconds=round(time.monotonic() - started, 1),
         )
         return Answer(outcome, _last_text(run), cost)
@@ -499,7 +515,11 @@ class NeonWorker:
                 await self.transport.cancel(run_id)
                 break
             except ProviderError as error:
-                log.warning("github_reviews.cancel_refused", run_id=run_id, code=error.native_code)
+                log.warning(
+                    "github_reviews.cancel_refused",
+                    run_id=run_id,
+                    causes=backend_refusal_causes(error),
+                )
                 await asyncio.sleep(min(wait_s, self.poll_s))
         else:
             await self.transport.cancel(run_id)

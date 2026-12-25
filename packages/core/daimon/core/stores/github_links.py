@@ -15,6 +15,7 @@ from daimon.core._models import (
     GitHubUserLink,
     PlatformPrincipal,
 )
+from daimon.core.stores import github_asks
 from daimon.core.stores.external_ids import GITHUB, remove_github_ties
 from daimon.core.stores.external_ids import unlink as unlink_tie
 from pydantic import BaseModel, ConfigDict
@@ -371,7 +372,8 @@ async def lock_departing_github_links(
 
 
 async def delete_unlinked_user(session: AsyncSession, *, github_user_id: int) -> int:
-    """Delete a user's encrypted tokens only after their last account link is gone."""
+    """Delete a user's encrypted tokens, and their name on GitHub asks, only after their last
+    account link is gone."""
     linked = (
         select(AccountGitHubLink.github_user_id)
         .where(AccountGitHubLink.github_user_id == github_user_id)
@@ -383,4 +385,6 @@ async def delete_unlinked_user(session: AsyncSession, *, github_user_id: int) ->
             ~linked,
         )
     )
-    return cast(CursorResult[Any], result).rowcount
+    if removed := cast(CursorResult[Any], result).rowcount:
+        await github_asks.forget_person(session, github_user_id=github_user_id)
+    return removed

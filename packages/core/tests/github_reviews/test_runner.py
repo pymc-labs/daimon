@@ -57,6 +57,10 @@ class GitHub:
     head: str = SHA
     refuse_lines: bool = False
     down: bool = False
+    fail_posts: int = 0
+    """How many review posts GitHub answers with 502 although it saved them."""
+    head_owner: int | None = None
+    """Whose fork holds the commits; None for a branch of the repository."""
     comments: dict[int, str] = field(default_factory=dict[int, str])
     reviews: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     replies: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
@@ -91,8 +95,17 @@ class GitHub:
                 json={
                     "title": "T",
                     "body": None,
-                    "head": {"sha": self.head},
-                    "base": {"ref": "main", "repo": {"default_branch": "main"}},
+                    "head": {
+                        "sha": self.head,
+                        "repo": {
+                            "id": 3 if self.head_owner is None else 4,
+                            "owner": {"id": self.head_owner or 1},
+                        },
+                    },
+                    "base": {
+                        "ref": "main",
+                        "repo": {"id": 3, "owner": {"id": 1}, "default_branch": "main"},
+                    },
                     "user": {"id": ids[self.author], "login": self.author},
                 },
             )
@@ -111,6 +124,9 @@ class GitHub:
             self.reviews.append(
                 body | {"user": {"id": 1, "login": "pymc-daimon[bot]"}, "html_url": "https://r/1"}
             )
+            if self.fail_posts:
+                self.fail_posts -= 1
+                return httpx.Response(502)
             return httpx.Response(200, json=self.reviews[-1])
         if found := re.fullmatch(r"pulls/12/comments/(\d+)/replies", path):
             self.replies.append((found[1], body["body"]))
@@ -139,6 +155,7 @@ class Model:
     cost: Decimal = Decimal("1.20")
     wait_for_stop: bool = False
     error: Exception | None = None
+    hangs: bool = False
     setup: str = "SETUP"
     orders: list[Order] = field(default_factory=list[Order])
 
@@ -147,6 +164,8 @@ class Model:
         if self.error is not None:
             raise self.error
         outcome = self.outcome
+        if self.hangs:
+            await asyncio.Event().wait()
         if self.wait_for_stop:
             await asyncio.wait_for(order.stop.wait(), 5)
             outcome = "stopped"
@@ -157,7 +176,7 @@ class Model:
                 step=order.step,
                 provider="p",
                 model="m",
-                native_id="n",
+                native_id=uuid.uuid4().hex,
                 outcome=outcome,
                 input_tokens=10,
                 cost_usd=self.cost,
@@ -227,7 +246,15 @@ class World:
             answerer or reviewer,
             clock=lambda: self.now,
             heartbeat_s=0.02,
+            grace_s=0.5,
+            waits_s=(0, 0),
         )
+
+    async def started(self, runner: ReviewRunner, model: Model) -> None:
+        """Sweep, and return once the model works."""
+        await runner.sweep()
+        while not model.orders:
+            await asyncio.sleep(0.01)
 
     async def drain(self, runner: ReviewRunner) -> None:
         await runner.sweep()
@@ -319,6 +346,14 @@ async def test_an_outsiders_code_never_reaches_a_sandbox(world: World) -> None:
     assert "without running its code" in world.github.reviews[0]["body"], "and so does the review"
 
 
+@pytest.mark.parametrize(("owner", "ran"), [(6, True), (8, False)])
+async def test_code_from_someone_elses_fork_is_not_run(world: World, owner: int, ran: bool) -> None:
+    world.github.head_owner = owner  # bo, who can push, opened the pull request
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([review_text()])))
+    assert (await world.row(ask_id)).ran_code is ran, "who wrote the commits counts"
+
+
 @pytest.mark.parametrize(
     "asker", [{"asker_id": 8, "asker_login": "eve"}, {"asker_id": 99, "asker_login": "ana"}]
 )
@@ -362,6 +397,86 @@ async def test_stop_ends_the_running_review(world: World) -> None:
     assert "Stopped" in world.github.comments[100], "the status says it stopped"
 
 
+async def test_a_stop_reaches_an_ask_that_still_waits(world: World) -> None:
+    waiting = await world.ask()
+    async with world.sm.begin() as db:
+        await store.request_stop(db, repo_id=3, pr_number=12)
+    model = Model([])
+    await world.drain(world.runner(model))
+    assert (await world.row(waiting)).state == "stopped" and not model.orders, "it never starts"
+
+
+async def test_a_restart_ends_the_run_and_the_next_process_starts_it_again(world: World) -> None:
+    ask_id = await world.ask()
+    first = Model([], wait_for_stop=True, cost=Decimal("0.30"))
+    runner = world.runner(first)
+    await world.started(runner, first)
+    await runner.close()
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", Decimal("0.30"), 0), (
+        "it waits again and is charged only what it spent"
+    )
+    second = Model([review_text()])
+    await world.drain(world.runner(second))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("done", Decimal("1.50")), "both runs are on its bill"
+    assert second.orders[0].max_usd == Decimal("4.70") * Decimal("0.75"), (
+        "the second run gets what is left of the limit"
+    )
+    assert len(world.github.comments) == 1, "the person sees one status comment"
+
+
+async def test_a_run_that_does_not_end_in_time_is_charged_in_full(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([], hangs=True)
+    runner = world.runner(model)
+    runner.grace_s = 0.05
+    await world.started(runner, model)
+    await runner.close()
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("failed", 5), "what it spent is unknown"
+    assert "failed on our side" in world.github.comments[100], "the person is told"
+
+
+async def test_a_post_github_fumbles_is_neither_lost_nor_doubled(world: World) -> None:
+    ask_id = await world.ask()
+    world.github.fail_posts = 1
+    await world.drain(world.runner(Model([review_text()])))
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("done", Decimal("1.20")), "the paid review arrives"
+    assert len(world.github.reviews) == 1, "once"
+
+
+async def test_github_failing_before_the_model_starts_costs_nothing(world: World) -> None:
+    ask_id = await world.ask()
+    runner = world.runner(Model([review_text()]))
+    real = world.github.__class__.__call__
+
+    def no_archive(request: httpx.Request) -> httpx.Response:
+        if "/tarball/" in request.url.path:
+            return httpx.Response(502)
+        return real(world.github, request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(no_archive)) as http:
+        runner.http = http
+        await world.drain(runner)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("queued", 0), "it tries again and nothing is charged"
+
+
+async def test_an_ask_taken_for_lost_posts_nothing_more(world: World) -> None:
+    ask_id = await world.ask()
+    model = Model([], hangs=True)
+    runner = world.runner(model)
+    await world.started(runner, model)
+    async with world.sm.begin() as db:
+        lost = await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    assert [ask.id for ask in lost] == [ask_id], "another process ended it"
+    await asyncio.wait_for(asyncio.gather(*runner.tasks.values()), 5)
+    assert (await world.row(ask_id)).cost_usd == 5, "it is charged once"
+    assert not world.github.reviews, "the first process stops working on it"
+
+
 async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -> None:
     first = await world.ask()
     runner = world.runner(
@@ -377,6 +492,18 @@ async def test_a_review_that_could_pass_the_month_does_not_start(world: World) -
     later = await world.ask()
     await world.drain(runner)
     assert (await world.row(later)).state == "done", "a new month starts at zero"
+
+
+async def test_money_a_running_ask_may_not_need_only_delays_the_next(world: World) -> None:
+    await world.ask()
+    model = Model([], wait_for_stop=True, cost=Decimal("0.10"))
+    runner = world.runner(model, monthly_usd=Decimal(9))
+    await world.started(runner, model)
+    second = await world.ask(pr_number=13)
+    await runner.sweep()
+    await runner.tasks[second]
+    assert (await world.row(second)).state == "queued", "5 are held and 5 more could pass 9"
+    await runner.close()
 
 
 async def test_asks_at_once_cannot_reserve_the_same_money(world: World) -> None:
@@ -434,6 +561,7 @@ async def test_a_lost_ask_is_charged_in_full_and_said(world: World) -> None:
     await world.drain(runner)
     row = await world.row(ask_id)
     assert (row.state, row.cost_usd) == ("failed", 5), "what it spent is unknown, so all counts"
+    assert row.cost_estimated, "and is marked as a guess"
     assert "failed on our side" in world.github.comments[100], "the person is told"
 
 
@@ -447,7 +575,7 @@ async def test_a_crash_in_the_worker_is_charged_and_said(world: World) -> None:
 
 @pytest.mark.parametrize(
     ("outcome", "words"),
-    [("over_budget", "$5 limit"), ("timed_out", "45 minutes"), ("failed", "model run failed")],
+    [("over_budget", "limit of $5"), ("timed_out", "45 minutes"), ("failed", "model run failed")],
 )
 async def test_a_run_without_a_result_says_why(world: World, outcome: Outcome, words: str) -> None:
     ask_id = await world.ask()
@@ -513,10 +641,20 @@ async def test_spend_by_model_names_what_a_lost_run_cost(world: World) -> None:
         rows = await store.spend(
             db, tenant_id=world.tenant_id, by="model", since=world.now - timedelta(days=1)
         )
-    assert [(r.name, r.cost_usd) for r in rows] == [
-        ("unknown (the run was lost)", Decimal("3.80")),
-        ("m", Decimal("1.20")),
+    assert [(r.name, r.cost_usd, r.estimated) for r in rows] == [
+        ("unknown (the run was lost)", Decimal("3.80"), True),
+        ("m", Decimal("1.20"), False),
     ], "the two add up to the 5 dollars the month was charged"
+
+
+async def test_a_deleted_person_leaves_only_the_costs(world: World) -> None:
+    ask_id = await world.ask()
+    await world.drain(world.runner(Model([review_text()])))
+    async with world.sm.begin() as db:
+        await store.forget_person(db, github_user_id=5)
+    row = await world.row(ask_id)
+    assert (row.asker_id, row.asker_login) == (0, "(deleted person)"), "the name is gone"
+    assert (row.question, row.cost_usd) == ("", Decimal("1.20")), "the cost stays"
 
 
 async def test_a_comment_delivered_twice_is_one_ask(world: World) -> None:

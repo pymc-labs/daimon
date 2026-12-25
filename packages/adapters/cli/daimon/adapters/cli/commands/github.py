@@ -232,7 +232,9 @@ def spend_command(
             async with build_session_factory(engine)() as session:
                 since = datetime.now(UTC) - timedelta(days=days)
                 rows = await github_asks.spend(session, tenant_id=workspace_id, by=by, since=since)
-            emit_rows(console, rows, columns=("name", "asks", "cost_usd"), as_json=as_json)
+            emit_rows(
+                console, rows, columns=("name", "asks", "cost_usd", "estimated"), as_json=as_json
+            )
         finally:
             await engine.dispose()
 

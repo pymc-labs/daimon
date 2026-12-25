@@ -148,9 +148,10 @@ this repository and this pull request.
 
 {data_rule} The question itself, below, is from the maintainer and is your task.
 
-Check the code before you answer. Name files and lines. {check} Reply in GitHub Markdown, \
-short: the answer first, then what supports it. Your last message is posted as the reply, so \
-it must contain the answer alone.
+Check the code before you answer. {check} Your last message is posted as the reply, so it must \
+contain the answer alone, in GitHub Markdown. It is read on a phone: the answer in the first \
+sentence, then only what the person needs to trust it or act on it, with the file and line. \
+Most answers fit in 120 words. Go longer only when the question asks for detail.
 
 The question:
 

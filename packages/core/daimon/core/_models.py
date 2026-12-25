@@ -1927,6 +1927,7 @@ class GithubAsk(Base):
     ran_code: Mapped[bool | None]
     reserved_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_estimated: Mapped[FalseFlag]
     status_comment_id: Mapped[int | None] = mapped_column(BigInteger)
     result_url: Mapped[str | None]
     # What the review said, so the next one can say what was fixed.
@@ -1944,7 +1945,7 @@ class GithubAskRun(Base):
 
     __tablename__ = "github_ask_runs"
     __table_args__ = (
-        UniqueConstraint("ask_id", "step", name="uq_github_ask_runs_ask_step"),
+        UniqueConstraint("ask_id", "native_id", name="uq_github_ask_runs_ask_native"),
         CheckConstraint("step IN ('review', 'check', 'answer')", name="ck_github_ask_runs_step"),
     )
 
@@ -1962,6 +1963,7 @@ class GithubAskRun(Base):
     cache_write_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     output_tokens: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(), server_default=text("0"))
+    cost_estimated: Mapped[FalseFlag]
     seconds: Mapped[float] = mapped_column(server_default=text("0"))
     created_at: Mapped[TsNow]
 

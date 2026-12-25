@@ -59,6 +59,7 @@ def upgrade() -> None:
         sa.Column("ran_code", sa.Boolean(), nullable=True),
         _zero("reserved_usd", sa.Numeric()),
         _zero("cost_usd", sa.Numeric()),
+        sa.Column("cost_estimated", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         sa.Column("status_comment_id", sa.BigInteger(), nullable=True),
         sa.Column("result_url", sa.Text(), nullable=True),
         sa.Column("findings", JSONB(), nullable=True),
@@ -96,12 +97,13 @@ def upgrade() -> None:
         _zero("cache_write_tokens", sa.BigInteger()),
         _zero("output_tokens", sa.BigInteger()),
         _zero("cost_usd", sa.Numeric()),
+        sa.Column("cost_estimated", sa.Boolean(), server_default=sa.text("false"), nullable=False),
         _zero("seconds", sa.Float()),
         _created(),
         sa.PrimaryKeyConstraint("id"),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["ask_id"], ["github_asks.id"], ondelete="CASCADE"),
-        sa.UniqueConstraint("ask_id", "step", name="uq_github_ask_runs_ask_step"),
+        sa.UniqueConstraint("ask_id", "native_id", name="uq_github_ask_runs_ask_native"),
         sa.CheckConstraint("step IN ('review', 'check', 'answer')", name="ck_github_ask_runs_step"),
     )
 

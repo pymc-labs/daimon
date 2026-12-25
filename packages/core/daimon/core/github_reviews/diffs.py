@@ -7,6 +7,14 @@ import re
 _HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+def _unquoted(name: str) -> str:
+    """Git quotes a name with bytes outside ASCII, each as three octal digits."""
+    if not (name.startswith('"') and name.endswith('"')):
+        return name
+    raw = name[1:-1].encode("latin-1", "replace").decode("unicode_escape")
+    return raw.encode("latin-1", "replace").decode(errors="replace")
+
+
 def diff_lines(diff: str) -> dict[str, set[int]]:
     """The new-side lines GitHub accepts a comment on, by file.
 
@@ -18,7 +26,8 @@ def diff_lines(diff: str) -> dict[str, set[int]]:
     for row in diff.split("\n"):
         if left <= 0 and right <= 0:
             if row.startswith("+++ "):
-                path = row[6:].rstrip("\t\r") if row.startswith("+++ b/") else None
+                name = _unquoted(row[4:].rstrip("\t\r"))
+                path = name[2:] if name.startswith("b/") else None
             elif hunk := _HUNK.match(row):
                 left, new, right = int(hunk[1] or 1), int(hunk[2]), int(hunk[3] or 1)
             continue

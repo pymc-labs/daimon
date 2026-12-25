@@ -9,14 +9,15 @@ import io
 import re
 import tarfile
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import quote
 
 import httpx
 from daimon.core.github_app_auth import build_app_jwt, mint_installation_token
-from daimon.core.github_user_access import LEVELS
+from daimon.core.github_rate_limit import GitHubRateLimitError
+from daimon.core.github_user_access import access_level
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
@@ -35,6 +36,13 @@ MAX_ARCHIVE_BYTES: Final = 60_000_000
 _API: Final = "https://api.github.com"
 _TOKEN_FOR_S: Final = 3000
 _PAGES: Final = 10
+
+
+def passing(error: BaseException) -> bool:
+    """Whether GitHub may well answer the same call later."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code >= 500 or error.response.status_code == 429
+    return isinstance(error, httpx.TransportError | GitHubRateLimitError)
 
 
 class RepoTooLarge(Exception):
@@ -77,6 +85,8 @@ class PullRequest:
     author_id: int
     author_login: str
     default_branch: str
+    authors_own_code: bool
+    """The commits are on a branch here or in the author's own fork, not in someone else's."""
 
 
 class RepoClient:
@@ -89,7 +99,9 @@ class RepoClient:
         *,
         installation_id: int,
         repo_full_name: str,
+        waits_s: Sequence[float] = (1, 4, 15, 40),
     ) -> None:
+        self._waits = waits_s
         self._http, self._app, self._installation = http, app, installation_id
         self.repo = repo_full_name
         self._token, self._until = "", 0.0
@@ -129,17 +141,34 @@ class RepoClient:
         params: Mapping[str, str | int] | None = None,
         accept: str = "application/vnd.github+json",
     ) -> httpx.Response:
-        response = await self._http.request(
-            method,
-            f"{_API}/repos/{self.repo}/{path}",
-            headers=await self._headers(accept),
-            json=json,
-            params=params,
-            follow_redirects=method == "GET",
-            timeout=60,
-        )
-        response.raise_for_status()
-        return response
+        async def once() -> httpx.Response:
+            response = await self._http.request(
+                method,
+                f"{_API}/repos/{self.repo}/{path}",
+                headers=await self._headers(accept),
+                json=json,
+                params=params,
+                follow_redirects=method == "GET",
+                timeout=60,
+            )
+            if response.status_code == 401:
+                self._until = 0.0  # the token was taken back early
+            response.raise_for_status()
+            return response
+
+        # A repeated POST could post twice; `_post_once` repeats those.
+        return await (self._again(once) if method in ("GET", "PATCH") else once())
+
+    async def _again[T](self, call: Callable[[], Awaitable[T]]) -> T:
+        """Repeat a call that is safe to repeat while GitHub is briefly away."""
+        for wait_s in self._waits:
+            try:
+                return await call()
+            except httpx.HTTPError as error:
+                if not passing(error):
+                    raise
+                await asyncio.sleep(wait_s)
+        return await call()
 
     async def _pages(self, path: str) -> list[dict[str, Any]]:
         found: list[dict[str, Any]] = []
@@ -160,11 +189,12 @@ class RepoClient:
                 return False
             raise
         body = cast(dict[str, Any], response.json())
-        return _author(body).id == user_id and LEVELS.get(str(body.get("permission"))) == "write"
+        return _author(body).id == user_id and access_level(body) == "write"
 
     async def pull_request(self, number: int) -> PullRequest:
         pr = (await self._call("GET", f"pulls/{number}")).json()
         author = _author(pr)
+        head_repo, base_repo = pr["head"].get("repo"), pr["base"]["repo"]
         return PullRequest(
             number=number,
             title=pr["title"] or "",
@@ -173,7 +203,9 @@ class RepoClient:
             base_branch=pr["base"]["ref"],
             author_id=author.id,
             author_login=author.login,
-            default_branch=pr["base"]["repo"]["default_branch"],
+            default_branch=base_repo["default_branch"],
+            authors_own_code=head_repo is not None  # None: the fork was deleted
+            and (head_repo["id"] == base_repo["id"] or head_repo["owner"]["id"] == author.id != 0),
         )
 
     async def diff(self, number: int) -> str:
@@ -249,30 +281,36 @@ class RepoClient:
                 return str(item["html_url"])
         return None
 
+    async def _post_once(
+        self, listed: str, path: str, body: Mapping[str, object], mark: str
+    ) -> str:
+        """Post, unless a post with this mark is already there: an answer may have been lost."""
+
+        async def once() -> str:
+            if url := await self._ours(listed, mark):
+                return url
+            return str((await self._call("POST", path, json=body)).json()["html_url"])
+
+        return await self._again(once)
+
     async def post_review(self, number: int, payload: Mapping[str, object], *, mark: str) -> str:
-        """Post a review once: one already there with this mark is returned instead."""
+        """Post a review once."""
         path = f"pulls/{number}/reviews"
-        if url := await self._ours(path, mark):
-            return url
         try:
-            made = await self._call("POST", path, json=payload)
+            return await self._post_once(path, path, payload, mark)
         except httpx.HTTPStatusError as error:
             if error.response.status_code == 422 and payload.get("comments"):
                 raise LineRefused from error
             raise
-        except httpx.TransportError:
-            if url := await self._ours(path, mark):
-                return url
-            raise
-        return str(made.json()["html_url"])
+
+    async def answer(self, number: int, body: str, *, mark: str) -> str:
+        path = f"issues/{number}/comments"
+        return await self._post_once(path, path, {"body": body}, mark)
 
     async def reply(self, number: int, comment_id: int, body: str, *, mark: str) -> str:
         """Answer in a line thread, once."""
         path = f"pulls/{number}/comments"
-        if url := await self._ours(path, mark):
-            return url
-        made = await self._call("POST", f"{path}/{comment_id}/replies", json={"body": body})
-        return str(made.json()["html_url"])
+        return await self._post_once(path, f"{path}/{comment_id}/replies", {"body": body}, mark)
 
 
 def unpack(archive: bytes) -> list[RepoFile]:

@@ -788,6 +788,9 @@ _UNCHECKED: dict[str, str] = {
     "daimon.core.agent_convert.convert_agent_to_daimon": _SAME_NAME,
     "daimon.core.agent_convert.convert_agent_to_anthropic": _SAME_NAME,
     "daimon.core.skill_sync.selfhosted.SelfHostedSkillSync.pin": _SAME_NAME,
+    "daimon.core.github_reviews.workers.ClaudeWorker._resources": (
+        "It makes the GitHub reviewer, under its fixed name."
+    ),
     "daimon.core.agent_fork._copy_managed_agent": "`copy_agent`, its one caller, checks first.",
     "daimon.core.agent_rename._move_back": "An undo gives the agent back its old name.",
     "daimon.core.defaults._reconcile._reconcile_core": _DEFAULTS,

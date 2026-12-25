@@ -703,10 +703,13 @@ async def _send_held_owner_notices(
 
 
 @scheduler_step
-async def _sweep_github_reviews(github_reviews: ReviewRunner | None) -> None:
-    """Start the reviews and questions asked on GitHub; each runs in its own task."""
+async def _sweep_github_reviews(github_reviews: ReviewRunner | None, *, wait: bool = False) -> None:
+    """Start the reviews and questions asked on GitHub; each runs in its own task. With
+    `wait` (`--once`), until they end."""
     if github_reviews is not None:
         await github_reviews.sweep()
+        if wait:
+            await github_reviews.wait()
 
 
 @scheduler_step
@@ -2267,7 +2270,7 @@ async def run(
                         notify_owner=notify_owner,
                     )
                     await _send_held_owner_notices(sm, held_dm)
-                    await _sweep_github_reviews(github_reviews)
+                    await _sweep_github_reviews(github_reviews, wait=True)
                     await _sweep_long_jobs(long_jobs)
                     await _sweep_compute(compute)
                     await _poll_compute_tasks(compute)

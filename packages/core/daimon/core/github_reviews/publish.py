@@ -49,10 +49,13 @@ def clean(text: str, limit: int = 6000) -> str:
     text = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
     # Broken, not cut out: `handlers[name](x)` in code reads as a link too.
     text = text.replace("](", "]" + _BREAK + "(")
-    text = re.sub(r"^\s*\[[^\]]+\]:\s*\S+.*$", "", text, flags=re.M)
-    text = re.sub(r"\b[a-z][a-z0-9+.-]*://\S+", "[link removed]", text, flags=re.I)
-    text = re.sub(r"\bwww\.\S+", "[link removed]", text, flags=re.I)
-    text = re.sub(r"</?[a-zA-Z][^>\n]*>", lambda m: "`" + m[0].replace("`", "") + "`", text)
+    text = text.replace("]:", "]" + _BREAK + ":")
+    # Up to a backtick, so the code span around an address stays closed.
+    text = re.sub(r"\b[a-z][a-z0-9+.-]*://[^\s`]+", "[link removed]", text, flags=re.I)
+    text = re.sub(r"\bwww\.[^\s`]+", "[link removed]", text, flags=re.I)
+    # A tag or an entity ends at the break. Escaping would show as text inside code.
+    text = re.sub(r"<(?=[a-zA-Z/!?])", "<" + _BREAK, text)
+    text = re.sub(r"&(?=[a-zA-Z#])", "&" + _BREAK, text)
     text = re.sub(r"(```+|~~~+)\s*suggestion", r"\1text", text, flags=re.I)
     text = re.sub(r"@(?=\w)", "@" + _BREAK, text)
     text = re.sub(r"#(?=\d)", "#" + _BREAK, text)
