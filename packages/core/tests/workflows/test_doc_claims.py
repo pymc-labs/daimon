@@ -688,9 +688,20 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         "packages/adapters/mcp/tests/test_capability_gate.py::"
         "test_an_action_steps_own_call_runs_only_its_running_steps_listed_tool",
     ),
-    "It returns every message in up to 20 `channels`": (
+    "It returns permitted messages in up to 20 `channels`": (
         _WINDOW + "test_the_window_holds_since_and_leaves_out_until",
         _WINDOW + "test_every_archived_thread_page_is_read_back_to_since",
+        _WINDOW + "test_a_mixed_window_withholds_only_sealed_thread_notices",
+        _WINDOW + "test_a_thread_is_read_only_as_the_read_policy_allows",
+    ),
+    "Private threads, sealed thread notices and forwarded text are left out": (
+        _WINDOW + "test_a_private_thread_is_never_read",
+        _WINDOW + "test_a_mixed_window_withholds_only_sealed_thread_notices",
+        _WINDOW + "test_a_forwarded_message_has_no_snapshot_text",
+    ),
+    "An unreadable channel or public thread fails the window": (
+        _WINDOW + "test_an_empty_unreadable_room_fails_but_an_empty_readable_room_succeeds",
+        _WINDOW + "test_an_empty_unreadable_public_thread_fails_the_window",
     ),
     "Over 5,000 messages or 4 MiB": (
         _WINDOW + "test_a_window_over_the_cap_returns_nothing",
@@ -708,10 +719,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_runs.py::test_a_result_past_the_runs_output_cap_fails_its_step",
     "No chat agent sees this tool": "packages/adapters/mcp/tests/test_own_tool_set.py::"
     "test_only_an_action_steps_credential_sees_or_calls_read_window",
-    "Private threads are never read": (
-        _WINDOW + "test_a_private_thread_is_never_read",
-        _WINDOW + "test_a_thread_is_read_only_as_the_read_policy_allows",
-    ),
     "`exclude` leaves out threads, or channels with their threads": (
         _WINDOW + "test_an_excluded_thread_is_left_out",
         _WINDOW + "test_an_excluded_channel_takes_its_threads_with_it",

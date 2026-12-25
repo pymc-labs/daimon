@@ -14,6 +14,7 @@ import jwt
 import pytest
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from daimon.adapters.mcp.hub import app as hub_app
+from daimon.adapters.mcp.hub.storage import asyncpg_dsn, build_hub_kv_base, hub_kv_for
 from daimon.adapters.mcp.tools import hub as hub_tools
 from daimon.core.config import DatabaseSettings, HubSettings
 from daimon.testing.crypto import make_fernet
@@ -21,11 +22,16 @@ from daimon.testing.factories import make_tenant
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
 from starlette.applications import Starlette
+from starlette.routing import Mount
 
 from .test_app import _runtime, _settings
+from .test_sign_in_addresses import ACCEPTED
 
 ROOT = "https://login.example.test/base"
 REDIRECT = "http://localhost:8123/callback"
+OUTSIDE_REDIRECT = "https://outside.example.test/callback"
+SIGNING = base64.urlsafe_b64encode(b"0" * 32)
+FERNET = make_fernet()
 PROOF = "client-proof-" * 5
 CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(PROOF.encode()).digest()).decode().rstrip("=")
 
@@ -90,7 +96,7 @@ async def hub(committing_sessionmaker, db_engine, db_session, db_schema, monkeyp
             slack_client_id="application-1",
             slack_client_secret=SecretStr("application-secret"),
             public_url=HttpUrl(ROOT),
-            jwt_signing_key=SecretStr(base64.urlsafe_b64encode(b"0" * 32).decode()),
+            jwt_signing_key=SecretStr(SIGNING.decode()),
         )
     ).model_copy(
         update={
@@ -110,7 +116,7 @@ async def hub(committing_sessionmaker, db_engine, db_session, db_schema, monkeyp
             runtime=_runtime(committing_sessionmaker, settings),
             sessionmaker=committing_sessionmaker,
             billing_config=None,
-            fernet=make_fernet(),
+            fernet=FERNET,
         )
         assert mounted == ["slack", "discord"]
         async with (
@@ -129,27 +135,80 @@ async def hub(committing_sessionmaker, db_engine, db_session, db_schema, monkeyp
         yield serve, upstream
 
 
-async def authorization_code(client, platform, *, resource=None):
-    registered = await client.post(
+@pytest.fixture
+def register_earlier(hub, committing_sessionmaker, db_engine, db_schema):
+    """Store a client that registered while the list still held its address."""
+
+    async def stored(platform, redirect):
+        dsn = asyncpg_dsn(db_engine.url.render_as_string(hide_password=False))
+        store, base = build_hub_kv_base(
+            database_url=f"{dsn}?options=-csearch_path%3D{db_schema}", fernet=FERNET
+        )
+        settings = _settings(
+            HubSettings(
+                discord_client_id="application-1",
+                discord_client_secret=SecretStr("application-secret"),
+                slack_client_id="application-1",
+                slack_client_secret=SecretStr("application-secret"),
+                public_url=HttpUrl(ROOT),
+                jwt_signing_key=SecretStr(SIGNING.decode()),
+                allowed_client_redirect_uris=[redirect],
+            )
+        )
+        async with store:
+            provider = hub_app._platform_provider(
+                settings=settings,
+                sessionmaker=committing_sessionmaker,
+                storage=hub_kv_for(base, platform=platform),
+                signing_key=SIGNING,
+                app_root_url=ROOT,
+                platform=platform,
+            )
+            earlier = Starlette(
+                routes=[Mount(f"/{platform}", routes=provider.get_routes(mcp_path="/mcp"))]
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=earlier, root_path="/base"),
+                base_url="https://login.example.test",
+            ) as client:
+                registered = await register(client, platform, [redirect])
+                assert registered.status_code == 201, registered.text
+                return registered.json()["client_id"]
+
+    return stored
+
+
+async def register(client, platform, redirects):
+    return await client.post(
         f"/base/{platform}/register",
         json={
-            "redirect_uris": [REDIRECT],
+            "redirect_uris": redirects,
             "token_endpoint_auth_method": "none",
             "grant_types": ["authorization_code", "refresh_token"],
         },
     )
+
+
+async def authorize(client, platform, client_id, redirect, *, resource=None):
+    form = {
+        "client_id": client_id,
+        "response_type": "code",
+        "code_challenge": CHALLENGE,
+        "code_challenge_method": "S256",
+    }
+    if redirect is not None:
+        form["redirect_uri"] = redirect
+    if resource is not None:
+        form["resource"] = resource
+    return await client.get(f"/base/{platform}/authorize", params=form)
+
+
+async def authorization_code(client, platform, *, redirect=REDIRECT, sent=True, resource=None):
+    registered = await register(client, platform, [redirect])
     assert registered.status_code == 201, registered.text
     client_id = registered.json()["client_id"]
-    start = await client.get(
-        f"/base/{platform}/authorize",
-        params={
-            "client_id": client_id,
-            "response_type": "code",
-            "redirect_uri": REDIRECT,
-            "code_challenge": CHALLENGE,
-            "code_challenge_method": "S256",
-            **({"resource": resource} if resource is not None else {}),
-        },
+    start = await authorize(
+        client, platform, client_id, redirect if sent else None, resource=resource
     )
     consent = await client.get(start.headers["location"])
     csrf = re.search(r'name="csrf_token" value="([^"]+)"', consent.text)
@@ -164,21 +223,23 @@ async def authorization_code(client, platform, *, resource=None):
         query["redirect_uri"][0], params={"state": query["state"][0], "code": "upstream-code"}
     )
     assert callback.status_code == 302, callback.text
-    assert callback.headers["location"].startswith(REDIRECT + "?")
+    assert callback.headers["location"].startswith(redirect + "?")
     code = parse_qs(urlsplit(callback.headers["location"]).query)["code"][0]
     return client_id, code
 
 
-async def sign_in(client, platform, *, resource=None):
+async def sign_in(client, platform, *, redirect=REDIRECT, sent=True, resource=None):
     """The client's id and its first tokens."""
-    client_id, code = await authorization_code(client, platform, resource=resource)
+    client_id, code = await authorization_code(
+        client, platform, redirect=redirect, sent=sent, resource=resource
+    )
     granted = await client.post(
         f"/base/{platform}/token",
         data={
             "client_id": client_id,
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": REDIRECT,
+            "redirect_uri": redirect,
             "code_verifier": PROOF,
             **({"resource": resource} if resource is not None else {}),
         },
@@ -372,3 +433,42 @@ async def test_a_person_in_a_hundred_workspaces_reaches_them_all(
             )
         gone = await list_daimons(client, "discord", renewed["access_token"])
         assert gone.status_code == 401, "the client must be told to sign in or refresh"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_registration_refuses_return_addresses_outside_the_allowed_list(hub, platform):
+    serve, _ = hub
+    async with serve() as client:
+        for addresses in ([OUTSIDE_REDIRECT], [REDIRECT, OUTSIDE_REDIRECT]):
+            response = await register(client, platform, addresses)
+            assert response.status_code == 400, response.text
+            assert response.json()["error"] == "invalid_redirect_uri"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+@pytest.mark.parametrize("sent", [None, OUTSIDE_REDIRECT], ids=["omitted", "sent"])
+async def test_sign_in_refuses_return_addresses_outside_the_allowed_list(
+    hub, register_earlier, platform, sent
+):
+    serve, _ = hub
+    client_id = await register_earlier(platform, OUTSIDE_REDIRECT)
+    async with serve() as client:
+        response = await authorize(client, platform, client_id, sent)
+    assert response.status_code == 400, response.headers.get("location")
+    assert "location" not in response.headers
+    assert "does not match allowed patterns" in response.text
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_sign_in_returns_to_each_address_on_the_default_list(hub, platform):
+    serve, _ = hub
+    async with serve() as client:
+        for address in ACCEPTED:
+            await sign_in(client, platform, redirect=address)
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+async def test_sign_in_returns_to_the_registered_address_when_none_is_sent(hub, platform):
+    serve, _ = hub
+    async with serve() as client:
+        await sign_in(client, platform, sent=False)

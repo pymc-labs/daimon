@@ -628,7 +628,7 @@ async def test_a_deny_on_listing_routines_keeps_them_out_of_the_list_and_of_word
     listed = await _schedules_impl(runtime, world.auth, action="list")
     assert isinstance(listed, ScheduleList)
     assert [(i.kind, i.id) for i in listed.items] == [("reminder", timer.timer_id)]
-    with pytest.raises(ToolError, match="list_routines"):
+    with pytest.raises(ToolError, match='denies "List routines"'):
         await _schedules_impl(runtime, world.auth, action="list", kind="routine")
     with pytest.raises(ToolError, match="Nothing of yours matches") as unmatched:
         await _schedules_impl(runtime, world.auth, action="show", id="cedar")

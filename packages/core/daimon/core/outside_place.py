@@ -83,25 +83,43 @@ async def identity_servers_closed(
     platform: str,
     room: str | None | Callable[[], Awaitable[str | None]],
 ) -> bool:
-    """Whether relay tools are unavailable. None is unplaced; an empty ID is unresolved.
+    """Whether the relay must hide tools at this place."""
+    return (
+        await identity_server_closure(session, tenant_id=tenant_id, platform=platform, room=room)
+        is not None
+    )
 
-    The two switches are workspace-wide. Resolve named credentials only when both apply.
-    """
+
+async def identity_server_closure(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    room: str | None | Callable[[], Awaitable[str | None]],
+) -> str | None:
+    """Return a closure reason; None is unplaced and an empty ID is unresolved."""
     if platform != "discord" or room is None:
-        return False
+        return None
     mode = await audience_mode(session, FeaturePlace(tenant_id, platform))
-    if mode != "on" or not await spaces_on(session, tenant_id):
-        return False
+    if mode != "on":
+        return None
+    use_spaces = await spaces_on(session, tenant_id)
     if callable(room):
         room = await room()
     if room is None:
-        return False
+        return None
     if not room:
-        return True
+        return "unresolved_room" if use_spaces else None
     audience = await settled_audience(
         session, tenant_id=tenant_id, platform=platform, channel_id=room, mode=mode, wait=True
     )
-    return not audience.known or audience.contained or audience.team_by_mark
+    if not audience.known:
+        return "unknown_readers"
+    if audience.contained:
+        return "outside_readers"
+    if use_spaces and audience.team_by_mark:
+        return "marked_team_room"
+    return None
 
 
-__all__ = ["identity_servers_closed", "place_github"]
+__all__ = ["identity_server_closure", "identity_servers_closed", "place_github"]

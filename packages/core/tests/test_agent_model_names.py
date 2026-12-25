@@ -3,16 +3,18 @@
 import pytest
 from daimon.core.agent_model_names import resolve_model
 from mux.contracts.ids import ModelRef
-from mux.profiles.gemini import OPT_IN_MODELS
+from mux.profiles.gemini import OPT_IN_MODELS, RETIRED_MODELS
 
 
 @pytest.mark.parametrize(
     ("name", "model"),
     [
+        ("opus 5.6", "claude-opus-5-6"),
         ("opus 5.5", "claude-opus-5-5"),
-        ("CLAUDE OPUS", "claude-opus-5-5"),
-        ("opus", "claude-opus-5-5"),
-        ("sonnet", "claude-sonnet-5-5"),
+        ("CLAUDE OPUS", "claude-opus-5-6"),
+        ("opus", "claude-opus-5-6"),
+        ("sonnet", "claude-sonnet-5-6"),
+        ("sonnet 5.5", "claude-sonnet-5-5"),
         ("haiku", "claude-haiku-5-5"),
         ("fable", "claude-fable-5-2"),
         ("fable 5.2", "claude-fable-5-2"),
@@ -22,7 +24,10 @@ from mux.profiles.gemini import OPT_IN_MODELS
         ("cheapest anthropic", "claude-haiku-5-5"),
         ("luna", "gpt-6-luna"),
         ("flash", "gemini-3.8-flash"),
-        ("argon", "gemini-4-argon"),
+        # Retired: its names mean the model Google answers with.
+        ("argon", "gemini-4-carbon"),
+        ("Gemini 4 Argon", "gemini-4-carbon"),
+        ("gemini-4-argon", "gemini-4-carbon"),
         ("carbon", "gemini-4-carbon"),
         ("hydrogen", "gemini-4-hydrogen"),
         ("neon", "gemini-4-neon"),
@@ -40,7 +45,7 @@ def test_natural_names_use_the_priced_runtime_catalog(name, model):
     assert resolve_model(name).id == model
 
 
-@pytest.mark.parametrize("model", OPT_IN_MODELS)
+@pytest.mark.parametrize("model", [m for m in OPT_IN_MODELS if m not in RETIRED_MODELS])
 def test_every_opt_in_model_resolves_by_id_and_natural_name(model):
     from daimon.core.agent_model_names import model_name
 
@@ -49,11 +54,20 @@ def test_every_opt_in_model_resolves_by_id_and_natural_name(model):
     assert model_name(ModelRef(provider="gemini", id=model)).startswith("Gemini 4 ")
 
 
+def test_a_retired_name_keeps_a_listed_model_of_that_name():
+    """A self-hosted harness may still serve it: never swap in another provider's model."""
+    served = ModelRef(provider="selfhosted", id="google/gemini-4-argon")
+    carbon = ModelRef(provider="gemini", id="gemini-4-carbon")
+    assert resolve_model("argon", available=[carbon, served]) == served
+    assert resolve_model("argon", available=[carbon]) == carbon
+
+
 def test_a_bare_generation_never_picks_one_of_the_opt_in_models():
     with pytest.raises(ValueError, match="could mean") as error:
         resolve_model("gemini 4")
-    for word in ("argon", "carbon", "hydrogen", "neon"):
+    for word in ("carbon", "hydrogen", "neon"):
         assert word in str(error.value).lower()
+    assert "argon" not in str(error.value).lower(), "a retired model is no choice"
 
 
 def test_cheapest_claude_is_the_current_haiku_not_the_older_row():
@@ -118,6 +132,8 @@ def test_family_shorthand_never_means_the_pricier_fast_preset():
 @pytest.mark.parametrize(
     ("provider", "model_id", "name"),
     [
+        ("anthropic", "claude-opus-5-6", "Claude Opus 5.6"),
+        ("anthropic", "claude-sonnet-5-6", "Claude Sonnet 5.6"),
         ("anthropic", "claude-opus-5-5", "Claude Opus 5.5"),
         ("anthropic", "claude-fable-5-2", "Claude Fable 5.2"),
         ("anthropic", "claude-opus-5-5-fast", "Claude Opus 5.5 fast"),

@@ -277,7 +277,7 @@ dev = [
     "import-linter>=2.0",
     "pre-commit>=4.0",
     "fastmcp>=3.4.3",
-    "pyjwt>=2.12.1",
+    "pyjwt>=2.15.0",
     # The checks package, which the example servers' test replays the contract's examples through.
     "daimon-door",
     "msal>=1.39.0",

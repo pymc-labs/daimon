@@ -241,6 +241,11 @@ async def test_an_agent_held_to_its_own_channel_reads_no_lead_elsewhere() -> Non
     unresolved = _reader(policy=policy, agent=AgentRef.unresolved())
     reason = await _reason(_target(), unresolved, FakeNative(_channel()))
     assert reason == "lead_read_agent_unresolved"
+    rules_only = TenantAccessPolicy(agent_rules={"sales": AgentRule(runs_in=(HOME,))})
+    unresolved = _reader(policy=rules_only, agent=AgentRef.unresolved())
+    assert await _reason(_target(), unresolved, FakeNative(_channel())) == (
+        "lead_read_agent_unresolved"
+    )
     # A person's own reply carries nothing: no agent, no hold.
     assert await _reason(_target(), _reader(policy=policy), FakeNative(_channel())) is None
 

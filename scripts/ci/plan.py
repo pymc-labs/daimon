@@ -128,7 +128,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("apps/eval-sandbox/", "eval-sandbox"),
     ("apps/notebook-host/", "notebook-host"),
     ("apps/report-host/", "report-host"),
-    ("scripts/check_report_host_lock.py", "report-host"),
+    ("scripts/check_report_host_lock.py", "host-lock-check"),
+    ("scripts/check_notebook_host_image.py", "notebook-host"),
     # The Discord card tests replay this model.
     ("formal/", "formal"),
 )
@@ -213,6 +214,13 @@ SUITES: dict[str, tuple[str, ...]] = {
     # Core's tests and daimon.testing import both hosts.
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
+    "host-lock-check": (
+        *DAIMON,
+        "notebook-host",
+        "report-host",
+        "image-notebook-host",
+        "image-report-host",
+    ),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
     "door": _DOOR,
     # Core settings import the receiver package when the image starts.
@@ -321,6 +329,7 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "eval-sandbox-runtime": ("daimon", "workers:all"),
     "notebook-host": ("notebook",),
     "report-host": ("report",),
+    "host-lock-check": ("notebook", "report"),
     "harness": ("harness",),
 }
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")

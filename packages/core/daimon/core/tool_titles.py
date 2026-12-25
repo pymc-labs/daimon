@@ -1,13 +1,13 @@
 """Names people read for tools.
 
 A tool's title is what a person sees while it runs (the progress card, the web app's
-steps). Daimon's own tools take theirs from `DAIMON_TOOL_TITLES`: the chat apps draw the
-card and cannot import the MCP server, so the table lives here and the server puts each
-title on the tool it serves. An attached server's titles come from its reviewed
-registration (`DoorSettings.titles`).
+steps) or when a refusal names it. Daimon's own tools take theirs from
+`DAIMON_TOOL_TITLES`: the chat apps draw the card and cannot import the MCP server,
+so the table lives here and the server puts each title on the tool it serves.
+An attached server's titles come from its reviewed registration (`DoorSettings.titles`).
 
 A title is short, in sentence case, starts with a verb and says what a person would say.
-`TITLE_MAX_CHARS` leaves room beside it for the server's name.
+`TITLE_MAX_CHARS` keeps a line short on a phone.
 """
 
 from __future__ import annotations
@@ -25,6 +25,41 @@ def one_line(text: str) -> str:
     is not printable, so none can hide or reorder what a person reads.
     """
     return " ".join("".join(ch if ch.isprintable() else " " for ch in text).split())
+
+
+def reviewed_tool_title(
+    server: str | None,
+    tool: str,
+    *,
+    reviewed_titles: Mapping[str, Mapping[str, str]] | None = None,
+) -> str | None:
+    """Look up Daimon's own title or one from a reviewed server registration."""
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+
+    if server == DAIMON_SERVER_NAME:
+        title = DAIMON_TOOL_TITLES.get(tool)
+    elif not server:
+        return None
+    elif reviewed_titles is not None:
+        title = reviewed_titles.get(server, {}).get(tool)
+    else:
+        from daimon.core.turn.outcomes import server_tool_title
+
+        title = server_tool_title(server, tool)
+    return one_line(title or "") or None
+
+
+def refusal_tool_name(
+    key: str,
+    *,
+    reviewed_titles: Mapping[str, Mapping[str, str]] | None = None,
+    bare_fallback: bool = False,
+) -> str:
+    """Quote a reviewed title, with the bare name as the MCP rule backstop's fallback."""
+    server, _, tool = key.partition("/")
+    title = reviewed_tool_title(server, tool, reviewed_titles=reviewed_titles)
+    fallback = tool if bare_fallback else key
+    return f'"{title}"' if title else fallback
 
 
 DAIMON_TOOL_TITLES: Final[Mapping[str, str]] = {

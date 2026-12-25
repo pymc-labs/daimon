@@ -139,7 +139,7 @@ async def _set_model(
     )
     picked = await _catalog_model(runtime, auth, value, model)
     if picked.provider == DEFAULT_BACKEND and await _agent_provider(runtime, auth, origin) is None:
-        return await _choose_claude(runtime, auth, origin, _word_of(picked.id, said=model))
+        return await _choose_claude(runtime, auth, origin, picked.id)
     pick = await _pick(runtime, auth, origin)
     admin = auth.admin_for(DelegatedAction.AGENT_SETTINGS)
     moves = await moves_conversation(pick, picked.provider, thread_id=origin.thread_id)
@@ -186,7 +186,7 @@ async def _choose_claude(
     runtime: McpRuntime,
     auth: AuthIdentity,
     origin: TurnOriginRow,
-    word: str | None,
+    choice: str | None,
     effort: str | None = None,
 ) -> ThreadModelResult:
     try:
@@ -196,7 +196,7 @@ async def _choose_claude(
             tenant_id=auth.tenant_id,
             platform=origin.platform,
             thread_id=origin.thread_id,
-            choice=word,
+            choice=choice,
             effort=effort,
             agent_provider=provider,
             agent_model=agent_model,
@@ -268,11 +268,6 @@ async def _catalog_model(
             f"{said.strip() or 'That'} isn't a model this conversation can use. "
             f"Pick one of: {offered}, or a model from list_models."
         ) from exc
-
-
-def _word_of(model_id: str, *, said: str) -> str:
-    """The word a Claude pick is kept by; one without a word is refused as `said`."""
-    return next((w for w, m in THREAD_MODEL_CHOICES.items() if m == model_id), said)
 
 
 async def _agent_backend(

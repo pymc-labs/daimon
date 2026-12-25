@@ -7948,4 +7948,4 @@ async def test_a_turn_draws_an_attached_servers_tools_by_their_reviewed_titles(
         thread_id="thread-titles",
         lifecycle=TitleLifecycle(),
     )
-    assert ("☑️ Find a book (library)",) in drawn
+    assert ("☑️ Find a book",) in drawn

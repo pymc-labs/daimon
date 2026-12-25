@@ -111,7 +111,8 @@ from fastmcp.exceptions import ToolError
 from mux.contracts.config import DEFAULT_BACKEND, ThreadMode
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Capability, Effort
-from mux.profiles import open_models, selectable_models
+from mux.profiles import offered_models, open_models
+from mux.profiles.gemini import RETIRED_MODELS
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
 log = structlog.get_logger()
@@ -670,7 +671,7 @@ def _resolve_native_agent_model(model: ModelSelection) -> ModelSelection:
 
 def _create_model(model: ModelSelection) -> tuple[ModelSelection, tuple[Provider, str] | None]:
     """create_agent's model: a Claude model as it is, or another provider's model by its
-    name or id ("flash", "luna", "gemini-4-argon"), returned as the backend to start on.
+    name or id ("flash", "luna", "gemini-4-carbon"), returned as the backend to start on.
 
     An agent's definition (prompt, tools, skills) is a Managed Agents record, so one
     on another provider is saved on the default Claude model as its source only; its
@@ -1412,7 +1413,9 @@ async def _fork_agent_impl(
         named = await resolve_setup_agent(
             runtime, auth, name=source_name, expected_ma_agent_id=expected_ma_agent_id
         )
-        if requested.id != await _runs_on_model(runtime, auth, named):
+        current = await _runs_on_model(runtime, auth, named)
+        # A retired model's name resolves to its replacement.
+        if requested.id != RETIRED_MODELS.get(current, current):
             from daimon.core.agent_model_names import model_name
 
             raise ToolError(
@@ -1796,7 +1799,7 @@ async def _offered_models(
 ) -> tuple[str, ...]:
     """The models an agent here may pick on `backend`: an open backend's are the offer."""
     if not open_models(backend):
-        return selectable_models(backend)
+        return offered_models(backend)
     from daimon.core.selfhosted_models import load_model_offer, pickable_models
 
     async with runtime.session_factory() as session:
@@ -2337,7 +2340,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             expected_revision refuses a setting changed since it was read.
             preview_only returns the compatibility and cost preview without applying it.
             model picks one of the provider's selectable models (Gemini: gemini-3.8-flash or
-            gemini-4-argon); omit it for the provider's default.
+            gemini-4-carbon); omit it for the provider's default.
             """
             return await _set_agent_backend_impl(
                 runtime,
@@ -2417,15 +2420,15 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Create an agent called, for example, churn-explorer. Pass fields directly —
         there is NO ``spec`` wrapper.
 
-        Required: ``name`` and ``model``. Use ``"claude-sonnet-5-5"`` when the user
-        asks for Sonnet and ``"claude-opus-5-5"`` when they ask for Opus — always
+        Required: ``name`` and ``model``. Use ``"claude-sonnet-5-6"`` when the user
+        asks for Sonnet and ``"claude-opus-5-6"`` when they ask for Opus — always
         the current generation. For the cheapest Claude, use ``"claude-haiku-5-5"``:
         Haiku is the cheapest current generation, never ``claude-haiku-4-5``. Use
         ``"claude-fable-5-2"`` only when the user asks for Fable: it costs four
         times Sonnet. Only pass an older id (``claude-sonnet-5``, ``claude-opus-5``,
         …) when the user names that version themselves.
         Any other provider's model works the same way, by name: ``"flash"``,
-        ``"argon"``, ``"luna"``, ``"astra"`` (or its id). The agent is created on that
+        ``"carbon"``, ``"luna"``, ``"astra"`` (or its id). The agent is created on that
         provider directly: never create it on Claude first, and nothing else is needed
         afterwards. The result's ``applies`` says where it runs and what it won't have
         there: post it.
@@ -2474,8 +2477,8 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ``list_models`` model, another provider's too; in chat move providers with
         ``request_agent_backend_switch``.
 
-        Prefer current-generation ``claude-sonnet-5-5`` for Sonnet,
-        ``claude-opus-5-5`` for Opus and ``claude-haiku-5-5`` for the cheapest
+        Prefer current-generation ``claude-sonnet-5-6`` for Sonnet,
+        ``claude-opus-5-6`` for Opus and ``claude-haiku-5-5`` for the cheapest
         Claude unless an older version is explicitly requested. List fields
         (``tools``, ``mcp_servers``, ``skills``) are added to, never replaced; shorter
         lists remove nothing. Use ``remove_skill`` or ``detach_mcp_server`` to remove.
@@ -2672,10 +2675,10 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
             Use when an admin or the agent's owner asks to switch it to Anthropic, OpenAI
             or Gemini. It stays the same agent on a new model: say "Researcher now uses
-            Gemini 4 Argon", never a version, copy or variant. A member can make a copy
+            Gemini 4 Carbon", never a version, copy or variant. A member can make a copy
             they own with fork_agent and switch that copy.
             If the named model isn't available, say that with the allowed list.
-            A person may name a model naturally: "switch Researcher to argon" or
+            A person may name a model naturally: "switch Researcher to carbon" or
             "switch Researcher to luna". For an Anthropic model change such as
             "set Writer to opus 5.5", use update_agent with that natural model name.
             ``model`` accepts natural names or one of

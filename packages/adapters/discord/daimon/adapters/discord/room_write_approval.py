@@ -89,6 +89,10 @@ _LETTER = "A-Za-z0-9À-ÖØ-öø-ſƠơƯưȘ-țḀ-ỿ"
 _WORD = rf"[{_LETTER},'’()&–—-]+\.?"
 _PLAIN = re.compile(rf"(?!\d+[.)](?: |$))(?=[{_LETTER}]){_WORD}(?: {_WORD})*")
 _DATE = re.compile(r"(?<!\d)\d{4}-\d\d-\d\d(?!\d)")
+_DATE_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-][0-9]{2}:[0-5][0-9])?"
+)
 # Text keeps its quotes when its reading looks like a typed value.
 _NOT_TEXT = frozenset(
     map(
@@ -247,6 +251,16 @@ def _without_dates(text: str) -> str:
     return _DATE.sub(lambda match: "" if _is_calendar_date(match[0]) else match[0], text)
 
 
+def _is_calendar_datetime(text: str) -> bool:
+    if (match := _DATE_TIME.fullmatch(text)) is None:
+        return False
+    try:
+        datetime.fromisoformat(match[0])
+    except ValueError:
+        return False
+    return True
+
+
 def _looks_typed(text: str, reading: str) -> bool:
     reading = reading.rstrip(".,")
     if reading in _NOT_TEXT:
@@ -270,11 +284,16 @@ def _plain(value: Quote, own_words: re.Pattern[str]) -> str | None:
         return None
     shown = value.rows[0].removeprefix("┃ ")
     is_text = shown.startswith('"')
+    is_datetime = False
     if is_text:
         text = shown[1:-1]
-        worded = re.search(r"[^\W\d]", text) or (_DATE.fullmatch(text) and _is_calendar_date(text))
-        if not worded or not _PLAIN.fullmatch(text):
-            return None
+        is_datetime = _is_calendar_datetime(text)
+        if not is_datetime:
+            worded = re.search(r"[^\W\d]", text) or (
+                _DATE.fullmatch(text) and _is_calendar_date(text)
+            )
+            if not worded or not _PLAIN.fullmatch(text):
+                return None
     elif _SCALAR.fullmatch(shown):
         text = shown
     else:
@@ -285,7 +304,7 @@ def _plain(value: Quote, own_words: re.Pattern[str]) -> str | None:
     if (
         reading is None
         or (is_text and _looks_typed(text, reading))
-        or _PHONE.search(_without_dates(text))
+        or (not is_datetime and _PHONE.search(_without_dates(text)))
         or own_words.search(reading)
     ):
         return None
@@ -1555,6 +1574,8 @@ class RoomWriteApprovals:
         return ToolConfirmationResult(
             allow=False,
             deny_message=not_approved_message(
-                f"{row.server}/{row.tool}", expired=notice_row.status == "expired"
+                f"{row.server}/{row.tool}",
+                expired=notice_row.status == "expired",
+                reviewed_titles={server.name: server.door.titles},
             ),
         )

@@ -883,7 +883,9 @@ OPERATOR_DENIAL_REASON: Final = "operator_tool_deny"
 
 def operator_refusal(key: str) -> str:
     """What the model is told when the operator's deny list refuses `key`."""
-    return f"Refused: an admin does not allow {key}. Do not retry it."
+    from daimon.core.tool_titles import refusal_tool_name
+
+    return f"Refused: an admin does not allow {refusal_tool_name(key)}. Do not retry it."
 
 
 def _name_says_read(tool_name: str) -> bool:

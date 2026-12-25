@@ -503,7 +503,7 @@ def _mcp(name: str, server: str, **fields: object) -> ToolUseBlock:
 
 def test_a_tool_shows_its_servers_title_and_the_icon_alone_says_how_it_went() -> None:
     """One phrase per tool; a tool nobody titled, or of another server, is named from its code."""
-    content: list[ContentBlock] = [
+    content = [
         _call("records_find", "complete", type="agent.mcp_tool_use", server="library"),
         _call("records_find", "failed", type="agent.mcp_tool_use", server="library"),
         _mcp("records_find", "library"),
@@ -512,11 +512,12 @@ def test_a_tool_shows_its_servers_title_and_the_icon_alone_says_how_it_went() ->
     ]
     with _observing({"library": {"records_find": "Find a book"}}).activate():
         lines = format_tool_lines(content)
-        assert tool_label(content[0]) == ("Find a book", "library"), "the web app says it too"  # type: ignore[arg-type]
+        assert tool_label(content[0]) == ("Find a book", None)
+        assert tool_label(content[-1]) == ("Shelf read", "library")
     assert lines == (
-        "☑️ Find a book (library)",
-        "🚫 Find a book (library)",
-        "⏳ Find a book (library)",
+        "☑️ Find a book",
+        "🚫 Find a book",
+        "⏳ Find a book",
         "⏳ Records find (other)",
         "🔍 Shelf read (library)",
     ), "a title belongs to one server's tool"
@@ -551,18 +552,23 @@ def test_daimons_own_tools_show_their_titles_also_through_the_search_proxy() -> 
 
 
 @pytest.mark.parametrize(
-    ("title", "shown"),
+    ("title", "shown", "server"),
     [
-        ("**Read**\n# [x](https://e.example) <@1>", "**Read** # [x](https://e.example) <@1>"),
-        ("Read\u202eelif a\u200b now", "Read elif a now"),
-        ("y" * 500, "y" * 47 + "…"),
-        (" \n\u202e ", "Records find"),
+        ("**Read**\n# [x](https://e.example) <@1>", "**Read** # [x](https://e.example) <@1>", None),
+        ("Read\u202eelif a\u200b now", "Read elif a now", None),
+        ("y" * 500, "y" * 47 + "…", None),
+        (" \n\u202e ", "Records find", "library"),
     ],
 )
-def test_an_outside_title_is_one_short_printable_line(title: str, shown: str) -> None:
+def test_an_outside_title_is_one_short_printable_line(
+    title: str, shown: str, server: str | None
+) -> None:
     """Markup is left for each app to escape; nothing here can hide, reorder or add a line."""
+    call = _mcp("records_find", "library")
+    suffix = f" ({server})" if server else ""
     with _observing({"library": {"records_find": title}}).activate():
-        assert format_tool_lines([_mcp("records_find", "library")]) == (f"⏳ {shown} (library)",)
+        assert format_tool_lines([call]) == (f"⏳ {shown}{suffix}",)
+        assert tool_label(call) == (shown, server)
 
 
 def test_every_daimon_title_is_short_and_plain() -> None:

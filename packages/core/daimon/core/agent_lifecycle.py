@@ -18,6 +18,7 @@ import contextlib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Literal
 
 import anthropic as anthropic_errors
@@ -48,7 +49,13 @@ from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_mcp_credentials as mcp_credentials_store
-from daimon.core.stores import connector_tokens, host_call_cards, neutral_catalog, thread_models
+from daimon.core.stores import (
+    connector_tokens,
+    host_call_cards,
+    mcp_tokens,
+    neutral_catalog,
+    thread_models,
+)
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
@@ -460,7 +467,7 @@ async def archive_agent_and_cleanup(
     agent: BetaManagedAgentsAgent,
     scope: Scope,
 ) -> None:
-    """Archive an authorized agent and release its names before archiving memory."""
+    """Archive an authorized agent, release its names and revoke its keys."""
     names = own_agent_names(name, agent)
     async with agent_name_lock(
         sessionmaker, tenant_id=tenant_id, name=name, aliases=names
@@ -545,6 +552,10 @@ async def _clear_references(
     await connector_tokens.delete_connector_tokens_for_agent(session, agent_id=agent_uuid)
     await thread_models.delete_consents_for_agent(session, agent_id=agent_uuid)
     await host_call_cards.delete_for_agent(session, agent_id=agent_uuid)
+    # Its coding keys would still act as it: an agent no lookup finds has no rule to hold it.
+    await mcp_tokens.revoke_agent_tokens(
+        session, tenant_id=tenant_id, agent_id=agent_uuid, now=datetime.now(UTC)
+    )
     # A shared thread's copy of the agent has no account to cascade from either.
     await neutral_catalog.delete_shared_agent_copies(
         session, tenant_id=tenant_id, agent_id=agent_uuid
