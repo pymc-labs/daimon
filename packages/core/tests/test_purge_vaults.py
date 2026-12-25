@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
 
 import httpx
@@ -87,6 +88,8 @@ async def world(
 
 async def test_deleting_an_account_deletes_its_own_vaults_and_no_other(world: World) -> None:
     me, other = world.account_id, uuid.uuid4()
+    parts = set(inspect.signature(account_vault_name).parameters) - {"account_id", "agent_id"}
+    assert parts == {"chat_session_id", "slack_turn_context_id", "hold"}, "add a new part below"
     session, turn = str(uuid.uuid4()), uuid.uuid4()
     holds = {
         TurnHold(platform, "C1", client=client, relay=relay)
