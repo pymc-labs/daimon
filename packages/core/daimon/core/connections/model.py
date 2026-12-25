@@ -163,8 +163,8 @@ def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class Reach:
-    """A connection a person reaches. `tester` is the person who added it, before anyone
-    it was shared with can use it: they try it out, with the tools no admin has checked yet.
+    """A connection a person reaches. `tester` is the person who added it, while nothing is
+    shared and until an admin has reviewed its tools: they use the tools no admin has checked.
     `shares` are the approved shares that name the person. `called` is an agent's older name
     for it, where it had one. `reads_only`: guests read the answer, so nothing is changed."""
 

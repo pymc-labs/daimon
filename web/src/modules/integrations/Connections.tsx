@@ -107,7 +107,7 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
         {rows.map((c) => (
           <TableRow key={c.id} {...rowProps(() => onOpen(c.id))}>
             <TableCell className="align-top">
-              <div className="font-medium">{c.name}</div>
+              <div className="max-w-44 truncate font-medium sm:max-w-[320px]">{c.name}</div>
               <div className="max-w-44 truncate font-mono text-[12px] text-muted-foreground sm:max-w-[320px]">{c.host}</div>
             </TableCell>
             <TableCell className="max-md:hidden">{SIGN_IN[c.sign_in]}</TableCell>

@@ -15,11 +15,12 @@ import httpx
 import pytest
 from daimon.core._models import CredentialRequest, TaskContinuation
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import connect
+from daimon.core.connections import calls, connect, keys, requests
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed, Step
 from daimon.core.connections.here import Here
-from daimon.core.connections.model import Actor, Refused
+from daimon.core.connections.model import KEYS_OFF, Actor, Done, Refused
+from daimon.core.connections.upstream import Refused as Turned
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.ma_identity import derive_agent_uuid
@@ -151,6 +152,19 @@ class Scene:
             rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         return {row.name: row.level for row in rows}
 
+    async def stored(self, conn: store.ConnectionRow) -> store.ConnectionRow:
+        async with self.deps.upstream.sessions() as session:
+            found = await store.get_connection(
+                session, tenant_id=conn.tenant_id, connection_id=conn.id
+            )
+        assert found is not None
+        return found
+
+    async def tool_names(self, conn: store.ConnectionRow) -> set[str]:
+        async with self.deps.upstream.sessions() as session:
+            rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        return {row.name for row in rows}
+
     async def shares(self) -> list[tuple[str, str]]:
         async with self.deps.upstream.sessions() as session:
             rows = await store.list_shares(session, tenant_id=self.world.tenant_id)
@@ -210,7 +224,7 @@ async def test_the_first_press_answers_everything_and_the_work_goes_on(
     asked = card_text(card)
     assert card.headline.endswith("Connect Example?") and READERS in asked
     assert URL.removeprefix("https://") in asked and "https://" not in asked
-    approves = "tools with full access: find_bug" if wants == "none" else "reads with full access"
+    approves = "tools with full access: find_bug" if wants == "none" else "for you to approve"
     assert (approves in asked) == (who == "admin"), "an admin sees what a share approves"
     assert await scene.connection() is None, "nothing is saved before the press"
 
@@ -223,11 +237,21 @@ async def test_the_first_press_answers_everything_and_the_work_goes_on(
     says = card_text(card_for_request(step.row, state="applied"))
     here = "helper can use it here until tomorrow." in says
     match who, choice:
-        case "admin", "everyone":
+        case "admin", "everyone" if wants == "none":
             assert await scene.shares() == [("everyone", "approved")]
             assert await scene.tool_levels() == {"find_bug": "full", "file_bug": "ask"}
             assert "Everyone here can use it." in says and "that ask first: file_bug" in says
             assert await scene.open() == [] and not here
+        case "admin", "everyone":
+            # The card could name no tool before the key or sign-in: they wait for the admin.
+            assert await scene.shares() == [("everyone", "approved")]
+            assert await scene.tool_levels() == {"find_bug": None, "file_bug": None}
+            [asks] = await scene.open()
+            assert asks.kind == "tools" and set(asks.payload["tools"].values()) == {
+                "find_bug", "file_bug",
+            }  # fmt: skip
+            assert "Everyone here can use it." in says and "once an admin approves them" in says
+            assert not here
         case "member", "everyone":
             assert await scene.shares() == [("everyone", "pending")]
             [asks] = await scene.open()
@@ -237,8 +261,9 @@ async def test_the_first_press_answers_everything_and_the_work_goes_on(
         case _:
             assert await scene.shares() == [] and await scene.open() == [], "nobody is asked"
             assert says.startswith("✅ Example is connected for you.") and here
-    if (who, choice) != ("admin", "everyone"):
+    if (who, choice, wants) != ("admin", "everyone", "none"):
         assert await scene.tool_levels() == {"find_bug": None, "file_bug": None}
+    if (who, choice) != ("admin", "everyone"):
         assert not conn.reviewed
     assert await scene.goes_on() == [(actor.person.account_id, "t-1", WORK, True)]
     assert await scene.yeses(actor) == {conn.id}, "never for all"
@@ -348,21 +373,44 @@ async def test_a_later_person_presses_once(
     )
 
 
-async def test_an_address_someone_added(scene: Scene) -> None:
-    """Whoever has it is told so; anyone else learns only that it is there."""
-    owner, stranger = scene.who("admin"), scene.who("member")
+async def test_an_address_someone_added_for_themselves_is_connected_on_its_own(
+    scene: Scene,
+) -> None:
+    """A private copy is not found by anyone else: they get the normal card, and say nothing of
+    whose the other is. Whoever has it is told so."""
+    owner, other = scene.who("admin"), scene.who("member")
     async with scene.deps.upstream.sessions.begin() as session:
         conn = await store.create_connection(
             session, tenant_id=scene.world.tenant_id, key="ours", name="Our secret project",
             url=URL, sign_in="key", signed_server=None, added_by=owner.person.account_id,
         )  # fmt: skip
-    assert await scene.ask(stranger) == Refused(connect.ELSEWHERE)
+    found = await scene.ask(other)
+    assert isinstance(found, Proposed) and found.connection_id is None, "their own, new card"
+    shown = card_text(card_for_request(await scene.post(other, found), state="requested"))
+    assert "Our secret project" not in shown
+    scene.server.wants = "key"
     found = await scene.ask(owner)
     assert isinstance(found, Proposed) and found.connection_id == conn.id, "its key is missing"
-    scene.server.wants = "key"
     row = await scene.post(owner, found)
     assert (await scene.through(owner, row, choice=None)).kind == "done"
     assert await scene.ask(owner) == Refused(connect.HAVE_IT)
+
+
+async def test_a_second_person_connects_their_own_copy(scene: Scene) -> None:
+    """The press makes their copy, though somebody else's private one is at the same address."""
+    owner, other = scene.who("admin"), scene.who("member")
+    async with scene.deps.upstream.sessions.begin() as session:
+        await store.create_connection(
+            session, tenant_id=scene.world.tenant_id, key="ours", name="Ours", url=URL,
+            sign_in="none", signed_server=None, added_by=owner.person.account_id,
+        )  # fmt: skip
+    step = await scene.press(other, await scene.card(other))
+    assert step.kind == "done"
+    async with scene.deps.upstream.sessions() as session:
+        found = await store.list_connections(session, tenant_id=scene.world.tenant_id)
+    assert sorted(c.added_by for c in found) == sorted(
+        [owner.person.account_id, other.person.account_id]
+    )
 
 
 # Cards that end without a yes
@@ -461,6 +509,72 @@ async def test_a_refused_key_can_be_entered_again(
     step = await scene.press(admin, row, key=KEY)
     assert step.kind == "done" and step.row is not None
     assert KEY not in step.row.model_dump_json() and KEY not in caplog.text
+
+
+async def test_a_shared_key_is_tried_before_it_is_kept_on_every_path(scene: Scene) -> None:
+    """The web saves a key as chat does: the server must take it, or nothing is saved."""
+    scene.server.wants = "key"
+    member, admin = scene.who("member"), scene.who("admin")
+    added = await requests.add(scene.deps.changes, member, name="Wiki", url=URL, sign_in="key")
+    assert isinstance(added, Done) and (conn := added.connection) is not None
+    for wrong in ("  ", "x" * 5000, "sk-wrong-and-secret"):
+        refused = await keys.set_key(scene.deps, member, conn.id, wrong)
+        assert isinstance(refused, Refused) and "sk-wrong" not in refused.text
+    assert "did not accept this key" in refused.text
+    assert (await scene.stored(conn)).key_ciphertext is None, "a refused key is never saved"
+    assert await scene.tool_names(conn) == set(), "nothing was listed with it"
+
+    assert isinstance(await keys.set_key(scene.deps, member, conn.id, f" {KEY} "), Done)
+    assert isinstance(await keys.set_key(scene.deps, admin, conn.id, KEY), Done)
+    sealed = (await scene.stored(conn)).key_ciphertext
+    assert sealed is not None and scene.deps.upstream.fernet is not None
+    assert KEY.encode() not in sealed and scene.deps.upstream.fernet.decrypt(sealed) == KEY.encode()
+    assert await scene.tool_names(conn) == {"find_bug", "file_bug"}, "its tools are noted"
+
+    off = replace(
+        scene.deps,
+        changes=replace(scene.deps.changes, fernet=None),
+        upstream=replace(scene.deps.upstream, fernet=None),
+    )
+    assert await keys.set_key(off, member, conn.id, KEY) == Refused(KEYS_OFF)
+
+
+async def test_the_adder_goes_on_with_waiting_tools_until_an_admin_reviews_them(
+    scene: Scene,
+) -> None:
+    """An admin who shares a key server for everyone is no worse off than a member who does."""
+    scene.server.wants = "key"
+    admin, member = scene.who("admin"), scene.who("member")
+    step = await scene.through(admin, await scene.card(admin), choice="everyone")
+    assert (step.kind, step.state) == ("done", "applied")
+    conn = await scene.connection()
+    assert conn is not None and not conn.reviewed
+    assert await scene.shares() == [("everyone", "approved")]
+    assert await scene.tool_levels() == {"find_bug": None, "file_bug": None}
+
+    async def use(who: Actor, name: str) -> object:
+        return await calls.call(scene.deps, who.person, conn.key, name, {}, via="direct")
+
+    assert not isinstance(await use(admin, "find_bug"), Turned), "a read runs for the adder"
+    assert not isinstance(await use(admin, "file_bug"), Turned), "a change asks first, then runs"
+    assert isinstance(await use(member, "find_bug"), Turned), "no one else has a waiting tool"
+    assert isinstance(await use(member, "file_bug"), Turned)
+    assert not (await scene.stored(conn)).reviewed
+
+    [asks] = await scene.open()
+    assert asks.kind == "tools"
+    decided = await requests.decide(
+        scene.deps.changes, admin, asks.id, approve=True, seen=set(asks.payload["tools"])
+    )
+    assert not isinstance(decided, Refused)
+    assert (await scene.stored(conn)).reviewed and await scene.open() == []
+    assert await scene.tool_levels() == {"find_bug": "full", "file_bug": "ask"}
+    for who in (admin, member):
+        assert not isinstance(await use(who, "find_bug"), Turned), "after the review both can"
+
+    scene.server.tools[0] = tool("find_bug", reads=True, words="Finds it another way")
+    scene.deps = replace(scene.deps, tools=ToolsCache())
+    assert isinstance(await use(admin, "find_bug"), Turned), "once reviewed, a reworded tool waits"
 
 
 # Between the card and the press

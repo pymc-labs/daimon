@@ -124,7 +124,7 @@ async def _reached(sessions: Sessions, world: Workspace, person: Person) -> list
     return [(r.connection.key, r.tester) for r in await reachable(sessions, person, now=NOW)]
 
 
-async def test_the_adder_tests_it_alone_until_a_share_is_approved(
+async def test_the_adder_tests_it_until_an_admin_has_reviewed_its_tools(
     committing_sessionmaker: Sessions, workspace: Workspace
 ) -> None:
     w, s = workspace, committing_sessionmaker
@@ -141,11 +141,16 @@ async def test_the_adder_tests_it_alone_until_a_share_is_approved(
             session, tenant_id=w.tenant_id, share_id=pending.id, by=w.adder.account_id, now=NOW
         )
     assert await _reached(s, w, w.member) == [("docs", False)]
-    assert await _reached(s, w, w.adder) == [("docs", False)], "shared, so no longer a test"
+    assert await _reached(s, w, w.adder) == [("docs", True)], "shared, but its tools not reviewed"
     assert await _reached(s, w, w.outsider) == [], "a share to one person is not for others"
 
     await w.share(s, "everyone")
     assert await _reached(s, w, w.outsider) == [("docs", False)]
+
+    async with s.begin() as session:
+        await store.mark_reviewed(session, tenant_id=w.tenant_id, connection_id=w.connection.id)
+    assert await _reached(s, w, w.adder) == [("docs", False)], "reviewed and shared"
+    assert await _reached(s, w, w.member) == [("docs", False)]
 
 
 async def test_a_paused_connection_stays_in_reach_and_the_gate_refuses_it(

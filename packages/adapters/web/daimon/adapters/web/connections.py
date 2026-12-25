@@ -100,6 +100,7 @@ class Tool(BaseModel):
     while it waits for an admin; `suggested` is then the level an approval gives it."""
 
     name: str
+    digest: str
     description: str
     kind: ToolKind
     level: Level | None
@@ -119,6 +120,7 @@ def _tool(
     highest = limit.highest if limit else "full"
     return Tool(
         name=row.name,
+        digest=row.digest,
         description=str(row.snapshot.get("description") or ""),
         kind=row.kind,
         level=row.level,
@@ -134,6 +136,7 @@ def _tool(
 class Skill(BaseModel):
     uri: str
     name: str
+    digest: str
     state: Literal["waiting", "approved"]
 
 
@@ -209,6 +212,7 @@ class Request(BaseModel):
     created_at: datetime
     detail: str
     first_share: bool
+    digests: list[str]
 
 
 class Call(BaseModel):
@@ -234,7 +238,6 @@ class AgentShares(BaseModel):
 class NewBody(BaseModel):
     name: str
     url: str
-    sign_in: SignIn
 
 
 class PatchBody(BaseModel):
@@ -249,19 +252,27 @@ class ShareBody(BaseModel):
     audience: Audience
     person_id: uuid.UUID | None = None
     space_id: uuid.UUID | None = None
+    seen: list[str] = []
 
 
 class DecisionBody(BaseModel):
+    """`seen` is the digest of each wording and skill the admin was shown; `levels` the level
+    picked for tools an approval gives."""
+
     approve: bool
     skills: SkillsMode | None = None
+    levels: dict[str, Level] = {}
+    seen: list[str] = []
 
 
 class ToolBody(BaseModel):
     level: Level
+    seen: list[str] = []
 
 
 class ToolsBody(BaseModel):
     levels: dict[str, Level]
+    seen: list[str] = []
 
 
 class OutsideBody(BaseModel):
@@ -270,6 +281,7 @@ class OutsideBody(BaseModel):
 
 class SkillBody(BaseModel):
     state: Literal["approved"]
+    digest: str
 
 
 class Link(BaseModel):
@@ -302,10 +314,12 @@ class Pressed(BaseModel):
 
 
 def _status(text: str) -> int:
-    """A refusal's status: gone is 404, one that names who may act 403, the rest a request to
-    change what was sent."""
+    """A refusal's status: gone is 404, a list that changed since it was shown 409, one that
+    names who may act 403, the rest a request to change what was sent."""
     if text == GONE:
         return 404
+    if text == requests.CHANGED:
+        return 409
     return 403 if text in (NOT_YOURS, ADMIN_ONLY) else 422
 
 
@@ -448,7 +462,9 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             signed_in=found.signed_in,
             outside=conn.outside,
             tools=[_tool(t, found.tools, declared) for t in found.tools],
-            skill_list=[Skill(uri=s.uri, name=s.name, state=s.state) for s in found.skills],
+            skill_list=[
+                Skill(uri=s.uri, name=s.name, digest=s.digest, state=s.state) for s in found.skills
+            ],
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
             can=Can(
                 edit=found.can_edit,
@@ -514,15 +530,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def add(body: NewBody, caller: User) -> Connection:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
         done = await settle(
-            actor,
-            "add",
-            await requests.add(
-                deps().changes,
-                actor,
-                name=body.name,
-                url=body.url,
-                sign_in=body.sign_in,
-            ),
+            actor, "add", await connect.add_alone(deps(), actor, url=body.url, name=body.name)
         )
         assert isinstance(done, Done) and done.connection is not None, "an add makes a connection"
         return await connection_doc(actor, done.connection.id)
@@ -595,6 +603,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                     created_at=row.created_at,
                     detail=inbox.detail(entry, who=person),
                     first_share=entry.first_share,
+                    digests=[t.digest for t in entry.tools] + [s.digest for s in entry.skills],
                 )
             )
         return out
@@ -610,7 +619,13 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             actor,
             "decide",
             await requests.decide(
-                deps().changes, actor, request_id, approve=body.approve, skills=body.skills
+                deps().changes,
+                actor,
+                request_id,
+                approve=body.approve,
+                skills=body.skills,
+                levels=body.levels,
+                seen=set(body.seen),
             ),
         )
         return Response(status_code=204)
@@ -707,9 +722,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     @router.put(f"{base}/{{connection_id}}/key", status_code=204)
     async def save_key(connection_id: uuid.UUID, body: KeyBody, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
-        await settle(
-            actor, "key", await keys.set_key(deps().changes, actor, connection_id, body.key)
-        )
+        await settle(actor, "key", await keys.set_key(deps(), actor, connection_id, body.key))
         return Response(status_code=204)
 
     @router.post(f"{base}/{{connection_id}}/pause")
@@ -743,6 +756,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                 audience=body.audience,
                 person_id=body.person_id,
                 space_id=body.space_id,
+                seen=set(body.seen),
             ),
         )
         return await _shared(actor, done, response)
@@ -775,13 +789,15 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         return Response(status_code=204)
 
     async def levels_set(
-        actor: Actor, connection_id: uuid.UUID, levels: Mapping[str, Level]
+        actor: Actor, connection_id: uuid.UUID, levels: Mapping[str, Level], seen: Sequence[str]
     ) -> list[Tool]:
         """Set these tools' levels in one review, and answer each as it stands."""
         await settle(
             actor,
             "tool",
-            await requests.review(deps().changes, actor, connection_id, tools=levels),
+            await requests.review(
+                deps().changes, actor, connection_id, tools=levels, seen=set(seen)
+            ),
         )
         async with runtime.sessionmaker() as db:
             conn = await store.get_connection(
@@ -803,7 +819,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def review_tools(  # pyright: ignore[reportUnusedFunction]
         connection_id: uuid.UUID, body: ToolsBody, caller: Manager
     ) -> list[Tool]:
-        return await levels_set(await asker(caller), connection_id, body.levels)
+        return await levels_set(await asker(caller), connection_id, body.levels, body.seen)
 
     @router.put(f"{base}/{{connection_id}}/tools/{{name:path}}")
     async def review_tool(  # pyright: ignore[reportUnusedFunction]
@@ -812,7 +828,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         body: ToolBody,
         caller: Manager,
     ) -> Tool:
-        done = await levels_set(await asker(caller), connection_id, {name: body.level})
+        done = await levels_set(await asker(caller), connection_id, {name: body.level}, body.seen)
         if not done:
             raise HTTPException(status_code=404, detail=GONE)
         return done[0]
@@ -840,7 +856,9 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         await settle(
             actor,
             "skill",
-            await requests.review(deps().changes, actor, connection_id, skills=(uri,)),
+            await requests.review(
+                deps().changes, actor, connection_id, skills=(uri,), seen={body.digest}
+            ),
         )
         async with runtime.sessionmaker() as db:
             rows = await store.list_skills(
@@ -849,7 +867,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         row = next((s for s in rows if s.uri == uri), None)
         if row is None:
             raise HTTPException(status_code=404, detail=GONE)
-        return Skill(uri=row.uri, name=row.name, state=row.state)
+        return Skill(uri=row.uri, name=row.name, digest=row.digest, state=row.state)
 
     @router.get("/api/agents/{agent_id}/shares")
     async def agent_shares(agent_id: str, caller: User) -> AgentShares:  # pyright: ignore[reportUnusedFunction]

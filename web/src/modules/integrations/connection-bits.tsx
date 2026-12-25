@@ -12,7 +12,7 @@ import type { AudienceOptions, ConnectionStatus, Share, ShareBody } from "./type
 
 /** Every waiting state, from a connection to one tool, wears this tone. */
 const WAIT = "bg-warning/10 text-warning"
-const TONE: Record<ConnectionStatus, string> = { ready: "bg-success/10 text-success", waiting: WAIT, review: WAIT, paused: "bg-muted text-muted-foreground", withdrawn: "bg-muted text-muted-foreground" }
+const TONE: Record<ConnectionStatus, string> = { ready: "bg-success/10 text-success", needs_key: WAIT, waiting: WAIT, review: WAIT, paused: "bg-muted text-muted-foreground", withdrawn: "bg-muted text-muted-foreground" }
 export const WaitingPill = ({ children = "Waiting" }: { children?: React.ReactNode }) => <Pill className={cn("border-transparent", WAIT)}>{children}</Pill>
 export const StatusPill = ({ status }: { status: ConnectionStatus }) => <Pill className={cn("border-transparent", TONE[status])}>{STATUS[status]}</Pill>
 

@@ -13,7 +13,7 @@ SIGN_IN: Final[dict[SignIn, str]] = {
     "none": "None",
     "key": "Shared key",
     "person": "Each person signs in",
-    "signed": "Signed by Daimon",
+    "signed": "Automatic",
 }
 #: Whose access a use has, as the card that approves it says it.
 USES: Final[dict[SignIn, str]] = {
@@ -29,6 +29,7 @@ WAITING: Final = "Waiting for an admin"
 SKILLS: Final[dict[SkillsMode, str]] = {"review": "Wait for review", "free": "Flow freely"}
 STATUS: Final[dict[ConnectionStatus, str]] = {
     "ready": "Ready",
+    "needs_key": "Needs a key",
     "waiting": "Waiting",
     "review": "Needs review",
     "paused": "Paused",

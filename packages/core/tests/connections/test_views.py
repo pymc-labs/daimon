@@ -101,6 +101,16 @@ async def test_a_reader_who_only_reaches_a_connection_sees_it_ready_unless_pause
     assert (adder.status, member.status, paused.status) == ("review", "ready", "paused")
 
 
+async def test_a_connection_that_needs_a_key_says_so_to_everyone_who_reaches_it(
+    scene: Scene,
+) -> None:
+    await scene.build(sign_in="key")
+    await scene.share_with_everyone()
+    (adder,) = await listing(scene.sessions, Actor(scene.adder, admin=False), now=NOW)
+    (member,) = await listing(scene.sessions, Actor(scene.colleague, admin=False), now=NOW)
+    assert (adder.status, member.status) == ("needs_key", "needs_key")
+
+
 async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_use(
     scene: Scene,
 ) -> None:

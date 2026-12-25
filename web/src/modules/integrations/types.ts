@@ -30,7 +30,7 @@ export type Level = "none" | "ask" | "full"
 export type SkillsMode = "review" | "free"
 export type Audience = "person" | "everyone" | "space"
 /** What the Status pill says: paused, not set up any more, or ready to use; for who manages the connection also a share that waits or something new to review. */
-export type ConnectionStatus = "ready" | "waiting" | "review" | "paused" | "withdrawn"
+export type ConnectionStatus = "ready" | "needs_key" | "waiting" | "review" | "paused" | "withdrawn"
 export type ToolKind = "read" | "change"
 
 export type Ref = { id: string; name: string }
@@ -38,13 +38,13 @@ export type Ref = { id: string; name: string }
 export type Share = { id: string; audience: Audience; person: Ref | null; space: Ref | null; state: "pending" | "approved" }
 /** One wording of a tool, or the server's instructions (`instructions`). `level` is null while it waits for an admin; `suggested` is then the level an approval gives it. */
 export type ConnectionTool = {
-  name: string; description: string; kind: ToolKind; level: Level | null; suggested: Level | null; instructions: boolean
+  name: string; digest: string; description: string; kind: ToolKind; level: Level | null; suggested: Level | null; instructions: boolean
   /** The most an admin may give it: `ask` for a tool that always asks a person. */
   highest: Level
   /** It never runs from a person's own app. */
   chat_only: boolean
 }
-export type ConnectionSkill = { uri: string; name: string; state: "waiting" | "approved" }
+export type ConnectionSkill = { uri: string; name: string; digest: string; state: "waiting" | "approved" }
 
 /** One row of the list. `shares` holds approved and waiting shares; `waiting` counts what an admin still has to review. */
 export type ConnectionRow = {
@@ -93,7 +93,7 @@ export type Connection = ConnectionRow & {
   /** Why what is shown may be out of date, in plain words. */
   note: string | null
 }
-export type NewConnection = { name: string; url: string; sign_in: Exclude<SignIn, "signed"> }
+export type NewConnection = { name: string; url: string }
 export type ConnectionPatch = { skills?: SkillsMode }
 
 /** `GET /asked/{id}`: the reader's own request from a chat, as it stands. No button once it is settled or waits for an admin. */
@@ -101,7 +101,8 @@ export type ConnectionPatch = { skills?: SkillsMode }
 export type AskedButton = { label: string; choice: string | null }
 export type Asked = { headline: string; facts: string[]; buttons: AskedButton[]; needs: "key" | "sign_in" | null; chat: string | null }
 
-export type ShareBody = { audience: Audience; person_id?: string; space_id?: string }
+/** `seen`: the digest of each tool wording the reader was shown; an admin's first share approves only those. */
+export type ShareBody = { audience: Audience; person_id?: string; space_id?: string; seen?: string[] }
 /** `GET /audience?q=`: who a share can name. */
 export type AudienceOptions = { people: Ref[]; spaces: Ref[] }
 
@@ -119,8 +120,11 @@ export type ConnectionRequest = {
   detail: string
   /** The first approved share also sets the skills mode. */
   first_share: boolean
+  /** The digest of each tool wording and skill the request names: what an approval covers. */
+  digests: string[]
 }
-export type Decision = { approve: boolean; skills?: SkillsMode }
+/** `levels`: the level picked for each waiting tool; `seen`: the digests the admin was shown. Anything else stays waiting and the answer is "This changed. Look again." */
+export type Decision = { approve: boolean; skills?: SkillsMode; levels?: Record<string, Level>; seen?: string[] }
 
 export type ConnectionCall = { id: string; at: string; person: Ref | null; agent: { id: string; name: string; avatar: string | null } | null; tool: string; outcome: "ran" | "refused"; reason: string | null }
 
