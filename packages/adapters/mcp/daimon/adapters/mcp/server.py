@@ -1092,7 +1092,7 @@ def create_mcp_app(
             # server names: pinned to a public address, no redirects, no proxies.
             http_client_factory=lambda: pinned_http_client(timeout=20.0),
         )
-        app.add_route("/oauth/mcp/start", mcp_oauth_start, methods=["GET"])
+        app.add_route("/oauth/mcp/start", mcp_oauth_start, methods=["GET", "POST"])
         app.add_route("/oauth/mcp/callback", mcp_oauth_callback, methods=["GET"])
     else:
         log.info("mcp oauth disabled", reason="no crypto keys or public url")

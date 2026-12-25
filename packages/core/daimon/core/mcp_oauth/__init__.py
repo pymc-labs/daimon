@@ -31,8 +31,10 @@ from daimon.core.mcp_oauth.handshake import (
     PreparedAuthorization,
     begin_mcp_oauth_flow,
     callback_url,
+    discovered_issuer,
     flow_uses_configured_client,
     prepare_authorization,
+    sign_in_host,
     start_url,
 )
 from daimon.core.mcp_oauth.models import (
@@ -64,6 +66,7 @@ __all__ = [
     "build_authorization_url",
     "callback_url",
     "discover_authorization_server",
+    "discovered_issuer",
     "exchange_authorization_code",
     "flow_uses_configured_client",
     "generate_pkce",
@@ -71,5 +74,6 @@ __all__ = [
     "probe_mcp_server",
     "register_client",
     "registered_client",
+    "sign_in_host",
     "start_url",
 ]
