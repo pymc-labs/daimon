@@ -163,6 +163,9 @@ oauth	VaultSlot	GrantVsStaleMirror	violates:MirrorNever404	14	-	regression, fixe
 oauth	VaultSlot	GrantRetry	clean	259	-	#230 (merged): grant write re-reads on 404/409, mirror re-reads on 404; clean with two concurrent mirrors
 oauth	VaultSlot	GrantRetryThreeMirrors	violates:SignInNeverLost	2875	-	pre-#239 bug, now fixed: three concurrent mirrors exhaust the grant write's three attempts
 oauth	VaultSlot	GrantLocked	clean	119	-	#239 (merged) shape: grant write and mirror under the vault lock, three mirrors
+oauth	VaultSlot	RemovalClearsCopies	clean	3228	-	removing the stored token, any call refused: the next mirror deletes a stamped copy, sign-ins stay
+oauth	VaultSlot	RemovalPreMirrorDelete	violates:NoStampedCopyAfterRemoval	530	-	without the mirror's delete, a copy whose delete was refused stays for good
+oauth	VaultSlot	RemovalUnstampedCopy	violates:NoCopyAtAllAfterRemoval	716	-	known limit: a copy from before stamps stays when the removal's delete is refused
 oauth	SlackInstall	SlackReinstallPre231	violates:ReinstallLeavesLiveTenant	12	-	regression, fixed on main by #231: reinstall never clears archived_at
 oauth	SlackInstall	DiscordRejoinShape	clean	12	-	Discord rejoin clears the archive (#132 shape), no late teardown
 oauth	SlackInstall	SlackLateTeardown	violates:ReinstallLeavesLiveTenant	52	-	ablation of #231: archive cleared but a late teardown deletes the reinstall's token
