@@ -14,7 +14,10 @@ from daimon.adapters.teams.member_sync import TeamMembers, sdk_roster
 from daimon.core.connections.access import reachable
 from daimon.core.connections.model import Person
 from daimon.core.stores import connections as store
-from daimon.core.stores.teams_installations import record_teams_installation
+from daimon.core.stores.teams_installations import (
+    record_teams_chat,
+    record_teams_installation,
+)
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.sim.network import ProviderNetwork
 from daimon.testing.sim.teams import BotFrameworkAPI, roster_member
@@ -73,6 +76,7 @@ class Organisation:
         self.sync = TeamMembers(
             self.sessions, sdk_roster(self.app),
             tenant_id=tenant.id, entra_tenant_id=ENTRA_TENANT_ID, team_gap_s=0,
+            chat_gap_s=0,
         )  # fmt: skip
 
     async def install(self, team: str, *roster: dict[str, Any]) -> None:
@@ -82,7 +86,14 @@ class Organisation:
                 session, tenant_id=self.tenant_id, team_id=team, group_id=f"g-{team}", name=team
             )
 
-    async def uninstall(self, team: str) -> None:
+    async def chat(self, chat: str, *roster: dict[str, Any]) -> None:
+        self.teams.rosters[chat] = list(roster)
+        async with self.sessions.begin() as session:
+            await record_teams_chat(session, tenant_id=self.tenant_id, conversation_id=chat)
+
+    async def uninstall(self, team: str, *, by: str | None = None) -> None:
+        """Remove the app from a team, or from the 1:1 chat of the person `by`."""
+
         def woken() -> None:
             self.woken += 1
 
@@ -92,11 +103,12 @@ class Organisation:
         )  # fmt: skip
         payload = {
             "type": "installationUpdate", "action": "remove", "id": "a1", "channelId": "msteams",
-            "from": {"id": "29:admin"}, "recipient": {"id": "28:bot"},
+            "from": {"id": "29:admin", "aadObjectId": by}, "recipient": {"id": "28:bot"},
             "conversation": {
-                "id": team, "conversationType": "channel", "tenantId": ENTRA_TENANT_ID,
+                "id": team, "conversationType": "personal" if by else "channel",
+                "tenantId": ENTRA_TENANT_ID,
             },
-            "channelData": {"team": {"id": team}},
+            "channelData": {} if by else {"team": {"id": team}},
         }  # fmt: skip
         context = SimpleNamespace(activity=UninstalledActivity.model_validate(payload))
         await installs.on_uninstall(cast(Any, context))
@@ -203,17 +215,65 @@ async def test_removing_the_app_from_a_team_is_not_its_people_leaving(
     assert await o.reaches(GUEST), "what was shared by name stays"
 
 
-async def test_a_read_that_an_uninstall_overtakes_is_dropped(organisation: Organisation) -> None:
+async def test_who_only_writes_in_a_1_1_chat_is_the_team_unless_a_guest(
+    organisation: Organisation,
+) -> None:
+    o = organisation
+    await o.start(MEMBER, GUEST, ANONYMOUS, OUTSIDER, SILENT, UNLISTED)
+    await o.install("t1", roster_member(ANONYMOUS, role="guest"))
+    await o.chat("a:1member", roster_member(MEMBER, tenant=ENTRA_TENANT_ID))
+    await o.chat("a:1guest", roster_member(GUEST, role="guest"))
+    await o.chat("a:1anonymous", roster_member(ANONYMOUS))
+    await o.chat("a:1outsider", roster_member(OUTSIDER, login="o_example.com#EXT#@example.org"))
+    await o.chat("a:1silent", roster_member(SILENT, role=None))
+    await o.chat("19:group@thread.v2", roster_member(UNLISTED))
+    await o.sync.read_once()
+
+    assert await o.guests() == {
+        MEMBER: False, GUEST: True, ANONYMOUS: True, OUTSIDER: True, SILENT: None,
+    }, "a team's word counts before a chat's, and a group chat is nobody's own"  # fmt: skip
+    assert {user for user in o.people if await o.reaches(user)} == {MEMBER}
+
+
+async def test_a_1_1_chat_keeps_a_person_on_the_list(organisation: Organisation) -> None:
+    o = organisation
+    await o.start(MEMBER, GUEST)
+    for user in o.people:
+        await o.share_with(user)
+    await o.install("t1", roster_member(MEMBER))
+    await o.chat("a:1member", roster_member(MEMBER))
+    await o.chat("a:1guest", roster_member(GUEST, role="guest"))
+    await o.sync.read_once()
+    o.teams.rosters["t1"] = []
+    await o.sync.read_once()
+    assert await o.guests() == {MEMBER: False, GUEST: True}, "in no team, but in a chat"
+
+    await o.uninstall("a:1guest", by=GUEST)
+    assert (await o.guests(), o.woken) == ({MEMBER: False}, 1)
+    await o.sync.read_once()
+    assert await o.reaches(GUEST), "ending the chat is not leaving: a share by name stays"
+
+    del o.teams.rosters["a:1member"]
+    await o.sync.read_once()
+    assert await o.guests() == {}, "in no team and in no chat"
+    assert not await o.reaches(MEMBER)
+
+
+@pytest.mark.parametrize("team", ["t2", "a:1guest"])
+async def test_a_read_that_an_uninstall_overtakes_is_dropped(
+    organisation: Organisation, team: str
+) -> None:
     o = organisation
     await o.start()
     await o.install("t1", roster_member(MEMBER))
     await o.install("t2", roster_member(GUEST, role="guest"))
+    await o.chat("a:1guest", roster_member(UNLISTED))
     read = o.sync._roster
 
-    async def slow(team: str) -> Any:
-        people = await read(team)
-        if team == "t2":
-            await o.uninstall("t2")
+    async def slow(place: str) -> Any:
+        people = await read(place)
+        if place == team:
+            await o.uninstall(team, by=UNLISTED if team == "a:1guest" else None)
         return people
 
     o.sync._roster = slow
@@ -221,7 +281,7 @@ async def test_a_read_that_an_uninstall_overtakes_is_dropped(organisation: Organ
     assert await o.guests() == {}, "nothing of the older read is written"
 
 
-async def test_someone_joining_a_team_wakes_a_round(
+async def test_someone_joining_a_team_or_starting_a_chat_wakes_a_round(
     db_session_factory: Sessions, provisioned_tenant: None, entra_env: None, stub_bot_token: None
 ) -> None:
     del provisioned_tenant, entra_env, stub_bot_token
@@ -234,3 +294,16 @@ async def test_someone_joining_a_team_wakes_a_round(
         }  # fmt: skip
         await post_activity(service, joined)
         assert members._woken.is_set(), "a joiner is read soon, not in hours"
+
+        members._woken.clear()
+        started = make_channel_activity() | {
+            "type": "installationUpdate", "action": "add", "channelData": {},
+            "conversation": {
+                "id": "a:1new", "conversationType": "personal", "tenantId": ENTRA_TENANT_ID,
+            },
+        }  # fmt: skip
+        await post_activity(service, started)
+        assert members._woken.is_set(), "so is who starts a 1:1 chat"
+        members._woken.clear()
+        await post_activity(service, started)
+        assert not members._woken.is_set(), "once"

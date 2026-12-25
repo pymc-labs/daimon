@@ -39,11 +39,12 @@ def roster_member(
     role: str | None = "user",
     tenant: str | None = None,
     email: str | None = None,
+    login: str | None = None,
 ) -> dict[str, Any]:
     """One person of a roster, by Entra id. `role` is Teams' `userRole`: documented as the
     person's role in the conversation, "user" or "guest" as Teams answers."""
     member = {"id": f"29:{user_id}", "aadObjectId": user_id, "name": name}
-    more = {"userRole": role, "tenantId": tenant, "email": email}
+    more = {"userRole": role, "tenantId": tenant, "email": email, "userPrincipalName": login}
     return member | {key: value for key, value in more.items() if value}
 
 
@@ -84,8 +85,8 @@ class BotFrameworkAPI(StrictFake):
         for verb in ("PUT", "DELETE"):
             self.route(verb, f"{_CONVERSATION}/activities/([^/]+)/reactions/([^/]+)", self._react)
         self.route("GET", f"{_CONVERSATION}/members/([^/]+)", self._member)
-        #: Each team's roster, by team id; a team not here refuses the read, as Teams does
-        #: once the bot is out of it.
+        #: Each team's or chat's roster, by its id; one not here refuses the read, as Teams does
+        #: once the bot is out of it. A 1:1 chat answers as a team does (documented, not observed).
         self.rosters: dict[str, list[dict[str, Any]]] = {}
         self.route("GET", f"{_CONVERSATION}/pagedMembers", self._roster)
         # A team without its Entra group: Graph reads (history, files) are skipped.

@@ -30,7 +30,7 @@ from daimon.core.stores.teams_installations import (
     record_teams_installation,
 )
 from daimon.core.stores.tenants import set_provision_status
-from daimon.core.stores.workspace_members import clear_members
+from daimon.core.stores.workspace_members import clear_members, delete_member
 from daimon.core.teams_graph import GraphUnavailable, TeamGroups
 from microsoft_teams.api import (
     ActivityBase,
@@ -164,7 +164,7 @@ class TeamInstalls:
             return
         try:
             async with self._sessionmaker.begin() as session:
-                await record_teams_chat(
+                new = await record_teams_chat(
                     session, tenant_id=self._tenant_id, conversation_id=conversation.id
                 )
         except SQLAlchemyError as err:
@@ -172,6 +172,8 @@ class TeamInstalls:
             return
         self._chats.add(conversation.id)
         await self.restore()  # a removal of the last installation may have archived first
+        if new and conversation.conversation_type == "personal":
+            self._teams_changed()
 
     async def on_install(self, ctx: ActivityContext[InstalledActivity]) -> None:
         """Record a team install and welcome whoever installed the bot."""
@@ -230,6 +232,8 @@ class TeamInstalls:
             key = CHAT_PREFIX + activity.conversation.id
         else:
             return
+        alone = activity.conversation.conversation_type == "personal"
+        person = canonical_uuid(activity.from_.aad_object_id) if alone else None
         try:
             async with self._sessionmaker.begin() as session:
                 archived = await delete_teams_installation(
@@ -238,6 +242,8 @@ class TeamInstalls:
                 if is_team:
                     # Whoever was only in this team has not left: the list starts over.
                     await clear_members(session, tenant_id=self._tenant_id)
+                elif person is not None:  # nor has who ends their own chat with the bot
+                    await delete_member(session, tenant_id=self._tenant_id, platform_user_id=person)
         except SQLAlchemyError as err:
             log.warning("teams.installation.forget_failed", error=type(err).__name__)
             return
@@ -245,7 +251,7 @@ class TeamInstalls:
         self._chats.discard(activity.conversation.id)
         self._live_until = 0.0
         log.info("teams.installation.removed", team_id=key)
-        if is_team:
+        if is_team or alone:
             self._teams_changed()
         if archived:
             log.warning("teams.tenant.archived", tenant_id=str(self._tenant_id))
