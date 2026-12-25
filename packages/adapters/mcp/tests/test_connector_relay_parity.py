@@ -45,7 +45,8 @@ from daimon.adapters.mcp.connector_relay import (
     session_credential,
 )
 from daimon.adapters.mcp.door_relay import SessionRequest
-from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES
+from daimon.adapters.mcp.identity_relay import MAX_BODY_BYTES, SignedServers
+from daimon.adapters.mcp.provider_signing import SELF_HOSTED_TEXT
 from daimon.core import host_calls
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.authz import Subject
@@ -56,6 +57,7 @@ from daimon.core.config import (
     McpIdentitySettings,
     McpSettings,
     Settings,
+    SignedIdentityServer,
 )
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.connector_relay import (
@@ -70,8 +72,14 @@ from daimon.core.connector_relay import (
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import NO_CONFIRMATION_LABEL, mint_agent_mcp_token, token_jti
+from daimon.core.mcp_auth import (
+    NO_CONFIRMATION_LABEL,
+    OPENAI_PINNED_MCP_LABEL,
+    mint_agent_mcp_token,
+    token_jti,
+)
 from daimon.core.mcp_hold import HOLD_CLAIM
+from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.mcp_oauth.flow import McpOAuthFlowError
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.mcp_tool_call import (
@@ -109,6 +117,7 @@ from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from pydantic import HttpUrl, JsonValue, PostgresDsn, SecretStr
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
@@ -251,7 +260,12 @@ class Rig:
         }
         return {**base, **changes}
 
-    def relay(self, *, load_hosted_agent: LoadHostedAgent | None = None) -> ConnectorRelay:
+    def relay(
+        self,
+        *,
+        load_hosted_agent: LoadHostedAgent | None = None,
+        signed: SignedServers | None = None,
+    ) -> ConnectorRelay:
         async def load(turn: RelayTurn, _origin: object) -> Mapping[str, Connector]:
             self.loads.append((turn.tenant_id, turn.agent_id))
             return self.connectors
@@ -288,6 +302,7 @@ class Rig:
             post_card=post_card,
             open_session=self.upstream.open,
             signed_door=signed_door,
+            signed=signed,
             load_hosted_agent=load_hosted_agent,
         )
 
@@ -800,7 +815,28 @@ async def test_an_existing_provider_turn_loses_its_identity_connector_in_a_team_
             rooms={("channel-1" if room_fact else "another-room"): StoredRoom(room_fact or RoomFacts(False, False))},
         )  # fmt: skip
 
-    relay = rig.relay()
+    server = SignedIdentityServer(
+        name=key, url="https://records.example.com/mcp", issuer="daimon", audience=key,
+        agents=("Researcher",),
+    )  # fmt: skip
+    client = httpx.AsyncClient(transport=httpx.MockTransport(rig.upstream.handle))
+    relay = rig.relay(
+        signed=SignedServers(
+            servers={key: server},
+            sessionmaker=rig.sessions,
+            tokens=IdentitySigner(generate_signing_key(), door_names=frozenset()),
+            clients={key: client},
+            clock=lambda: dt.datetime.now(dt.UTC),
+            public_url=_PUBLIC,
+        )
+    )
+    async with rig.sessions.begin() as session:
+        await session.execute(
+            text("UPDATE turn_origins SET human_invocation = true, platform_message_id = 'm'")
+        )
+    claims = rig.claims(
+        platform_user_id=_USER, external_id="guild-1", **{TOKEN_LABEL_CLAIM: NO_CONFIRMATION_LABEL}
+    )
     for spaces in ("off", "on", "off"):
         async with rig.sessions.begin() as session:
             await set_feature_value(
@@ -808,10 +844,12 @@ async def test_an_existing_provider_turn_loses_its_identity_connector_in_a_team_
                 key="spaces", value=spaces, set_by=None, surface="cli",
             )  # fmt: skip
         blocked = blocked_on if spaces == "on" else blocked_off
-        response = await rig.send("tools/list", key=key, relay=relay)
+        response = await rig.send("tools/list", key=key, relay=relay, claims=claims)
         assert bool(_result(response)["tools"]) is not blocked
         if blocked:
-            refused = _result(await rig.send("tools/call", {"name": "read"}, key=key, relay=relay))
+            refused = _result(
+                await rig.send("tools/call", {"name": "read"}, key=key, relay=relay, claims=claims)
+            )
             assert refused["isError"] and _text(refused) == REFUSED_TEXT
             assert not rig.upstream.calls
     _result(await rig.send("tools/list"))
@@ -953,6 +991,22 @@ async def test_a_self_hosted_harness_runs_its_own_asks_without_a_card(rig: Rig) 
     assert await _cards(rig) == [] and rig.posted == [], "no card for a harness ask"
     confirmed = _harness(rig, confirmed_call=str(uuid.uuid4()))
     assert (await rig.send("tools/list", claims=confirmed)).status_code == 403, "no pressed call"
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_a_self_hosted_agent_is_told_in_words_that_a_signed_server_is_not_for_it(
+    rig: Rig, held: bool
+) -> None:
+    """The harness asks its person itself and Daimon cannot check that, so nothing is signed
+    for it. The refusal is the same whether or not this deployment has the server."""
+    rig.connectors["records"] = Connector(
+        "records", "https://daimon.example.com/mcp-identity/records", "auto"
+    )
+    claims = _harness(rig, **({HOLD_CLAIM: "h"} if held else {}))
+    for method, params in (("tools/list", {}), ("tools/call", {"name": "read"})):
+        answer = await rig.send(method, params, key="records", claims=claims)
+        assert answer.json()["error"]["message"] == SELF_HOSTED_TEXT
+    assert rig.upstream.raw_requests == [], "nothing was sent"
 
 
 async def test_a_self_hosted_harness_ask_is_refused_unattended(
@@ -1293,6 +1347,7 @@ def discovery_app() -> Starlette:
     "case",
     [
         "openai-unbound",
+        "openai-pinned-unbound",
         "openai-bound",
         "openai-non-provider",
         "gemini-unbound",
@@ -1316,7 +1371,11 @@ async def test_openai_template_initialize_waits_for_a_turn(
     relay._auth = verifier
     now = dt.datetime.now(dt.UTC)
     label = (
-        NO_CONFIRMATION_LABEL if case.startswith("gemini-") or case == "forged" else openai_label
+        OPENAI_PINNED_MCP_LABEL
+        if case.startswith("openai-pinned")
+        else NO_CONFIRMATION_LABEL
+        if case.startswith("gemini-") or case == "forged"
+        else openai_label
     )
     if case == "rejected":
         bearer = "invalid"
@@ -1341,6 +1400,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
                 ttl_days=0.005,  # pyright: ignore[reportArgumentType]
                 chat_execution=True,
                 surface=None if case == "openai-non-provider" else "provider_turn",
+                template_turn=not case.startswith("openai-pinned"),
             )
             if case == "revoked":
                 await revoke_mcp_token(session, jti=token_jti(bearer), now=now)
@@ -1376,7 +1436,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
 
         with capture_logs() as logs:
             initialized = await send("initialize")
-        if case == "openai-unbound":
+        if case in {"openai-unbound", "openai-pinned-unbound"}:
             assert initialized.status_code == 401
             error = initialized.json()
             assert error["error"] == "invalid_token"
@@ -1402,7 +1462,7 @@ async def test_openai_template_initialize_waits_for_a_turn(
             assert _result(initialized)["serverInfo"]["name"] == key
         assert not rig.loads and not rig.signed and not rig.upstream.raw_requests
 
-        if case in {"openai-unbound", "gemini-unbound", "forged"}:
+        if case in {"openai-unbound", "openai-pinned-unbound", "gemini-unbound", "forged"}:
             assert _result(await send("tools/list")) == {"tools": []}
             called = _result(await send("tools/call", params={"name": "read", "arguments": {}}))
             assert called["isError"] is True

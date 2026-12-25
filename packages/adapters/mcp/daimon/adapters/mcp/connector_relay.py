@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, cast
 from urllib.parse import urlsplit
 
@@ -35,8 +36,19 @@ from daimon.adapters.mcp.door_relay import (
 )
 from daimon.adapters.mcp.door_transport import canonical_path
 from daimon.adapters.mcp.eval_mcp import answer_relayed
-from daimon.adapters.mcp.identity_relay import REFUSED_TEXT, read_capped_body
+from daimon.adapters.mcp.identity_relay import (
+    REFUSED_TEXT,
+    SignedCaller,
+    SignedServers,
+    read_capped_body,
+)
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
+from daimon.adapters.mcp.provider_signing import (
+    SignedReach,
+    SignedRefused,
+    provider_caller,
+    signed_server,
+)
 from daimon.core import host_calls
 from daimon.core.caller_proof import (
     REFUSE_NO_ELIGIBLE_SPACE,
@@ -58,7 +70,11 @@ from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, SessionCredential
+from daimon.core.mcp_auth import (
+    OPENAI_PINNED_MCP_LABEL,
+    OPENAI_TEMPLATE_MCP_LABEL,
+    SessionCredential,
+)
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors, parse_hold_claim
 from daimon.core.mcp_identity import (
     PRIVATE_DRAFT,
@@ -78,7 +94,7 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.outside_place import identity_servers_closed
+from daimon.core.pressed_call import ASKED, PressedCall, asked_by
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -89,7 +105,6 @@ from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import ToolCall, operator_denied_key, operator_refusal
 from daimon.core.turn.approvals import origin_rule_lookup
-from daimon.core.turn_origin import origin_place
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon_door import is_write, may_run_under_sitting, needs_exact_card
 from fastmcp.server.auth.auth import TokenVerifier
@@ -129,6 +144,8 @@ _OUTCOME_MAX: Final = 2000
 class _RelayProgress:
     failure_kind: str = "discovery"
     dispatched: bool = False
+    #: This request took its pressed card to run the call (`_run_confirmed`).
+    card_taken: bool = False
     lookup: Literal["origin_lookup", "agent_lookup"] | None = None
 
 
@@ -174,6 +191,18 @@ OpenSession = Callable[[str, str], AbstractAsyncContextManager[McpToolSession]]
 SignedDoor = Callable[[SessionRequest], Awaitable[Response]]
 PostCard = Callable[[RelayTurn, "TurnOriginRow", "HostCallCardRow"], Awaitable[bool]]
 Tools = tuple[dict[str, JsonValue], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Reach:
+    """How one request reaches its connector."""
+
+    #: What a cached tool list is kept for: the sign-in, or for a signed server the turn.
+    listed_for: str
+    open: Callable[[], AbstractAsyncContextManager[McpToolSession]]
+    #: Whether Daimon signs for the server, and then the proven turn a card records.
+    signed: bool = False
+    asked: dict[str, str | None] | None = None
 
 
 def interactive_session(url: str, token: str) -> AbstractAsyncContextManager[McpToolSession]:
@@ -291,7 +320,7 @@ def _awaits_turn(
         claims.get("no_confirmation_surface") is True
         and turn is None
         and credential is None
-        and claims.get(TOKEN_LABEL_CLAIM) == OPENAI_TEMPLATE_MCP_LABEL
+        and claims.get(TOKEN_LABEL_CLAIM) in (OPENAI_TEMPLATE_MCP_LABEL, OPENAI_PINNED_MCP_LABEL)
         and _uuid(claims.get("tenant_id")) != EVAL_TENANT_ID
     )
 
@@ -391,6 +420,7 @@ class ConnectorRelay:
         monotonic: Callable[[], float] = time.monotonic,
         world: FakeWorld | None = None,
         signed_door: SignedDoor | None = None,
+        signed: SignedServers | None = None,
         load_hosted_agent: LoadHostedAgent | None = None,
         calls: CallLog | None = None,
     ) -> None:
@@ -402,7 +432,7 @@ class ConnectorRelay:
         self._calls = calls
         self._open, self._clock, self._monotonic = open_session, clock, monotonic
         self._tools = tools or ToolsCache(clock=monotonic)
-        self._world, self._signed_door = world, signed_door
+        self._world, self._signed_door, self._signed = world, signed_door, signed
         self._connectors: dict[
             tuple[uuid.UUID, uuid.UUID, bool], tuple[float, Mapping[str, Connector]]
         ]
@@ -781,19 +811,10 @@ class ConnectorRelay:
             call.counted = False  # The agent's own connector of the same name takes it.
         if (answer := _handshake(request_id, method, key)) is not None:
             return answer
-        if origin_place(origin) == "channel" and identity_relay_urls(
-            (connector.url,), public_url=self._public_url
-        ):
-            async with self._sessionmaker() as session:
-                if await identity_servers_closed(
-                    session,
-                    tenant_id=origin.tenant_id,
-                    platform=origin.platform,
-                    room=origin.parent_channel_id,
-                ):
-                    return _hosted_refusal(
-                        key, request_id, method, "identity_server_hidden", text=REFUSED_TEXT
-                    )
+        if identity_relay_urls((connector.url,), public_url=self._public_url):
+            return await self._signed_request(
+                turn, origin, connector, claims, request_id, method, params, progress
+            )
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
         progress.failure_kind = "refresh"
@@ -813,11 +834,12 @@ class ConnectorRelay:
                     self._report(turn, "connector.reconnect_needed", key, "no_token")
                 github = is_github_connector(connector.url, self._public_url)
                 return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
+            reach = _Reach(token, partial(self._open, connector.url, token))
             if method == "tools/list":
-                listed = await self._list(turn, connector, token)
+                listed = await self._list(turn, connector, reach)
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
             return _reply(
-                request_id, await self._call(turn, origin, connector, token, params, progress)
+                request_id, await self._call(turn, origin, connector, reach, params, progress)
             )
         except (McpCallError, McpOAuthFlowError, httpx.HTTPError) as error:
             if provider_turn:
@@ -834,6 +856,73 @@ class ConnectorRelay:
             if method == "tools/list":
                 return _error(request_id, -32002, FAILED_TEXT)
             return _reply(request_id, _tool_text(FAILED_TEXT))
+
+    async def _signed_request(
+        self,
+        turn: RelayTurn,
+        origin: TurnOriginRow,
+        connector: Connector,
+        claims: Mapping[str, object],
+        request_id: JsonValue,
+        method: str,
+        params: Mapping[str, JsonValue],
+        progress: _RelayProgress,
+    ) -> Response:
+        """A list or a call at a server Daimon signs for: `SignedServers` decides, as on
+        Claude, before anything reaches the server and again for each request that does. The
+        connector's own rules, its approval card included, then apply as to any other."""
+
+        name, args = params.get("name"), params.get("arguments", {})
+
+        def pressed() -> PressedCall | None:
+            if (
+                turn.confirmed_call_id is None
+                or method != "tools/call"
+                or not isinstance(name, str)
+                or not isinstance(args, dict)
+            ):
+                return None
+            person = claims.get("platform_user_id")
+            return PressedCall(
+                card_id=turn.confirmed_call_id,
+                agent_id=turn.agent_id,
+                person=person if isinstance(person, str) else None,
+                server_key=connector.key,
+                tool=name,
+                args_digest=self._digest(turn, connector, name, args),
+                taken=progress.card_taken,
+            )
+
+        async def caller() -> SignedCaller:
+            now_running = await self._origin(turn, include_hosted_receivers=False)
+            if now_running is None or now_running.id != origin.id:
+                raise SignedRefused("turn_over")
+            return await provider_caller(
+                self._sessionmaker, turn, now_running, claims, now=self._clock(), pressed=pressed()
+            )
+
+        progress.failure_kind = "transport"
+        try:
+            # First, so that a turn no signed server serves learns nothing of the server.
+            await caller()
+            server = signed_server(self._signed, connector.url, public_url=self._public_url)
+            assert self._signed is not None
+            signed = SignedReach(self._signed, server, caller)
+            who = await signed.check(method, params)
+            # A turn's own list: what the server shows can depend on who asks, and where.
+            reach = _Reach(str(origin.id), signed.open, signed=True, asked=asked_by(who))
+            if method == "tools/list":
+                listed = await self._list(turn, connector, reach)
+                return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
+            return _reply(
+                request_id, await self._call(turn, origin, connector, reach, params, progress)
+            )
+        except SignedRefused as refused:
+            if not turn.carded:
+                return _error(request_id, -32001, refused.text)
+            return _hosted_refusal(
+                connector.key, request_id, method, refused.reason, text=refused.text
+            )
 
     def _calls_declared_write(
         self,
@@ -960,27 +1049,27 @@ class ConnectorRelay:
         self._connectors[owner] = (self._monotonic(), found)
         return found
 
-    async def _upstream_tools(self, turn: RelayTurn, connector: Connector, token: str) -> Tools:
-        cached = self._tools.get(turn.tenant_id, turn.requester, connector.url, token)
+    async def _upstream_tools(self, turn: RelayTurn, connector: Connector, reach: _Reach) -> Tools:
+        cached = self._tools.get(turn.tenant_id, turn.requester, connector.url, reach.listed_for)
         if cached is not None:
             return cached
-        async with self._open(connector.url, token) as upstream:
+        async with reach.open() as upstream:
             tools = await upstream.list_tools()
-        self._tools.put(turn.tenant_id, turn.requester, connector.url, token, tools)
+        self._tools.put(turn.tenant_id, turn.requester, connector.url, reach.listed_for, tools)
         return tools
 
-    async def _list(self, turn: RelayTurn, connector: Connector, token: str) -> Tools:
-        tools = await self._upstream_tools(turn, connector, token)
+    async def _list(self, turn: RelayTurn, connector: Connector, reach: _Reach) -> Tools:
+        tools = await self._upstream_tools(turn, connector, reach)
         return tuple(t for t in tools if connector.permission(str(t["name"])) != "disabled")
 
     async def _find(
-        self, turn: RelayTurn, connector: Connector, token: str, name: str
+        self, turn: RelayTurn, connector: Connector, reach: _Reach, name: str
     ) -> dict[str, JsonValue] | None:
         for fresh in (False, True):
             if fresh:
                 # An unknown name may be a tool added since the cached list: list once more.
                 self._tools.drop(turn.tenant_id, turn.requester, connector.url)
-            tools = await self._list(turn, connector, token)
+            tools = await self._list(turn, connector, reach)
             found = next((t for t in tools if t.get("name") == name), None)
             if found is not None:
                 return found
@@ -1001,21 +1090,21 @@ class ConnectorRelay:
         turn: RelayTurn,
         origin: TurnOriginRow,
         connector: Connector,
-        token: str,
+        reach: _Reach,
         params: Mapping[str, JsonValue],
         progress: _RelayProgress,
     ) -> dict[str, JsonValue]:
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or not isinstance(args, dict):
             return _tool_text(REFUSED_TEXT)
-        tool = await self._find(turn, connector, token, name)
+        tool = await self._find(turn, connector, reach, name)
         if tool is None:
             return _tool_text(REFUSED_TEXT)
         schema = tool.get("inputSchema")
         if isinstance(schema, dict) and (problem := schema_problem(schema, args)) is not None:
             return _tool_text(problem)
         if turn.confirmed_call_id is not None:
-            return await self._run_confirmed(turn, connector, token, name, args, progress)
+            return await self._run_confirmed(turn, connector, reach, name, args, progress)
         call = ToolCall(
             tool_use_id=f"relay-{uuid.uuid4()}",
             server_name=connector.key,
@@ -1052,10 +1141,13 @@ class ConnectorRelay:
             log.info("connector_relay.call_refused", server_key=connector.key, tool=name)
             return _tool_text(decision.text or REFUSED_TEXT)
         if verdict == "ask" and turn.carded:
-            return await self._ask(turn, origin, connector, name, args)
+            if reach.signed and reach.asked is None:
+                # The pressed call could name nobody: refused now, not after the press.
+                return _tool_text(REFUSED_TEXT)
+            return await self._ask(turn, origin, connector, name, args, asked=reach.asked)
         # Uncarded, the harness asked the person in-process before calling (its tool policy).
         # Daimon cannot verify that: it trusts the operator who runs the harness.
-        async with self._open(connector.url, token) as upstream:
+        async with reach.open() as upstream:
             progress.dispatched = True
             return await upstream.call_tool_result(name, args)
 
@@ -1066,6 +1158,8 @@ class ConnectorRelay:
         connector: Connector,
         name: str,
         args: dict[str, JsonValue],
+        *,
+        asked: dict[str, str | None] | None,
     ) -> dict[str, JsonValue]:
         if not deployment_on(self._settings, "host_call_gate", turn.platform):
             return _tool_text(REFUSED_TEXT)
@@ -1097,6 +1191,7 @@ class ConnectorRelay:
                     "server_key": connector.key,
                     "args": args,
                     "admin": False,
+                    **({ASKED: asked} if asked is not None else {}),
                 },
                 expires_at=now + timedelta(seconds=timeout),
             )
@@ -1112,7 +1207,7 @@ class ConnectorRelay:
         self,
         turn: RelayTurn,
         connector: Connector,
-        token: str,
+        reach: _Reach,
         name: str,
         args: dict[str, JsonValue],
         progress: _RelayProgress,
@@ -1134,6 +1229,7 @@ class ConnectorRelay:
                 await revoke_mcp_token(session, jti=turn.token_jti, now=now)
         if row is None:
             return _tool_text(REFUSED_TEXT)
+        progress.card_taken = True
         policy = self._settings.tool_safety
         denied_key = operator_denied_key(policy, server_name=connector.key, tool_name=name)
         # Another server's entry counts only with tool safety on, as in the decider.
@@ -1147,7 +1243,7 @@ class ConnectorRelay:
         status: cards.Finished = "failed"
         outcome = host_calls.CRASHED_TEXT
         try:
-            async with self._open(connector.url, token) as upstream:
+            async with reach.open() as upstream:
                 progress.dispatched = True
                 result = await upstream.call_tool_result(name, args)
             status = "failed" if result.get("isError") is True else "applied"
@@ -1286,6 +1382,7 @@ def build_connector_relay(
     public_url: str,
     *,
     signed_door: SignedDoor | None = None,
+    signed: SignedServers | None = None,
     calls: CallLog | None = None,
 ) -> ConnectorRelay:
     """The relay over this server's runtime: the agent's source spec, R1 tokens, own cards."""
@@ -1380,6 +1477,7 @@ def build_connector_relay(
         post_card=post_card,
         world=runtime.eval_world,
         signed_door=signed_door,
+        signed=signed,
         load_hosted_agent=load_hosted_agent,
         calls=calls,
     )

@@ -30,6 +30,7 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.identity_relay import (
     RELAY_METHODS,
     RELAY_ROUTE,
+    SignedServers,
     TurnWait,
     _relay_reads,
     build_identity_relay_route,
@@ -773,20 +774,22 @@ async def through_relay(
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
-            servers=servers,
+            SignedServers(
+                servers=servers,
+                sessionmaker=fx.runtime.session_factory,
+                tokens=_WatchSigner(
+                    Ed25519PrivateKey.from_private_bytes(b"\x01" * 32), door_names=frozenset()
+                )
+                if signed
+                else None,
+                bearers=None if signed else {name: SecretStr(TOKEN) for name in servers},
+                clients={name: httpx.AsyncClient(transport=fx.transport) for name in servers},
+                clock=(lambda: datetime(2026, 1, 1, tzinfo=UTC))
+                if signed
+                else (lambda: datetime.now(UTC)),
+                public_url=OS_URL,
+            ),
             auth=DaimonJWTVerifier(secret=secret.encode(), sessionmaker=fx.runtime.session_factory),
-            sessionmaker=fx.runtime.session_factory,
-            tokens=_WatchSigner(
-                Ed25519PrivateKey.from_private_bytes(b"\x01" * 32), door_names=frozenset()
-            )
-            if signed
-            else None,
-            bearers=None if signed else {name: SecretStr(TOKEN) for name in servers},
-            clients={name: httpx.AsyncClient(transport=fx.transport) for name in servers},
-            clock=(lambda: datetime(2026, 1, 1, tzinfo=UTC))
-            if signed
-            else (lambda: datetime.now(UTC)),
-            public_url=OS_URL,
         ),
         methods=RELAY_METHODS,
     )

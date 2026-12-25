@@ -32,6 +32,7 @@ from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losse
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mcp_hold import step_tools_for
+from daimon.core.own_tools import ROOM_WINDOW_TOOLS, list_reads_rooms
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
@@ -40,6 +41,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.isolated_chat import isolated_chat, isolated_target
 from daimon.core.turn.provider_env import carries_keys
 from daimon.core.turn.stage_timing import stage_timer
+from daimon.core.turn.unattended_capabilities import session_reads_windows
 from mux.contracts.config import CapabilityRequirement, ConfigRevision, ThreadMode
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, ResourceRef, SkillRef
@@ -512,6 +514,7 @@ def relayed_connectors(
     public_url: str,
     receivers: tuple[str, ...] = (),
     on_name_conflict: Callable[[str], None] | None = None,
+    on_over_limit: Callable[[Sequence[str]], None] | None = None,
 ) -> tuple[MCPConnection, ...]:
     """The target's declared receivers and source connectors, in mount order.
 
@@ -520,7 +523,8 @@ def relayed_connectors(
 
     Each shares Daimon's turn credential (`connector_relay.daimon_destination`) and
     sits under its URL, as mux's shared-credential contract needs. A connector Gemini
-    could not tell apart, or one past OpenAI's metadata room, stays a named loss.
+    could not tell apart, or one past OpenAI's metadata room, stays a named loss;
+    `on_over_limit` hears the latter's names.
     """
     from daimon.core.connector_relay import connectors_of, relay_url
     from mux.drivers.gemini import native_server_name
@@ -551,13 +555,15 @@ def relayed_connectors(
         natives = [native_server_name(n) for n in (DAIMON_SERVER_NAME, *names)]
         names = [n for n in names if natives.count(native_server_name(n)) == 1]
     relayed: list[MCPConnection] = []
-    for name in names:
+    for index, name in enumerate(names):
         connection = MCPConnection(
             name=name, url=relay_url(public_url, name), credential_ref=daimon.credential_ref
         )
         if provider == PERSISTENT_WORKSPACE.provider and not fits_shared_credential(
             (daimon, *relayed, connection)
         ):
+            if on_over_limit is not None:
+                on_over_limit(names[index:])
             break
         relayed.append(connection)
     return tuple(relayed)
@@ -1227,6 +1233,11 @@ async def _capture_source_capabilities(
                 if isinstance(current_intake_execution.get(), WorkflowExecution)
                 else frozenset[str]()
             )
+            # A routine's run is listed the window tools too, as its Claude session is.
+            if session_reads_windows(
+                "routine", platform=request.platform, hold=request.admission.hold
+            ) and list_reads_rooms(inputs.mcp_tools):
+                step_tools |= ROOM_WINDOW_TOOLS - hidden
             connection = servers[0].model_copy(
                 update={
                     "credential_ref": reference,
@@ -1258,6 +1269,7 @@ async def _capture_source_capabilities(
                     request.admission.agent.id,
                 )
             )
+            over_limit: list[str] = []
             relayed = relayed_connectors(
                 spec,
                 connection,
@@ -1275,7 +1287,16 @@ async def _capture_source_capabilities(
                 )
                 else (),
                 on_name_conflict=name_conflict,
+                on_over_limit=over_limit.extend,
             )
+            if over_limit and not capability_preview:
+                log.warning(
+                    "connector_relay.names_over_limit",
+                    tenant_id=str(source.tenant_id),
+                    agent_id=str(source.agent_id),
+                    count=len(over_limit),
+                    names=over_limit,
+                )
             mounted = {f"mcp_server:{server.name}" for server in relayed}
             connector_losses = tuple(c for c in connector_losses if c not in mounted)
             # The provider's built-in skills (docx, pptx, ...) have no bytes to
@@ -1424,6 +1445,7 @@ async def _capture_source_capabilities(
                     session_skills=session_skills,
                     skill_names=names,
                     provider_execution=template and bool(mapped_tools),
+                    over_limit_connectors=tuple(over_limit),
                 )
             )
         if len({item.target.model.model_dump_json() for item in represented}) != len(represented):

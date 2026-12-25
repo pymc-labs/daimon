@@ -21,7 +21,11 @@ import structlog
 from daimon.core.channel_backend import load_backend_agent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.infrastructure_cost import known_infrastructure_usd
-from daimon.core.mcp_auth import OPENAI_TEMPLATE_MCP_LABEL, resolve_agent_mcp_credential
+from daimon.core.mcp_auth import (
+    OPENAI_PINNED_MCP_LABEL,
+    OPENAI_TEMPLATE_MCP_LABEL,
+    resolve_agent_mcp_credential,
+)
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.pricing import provider_prices
 from daimon.core.provider_key_gate import ProviderKey
@@ -329,7 +333,10 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
 
     # A shared thread's copy runs as its owner (`scope`); each asker mints its own.
     template_mcp = TemplateMCPCredential(
-        request, caller_scope(request), label=OPENAI_TEMPLATE_MCP_LABEL, session_scope=scope
+        request,
+        caller_scope(request),
+        label=OPENAI_TEMPLATE_MCP_LABEL if mcp_template else OPENAI_PINNED_MCP_LABEL,
+        session_scope=scope,
     )
 
     def check(config: ConfigRevision, authorized: Scope) -> None:
