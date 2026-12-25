@@ -1,7 +1,7 @@
 """Post-delete and deleted-state container builders. No views attached.
 
-No accent colour: the titles ("Account deleted", "Deletion incomplete") say
-the state. Both are controls-less by construction (no ActionRows).
+No accent colour: the title ("Account deleted") says the state. Both are
+controls-less by construction (no ActionRows).
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def build_post_delete_container(
     checklist = "\n".join(rows)
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
         layout.header(
-            "⚠ Deletion incomplete" if result.incomplete else "✅ Account deleted",
+            "✅ Account deleted",
             subtext=(
                 f"Your {bot_display_name} account has been deleted.\n"
                 f"-# You can start again by using {bot_display_name}."

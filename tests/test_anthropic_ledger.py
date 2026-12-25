@@ -9,6 +9,8 @@ import httpx
 import pytest
 from daimon.testing.anthropic_ledger import recording_client
 from daimon.testing.mcp_sign_ins import SignInVaults
+from daimon.testing.sim.anthropic import AnthropicAPI
+from daimon.testing.sim.script import Script
 from mux.testing.drivers.anthropic.ma import FakeMAState, ma_agent, make_fake_ma_handler
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -219,6 +221,15 @@ def agents_probe():
 async def test_the_agents_probe_sees_the_facts_it_expects(agents_probe) -> None:
     seen = await agents_probe.look("test", httpx.MockTransport(_Workspace()))
     assert seen == json.loads(Path(agents_probe.__file__).with_suffix(".json").read_text())
+
+
+async def test_the_sessions_probe_and_the_stand_in_agree() -> None:
+    probe = _probe("anthropic_sessions")
+    api = AnthropicAPI(Script())
+    api.route("DELETE", "/v1/environments/([^/]+)", lambda _r, _m: httpx.Response(200, json={}))
+    seen = await probe.look("test", httpx.MockTransport(api.handle))
+    assert seen == json.loads(Path(probe.__file__).with_suffix(".json").read_text())
+    assert not api.violations
 
 
 async def test_the_vaults_probe_and_the_stand_in_agree() -> None:

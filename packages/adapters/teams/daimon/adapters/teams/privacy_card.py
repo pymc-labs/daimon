@@ -144,7 +144,7 @@ def post_delete_card(result: AccountPurgeResult, *, bot: str) -> AdaptiveCard:
     if result.receiver_cleanup_queued:
         lines.append(RECEIVER_DELETE_RECEIPT)
     return text_card(
-        "⚠ Deletion incomplete" if result.incomplete else "✅ Account deleted",
+        "✅ Account deleted",
         f"Your {bot} account has been deleted.",
         f"You can start again by using {bot}.",
         *lines,

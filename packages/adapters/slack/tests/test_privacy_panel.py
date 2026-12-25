@@ -58,7 +58,7 @@ def test_post_delete_copy(display_name: str, shown: str, queued: bool, memory_le
     view = build_post_delete_view(result, display_name=display_name)
     heading = view["blocks"][0]["text"]["text"]
     rows = view["blocks"][2]["text"]["text"]
-    title = "⚠ Deletion incomplete" if memory_left else "✅ Account deleted"
+    title = "✅ Account deleted"
     assert view["title"]["text"] == title
     assert heading == (
         f"*{title}*\nYour {shown} account has been deleted.\nYou can start again by using {shown}."

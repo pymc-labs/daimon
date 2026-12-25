@@ -182,7 +182,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: How long a person waits for their vaults, and then for their memories, to be deleted.
-ANSWER_WAIT_S = 10.0
+#: Listing the vaults of a large workspace took 13.8 s (observed 2026-12-25).
+VAULTS_WAIT_S = 20.0
+MEMORY_WAIT_S = 10.0
 
 log = structlog.get_logger()
 
@@ -291,11 +293,6 @@ class AccountPurgeResult(BaseModel):
     vaults_left: bool = False
     memory_left: bool = False
     conversations_left: bool = False
-
-    @property
-    def incomplete(self) -> bool:
-        """A step that should be done by now is not. Conversations always take longer."""
-        return self.vaults_left or self.memory_left
 
     def still_deleting(self, display_name: str) -> list[str]:
         """The line for what is left at Anthropic, or none."""
@@ -807,10 +804,11 @@ async def purge_account(
 
     The local transaction retains the account and all principal tenant IDs in
     a durable MA deletion work item. When `anthropic` is provided, the account's
-    vaults and personal memories are deleted after commit, each for at most
-    `ANSWER_WAIT_S`, so the person has an answer soon. The scheduler deletes what is
-    left (`sweep_privacy_session_deletes`), and always the conversations: finding them
-    means listing every session of every agent, which can take minutes.
+    vaults and personal memories are deleted after commit, for at most
+    `VAULTS_WAIT_S` and `MEMORY_WAIT_S`, so the person has an answer soon.
+    The scheduler deletes what is left (`sweep_privacy_session_deletes`), and always the
+    conversations: finding them means listing every session of every agent, which can
+    take minutes.
     Sessions are enumerated across EVERY linked-principal tenant —
     `principal_links` permits an account to span tenants.
     Other providers' sessions go through `delete_provider`, by default
@@ -832,7 +830,7 @@ async def purge_account(
     client = anthropic if anthropic is not None and anthropic_configured(anthropic) else None
     if client is not None:
         try:
-            async with asyncio.timeout(ANSWER_WAIT_S):
+            async with asyncio.timeout(VAULTS_WAIT_S):
                 vaults_left = not await _delete_owed_vaults(
                     client, sm, account_ids=(account_id,), legacy_anthropic=legacy_anthropic
                 )
@@ -847,7 +845,7 @@ async def purge_account(
         log.warning("purge.provider_sessions_failed", account_id=str(account_id), exc_info=True)
     if client is not None:
         try:
-            async with asyncio.timeout(ANSWER_WAIT_S):
+            async with asyncio.timeout(MEMORY_WAIT_S):
                 memory_left = not await delete_personal_memory_stores_for_account(
                     client, sm, account_id=account_id
                 )

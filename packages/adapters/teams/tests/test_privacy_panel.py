@@ -126,7 +126,7 @@ def test_post_delete_card_copy(queued: bool, memory_left: bool) -> None:
     lines = [item["text"] for item in card.model_dump()["body"] if item.get("text")]
     rendered = "\n".join(lines)
     assert lines[:3] == [
-        "⚠ Deletion incomplete" if memory_left else "✅ Account deleted",
+        "✅ Account deleted",
         "Your research-bot account has been deleted.",
         "You can start again by using research-bot.",
     ]

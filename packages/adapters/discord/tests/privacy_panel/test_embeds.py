@@ -37,8 +37,7 @@ def test_post_delete_container_reports_saved_receiver_requests(
         conversations_left=True,
     )
     rendered = _joined_text(build_post_delete_container(result, bot_display_name="research-bot"))
-    title = "## ⚠ Deletion incomplete" if memory_left else "## ✅ Account deleted"
-    assert rendered.splitlines()[0] == title
+    assert rendered.splitlines()[0] == "## ✅ Account deleted"
     assert rendered.count("Your research-bot account has been deleted.") == 1
     assert rendered.count("You can start again by using research-bot.") == 1
     (left,) = result.still_deleting("research-bot")

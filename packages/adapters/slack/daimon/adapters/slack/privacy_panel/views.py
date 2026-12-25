@@ -334,7 +334,7 @@ def build_post_delete_view(
         "• The GitHub-side OAuth authorization stays on your GitHub account"
         " — revoke it at github.com/settings/applications.",
     ]
-    title = "⚠ Deletion incomplete" if result.incomplete else "✅ Account deleted"
+    title = "✅ Account deleted"
     introduction = (
         f"*{title}*\n"
         f"Your {escape_mrkdwn(display_name)} account has been deleted.\n"

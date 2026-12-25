@@ -1632,7 +1632,7 @@ async def test_purge_account_leaves_the_sessions_to_the_sweep(
     assert isinstance(result, AccountPurgeResult), "must return AccountPurgeResult"
     assert result.db.accounts == 1, "DB purge must still delete the account row"
     assert result.db.cli_principals == 1, "DB purge must still delete the cli principal"
-    assert result.conversations_left and not result.incomplete
+    assert result.conversations_left and not result.vaults_left
     from structlog.testing import capture_logs
 
     with capture_logs() as logs:
@@ -2073,7 +2073,7 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
         anthropic=client,
     )
 
-    assert not report.incomplete
+    assert not report.vaults_left
     await sweep_privacy_session_deletes(client, db_session_factory)
     assert set(deleted_session_ids) == {
         "sesn_agent_tenantA_0",

@@ -163,9 +163,10 @@ Deletion covers every server, workspace and organisation linked to your
 account in this deployment. Daimon also deletes what Anthropic keeps for you.
 First go the vaults, with your tool-server sign-ins and copies of agents' shared
 keys, including vaults Daimon no longer uses. Your conversations go afterwards,
-because finding them can take some minutes. Daimon tells you what it is still
-deleting, and tries again if that fails. It tries once to delete your
-conversations stored at OpenAI. The operator can check there and remove the rest.
+because finding them can take some minutes. That includes conversations Daimon
+had archived. Daimon tells you what it is still deleting, and tries again if that
+fails. It tries once to delete your conversations stored at OpenAI. The operator
+can check there and remove the rest.
 Google offers no delete for stored Gemini conversations, so Google keeps them
 for its own retention period.
 

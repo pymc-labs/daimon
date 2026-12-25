@@ -430,7 +430,7 @@ async def delete_sessions_for_account(
     """Hard-delete every MA session tagged for `account_id` under `tenant_id`.
 
     Enumeration: list the tenant's live and archived agents, then
-    sessions.list(agent_id=...) per agent, client-side filter on
+    sessions.list(agent_id=...) per agent, archived ones included, client-side filter on
     metadata[MA_METADATA_KEY_ACCOUNT] == str(account_id). Best-effort:
     per-session failures are counted, not raised. 404 = already gone
     (idempotent), counted as deleted.

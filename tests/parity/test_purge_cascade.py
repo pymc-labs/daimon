@@ -108,7 +108,7 @@ async def test_purge_account_full_cascade(
     assert result.db.platform_principals == 1, (
         f"{driver.param_id}: DB purge must delete the platform principal row"
     )
-    assert result.conversations_left and not result.incomplete, driver.param_id
+    assert result.conversations_left and not result.vaults_left, driver.param_id
     assert not deleted, f"{driver.param_id}: the person does not wait for the sessions"
     await sweep_privacy_session_deletes(build_fake_anthropic(router.dispatch), db_session_factory)
     assert len(deleted) == _SESSIONS_COUNT, (
@@ -148,9 +148,9 @@ def test_every_chat_app_says_what_is_still_being_deleted(
 ) -> None:
     done = AccountPurgeResult(db=PurgeReport(accounts=1), conversations_left=True)
     shown = json.dumps(receipt(done), ensure_ascii=False)
-    assert "✅ Account deleted" in shown and "Your Daimon account has been deleted." in shown
     assert done.still_deleting("Daimon")[0] in shown
-    left = done.model_copy(update={"vaults_left": True})
-    shown = json.dumps(receipt(left), ensure_ascii=False)
-    assert "⚠ Deletion incomplete" in shown
-    assert left.still_deleting("Daimon")[0] in shown
+    left = done.model_copy(update={"vaults_left": True, "memory_left": True})
+    slow = json.dumps(receipt(left), ensure_ascii=False)
+    assert left.still_deleting("Daimon")[0] in slow
+    for card in (shown, slow):  # the person has nothing to do in either case
+        assert "✅ Account deleted" in card and "Your Daimon account has been deleted." in card
