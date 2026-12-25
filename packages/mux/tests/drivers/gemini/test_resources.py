@@ -362,6 +362,21 @@ def test_snapshot_skips_links_and_special_files_beside_plain_file(kind: bytes) -
     assert parse_snapshot(out.getvalue()) == {"report.csv": b"data"}
 
 
+def test_snapshot_keeps_an_in_archive_hard_link_as_a_second_file() -> None:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as archive:
+        plain = tarfile.TarInfo("outputs/report.csv")
+        plain.size = 4
+        archive.addfile(plain, io.BytesIO(b"data"))
+        link = tarfile.TarInfo("outputs/report-copy.csv")
+        link.type, link.linkname = tarfile.LNKTYPE, "outputs/report.csv"
+        archive.addfile(link)
+    assert parse_snapshot(out.getvalue()) == {
+        "outputs/report.csv": b"data",
+        "outputs/report-copy.csv": b"data",
+    }
+
+
 def test_snapshot_keeps_file_after_three_thousand_other_entries() -> None:
     # Synthetic archive: the real snapshot endpoint's tar shape is exercised by the SDK test.
     files = {f"cache/{n}.txt": b"x" for n in range(3000)}

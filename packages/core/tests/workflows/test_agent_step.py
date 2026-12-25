@@ -133,6 +133,7 @@ class Listing:
 
     ids: list[str]
     session_id: str = "ses"
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> tuple[SessionOutput, ...]:
         return tuple(SessionOutput(f"file_{n}", n, "text/plain", 10) for n in self.ids)

@@ -105,6 +105,11 @@ def _anthropic() -> tuple[OutputRuntime, list[str]]:
     return AnthropicOutputRuntime(client, "sesn_1", scope=SCOPE), deleted
 
 
+def test_anthropic_runtime_declares_no_skipped_entries() -> None:
+    runtime, _ = _anthropic()
+    assert runtime.skipped_output_entries == ()
+
+
 def _snapshot(files: dict[str, bytes]) -> bytes:
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as archive:

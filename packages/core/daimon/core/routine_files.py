@@ -191,6 +191,11 @@ def file_key(file_id: str) -> str:
     return hashlib.sha256(file_id.encode()).hexdigest()[:16]
 
 
+def skipped_entry_key(path: str, kind: str) -> str:
+    """Use the existing hash-key shape so saved lane snapshots stay a list of strings."""
+    return file_key(f"skipped:{kind}:{path}")
+
+
 async def stage_files(
     sessions: async_sessionmaker[AsyncSession],
     outputs: OutputRuntime | None,
@@ -215,7 +220,11 @@ async def stage_files(
         return files, notices
     try:
         listed = [m for m in await outputs.list_outputs() if file_key(m.id) not in earlier]
-        skipped = getattr(outputs, "skipped_output_entries", ())
+        skipped = [
+            (path, kind)
+            for path, kind in outputs.skipped_output_entries
+            if skipped_entry_key(path, kind) not in earlier
+        ]
         if skipped:
             notices.append(skipped_entries_notice(skipped))
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send

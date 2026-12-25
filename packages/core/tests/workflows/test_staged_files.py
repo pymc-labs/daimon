@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from daimon.core.headless_runner import LaneFiles
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.routine_files import (
     PREFIX,
@@ -29,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 class _Outputs:
     session_id = "ses_provider"
     settles = False
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> tuple[SessionOutput, ...]:
         return (SessionOutput("a1", "report.csv", "text/csv", 4),)
@@ -44,6 +46,19 @@ class _SkippedOutputs(_Outputs):
     skipped_output_entries = (("outputs/linked.csv", "link"),)
 
 
+async def test_lane_snapshot_remembers_skipped_links() -> None:
+    saved: list[frozenset[str]] = []
+
+    async def take(keys: frozenset[str]) -> None:
+        saved.append(keys)
+
+    lane = LaneFiles(take=take)
+    await lane.snapshot(_SkippedOutputs())
+    expected = frozenset({file_key("a1"), file_key("skipped:link:outputs/linked.csv")})
+    assert lane.keys == expected
+    assert saved == [expected]
+
+
 async def test_staging_keeps_plain_file_and_names_skipped_link(
     db_session: AsyncSession,
 ) -> None:
@@ -55,6 +70,17 @@ async def test_staging_keeps_plain_file_and_names_skipped_link(
     )
     assert [file.filename for file in files] == ["report.csv"]
     assert notes == ["`linked.csv` could not be sent because they were links."]
+
+
+async def test_staging_does_not_repeat_a_link_held_before_the_step(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    earlier = {file_key("a1"), file_key("skipped:link:outputs/linked.csv")}
+    files, notes = await stage_files(
+        world.sm, _SkippedOutputs(), tenant_id=world.tenant_id, step=True, earlier=earlier
+    )
+    assert files == [] and notes == []
 
 
 async def test_staged_files_when_posted_twice_then_stay_until_their_run_is_deleted(

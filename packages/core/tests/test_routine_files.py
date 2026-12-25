@@ -241,6 +241,7 @@ class _Outputs:
 
     session_id = "ses_provider"
     settles = False
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     def __init__(self, files: dict[SessionOutput, bytes]) -> None:
         self.files = files

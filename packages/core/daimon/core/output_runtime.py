@@ -46,6 +46,8 @@ class SessionOutput:
 class OutputRuntime(Protocol):
     """One session's outputs, bound to its provider and the turn's scope."""
 
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
+
     @property
     def session_id(self) -> str: ...
 
@@ -65,6 +67,7 @@ class OutputRuntime(Protocol):
 
 class AnthropicOutputRuntime:
     settles = True
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     def __init__(self, client: AsyncAnthropic, session_id: str, *, scope: Scope) -> None:
         self._client = client

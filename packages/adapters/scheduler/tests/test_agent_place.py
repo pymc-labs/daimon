@@ -451,6 +451,7 @@ class _Outputs:
     """A provider session's workspace holding a file, and one over the upload limit."""
 
     session_id = "prov_ses"
+    skipped_output_entries: tuple[tuple[str, str], ...] = ()
 
     async def list_outputs(self) -> list[Any]:
         meta = SimpleNamespace(

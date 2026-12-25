@@ -76,6 +76,23 @@ def parse_snapshot(
                 if path in seen or member.size < 0 or member.size > MAX_SNAPSHOT_MEMBER_BYTES:
                     raise ValueError("unsafe archive member")
                 seen.add(path)
+                if member.islnk():
+                    if member.size != 0:
+                        raise ValueError("hard link member carries data")
+                    try:
+                        target = files.get(relative_path(member.linkname))
+                    except ValueError:
+                        target = None
+                    if target is not None:
+                        # Tar may write the second of two equal names as a hard link.
+                        # Reuse bytes already read from this archive; never follow a path.
+                        total += len(target)
+                        if total > MAX_SNAPSHOT_BYTES:
+                            raise ValueError("unsafe archive member")
+                        files[path] = target
+                    elif skipped is not None:
+                        skipped.append((path, "link"))
+                    continue
                 if not member.isfile():
                     if skipped is not None:
                         skipped.append(
