@@ -33,6 +33,7 @@ from daimon.core._models import (
     TenantAccessPolicyRecord,
 )
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.call_place import CallPlace, of_personal
 from daimon.core.door_registration import eligible_door_registrations
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
@@ -51,6 +52,7 @@ from daimon.core.place_decision import (
     Unreadable,
     calculate_place_in,
     decide_operation,
+    room_space_binding,
     rule_for,
 )
 from daimon.core.scope import ChannelScopeRef
@@ -85,7 +87,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 from structlog.testing import capture_logs
 
-from .stores.test_discord_raw_facts import FACTS, GENERAL, SMALL
+from .stores.test_discord_raw_facts import FACTS, GENERAL, SMALL, TEAM, THREAD
 
 NOW = datetime(2026, 12, 12, 18, 0, tzinfo=UTC)
 ASKER = "730000000000000001"
@@ -220,6 +222,131 @@ async def _on(sessions: Sessions, world: World, *rules: AgentToolRuleRecord) -> 
         s.add_all(rules)
 
 
+OTHER_ROLE = "710000000000000002"
+#: How the policy may name Spaces for `GENERAL`, `SMALL` and its thread: the authored Spaces,
+#: other policy parts, and the pins the stored rows hold when they differ from the policy's.
+SPACE_LAYOUTS: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, tuple[str, ...]]]] = {
+    "none": ({}, {}, {}),
+    "pinned": ({"north": {"member_roles": [TEAM], "rooms": [GENERAL, SMALL]}}, {}, {}),
+    "a reader outside": ({"north": {"member_roles": [OTHER_ROLE], "rooms": [GENERAL]}}, {}, {}),
+    "a guest reads": (
+        {"north": {"member_roles": [OTHER_ROLE], "guest_roles": [TEAM], "rooms": [GENERAL]}},
+        {},
+        {},
+    ),
+    "pinned elsewhere in the rows": (
+        {
+            "north": {"member_roles": [TEAM], "rooms": [GENERAL]},
+            "south": {"member_roles": [TEAM], "rooms": [SMALL]},
+        },
+        {},
+        {"north": (SMALL,), "south": (GENERAL,)},
+    ),
+    "unpinned": ({"north": {"member_roles": [TEAM]}}, {}, {}),
+    "unpinned beside a pin": (
+        {
+            "north": {"member_roles": [TEAM], "rooms": [SMALL]},
+            "south": {"member_roles": [TEAM]},
+        },
+        {},
+        {},
+    ),
+    "ambiguous": (
+        {"north": {"member_roles": [TEAM]}, "south": {"member_roles": [TEAM]}},
+        {},
+        {},
+    ),
+    "no internal reader": (
+        {"north": {"member_roles": [TEAM]}},
+        {"internal_role_ids": [OTHER_ROLE]},
+        {},
+    ),
+    "kept apart": (
+        {"north": {"member_roles": [TEAM]}},
+        {"channel_rules": {GENERAL: {"readers": "own", "writers": "own"}}},
+        {},
+    ),
+}
+
+
+@pytest.mark.parametrize("hold", ["off", "on"])
+@pytest.mark.parametrize("layout", SPACE_LAYOUTS)
+async def test_the_room_s_space_is_the_one_the_place_decision_finds(
+    world: World, committing_sessionmaker: Sessions, layout: str, hold: str
+) -> None:
+    """For a person every Space admits, a fitting place opens the room's Space, a place that
+    does not fit has none, and a place not known has an unknown one."""
+    authored, parts, stored = SPACE_LAYOUTS[layout]
+    policy = from_yaml_spaces(authored)
+    pins = {n: tuple(cast("dict[str, Any]", sp)["rooms"]) for n, sp in policy["spaces"].items()}
+    facts = dataclasses.replace(
+        FACTS,
+        members=(raw_facts.Member(ASKER, (TEAM, OTHER_ROLE)), *FACTS.members[1:]),
+    )
+    rooms = {
+        GENERAL: audience_facts.StoredRoom(RoomFacts(contained=False, narrow=False)),
+        SMALL: audience_facts.StoredRoom(RoomFacts(contained=False, narrow=True)),
+        THREAD: audience_facts.StoredRoom(
+            RoomFacts(contained=False, narrow=True), SMALL, public_thread=True
+        ),
+    }
+    async with committing_sessionmaker.begin() as s:
+        await _switch(s, world.tenant_id, "on")
+        await _switch(s, world.tenant_id, hold, "audience_hold")
+        await set_access_policy(
+            s,
+            tenant_id=world.tenant_id,
+            policy=TenantAccessPolicy.model_validate(
+                {**policy, "internal_role_ids": [TEAM], **parts}
+            ),
+        )
+        await put_named_spaces(s, tenant_id=world.tenant_id, rooms=stored or pins)
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=world.tenant_id, rooms=rooms, now=NOW, fresh_until=NOW + timedelta(1)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
+        )
+
+    room = world.turn
+    calls = {
+        "general": room,
+        "small": dataclasses.replace(room, room_id=SMALL),
+        "thread": dataclasses.replace(room, room_id=SMALL, thread_id=THREAD, public_thread=True),
+        "unlisted public thread": dataclasses.replace(room, thread_id="9", public_thread=True),
+        "unlisted private thread": dataclasses.replace(room, thread_id="9"),
+        "unknown room": dataclasses.replace(room, room_id="9"),
+        "unknown caller": CallPlace.unknown(world.tenant_id, "discord"),
+    }
+    seen: set[str | None] = set()
+    for name, call in calls.items():
+        for at in (NOW, NOW + timedelta(2)):
+            found = await _decide(committing_sessionmaker, call, at=at)
+            if isinstance(found, Placed):
+                expected = found.spaces[0].name if found.fits else ""
+            else:
+                assert isinstance(found, Unplaced), found
+                expected = None
+            label = await room_space_binding(committing_sessionmaker, call, clock=_clock(at))
+            assert label == expected, (name, at, found.reason)
+            seen.add(label)
+    assert None in seen and len(seen) > 1, "both a known and an unknown room were compared"
+
+
+async def test_the_room_s_space_is_read_without_the_whole_place_decision(
+    world: World, committing_sessionmaker: Sessions
+) -> None:
+    """It runs before each post and edit: no tool rules, room audiences or linked accounts."""
+    await _on(committing_sessionmaker, world)
+    async with committing_sessionmaker.begin() as s:
+        await _name_spaces(s, world.tenant_id)
+    engine = cast("AsyncEngine", committing_sessionmaker.kw["bind"])
+    with statements(engine) as seen:
+        await room_space_binding(committing_sessionmaker, world.turn, clock=_clock())
+    for table in ("agent_tool_rule", "discord_channel_audience", "platform_principals"):
+        assert not any(table in sql for sql in seen), table
+
+
 # ---- Off and Report only ----------------------------------------------------------------------
 
 
@@ -247,6 +374,7 @@ async def test_off_and_report_only_read_the_switch_alone(
     with statements(engine) as seen:
         found = await _decide(sessions, world.turn)
     assert found == Off(world.turn, OPERATION), found
+    assert await room_space_binding(sessions, world.turn, clock=_clock()) is None
     limit = f"SET LOCAL statement_timeout = {place_decision.SWITCH_STATEMENT_TIMEOUT_MS}"
     assert len(seen) == 3 and seen[0] == limit, seen
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -14,19 +16,23 @@ from daimon.adapters.discord.routine_delivery import make_discord_routine_poster
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.agent_post_identity import fallback_name_prefix
+from daimon.core.audience_refusal import AUDIENCE_STOPPED, ROOM_ACCESS_STOPPED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.routine_files import OUTBOX_FILES, PREFIX, RoutineFile, RoutinePayload
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import list_posts_in
 from daimon.core.stores.domain import FeatureTarget, RoutineRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, stage_upload
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
-from daimon.core.stores.routines import record_result
+from daimon.core.stores.routines import FAILURE_NOTICE, record_result
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.room_spaces import put_room_in_space
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _GUILD = 424242
@@ -1583,19 +1589,169 @@ async def test_a_held_fire_posts_in_a_thread_under_its_contained_room(
     thread.send.assert_awaited_once()
 
 
+@pytest.mark.parametrize("space_binding", [None, "north"])
 async def test_an_unheld_result_is_not_posted_in_a_room_outsiders_can_now_read(
     audience: _Audience,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    space_binding: str | None,
 ) -> None:
     audience.contained = {"555"}
-    row = await _stored(db_session, {"held": False})
+    row = await _stored(db_session, {"held": False, "space_binding": space_binding})
     channel = _text_channel()
     dms = _Dms()
     outcome = await _poster(db_session_factory, channel, dms=dms)(row)
-    assert (outcome.status, outcome.note) == ("skipped", "audience_contained")
+    assert (outcome.status, outcome.note) == ("skipped", AUDIENCE_STOPPED)
     channel.send.assert_not_awaited()
     assert dms.sent == []
+
+
+@pytest.mark.parametrize("place", ["channel", "thread", "unlisted thread"])
+@pytest.mark.parametrize(
+    ("made_in", "room_now", "posts"),
+    [
+        ("north", "north", True),
+        ("north", "south", False),
+        ("north", None, False),
+        ("north", "facts unknown", True),
+        (None, "south", False),
+        (None, None, False),
+        (None, "facts unknown", True),
+    ],
+)
+async def test_a_result_enters_only_a_room_of_the_space_it_was_made_in(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    place: str,
+    made_in: str | None,
+    room_now: str | None,
+    posts: bool,
+) -> None:
+    """The room's facts and the owner are real rows. A thread has its parent's Space, also
+    when it is archived and no longer listed."""
+    in_thread = place != "channel"
+    row = await _stored(
+        db_session,
+        {"held": False} | ({"space_binding": made_in} if made_in is not None else {}),
+        **({"destination_kind": "thread", "channel_id": "444"} if in_thread else {}),
+    )
+    tenant = await get_tenant(db_session, row.tenant_id)
+    assert tenant is not None
+    await make_platform_principal(
+        db_session,
+        platform="discord",
+        external_id="1",
+        tenant=tenant,
+        account=await make_account(db_session, tenant=tenant),
+    )
+    unknown = room_now == "facts unknown"
+    await put_room_in_space(
+        db_session,
+        tenant_id=tenant.id,
+        guild_id=str(_GUILD),
+        room="444" if in_thread else "555",
+        space="south" if unknown else room_now,
+        people=["1"],
+        threads=["555"] if place == "thread" else [],
+        now=datetime.now(UTC) - timedelta(hours=unknown),
+    )
+    await db_session.commit()
+    parent = _text_channel()
+    target = _uncached_thread(creator_in_thread=True) if in_thread else parent
+
+    dms = _Dms()
+    outcome = await _poster(
+        db_session_factory, {555: target, 444: parent} if in_thread else target, dms=dms
+    )(row)
+
+    assert (outcome.status, outcome.note) == (
+        ("delivered", None) if posts else ("skipped", ROOM_ACCESS_STOPPED)
+    )
+    assert target.send.await_count == int(posts)
+    assert dms.sent == []
+
+
+@pytest.mark.parametrize("moves", [False, True])
+async def test_a_file_stays_out_when_the_room_moves_after_the_result_text(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], moves: bool
+) -> None:
+    row = await _stored(db_session, {"held": False, "space_binding": "north"})
+    tenant = await get_tenant(db_session, row.tenant_id)
+    assert tenant is not None
+    await make_platform_principal(
+        db_session,
+        platform="discord",
+        external_id="1",
+        tenant=tenant,
+        account=await make_account(db_session, tenant=tenant),
+    )
+
+    async def put_in(session: AsyncSession, space: str) -> None:
+        await put_room_in_space(
+            session,
+            tenant_id=row.tenant_id,
+            guild_id=str(_GUILD),
+            room="555",
+            space=space,
+            people=["1"],
+            now=datetime.now(UTC),
+        )
+
+    await put_in(db_session, "north")
+    handle = await stage_upload(
+        db_session,
+        tenant_id=row.tenant_id,
+        title=ROUTINE_OUTPUT_TITLE,
+        display_filename="report.csv",
+        content_type="text/csv",
+        content=b"data",
+        now=datetime.now(UTC),
+    )
+    await db_session.commit()
+    file = RoutineFile(
+        file_id=handle, filename="report.csv", mime_type="text/csv", size_bytes=4, staged=True
+    )
+    payload = PREFIX + RoutinePayload(text="Report", files=[file]).model_dump_json()
+    sent: list[str] = []
+
+    async def send(*_args: object, **kwargs: object) -> object:
+        sent.append("file" if "file" in kwargs else "text")
+        if moves:
+            async with db_session_factory.begin() as session:
+                await put_in(session, "south")
+        return SimpleNamespace(id=9000 + len(sent))
+
+    channel = _text_channel()
+    channel.send = AsyncMock(side_effect=send)
+    job = row.model_copy(update={"delivery_note": OUTBOX_FILES, "delivery_payload": payload})
+    # The outbox settles a refused file, so the poster raises for it.
+    with pytest.raises(RuntimeError) if moves else contextlib.nullcontext():
+        await _poster(db_session_factory, channel)(job)
+    assert sent == (["text"] if moves else ["text", "file"])
+
+
+async def test_a_failure_notice_still_reaches_a_room_that_has_a_space(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """It holds Daimon's own words and nothing the run made, so it records no Space."""
+    row = await _routine(db_session)
+    await put_room_in_space(
+        db_session,
+        tenant_id=row.tenant_id,
+        guild_id=str(_GUILD),
+        room="555",
+        space="south",
+        people=["1"],
+        now=datetime.now(UTC),
+    )
+    await db_session.commit()
+    channel = _text_channel()
+    failed = row.model_copy(
+        update={"delivery_note": FAILURE_NOTICE, "delivery_payload": "This run did not finish."}
+    )
+    outcome = await _poster(db_session_factory, channel)(failed)
+    assert outcome.status == "delivered"
+    channel.send.assert_awaited_once()
 
 
 async def test_a_legacy_result_keeps_todays_logic(
@@ -1622,7 +1778,7 @@ async def test_a_legacy_result_counts_as_unheld_in_mode_on(
     channel = _text_channel()
     dms = _Dms()
     outcome = await _poster(db_session_factory, channel, dms=dms)(row)
-    assert (outcome.status, outcome.note) == ("skipped", "audience_contained")
+    assert (outcome.status, outcome.note) == ("skipped", AUDIENCE_STOPPED)
     channel.send.assert_not_awaited()
     assert dms.sent == []
 
@@ -1681,7 +1837,7 @@ async def test_an_audience_change_between_chunks_stops_the_rest_of_the_result(
     channel.send = AsyncMock(side_effect=send)
     dms = _Dms()
     outcome = await _poster(db_session_factory, channel, dms=dms)(row)
-    assert (outcome.status, outcome.note) == ("skipped", "audience_contained")
+    assert (outcome.status, outcome.note) == ("skipped", AUDIENCE_STOPPED)
     assert channel.send.await_count == 1, "the second chunk was never sent"
     assert dms.sent == []
 

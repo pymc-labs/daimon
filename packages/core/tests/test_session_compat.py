@@ -773,6 +773,22 @@ def test_an_unheld_snapshot_keeps_the_form_and_fingerprint_it_was_recorded_with(
     )
 
 
+def test_a_room_space_change_replaces_the_session_but_legacy_rooms_without_spaces_reuse() -> None:
+    legacy = make_snapshot()
+    north = make_snapshot(space_binding="north")
+    south = make_snapshot(space_binding="south")
+    assert "space_binding" not in legacy.model_dump(mode="json")
+    assert _decide_session_compatibility(recorded=legacy, desired=legacy) == ReuseAsIs()
+    assert _decide_session_compatibility(recorded=legacy, desired=north) == ReuseAsIs()
+    assert _decide_session_compatibility(recorded=north, desired=south) == ReplaceSession(
+        reasons=("space_binding",)
+    )
+    assert _decide_session_compatibility(
+        recorded=north, desired=make_snapshot(space_binding="")
+    ) == ReplaceSession(reasons=("space_binding",))
+    assert fingerprint_identity(north) != fingerprint_identity(south)
+
+
 async def test_a_managed_agents_session_is_reused_across_the_records_seam() -> None:
     """An agent read with and without the records seam gives one snapshot, so a stored session lives."""
     tenant = "00000000-0000-0000-0000-0000000000a1"

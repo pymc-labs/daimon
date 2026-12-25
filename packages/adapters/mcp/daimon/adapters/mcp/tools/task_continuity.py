@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal, cast
@@ -68,6 +68,7 @@ from daimon.core.stores.thread_agent_bindings import set_handoff_summary
 from daimon.core.stores.thread_session_lineage import request_fresh_start
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
+    get_thread_session_for_chat_grant,
     set_pending_unsaved_work,
 )
 from daimon.core.thread_handoff import (
@@ -190,6 +191,7 @@ async def _hand_off_task_impl(
     keep_provider: bool = False,
     switch: Literal["check", "commit"] | None = None,
     summary: str | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> TaskHandoffResult:
     """Bind this thread's responder to another agent, and queue its first turn when the
     person's own new message asked for the hand-off.
@@ -264,6 +266,8 @@ async def _hand_off_task_impl(
             "connection does not carry. Ask from the conversation itself."
         )
 
+    summary_space: str | None = None
+    source_found = False
     async with runtime.session_factory() as session:
         live_session = await get_live_thread_session(
             session,
@@ -272,6 +276,54 @@ async def _hand_off_task_impl(
             thread_id=origin.thread_id,
             account_id=auth.account_id,
         )
+        if (summary is not None or starts_turn) and platform == "discord":
+            source = (
+                await get_thread_session_for_chat_grant(
+                    session,
+                    tenant_id=auth.tenant_id,
+                    platform=platform,
+                    thread_id=origin.thread_id,
+                    grant=origin.chat_session_id,
+                )
+                if origin.chat_session_id is not None
+                else None
+            )
+            if source is not None:
+                source_found = True
+                summary_space = (
+                    source.effective_config.space_binding
+                    if source.effective_config is not None
+                    else None
+                )
+            else:
+                from daimon.core.stores import mux_state
+
+                binding = await mux_state.source_binding_for_origin(session, origin=origin)
+                if binding is not None:
+                    source_found = True
+                    summary_space = binding.native_refs.get("space_binding")
+        if source_found and summary_space is None and platform == "discord":
+            from daimon.core.access_policy import place_thread_id
+            from daimon.core.call_place import CallPlace
+            from daimon.core.place_decision import room_space_binding
+
+            summary_space = await room_space_binding(
+                runtime.session_factory,
+                CallPlace(
+                    auth.tenant_id,
+                    "turn",
+                    "discord",
+                    "channel",
+                    auth.account_id,
+                    auth.platform_user_id,
+                    origin.parent_channel_id,
+                    place_thread_id(origin.thread_id),
+                    public_thread=origin.public_thread,
+                    held=auth.hold.channel_id if auth.hold is not None else None,
+                    attended=origin.attended,
+                ),
+                clock=clock,
+            )
 
     # We cannot know whether the checkout is dirty without spending a turn in
     # the session, so the rule is: ask only for a meaningful choice involving loss — when a
@@ -435,6 +487,7 @@ async def _hand_off_task_impl(
                     account_id=auth.account_id,
                     from_name=origin.responder_name,
                     summary=summary,
+                    space_binding=summary_space,
                 )
             if request is not None and not (
                 # The next bind won't carry this session to the destination, so
@@ -467,6 +520,7 @@ async def _hand_off_task_impl(
                     attended=request.attended,
                     idempotency_key=request.idempotency_key,
                     requested_work=request.requested_work,
+                    source_space_binding=summary_space,
                     # A message the person posts after the one that asked supersedes it.
                     counts_from=origin.created_at,
                 )

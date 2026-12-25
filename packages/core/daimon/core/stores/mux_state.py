@@ -59,7 +59,7 @@ from daimon.core.stores import (
 from daimon.core.stores.domain import AgentBackendRevision, TurnOriginRow
 from mux.contracts.config import ConfigRevision, ResolvedBackend
 from mux.contracts.events import Event
-from mux.contracts.ids import ChannelRef, ResourceRef, Scope
+from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.receipts import OperationStatus
 from mux.contracts.resources import ProjectionSnapshot
 from mux.contracts.resources import ProviderBinding as BindingContract
@@ -481,6 +481,78 @@ async def held_lease_channel(session: AsyncSession, *, origin: TurnOriginRow) ->
             )
         )
     ).one_or_none()
+
+
+async def source_binding_for_origin(
+    session: AsyncSession, *, origin: TurnOriginRow
+) -> BindingContract | None:
+    """The hosted binding that ran this origin, for its hand-off summary's Space label.
+
+    A stamped lease identifies its slot, including a shared account-less slot. An
+    older OpenAI grant identifies its binding without using the asker's account.
+    Neither lookup grants access to the binding's conversation or files.
+    """
+    channel = ChannelRef(
+        tenant_id=str(origin.tenant_id),
+        platform=origin.platform,
+        channel_id=origin.parent_channel_id,
+    )
+    thread = ThreadRef(channel=channel, thread_id=origin.thread_id)
+    if origin.lease_holder is not None or origin.lease_fence is not None:
+        if origin.lease_holder is None or origin.lease_fence is None:
+            return None
+        try:
+            row = (
+                await session.execute(
+                    select(ThreadLease.account_id).where(
+                        ThreadLease.tenant_id == origin.tenant_id,
+                        ThreadLease.platform == origin.platform,
+                        ThreadLease.channel_id == origin.parent_channel_id,
+                        ThreadLease.thread_id == origin.thread_id,
+                        ThreadLease.active["holder"].as_string() == origin.lease_holder,
+                        ThreadLease.last_fence == origin.lease_fence,
+                    )
+                )
+            ).one_or_none()
+        except MultipleResultsFound:
+            return None
+        if row is None:
+            return None
+        slot = Slot(thread=thread, account_id=row.account_id)
+        active = await current_lease(session, slot, lock=False)
+        if isinstance(active, str) or (active[0].holder, active[0].fence) != (
+            origin.lease_holder,
+            origin.lease_fence,
+        ):
+            return None
+        return await get_binding(session, slot)
+    grant = origin.chat_session_id
+    if grant == str(origin.id):
+        # Per-turn credentials have no lease stamp. The origin's own slot is
+        # authoritative; shared threads bind the account-less slot instead.
+        for account_id in (str(origin.account_id), None):
+            binding = await get_binding(session, Slot(thread=thread, account_id=account_id))
+            if binding is not None:
+                return binding
+        return None
+    if grant is None:
+        return None
+    rows = (
+        await session.execute(
+            select(ProviderBindingSlot.account_id).where(
+                ProviderBindingSlot.tenant_id == origin.tenant_id,
+                ProviderBindingSlot.platform == origin.platform,
+                ProviderBindingSlot.channel_id == origin.parent_channel_id,
+                ProviderBindingSlot.thread_id == origin.thread_id,
+            )
+        )
+    ).all()
+    matches: list[BindingContract] = []
+    for row in rows:
+        binding = await get_binding(session, Slot(thread=thread, account_id=row.account_id))
+        if binding is not None and binding.native_refs.get("daimon_chat_session_id") == grant:
+            matches.append(binding)
+    return matches[0] if len(matches) == 1 else None
 
 
 async def current_lease(
