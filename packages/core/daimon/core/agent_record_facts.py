@@ -35,21 +35,26 @@ def project_tools(
     """Builtins group into one toolset entry, as the MA driver compiles them.
 
     `gateway_search`: web search runs in the model gateway, not as a record's tool, so a
-    self-hosted record leaves it on, as a new Claude agent does; the feature tiers decide.
+    self-hosted record says nothing of it, as a new Claude agent does; the places decide.
     """
-    builtin: list[JsonValue] = [
-        {"name": tool.name, "enabled": True, "permission_policy": _policy(tool)}
+    named = {
+        tool.name: tool
         for tool in tools or ()
         if tool.kind == "builtin" and tool.name in _TOOLSET_NAMES
+    }
+    configs: list[JsonValue] = [
+        {"name": name, "enabled": True, "permission_policy": _policy(tool)}
+        for name, tool in named.items()
     ]
-    if gateway_search and not any(tool.name == "web_search" for tool in tools or ()):
-        builtin.append(
-            {"name": "web_search", "enabled": True, "permission_policy": {"type": "always_allow"}}
-        )
+    # Without a tool list every built-in is allowed, as the driver does.
+    allowed = tools is None or gateway_search
+    if gateway_search and tools is not None:
+        for name in sorted(_TOOLSET_NAMES - named.keys() - {"web_search"}):
+            configs.append(
+                {"name": name, "enabled": False, "permission_policy": {"type": "always_ask"}}
+            )
     projected: list[dict[str, JsonValue]] = []
-    if builtin:
-        # Without a tool list every built-in is allowed, as the driver does.
-        allowed = tools is None
+    if configs or gateway_search:
         projected.append(
             {
                 "type": "agent_toolset_20260401",
@@ -57,7 +62,7 @@ def project_tools(
                     "enabled": allowed,
                     "permission_policy": {"type": "always_allow" if allowed else "always_ask"},
                 },
-                "configs": builtin,
+                "configs": configs,
             }
         )
     for tool in tools or ():
