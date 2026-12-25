@@ -35,9 +35,10 @@ from daimon.core.connections.agent_use import (
     for_yes,
     pick,
 )
-from daimon.core.connections.calls import ByAgent, CallDeps, Result, copy_skill
+from daimon.core.connections.calls import ByAgent, CallDeps, Result
 from daimon.core.connections.decide import Via
 from daimon.core.connections.model import Offered, Reach, Refused
+from daimon.core.connections.skills_knowledge import copy_skill
 from daimon.core.mcp_skills.install import ServerSkill
 from daimon.core.stores import connection_consents
 from daimon.core.tool_safety import ToolSafetyPolicy

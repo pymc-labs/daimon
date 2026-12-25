@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Final
 
 from daimon.core.capability_tools import CONNECTION_USE_TOOLS
-from daimon.core.connections import calls
+from daimon.core.connections import calls, sign_in, skills_knowledge
 from daimon.core.connections.agent_use import UNKNOWN, pick
 from daimon.core.connections.calls import CallDeps, Caller, Result
 from daimon.core.connections.decide import Via
@@ -129,12 +129,12 @@ class Connection:
     async def read_skill(self, skill: str, path: str | None) -> str:
         self._require(None)
         key = self.reach.handle
-        return _ran(await calls.read_skill(self.deps, self.caller, key, skill, path))
+        return _ran(await skills_knowledge.read_skill(self.deps, self.caller, key, skill, path))
 
     async def read_knowledge(self, uri: str) -> str:
         self._require(None)
         key = self.reach.handle
-        return _ran(await calls.read_knowledge(self.deps, self.caller, key, uri))
+        return _ran(await skills_knowledge.read_knowledge(self.deps, self.caller, key, uri))
 
     async def overview(self) -> str:
         """What it holds. A part that could not be read never hides the others."""
@@ -144,7 +144,9 @@ class Connection:
             return f"{head}: paused, so nothing can be used for now."
         if self.only is None:
             tools, skills, knowledge = await asyncio.gather(
-                self._listed(), calls.list_skills(*use), calls.list_knowledge(*use)
+                self._listed(),
+                skills_knowledge.list_skills(*use),
+                skills_knowledge.list_knowledge(*use),
             )
         else:
             tools, skills, knowledge = await self._listed(), None, None
@@ -165,7 +167,7 @@ class Connection:
             lines.append(f"  Knowledge: {', '.join(shown)}")
         parts = (tools, skills, knowledge)
         if any(isinstance(part, NeedsSignIn) for part in parts):
-            head += f": {await calls.how_to_sign_in(self.deps, self.caller, self.reach)}"
+            head += f": {await sign_in.how_to_sign_in(self.deps, self.caller, self.reach)}"
         elif why := dict.fromkeys(part.text for part in parts if isinstance(part, Refused)):
             head += f": {' '.join(why)}"
         elif not lines:

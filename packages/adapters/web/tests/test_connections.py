@@ -14,7 +14,7 @@ import httpx
 import pytest
 from daimon.adapters.web import connections as connections_module
 from daimon.core.config import Settings
-from daimon.core.connections import calls
+from daimon.core.connections import calls, skills_knowledge
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import Shown
@@ -76,8 +76,12 @@ def _no_server(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[repo
     async def unreached(*_args: Any, **_kwargs: Any) -> Refused:
         return Refused("The server did not answer.")
 
-    for name in ("list_tools", "list_skills", "list_knowledge"):
-        monkeypatch.setattr(calls, name, unreached)
+    for module, name in (
+        (calls, "list_tools"),
+        (skills_knowledge, "list_skills"),
+        (skills_knowledge, "list_knowledge"),
+    ):
+        monkeypatch.setattr(module, name, unreached)
 
 
 @asynccontextmanager

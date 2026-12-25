@@ -14,10 +14,12 @@ import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final
 
 import httpx
 from cryptography.fernet import MultiFernet
-from daimon.core.connections.model import Person
+from daimon.core.connections.access import reachable
+from daimon.core.connections.model import GONE, Actor, Person, Reach, Refused, keys_missing, manages
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.errors import DaimonError
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow, exchange_authorization_code, start_url
@@ -34,6 +36,9 @@ from daimon.core.stores.domain import CHAT_PLATFORMS, CredentialRequestRow, McpO
 from daimon.core.stores.platform_names import account_names
 from daimon.core.stores.workspace_members import list_synced
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.connections.calls import CallDeps, Caller
 
 
 class ConnectionSignInRefusedError(DaimonError):
@@ -203,3 +208,91 @@ async def held(session: AsyncSession, person: Person) -> list[ConnectionRow]:
         if conn.sign_in == "person"
         and await token_store.has_token(session, agent_id=conn.id, account_id=person.account_id)
     ]
+
+
+# --- the link, and what to say where it is missing ---------------------------------
+
+#: Why a sign-in was not started.
+NO_OWN_SIGN_IN: Final = "People do not sign in to this connection themselves. Use it as it is."
+ASK_ME: Final = (
+    "{name} needs your own sign-in, which I can't get here. Ask me directly in a private chat."
+)
+SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoever runs Daimon."
+
+
+async def sign_in_link(deps: CallDeps, person: Person, conn: ConnectionRow) -> str | None:
+    """A sign-in link for this person, good for ten minutes, to show only to them; None where
+    no sign-in address is set up."""
+    if deps.app_root_url is None:
+        return None
+    async with deps.upstream.sessions.begin() as session:
+        return await begin(session, person, conn, deps.app_root_url, deps.upstream.clock())
+
+
+async def signs_in_to(
+    deps: CallDeps, actor: Actor, connection_id: uuid.UUID
+) -> ConnectionRow | Refused:
+    """The connection, where the asker may sign in to it, by the one rule every place that
+    offers a sign-in follows: they reach or manage it, each person signs in to it, and this
+    Daimon has keys and an address for it."""
+    person = actor.person
+    async with deps.upstream.sessions() as session:
+        conn = await connections_store.get_connection(
+            session, tenant_id=person.tenant_id, connection_id=connection_id
+        )
+    if conn is None or not (
+        manages(actor, conn)
+        or any(
+            reach.connection.id == conn.id
+            for reach in await reachable(deps.upstream.sessions, person, now=deps.upstream.clock())
+        )
+    ):
+        return Refused(GONE)
+    if conn.sign_in != "person":
+        return Refused(NO_OWN_SIGN_IN)
+    if (missing := keys_missing(deps.upstream.fernet, conn.sign_in)) is not None:
+        return Refused(missing)
+    return Refused(SIGN_IN_NOT_SET_UP) if deps.app_root_url is None else conn
+
+
+async def sign_in_refusal(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Refused | None:
+    """Why the asker cannot sign in to this connection, asked before a link is made; None
+    where they can."""
+    found = await signs_in_to(deps, actor, connection_id)
+    return found if isinstance(found, Refused) else None
+
+
+async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> str | Refused:
+    """A sign-in link for the asker alone, good for ten minutes."""
+    found = await signs_in_to(deps, actor, connection_id)
+    if isinstance(found, Refused):
+        return found
+    link = await sign_in_link(deps, actor.person, found)
+    return Refused(SIGN_IN_NOT_SET_UP) if link is None else link
+
+
+async def end_sign_in(
+    sessions: async_sessionmaker[AsyncSession], person: Person, connection_id: uuid.UUID
+) -> bool:
+    """Sign this person out of a connection of their workspace, whether or not they still
+    reach it: only their own sign-in is deleted. False when they were not signed in."""
+    async with sessions.begin() as session:
+        conn = await connections_store.get_connection(
+            session, tenant_id=person.tenant_id, connection_id=connection_id
+        )
+        return conn is not None and await end(session, person, conn)
+
+
+async def how_to_sign_in(deps: CallDeps, caller: Caller, reach: Reach) -> str:
+    """What the caller reads where the sign-in is missing. A link signs in whoever opens it as
+    the person it was made for, so an agent never gets one: it asks for the button instead, or,
+    where nobody is there to press, for a chat with itself."""
+    conn = reach.connection
+    if not isinstance(caller, Person):
+        if not caller.turn.asks:
+            return ASK_ME.format(name=conn.name)
+        return f"Sign in to {conn.name} first: call sign_in_to_connection. Then call again."
+    link = await sign_in_link(deps, caller, conn)
+    if link is None:
+        return f"{conn.name} needs your sign-in. {SIGN_IN_NOT_SET_UP}"
+    return f"Sign in to {conn.name} first: {link}. Then call again."

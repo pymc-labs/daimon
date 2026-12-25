@@ -43,8 +43,9 @@ from daimon.core.config import (
 )
 from daimon.core.connections import agent_use as rule
 from daimon.core.connections import chat_cards, requests, standing
-from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
+from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
+from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.continuity.wakes import claim_wake, start_wake

@@ -24,27 +24,31 @@ from daimon.core.connections.agent_use import (
     AgentTurn,
 )
 from daimon.core.connections.calls import (
-    KNOWLEDGE_MAX_BYTES,
-    NO_OWN_SIGN_IN,
     OPERATION,
     ByAgent,
     CallDeps,
     CallReason,
     Verdict,
     call,
-    copy_skill,
-    end_sign_in,
-    list_knowledge,
     list_tools,
-    read_knowledge,
-    read_skill,
     recent,
     record,
-    sign_in_refusal,
-    start_sign_in,
 )
 from daimon.core.connections.decide import Rule
 from daimon.core.connections.model import GONE, Actor, Deps, Offered, Person, Reach, Refused
+from daimon.core.connections.sign_in import (
+    NO_OWN_SIGN_IN,
+    end_sign_in,
+    sign_in_refusal,
+    start_sign_in,
+)
+from daimon.core.connections.skills_knowledge import (
+    KNOWLEDGE_MAX_BYTES,
+    copy_skill,
+    list_knowledge,
+    read_knowledge,
+    read_skill,
+)
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token

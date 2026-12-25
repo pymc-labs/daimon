@@ -29,7 +29,7 @@ from daimon.adapters.mcp.tools.credential_requests import (
     _require_origin,  # pyright: ignore[reportPrivateUsage]
     _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core.connections import calls, connect, keys
+from daimon.core.connections import connect, keys, sign_in
 from daimon.core.connections.agent_use import PRIVATE_ONLY, YOUR_OWN, agent_use, named_for_yes
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect import Proposed
@@ -227,7 +227,7 @@ async def sign_in_to_connection_impl(
             raise ToolError(conn.text)
         conn = (await _entry(deps, actor, connection)).connection
     if sign_out:
-        gone = await calls.end_sign_in(deps.upstream.sessions, actor.person, conn.id)
+        gone = await sign_in.end_sign_in(deps.upstream.sessions, actor.person, conn.id)
         return (
             f"You are signed out of {conn.name}."
             if gone

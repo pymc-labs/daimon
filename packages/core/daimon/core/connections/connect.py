@@ -23,7 +23,7 @@ from typing import Final, Literal, cast
 
 import httpx
 import structlog
-from daimon.core.connections import calls, keys, look, requests, review, sign_in
+from daimon.core.connections import keys, look, requests, review, sign_in
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import (
@@ -177,7 +177,7 @@ async def propose(
     if (missing := keys_missing(deps.upstream.fernet, found.sign_in)) is not None:
         return Refused(missing)
     if found.sign_in == "person" and deps.app_root_url is None:
-        return Refused(calls.SIGN_IN_NOT_SET_UP)
+        return Refused(sign_in.SIGN_IN_NOT_SET_UP)
     # An admin's share approves tools, so their card says which where the server lists them.
     # A server that lists none before a key or a sign-in has none to name: they wait.
     notes = review.tool_notes(found.listed) if actor.admin and found.sign_in == "none" else []
@@ -254,7 +254,7 @@ async def sign_in_card(
     deps: CallDeps, actor: Actor, conn: ConnectionRow, *, here: Here
 ) -> Proposed | Refused:
     """The card for a person's own account on a connection that is there."""
-    if (refusal := await calls.sign_in_refusal(deps, actor, conn.id)) is not None:
+    if (refusal := await sign_in.sign_in_refusal(deps, actor, conn.id)) is not None:
         return refusal
     if await _needs(deps, actor.person, conn) is None:
         return Refused(HAVE_IT)
@@ -420,7 +420,7 @@ async def _answer(
         conn is None or await _needs(deps, person, conn) == "sign_in"
     )
     if signs_in and deps.app_root_url is None:
-        raise _Stop(calls.SIGN_IN_NOT_SET_UP)
+        raise _Stop(sign_in.SIGN_IN_NOT_SET_UP)
     async with deps.upstream.sessions.begin() as session:
         spent = await forms.consume_credential_request(session, token=row.token, now=now)
         if spent is None:
@@ -485,7 +485,7 @@ async def _still(
     if conn is None or conn.sign_in != shown.sign_in:
         raise _Stop(GONE)
     if row.kind == "connection_sign_in":
-        refusal = await calls.sign_in_refusal(deps, actor, conn.id)
+        refusal = await sign_in.sign_in_refusal(deps, actor, conn.id)
         if refusal is not None:
             raise _Stop(refusal.text)
         return conn

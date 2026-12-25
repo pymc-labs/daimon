@@ -21,8 +21,9 @@ from daimon.adapters.mcp.tools import connection_forms as forms
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.config import DiscordSettings, McpIdentitySettings, WebSettings
 from daimon.core.connections.agent_use import YOUR_OWN
-from daimon.core.connections.calls import NO_OWN_SIGN_IN, CallDeps
+from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import NOT_YOURS, Deps
+from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.stores import connections as store

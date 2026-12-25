@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.connections import calls, review
+from daimon.core.connections import calls, review, skills_knowledge
 from daimon.core.connections.access import (
     agent_share_refusal,
     list_shares,
@@ -278,8 +278,8 @@ async def detail(
     if reach is not None and unasked is None:
         offered, visible, knowledge = await asyncio.gather(
             calls.list_tools(deps, person, reach),
-            calls.list_skills(deps, person, reach),
-            calls.list_knowledge(deps, person, reach),
+            skills_knowledge.list_skills(deps, person, reach),
+            skills_knowledge.list_knowledge(deps, person, reach),
         )
         note = _asked_note(conn, offered, visible, knowledge)
     elif reach is None and conn.added_by is None and actor.admin and not conn.withdrawn:

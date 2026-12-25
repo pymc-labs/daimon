@@ -64,6 +64,8 @@ from ..stores.test_discord_raw_facts import FACTS, SMALL, TEAM, THREAD, VR
 Sessions = async_sessionmaker[AsyncSession]
 PACKAGES = Path(__file__).resolve().parents[3]
 CALLS = Path(calls_module.__file__)
+#: Skills and knowledge: read through the gate and the channel of `calls`, never dialled here.
+READS = CALLS.with_name("skills_knowledge.py")
 #: Lists a moved server's tools for the review, for nobody.
 SWEEP = CALLS.with_name("move_sweep.py")
 #: What opens a session to an outside server for a person.
@@ -103,7 +105,8 @@ def test_only_the_calls_module_dials_a_connection_for_a_person() -> None:
 def test_every_way_to_use_a_connection_decides() -> None:
     functions = {
         node.name: node
-        for node in ast.parse(CALLS.read_text(encoding="utf-8")).body
+        for path in (CALLS, READS)
+        for node in ast.parse(path.read_text(encoding="utf-8")).body
         if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
     }
 

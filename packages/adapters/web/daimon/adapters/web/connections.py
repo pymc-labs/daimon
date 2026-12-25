@@ -23,7 +23,7 @@ from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_editing
 from daimon.core.agent_editing import AgentEditError
-from daimon.core.connections import calls, connect, inbox, keys, requests, review, views
+from daimon.core.connections import calls, connect, inbox, keys, requests, review, sign_in, views
 from daimon.core.connections import deps as connection_deps
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.connect_card import shown_of
@@ -764,7 +764,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     @router.post(f"{base}/{{connection_id}}/sign-in")
     async def start_sign_in(connection_id: uuid.UUID, caller: User) -> Link:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
-        link = await calls.start_sign_in(deps(), actor, connection_id)
+        link = await sign_in.start_sign_in(deps(), actor, connection_id)
         await settle(actor, "sign_in", link if isinstance(link, Refused) else Done())
         assert isinstance(link, str), "a refusal was raised"
         return Link(link=link)
@@ -776,7 +776,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         """Only the caller's own sign-in ends, so this works with Connections off too: the
         profile lists it either way."""
         actor = await asker(caller)
-        await calls.end_sign_in(runtime.sessionmaker, actor.person, connection_id)
+        await sign_in.end_sign_in(runtime.sessionmaker, actor.person, connection_id)
         await settle(actor, "sign_out", Done())
         return Response(status_code=204)
 

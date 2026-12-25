@@ -1,5 +1,6 @@
-"""Using a connection, for a person or for an agent in its turn: its tools, skills and
-knowledge, each through the one gate.
+"""Using a connection, for a person or for an agent in its turn: its tools through the one
+gate, and the gate and the plain-http channel that `skills_knowledge` reads through. A sign-in
+link is `sign_in`'s.
 
 Every path runs in the same order. The reach is decided before anything leaves Daimon
 (`decide_read`), then the server's listing is read (the tools through a cache, noted for an
@@ -28,8 +29,8 @@ from typing import Final, Literal
 import httpx
 import structlog
 from daimon.core.config import McpIdentitySettings, Settings
-from daimon.core.connections import review, sign_in, standing
-from daimon.core.connections.access import Sessions, reachable, reached
+from daimon.core.connections import review, standing
+from daimon.core.connections.access import Sessions, reached
 from daimon.core.connections.agent_use import (
     PRIVATE_ONLY,
     SPACES_UNREAD,
@@ -47,16 +48,13 @@ from daimon.core.connections.decide import (
 )
 from daimon.core.connections.declared import fit, within
 from daimon.core.connections.model import (
-    GONE,
-    Actor,
     Deps,
     Offered,
     Person,
     Reach,
     Refused,
-    keys_missing,
-    manages,
 )
+from daimon.core.connections.sign_in import how_to_sign_in
 from daimon.core.connections.upstream import (
     Channel,
     NeedsSignIn,
@@ -71,20 +69,6 @@ from daimon.core.connector_relay import ToolsCache
 from daimon.core.door_selection import CallWhere
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_rpc import McpStatusError
-from daimon.core.mcp_skills.install import ServerSkill
-from daimon.core.mcp_skills.manifest import (
-    SkillEntry,
-    SkillRejected,
-    parse_entry,
-    verify_file,
-    verify_frontmatter,
-)
-from daimon.core.mcp_skills.protocol import (
-    fetch_resource,
-    fetch_resource_listing,
-    fetch_serves_skills,
-    fetch_skill_listing,
-)
 from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
@@ -99,8 +83,6 @@ log = structlog.get_logger(__name__)
 Result = dict[str, JsonValue]
 """A tool's `tools/call` result, as the server sent it."""
 
-#: The most of one piece of knowledge read at once.
-KNOWLEDGE_MAX_BYTES: Final = 1024 * 1024
 #: A connection's handle is at most this long; anything longer was never one.
 _KEY_LIMIT: Final = 64
 
@@ -189,7 +171,7 @@ def _check_place(deps: CallDeps, caller: Caller, conn: ConnectionRow, tool: Offe
     if tool is None:
         return
     if (text := not_here(deps.upstream.identity, conn, tool.name, _where(caller))) is not None:
-        raise _Stop("not_here", text)
+        raise Stop("not_here", text)
 
 
 def not_here(
@@ -217,15 +199,6 @@ def _access(caller: Caller) -> Person | None:
 
 OPERATION: Final = "connection_call"
 _PLAIN_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-#: What the record names for a read of a skill or of knowledge, which have no tool.
-READ_SKILL: Final = "read_skill"
-READ_KNOWLEDGE: Final = "read_knowledge"
-#: Why a sign-in was not started.
-NO_OWN_SIGN_IN: Final = "People do not sign in to this connection themselves. Use it as it is."
-ASK_ME: Final = (
-    "{name} needs your own sign-in, which I can't get here. Ask me directly in a private chat."
-)
-SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoever runs Daimon."
 
 #: The private chat of the same agent.
 _IN_PRIVATE: Final[Mapping[CallWhere, CallWhere]] = {"room": "private", "hosted_room": "hosted"}
@@ -380,7 +353,7 @@ async def recent(
     return found
 
 
-class _Stop(Exception):
+class Stop(Exception):
     """A use that ends here, with the record's `code` and the person's `text`. `sign_in` is
     the connection whose sign-in is missing: its text, with a link, is made when it is told.
     `again` and `sent` are what `Refused` says."""
@@ -402,55 +375,55 @@ class _Stop(Exception):
         self.sent = sent
 
 
-def _unreached(outcome: NeedsSignIn | Refused) -> _Stop:
+def unreached(outcome: NeedsSignIn | Refused) -> Stop:
     """Why the server was not reached: no sign-in yet, or not set up for this person."""
     if isinstance(outcome, NeedsSignIn):
-        return _Stop(
+        return Stop(
             "sign_in_needed",
             f"Sign in to {outcome.connection.name} first.",
             sign_in=outcome.connection,
         )
-    return _Stop("not_set_up", outcome.text, again=outcome.again)
+    return Stop("not_set_up", outcome.text, again=outcome.again)
 
 
-def _no_answer(conn: ConnectionRow) -> _Stop:
-    return _Stop("failed", f"{conn.name} did not answer. Try again in a moment.", again=True)
+def no_answer(conn: ConnectionRow) -> Stop:
+    return Stop("failed", f"{conn.name} did not answer. Try again in a moment.", again=True)
 
 
-def _maybe_done(conn: ConnectionRow) -> _Stop:
+def _maybe_done(conn: ConnectionRow) -> Stop:
     """A change that was sent and got no usable answer."""
-    return _Stop(
+    return Stop(
         "failed",
         f"{conn.name} did not confirm this. It may have happened. Check before you try again.",
         sent=True,
     )
 
 
-def _too_large(conn: ConnectionRow) -> _Stop:
-    return _Stop("failed", f"{conn.name} sent more than can be read here.")
+def too_large(conn: ConnectionRow) -> Stop:
+    return Stop("failed", f"{conn.name} sent more than can be read here.")
 
 
-def _unreadable(conn: ConnectionRow) -> _Stop:
-    return _Stop("failed", f"{conn.name} sent an answer Daimon cannot read. Ask an admin.")
+def unreadable(conn: ConnectionRow) -> Stop:
+    return Stop("failed", f"{conn.name} sent an answer Daimon cannot read. Ask an admin.")
 
 
-def _http_stop(conn: ConnectionRow, status: int | None) -> _Stop:
+def http_stop(conn: ConnectionRow, status: int | None) -> Stop:
     """A server that answered with `status` (or not at all, None), as an end."""
     refusal = signed_out(conn, status)
-    return _no_answer(conn) if refusal is None else _unreached(refusal)
+    return no_answer(conn) if refusal is None else unreached(refusal)
 
 
-def _failure(conn: ConnectionRow, err: McpCallError) -> _Stop:
+def _failure(conn: ConnectionRow, err: McpCallError) -> Stop:
     """A failed dial or call, as the end that says what happened and what helps."""
     match err.kind:
         case "refused":
-            return _http_stop(conn, err.status)
+            return http_stop(conn, err.status)
         case "too_large":
-            return _too_large(conn)
+            return too_large(conn)
         case "protocol":
-            return _unreadable(conn)
+            return unreadable(conn)
         case _:
-            return _no_answer(conn)
+            return no_answer(conn)
 
 
 def _is_down(err: McpCallError) -> bool:
@@ -459,84 +432,6 @@ def _is_down(err: McpCallError) -> bool:
     return err.kind in ("timeout", "transport") or (
         err.kind == "refused" and err.status not in (401, 403)
     )
-
-
-async def sign_in_link(deps: CallDeps, person: Person, conn: ConnectionRow) -> str | None:
-    """A sign-in link for this person, good for ten minutes, to show only to them; None where
-    no sign-in address is set up."""
-    if deps.app_root_url is None:
-        return None
-    async with deps.upstream.sessions.begin() as session:
-        return await sign_in.begin(session, person, conn, deps.app_root_url, deps.upstream.clock())
-
-
-async def signs_in_to(
-    deps: CallDeps, actor: Actor, connection_id: uuid.UUID
-) -> ConnectionRow | Refused:
-    """The connection, where the asker may sign in to it, by the one rule every place that
-    offers a sign-in follows: they reach or manage it, each person signs in to it, and this
-    Daimon has keys and an address for it."""
-    person = actor.person
-    async with deps.upstream.sessions() as session:
-        conn = await store.get_connection(
-            session, tenant_id=person.tenant_id, connection_id=connection_id
-        )
-    if conn is None or not (
-        manages(actor, conn)
-        or any(
-            reach.connection.id == conn.id
-            for reach in await reachable(deps.upstream.sessions, person, now=deps.upstream.clock())
-        )
-    ):
-        return Refused(GONE)
-    if conn.sign_in != "person":
-        return Refused(NO_OWN_SIGN_IN)
-    if (missing := keys_missing(deps.upstream.fernet, conn.sign_in)) is not None:
-        return Refused(missing)
-    return Refused(SIGN_IN_NOT_SET_UP) if deps.app_root_url is None else conn
-
-
-async def sign_in_refusal(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Refused | None:
-    """Why the asker cannot sign in to this connection, asked before a link is made; None
-    where they can."""
-    found = await signs_in_to(deps, actor, connection_id)
-    return found if isinstance(found, Refused) else None
-
-
-async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> str | Refused:
-    """A sign-in link for the asker alone, good for ten minutes."""
-    found = await signs_in_to(deps, actor, connection_id)
-    if isinstance(found, Refused):
-        return found
-    link = await sign_in_link(deps, actor.person, found)
-    return Refused(SIGN_IN_NOT_SET_UP) if link is None else link
-
-
-async def end_sign_in(
-    sessions: async_sessionmaker[AsyncSession], person: Person, connection_id: uuid.UUID
-) -> bool:
-    """Sign this person out of a connection of their workspace, whether or not they still
-    reach it: only their own sign-in is deleted. False when they were not signed in."""
-    async with sessions.begin() as session:
-        conn = await store.get_connection(
-            session, tenant_id=person.tenant_id, connection_id=connection_id
-        )
-        return conn is not None and await sign_in.end(session, person, conn)
-
-
-async def how_to_sign_in(deps: CallDeps, caller: Caller, reach: Reach) -> str:
-    """What the caller reads where the sign-in is missing. A link signs in whoever opens it as
-    the person it was made for, so an agent never gets one: it asks for the button instead, or,
-    where nobody is there to press, for a chat with itself."""
-    conn = reach.connection
-    if isinstance(caller, ByAgent):
-        if not caller.turn.asks:
-            return ASK_ME.format(name=conn.name)
-        return f"Sign in to {conn.name} first: call sign_in_to_connection. Then call again."
-    link = await sign_in_link(deps, caller, conn)
-    if link is None:
-        return f"{conn.name} needs your sign-in. {SIGN_IN_NOT_SET_UP}"
-    return f"Sign in to {conn.name} first: {link}. Then call again."
 
 
 async def _record(
@@ -571,14 +466,14 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
         have = await reached(sessions, caller, now=now)
         mine = next((r for r in have.reaches if r.connection.key == key), None)
         if mine is None and have.spaces_unread:
-            raise _Stop("not_shared", SPACES_UNREAD)
+            raise Stop("not_shared", SPACES_UNREAD)
         return mine
     use = await agent_use(sessions, deps.settings, caller.turn, now=now)
     found = use.find(key) if isinstance(use, AgentUse) else use
     if isinstance(found, Reach):
         return found
     await note_run(sessions, caller.turn, use.lacking if isinstance(use, AgentUse) else (), key)
-    raise _Stop("not_here", found.text)
+    raise Stop("not_here", found.text)
 
 
 async def note_run(
@@ -603,29 +498,29 @@ async def note_run(
         )
 
 
-def _let_in(reach: Reach | None) -> Reach:
+def let_in(reach: Reach | None) -> Reach:
     """The connection where the gate lets this caller read it at all, else the end that says
     why not."""
     if (gate := decide_read(reach)).verdict == "refuse":
-        raise _Stop(gate.code, gate.text)
+        raise Stop(gate.code, gate.text)
     assert reach is not None, "a missing reach was refused above"
     return reach
 
 
-async def _used[T](
+async def used[T](
     deps: CallDeps,
     caller: Caller,
     key: str,
     tool: str,
     work: Callable[[Reach], Awaitable[T]],
 ) -> T | Refused:
-    """Decide the reach, run `work`, record how it ended. `work` raises `_Stop` to end early."""
+    """Decide the reach, run `work`, record how it ended. `work` raises `Stop` to end early."""
     key = key[:_KEY_LIMIT]
     reach: Reach | None = None
     try:
         reach = await _reach(deps, caller, key)
-        done = await work(_let_in(reach))
-    except _Stop as stop:
+        done = await work(let_in(reach))
+    except Stop as stop:
         await _record(deps, caller, key, tool, stop.code, reach)
         if stop.sign_in is None or reach is None:
             return Refused(stop.text, stop.again, stop.sent)
@@ -642,12 +537,12 @@ async def _listed(
 ) -> tuple[review.Listed, ...]:
     """The server's tools as listed for the caller, with its instructions
     (`review.with_instructions`): from the cache, else asked and noted for review. Raises
-    `_Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
+    `Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
     call itself may, whatever a listing just found."""
     conn, user = reach.connection, _access(caller)
     plan = await plan_upstream(deps.upstream, user, conn, turn=_turn(caller))
     if isinstance(plan, NeedsSignIn | Refused):
-        raise _unreached(plan)
+        raise unreached(plan)
     requester: uuid.UUID | None = None
     if user is not None and reach.own_account:
         requester = user.account_id
@@ -659,7 +554,7 @@ async def _listed(
         return cached
     asker = (conn.id, requester)
     if not patient and deps.failed.recent(asker):
-        raise _no_answer(conn)
+        raise no_answer(conn)
     limits = INTERACTIVE_LIMITS if patient else LISTING_LIMITS
     try:
         async with AsyncExitStack() as stack:
@@ -667,7 +562,7 @@ async def _listed(
                 deps.upstream, user, conn, stack=stack, plan=plan, limits=limits
             )
             if isinstance(opened, NeedsSignIn | Refused):
-                raise _unreached(opened)
+                raise unreached(opened)
             listed = review.with_instructions(
                 review.one_per_name(await opened.list_tools()), opened.instructions
             )
@@ -694,8 +589,8 @@ async def list_tools(
     """The tools of one connection the caller may call now: what the server lists, less what
     an admin has not approved. Nothing is recorded; the server is asked only on a cache miss."""
     try:
-        listed = await _listed(deps, caller, _let_in(reach))
-    except _Stop as stop:
+        listed = await _listed(deps, caller, let_in(reach))
+    except Stop as stop:
         if stop.sign_in is not None:
             return NeedsSignIn(stop.sign_in)
         return Refused(stop.text)
@@ -723,8 +618,8 @@ async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | No
     """The server's instructions the caller may read: approved as they are now worded, None
     otherwise or where the server cannot be asked. Nothing is recorded."""
     try:
-        listed = await _listed(deps, caller, _let_in(reach))
-    except _Stop:
+        listed = await _listed(deps, caller, let_in(reach))
+    except Stop:
         return None
     return review.instructions(reach, listed, await _tool_rows(deps, reach.connection))
 
@@ -742,7 +637,7 @@ async def _ready(
 ) -> Offered:
     """The steps before a tool runs, in the one order every use has: the server lists it, the
     review says what it may do, it works in this place, and the gate lets the call through; else
-    `_Stop`. `arguments` are a call's own, and only then has tool safety a say; `listed` is what
+    `Stop`. `arguments` are a call's own, and only then has tool safety a say; `listed` is what
     the server lists, where the caller has it. `attached` is a use from a session that has the
     server from before: a card for a change, none for a read. `placed` is False where the caller
     knows itself whether the tool works from there."""
@@ -762,7 +657,7 @@ async def _ready(
             rule = await caller.verdict(reach, offered, arguments)
     decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended)
     if decision.verdict == "refuse":
-        raise _Stop(decision.code, decision.text)
+        raise Stop(decision.code, decision.text)
     assert offered is not None, "a missing tool was refused above"
     return offered
 
@@ -779,11 +674,11 @@ async def readable(
     a use that checks its arguments or wording first. `listed` is what the server lists for a
     watch that reads with its owner's own key. Nothing is recorded."""
     try:
-        reach = _let_in(await _reach(deps, caller, connection_key[:_KEY_LIMIT]))
+        reach = let_in(await _reach(deps, caller, connection_key[:_KEY_LIMIT]))
         if listed is None:
             listed = await _listed(deps, caller, reach, patient=True)
         await _ready(deps, caller, reach, tool, "read", listed=listed)
-    except _Stop as stop:
+    except Stop as stop:
         return Refused(stop.text, stop.again)
     return next(entry for entry in listed if entry.get("name") == tool)
 
@@ -797,10 +692,10 @@ async def refusal(
     a card for a change and none for a read. The caller knows whether the tool works from there.
     Nothing is recorded."""
     try:
-        reach = _let_in(await _reach(deps, person, connection_key))
+        reach = let_in(await _reach(deps, person, connection_key))
         via = "attached" if attached else "make_change"
         await _ready(deps, person, reach, tool, via, placed=False)
-    except _Stop as stop:
+    except Stop as stop:
         return stop.text
     return None
 
@@ -843,13 +738,13 @@ async def call(
                     by_rule=via == "use_tool" and not standing.reads,
                 )
                 if isinstance(opened, NeedsSignIn | Refused):
-                    raise _unreached(opened)
+                    raise unreached(opened)
                 if sending is not None:
                     await sending()
                 sent = True
                 return await opened.call_tool_result(tool, arguments)
         except TimeoutError as err:
-            raise (_maybe_done if sent and not standing.reads else _no_answer)(conn) from err
+            raise (_maybe_done if sent and not standing.reads else no_answer)(conn) from err
         except McpCallError as err:
             if (
                 sent
@@ -859,229 +754,14 @@ async def call(
                 raise _maybe_done(conn) from err
             raise _failure(conn, err) from err
 
-    return await _used(deps, caller, connection_key, tool, work)
-
-
-# --- skills and knowledge ---------------------------------------------------------
-
-
-async def _shown[T](
-    reach: Reach, work: Callable[[], Awaitable[list[T]]]
-) -> list[T] | NeedsSignIn | Refused:
-    """What a listing gives for `reach` when the gate lets it: `work`'s result, none where the
-    server has only tools, or why not. Nothing is recorded."""
-    try:
-        _let_in(reach)
-        return await work()
-    except _Stop as stop:
-        if stop.code == "no_such_tool":
-            return []
-        return NeedsSignIn(stop.sign_in) if stop.sign_in is not None else Refused(stop.text)
-
-
-async def _channel(deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack) -> Channel:
-    conn = reach.connection
-    opened = await open_channel(
-        deps.upstream, _access(caller), conn, stack=stack, turn=_turn(caller)
-    )
-    if opened is None:
-        raise _Stop("no_such_tool", f"{conn.name} has only tools.")
-    if isinstance(opened, Channel):
-        return opened
-    raise _unreached(opened)
-
-
-async def _reading[T](conn: ConnectionRow, work: Awaitable[T]) -> T:
-    """Await a read over http; what goes wrong ends the use as `_Stop`."""
-    try:
-        return await work
-    except McpStatusError as err:
-        if err.status_code == 200:  # an answer past the size the read allows
-            raise _too_large(conn) from err
-        raise _http_stop(conn, err.status_code) from err
-    except ValueError as err:  # an answer that is not a result Daimon can read
-        raise _unreadable(conn) from err
-    except httpx.HTTPError as err:
-        raise _no_answer(conn) from err
-
-
-async def _skills_raw(channel: Channel, conn: ConnectionRow) -> tuple[JsonValue, ...]:
-    """Every skill the server lists, as sent; none where it serves no skills."""
-    if not await _reading(conn, fetch_serves_skills(channel.http, channel.endpoint)):
-        return ()
-    return await _reading(
-        conn, fetch_skill_listing(channel.http, channel.endpoint, keep=lambda _: True)
-    )
-
-
-def _entries(raw: Sequence[JsonValue]) -> list[SkillEntry]:
-    """The listing's checked, static entries, the first of each address; one that fails a
-    check is not offered."""
-    found: dict[str, SkillEntry] = {}
-    for item in raw:
-        try:
-            entry = parse_entry(item)
-        except SkillRejected:
-            continue
-        if entry is not None:
-            found.setdefault(entry.uri, entry)
-    return list(found.values())
-
-
-def _skill_directories(raw: Sequence[JsonValue]) -> tuple[str, ...]:
-    """Where each listed skill's files are, so knowledge never reads a skill that review holds
-    back: a skill's files lie under the address of its `SKILL.md`."""
-    uris = (item.get("uri") for item in raw if isinstance(item, dict))
-    return tuple(uri.removesuffix("SKILL.md") for uri in uris if isinstance(uri, str))
-
-
-async def _visible(deps: CallDeps, reach: Reach, entries: Sequence[SkillEntry]) -> list[SkillEntry]:
-    """Note the listing for review, then the skills the caller may read."""
-    conn = reach.connection
-    async with deps.upstream.sessions.begin() as session:
-        await review.note_skills(session, conn, entries)
-    async with deps.upstream.sessions() as session:
-        rows = await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return review.skills_visible(reach, entries, rows)
-
-
-async def list_skills(
-    deps: CallDeps, caller: Caller, reach: Reach
-) -> list[SkillEntry] | NeedsSignIn | Refused:
-    """The skills of one connection the caller may read now."""
-
-    async def work() -> list[SkillEntry]:
-        async with AsyncExitStack() as stack:
-            channel = await _channel(deps, caller, reach, stack)
-            raw = await _skills_raw(channel, reach.connection)
-        return await _visible(deps, reach, _entries(raw))
-
-    return await _shown(reach, work)
-
-
-async def _skill_of(deps: CallDeps, channel: Channel, reach: Reach, skill: str) -> SkillEntry:
-    """The one approved skill `skill` names, by its name or address."""
-    conn = reach.connection
-    entries = _entries(await _skills_raw(channel, conn))
-    found = [e for e in entries if skill in (e.uri, e.name)]
-    if len(found) != 1:
-        raise _Stop(
-            "no_such_tool",
-            f"{conn.name} has no skill by that name."
-            if not found
-            else f"{conn.name} has more than one skill by that name. Use its address.",
-        )
-    visible = await _visible(deps, reach, entries)
-    if (gate := decide_read(reach, skill_approved=found[0] in visible)).verdict == "refuse":
-        raise _Stop(gate.code, gate.text)
-    return found[0]
-
-
-async def _skill_file(channel: Channel, conn: ConnectionRow, entry: SkillEntry, path: str) -> bytes:
-    file = next((f for f in entry.files if f.path == path), None)
-    if file is None:
-        files = ", ".join(f.path for f in entry.files)
-        raise _Stop("no_such_tool", f"That skill has no such file. Its files: {files}.")
-    content = await _reading(
-        conn, fetch_resource(channel.http, channel.endpoint, file.uri, size=file.size)
-    )
-    try:
-        verify_file(file, content)
-        if path == "SKILL.md":
-            await asyncio.to_thread(verify_frontmatter, entry, content)
-    except SkillRejected as err:
-        # The skill changed between the listing and the read: it waits for review again.
-        raise _Stop("skill_waiting", f"This skill on {conn.name} just changed. Try again.") from err
-    return content
-
-
-async def read_skill(
-    deps: CallDeps, caller: Caller, connection_key: str, skill: str, path: str | None = None
-) -> str | Refused:
-    """One file of a skill (`SKILL.md` unless `path`), by the skill's name or address."""
-
-    async def work(reach: Reach) -> str:
-        async with AsyncExitStack() as stack:
-            channel = await _channel(deps, caller, reach, stack)
-            entry = await _skill_of(deps, channel, reach, skill)
-            return _as_text(await _skill_file(channel, reach.connection, entry, path or "SKILL.md"))
-
-    return await _used(deps, caller, connection_key, READ_SKILL, work)
-
-
-async def copy_skill(
-    deps: CallDeps, caller: Caller, connection_key: str, skill: str
-) -> ServerSkill | Refused:
-    """A whole skill, every file as reviewed, for an agent to keep as its own."""
-
-    async def work(reach: Reach) -> ServerSkill:
-        async with AsyncExitStack() as stack:
-            channel = await _channel(deps, caller, reach, stack)
-            entry = await _skill_of(deps, channel, reach, skill)
-            files = {
-                file.path: await _skill_file(channel, reach.connection, entry, file.path)
-                for file in entry.files
-            }
-        return ServerSkill(entry, files)
-
-    return await _used(deps, caller, connection_key, READ_SKILL, work)
-
-
-def _as_text(content: bytes) -> str:
-    try:
-        return content.decode()
-    except UnicodeDecodeError:
-        return "This is not text, so it cannot be shown here."
-
-
-async def list_knowledge(
-    deps: CallDeps, caller: Caller, reach: Reach
-) -> list[tuple[str, str]] | NeedsSignIn | Refused:
-    """The knowledge of one connection, as (name, address) pairs, less its skills' files."""
-
-    async def work() -> list[tuple[str, str]]:
-        conn = reach.connection
-        async with AsyncExitStack() as stack:
-            channel = await _channel(deps, caller, reach, stack)
-            skills = _skill_directories(await _skills_raw(channel, conn))
-            listed = await _reading(conn, fetch_resource_listing(channel.http, channel.endpoint))
-        return [(name, uri) for name, uri in listed if not uri.startswith(skills)]
-
-    return await _shown(reach, work)
-
-
-async def read_knowledge(
-    deps: CallDeps, caller: Caller, connection_key: str, uri: str
-) -> str | Refused:
-    """The text of one piece of a connection's knowledge, by its address."""
-
-    async def work(reach: Reach) -> str:
-        conn = reach.connection
-        async with AsyncExitStack() as stack:
-            channel = await _channel(deps, caller, reach, stack)
-            skills = _skill_directories(await _skills_raw(channel, conn))
-            if uri.startswith(skills):
-                raise _Stop("skill_waiting", "That is a skill. Read it with read_skill.")
-            content = await _reading(
-                conn,
-                fetch_resource(channel.http, channel.endpoint, uri, size=KNOWLEDGE_MAX_BYTES),
-            )
-        return _as_text(content)
-
-    return await _used(deps, caller, connection_key, READ_KNOWLEDGE, work)
+    return await used(deps, caller, connection_key, tool, work)
 
 
 __all__ = [
-    "copy_skill",
     "AGENT_LIMITS",
-    "KNOWLEDGE_MAX_BYTES",
     "LISTING_LIMITS",
     "LISTING_RETRY_S",
-    "NO_OWN_SIGN_IN",
     "OPERATION",
-    "READ_KNOWLEDGE",
-    "READ_SKILL",
-    "SIGN_IN_NOT_SET_UP",
     "Call",
     "CallDeps",
     "ByAgent",
@@ -1091,19 +771,42 @@ __all__ = [
     "Result",
     "Verdict",
     "call",
-    "end_sign_in",
-    "how_to_sign_in",
     "instructions",
-    "list_knowledge",
-    "list_skills",
     "list_tools",
     "note_run",
-    "read_knowledge",
-    "read_skill",
     "readable",
     "recent",
     "record",
-    "sign_in_link",
-    "sign_in_refusal",
-    "start_sign_in",
 ]
+
+
+# --- plain http reads ---------------------------------------------------------------
+
+
+async def reading_channel(
+    deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack
+) -> Channel:
+    """Open the plain-http channel of a connection, once the gate lets the caller read it."""
+    conn = let_in(reach).connection
+    opened = await open_channel(
+        deps.upstream, _access(caller), conn, stack=stack, turn=_turn(caller)
+    )
+    if opened is None:
+        raise Stop("no_such_tool", f"{conn.name} has only tools.")
+    if isinstance(opened, Channel):
+        return opened
+    raise unreached(opened)
+
+
+async def reading[T](conn: ConnectionRow, work: Awaitable[T]) -> T:
+    """Await a read over http; what goes wrong ends the use as `Stop`."""
+    try:
+        return await work
+    except McpStatusError as err:
+        if err.status_code == 200:  # an answer past the size the read allows
+            raise too_large(conn) from err
+        raise http_stop(conn, err.status_code) from err
+    except ValueError as err:  # an answer that is not a result Daimon can read
+        raise unreadable(conn) from err
+    except httpx.HTTPError as err:
+        raise no_answer(conn) from err
