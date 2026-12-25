@@ -67,7 +67,7 @@ names its own `self-hosted`. It ends with one line for each thing left to do.
 | `--default-model` | The `<provider>/<model>` new selections get. Optional when the harness offers one model. |
 | `--side-call-model` | The model for thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
-| `--infrastructure-usd` | Your audited cost per model request, added to each request's bill. Default 0. |
+| `--infrastructure-usd` | Your audited cost per model request, added to each bill. Default 0. |
 | `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
 | `--name` | Default `default`, or `self-hosted` on a team with a provider key. The environment takes the name `defaults/config.yaml` sets. |
 | `--system-file` | Read the system prompt from a file. |
@@ -78,7 +78,7 @@ names its own `self-hosted`. It ends with one line for each thing left to do.
 ## Choose the models a workspace offers
 
 A team offers every model its harness lists until an admin chooses some, in
-chat (confirming the card) or, for a Discord server, from the CLI.
+chat (confirming the card) or, on Discord, from the CLI.
 
 <!-- knowledge: web -->
 In the web app, an admin picks them under Providers in the workspace settings,
@@ -89,9 +89,9 @@ from a searchable list of the harness's current models, or turns on All models.
 daimon tenants backend-policy apply discord <guild-id> --actor-user <admin-user-id> --snapshot before.json --selfhosted-models 'openrouter/openai/*,local/qwen-coder' --yes
 ```
 
-`*` matches any part of an id, and `--selfhosted-models all` offers every model
-again; a list names at least one. A model off the list is never shown or
-picked, and a turn on it is refused, even for a pick saved earlier. `daimon tenants access-policy set --clear`
+`*` matches any part of an id; `--selfhosted-models all` offers every model
+again, and a list names at least one. A model off the list is never shown or
+picked, and a turn on it is refused, even for a saved pick. `daimon tenants access-policy set --clear`
 keeps a list unless you add `--drop-selfhosted-models`.
 
 ## What a turn reads
@@ -159,7 +159,8 @@ These variables of the `harness` service tune it; set one in
 
 Daimon runs no web search of its own. A model searches only where its gateway
 has a search tool, which you name in the providers file with a price per
-search. Every model of the built-in `openrouter` provider searches. For
+search. Every model of the built-in `openrouter` provider searches, and agents use it
+unless `tool.web_search` is off. For
 another gateway:
 
 ```toml
@@ -220,7 +221,7 @@ web_search_price = "0.01"
 - **Files.** Files a person attaches, and the files of a conversation that moves
   here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
-  `~/.daimon/.env`, unless the `provider_keys_file` feature is off. Files the agent saves in its
+  `~/.daimon/.env` unless `provider_keys_file` is off. Files the agent saves in its
   `outputs` folder are attached to its reply, then removed from the harness. A file
   over 32 MB stays on the harness, and the reply says so.
 
@@ -298,12 +299,12 @@ authenticated `/v0/*` requests. Use private ingress and a bearer token.
   every provider. Startup refuses file-backed credentials, certificate
   paths and tool-readable files on external mounts.
 - **Storage.** Mount a persistent home at `/home/harness` and run one worker
-  per home. Keep the image's tini process as PID 1 in custom entrypoints.
+  per home. Keep the image's tini as PID 1 in custom entrypoints.
 - **Sessions.** The default `HARNESS_SESSION_MODE=single` binds the first
   session and answers other IDs with 409. In either mode, a `/proc` mounted
   with `hidepid` must add `gid=60002`, or startup refuses it. Multi-session mode
   needs `hidepid=2,gid=60002` process visibility and shared scratch directories,
-  including `/tmp`, `/var/tmp` and `/dev/shm`, that tools cannot write. Startup
+  including `/tmp`, `/var/tmp` and `/dev/shm`, that tools cannot write; startup
   refuses it otherwise.
 - **Checkpoints.** Ephemeral sandboxes need Blob checkpoints. Set
   `HARNESS_CHECKPOINT_ACCOUNT_URL` and `HARNESS_CHECKPOINT_CONTAINER` to an existing private container, grant the
