@@ -137,3 +137,6 @@ class _SlackAnswer:
 
     async def json(self) -> dict[str, Any]:
         return self._body
+
+    def raise_for_status(self) -> None:
+        """The answer is always 200."""
