@@ -36,6 +36,7 @@ from daimon.core.connections.agent_use import (
     AgentTurn,
     AgentUse,
     agent_use,
+    pick,
 )
 from daimon.core.connections.decide import (
     Reason,
@@ -576,38 +577,23 @@ async def _reach(deps: CallDeps, caller: Caller, key: str) -> Reach | None:
     found = use.find(key) if isinstance(use, AgentUse) else use
     if isinstance(found, Reach):
         return found
-    await _note_run(sessions, caller.turn, use.lacking if isinstance(use, AgentUse) else (), key)
+    await note_run(sessions, caller.turn, use.lacking if isinstance(use, AgentUse) else (), key)
     raise _Stop("not_here", found.text)
 
 
-async def search_words(deps: CallDeps, reach: Reach) -> str:
-    """What a search may match of a connection a run lacks the yes for: its name, its key and its
-    tools as Daimon already knows them. The server is not asked, so nothing is used."""
-    rows = await _tool_rows(deps, reach.connection)
-    tools = (
-        f"{row.name} {row.snapshot.get('description', '')}" for row in rows if row.level != "none"
-    )
-    return " ".join((*reach.names, *tools))
-
-
-async def note_search(deps: CallDeps, caller: ByAgent, reach: Reach) -> None:
-    """A search of a run matched a connection it lacks the yes for: the same note a call leaves."""
-    await _note_run(deps.upstream.sessions, caller.turn, (reach,), reach.handle)
-
-
-async def _note_run(
-    sessions: Sessions, turn: AgentTurn, lacking: tuple[Reach, ...], key: str
+async def note_run(
+    sessions: Sessions, turn: AgentTurn, lacking: Sequence[Reach], wanted: str
 ) -> None:
-    """A run that lacks its owner's yes for the connection it named leaves a note, so the owner
-    is asked once; a run with nobody to run for tells the admins what it lost. The agent reads
-    the same refusal either way."""
+    """A run that lacks its owner's yes for the connection it named in a call leaves a note, so
+    the owner is asked once; a run with nobody to run for tells the admins what it lost. The
+    agent reads the same refusal either way."""
     if turn.task is None:
         return
     if turn.person is None:
         await standing.owner_gone(
             sessions, tenant_id=turn.place.tenant_id, agent_id=turn.agent_id, task=turn.task
         )
-    elif lacked := next((reach for reach in lacking if reach.handle == key), None):
+    elif isinstance(lacked := pick(lacking, wanted, missing=""), Reach):
         await standing.ask(
             sessions,
             person=turn.person,
@@ -615,6 +601,15 @@ async def _note_run(
             task=turn.task,
             connection_id=lacked.connection.id,
         )
+
+
+def _let_in(reach: Reach | None) -> Reach:
+    """The connection where the gate lets this caller read it at all, else the end that says
+    why not."""
+    if (gate := decide_read(reach)).verdict == "refuse":
+        raise _Stop(gate.code, gate.text)
+    assert reach is not None, "a missing reach was refused above"
+    return reach
 
 
 async def _used[T](
@@ -629,10 +624,7 @@ async def _used[T](
     reach: Reach | None = None
     try:
         reach = await _reach(deps, caller, key)
-        if (gate := decide_read(reach)).verdict == "refuse":
-            raise _Stop(gate.code, gate.text)
-        assert reach is not None, "a missing reach was refused above"
-        done = await work(reach)
+        done = await work(_let_in(reach))
     except _Stop as stop:
         await _record(deps, caller, key, tool, stop.code, reach)
         if stop.sign_in is None or reach is None:
@@ -702,9 +694,7 @@ async def list_tools(
     """The tools of one connection the caller may call now: what the server lists, less what
     an admin has not approved. Nothing is recorded; the server is asked only on a cache miss."""
     try:
-        if (gate := decide_read(reach)).verdict == "refuse":
-            raise _Stop(gate.code, gate.text)
-        listed = await _listed(deps, caller, reach)
+        listed = await _listed(deps, caller, _let_in(reach))
     except _Stop as stop:
         if stop.sign_in is not None:
             return NeedsSignIn(stop.sign_in)
@@ -732,13 +722,49 @@ async def only_in_chat(deps: CallDeps, caller: Caller, reach: Reach) -> list[str
 async def instructions(deps: CallDeps, caller: Caller, reach: Reach) -> str | None:
     """The server's instructions the caller may read: approved as they are now worded, None
     otherwise or where the server cannot be asked. Nothing is recorded."""
-    if decide_read(reach).verdict == "refuse":
-        return None
     try:
-        listed = await _listed(deps, caller, reach)
+        listed = await _listed(deps, caller, _let_in(reach))
     except _Stop:
         return None
     return review.instructions(reach, listed, await _tool_rows(deps, reach.connection))
+
+
+async def _ready(
+    deps: CallDeps,
+    caller: Caller,
+    reach: Reach,
+    tool: str,
+    via: Via | Literal["attached"],
+    *,
+    arguments: Mapping[str, JsonValue] | None = None,
+    listed: Sequence[review.Listed] | None = None,
+    placed: bool = True,
+) -> Offered:
+    """The steps before a tool runs, in the one order every use has: the server lists it, the
+    review says what it may do, it works in this place, and the gate lets the call through; else
+    `_Stop`. `arguments` are a call's own, and only then has tool safety a say; `listed` is what
+    the server lists, where the caller has it. `attached` is a use from a session that has the
+    server from before: a card for a change, none for a read. `placed` is False where the caller
+    knows itself whether the tool works from there."""
+    if listed is None:
+        listed = await _listed(deps, caller, reach, patient=True)
+    offered = review.tool_standing(reach, listed, await _tool_rows(deps, reach.connection), tool)
+    rule: Rule = "allow"
+    attended, app = True, isinstance(caller, Person)
+    if via == "attached":
+        reads = offered is not None and offered.reads
+        via, app = ("use_tool" if reads else "make_change"), False
+    if placed:
+        _check_place(deps, caller, reach.connection, offered)
+    if isinstance(caller, ByAgent) and arguments is not None:
+        attended = caller.turn.asks or caller.approved
+        if offered is not None:
+            rule = await caller.verdict(reach, offered, arguments)
+    decision = decide_call(reach, offered, via, app=app, rule=rule, attended=attended)
+    if decision.verdict == "refuse":
+        raise _Stop(decision.code, decision.text)
+    assert offered is not None, "a missing tool was refused above"
+    return offered
 
 
 async def readable(
@@ -753,17 +779,10 @@ async def readable(
     a use that checks its arguments or wording first. `listed` is what the server lists for a
     watch that reads with its owner's own key. Nothing is recorded."""
     try:
-        reach = await _reach(deps, caller, connection_key[:_KEY_LIMIT])
-        if (gate := decide_read(reach)).verdict == "refuse":
-            raise _Stop(gate.code, gate.text)
-        assert reach is not None, "a missing reach was refused above"
+        reach = _let_in(await _reach(deps, caller, connection_key[:_KEY_LIMIT]))
         if listed is None:
             listed = await _listed(deps, caller, reach, patient=True)
-        rows = await _tool_rows(deps, reach.connection)
-        standing = review.tool_standing(reach, listed, rows, tool)
-        _check_place(deps, caller, reach.connection, standing)
-        if (decision := decide_call(reach, standing, "read", app=False)).verdict == "refuse":
-            raise _Stop(decision.code, decision.text)
+        await _ready(deps, caller, reach, tool, "read", listed=listed)
     except _Stop as stop:
         return Refused(stop.text, stop.again)
     return next(entry for entry in listed if entry.get("name") == tool)
@@ -778,19 +797,12 @@ async def refusal(
     a card for a change and none for a read. The caller knows whether the tool works from there.
     Nothing is recorded."""
     try:
-        reach = await _reach(deps, person, connection_key)
-        if (gate := decide_read(reach)).verdict == "refuse":
-            raise _Stop(gate.code, gate.text)
-        assert reach is not None, "a missing reach was refused above"
-        listed = await _listed(deps, person, reach, patient=True)
-        rows = await _tool_rows(deps, reach.connection)
-        standing = review.tool_standing(reach, listed, rows, tool)
-        reads = attached and standing is not None and standing.reads
-        via = "use_tool" if reads else "make_change"
-        decision = decide_call(reach, standing, via, app=not attached)
+        reach = _let_in(await _reach(deps, person, connection_key))
+        via = "attached" if attached else "make_change"
+        await _ready(deps, person, reach, tool, via, placed=False)
     except _Stop as stop:
         return stop.text
-    return None if decision.verdict == "run" else decision.text
+    return None
 
 
 async def call(
@@ -816,20 +828,7 @@ async def call(
 
     async def work(reach: Reach) -> Result:
         conn = reach.connection
-        listed = await _listed(deps, caller, reach, patient=True)
-        standing = review.tool_standing(reach, listed, await _tool_rows(deps, conn), tool)
-        _check_place(deps, caller, conn, standing)
-        rule: Rule = "allow"
-        attended = True
-        if isinstance(caller, ByAgent):
-            attended = caller.turn.asks or caller.approved
-            if standing is not None:
-                rule = await caller.verdict(reach, standing, arguments)
-        app = isinstance(caller, Person)
-        decision = decide_call(reach, standing, via, app=app, rule=rule, attended=attended)
-        if decision.verdict == "refuse":
-            raise _Stop(decision.code, decision.text)
-        assert standing is not None, "a missing tool was refused above"
+        standing = await _ready(deps, caller, reach, tool, via, arguments=arguments)
         sent = False
         limits = AGENT_LIMITS if isinstance(caller, ByAgent) else INTERACTIVE_LIMITS
         try:
@@ -872,8 +871,7 @@ async def _shown[T](
     """What a listing gives for `reach` when the gate lets it: `work`'s result, none where the
     server has only tools, or why not. Nothing is recorded."""
     try:
-        if (gate := decide_read(reach)).verdict == "refuse":
-            raise _Stop(gate.code, gate.text)
+        _let_in(reach)
         return await work()
     except _Stop as stop:
         if stop.code == "no_such_tool":
@@ -883,7 +881,9 @@ async def _shown[T](
 
 async def _channel(deps: CallDeps, caller: Caller, reach: Reach, stack: AsyncExitStack) -> Channel:
     conn = reach.connection
-    opened = await open_channel(deps.upstream, _access(caller), conn, stack=stack)
+    opened = await open_channel(
+        deps.upstream, _access(caller), conn, stack=stack, turn=_turn(caller)
+    )
     if opened is None:
         raise _Stop("no_such_tool", f"{conn.name} has only tools.")
     if isinstance(opened, Channel):
@@ -1097,6 +1097,7 @@ __all__ = [
     "list_knowledge",
     "list_skills",
     "list_tools",
+    "note_run",
     "read_knowledge",
     "read_skill",
     "readable",

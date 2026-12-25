@@ -122,8 +122,9 @@ async def test_the_first_question_names_the_connection_and_who_reads(
     card = await _card(asking, call, room=room)
     assert isinstance(card, ConnectionCard), card
     prompt = _prompt(call, card)
-    assert prompt.title == "Let Analyst use your Tracker here?"
-    lasts = "Your yes lasts until tomorrow."
+    where = "here" if room else "in your private chats"
+    assert prompt.title == f"Let Analyst use your Tracker {where}?"
+    lasts = "Your yes lasts until tomorrow." if room else "Your yes lasts until you stop it."
     readers = "Others in this chat can read the answers. "
     assert prompt.consequence == (f"{readers}{lasts}" if room else lasts)
     assert "anything" not in str(prompt), "the model's words are not on it"

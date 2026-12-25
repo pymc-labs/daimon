@@ -1,33 +1,30 @@
 """Connections: outside servers of tools, skills and knowledge, reached through Daimon.
 
 `connections` is one server (its sign-in kind, its stored key); `connection_shares` says who
-reaches a connection or an agent, and waits for an admin's approval; `connection_tools` (one
-row per wording of a tool) and `connection_skills` hold what a server lists, each with a digest
-so a changed one goes back to waiting, a tool with what it may do (`level`, empty while an
-admin has not said);
-`connection_requests` holds the decisions admins are asked for; `connection_run_asks` records
-that a routine, watch or workflow was refused a connection for want of its owner's yes, so the
-owner is asked once and told if they cannot use it any more; `connection_consents` records
-that a person let an agent use their connections in one place: a conversation, a routine, a
-watch, a workflow or a channel. `connections.outside` lets one be used where people from
-outside read; a signed connection copies what the operator's settings say of its server
-(`answers_per_person`, `kept_to_spaces`, `withdrawn`). `workspace_members.is_guest` records
-whether Slack or Teams lists a member as a guest (empty: not recorded), so "everyone here" can
-leave out a guest of the same workspace. `connection_moves` keeps each server an agent had that
+reaches a connection or an agent, and waits for an admin's approval; `connection_tools` (one row
+per wording of a tool) and `connection_skills` hold what a server lists, each with a digest so a
+changed one goes back to waiting, a tool with what it may do (`level`, empty while an admin has not
+said); `connection_requests` holds the decisions admins are asked for; `connection_run_asks`
+records that a routine, watch or workflow was refused a connection for want of its owner's yes, so
+the owner is asked once and told if they cannot use it any more; `connection_consents` records that
+a person let an agent use one of their connections in one place: a conversation, a routine, a
+watch, a workflow, a channel or all their private chats with it. `connections.outside` lets one be
+used where people from outside read; a signed connection copies what the operator's settings say of
+its server (`answers_per_person`, `kept_to_spaces`, `withdrawn`). `workspace_members.is_guest`
+records whether Slack or Teams lists a member as a guest (empty: not recorded), so "everyone here"
+can leave out a guest of the same workspace. `connection_moves` keeps each server an agent had that
 became a connection, exact enough to put back, and `connections.approve_until` lets the first
 listing of one in. `tenants.servers_open_until` is until when a server found in a definition is
 moved with its tools approved as they are: a week for the workspaces that exist now, never for
-later ones.
-`agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
-without an owner instead of an admin-only one.
-The credential form gains the `connect` and `connection_sign_in` kinds, the `connection_id`
-they are for and what a `connect` card showed. It and `task_continuations` record whether the
-person's own turn began them (`own_turn`). `write_proofs.allowed_by` marks a write an admin's
-full access allowed, with no card; `company_data_changes` and `file_grants` leave out the agent
-and conversation of what a person's own app does itself. Contract only for the replaced checks on
-`credential_requests.kind` and `write_proofs`, which accept everything the release still running
-writes, and the columns that may now be empty, which that release reads as no owner or never
-looks for.
+later ones. `agent_owner.owner_account_id` may be empty, so a deleted owner leaves a member's agent
+without an owner instead of an admin-only one. The credential form gains the `connect` and
+`connection_sign_in` kinds, the `connection_id` they are for and what a `connect` card showed. It
+and `task_continuations` record whether the person's own turn began them (`own_turn`).
+`write_proofs.allowed_by` marks a write an admin's full access allowed, with no card;
+`company_data_changes` and `file_grants` leave out the agent and conversation of what a person's
+own app does itself. Contract only for the replaced checks on `credential_requests.kind` and
+`write_proofs`, which accept everything the release still running writes, and the columns that may
+now be empty, which that release reads as no owner or never looks for.
 
 downgrade: destructive
 schema: contract
@@ -330,7 +327,7 @@ def upgrade() -> None:
         tenant_column,
         sa.Column("account_id", _UUID, nullable=True),
         sa.Column("agent_id", sa.Text(), nullable=False),
-        sa.Column("connection_id", _UUID, nullable=True),
+        sa.Column("connection_id", _UUID, nullable=False),
         sa.Column("kind", sa.Text(), nullable=False),
         sa.Column("platform", sa.Text(), server_default="", nullable=False),
         sa.Column("place_id", sa.Text(), nullable=False),
@@ -353,15 +350,17 @@ def upgrade() -> None:
         _one_of(
             "connection_consents",
             "kind",
-            "'conversation', 'routine', 'watch', 'workflow', 'channel'",
+            "'conversation', 'routine', 'watch', 'workflow', 'channel', 'private'",
         ),
         sa.CheckConstraint(
-            "account_id IS NOT NULL OR (kind = 'channel' AND connection_id IS NOT NULL)",
-            name="ck_connection_consents_person",
+            "account_id IS NOT NULL OR kind = 'channel'", name="ck_connection_consents_person"
         ),
         sa.CheckConstraint(
             "(kind IN ('conversation', 'channel')) = (platform <> '')",
             name="ck_connection_consents_platform",
+        ),
+        sa.CheckConstraint(
+            "(kind = 'private') = (place_id = '')", name="ck_connection_consents_place"
         ),
     )
 

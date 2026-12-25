@@ -87,6 +87,7 @@ from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy, lock_access_policy
 from daimon.core.stores.channel_changes import write_channel_default
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import get_mcp_server_name_rejection
@@ -443,6 +444,10 @@ async def write_agent_patch(
     stale merge. With ``expected_version``, a fresh agent at any other version is
     refused as stale rather than overwritten.
     """
+    async with deps.session_factory.begin() as session:
+        await end_for_change(
+            session, tenant_id=actor.tenant_id, agent_id=agent.id, by=actor.account_id
+        )
     denied = denied_builtins(deps.denied_tools)
     scalar_patch: dict[str, Any] = {
         key: value
@@ -603,6 +608,10 @@ async def write_builtin_tool(
 ) -> BetaManagedAgentsAgent:
     """Turn one built-in on or off (None: drop its own entry), keeping the rest of the
     toolset. The caller authorized it."""
+    async with deps.session_factory.begin() as session:
+        await end_for_change(
+            session, tenant_id=actor.tenant_id, agent_id=ma_agent_id, by=actor.account_id
+        )
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         tools = with_builtin([ma_tool_to_param(t) for t in fresh.tools], tool, enabled)

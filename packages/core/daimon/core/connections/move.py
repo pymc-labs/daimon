@@ -712,10 +712,9 @@ class Place:
 
         async def allow(channel: str, account_id: uuid.UUID | None) -> None:
             key = ConsentKey(
-                self.tenant_id, account_id, self.agent_id, self.tenant.platform, channel,
-                "channel", conn.id,
-            )  # fmt: skip
-            await connection_consents.allow(self.session, key)
+                self.tenant_id, account_id, self.agent_id, self.tenant.platform, channel, "channel"
+            )
+            await connection_consents.allow(self.session, key, conn.id)
 
         for channel, readers in askers.channels.items():
             people = readers or ()

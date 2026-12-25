@@ -494,7 +494,7 @@ _WRITE = ToolCall(
 
 @pytest.mark.parametrize(
     ("call", "title"),
-    [(_YES, "Let test-agent use your Example here?"), (_WRITE, "issues")],
+    [(_YES, "Let test-agent use your Example in your private chats?"), (_WRITE, "issues")],
     ids=["the first yes", "a tool that asks first"],
 )
 @pytest.mark.parametrize(("answer", "result"), [(0, "allow"), (1, "deny")])

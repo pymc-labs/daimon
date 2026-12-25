@@ -162,10 +162,10 @@ async def test_a_standing_yes_follows_the_agent_it_was_given_to(
         url="https://docs.example.com/mcp", sign_in="none", signed_server=None, added_by=None,
     )  # fmt: skip
     for agent_id in ("agent_old", "agent_other"):
-        await connection_consents.allow(
-            db_session,
-            ConsentKey(tenant.id, person.id, agent_id, "", "routine-1", "routine", docs.id),
-        )
+        for place, kind in (("routine-1", "routine"), ("", "private")):
+            await connection_consents.allow(
+                db_session, ConsentKey(tenant.id, person.id, agent_id, "", place, kind), docs.id
+            )
         await connection_run_asks.open_ask(
             db_session, tenant_id=tenant.id, account_id=person.id, agent_id=agent_id,
             kind="routine", place_id="routine-1", connection_id=docs.id,
@@ -176,10 +176,13 @@ async def test_a_standing_yes_follows_the_agent_it_was_given_to(
         await rekey_agent(session, tenant_id=tenant.id, old_id="agent_old", new_id="dm_x")
 
     async with db_session_factory() as session:
-        agents = set(await session.scalars(select(ConnectionConsent.agent_id)))
+        yeses = await session.execute(select(ConnectionConsent.agent_id, ConnectionConsent.kind))
+        held = sorted(tuple(row) for row in yeses)
         asked = set(await session.scalars(select(ConnectionRunAsk.agent_id)))
-    assert agents == {"dm_x", "agent_other"}
-    assert asked == agents, "and so does what its page shows"
+    assert held == [
+        (agent, kind) for agent in ("agent_other", "dm_x") for kind in ("private", "routine")
+    ], "a yes of each kind follows"
+    assert asked == {"dm_x", "agent_other"}, "and so does what its page shows"
 
 
 async def test_an_agent_chat_follows_the_agent_on_what_it_started(

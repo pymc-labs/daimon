@@ -13,7 +13,7 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.middleware.held_tools import HELD_TOOL_ALLOWLIST
-from daimon.adapters.mcp.middleware.isolated_tools import REFUSAL
+from daimon.adapters.mcp.middleware.isolated_tools import REFUSAL, UNREAD
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.capability_tools import CONNECTION_USE_TOOLS, ISOLATED_AGENT_TOOLS
 from daimon.core.defaults.owned import owned_scope
@@ -57,7 +57,8 @@ class Box:
     tenant: uuid.UUID
     admin: uuid.UUID
     marks: dict[str, str]
-    """The agent's metadata at the provider, read afresh by each request."""
+    """The agent's metadata at the provider, read afresh by each request; `down` in it: the
+    provider answers nothing."""
     agent_id: str = AGENT
 
     @property
@@ -81,6 +82,10 @@ class Box:
                 label=None, secret=SECRET, now=dt.datetime.now(dt.UTC), ttl_days=TTL,
                 chat_execution=True, surface="provider_turn", **kwargs,
             )  # fmt: skip
+
+    async def call(self, token: str, tool: str, **arguments: Any) -> str:
+        params = {"name": tool, "arguments": arguments}
+        return str(await mcp_session(self.app, token=token, method="tools/call", params=params))
 
     async def registry(self) -> set[str]:
         return {tool.name for tool in await self.app.state.mcp.local_provider.list_tools()}
@@ -128,12 +133,13 @@ async def box(
             mode="json"
         )
 
-    router.add(
-        "GET",
-        r"/v1/agents$",
-        lambda _r, _m: httpx.Response(200, json={"data": [now()], "next_page": None}),
-    )
-    router.add("GET", rf"/v1/agents/{AGENT}$", lambda _r, _m: httpx.Response(200, json=now()))
+    def answer(body: dict[str, Any]) -> httpx.Response:
+        if "down" in marks:
+            return httpx.Response(403, json={"error": {"type": "api_error", "message": "down"}})
+        return httpx.Response(200, json=body)
+
+    router.add("GET", r"/v1/agents$", lambda _r, _m: answer({"data": [now()], "next_page": None}))
+    router.add("GET", rf"/v1/agents/{AGENT}$", lambda _r, _m: answer(now()))
     app = create_mcp_app(
         settings=_fully_configured_settings(),
         sessionmaker=sessionmaker,
@@ -180,6 +186,31 @@ async def test_a_credential_from_before_the_claim_is_held_to_the_agent(
     assert await box.refused(old, ["list_agents", "create_routine", "call_tool"]) == {
         "list_agents", "create_routine", "call_tool",
     }  # fmt: skip
+
+
+async def test_an_agent_nobody_can_read_reads_but_changes_nothing(box: Box) -> None:
+    """Its credential has no claim and nothing said yet whether it is isolated: what only reads
+    runs, and what changes something is refused, also through the search proxy."""
+    box.marks["down"] = "yes"
+    old = await box.chat()
+    for name in ("create_routine", "add_secret", "get_cli_token", "no_such_tool"):
+        assert UNREAD in await box.call(old, name), f"{name} changes something, or may"
+        assert UNREAD in await box.call(old, "call_tool", name=name, arguments={}), name
+    for name in ("list_agents", "artifact_list", "what_can_i_use", "search_tools"):
+        said = await box.call(old, name)
+        assert UNREAD not in said and REFUSAL not in said, f"{name}: {said}"
+    del box.marks["down"]
+    assert UNREAD not in await box.call(old, "create_routine"), "once it can be read again"
+
+
+async def test_an_isolated_agent_stays_so_while_nobody_can_read_it(box: Box) -> None:
+    box.marks["daimon_isolated"] = "true"
+    old = await box.chat()
+    assert REFUSAL in await box.call(old, "create_routine"), "it was read"
+    box.marks["down"] = "yes"
+    for name in ("create_routine", "list_agents"):
+        assert REFUSAL in await box.call(old, name), f"{name}: the last answer stands"
+    assert await box.listed(old) == ISOLATED_AGENT_TOOLS
 
 
 @pytest.mark.parametrize("isolated", [True, False])

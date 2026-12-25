@@ -282,7 +282,8 @@ def _own_card(settings: Settings, conn: ConnectionRow, tool: str, call: ToolCall
 async def _yes_card(
     sessions: Sessions, turn: AgentTurn, use: AgentUse, agent: str, call: ToolCall
 ) -> ConnectionCard | Refused:
-    """The card that asks to let the agent use one connection in this conversation."""
+    """The card that asks to let the agent use one connection here: in all the person's private
+    chats with it until they stop it, or in this one conversation for a day."""
     found = await for_yes(sessions, turn, use, str(call.input.get("connection") or ""))
     if isinstance(found, Refused):
         return found
@@ -291,9 +292,11 @@ async def _yes_card(
     name = card_words(agent, limit=_NAME_WIDTH)
     conn = card_words(found.connection.name, limit=_NAME_WIDTH)
     who = await readers(sessions, turn.place, use.room)
+    stands = use.room.kind == "private"
+    until = "until you stop it" if stands else "until tomorrow"
     return ConnectionCard(
-        title=f"Let {name} use your {conn} here?",
-        note=" ".join(filter(None, [who, "Your yes lasts until tomorrow."])),
+        title=f"Let {name} use your {conn} {'in your private chats' if stands else 'here'}?",
+        note=" ".join(filter(None, [who, f"Your yes lasts {until}."])),
         denied=f"{name} cannot use your {conn} here",
     )
 

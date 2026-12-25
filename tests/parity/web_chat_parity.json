@@ -61,6 +61,9 @@
   "DELETE /api/integrations/connections/{connection_id}": {
    "tool": "remove_connection"
   },
+  "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": {
+   "tool": "unshare_connection"
+  },
   "DELETE /api/integrations/connections/{connection_id}/shares/{share_id}": {
    "tool": "unshare_connection"
   },

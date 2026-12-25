@@ -39,7 +39,7 @@ from daimon.core.stores import connection_consents
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.connection_consents import ConsentKey
+from daimon.core.stores.connection_consents import ConsentKey, private_key
 from daimon.core.stores.credential_requests import (
     create_credential_request,
     peek_credential_request,
@@ -180,7 +180,7 @@ async def asked(
     chat: ConnectChat, who: Who, *, space: tuple[uuid.UUID, str] | None = None, room: bool = True
 ) -> CredentialRequestRow:
     """The card a person's agent asks them with."""
-    here = Here(chat.places(who)["origin_thread_id"], READERS if room else None, space)
+    here = Here(chat.places(who)["origin_thread_id"], READERS if room else None, space, not room)
     actor = Actor(chat.person(who), admin=who == "admin")
     found = await connect.propose(chat.deps, actor, url=URL, name="Tracker", here=here)
     assert isinstance(found, Proposed), found
@@ -194,32 +194,41 @@ class _Left:
     connections: list[str]
     shares: list[tuple[str, str]]
     requests: int
-    yeses: int
+    yeses: list[str]
     goes_on: list[tuple[uuid.UUID, str | None, str | None]]
 
 
 async def _left(chat: ConnectChat, who: Who, *, later: timedelta = timedelta()) -> _Left:
     person, now = chat.person(who), datetime.now(UTC) + later
     thread = chat.places(who)["origin_thread_id"]
-    key = ConsentKey(person.tenant_id, person.account_id, AGENT, chat.platform, thread)
+    keys = (
+        ConsentKey(person.tenant_id, person.account_id, AGENT, chat.platform, thread),
+        private_key(tenant_id=person.tenant_id, account_id=person.account_id, agent_id=AGENT),
+    )
     async with chat.deps.upstream.sessions() as session:
         shares = await store.list_shares(session, tenant_id=person.tenant_id)
         return _Left(
             [c.name for c in await store.list_connections(session, tenant_id=person.tenant_id)],
             [(share.audience, share.state) for share in shares],
             len(await queue.list_open(session, tenant_id=person.tenant_id)),
-            len(await connection_consents.held(session, key, now=now)),
+            [k.kind for k in keys if await connection_consents.held(session, k, now=now)],
             await ready_turns(session),
         )
 
 
-def _done(chat: ConnectChat, who: Who, *shares: tuple[str, str], requests: int = 0) -> _Left:
-    """One connection, one yes for it here, and the waiting work going on once, as the asker."""
+def _done(
+    chat: ConnectChat,
+    who: Who,
+    *shares: tuple[str, str],
+    requests: int = 0,
+    yes: str = "conversation",
+) -> _Left:
+    """One connection, one yes for it, and the waiting work going on once, as the asker."""
     work = (chat.person(who).account_id, chat.places(who)["origin_thread_id"], WORK)
-    return _Left(["Tracker"], list(shares), requests, 1, [work])
+    return _Left(["Tracker"], list(shares), requests, [yes], [work])
 
 
-_NOTHING: Final = _Left([], [], 0, 0, [])
+_NOTHING: Final = _Left([], [], 0, [], [])
 
 
 async def for_everyone_by_an_admin(chat: ConnectChat) -> None:
@@ -249,7 +258,8 @@ async def only_for_me(chat: ConnectChat) -> None:
     assert await chat.press("admin", row, ME) == Told()
     assert await _left(chat, "admin") == _done(chat, "admin")
     assert "Tracker is connected for you." in (await chat.card(row)).words
-    assert (await _left(chat, "admin", later=timedelta(hours=25))).yeses == 0, "asked again"
+    assert "use it here until tomorrow." in (await chat.card(row)).words
+    assert (await _left(chat, "admin", later=timedelta(hours=25))).yeses == [], "asked again"
 
 
 async def cancelled(chat: ConnectChat) -> None:
@@ -261,10 +271,15 @@ async def cancelled(chat: ConnectChat) -> None:
     assert (await chat.card(row)).buttons == ()
 
 
-async def with_no_readers_to_name(chat: ConnectChat) -> None:
+async def in_a_private_chat(chat: ConnectChat) -> None:
+    """No readers to name, and the yes lasts until they stop it."""
     row = await asked(chat, "member", room=False)
     card = await chat.card(row)
     assert "can read" not in card.words and card.buttons == (EVERYONE, ME, CANCEL)
+    assert await chat.press("member", row, ME) == Told()
+    month = timedelta(days=30)
+    assert await _left(chat, "member", later=month) == _done(chat, "member", yes="private")
+    assert "in your private chats until you stop it." in (await chat.card(row)).words
 
 
 async def _used(chat: ConnectChat, row: CredentialRequestRow) -> bool:
@@ -275,10 +290,11 @@ async def _used(chat: ConnectChat, row: CredentialRequestRow) -> bool:
 
 
 async def with_a_key(chat: ConnectChat) -> None:
-    """The form follows the press, and keeps what the press chose. The key is stored for the
-    connection and is nowhere else: not in a log, a message or the card."""
+    """The form follows the press, and keeps what the press chose and which yes it was: here in
+    a private chat, for them all. The key is stored for the connection and is nowhere else: not
+    in a log, a message or the card."""
     chat.server.wants = "key"
-    row = await asked(chat, "member")
+    row = await asked(chat, "member", room=False)
     with structlog.testing.capture_logs() as logs:
         wrong = await chat.press("member", row, EVERYONE, WRONG)
         assert wrong.words and await _left(chat, "member") == _NOTHING, "a wrong key saves nothing"
@@ -286,7 +302,7 @@ async def with_a_key(chat: ConnectChat) -> None:
         right = await chat.press("member", row, EVERYONE, KEY)
     assert right == Told()
     left = await _left(chat, "member")
-    assert left == _done(chat, "member", ("everyone", "pending"), requests=1)
+    assert left == _done(chat, "member", ("everyone", "pending"), requests=1, yes="private")
     async with chat.deps.upstream.sessions() as session:
         [conn] = await store.list_connections(session, tenant_id=chat.person("member").tenant_id)
     fernet = chat.deps.upstream.fernet
@@ -303,7 +319,7 @@ async def with_a_sign_in(chat: ConnectChat) -> None:
     told = await chat.press("member", row, EVERYONE)
     assert told.link is not None and told.link not in (await chat.card(row)).words
     left = await _left(chat, "member")
-    assert (left.shares, left.yeses, left.goes_on) == ([], 0, []), "nothing before they are back"
+    assert (left.shares, left.yeses, left.goes_on) == ([], [], []), "nothing before they are back"
     assert (await finish_sign_in(chat.deps, told.link)).kind == "done"
     left = await _left(chat, "member")
     assert left == _done(chat, "member", ("everyone", "pending"), requests=1)
@@ -375,7 +391,7 @@ CONTRACT: Final[tuple[Callable[[ConnectChat], Awaitable[None]], ...]] = (
     for_everyone_by_a_member,
     only_for_me,
     cancelled,
-    with_no_readers_to_name,
+    in_a_private_chat,
     with_a_key,
     with_a_sign_in,
     pressed_twice,
@@ -602,7 +618,7 @@ def _over(end: _PrivateRule) -> _PrivateRule:
         assert "Nothing was changed for Tracker." in card.words and card.buttons == (), card
         assert (await finish_sign_in(chat.deps, link)).kind == "refused", "the page says so too"
         left = await _left(chat, "member")
-        assert (left.yeses, left.goes_on) == (0, []), "no yes and no work is left"
+        assert (left.yeses, left.goes_on) == ([], []), "no yes and no work is left"
         assert await chat.poll() == [] and chat.rooms.asked() == [], "and nothing ran"
 
     rule.__name__ = f"over_when{end.__name__}"

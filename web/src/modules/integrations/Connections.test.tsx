@@ -29,7 +29,7 @@ function show(capabilities: Capability[], requests: unknown[] = [request], data:
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
-      : path.includes("/asked/") ? { ...asked } : path.endsWith("/requests") ? requests : path.includes("/calls") ? calls : path.includes("/audience") ? people : path === "/api/agents" ? []
+      : path.includes("/asked/") ? { ...asked } : path.endsWith("/requests") ? requests : path.includes("/calls") ? calls : path.includes("/audience") ? people : path.endsWith("/agents") ? []
         : path.endsWith("/connections/docs") ? one
           : path.endsWith("/connections") ? data : { servers: [] }) as never)
   renderAt(at, "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)

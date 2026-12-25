@@ -61,6 +61,7 @@ from daimon.core.platform_words import NEUTRAL_ADMIN, space_for, words_for
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_avatars import avatar_names, normalize_agent_name
 from daimon.core.stores.channel_changes import WORKSPACE_ID, WriteHook, record_change
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.domain import (
     CHAT_PLATFORMS,
     AgentSandboxPin,
@@ -925,6 +926,11 @@ async def _write_in(
             set_by=actor.account_id,
             surface=actor.surface,
             pin=pin_after,
+        )
+    if tier == "agent" and before != after and actor.surface not in ("cli", "system"):
+        assert place.agent_id is not None, "an agent's setting names its agent"
+        await end_for_change(
+            session, tenant_id=place.tenant_id, agent_id=place.agent_id, by=actor.account_id
         )
     await record_change(
         session,

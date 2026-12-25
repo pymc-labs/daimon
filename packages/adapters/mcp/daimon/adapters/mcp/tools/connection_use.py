@@ -12,14 +12,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import (
     CHANGES,
-    NONE,
     Connection,
     Found,
-    Lacked,
     overview,
     register_connection_tools,
 )
@@ -51,25 +50,10 @@ ANOTHER_AGENT = (
     "An agent adds a connection's skill to itself. Ask that agent in chat to add this skill."
 )
 NOT_SHARED = (
-    "Everyone who talks to an agent reads its skills, so only a skill of a connection that is "
-    "shared can be added. Ask an admin to share the connection."
+    "Everyone who talks to an agent reads its skills, so only a skill of a connection shared "
+    "with everyone can be added. Ask an admin to share it with everyone."
 )
 NOT_AN_AGENT = "Only an agent in a conversation can use this. Ask Daimon in chat."
-
-
-@dataclass(frozen=True, slots=True)
-class _Lacked(Lacked):
-    """A connection the run lacks its owner's yes for."""
-
-    deps: CallDeps
-    caller: ByAgent
-    reach: Reach
-
-    async def words(self) -> str:
-        return await calls.search_words(self.deps, self.reach)
-
-    async def note(self) -> None:
-        await calls.note_search(self.deps, self.caller, self.reach)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -136,10 +120,9 @@ async def look(runtime: McpRuntime, auth: AuthIdentity) -> Found:
     return Found(
         sources,
         missing=use.missing,
-        # Before a yes the closing line alone answers: "none" would be a guess.
-        empty="" if use.closed else NONE,
-        lacking=[_Lacked(deps, caller, reach) for reach in use.lacking],
-        notes=tuple(filter(None, (use.closed, SPACES_UNREAD if use.spaces_unread else None))),
+        empty="",  # the closing line says it
+        notes=tuple(filter(None, (use.closing, SPACES_UNREAD if use.spaces_unread else None))),
+        unmet=partial(calls.note_run, deps.upstream.sessions, asking.turn, use.lacking),
     )
 
 
@@ -158,14 +141,15 @@ async def copy_connection_skill(
     runtime: McpRuntime, auth: AuthIdentity, *, agent_id: str, connection: str, skill: str
 ) -> ServerSkill:
     """A skill of a connection the asker reaches, for the calling agent to keep. Never one of
-    theirs alone or read with their account: everyone who talks to the agent reads it."""
+    fewer than everyone here, or read with their account: everyone who talks to the agent reads
+    it."""
     deps, asking = await _asks(runtime, auth)
     if asking.turn.agent_id != agent_id:
         raise ToolError(ANOTHER_AGENT)
     reach = (await _use(deps, asking)).find(connection)
     if not isinstance(reach, Reach):
         raise ToolError(reach.text)
-    if reach.own_account or not reach.shares:
+    if reach.own_account or all(share.audience != "everyone" for share in reach.shares):
         raise ToolError(NOT_SHARED)
     verdict = inner_verdict(deps.upstream.sessions, runtime.settings.tool_safety, asking.turn)
     copied = await copy_skill(deps, ByAgent(asking.turn, verdict), connection, skill)
@@ -210,8 +194,8 @@ async def allow_routine(
 async def use_my_connections_impl(
     runtime: McpRuntime, auth: AuthIdentity, *, connection: str, routine: str = ""
 ) -> str:
-    """Keep the person's yes for one connection, for this conversation or for one routine, once
-    their press on the card is proven."""
+    """Keep the person's yes for one connection, for where they gave it (`AgentTurn.consent`) or
+    for one routine, once their press on the card is proven."""
     deps, asking = await _asks(runtime, auth)
     if routine:
         return await allow_routine(
@@ -226,12 +210,10 @@ async def use_my_connections_impl(
         await require_card_in(*card, tool_name="use_my_connections")
         made = reach.connection.created_at
         await require_older_than_card(*card, tool_name="use_my_connections", made=made)
-        consent = asking.turn.consent
+        consent = asking.turn.consent(use.room)
         assert consent is not None, "refused above in a turn that is not theirs"
         async with runtime.session_factory.begin() as session:
-            await connection_consents.allow(
-                session, replace(consent, connection_id=reach.connection.id)
-            )
+            await connection_consents.allow(session, consent, reach.connection.id)
     return await overview(await look(runtime, auth), app=False)
 
 
@@ -245,11 +227,12 @@ def register_connection_use_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def use_my_connections(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, origin_context_id: str, connection: str, routine: str = ""
     ) -> str:
-        """Ask the person to let you use one of their connections in this conversation, then show
-        what you can use. `connection` is its name or its server's address. They answer on a
-        card, and their yes is for that connection, here, until tomorrow. Call it when a tool
-        says to ask first and the request needs it. Where others read the conversation, call it
-        only for a connection the person named. A tool that asks first still asks each time.
+        """Ask the person to let you use one of their connections, then show what you can use.
+        `connection` is its name or its server's address. They answer on a card. Their yes is for
+        that connection: in a private chat, for all their private chats with you until they stop
+        it; elsewhere, for this conversation until tomorrow. Call it when a tool says to ask
+        first and the request needs it. Where others read the conversation, call it only for a
+        connection the person named. A tool that asks first still asks each time.
 
         With `routine`, the name of one of their routines, their yes is for that routine instead
         and stands until they stop it. A routine runs with nobody there to ask, so call this

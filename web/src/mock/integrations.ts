@@ -256,6 +256,8 @@ const takeLevels = (r: Rec, levels: Record<string, Level> | undefined) => { for 
 /** What a freshly added connection lists, so the adder can test it before anyone else sees it. */
 const NEW_TOOLS = [tool("list_items", "List what the server holds.", "read", null), tool("update_item", "Change one item.", "change", null)]
 
+/** The agents the person let use a connection in their private chats. */
+const allowedAgents: Record<string, typeof AGENTS> = { [recs[0]!.id]: AGENTS.slice(0, 2) }
 const agentShares: Record<string, Share[]> = { ag_mmm: [share("space", SPACES[0])], ag_default: [share("everyone")] }
 const refusal = (id: string) => {
   const name = AGENTS.find((a) => a.id === id)?.name
@@ -475,6 +477,19 @@ export const connectionsHandlers: HttpHandler[] = [
     const r = find(params.id)
     if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     r.signed_in.delete(me()!.id)
+    return new HttpResponse(null, { status: 204 })
+  }),
+  http.get(`${BASE}/:id/agents`, async ({ params }) => {
+    await wait()
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    return HttpResponse.json((allowedAgents[r.id] ?? []).map(({ id, name, avatar }) => ({ id, name, avatar })))
+  }),
+  http.delete(`${BASE}/:id/agents/:agent`, async ({ params }) => {
+    await wait(200)
+    const id = String(params.id)
+    if (off()) return forbidden()
+    allowedAgents[id] = (allowedAgents[id] ?? []).filter((a) => a.id !== params.agent)
     return new HttpResponse(null, { status: 204 })
   }),
   http.put(`${BASE}/:id/tools`, async ({ params, request }) => {

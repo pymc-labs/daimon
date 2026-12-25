@@ -91,6 +91,7 @@ from daimon.core.skill_zip import canonical_zip_bytes
 from daimon.core.skills.attachments import delete_skill_unless_attached
 from daimon.core.skills.selfhosted import is_selfhosted_agent
 from daimon.core.specs import SkillRepo, merge_default_agent_toolset
+from daimon.core.stores.connection_consents import end_for_change
 from daimon.core.stores.user_skills import (
     delete_user_skill,
     list_user_skills_for_agent,
@@ -366,6 +367,10 @@ async def _process_one(
         # No change — short-circuit.
         _log.info("skill_sync.dedup_skip", name=pending.name, content_hash=new_hash)
         return
+
+    # Whoever wrote to the repo changed the agent, and nobody here can say who that was.
+    async with sessionmaker.begin() as session:
+        await end_for_change(session, tenant_id=tenant_id, agent_id=principal_id, by=None)
 
     # 3. MA upload.
     anthropic_id: str
@@ -886,6 +891,9 @@ async def sync_agent_skills(
             skill_count=len(agent.skills),
         )
         return report
+
+    async with sessionmaker.begin() as session:
+        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=None)
 
     # Retry closure: recomputes skills union from `fresh` so a concurrent update
     # doesn't cause us to clobber a skill added between our initial read and now.

@@ -229,7 +229,7 @@ def test_a_turn_runs_only_for_the_person_of_its_place() -> None:
     assert ROOM.person is not None
     person = Person(ROOM.tenant_id, ROOM.person, "discord", "u1")
     turn = AgentTurn(ROOM, AGENT, person, "t", asked=True)
-    assert turn.consent is not None and turn.asks, "the asker is"
+    assert turn.consent(Room("open")) is not None and turn.asks, "the asker is"
     for change in ({"person": uuid.uuid4()}, {"person": None}, {"tenant_id": uuid.uuid4()}):
         with pytest.raises(ValueError, match="only for the person"):
             AgentTurn(replace(ROOM, **change), AGENT, person)
@@ -296,15 +296,16 @@ class World:
                 else FeatureTarget("workspace"), surface="cli",
             )  # fmt: skip
 
-    async def allow(self, *keys: str, place: ConsentKey | None = None, **change: Any) -> None:
-        """The asker's yes in this conversation, for each connection of `keys`, or for each they have."""
-        consent = place or self.turn().consent
-        assert consent is not None
+    async def allow(self, *keys: str, place: ConsentKey | None = None) -> None:
+        """The asker's yes in the conversation `t`, a private chat or not, or in `place`: for each
+        connection of `keys`, or for each they have."""
+        kinds: tuple[RoomKind, ...] = ("private", "open")
+        here = [self.turn().consent(Room(kind)) for kind in kinds]
         async with self.sessions.begin() as session:
             for key in keys or self.ids:
-                await connection_consents.allow(
-                    session, replace(consent, connection_id=self.ids[key], **change)
-                )
+                for consent in [place] if place else here:
+                    assert consent is not None
+                    await connection_consents.allow(session, consent, self.ids[key])
 
     async def outside(self, *keys: str, on: bool = True) -> None:
         async with self.sessions.begin() as session:
@@ -567,6 +568,106 @@ async def test_a_yes_for_one_connection_in_one_conversation_opens_nothing_else(
     tomorrow = datetime.now(UTC) + timedelta(hours=25)
     use = await rule.agent_use(world.sessions, make_settings(), here, now=tomorrow)
     assert isinstance(use, AgentUse) and not _open(use)
+
+
+async def test_a_private_yes_counts_in_every_private_chat_with_that_agent_and_nowhere_else(
+    world: World,
+) -> None:
+    """It names no conversation and no app, and lasts until they stop it; but a room, a task
+    another agent handed over, a run, a shared thread, a page, a person's own client, another
+    agent and another connection each still ask."""
+    chat = world.turn().consent(Room("private"))
+    assert chat is not None and (chat.kind, chat.platform, chat.place_id) == ("private", "", "")
+    await world.allow("mail", place=chat)
+    await world.set("agent_connections", "ask")
+    month = datetime.now(UTC) + timedelta(days=30)
+
+    async def runs(turn: AgentTurn) -> bool:
+        use = await rule.agent_use(world.sessions, make_settings(), turn, now=month)
+        assert isinstance(use, AgentUse), use
+        assert not _open(use), "a yes for one connection is none for another"
+        return "mail" in _keys(use)
+
+    on_the_web = replace(DM, platform="web")
+    web = replace(world.person, platform="web")
+    in_web = replace(on_the_web, tenant_id=world.tenant.id, person=world.asker.id)
+    for name, turn in {
+        "the chat it was given in": world.turn(),
+        "another private chat": world.turn(conversation="other"),
+        "the web": AgentTurn(in_web, AGENT, web, "web-2", own=True, asked=True),
+        "a timer they set in one": world.turn(own=False, asked=False),
+    }.items():
+        assert await runs(turn), name
+
+    common = {"own": False, "conversation": "", "common": True}
+    handle = replace(DM, entry="handle")
+    for name, turn in {
+        "a channel": world.turn(ROOM),
+        "the same conversation in a channel": world.turn(ROOM, conversation="t"),
+        "a private chat held for people outside": world.turn(replace(DM, held="shared")),
+        "a task another agent handed over": world.turn(own=False),
+        "a turn nobody's message began": world.turn(own=False, asked=False, conversation=""),
+        "a routine": world.run(task=("routine", "r1")),
+        "a watch": world.run(task=("watch", "w1")),
+        "a workflow": world.run(task=("workflow", "f1")),
+        "a thread people share": world.turn(**common),
+        "a page": world.turn(**common, page="open"),
+        "their own client": world.turn(handle, own=False, conversation="", asked=False),
+        "another agent": replace(world.turn(), agent_id="agent_other"),
+    }.items():
+        assert not await runs(turn), name
+    async with world.sessions.begin() as s:
+        other = await make_account(s, tenant=world.tenant)
+        await make_platform_principal(
+            s, platform="discord", external_id="u9", tenant=world.tenant, account=other
+        )
+        await connection_consents.allow(
+            s, replace(chat, account_id=other.id, agent_id="agent_other"), world.ids["mail"]
+        )
+    mine = world.turn()
+    person = replace(world.person, account_id=other.id, platform_user_id="u9")
+    theirs = replace(mine, place=replace(mine.place, person=other.id), person=person)
+    assert not await runs(theirs), "another person, who let another agent"
+
+
+async def test_a_day_s_yes_from_a_room_is_none_for_a_private_chat(world: World) -> None:
+    here = world.turn(ROOM).consent(Room("open"))
+    assert here is not None and here.kind == "conversation"
+    await world.allow("mine", place=here)
+    assert _open(await world.ready(world.turn(ROOM))), "where it was given"
+    assert not _open(await world.ready(world.turn(DM))), "even in a conversation of the same id"
+
+
+async def test_a_private_chat_names_what_waits_and_a_room_does_not(world: World) -> None:
+    """A few by name, then how many more; and an agent whose person has none offers one."""
+    use = await world.ready()
+    assert use.closing == f"These wait for their yes: mail, mine. {rule.ASK_FOR_ONE}"
+    room = await world.ready(world.turn(ROOM))
+    assert room.closing == rule.ASK_FIRST, "others read it"
+    waiting = tuple(_reach(key=f"c{n}") for n in range(8))
+    many = replace(use, lacking=waiting)
+    assert many.closing == (
+        f"These wait for their yes: c0, c1, c2, c3, c4 and 3 more. {rule.ASK_FOR_ONE}"
+    )
+    await world.allow()
+    assert (await world.ready()).closing is None, "nothing waits"
+
+    async with world.sessions.begin() as s:
+        for connection_id in world.ids.values():
+            await store.delete_connection(s, tenant_id=world.tenant.id, connection_id=connection_id)
+    assert (await world.ready()).closing == rule.OFFER_ONE
+    assert (await world.ready(world.turn(ROOM))).closing == rule.ASK_FIRST
+
+
+async def test_a_run_says_that_something_waits_and_names_it_only_where_nobody_else_reads(
+    world: World,
+) -> None:
+    task = ("routine", "r1")
+    alone = await world.ready(world.run(task=task))
+    assert alone.closing is not None and "their yes: mail, mine." in alone.closing
+    room = await world.ready(world.run(ROOM, task=task))
+    assert room.closing == f"{rule.IN_A_RUN} {rule.ONE_WAITS} {rule.THEY_ARE_ASKED}"
+    assert _says(room, "mine") == _says(room, "nothing") == rule.IN_A_RUN, "a guess learns nothing"
 
 
 async def _sign_in(world: World, at: datetime) -> None:
@@ -873,7 +974,7 @@ async def test_a_timer_keeps_the_yes_of_the_turn_that_set_it(world: World) -> No
     """Claim 3: a timer runs in a new scope, and still has the yes of the conversation that set
     it, but only if its person set it in a turn of their own."""
     await world.set("agent_connections", "on")
-    setting = world.turn(conversation=SETTING).consent
+    setting = world.turn(conversation=SETTING).consent(Room("private"))
     assert setting is not None
     await world.allow("mine", place=setting)
     kept = await _timer_turn(world, own_turn=True)

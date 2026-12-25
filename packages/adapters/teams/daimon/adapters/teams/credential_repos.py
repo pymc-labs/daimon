@@ -24,6 +24,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
+from daimon.core.stores.connection_consents import end_for_change
 from mux.errors import ScopeViolation
 
 log = structlog.get_logger()
@@ -87,6 +88,8 @@ async def attach_imported_skills(
             records=runtime.sessionmaker,
         )
 
+    async with runtime.sessionmaker.begin() as session:
+        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=None)
     try:
         await update_agent_with_version_retry(
             runtime.anthropic,

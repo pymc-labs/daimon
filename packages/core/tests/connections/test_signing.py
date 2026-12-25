@@ -1,21 +1,30 @@
-"""A direct call to an operator's server is signed for one person, fresh on every request, and
-only where the operator opted in."""
+"""A call to an operator's server is signed for one person, or an agent's turn, fresh on every
+request, and only where the operator opted in."""
 
 from __future__ import annotations
 
 import json
 import uuid
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import jwt
 import pytest
+from daimon.core.call_place import CallPlace
 from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
+from daimon.core.connections.agent_use import AgentTurn
 from daimon.core.connections.model import Person
-from daimon.core.connections.signing import NIL_AGENT, NO_DIRECT_CALLS, SignedTransport
+from daimon.core.connections.signing import (
+    NIL_AGENT,
+    NO_DIRECT_CALLS,
+    SignedTransport,
+    agent_claims,
+)
 from daimon.core.connections.upstream import Refused, UpstreamDeps, open_upstream
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import (
     IdentityClaims,
     IdentitySigner,
@@ -23,6 +32,7 @@ from daimon.core.mcp_identity import (
     generate_signing_key,
 )
 from daimon.core.mcp_tool_call import McpToolSession
+from daimon.core.signed_room import SignedRoom
 from daimon.core.stores.connections import ConnectionRow
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -143,12 +153,78 @@ async def test_a_direct_call_is_signed_for_the_person_and_fresh_on_every_request
     assert all(c["exp"] - c["iat"] <= 300 for c in claims), "the lifetime is the door's limit"
 
 
+AGENT = "agent_01Analyst"
+CHANNEL = CallPlace(
+    PERSON.tenant_id, "turn", "discord", "channel", PERSON.account_id, "u-1", "100",
+    attended=True,
+)  # fmt: skip
+CHAT = replace(CHANNEL, kind="dm", room_id=None)
+ROUTINE = replace(CHANNEL, entry="routine", attended=False)
+ASKER = {"sub": "discord:u-1", "ws": "discord:g-1"}
+
+
+def _turn(place: CallPlace, **fields: Any) -> AgentTurn:
+    return AgentTurn(place, AGENT, PERSON, agent_name="Analyst", **fields)
+
+
+async def test_an_agents_call_names_the_agent_and_its_turn() -> None:
+    """The person's own app is no agent; an agent's call never passes for one."""
+    operator = Operator()
+    turn = _turn(CHAT, conversation="t", own=True, asked=True)
+    async with AsyncExitStack() as stack:
+        session = await open_upstream(
+            _deps(operator, _server()), PERSON, _conn(), stack=stack, turn=turn
+        )
+        assert isinstance(session, McpToolSession), session
+        await session.list_tools()
+    signed = {k: v for k, v in operator.identities[-1].items() if k not in ("iat", "exp", "jti")}
+    agent = str(derive_agent_uuid(tenant_id=PERSON.tenant_id, ma_agent_id=AGENT))
+    assert signed == ASKER | {
+        "iss": "daimon-test", "aud": AUDIENCE, "agent": agent, "agent_name": "Analyst",
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("turn", "room", "says"),
+    [
+        (_turn(CHANNEL), "team", ASKER | {"channel": "100", "room": "team"}),
+        (_turn(replace(CHANNEL, thread_id="7")), "narrow",
+         ASKER | {"channel": "7", "room": "narrow"}),
+        (_turn(CHANNEL), None, ASKER | {"channel": "100"}),
+        (_turn(CHAT), None, ASKER),
+        (_turn(replace(CHAT, kind="personal")), None, ASKER | {"chat": "agent"}),
+        (_turn(ROUTINE, task=("routine", "r-1")), "team",
+         {"ws": "discord:g-1", "channel": "100", "room": "team", "routine": "r-1",
+          "owner": "discord:u-1"}),
+        (_turn(ROUTINE, task=("workflow", "f-1")), "team",
+         {"ws": "discord:g-1", "channel": "100", "room": "team", "workflow": "f-1",
+          "owner": "discord:u-1"}),
+        (_turn(replace(CHANNEL, attended=False), task=("watch", "w-1")), "team",
+         {"ws": "discord:g-1", "channel": "100", "room": "team", "wake": "watch_report"}),
+        (_turn(ROUTINE, task=("routine", "r-1")), None, {"ws": "discord:g-1"}),
+    ],
+    ids=[
+        "channel", "thread", "no facts of the room", "private chat", "agent chat", "routine",
+        "workflow", "watch", "a run whose room nobody can name",
+    ],
+)  # fmt: skip
+def test_what_a_server_is_told_of_an_agents_turn(
+    turn: AgentTurn, room: SignedRoom | None, says: dict[str, str]
+) -> None:
+    """A run that others read names whom it is for as its owner, never as an asker."""
+    claims = agent_claims(_server(), turn, room).payload(now=NOW)
+    for same in ("iss", "aud", "iat", "exp", "agent", "agent_name"):
+        assert claims.pop(same), f"{same} is always there"
+    assert claims == says
+
+
 @pytest.mark.parametrize(
     "case",
     ["opt_out", "other_workspace", "bearer_entry", "no_key", "unknown_entry", "withdrawn"],
 )
-async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_allows_it(
-    case: str,
+@pytest.mark.parametrize("turn", [None, _turn(CHAT)], ids=["app", "agent"])
+async def test_a_call_is_refused_and_nothing_is_sent_unless_the_operator_allows_it(
+    case: str, turn: AgentTurn | None
 ) -> None:
     operator = Operator()
     server = _server()
@@ -174,7 +250,7 @@ async def test_a_direct_call_is_refused_and_nothing_is_sent_unless_the_operator_
         conn = _conn("missing")
     deps = _deps(operator, server, key=key)
     async with AsyncExitStack() as stack:
-        refused = await open_upstream(deps, PERSON, conn, stack=stack)
+        refused = await open_upstream(deps, PERSON, conn, stack=stack, turn=turn)
     assert refused == Refused(NO_DIRECT_CALLS), case
     assert operator.requests == 0, "no request, signed or not, left Daimon"
 

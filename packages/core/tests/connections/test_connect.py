@@ -54,7 +54,7 @@ WORK = "file this bug"
 Who = Literal["admin", "member"]
 READERS = "People in #growth can read the answers."
 ROOM = Here("t-1", READERS)
-PRIVATE = Here("t-1")
+PRIVATE = Here("t-1", stands=True)
 
 
 @dataclass
@@ -139,9 +139,12 @@ class Scene:
         assert len(found) < 2
         return found[0] if found else None
 
-    async def yeses(self, actor: Actor) -> set[uuid.UUID | None]:
-        """What the person allowed the agent in the conversation `t-1`."""
-        key = ConsentKey(self.world.tenant_id, actor.person.account_id, AGENT_ID, "discord", "t-1")
+    async def yeses(self, actor: Actor, *, private: bool = False) -> set[uuid.UUID]:
+        """What the person allowed the agent in the conversation `t-1`, or in every private chat."""
+        ids = (self.world.tenant_id, actor.person.account_id, AGENT_ID)
+        key = ConsentKey(*ids, "discord", "t-1")
+        if private:
+            key = ConsentKey(*ids, "", "", "private")
         async with self.deps.upstream.sessions() as session:
             return set(await connection_consents.held(session, key, now=datetime.now(UTC)))
 
@@ -267,14 +270,20 @@ async def test_the_first_press_answers_everything_and_the_work_goes_on(
         assert not conn.reviewed
     assert await scene.goes_on() == [(actor.person.account_id, "t-1", WORK, True)]
     assert await scene.yeses(actor) == {conn.id}, "never for all"
+    assert await scene.yeses(actor, private=True) == set(), "nor for their private chats"
 
 
 async def test_in_a_private_chat_nobody_else_reads(scene: Scene) -> None:
     actor = scene.who("member")
     row = await scene.card(actor, here=PRIVATE)
-    assert "can read the answers" not in card_text(card_for_request(row, state="requested"))
-    assert (await scene.press(actor, row)).kind == "done"
-    assert len(await scene.yeses(actor)) == 1
+    asked = card_text(card_for_request(row, state="requested"))
+    lasts = "helper can use it in your private chats until you stop it."
+    assert "can read the answers" not in asked and lasts in asked
+    step = await scene.press(actor, row)
+    assert step.kind == "done" and step.row is not None
+    assert lasts in card_text(card_for_request(step.row, state="applied"))
+    assert len(await scene.yeses(actor, private=True)) == 1, "one that stands"
+    assert await scene.yeses(actor) == set()
 
 
 async def test_a_press_in_a_turn_that_is_not_theirs_is_no_yes(scene: Scene) -> None:
@@ -282,6 +291,7 @@ async def test_a_press_in_a_turn_that_is_not_theirs_is_no_yes(scene: Scene) -> N
     actor = scene.who("member")
     step = await scene.press(actor, await scene.card(actor, here=Here(None, READERS)))
     assert step.row is not None and await scene.yeses(actor) == set()
+    assert await scene.yeses(actor, private=True) == set()
     text = card_text(card_for_request(step.row, state="applied"))
     assert "helper asks you before it uses it." in text
 
@@ -367,7 +377,10 @@ async def test_a_later_person_presses_once(
     await scene.sign_in(step)
     assert len(await scene.goes_on()) == 1
     assert [r.kind for r in await scene.open()] == ["tools"], "everyone has it, so an admin reviews"
-    assert await scene.yeses(later) == {conn.id}
+    assert await scene.yeses(later, private=private) == {conn.id}
+    assert await scene.yeses(later, private=not private) == set(), "the one the card said"
+    lasts = "in your private chats until you stop it." if private else "here until tomorrow."
+    assert lasts in card_text(card)
     assert isinstance(await connect.sign_in_card(scene.deps, later, conn, here=where), Refused), (
         "they are signed in already"
     )

@@ -516,7 +516,7 @@ async def test_an_own_sign_in_is_used_for_its_person_alone_and_with_their_yes(sc
     yes = routine.turn.standing[0]
     assert yes is not None
     async with scene.sessions.begin() as session:
-        await connection_consents.allow(session, replace(yes, connection_id=scene.conn.id))
+        await connection_consents.allow(session, yes, scene.conn.id)
     assert isinstance(await used(own), dict) and isinstance(await used(routine), dict)
     assert set(scene.server.keys) == {"Bearer u-2"}, "their own, nobody else's"
     others = scene.routine(scene.adder)

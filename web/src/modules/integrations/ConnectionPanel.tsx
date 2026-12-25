@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
 import { BASE, KEY, REQUEST_KIND, SIGN_IN, SKILLS, linkTab, proposedLevels, seenPanel, seenTools, useRequests, useWrite, type Picked } from "./connection-words"
 import { Block, ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
+import { ConnectionAgents } from "./ConnectionAgents"
 import { ConnectionTools } from "./ConnectionTools"
 import { RequestActions } from "./Requests"
 import type { Connection, ConnectionCall, ConnectionRequest, ConnectionSkill, Level, Share, ShareBody, SkillsMode } from "./types"
@@ -76,6 +77,7 @@ function Open({ c }: { c: Connection }) {
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
       {c.can.outside && c.everyone && <Outside c={c} />}
+      <ConnectionAgents id={c.id} />
       <ConnectionTools c={c} picked={picked} onPick={(name: string, k: Level) => setPicked({ ...picked, [name]: k })} sharing={shares.some((r) => r.first_share)} />
       {(c.skill_list.length > 0 || reviewing) && (
         <Block title="Skills">{c.skill_list.length ? <div className="-mx-2 divide-y">{c.skill_list.map((s) => <Skill key={s.uri} c={c} s={s} />)}</div> : <None>None yet</None>}</Block>

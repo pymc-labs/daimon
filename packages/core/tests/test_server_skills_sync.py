@@ -477,7 +477,7 @@ async def test_a_pin_chosen_mid_sync_waits_for_it_and_then_holds(
     pin = asyncio.create_task(
         set_agent_follow(
             edit,
-            actor=SimpleNamespace(tenant_id=tenant),  # pyright: ignore[reportArgumentType]
+            actor=SimpleNamespace(tenant_id=tenant, account_id=None),  # pyright: ignore[reportArgumentType]
             agent_id="ag",
             skill_id="skill_1",
             follow=False,
