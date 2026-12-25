@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs
@@ -667,16 +668,17 @@ async def test_the_approve_card_reaches_the_thread_it_was_asked_in(
     @asynccontextmanager
     async def discord_client(_token: str) -> AsyncIterator[MagicMock]:
         member = MagicMock(guild_permissions=discord.Permissions.none())
-        guild = MagicMock(id=int(place[0]), fetch_member=AsyncMock(return_value=member))
+        guild = MagicMock(fetch_member=AsyncMock(return_value=member))
+        guild.id = int(place[0])
 
         async def fetch_channel(channel_id: int) -> MagicMock:
-            channel = MagicMock(spec=discord.TextChannel, id=channel_id, guild=guild)
-            channel.category_id = None
+            channel = MagicMock(spec=discord.TextChannel, guild=guild, category_id=None)
+            channel.id = channel_id
             channel.permissions_for.return_value = discord.Permissions.all()
 
-            async def send(**_: object) -> MagicMock:
+            async def send(**_: object) -> SimpleNamespace:
                 posts.append([str(guild.id), str(channel_id)])
-                return MagicMock(id=99)
+                return SimpleNamespace(id=99)
 
             channel.send = send
             return channel
