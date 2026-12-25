@@ -12,7 +12,6 @@ import httpx
 import pytest
 from daimon.adapters.cli.commands.mcp_signed_pairs import show_pairs, signed_pairs
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core._models import AgentBackendRevisionRecord
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -29,6 +28,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.agent_backends import put_revision
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -84,15 +84,17 @@ async def _runtime(
 ) -> tuple[CliRuntime, list[httpx.Request]]:
     async with sessions.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id="guild-1")
-        session.add(
-            AgentBackendRevisionRecord(
-                tenant_id=tenant.id,
-                agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_Researcher"),
-                local=1, backend="openai", model=None, profile=None, agent_name="Researcher",
-                preview_digest="0" * 64, digest="0" * 64, previous_local=None,
-                created_at=dt.datetime.now(dt.UTC),
-            )
-        )  # fmt: skip
+        await put_revision(
+            session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_Researcher"),
+            local=1,
+            backend="openai",
+            digest="0" * 64,
+            previous_local=None,
+            agent_name="Researcher",
+            preview_digest="0" * 64,
+        )
     agents = [
         _agent(tenant.id, "Researcher", ["records", "ledger", "open", "elsewhere", "gone"]),
         _agent(tenant.id, "Writer", ["records"]),
