@@ -701,6 +701,26 @@ async def test_a_web_turns_page_card_knows_its_person_and_the_people_they_name(
     assert not card.beyond_team, "a named member is no guest"
     assert card.refusal is None, "their own message asks for it"
 
+    async with db_session_factory.begin() as session:
+        await artifact_store.publish(
+            session,
+            tenant_id=ws.tenant_id,
+            agent_id=AGENT_ID,
+            account_id=mate.id,
+            is_admin=False,
+            slug="theirs",
+            title="Their page",
+            html="<html><body>Theirs</body></html>",
+            change=PageChange(),
+            origin=None,
+            new_link=False,
+            now=datetime.now(UTC),
+            limits=ArtifactPagesSettings(workspaces="*"),
+        )
+    opened = call.model_copy(update={"input": {"slug": "theirs", "access": "public"}})
+    refused = await admitted_page_publish(db_session_factory, admission, opened)
+    assert refused.refusal == "Ask the owner or an admin.", "a member may not open it"
+
     grant = admission.grant
     assert grant is not None
     for changed, why in (

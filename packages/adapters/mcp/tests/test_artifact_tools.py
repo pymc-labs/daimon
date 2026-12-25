@@ -344,11 +344,9 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
                 hold=hold,
                 account_id=asker,
                 chat_admin=False,
+                own_dm=False,
                 slug=slug,
-                title=None,
-                access=access,
-                people=people,
-                editors=editors,
+                args={"access": access, "people": people, "editors": editors},
             )
 
         named = AgentRef.of("seeded", "provider")
@@ -368,10 +366,9 @@ async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World)
             hold=None,
             account_id=world.account.id,
             chat_admin=False,
+            own_dm=False,
             slug="visitor-page",
-            title="A visitor page",
-            access="people",
-            people=[str(visitor.id)],
+            args={"title": "A visitor page", "access": "people", "people": [str(visitor.id)]},
         )
         assert visitor_page.needs_card
         assert visitor_page.audience == "Guest reader"
@@ -528,6 +525,176 @@ async def test_a_page_card_names_the_page_only_to_those_its_tools_answer(
         (str(mia.id) in c.audience) is not ("Mia" in c.audience) for c in (same_page, new_page)
     )
     assert "new@example.com" in same_page.audience and "new@example.com" in new_page.audience
+
+
+#: What one asker asks of one of Ada's pages, and the start of what the page tools answer;
+#: None where the change is theirs to make. `quiet` editors edit but may not share.
+_ASKS: dict[str, tuple[str, str, dict[str, object], str | None]] = {
+    "member_opens_a_team_page": ("mate", "workspace", {"access": "public"}, "Ask the owner"),
+    "member_republishes_a_public_page": ("mate", "public", {}, "No page named"),
+    "reader_opens_a_page_shared_with_them": ("mate", "people", {"access": "public"}, "No page"),
+    "quiet_editor_opens_it": ("quiet", "workspace", {"access": "public"}, "Ask the owner"),
+    "quiet_editor_adds_a_reader": ("quiet", "people", {"people": ["guest"]}, "Ask the owner"),
+    "quiet_editor_invites_by_email": (
+        "quiet",
+        "people",
+        {"people": ["new@example.com"]},
+        "Ask the owner",
+    ),
+    "quiet_editor_drops_a_reader": ("quiet", "guest", {"people": []}, "Ask the owner"),
+    "quiet_editor_adds_an_editor": ("quiet", "public", {"editors": ["mate"]}, "Ask the owner"),
+    "quiet_editor_moves_the_expiry": (
+        "quiet",
+        "public",
+        {"expires_in_days": 90},
+        "Ask the owner",
+    ),
+    "quiet_editor_takes_a_new_link": ("quiet", "public", {"new_link": True}, "Ask the owner"),
+    "quiet_editor_retitles": ("quiet", "public", {"title": "New"}, None),
+    "quiet_editor_names_the_same_reader": (
+        "quiet",
+        "guest",
+        {"people": ["guest@example.com"], "title": "New"},
+        None,
+    ),
+    "editor_opens_it": ("editor", "workspace", {"access": "public"}, None),
+    "owner_opens_it": ("owner", "workspace", {"access": "public"}, None),
+    "admin_opens_it": ("admin", "workspace", {"access": "public"}, None),
+    "outsider_opens_it": ("outsider", "workspace", {"access": "public"}, "Only members"),
+    "outsider_asks_for_a_page_of_their_own": (
+        "outsider",
+        "none",
+        {"access": "public"},
+        "Only members",
+    ),
+    "owner_makes_a_guest_an_editor": (
+        "owner",
+        "workspace",
+        {"editors": ["guest"]},
+        "Only members can edit",
+    ),
+    "editor_shares_with_the_owners_guest": (
+        "editor",
+        "people",
+        {"people": ["guest"]},
+        "An admin needs to share",
+    ),
+    "owner_opens_a_page_that_saves_data": (
+        "owner",
+        "workspace",
+        {"access": "public", "data": "write"},
+        "A public page cannot write",
+    ),
+    "owner_opens_a_locked_page": ("owner", "locked", {"access": "public"}, "No page named"),
+    "owner_opens_a_locked_page_from_their_dm": (
+        "owner",
+        "locked dm",
+        {"access": "public"},
+        "This page is locked",
+    ),
+    "owner_closes_a_locked_page_from_their_dm": (
+        "owner",
+        "locked dm",
+        {"editors": []},
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_ASKS))
+async def test_no_card_asks_for_a_page_change_the_page_tools_refuse(
+    world: World, case: str
+) -> None:
+    """The decision before a card says no in the words the page tool itself uses, which a call
+    signed in on the hub reaches with no card in the way."""
+    asker, page, args, words = _ASKS[case]
+    settings = world.runtime.settings
+    settings.web = settings.web.model_copy(
+        update={"google_client_id": "google", "google_client_secret": SecretStr("secret")}
+    )
+    accounts: dict[str, uuid.UUID] = {"owner": world.account.id}
+    async with world.factory.begin() as db:
+        for name in ("mate", "editor", "quiet", "admin", "outsider"):
+            account = await make_account(db, tenant=world.tenant)
+            await make_platform_principal(
+                db, tenant=world.tenant, account=account, platform="discord", external_id=name
+            )
+            accounts[name] = account.id
+        guest = await make_account(db, tenant=world.tenant)
+        invited = await web_people.create_invited(
+            db,
+            person_id=uuid.uuid4(),
+            tenant_id=world.tenant.id,
+            account_id=guest.id,
+            kind="visitor",
+            display_name="Guest reader",
+            workspace_name="Test Workspace",
+            email="Guest@example.com",
+            invite_id=None,
+            invited_by_account_id=world.account.id,
+        )
+        # They sign in with the link Ada gave them, so it is hers to share with them.
+        await web_identities.link_identity(
+            db, person_id=invited.id, tenant_id=world.tenant.id, provider="discord",
+            issuer="discord", subject="guest", label="guest", groups=(),
+        )  # fmt: skip
+        await roles_store.set_workspace_role(
+            db,
+            tenant_id=world.tenant.id,
+            account_id=accounts["admin"],
+            role="admin",
+            granted_by_account_id=None,
+        )
+        if asker == "outsider":
+            await hold_audience(db, world.tenant.id)
+            await link_discord_member(
+                db, tenant_id=world.tenant.id, account_id=accounts["outsider"], internal=False
+            )
+    people = {"people": (accounts["mate"],), "guest": (guest.id,), "locked": (guest.id,)}
+    named = page.split()[0]
+    if page != "none":
+        await put_page(
+            world,
+            access="people" if named in people else named,
+            people=people.get(named, ()),
+            editors=(accounts[asker],) if asker in {"editor", "quiet"} else (),
+            editors_can_share=asker != "quiet",
+        )
+    if named == "locked":
+        await _lock(world, also=(guest.id,))
+    args = {
+        key: [str(invited.id) if v == "guest" else v for v in value]
+        if isinstance(value, list)
+        else value
+        for key, value in args.items()
+    }
+    auth = replace(_chat(world), account_id=accounts[asker], platform_user_id=asker)
+    if asker == "owner":
+        auth = _chat(world)
+
+    async with turn(world, dm=page.endswith("dm")) as origin_id:
+        origin = (await person_call(world.runtime, world.auth, origin_id)).turn_origin
+        assert origin is not None
+        decided = await hosted_page_publish_requires_approval(
+            world.runtime, auth, origin, {"slug": "votes", **args}
+        )
+        impl_args = {("access_mode" if k == "access" else k): v for k, v in args.items()}
+        if page == "none":
+            impl_args |= {"upload": "unused", "title": "Votes"}
+        try:
+            await publish_impl(
+                world.runtime,
+                auth,
+                by=PersonCall(agent_id="agent-bound", origin=None),
+                slug="votes",
+                **({"title": "Votes"} | impl_args),
+            )
+            said = None
+        except ToolError as error:
+            said = str(error)
+
+    assert (said is None) is (words is None) and (said or "").startswith(words or ""), said
+    assert decided.refusal == said, decided
 
 
 async def test_a_member_with_no_chat_account_publishes_only_a_team_page_without_a_card(

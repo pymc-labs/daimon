@@ -21,16 +21,16 @@ People sign in to the web app to open a page; a public one needs only its link.
 
 ## Publish a page
 
-Ask the agent for a page, or hand it an HTML file to host. It writes one self-contained HTML file and publishes it in two steps:
+Ask the agent for a page, or hand it an HTML file to host. It writes one HTML file and publishes it in two steps:
 
-1. `artifact_upload_url` returns a one-time URL. The agent sends the file there from its sandbox, so the page never passes through a tool argument.
+1. `artifact_upload_url` returns a one-time URL. The agent sends the file there from its sandbox, never through a tool argument.
 2. `artifact_publish` takes the upload handle, a `slug` and a title, and returns the page address.
 
 A page uses `/a/<id>/<slug>` under the web address, for example `https://daimon.example.com/a/k3x9q2mwtb/run-sheet`. Each slug is unique in the workspace. Publishing the same slug adds a version; 20 are kept. Open pages show the latest. The list and chat cards show each version's thumbnail, taken when an owner, editor or admin first opens it.
 
 The agent can change settings without an upload. `artifact_source` gives a 15-minute link to download HTML before editing. Publishing, transfer and delete need the person's message or their own [Claude Code plugin](plugin.md) login.
 
-Where a conversation asks before sharing beyond the team, the requester gets an approval card. It covers a public page, an email invitation and a page a guest can open. A page only members can open needs no card.
+Where a conversation asks before sharing beyond the team, the requester gets an approval card. It covers a public page, an email invitation and a page a guest can open. A page only members can open needs no card. Approve covers one call and nobody new.
 
 ## Who can open a page
 

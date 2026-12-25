@@ -8,7 +8,7 @@ moves `data_revision`, which a page's `onSnapshot` polls.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, cast
@@ -334,11 +334,15 @@ async def publish(
         _for_update(select(Artifact).where(Artifact.tenant_id == tenant_id, Artifact.slug == slug))
     )
     if orm is None:
-        settings = access.apply_change(PageSettings(), change, owner_account_id=account_id)
-        access.check_change(PageSettings(), settings, role="owner", now=now)
-        await _require_members(session, tenant_id, settings.editors)
-        await _require_inviter_or_admin(
-            session, tenant_id, settings.people, actor=account_id, actor_is_admin=is_admin
+        settings = await checked_settings(
+            session,
+            None,
+            change,
+            tenant_id=tenant_id,
+            role="owner",
+            account_id=account_id,
+            is_admin=is_admin,
+            now=now,
         )
         orm = Artifact(
             tenant_id=tenant_id,
@@ -359,24 +363,15 @@ async def publish(
             await visitor_accounts(session, tenant_id=tenant_id, account_ids=[account_id])
         )
         role = access.role_of(current, account_id, is_admin=is_admin, visitor=visitor)
-        settings = access.apply_change(
-            access.settings_of(current), change, owner_account_id=orm.owner_account_id
-        )
-        access.check_change(
-            access.settings_of(current),
-            settings,
-            role=role,
-            now=now,
-            actor=account_id,
-            outside=await visible_outside_workspace(session, current),
-        )
-        await _require_members(session, tenant_id, set(settings.editors) - set(current.editors))
-        await _require_inviter_or_admin(
+        settings = await checked_settings(
             session,
-            tenant_id,
-            set(settings.people) - set(current.people),
-            actor=account_id,
-            actor_is_admin=is_admin,
+            current,
+            change,
+            tenant_id=tenant_id,
+            role=role,
+            account_id=account_id,
+            is_admin=is_admin,
+            now=now,
         )
         if new_link and not access.can_share(current, role):
             raise ArtifactError("forbidden", access.ASK_OWNER)
@@ -468,6 +463,95 @@ async def visible_outside_workspace(session: AsyncSession, artifact: ArtifactRow
     return access.visible_outside_workspace(artifact, visitors)
 
 
+async def checked_settings(
+    session: AsyncSession,
+    current: ArtifactRow | None,
+    change: PageChange,
+    *,
+    tenant_id: uuid.UUID,
+    role: Role,
+    account_id: uuid.UUID,
+    is_admin: bool,
+    now: datetime,
+) -> PageSettings:
+    """The page's settings after `change` by `account_id`, or the refusal: the one rule for
+    a publish, a settings change and the card that asks for either. `current` is None for a
+    new page, which they will own."""
+    was = PageSettings() if current is None else access.settings_of(current)
+    owner = account_id if current is None else current.owner_account_id
+    settings = access.apply_change(was, change, owner_account_id=owner)
+    access.check_change(
+        was,
+        settings,
+        role=role,
+        now=now,
+        actor=account_id,
+        outside=current is not None and await visible_outside_workspace(session, current),
+        locked=current is not None and current.lock is not None,
+    )
+    await _require_members(session, tenant_id, set(settings.editors) - set(was.editors))
+    await _require_inviter_or_admin(
+        session,
+        tenant_id,
+        set(settings.people) - set(was.people),
+        actor=account_id,
+        actor_is_admin=is_admin,
+    )
+    return settings
+
+
+async def tool_refusal(
+    session: AsyncSession,
+    current: ArtifactRow | None,
+    fields: Mapping[str, object],
+    *,
+    tenant_id: uuid.UUID,
+    slug: str,
+    account_id: uuid.UUID,
+    chat_admin: bool,
+    own_dm: bool,
+    days: int | None,
+    new_link: bool,
+    rewrites: bool,
+    now: datetime,
+) -> str | None:
+    """Why the page tools would refuse the account this publish, in their words, or None.
+    Asked before a card, so nobody approves a call that can only fail. `own_dm`: the turn is
+    in the person's own DM, the one place a locked page's tools answer them. `rewrites`: it
+    changes the title or the page itself."""
+    standing = await tool_standing(
+        session, tenant_id=tenant_id, account_id=account_id, chat_admin=chat_admin
+    )
+    if standing is None:
+        return access.MEMBERS_ONLY
+    role: Role = "owner"
+    if current is not None:
+        if current.lock is None:
+            role = access.role_of(current, account_id, is_admin=is_admin(standing), visitor=False)
+        else:
+            role = access.lock_role(current, current.lock, account_id) if own_dm else "none"
+        if not access.can_use_with_tools(current, role):
+            return access.NO_PAGE.format(slug=slug)
+    try:
+        if current is not None and rewrites:
+            access.check_unlocked(current)
+        await checked_settings(
+            session,
+            current,
+            access.change_of(current, fields, days=days, now=now),
+            tenant_id=tenant_id,
+            role=role,
+            account_id=account_id,
+            is_admin=is_admin(standing),
+            now=now,
+        )
+    except ArtifactError as refused:
+        return str(refused)
+    if new_link and current is not None and not access.can_share(current, role):
+        return access.ASK_OWNER
+    return None
+
+
 async def update_settings(
     session: AsyncSession,
     artifact: ArtifactRow,
@@ -482,25 +566,15 @@ async def update_settings(
     `account_id` is who changes it, `is_admin` whether they are a workspace admin."""
     orm = await _locked(session, artifact.id)
     current = _row(session, orm)
-    settings = access.apply_change(
-        access.settings_of(current), change, owner_account_id=orm.owner_account_id
-    )
-    access.check_change(
-        access.settings_of(current),
-        settings,
-        role=role,
-        now=now,
-        actor=account_id,
-        outside=await visible_outside_workspace(session, current),
-        locked=current.lock is not None,
-    )
-    await _require_members(session, orm.tenant_id, set(settings.editors) - set(current.editors))
-    await _require_inviter_or_admin(
+    settings = await checked_settings(
         session,
-        orm.tenant_id,
-        set(settings.people) - set(current.people),
-        actor=account_id,
-        actor_is_admin=is_admin,
+        current,
+        change,
+        tenant_id=orm.tenant_id,
+        role=role,
+        account_id=account_id,
+        is_admin=is_admin,
+        now=now,
     )
     _set_settings(session, orm, settings, rotate=False)
     if change.title is not None:

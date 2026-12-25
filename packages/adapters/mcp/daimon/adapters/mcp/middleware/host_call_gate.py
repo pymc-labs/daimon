@@ -337,7 +337,11 @@ class HostCallGate:
                     "args": args,
                     "title": title,
                     **(
-                        {"page_name": page_decision.title, "page_audience": page_decision.audience}
+                        {
+                            "page_name": page_decision.title,
+                            "page_audience": page_decision.audience,
+                            "page_readers": list(page_decision.readers),
+                        }
                         if page_decision is not None
                         else {}
                     ),

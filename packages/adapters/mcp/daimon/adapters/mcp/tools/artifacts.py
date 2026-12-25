@@ -15,9 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,7 +24,7 @@ from inspect import cleandoc
 from typing import Final, Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.confirmed_call import persons_own_call
+from daimon.adapters.mcp.confirmed_call import card_satisfied, persons_own_call
 from daimon.adapters.mcp.middleware.capability_gate import absent_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._call_place import call_place
@@ -42,6 +41,7 @@ from daimon.core.artifact_pages.events import MAX_WATCHES_PER_PAGE
 from daimon.core.artifact_pages.model import ArtifactError, page_url
 from daimon.core.artifact_pages.standing import outsider_accounts, visitor_accounts
 from daimon.core.authz import AgentRef, Place, TenantAccessPolicy
+from daimon.core.call_place import CallPlace
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -61,7 +61,15 @@ from daimon.core.stores.domain import (
     WatchRow,
 )
 from daimon.core.stores.file_uploads import create_upload, get_upload
-from daimon.core.tool_safety import PagePublishDecision, page_publish_decision, page_ref_is_email
+from daimon.core.stores.host_call_cards import get_card
+from daimon.core.tool_safety import (
+    PAGE_OPENS_WIDER,
+    PagePublishDecision,
+    page_opens_wider,
+    page_publish_decision,
+    page_ref_id,
+    page_ref_is_email,
+)
 from daimon.core.turn.invocation import PERSON_REFUSAL
 from daimon.core.untrusted import render_untrusted
 from daimon.core.web_admin import WebAdminError, person_for_email
@@ -74,7 +82,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 # The one scope of an operator token that reaches pages: the data tools, as its admin.
 DATA_SCOPE: Final[OperatorScope] = "artifacts:data"
-NO_PAGE: Final = "No page named {slug!r} that you can use."
 NOT_A_PERSON: Final = "Not a person in the app yet. Ask an admin to invite them."
 CROSS_PAGE: Final = (
     "An event from a page people outside the team can read woke you, so you cannot "
@@ -88,7 +95,6 @@ SOURCE_CHECK_TIMEOUT: Final = 30  # seconds for the whole check
 SOURCES_CHANGED: Final = "The page's readers changed while checking `sources`; nothing was written."
 DEFAULT_QUERY_LIMIT: Final = 100
 WriteMode = Literal["set", "merge", "update"]
-_MENTION: Final = re.compile(r"<@[!&]?(\w+)>\Z")
 
 
 class Person(BaseModel):
@@ -174,7 +180,7 @@ def _refuse_client(auth: AuthIdentity) -> None:
     """A held or foreign caller (`auth.client`) never reaches pages; the hold allowlist
     already keeps them out, this keeps it so if that list changes."""
     if auth.client:
-        raise ToolError("Only members can use pages. Ask an admin.")
+        raise ToolError(access.MEMBERS_ONLY)
 
 
 async def _admit(
@@ -199,7 +205,7 @@ async def _admit(
             db, tenant_id=auth.tenant_id, account_ids=[auth.account_id]
         )
     if role is None or role == "visitor" or outsider:
-        raise ToolError("Only members can use pages. Ask an admin.")
+        raise ToolError(access.MEMBERS_ONLY)
     return Caller(
         public_url=web.pages_url,
         crypto_keys=tuple(k.get_secret_value() for k in runtime.settings.crypto.keys),
@@ -250,6 +256,9 @@ class _PageRule:
     policy: TenantAccessPolicy
     agent: AgentRef
     place: Place
+    own_dm: bool
+    #: Who the card this call was approved on opened the page to; None without one.
+    card_readers: Collection[str] | None
 
 
 async def _page_rule(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) -> _PageRule:
@@ -260,8 +269,14 @@ async def _page_rule(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOrigin
     )
     from daimon.core.stores.access_policy import load_access_policy
 
+    card_readers: list[str] | None = None
     async with runtime.session_factory() as db:
         policy = await load_access_policy(db, tenant_id=auth.tenant_id)
+        own_dm = _own_dm(await call_place(runtime, auth, session=db), auth)
+        if card_satisfied(auth) and auth.confirmed_call_id is not None:
+            card = await get_card(db, tenant_id=auth.tenant_id, card_id=auth.confirmed_call_id)
+            # A card that never said who opens it covers nobody.
+            card_readers = [] if card is None else card.reference.get("page_readers", [])
     agent = await _executing_agent(runtime, auth, policy)
     if not agent.present and auth.chat_agent_id is None and auth.agent_id is None:
         agent = AgentRef.of(origin.responder_name)
@@ -270,7 +285,7 @@ async def _page_rule(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOrigin
         thread_id=origin.thread_id,
         setup_thread=origin.is_setup,
     )
-    return _PageRule(policy, agent, place)
+    return _PageRule(policy, agent, place, own_dm, card_readers)
 
 
 async def _page_decision(
@@ -278,7 +293,6 @@ async def _page_decision(
 ) -> PagePublishDecision:
     from daimon.adapters.mcp.tools._authz_facts import mcp_subject
 
-    title, access_mode = args.get("title"), args.get("access")
     return await page_publish_decision(
         db,
         tenant_id=auth.tenant_id,
@@ -289,11 +303,9 @@ async def _page_decision(
         hold=auth.hold,
         account_id=auth.account_id,
         chat_admin=auth.is_admin,
+        own_dm=rule.own_dm,
         slug=slug,
-        title=title if isinstance(title, str) else None,
-        access=access_mode if isinstance(access_mode, str) else None,
-        people=args.get("people"),
-        editors=args.get("editors"),
+        args=args,
     )
 
 
@@ -361,18 +373,23 @@ async def _usable(
             db, artifact, auth.account_id, chat_admin=auth.is_admin and not watch
         )
     if artifact is None or role == "none":
-        raise ToolError(NO_PAGE.format(slug=slug))
+        raise ToolError(access.NO_PAGE.format(slug=slug))
     return artifact, role
+
+
+def _own_dm(place: CallPlace, auth: AuthIdentity) -> bool:
+    """A turn in the caller's own DM that a person asked, never a routine's or a timer's."""
+    own = place.entry == "turn" and place.kind == "dm" and place.person == auth.account_id
+    return own and place.attended
 
 
 async def _lock_role(
     runtime: McpRuntime, db: AsyncSession, auth: AuthIdentity, artifact: ArtifactRow, lock: PageLock
 ) -> access.Role:
     """A locked page's tools serve a reader who manages it, in their own DM or as its writer:
-    a live run of the pinned version, run as them, until the lock's `until`. The DM turn is
-    one a person asked, never a routine's or a timer's."""
-    role = access.role_of(artifact, auth.account_id, is_admin=False, visitor=False)
-    if not access.can_edit(role) or all(r.account_id != auth.account_id for r in lock.readers):
+    a live run of the pinned version, run as them, until the lock's `until`."""
+    role = access.lock_role(artifact, lock, auth.account_id)
+    if role == "none":
         return "none"
     if auth.workflow_run_id is not None:
         writer, run = (
@@ -392,9 +409,7 @@ async def _lock_role(
             if pinned and live and sealed and run.run_as_account_id == auth.account_id
             else "none"
         )
-    place = await call_place(runtime, auth, session=db)
-    own_dm = place.entry == "turn" and place.kind == "dm" and place.person == auth.account_id
-    return role if own_dm and place.attended else "none"
+    return role if _own_dm(await call_place(runtime, auth, session=db), auth) else "none"
 
 
 async def _caller_role(
@@ -473,9 +488,7 @@ async def _person_by_email(
 
 async def _account_of(db: AsyncSession, auth: AuthIdentity, ref: str) -> uuid.UUID:
     """A person named by their id in the app, a chat user id or a `<@id>` mention."""
-    ref = ref.strip()
-    if mention := _MENTION.match(ref):
-        ref = mention.group(1)
+    ref = page_ref_id(ref)
     person = None
     with suppress(ValueError):
         person = await web_people.get_person(db, tenant_id=auth.tenant_id, person_id=uuid.UUID(ref))
@@ -605,6 +618,15 @@ async def publish_impl(
         "access": access_mode,
         "people": people,
         "editors": editors,
+        "editors_can_share": editors_can_share,
+        "data": data,
+        "events": events,
+        "ask": ask,
+        "data_scale": data_scale,
+        "rules": rules,
+        "expires_in_days": expires_in_days,
+        "new_link": new_link,
+        "upload": upload,
     }
     rule, card_held = None, False
     if by.turn_origin is not None:
@@ -628,6 +650,10 @@ async def publish_impl(
                 assessment = await _page_decision(db, auth, rule, slug=slug, args=asked)
                 if assessment.refusal is not None:
                     raise ToolError(assessment.refusal)
+                if rule.card_readers is not None and page_opens_wider(
+                    assessment.readers, rule.card_readers
+                ):
+                    raise ToolError(PAGE_OPENS_WIDER)
                 if assessment.needs_card and not card_held:
                     raise ToolError(
                         "Ask me to publish it for the team, or ask me to share it more "
@@ -637,7 +663,7 @@ async def publish_impl(
             if existing is not None:
                 role = await _caller_role(runtime, db, auth, caller, existing)
                 if not access.can_use_with_tools(existing, role):
-                    raise ToolError(NO_PAGE.format(slug=slug))
+                    raise ToolError(access.NO_PAGE.format(slug=slug))
             fields: dict[str, object] = {
                 "access": access_mode,
                 "editors_can_share": editors_can_share,
@@ -661,18 +687,7 @@ async def publish_impl(
                 )
             if editors is not None:
                 fields["editors"] = await _accounts(db, auth, editors)
-            current_expiry = existing.expires_at if existing else None
-            expiry = access.resolve_expiry(
-                final,
-                expires_in_days,
-                previous=existing.access if existing else None,
-                current=current_expiry,
-                now=now,
-            )
-            values = {k: v for k, v in fields.items() if v is not None}
-            if expiry != current_expiry:
-                values["expires_at"] = expiry
-            change = access.PageChange.model_validate(values)
+            change = access.change_of(existing, fields, days=expires_in_days, now=now)
             if upload is not None:
                 row = await get_upload(db, tenant_id=auth.tenant_id, handle_id=upload)
                 if row is None:
@@ -1071,9 +1086,9 @@ _DOC: Final = {
         `editors` are people in the app, named by their id there, a chat user id or an
         @mention; on a "people" page, `people` also takes emails, inviting anyone new as a
         guest who signs in with that Google account. Editors republish and change settings.
-        When this conversation asks before sharing beyond the team, a public page or an
-        email invitation waits for the requester's approval card. A page for the team or
-        named members publishes without that card.
+        Where a conversation asks before sharing beyond the team, the requester gets an
+        approval card. It covers a public page, an email invitation and a page a guest can
+        open. A page only members can open needs no card.
         `expires_in_days` takes the page offline after that many days (0 means never). A page
         turning public expires in 30 days unless you set one. A public page cannot write data,
         ask, or both read data and send events.

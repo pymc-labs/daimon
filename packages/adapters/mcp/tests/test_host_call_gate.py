@@ -28,6 +28,8 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._outbound import TurnScope, approve
 from daimon.adapters.mcp.tools.artifacts import register_artifact_tools, upload_url_impl
+from daimon.adapters.mcp.tools.repo_memory import register_repo_memory_tools
+from daimon.adapters.mcp.tools.secret_shares import register_secret_share_tools
 from daimon.core import host_calls, routine_approval, tool_safety
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.artifact_pages.access import PageChange
@@ -37,7 +39,9 @@ from daimon.core.config import (
     ArtifactPagesSettings,
     CryptoSettings,
     DatabaseSettings,
+    DiscordSettings,
     McpSettings,
+    RepoMemorySettings,
     Settings,
     WebSettings,
 )
@@ -48,21 +52,27 @@ from daimon.core.confirmation import (
 )
 from daimon.core.features.service import FeatureActor, change_feature
 from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.host_calls import ConfirmedCallRunner, confirmed_call_prefix, run_confirmed_calls
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.outbound.reach import ReachPlan, ReachTally, turn_tally_key
+from daimon.core.repo_memory import new_entry
 from daimon.core.session_seal import SEAL_CLAIM
 from daimon.core.stores import agent_tool_rules, web_people
 from daimon.core.stores import artifact_pages as pages
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.domain import AccountRow, ArtifactRow, Role, TenantRow
 from daimon.core.stores.file_uploads import store_upload_content
+from daimon.core.stores.github_access import stage_grant
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.reach_tallies import lock_tally, save_tally
+from daimon.core.stores.repo_memory import list_entries, save_entry
+from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import (
     bind_origin_session,
@@ -84,8 +94,10 @@ from daimon.core.turn_origin import ExecutionFlags, current_execution_origin_id,
 from daimon.core.web_identity import place_of, principal_of
 from daimon.testing.factories import (
     make_account,
+    make_github_app_installation,
     make_platform_principal,
     make_tenant,
+    make_tenant_github_repo,
     make_web_person,
 )
 from daimon.testing.ma_models import ma_agent
@@ -99,17 +111,21 @@ from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn, PrivateAttr, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .chat_wires import ENTRA, GUILD, SLACK_TEAM, ChatWires
 from .harness import auth_identity
 
 _SECRET = "s" * 32
 _URL = "https://mcp.example.com/mcp"
 _PAGES = "https://pages.example.com"
 _KEY = Fernet.generate_key().decode()
-_USER = "user-1"
+_USER = "4001"
 _MA_AGENT = "agent_x"
-_THREAD = "thread-1"
-_CHANNEL = "channel-1"
-_MESSAGE = "msg-1"
+_THREAD = "4242"
+_CHANNEL = "4241"
+_MESSAGE = "4300"
+_TEAMS_CHANNEL = "19:room@thread.tacv2"
+#: The chat workspace on each platform.
+_WORKSPACES = {"discord": GUILD, "slack": SLACK_TEAM, "teams": ENTRA}
 
 
 _Ran = list[tuple[str, dict[str, Any], uuid.UUID | None]]
@@ -134,7 +150,8 @@ class Rig:
     turn: Turn
     middleware: IdentityMiddleware
     ran: _Ran
-    posted: list[object]
+    #: What Discord, Slack and Teams were asked to post, and with it their clients.
+    wires: ChatWires
     failure: list[Exception]
     #: More gated tools to serve as no-argument stubs under their real names.
     extra: tuple[str, ...] = ()
@@ -145,6 +162,10 @@ class Rig:
     #: What `_attach` built: the server's page tools are the real ones, on this.
     runtime: McpRuntime | None = None
 
+    @property
+    def posted(self) -> list[tuple[str, str, str]]:
+        return self.wires.posts
+
     def identity(self, **changes: Any) -> AuthIdentity:
         base = auth_identity(
             self.account_id,
@@ -153,6 +174,7 @@ class Rig:
             platform=self.platform,
             chat_agent_id=self.agent_id,
             platform_user_id=self.user,
+            external_id=_WORKSPACES[self.platform],
             chat_session_id=self.turn.grant,
             is_chat_execution=True,
             no_confirmation_surface=True,
@@ -183,6 +205,8 @@ class Rig:
             server.tool(fn)
         if self.runtime is not None:
             register_artifact_tools(server, self.runtime)
+            register_secret_share_tools(server, self.runtime)
+            register_repo_memory_tools(server, self.runtime)
         for name in self.extra:
             field = CONFIRMED_DAIMON_TOOLS.get(name)
             properties = {} if field is None else {field: {"type": "string"}}
@@ -238,6 +262,8 @@ def _settings(**features: str) -> Settings:
         ),
         crypto=CryptoSettings(keys=(SecretStr(_KEY),)),
         artifact_pages=ArtifactPagesSettings(workspaces="*"),
+        discord=DiscordSettings(bot_token=SecretStr("token")),
+        repo_memory=RepoMemorySettings(enabled=True),
         features={"artifacts": "on", **features},
     )
 
@@ -248,11 +274,16 @@ async def _none(_: MiddlewareContext) -> str | None:
 
 async def _workspace(session: AsyncSession, platform: str) -> tuple[TenantRow, AccountRow]:
     """A workspace on `platform` with the person who asks."""
-    tenant = await make_tenant(session, platform=platform, workspace_id=f"{platform}-1")
+    tenant = await make_tenant(session, platform=platform, workspace_id=_WORKSPACES[platform])
     account = await make_account(session, tenant=tenant)
     await make_platform_principal(
         session, platform=platform, external_id=_USER, tenant=tenant, account=account
     )
+    if platform == "slack":
+        fernet = build_multifernet((_KEY,))
+        await upsert_slack_bot_token(
+            session, team_id=SLACK_TEAM, encrypted_token=encrypt_token(fernet, "xoxb-bot")
+        )
     return tenant, account
 
 
@@ -297,6 +328,7 @@ async def _turn(
             chat_session_id=grant,
             attended=attended,
             human_invocation=human_invocation(started_by, attended),
+            memory_read_only=False,
         )
     return Turn(origin.id, grant)
 
@@ -323,34 +355,22 @@ async def rig(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> Rig:
-    async with committing_sessionmaker.begin() as session:
+    # As the server's own engine carries them: a key or a share is stored encrypted.
+    sessions = async_sessionmaker(
+        committing_sessionmaker.kw["bind"], expire_on_commit=False, info={"crypto_keys": (_KEY,)}
+    )
+    async with sessions.begin() as session:
         tenant, account = await _workspace(session, "discord")
-    turn = await _turn(committing_sessionmaker, tenant.id, account.id)
-    posted: list[object] = []
-
-    async def post_switch_card(*_: object, card: object, **__: object) -> str:
-        posted.append(card)
-        return _MESSAGE
-
-    monkeypatch.setattr(
-        "daimon.adapters.mcp.tools.discord._switch_card.post_switch_card", post_switch_card
-    )
-    monkeypatch.setattr(
-        "daimon.adapters.mcp.tools.slack._credential_button.post_slack_control_card",
-        post_switch_card,
-    )
-    monkeypatch.setattr(
-        "daimon.adapters.mcp.tools.teams._send.post_teams_control_card", post_switch_card
-    )
+    turn = await _turn(sessions, tenant.id, account.id)
     return Rig(
-        sessions=committing_sessionmaker,
+        sessions=sessions,
         tenant_id=tenant.id,
         account_id=account.id,
         agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_MA_AGENT),
         turn=turn,
-        middleware=_middleware(committing_sessionmaker),
+        middleware=_middleware(sessions),
         ran=[],
-        posted=posted,
+        wires=ChatWires(monkeypatch, threads={_THREAD: _CHANNEL}, message=_MESSAGE),
         failure=[],
     )
 
@@ -380,7 +400,9 @@ def _attach(
         settings=settings,
         client=build_fake_anthropic(router.dispatch),
         resolver_cache=ResolverCache(),
-        teams_client=object(),
+        fernet=build_multifernet((_KEY,)),
+        teams_client=rig.wires.teams_client,
+        slack_http=rig.wires.slack_http,
     )
     rig.runtime = cast(McpRuntime, runtime)
     rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
@@ -852,7 +874,7 @@ async def _tie_agent(rig: Rig, name: str = "Researcher") -> None:
         await set_access_policy(
             session,
             tenant_id=rig.tenant_id,
-            policy=TenantAccessPolicy(agent_channel_pins={name: (_CHANNEL,)}),
+            policy=TenantAccessPolicy(agent_channel_pins={name: (_CHANNEL, _TEAMS_CHANNEL)}),
         )
 
 
@@ -1066,7 +1088,7 @@ async def _guest(rig: Rig) -> uuid.UUID:
             kind="visitor",
             display_name="Guest",
             workspace_name="Test Workspace",
-            email="guest@example.com",
+            email=f"{account.id}@example.com",
             invite_id=None,
             invited_by_account_id=rig.account_id,
         )
@@ -1082,13 +1104,18 @@ async def _on(rig: Rig, platform: str, **started: Any) -> Rig:
         return replace(rig, turn=await _web_turn(rig, rig.account_id, uuid.uuid4(), **started))
     async with rig.sessions.begin() as session:
         tenant, account = await _workspace(session, platform)
+    place = {}
+    if platform == "teams":
+        place = {"channel_id": _TEAMS_CHANNEL, "thread_id": f"{_TEAMS_CHANNEL};messageid=1"}
     return replace(
         rig,
         platform=platform,
         tenant_id=tenant.id,
         account_id=account.id,
         agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_MA_AGENT),
-        turn=await _turn(rig.sessions, tenant.id, account.id, platform=platform, **started),
+        turn=await _turn(
+            rig.sessions, tenant.id, account.id, platform=platform, **(place | started)
+        ),
     )
 
 
@@ -1128,6 +1155,97 @@ async def test_an_approved_page_publishes_once(rig: Rig, platform: str, page: st
     assert (await _card(rig)).status == "applied"
 
 
+@pytest.mark.parametrize(
+    ("before", "call", "meanwhile", "opens"),
+    [
+        # The guest's page, shown to that guest alone on the card.
+        ("people", None, {"access": "public"}, None),
+        ("people", None, {"access": "workspace"}, None),
+        ("people", None, {"people": ("guest", "mate")}, None),
+        ("people", None, {"people": ("guest", "other_guest")}, None),
+        ("workspace", None, {"people": ("guest", "other_guest")}, None),
+        # Narrower than the card said, or a member the team already names.
+        ("people", None, {"people": ()}, "people"),
+        ("workspace", None, {"people": ("guest", "mate")}, "workspace"),
+        ("workspace", None, {"access": "people"}, "people"),
+        ("public", None, {"access": "people"}, "people"),
+        # The call itself says who: what happened to the page changes nothing.
+        ("people", "public", {"access": "workspace"}, "public"),
+    ],
+)
+async def test_a_page_opened_further_after_the_card_asks_again(
+    rig: Rig, before: str, call: str | None, meanwhile: dict[str, Any], opens: str | None
+) -> None:
+    """The press covers whom the card named: nobody else gets the new version by it."""
+    async with rig.sessions.begin() as session:
+        tenant = await get_tenant(session, rig.tenant_id)
+        mate = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="4002", tenant=tenant, account=mate
+        )
+    who = {"guest": await _guest(rig), "other_guest": await _guest(rig), "mate": mate.id}
+    await _tie_agent(rig)
+    await _put_page(rig, access=before, people=(who["guest"],))
+    _attach(rig, host_call_gate="on")
+    asked = _publish(rig, call or "", upload=await _upload(rig, rig.identity()))
+    if call is None:
+        del asked["access"]
+    await _call(rig, rig.identity(), "artifact_publish", asked)
+    pressed = await _press(rig, await _card(rig))
+    assert pressed is not None and pressed.approved
+    async with rig.sessions.begin() as session:
+        page = await pages.get_by_slug(session, tenant_id=rig.tenant_id, slug="page")
+        assert page is not None
+        change = {k: tuple(who[n] for n in v) if k == "people" else v for k, v in meanwhile.items()}
+        await pages.update_settings(
+            session,
+            page,
+            PageChange(**change),
+            role="owner",
+            account_id=rig.account_id,
+            now=dt.datetime.now(dt.UTC),
+        )
+
+    told = await _wake(rig)
+
+    saved, card = await _page(rig), await _card(rig)
+    assert saved is not None
+    if opens is None:
+        assert tool_safety.PAGE_OPENS_WIDER in told and saved.current_version == 1, told
+        assert card.status == "failed"
+    else:
+        assert (saved.access, saved.current_version, card.status) == (opens, 2, "applied"), told
+
+
+@pytest.mark.parametrize("case", ["member", "quiet_editor", "reader"])
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams", "web"])
+async def test_a_page_the_person_may_not_open_further_posts_no_card(
+    rig: Rig, platform: str, case: str
+) -> None:
+    """Approve could only fail, so the agent gets the page tools' own words instead."""
+    rig = await _on(rig, platform)
+    async with rig.sessions.begin() as session:
+        owner = await make_account(session, tenant=await get_tenant(session, rig.tenant_id))
+    await _tie_agent(rig)
+    asker = (rig.account_id,)
+    await _put_page(
+        replace(rig, account_id=owner.id),
+        access="people" if case == "reader" else "workspace",
+        people=asker if case == "reader" else (),
+        editors=asker if case == "quiet_editor" else (),
+        editors_can_share=False,
+    )
+    _attach(rig, host_call_gate="on")
+    words = "No page named 'page'" if case == "reader" else "Ask the owner or an admin."
+
+    with pytest.raises(ToolError, match=words):
+        await _call(rig, rig.identity(), "artifact_publish", _publish(rig, "public"))
+
+    assert await _cards(rig) == [] and rig.posted == [], "nobody is asked"
+    page = await _page(rig)
+    assert page is not None and page.access != "public"
+
+
 #: Every tool that runs only for a person's own call, with arguments it takes. Publishing
 #: asks by the page rule, the others where a saved rule makes them ask.
 _PERSON_CALLS: dict[str, dict[str, Any]] = {
@@ -1141,6 +1259,26 @@ _PERSON_CALLS: dict[str, dict[str, Any]] = {
     "repo_memory_save": {"title": "Note", "body": "text"},
     "repo_memory_delete": {"name": "note"},
 }
+_REPO = 17
+
+
+async def _bind_repo(session: AsyncSession, rig: Rig) -> None:
+    """A repository the rig's agent works in."""
+    await make_github_app_installation(
+        session, installation_id=7, account_login="acme", repo_full_names=["acme/site"],
+        github_repo_full_names=["acme/site"],
+    )  # fmt: skip
+    await make_tenant_github_repo(
+        session, tenant_id=rig.tenant_id, repo_id=_REPO, full_name="acme/site", installation_id=7,
+        scope_agent_id=rig.agent_id, authorized_by_account_id=rig.account_id,
+    )  # fmt: skip
+    await stage_grant(
+        session, tenant_id=rig.tenant_id, agent_id=rig.agent_id, repo_id=_REPO,
+        baseline_access="read", ceiling_access="read", granted_by_account_id=rig.account_id,
+        is_working_repo=True,
+    )  # fmt: skip
+
+
 _RULES_ON = ToolSafetyPolicy(enabled=True, agent_rules=True)
 
 
@@ -1171,7 +1309,6 @@ async def test_a_turn_no_person_started_posts_no_card(
     """A press could only fail there, or let that turn act as the person: nobody is asked."""
     asking = rig.turn.id if helper else None
     rig = await _on(rig, platform, started_by=started_by, attended=attended, helper_of=asking)
-    rig.extra = tuple(name for name in _PERSON_CALLS if not name.startswith("artifact_"))
     await _tie_agent(rig)
     await _put_page(rig)
     await _set_rule(rig, tool, "ask", None)
@@ -1229,6 +1366,73 @@ async def test_a_page_tool_a_rule_made_ask_runs_after_the_press(rig: Rig, tool: 
     else:
         owner = mate.id if tool == "artifact_transfer" else rig.account_id
         assert page is not None and page.owner_account_id == owner
+
+
+@pytest.mark.parametrize("started_by", ["chat", "confirmed_call"])
+@pytest.mark.parametrize("tool", [name for name in _PERSON_CALLS if "artifact" not in name])
+async def test_the_web_app_shares_no_keys_or_notes_whoever_started_the_turn(
+    rig: Rig, tool: str, started_by: str
+) -> None:
+    """These tools work from a turn in the chat app alone, so the web's turn after a press
+    loses nothing there: the person's own message is refused in the same words."""
+    async with rig.sessions.begin() as session:
+        await _bind_repo(session, rig)
+    rig = await _on(rig, "web", started_by=started_by)
+    _attach(rig, host_call_gate="on", secret_sharing="on")
+    args = {"origin_context_id": str(rig.turn.id), **_PERSON_CALLS[tool]}
+
+    with pytest.raises(ToolError, match="This reply's origin is unavailable"):
+        await _call(rig, rig.identity(), tool, args)
+
+
+@pytest.mark.parametrize("tool", [name for name in _PERSON_CALLS if "artifact" not in name])
+async def test_a_key_or_a_note_a_rule_made_ask_runs_after_the_press(rig: Rig, tool: str) -> None:
+    """The press alone makes it the person's own call: the same call in the same later turn,
+    with no card behind it, is refused."""
+    await _set_rule(rig, tool, "ask", None)
+    async with rig.sessions.begin() as session:
+        await put_agent_file(
+            session, tenant_id=rig.tenant_id, agent_id=rig.agent_id, key="K", content="s3cret",
+            set_by_account_id=rig.account_id,
+        )  # fmt: skip
+        await _bind_repo(session, rig)
+        if tool in {"repo_memory_view", "repo_memory_delete"}:
+            note = new_entry(
+                tenant_id=rig.tenant_id, repo_id=_REPO, repo_name="acme/site",
+                account_id=rig.account_id, title="Note", body="stored", kind="reference",
+                scope="repo",
+            )  # fmt: skip
+            await save_entry(session, entry=note)
+    _attach(rig, safety=_RULES_ON, host_call_gate="on", secret_sharing="on")
+    args = {"origin_context_id": str(rig.turn.id), **_PERSON_CALLS[tool]}
+    await _call(rig, rig.identity(), tool, args)
+    assert len(rig.posted) == 1, "the card, and nothing else yet"
+    card = await _card(rig)
+    pressed = await _press(rig, card)
+    assert pressed is not None and pressed.approved
+
+    told = await _wake(rig)
+
+    assert (await _card(rig)).status == "applied", told
+    async with rig.sessions() as session:
+        notes = await list_entries(
+            session, tenant_id=rig.tenant_id, repo_id=_REPO, account_id=rig.account_id
+        )
+    if tool == "share_secret_with":
+        ((_, place, sent),) = rig.posted[1:]
+        assert place == f"9{_USER}" and "Reveal" in sent, "the key's card, in the person's DM"
+        assert "s3cret" not in sent + told
+    elif tool == "repo_memory_view":
+        assert "stored" in told
+    else:
+        assert [n.name for n in notes] == (["note"] if tool == "repo_memory_save" else []), told
+
+    # The same words in the woken turn, without the card: refused, and nobody is asked.
+    late = await _turn(rig.sessions, rig.tenant_id, rig.account_id, started_by="confirmed_call")
+    again = replace(rig, turn=late)
+    with pytest.raises(ToolError, match="Only a person in this conversation"):
+        await _call(again, again.identity(), tool, args | {"origin_context_id": str(late.id)})
+    assert len(await _cards(rig)) == 1
 
 
 @pytest.mark.parametrize(

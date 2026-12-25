@@ -55,6 +55,7 @@ from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
+    PAGE_OPENS_WIDER,
     WILDCARD_TOOL,
     WITHHELD_ANNOTATIONS,
     PagePublishDecision,
@@ -70,6 +71,7 @@ from daimon.core.tool_safety import (
     gate_protected_tool,
     is_publish_call,
     operator_refusal,
+    page_opens_wider,
     page_publish_decision,
     proxy_refusal,
     stricter_agent_tool_rule,
@@ -117,6 +119,7 @@ RuleCardFor = Callable[[ToolCall], ToolRuleCardReference | None]
 
 SkillUpdateLookup = Callable[[ToolCall], Awaitable[ServerSkillUpdateCard | None]]
 """The waiting update a skill-approval call names, read from the mirror."""
+PAGE_UNREADABLE = "The page could not be checked. Nothing was published. Try again later."
 PagePublishLookup = Callable[[ToolCall], Awaitable[PagePublishDecision]]
 """Whether a page call needs the person's card, and what the card says."""
 
@@ -171,7 +174,6 @@ async def admitted_page_publish(
     slug = call.input.get("slug")
     if grant is None or not isinstance(slug, str):
         return PagePublishDecision(True, "page", "Anyone with the link", True)
-    access, title = call.input.get("access"), call.input.get("title")
     async with factory() as db:
         return await page_publish_decision(
             db,
@@ -183,12 +185,25 @@ async def admitted_page_publish(
             hold=grant.hold,
             account_id=admission.account_id,
             chat_admin=admission.is_admin,
+            own_dm=grant.is_dm,
             slug=slug,
-            title=title if isinstance(title, str) else None,
-            access=access if isinstance(access, str) else None,
-            people=call.input.get("people"),
-            editors=call.input.get("editors"),
+            args=call.input,
         )
+
+
+async def _page_change_refusal(
+    page_publish_for: PagePublishLookup, call: ToolCall, card: PagePublishDecision
+) -> str | None:
+    """Why an approved publish may not run after all: the page was opened further, or its
+    rules changed, while the card waited."""
+    try:
+        now = await page_publish_for(call)
+    except Exception:
+        log.warning("tool_safety.page_publish_read_failed", tool=call.key)
+        return PAGE_UNREADABLE
+    if now.refusal is not None:
+        return now.refusal
+    return PAGE_OPENS_WIDER if page_opens_wider(now.readers, card.readers) else None
 
 
 def agent_rule_lookup(
@@ -1407,6 +1422,12 @@ def interactive_decider(
         answer = response.answer if isinstance(response, ApprovedConfirmation) else response
         log.info("tool_safety.answered", tool=call.key, answer=answer)
         if answer == "approved":
+            if page_decision is not None and page_publish_for is not None:
+                changed = await _page_change_refusal(page_publish_for, call, page_decision)
+                if changed is not None:
+                    if isinstance(response, ApprovedConfirmation):
+                        await response.retire_unsent()
+                    return ToolConfirmationResult(allow=False, deny_message=changed)
             if policy.enabled and policy.agent_rules and rules_for is not None:
                 latest, read_failed = await rule_for(
                     policy,
