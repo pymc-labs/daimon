@@ -1578,7 +1578,10 @@ dependencies = [
     { name = "daimon-core" },
     { name = "fastapi" },
     { name = "httpx" },
+    { name = "microsoft-teams-api" },
     { name = "microsoft-teams-apps" },
+    { name = "microsoft-teams-cards" },
+    { name = "microsoft-teams-common" },
     { name = "pillow" },
     { name = "pyjwt" },
     { name = "sentry-sdk" },
@@ -1594,7 +1597,10 @@ requires-dist = [
     { name = "daimon-core", editable = "packages/core" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "microsoft-teams-api", specifier = ">=2.1,<2.2" },
     { name = "microsoft-teams-apps", specifier = ">=2.1,<2.2" },
+    { name = "microsoft-teams-cards", specifier = ">=2.1,<2.2" },
+    { name = "microsoft-teams-common", specifier = ">=2.1,<2.2" },
     { name = "pillow", specifier = ">=13.0.0,<14" },
     { name = "pyjwt", specifier = ">=2.15.0" },
     { name = "sentry-sdk", specifier = ">=2.61" },
@@ -3693,7 +3699,7 @@ wheels = [
 
 [[package]]
 name = "microsoft-teams-api"
-version = "2.1.0"
+version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "microsoft-teams-cards" },
@@ -3702,14 +3708,14 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyjwt", extra = ["crypto"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1a/a2/2a6068b4d7acf05fc041dedaef4a98c4a6573952b81fcdaf2f495419ce83/microsoft_teams_api-2.1.0.tar.gz", hash = "sha256:eb5b36d36c18b29f82ac37687d1d3330d176595c6a354dd41a605475c895c064", size = 64496, upload-time = "2026-09-16T17:05:47.375Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b1/ab/cd8e78d3aa2bde791493aae7477ac2be92a44284d52838c91784f6e94cd4/microsoft_teams_api-2.1.1.tar.gz", hash = "sha256:b477006fc070d5315edd2042736c78cf52f5008167d9662804b7a0c5f07ac780", size = 64496, upload-time = "2026-10-16T22:45:57.842Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/55/5c/b15a7e235a0a3528dc9e3cc19891dfbc39c7d919b7a5c00c18c0e36d894b/microsoft_teams_api-2.1.0-py3-none-any.whl", hash = "sha256:8293a228839c8a99ec2ac49cca4c34d34366d86d12b8f5dec4fa33fe123e41d2", size = 174473, upload-time = "2026-09-16T17:05:55.162Z" },
+    { url = "https://files.pythonhosted.org/packages/d9/dc/94accf394b6c74f343d415ee359b9aa846943e470963bbf5844a757773e0/microsoft_teams_api-2.1.1-py3-none-any.whl", hash = "sha256:795602d6abc97e4dca334f2478fc0b07968fcc78f3aa5718e2d42fdd8f94dad6", size = 174477, upload-time = "2026-10-16T22:46:05.193Z" },
 ]
 
 [[package]]
 name = "microsoft-teams-apps"
-version = "2.1.0"
+version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
@@ -3724,30 +3730,30 @@ dependencies = [
     { name = "python-dotenv" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/51/95/6a0494a18f225ff103f18fd2ed4e222366ba3c5a274586686483bbc71a61/microsoft_teams_apps-2.1.0.tar.gz", hash = "sha256:899754b227a21040daf83893184d8c35e6d1e872ceda592c460ef10743cb351c", size = 227914, upload-time = "2026-09-16T17:05:48.689Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/72/fc/d045e348f63a1abc6496c2cfd0ce4c9db309c91c945909a14b5d5dfde812/microsoft_teams_apps-2.1.1.tar.gz", hash = "sha256:d0ba52d41cdc44cc3dbe5ac549ee0a9dc84392884a69e7f4e29c2e0e688f57b3", size = 228707, upload-time = "2026-10-16T22:45:59.073Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ba/9d/f024617897cc672075a065911f7c0feead5adfc643e48b9820ee7c949532/microsoft_teams_apps-2.1.0-py3-none-any.whl", hash = "sha256:7b5d57bf9c1503606e5c47dc8a2942b0b8971cf742b041fe9cbaf9bd756f1165", size = 145844, upload-time = "2026-09-16T17:05:56.426Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/65/da0ff6ade74ebba93e2a311b25b9249e0e799a8ebaa677485510d0c6d519/microsoft_teams_apps-2.1.1-py3-none-any.whl", hash = "sha256:91c1932bb22a88619ef7144c45e7023e09e05acc3c358c81d21b42f90792faeb", size = 146158, upload-time = "2026-10-16T22:46:06.442Z" },
 ]
 
 [[package]]
 name = "microsoft-teams-cards"
-version = "2.1.0"
+version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/06/43/424e5cea49a22ea22b378116ca9cb305ea52f14ded4c6c4b462cf0f28c4a/microsoft_teams_cards-2.1.0.tar.gz", hash = "sha256:f4857cc82836744ce1fb12d057aa9be55511aa6a7044658e5b7174af18bae760", size = 27851, upload-time = "2026-09-16T17:05:50.693Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7f/cd/bae4f1057b75f1531a095567c02db31c1aff1e835237fa64c095d5a06921/microsoft_teams_cards-2.1.1.tar.gz", hash = "sha256:22add69316354320fbea1ac31e7069c07ff920b01579d515f1778e52d9f56c75", size = 27853, upload-time = "2026-10-16T22:46:00.876Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/98/87/2ed9e5d532b1cbf8fb287fbbf59cfa9a3d4a874eeee2184dcdf8ae5323d6/microsoft_teams_cards-2.1.0-py3-none-any.whl", hash = "sha256:c984882fa8f922ace29f6f4981054f2ac5761ce4135ca79053e3189d6d963650", size = 29521, upload-time = "2026-09-16T17:05:58.577Z" },
+    { url = "https://files.pythonhosted.org/packages/41/34/9c5ac7581f081c23ea49572c0f25da35bacd8ba114e1342542d6eaed7009/microsoft_teams_cards-2.1.1-py3-none-any.whl", hash = "sha256:5308d7f651b320be53b50b6ef9f9fa26710e69d894c21fe4c691d64c19636dd0", size = 29520, upload-time = "2026-10-16T22:46:08.202Z" },
 ]
 
 [[package]]
 name = "microsoft-teams-common"
-version = "2.1.0"
+version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0c/4a/2287dd7e4530129b1f35940cde2e4050606164d83823bb47ca719b9cec1b/microsoft_teams_common-2.1.0.tar.gz", hash = "sha256:b9babe4ac3d433a19d1f3f5f528849d8e6def0b65f664a4d2509e9bc345baa4a", size = 12071, upload-time = "2026-09-16T17:05:51.885Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/58/13/dad758a38c1a1e30a26b11be6a0aa1d593b82f3d77ff4092e6fad836deb0/microsoft_teams_common-2.1.1.tar.gz", hash = "sha256:506857ffcc1deadc0212ba9c633ae0d0052b5c702ae908f06485c9657d652f55", size = 12073, upload-time = "2026-10-16T22:46:01.72Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a1/3d/45c94e518b2a96a878958bacb76d5402db3406e2105419b31c4f7c2406bc/microsoft_teams_common-2.1.0-py3-none-any.whl", hash = "sha256:37e4fe660df933a07c1b480e9e1d4cb1361a6a2e716638e98fb1ab674fd6d7a6", size = 17733, upload-time = "2026-09-16T17:05:59.485Z" },
+    { url = "https://files.pythonhosted.org/packages/12/2d/1618a54efd738cb8ed32fa0673b987caf091ab3e12a4bb881cc1a146b0dc/microsoft_teams_common-2.1.1-py3-none-any.whl", hash = "sha256:12b9866feaf41896b887189a7995d2923875db18c876db2a9afb8622a23f2ab8", size = 17733, upload-time = "2026-10-16T22:46:09.128Z" },
 ]
 
 [[package]]
@@ -5996,11 +6002,11 @@ wheels = [
 
 [[package]]
 name = "slack-sdk"
-version = "3.42.0"
+version = "3.53.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0e/00/16258bfa547559b2c936b50c882b4f0a36ebf6b69639eb763d8fa5e8d6cb/slack_sdk-3.42.0.tar.gz", hash = "sha256:873db9e1f632ac650ffdbf9d8ba825f3e9e7e576a1e4f9604ccb2a15b3727e3d", size = 252136, upload-time = "2026-05-18T17:50:44.727Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d8/53/78e1ef1c7597c179027795b65b76c6d3148c5d5646e91ebab4856401c9ba/slack_sdk-3.53.0.tar.gz", hash = "sha256:ff29e1276e021bf28450269b8035561e9004f2cee4a219c2a3d0ba0fd5744259", size = 327315, upload-time = "2026-12-18T02:51:29.501Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ce/ef/8a1556bd4843443993fc116783790a7cc553601a37f7d965ec26eef95e76/slack_sdk-3.42.0-py2.py3-none-any.whl", hash = "sha256:eb39aff97e476e10cc5a8ac29bd2e79a9959e880d9fe0c03b4e8f05b2ac996ff", size = 315469, upload-time = "2026-05-18T17:50:41.972Z" },
+    { url = "https://files.pythonhosted.org/packages/05/fa/d412571f52570f02d97df0b9be2c1970d822d765d6d731a0361e0fcb683b/slack_sdk-3.53.0-py3-none-any.whl", hash = "sha256:6f888678c026d06872d583b3b3cfc9f069b4431fbca1e97f953f50fd6d7ae6bb", size = 385786, upload-time = "2026-12-18T02:51:27.866Z" },
 ]
 
 [[package]]

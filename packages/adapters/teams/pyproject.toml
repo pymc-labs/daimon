@@ -12,6 +12,11 @@ dependencies = [
     "fastapi>=0.115",
     "httpx>=0.27",
     "microsoft-teams-apps>=2.1,<2.2",
+    # The SDK's own parts, held to the same minor: 2.2 of these raises httpx2 errors,
+    # which 2.1 of the app package does not catch.
+    "microsoft-teams-api>=2.1,<2.2",
+    "microsoft-teams-cards>=2.1,<2.2",
+    "microsoft-teams-common>=2.1,<2.2",
     "pillow>=13.0.0,<14",
     "pyjwt>=2.15.0",
     "sentry-sdk>=2.61",
