@@ -133,13 +133,13 @@ async def box(
             mode="json"
         )
 
-    def listed(_request: httpx.Request, _match: object) -> httpx.Response:
+    def answer(body: dict[str, Any]) -> httpx.Response:
         if "down" in marks:
-            return httpx.Response(400, json={"error": {"type": "api_error", "message": "down"}})
-        return httpx.Response(200, json={"data": [now()], "next_page": None})
+            return httpx.Response(403, json={"error": {"type": "api_error", "message": "down"}})
+        return httpx.Response(200, json=body)
 
-    router.add("GET", r"/v1/agents$", listed)
-    router.add("GET", rf"/v1/agents/{AGENT}$", lambda _r, _m: httpx.Response(200, json=now()))
+    router.add("GET", r"/v1/agents$", lambda _r, _m: answer({"data": [now()], "next_page": None}))
+    router.add("GET", rf"/v1/agents/{AGENT}$", lambda _r, _m: answer(now()))
     app = create_mcp_app(
         settings=_fully_configured_settings(),
         sessionmaker=sessionmaker,

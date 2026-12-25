@@ -1553,19 +1553,25 @@ async def test_an_agent_asks_for_a_sign_in_only_for_who_asks_and_in_private(scen
 
 
 async def test_a_skill_is_copied_only_from_a_connection_everyone_has(scene: Scene) -> None:
-    """What an agent keeps, everyone who talks to it reads: never a person's own connection's."""
+    """What an agent keeps, everyone who talks to it reads: never a connection only some have."""
     await scene.turns.turn()
     await scene.allow()
-    runtime, auth = scene.turns.runtime, scene.identity()
-    ask = {"connection": "tracker", "skill": "notes"}
-    with pytest.raises(ToolError, match="shared"):
-        await connection_use.copy_connection_skill(runtime, auth, agent_id=AGENT, **ask)
-    async with scene.sessions.begin() as session:
-        await store.add_share(
-            session, tenant_id=scene.turns.tenant.id, connection_id=(await scene.connection()).id,
-            audience="person", state="approved", person_id=scene.turns.ben.id, requested_by=None,
-        )  # fmt: skip
-    with pytest.raises(ToolError, match="shared"):
-        await connection_use.copy_connection_skill(runtime, auth, agent_id=AGENT, **ask)
-    with pytest.raises(ToolError, match="Ask that agent"):
-        await connection_use.copy_connection_skill(runtime, auth, agent_id="agent_other", **ask)
+    runtime, auth, made = scene.turns.runtime, scene.identity(), await scene.connection()
+
+    async def refusal(agent_id: str = AGENT) -> str:
+        with pytest.raises(ToolError) as refused:
+            await connection_use.copy_connection_skill(
+                runtime, auth, agent_id=agent_id, connection="tracker", skill="notes"
+            )
+        return str(refused.value)
+
+    assert await refusal() == connection_use.NOT_SHARED, "hers alone"
+    assert "Ask that agent" in await refusal("agent_other")
+    for audience, person in (("person", scene.turns.ana.id), ("everyone", None)):
+        async with scene.sessions.begin() as session:
+            await store.add_share(
+                session, tenant_id=made.tenant_id, connection_id=made.id, state="approved",
+                audience=audience, person_id=person, requested_by=None,
+            )  # fmt: skip
+        said = await refusal()  # the server has no such skill
+        assert (said == connection_use.NOT_SHARED) is (audience == "person"), (audience, said)
