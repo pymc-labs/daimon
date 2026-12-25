@@ -2,14 +2,26 @@
 
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import httpx
 import pytest
 from google import genai
 from google.genai.types import HttpOptions, HttpRetryOptions
-from mux.drivers.gemini.transport import Object, SDKTransport, close_iterator
+from mux.drivers.gemini.transport import (
+    API_REVISION,
+    MAX_LISTED_FILES,
+    MAX_LISTING_PAGE_BYTES,
+    MAX_LISTING_PAGES,
+    PATH_NOT_FOUND,
+    EnvironmentEntry,
+    EnvironmentListing,
+    Object,
+    SDKTransport,
+    close_iterator,
+)
 from mux.errors import ProviderError
 from pydantic import JsonValue
 
@@ -140,20 +152,42 @@ async def test_sdk_open_stream_closes_http_response_without_iteration() -> None:
         await client.aio.aclose()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", [200, 403, 404, 429, 503])
-async def test_sdk_binary_workspace_snapshot_uses_documented_download(status: int) -> None:
-    captured: list[httpx.Request] = []
-    data = b"\x00\xffraw-snapshot\n"
+# Observed on a live environment, 2026-12-25: a folder, a file, an empty file (a type but no
+# size), and a link (neither).
+_ENTRIES = [
+    {"name": "outputs", "path": "workspace/outputs", "type": "DIRECTORY"},
+    {
+        "name": "chart.png",
+        "path": "workspace/outputs/chart.png",
+        "type": "FILE",
+        "size_bytes": "22596",
+        "mime_type": "image/png",
+        "created": "2026-12-25T13:56:45Z",
+        "modified": "2026-12-25T13:56:45Z",
+    },
+    {
+        "name": "empty.txt",
+        "path": "workspace/empty.txt",
+        "type": "FILE",
+        "mime_type": "text/plain; charset=utf-8",
+        "created": "2026-12-25T13:56:45Z",
+        "modified": "2026-12-25T13:56:45Z",
+    },
+    {
+        "name": "latest",
+        "path": "workspace/latest",
+        "type": "FILE",
+        "created": "2026-12-25T13:56:45Z",
+        "modified": "2026-12-25T13:56:45Z",
+    },
+]
+_FILES = "/v1beta/environments/e1/files"
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        captured.append(request)
-        return (
-            httpx.Response(status, content=data)
-            if status == 200
-            else httpx.Response(status, json={"error": {"message": "SECRET echo", "code": status}})
-        )
 
+@asynccontextmanager
+async def _sdk(
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> AsyncIterator[SDKTransport]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         client = genai.Client(
             api_key="offline-fixture",
@@ -161,58 +195,207 @@ async def test_sdk_binary_workspace_snapshot_uses_documented_download(status: in
                 httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
             ),
         )
-        transport = SDKTransport(client)
-        if status == 200:
-            assert await transport.download_snapshot("e1") == data
-        else:
-            with pytest.raises(ProviderError) as exc:
-                await transport.download_snapshot("e1")
-            assert (
-                exc.value.category
-                == {403: "permission", 404: "not_found", 429: "rate_limited", 503: "overloaded"}[
-                    status
-                ]
-            )
-            assert "SECRET" not in str(exc.value) and exc.value.__cause__ is None
-        assert len(captured) == 1
-        assert captured[0].method == "GET"
-        assert captured[0].url.path == "/v1beta/files/environment-e1:download"
-        assert captured[0].url.params["alt"] == "media"
+        yield SDKTransport(client)
         await client.aio.aclose()
 
 
-@pytest.mark.asyncio
-async def test_sdk_interrupted_snapshot_body_is_typed_and_connection_is_closed() -> None:
-    class BrokenBody(httpx.AsyncByteStream):
-        closed = False
-
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield b"\x00\xffpartial binary archive"
-            raise httpx.ReadError("SECRET echoed in failed body")
-
-        async def aclose(self) -> None:
-            self.closed = True
-
-    body = BrokenBody()
-    calls: list[httpx.Request] = []
+async def test_sdk_lists_a_folder_page_by_page_with_sizes_and_stamps() -> None:
+    asked: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request)
+        asked.append(request)
+        if "page_token" in request.url.params:
+            return httpx.Response(200, json={"files": _ENTRIES[2:]})
+        return httpx.Response(200, json={"files": _ENTRIES[:2], "next_page_token": "p2"})
+
+    async with _sdk(handler) as transport:
+        listing = await transport.list_files("e1", "workspace")
+    assert listing == EnvironmentListing(
+        (
+            EnvironmentEntry("outputs", True, None, ""),
+            EnvironmentEntry("outputs/chart.png", False, 22596, "2026-12-25T13:56:45Z"),
+            EnvironmentEntry("empty.txt", False, 0, "2026-12-25T13:56:45Z"),
+            EnvironmentEntry("latest", False, None, "2026-12-25T13:56:45Z"),
+        )
+    )
+    assert [r.url.path for r in asked] == [f"{_FILES}/workspace"] * 2
+    assert dict(asked[1].url.params) == {
+        "recursive": "true",
+        "page_size": "1000",
+        "page_token": "p2",
+    }
+    assert all(r.headers["api-revision"] == API_REVISION for r in asked)
+
+
+@pytest.mark.parametrize("size", [-1, "-1", True, "many", 1.5, {}])
+async def test_sdk_refuses_a_size_that_is_none(size: JsonValue) -> None:
+    entry = {"path": "workspace/a.csv", "type": "FILE", "size_bytes": size}
+    async with _sdk(lambda _: httpx.Response(200, json={"files": [entry]})) as transport:
+        with pytest.raises(ProviderError, match="malformed_file_list"):
+            await transport.list_files("e1", "workspace")
+
+
+async def test_sdk_strips_only_a_leading_folder_and_leaves_out_the_folder_itself() -> None:
+    paths = [
+        "workspace/outputs",
+        "workspace/outputs/x/workspace/outputs/a",
+        "b/workspace/outputs/c",
+    ]
+    entries = [{"path": path, "type": "FILE", "size_bytes": "1"} for path in paths]
+    async with _sdk(lambda _: httpx.Response(200, json={"files": entries})) as transport:
+        listing = await transport.list_files("e1", "workspace/outputs")
+    assert list(listing.sizes) == ["x/workspace/outputs/a", "b/workspace/outputs/c"]
+
+
+@pytest.mark.parametrize("size", [400, 1], ids=["too many files", "too many pages"])
+async def test_sdk_listing_stops_at_a_bound_and_says_so(size: int) -> None:
+    pages = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal pages
+        pages += 1
+        entry = {"type": "FILE", "size_bytes": "1"}
+        files = [{**entry, "path": f"workspace/{pages}-{n}.txt"} for n in range(size + 1)]
+        return httpx.Response(200, json={"files": files, "next_page_token": str(pages)})
+
+    async with _sdk(handler) as transport:
+        listing = await transport.list_files("e1", "workspace")
+    assert listing.stopped and pages <= MAX_LISTING_PAGES
+    assert len(listing.entries) == min(MAX_LISTED_FILES, (size + 1) * MAX_LISTING_PAGES)
+
+
+async def test_sdk_listing_never_holds_a_page_past_its_cap() -> None:
+    """An API that ignores `page_size` could answer with every file of an install at once."""
+    taken = 0
+
+    async def endless() -> AsyncIterator[bytes]:
+        nonlocal taken
+        yield b'{"files": ['
+        while taken < 4 * MAX_LISTING_PAGE_BYTES:
+            taken += 65536
+            yield b" " * 65536
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "page_token" in request.url.params:
+            return httpx.Response(200, content=endless())
+        return httpx.Response(200, json={"files": _ENTRIES[:2], "next_page_token": "p2"})
+
+    async with _sdk(handler) as transport:
+        listing = await transport.list_files("e1", "workspace")
+    assert listing.stopped and list(listing.sizes) == ["outputs/chart.png"]
+    assert taken <= MAX_LISTING_PAGE_BYTES + 65536
+
+
+async def test_sdk_listing_of_folders_alone_is_bounded_too() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page_token", "0")
+        files = [{"path": f"workspace/{page}-{n}", "type": "DIRECTORY"} for n in range(2000)]
+        return httpx.Response(200, json={"files": files, "next_page_token": str(int(page) + 1)})
+
+    async with _sdk(handler) as transport:
+        listing = await transport.list_files("e1", "workspace")
+    assert listing.stopped and len(listing.entries) == 2 * MAX_LISTED_FILES
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["workspace/../../e2/files/a", "../escape", "/absolute", "a/../b", "a\\b", "workspace/.."],
+)
+async def test_sdk_never_asks_for_a_path_that_leaves_the_folder(path: str) -> None:
+    asked: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(200, json={"files": []})
+
+    async with _sdk(handler) as transport:
+        with pytest.raises(ValueError, match="without traversal"):
+            await transport.open_file("e1", path)
+        with pytest.raises(ValueError, match="without traversal"):
+            await transport.list_files("e1", path)
+    assert not asked
+
+
+@pytest.mark.parametrize("gone", [False, True], ids=["no such path", "no such environment"])
+@pytest.mark.parametrize("read", ["list", "open"])
+async def test_sdk_tells_a_missing_path_from_a_missing_environment(gone: bool, read: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _FILES and not gone:
+            return httpx.Response(200, json={})  # observed, for an agent that used no tool
+        message = "Path 'workspace' not found in environment 'SECRET'."  # observed
+        return httpx.Response(404, json={"error": {"message": message, "code": "not_found"}})
+
+    async with _sdk(handler) as transport:
+        with pytest.raises(ProviderError) as refused:
+            if read == "list":
+                await transport.list_files("e1", "workspace")
+            else:
+                await transport.open_file("e1", "workspace/a.csv")
+    assert refused.value.category == "not_found" and "SECRET" not in str(refused.value)
+    assert refused.value.native_code == (None if gone else PATH_NOT_FOUND)
+
+
+@pytest.mark.parametrize("status", [403, 429, 503])
+async def test_sdk_file_refusals_are_typed_and_asked_once(status: int) -> None:
+    asked: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        return httpx.Response(status, json={"error": {"message": "SECRET echo", "code": status}})
+
+    async with _sdk(handler) as transport:
+        with pytest.raises(ProviderError) as refused:
+            await transport.open_file("e1", "workspace/a.csv")
+    expected = {403: "permission", 429: "rate_limited", 503: "overloaded"}
+    assert refused.value.category == expected[status] and len(asked) == 1
+    assert "SECRET" not in str(refused.value) and refused.value.__cause__ is None
+
+
+class _Body(httpx.AsyncByteStream):
+    """A megabyte that counts what was taken, and may break off."""
+
+    def __init__(self, breaks: bool) -> None:
+        self.taken, self.closed, self._breaks = 0, False, breaks
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for _ in range(16):
+            self.taken += 65536
+            yield bytes(65536)
+            if self._breaks:
+                raise httpx.ReadError("SECRET echoed in failed body")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def test_sdk_streams_a_file_and_stops_when_its_reader_does() -> None:
+    body = _Body(breaks=False)
+    asked: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
         return httpx.Response(200, stream=body)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        client = genai.Client(
-            api_key="offline-fixture",
-            http_options=HttpOptions(
-                httpx_async_client=http, retry_options=HttpRetryOptions(attempts=1)
-            ),
-        )
-        with pytest.raises(ProviderError) as exc:
-            await SDKTransport(client).download_snapshot("e1")
-        assert exc.value.category == "transient_network"
-        assert "SECRET" not in str(exc.value) and exc.value.__cause__ is None
-        assert len(calls) == 1 and body.closed
-        await client.aio.aclose()
+    async with _sdk(handler) as transport:
+        source = await transport.open_file("e1", "workspace/outputs/a b%?#.csv")
+        assert body.taken == 0, "nothing is read before the reader asks"
+        assert len(await anext(source)) == 65536
+        await close_iterator(source)
+        assert body.closed and body.taken < 1024 * 1024
+    [request] = asked
+    assert (
+        request.url.raw_path == f"{_FILES}/workspace/outputs/a%20b%25%3F%23.csv?alt=media".encode()
+    )
+
+
+async def test_sdk_interrupted_file_body_is_typed_and_connection_is_closed() -> None:
+    body = _Body(breaks=True)
+    async with _sdk(lambda _: httpx.Response(200, stream=body)) as transport:
+        with pytest.raises(ProviderError) as broken:
+            _ = [part async for part in await transport.open_file("e1", "workspace/a.csv")]
+        assert body.closed
+    assert broken.value.category == "transient_network"
+    assert "SECRET" not in str(broken.value) and broken.value.__cause__ is None
 
 
 @pytest.mark.parametrize("configured", [False, True])

@@ -63,7 +63,6 @@ from mux.drivers.gemini.bundles import (
     file_archive,
     inline_files,
     owned_skill,
-    relative_path,
     skill_archive,
     skill_sources,
     target_path,
@@ -106,6 +105,7 @@ from mux.drivers.gemini.transport import (
     Transport,
     close_iterator,
     object_value,
+    relative_path,
     string,
 )
 from mux.drivers.gemini.usage import observation_from_interaction, provider_time
@@ -1228,7 +1228,7 @@ class GeminiSessions(Base):
                 # The environment was made for this session, so a conflict is only ever
                 # an earlier try of ours: replace it.
                 await self._transport.upload_archive(environment_id, path, archive, overwrite=True)
-                listed = await self._transport.list_files(environment_id, path)
+                listed = (await self._transport.list_files(environment_id, path)).sizes
                 if all(listed.get(file) == size for file, size in expected.items()):
                     return True
             except ProviderError as error:
@@ -1256,7 +1256,8 @@ class GeminiSessions(Base):
         )
         if environments is None or self._max_output_tokens is not None:
             return False
-        directory, name = posixpath.split(relative_path(path))
+        path = relative_path(path)
+        directory, name = posixpath.split(path)
         async with self._storage.read(session_keys(ref.id)) as records:
             record = self._record(records, scope, ref)
             if isinstance(record.request["environment"], str):
@@ -1295,6 +1296,13 @@ class GeminiSessions(Base):
                 return False
             return await self.place_file(scope, ref, path, content)
         archive = file_archive({name: content or b""}, mode=0o600)
+        if placed is None:
+            # Before the upload: a listing that ends meanwhile may already see the file.
+            async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
+                record = self._record(records, scope, ref)
+                if record.environment_id != environment_id:
+                    return False
+                record.placed.setdefault(path, "")
         await environments.upload_archive(environment_id, directory, archive, overwrite=True)
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
             record = self._record(records, scope, ref)

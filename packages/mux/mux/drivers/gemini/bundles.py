@@ -14,6 +14,7 @@ from mux.contracts.ids import Scope, SkillRef
 from mux.contracts.resources import SkillUpload, WorkspaceSource
 from mux.drivers.gemini.skill_deployment import validate_deployment
 from mux.drivers.gemini.storage import Records, SkillRecord, UploadedBundle, owner
+from mux.drivers.gemini.transport import relative_path
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from mux.profiles.gemini import INLINE_REUSE
 from mux.state.operations import request_digest
@@ -26,16 +27,6 @@ MAX_UPLOAD_BUNDLE_BYTES = 28 * 1024 * 1024
 SKILLS_ROOT = ".agents/skills"
 #: Where an uploaded skill's files land: the inline sources' root.
 UPLOAD_ROOT = SKILLS_ROOT
-
-
-def relative_path(path: str) -> str:
-    parsed = PurePosixPath(path)
-    if not path or "\\" in path or "\x00" in path or parsed.is_absolute() or ".." in parsed.parts:
-        raise ValueError("expected a relative resource path without traversal")
-    canonical = parsed.as_posix()
-    if canonical == ".":
-        raise ValueError("resource path must name a file")
-    return canonical
 
 
 def target_path(path: str) -> str:
@@ -266,36 +257,23 @@ def validate_targets(sources: list[JsonValue]) -> None:
 
 @dataclass(frozen=True)
 class MountedFiles:
-    """What Daimon placed in a session's workspace; none of it is the agent's output.
+    """What Daimon mounted in a session's workspace; none of it is the agent's output.
 
-    An installed skill's own files stay out even when edited; new files beside them
-    are in a hidden folder, which a listing leaves out by itself. An inline input stays
-    out while its bytes are the mounted ones.
-    Anything under a mounted directory whose files are unknown (a clone) stays out.
+    An inline input stays out while its bytes are the mounted ones. Anything under a
+    mounted folder (a clone) stays out. Installed skills need no rule here: their folder
+    is hidden, and a listing leaves hidden folders out.
     """
 
-    paths: frozenset[str]
-    files: dict[str, str]
-    directories: tuple[str, ...]
+    inputs: dict[str, tuple[int, str]]
+    """Path -> the size and SHA-256 mounted there."""
+    folders: tuple[str, ...]
 
-    def covers(self, path: str, sha256: str) -> bool:
-        return (
-            path in self.paths
-            or self.files.get(path) == sha256
-            or any(path == d or path.startswith(d + "/") for d in self.directories)
-        )
-
-    def covers_skipped(self, path: str) -> bool:
-        """A skipped entry has no bytes to hash, but mounted paths are still inputs."""
-        return (
-            path in self.paths
-            or path in self.files
-            or any(path == d or path.startswith(d + "/") for d in self.directories)
-        )
+    def in_folder(self, path: str) -> bool:
+        return any(path == folder or path.startswith(folder + "/") for folder in self.folders)
 
 
 def _mounts(environment: JsonValue) -> Iterator[tuple[dict[str, JsonValue], str]]:
-    """Each source of a saved request with its path in the snapshot."""
+    """Each source of a saved request with its path in the workspace."""
     sources = environment.get("sources") if isinstance(environment, dict) else None
     for source in sources if isinstance(sources, list) else ():
         target = source.get("target") if isinstance(source, dict) else None
@@ -303,63 +281,23 @@ def _mounts(environment: JsonValue) -> Iterator[tuple[dict[str, JsonValue], str]
             continue
         path = target_path(target)
         if path.startswith("/"):
-            # The snapshot holds /workspace, and `/.agents` as `.agents`; no other absolute target.
-            if path.startswith("/.agents/"):
-                path = path.removeprefix("/")
-            elif path.startswith("/workspace/"):
+            # A listing shows /workspace; what is mounted elsewhere is never in it.
+            if path.startswith("/workspace/"):
                 path = path.removeprefix("/workspace/")
             else:
                 continue
         yield source, path
 
 
-def mounted_skill_ids(environment: JsonValue) -> set[str]:
-    """The skills a saved request mounts: the rows `mounted_files` reads."""
-    return {
-        PurePosixPath(path).parts[2]
-        for _, path in _mounts(environment)
-        if path.startswith(SKILLS_ROOT + "/") and len(PurePosixPath(path).parts) > 2
-    }
-
-
-def mounted_files(environment: JsonValue, skills: Mapping[str, SkillRecord]) -> MountedFiles:
+def mounted_files(environment: JsonValue) -> MountedFiles:
     """Read the mounts from a session's saved request, so older sessions are covered too."""
-    paths: set[str] = set()
-    files: dict[str, str] = {}
-    directories: list[str] = []
+    inputs: dict[str, tuple[int, str]] = {}
+    folders: list[str] = []
     for source, path in _mounts(environment):
-        parts: list[str] = list(PurePosixPath(path).parts)
         content = source.get("content")
-        skill = path.startswith(SKILLS_ROOT + "/") and len(parts) > 2
-        if skill and source.get("type") == "inline":
-            paths.add(path)
-            if len(parts) == 4 and parts[3] == "SKILL.md" and isinstance(content, str):
-                directory = "/".join(parts[:3])
-                paths.update(
-                    f"{directory}/{file}" for file in uploaded_files(skills, parts[2], content)
-                )
-        elif skill and (manifest := deployed_files(skills, parts[2], source.get("source"))):
-            paths.update(target_path(f"{path}/{file}") for file in manifest)
-        elif source.get("type") == "inline" and isinstance(content, str):
-            files[path] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if source.get("type") == "inline" and isinstance(content, str):
+            body = content.encode("utf-8")
+            inputs[path] = len(body), hashlib.sha256(body).hexdigest()
         else:
-            directories.append(path)
-    return MountedFiles(frozenset(paths), files, tuple(directories))
-
-
-def uploaded_files(skills: Mapping[str, SkillRecord], skill_id: str, manifest: str) -> list[str]:
-    """The paths uploaded beside a mounted SKILL.md, or none when it names no upload."""
-    record = skills.get(skill_id)
-    for uploaded in record.uploads.values() if record else ():
-        if uploaded.manifest == manifest:
-            return [path for path, _, _ in uploaded.files]
-    return []
-
-
-def deployed_files(skills: Mapping[str, SkillRecord], skill_id: str, uri: JsonValue) -> list[str]:
-    """The file paths of the GCS bundle a skill mount names, or none when unknown."""
-    record = skills.get(skill_id)
-    for deployment in record.deployments.values() if record else ():
-        if deployment.source == uri:
-            return [path for path, _ in deployment.files]
-    return []
+            folders.append(path)
+    return MountedFiles(inputs, tuple(folders))

@@ -1,9 +1,8 @@
-"""A Gemini chat's files: the real driver over its fake transport, with a workspace snapshot."""
+"""A Gemini chat's files: the real driver over its fake transport, with its workspace files."""
 
 from __future__ import annotations
 
-import io
-import tarfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -22,20 +21,6 @@ SCOPE = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id=
 FILES = {"report.csv": b"a,b\n1,2\n", "notes.txt": b"hello"}
 
 
-def snapshot(files: dict[str, bytes], links: tuple[str, ...] = ()) -> bytes:
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:gz") as archive:
-        for path, data in files.items():
-            info = tarfile.TarInfo(path)
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-        for path in links:
-            info = tarfile.TarInfo(path)
-            info.type, info.linkname = tarfile.SYMTYPE, "../../elsewhere"
-            archive.addfile(info)
-    return out.getvalue()
-
-
 @dataclass
 class GeminiChat:
     """One chat session: its output runtime, the transport that holds its files, its driver."""
@@ -45,9 +30,11 @@ class GeminiChat:
     driver: GeminiManagedAgents
     session: ResourceRef
     turns: int = 0
+    renew_stamps: bool = False
+    """Whether each turn gives every file a new stamp, as a resumed environment might."""
 
     async def turn(
-        self, files: dict[str, bytes], links: tuple[str, ...] = (), *, tools: bool = True
+        self, files: Mapping[str, bytes | int], links: tuple[str, ...] = (), *, tools: bool = True
     ) -> None:
         """Run one more turn, which leaves the workspace holding `files` and `links`."""
         self.turns += 1
@@ -70,11 +57,11 @@ class GeminiChat:
             (UserMessage(content=(TextPart(text="hi"),)),),
             key=f"s{self.turns}",
         )
-        self.transport.snapshots["e1"] = snapshot(files, links)
+        self.transport.leave("e1", files, links, renew_stamps=self.renew_stamps)
 
 
 async def gemini_outputs(
-    files: dict[str, bytes] | None = None, *, page_limit: int = 200, max_pages: int = 50
+    files: Mapping[str, bytes | int] | None = None, *, page_limit: int = 200, max_pages: int = 50
 ) -> tuple[ArtifactOutputRuntime, FakeTransport]:
     """A chat's output runtime over the real driver, and the transport that holds its files."""
     chat = await gemini_chat(page_limit=page_limit, max_pages=max_pages)

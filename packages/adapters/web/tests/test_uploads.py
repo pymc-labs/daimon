@@ -27,7 +27,7 @@ from daimon.core.output_runtime import (
 from daimon.core.stores.domain import WebMessageRow
 from daimon.core.stores.file_uploads import MAX_UPLOAD_BYTES
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
-from daimon.testing.gemini_outputs import SCOPE, GeminiChat, gemini_chat, snapshot
+from daimon.testing.gemini_outputs import SCOPE, GeminiChat, gemini_chat
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
 from mux.contracts.resources import Artifact
@@ -262,7 +262,7 @@ class _ListedTwice:
     ) -> Page[Artifact]:
         if page.cursor is not None and self._left:
             self._left = 0
-            self._chat.transport.snapshots["e1"] = snapshot(self._files)
+            self._chat.transport.leave("e1", self._files)
             await self._chat.driver.artifacts.list(scope, session, page=PageRequest())
         return await self._chat.driver.artifacts.list(scope, session, page=page, turn_id=turn_id)
 
