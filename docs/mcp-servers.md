@@ -9,11 +9,12 @@ Ask the agent to connect a server. Only you can open its card. A server admin ad
 shared agents. Anyone can sign in to a server already connected. Connect repos through
 [GitHub](github.md) without a token.
 
+- **Servers that need no sign-in (DeepWiki, Context7).** The address is enough.
 - **Servers that take a bearer token (Linear).** You get a private token form.
-  Daimon checks the token with the server before storing it. Everyone using that agent shares it.
+  Daimon checks the token before storing it. Everyone using that agent shares it.
 - **Servers that sign people in through a browser (Notion, Slack, Atlassian).**
   Follow the sign-in link. Daimon registers an OAuth client or uses yours (see below).
-  Approve in the browser to save the grant in your vault. Each person connects their own account.
+  Approve in the browser to save the grant. Each person connects their own account.
 
 The sign-in routes are `{origin}/oauth/mcp/start` and
 `{origin}/oauth/mcp/callback`. [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url)
@@ -30,7 +31,7 @@ The sign-in page reports that Daimon cannot drive sign-in. Register a client by 
 the MCP servers it may serve. A sign-in uses the client only when the MCP server
 URL is listed (compared exactly, ignoring host case, a default port and a
 trailing slash) and the authorization server is the listed
-`authorization_server_host`. Every other sign-in registers dynamically.
+`authorization_server_host`.
 
 > **Warning:** List only MCP servers you trust. A listed server decides which
 > scopes the sign-in asks for unless you set `scope`, and it receives the

@@ -18,12 +18,13 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import urlsplit
 
 import httpx
 import structlog
 from cryptography.fernet import MultiFernet
+from daimon.core.config import McpOAuthClientSettings
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_oauth.flow import (
     McpOAuthFlowError,
@@ -31,10 +32,12 @@ from daimon.core.mcp_oauth.flow import (
     refresh_access_token,
 )
 from daimon.core.mcp_oauth.models import ClientRegistration, TokenResponse
-from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.session_exit import ordinary_factory
 from daimon.core.stores import agent_mcp_credentials as agent_tokens_store
 from daimon.core.stores import connector_tokens as store
+from daimon.core.stores import credential_requests
+from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.domain import ConnectorTokenRow, McpOAuthFlowRow
 from daimon.core.turn.ceiling import LONGEST_TURN_CEILING_S
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -159,7 +162,8 @@ async def connector_access_token(
     http_factory: HttpFactory | None = None,
     sleep: Sleep = asyncio.sleep,
 ) -> str | None:
-    """The bearer token for this turn, refreshed first when near expiry; None to reconnect.
+    """The bearer token for this turn, refreshed first when near expiry; None without one
+    (`server_needs_sign_in` says whether that means a reconnect).
 
     With no OAuth grant, the agent's stored bearer for the server
     (`agent_mcp_credentials`, the token form) serves it: it is agent-wide, as in
@@ -199,6 +203,37 @@ async def connector_access_token(
             if row.expires_at <= clock():
                 raise
     return decrypt_token(fernet, row.access_token_encrypted)
+
+
+async def server_needs_sign_in(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    server_url: str,
+    clients: Sequence[McpOAuthClientSettings],
+) -> bool:
+    """Whether the server is known to take a sign-in or a key, for a turn that has none.
+
+    A finished sign-in by anyone in the tenant says so, as on Claude (`mcp_personal_servers`);
+    so do the operator's own OAuth `clients` (`DAIMON_MCP_OAUTH__CLIENTS`) and this agent's
+    shared key, stored or removed.
+    """
+    url = canonical_mcp_url(server_url)
+    if any(url in client.mcp_servers for client in clients):
+        return True
+    async with session_factory() as session:
+        if await flows_store.list_completed_grants(
+            session, tenant_id=tenant_id, server_urls=[server_url]
+        ):
+            return True
+        keys = await agent_tokens_store.list_credential_revisions(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+        sent = await credential_requests.list_saved_key_urls(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+    return url in {canonical_mcp_url(key) for key in (*sent, *(url for _, url, _ in keys))}
 
 
 async def refresh_due_grants(
@@ -461,5 +496,6 @@ __all__ = [
     "connector_token_for_turn",
     "refresh_connector_token",
     "refresh_due_grants",
+    "server_needs_sign_in",
     "store_connector_grant",
 ]
