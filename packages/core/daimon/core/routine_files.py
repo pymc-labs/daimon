@@ -60,6 +60,8 @@ STEP_FILES_FAILED = "I couldn't check whether this step made files."
 ROUTINE_FILES_FAILED = "I couldn't check whether this run made files."
 STEP_FILES_UNREADABLE = "This step's files could not be read, so it went without them."
 ROUTINE_FILES_UNREADABLE = "Generated files could not be attached."
+#: Among a step's `earlier` keys: what its lane held before the step is not known in full.
+LANE_UNLISTED = "unlisted"
 STEP_FILE_COLLECTION_FAILURES = frozenset({STEP_FILES_FAILED, STEP_FILES_UNREADABLE})
 
 
@@ -211,7 +213,9 @@ async def stage_files(
 ) -> tuple[list[RoutineFile], list[str]]:
     """Read a provider turn's files while its runtime is live and stage them for delivery: a
     routine fire's, or a workflow step's `steps.<id>.files` (`title` is then the run's),
-    less those whose `file_key` is in `earlier`, which its lane held before the step.
+    less those whose `file_key` is in `earlier`, which its lane held before the step. All
+    that is left is this delivery's own, however many turns it took, unless `earlier` says
+    the lane could not be listed.
 
     At most ten files; a file over what a staged row holds stays in the workspace and is
     named in a notice, a chat line, or with `step` the run's warning.
@@ -233,6 +237,8 @@ async def stage_files(
                 if skipped_entry_key(path, kind) not in earlier
             ],
             can_send=lambda meta: 0 < meta.size_bytes <= _keep_limit(meta),
+            made_now=lambda meta: LANE_UNLISTED not in earlier or not meta.carried_over,
+            exclude_prefixes=(HANDOFF_FILENAME_PREFIX,),
         )
         listed = work.files
         if isinstance(outputs, ArtifactOutputRuntime) and outputs.listing_limit is not None:
@@ -252,7 +258,7 @@ async def stage_files(
         notices.append(failed)
     try:
         for meta in listed:
-            if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes == 0:
+            if meta.size_bytes == 0:
                 continue
             limit = _keep_limit(meta)
             if meta.size_bytes > limit:

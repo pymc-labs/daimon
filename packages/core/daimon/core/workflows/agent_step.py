@@ -51,6 +51,7 @@ from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
 from daimon.core.routine_files import (
+    LANE_UNLISTED,
     MAX_FILES,
     STEP_FILE_COLLECTION_FAILURES,
     STEP_FILES_FAILED,
@@ -995,6 +996,7 @@ class AgentStepExecutor:
         saved = await workflow_runs.files_before(s, work.step.id)
         if saved is not None or sent:
             if saved is None:
+                held |= {LANE_UNLISTED}
                 await workflow_runs.save_files_before(s, step_id=work.step.id, keys=held)
             return LaneFiles(held | frozenset(saved or ()))
 

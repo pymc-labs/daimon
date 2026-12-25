@@ -33,7 +33,7 @@ from daimon.core.output_delivery import (
 from daimon.core.output_runtime import AnthropicOutputRuntime, ArtifactOutputRuntime, OutputRuntime
 from daimon.core.routine_files import stage_files
 from daimon.testing.builders import file_meta
-from daimon.testing.gemini_outputs import gemini_outputs, snapshot
+from daimon.testing.gemini_outputs import gemini_chat, gemini_outputs, snapshot
 from daimon.testing.workflows import make_world
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope
 from mux.contracts.ports import Agents, Environments
@@ -52,6 +52,7 @@ from mux.drivers.openai import (
 )
 from mux.drivers.selfhosted import SelfHostedDriver, wire
 from mux.drivers.selfhosted.transport import DirectTransport
+from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -286,6 +287,161 @@ async def test_a_later_step_of_a_lane_gets_its_own_work_file(db_session: AsyncSe
     assert [file.filename for file in second] == ["analysis.csv"] and notes == []
 
 
+async def test_a_file_over_the_cap_never_hides_the_next_turns_work_file() -> None:
+    """Turn one leaves an eleventh file behind. Turn two still delivers the file it made."""
+    chat = await gemini_chat()
+    old = {f"outputs/f{n:02}.csv": b"x" for n in range(11)}
+    await chat.turn(old)
+    posted, skipped = await _reply(chat.runtime)
+    assert len(posted) == 10 and [file.reason for file in skipped] == ["count"]
+    await chat.turn({**old, "analysis.csv": b"new"})
+    assert await _reply(chat.runtime) == (["analysis.csv", "outputs/f10.csv"], [])
+
+
+async def test_a_failed_upload_never_hides_the_next_turns_work_file() -> None:
+    chat = await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"ok"})
+
+    async def refuse(file: DeliverableFile) -> None:
+        raise RuntimeError("upload failed")
+
+    assert await sweep_outputs(chat.runtime, post=refuse, sleep=_no_sleep) == 0
+    await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
+    assert await _reply(chat.runtime) == (["analysis.csv", "outputs/report.csv"], [])
+
+
+async def test_a_carried_over_work_file_is_not_hidden_by_a_newer_outputs_file() -> None:
+    chat = await gemini_chat()
+    old = {f"f{n:02}.csv": b"x" for n in range(11)}
+    await chat.turn(old)
+    assert len((await _reply(chat.runtime))[0]) == 10
+    await chat.turn({**old, "outputs/report.csv": b"ok", "scratch.py": b"x"})
+    assert await _reply(chat.runtime) == (["outputs/report.csv", "f10.csv"], [])
+    assert await _reply(chat.runtime) == ([], []), "this turn's own scratch file stays out"
+
+
+async def test_a_backlog_never_takes_a_new_files_place_in_the_reply() -> None:
+    chat = await gemini_chat()
+    old = {f"outputs/f{n:02}.csv": b"x" for n in range(30)}
+    await chat.turn(old)
+    await _reply(chat.runtime)
+    await chat.turn({**old, "zeta.csv": b"new"})
+    posted, _ = await _reply(chat.runtime)
+    assert posted[0] == "zeta.csv" and len(posted) == 10
+
+
+async def test_a_turn_that_was_never_listed_hides_nothing_and_is_not_hidden() -> None:
+    """A quick follow-up or a failed listing leaves turn one's files unseen until turn two:
+    nobody can tell which turn made them, so all of them are sent."""
+    chat = await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"ok"})
+    await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
+    assert await _reply(chat.runtime) == (["analysis.csv", "outputs/report.csv"], [])
+    chat = await gemini_chat()
+    await chat.turn({"data.csv": b"1"})
+    await chat.turn({"data.csv": b"1", "outputs/report.csv": b"ok"})
+    assert await _reply(chat.runtime) == (["data.csv", "outputs/report.csv"], [])
+
+
+async def test_a_turn_without_tools_leaves_the_next_turns_choice_alone() -> None:
+    """Chats list files only after a turn that used tools; the others made none."""
+    chat = await gemini_chat()
+    await chat.turn({}, tools=False)
+    await chat.turn({"outputs/report.csv": b"ok", "scratch.py": b"x"})
+    assert await _reply(chat.runtime) == (["outputs/report.csv"], [])
+
+
+async def test_only_a_file_of_the_outputs_folder_that_arrived_settles_the_rest() -> None:
+    """An older file goes out while this turn's own report fails: the work files stay listed."""
+    chat = await gemini_chat()
+    old = {f"f{n:02}.csv": b"x" for n in range(11)}
+    await chat.turn(old)
+    await _reply(chat.runtime)
+    await chat.turn({**old, "outputs/report.csv": b"ok", "analysis.csv": b"new"})
+
+    async def fails_report(file: DeliverableFile) -> None:
+        if file.filename == "outputs/report.csv":
+            raise RuntimeError("upload failed")
+
+    assert await sweep_outputs(chat.runtime, post=fails_report, sleep=_no_sleep) == 1
+    listed = {item.filename for item in await chat.runtime.list_outputs()}
+    assert listed == {"outputs/report.csv", "analysis.csv"}
+
+
+async def test_an_excluded_file_is_never_dismissed_and_holds_nothing_back(
+    db_session: AsyncSession,
+) -> None:
+    """A transfer bundle belongs to the machinery that made it, wherever it sits."""
+    bundle = "daimon-handoff-1.tar.gz"
+    chat = await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"ok", bundle: b"b"})
+    assert await _reply(chat.runtime) == (["outputs/report.csv"], [])
+    assert [item.filename for item in await chat.runtime.list_outputs()] == [bundle]
+
+    chat = await gemini_chat()
+    await chat.turn({f"outputs/{bundle}": b"b", "analysis.csv": b"new"})
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    staged, notes = await stage_files(world.sm, chat.runtime, tenant_id=world.tenant_id)
+    assert [file.filename for file in staged] == ["analysis.csv"] and notes == []
+    assert await _reply(chat.runtime) == (["analysis.csv"], [])
+
+
+async def test_a_workspace_full_of_links_keeps_other_sessions_notices() -> None:
+    """A conda or Node install holds thousands of links. Naming them must not make another
+    conversation repeat a notice it already gave, nor repeat its own."""
+    noticed = NoticedFiles()
+    other = await gemini_chat()
+    await other.turn({"outputs/big.csv": b"x" * 20})
+    assert len((await _reply(other.runtime, noticed, max_bytes=10))[1]) == 1
+    chat = await gemini_chat()
+    links = tuple(f"miniconda3/lib/lib{n}.so" for n in range(5000))
+    await chat.turn({}, links)
+    assert len((await _reply(chat.runtime, noticed))[1]) == 1
+    assert await _reply(chat.runtime, noticed) == ([], [])
+    assert await _reply(other.runtime, noticed, max_bytes=10) == ([], [])
+    await chat.turn({"outputs/report.csv": b"ok"}, links)
+    assert await _reply(chat.runtime, noticed) == (["outputs/report.csv"], [])
+    await chat.turn({"outputs/report.csv": b"ok"}, (*links, "outputs/new.csv"))
+    _, skipped = await _reply(chat.runtime, noticed)
+    assert [file.entries for file in skipped] == [_links("outputs/new.csv")]
+
+
+async def test_a_step_whose_lane_could_not_be_listed_keeps_its_own_file(
+    db_session: AsyncSession,
+) -> None:
+    """The listing before the step failed: an earlier step's file may be taken again, but
+    must not hide the file this step made."""
+    chat = await gemini_chat()
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    await chat.turn({"outputs/report.csv": b"ok"})
+    await stage_files(world.sm, chat.runtime, tenant_id=world.tenant_id, step=True)
+
+    async def keep(keys: frozenset[str]) -> None:
+        del keys
+
+    lane = LaneFiles(take=keep)
+    chat.transport.snapshots["e1"] = ProviderError("upstream", retryable=True)
+    await lane.snapshot(chat.runtime)
+    await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
+    staged, _ = await stage_files(
+        world.sm, chat.runtime, tenant_id=world.tenant_id, step=True, earlier=lane.keys
+    )
+    assert [file.filename for file in staged] == ["analysis.csv", "outputs/report.csv"]
+
+
+async def test_a_steps_second_turn_still_leaves_its_scratch_files_out(
+    db_session: AsyncSession,
+) -> None:
+    """A step may take several turns; its outputs folder decides for all of them."""
+    chat = await gemini_chat()
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    files = {"outputs/report.csv": b"ok", "scratch.py": b"x"}
+    for _ in range(2):
+        await chat.turn(files)
+        staged, _ = await stage_files(world.sm, chat.runtime, tenant_id=world.tenant_id, step=True)
+        assert [file.filename for file in staged] == ["outputs/report.csv"]
+
+
 def _links(*paths: str) -> tuple[tuple[str, str], ...]:
     return tuple((path, "link") for path in paths)
 
@@ -516,6 +672,10 @@ async def test_openai_delivers_outputs_from_every_page_once() -> None:
             account_id="a",
         )
         runtime = ArtifactOutputRuntime(driver.artifacts, session, scope=SCOPE)
+        short = ArtifactOutputRuntime(driver.artifacts, session, scope=SCOPE, max_pages=1)
+        assert len(await short.list_outputs()) == 100
+        assert short.listing_limit == 100, "the number checked, not the number asked for"
+        pages.clear()
         assert await _deliver(runtime) == expected
         assert pages == [(100, None), (100, "report-99.txt")]
         assert live == {}

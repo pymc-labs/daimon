@@ -138,6 +138,9 @@ class Page[T](Contract):
     has_more: bool = False
     next_cursor: str | None = None
     skipped_entries: tuple[tuple[str, str], ...] = ()
+    turn_id: str | None = None
+    """For a listing of a workspace: the turn it shows. An artifact with another
+    `turn_id`, or none, may be from an earlier turn."""
 
     @model_validator(mode="after")
     def _cursor_matches(self) -> Page[T]:

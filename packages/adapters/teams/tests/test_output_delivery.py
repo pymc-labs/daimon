@@ -35,7 +35,7 @@ from daimon.core.teams_file_offers import UploadOffer, sign_offer
 from daimon.core.teams_graph import GraphClient, TeamGroups
 from daimon.core.teams_sharepoint import SharePoint
 from daimon.testing.builders import file_meta
-from daimon.testing.gemini_outputs import gemini_outputs, snapshot
+from daimon.testing.gemini_outputs import GeminiChat, gemini_chat, gemini_outputs, snapshot
 from microsoft_teams.api import Attachment, FileConsentCard, FileConsentInvokeActivity
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
@@ -449,6 +449,95 @@ async def test_unanswered_offers_take_nothing_from_a_later_reply(
     transport.snapshots["e1"] = snapshot(files)
     assert await offered_by_a_reply() == ["notes.csv"]
     assert await offered_by_a_reply() == []
+
+
+async def test_an_expired_offer_never_hides_the_next_turns_work_file(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    now = [0.0]
+    harness = _harness(db_session_factory, clock=lambda: now[0])
+    chat = await gemini_chat()
+    await chat.turn({"outputs/report.csv": b"ok"})
+    await harness.delivery.sweep(make_inbound(), chat.runtime)
+    now[0] += output_delivery.OFFER_TTL_S + 1
+    await chat.turn({"outputs/report.csv": b"ok", "analysis.csv": b"new"})
+    await harness.delivery.sweep(make_inbound(), chat.runtime)
+    assert [_card(harness.sender, n).name for n in range(3)] == [
+        "outputs_report.csv",
+        "analysis.csv",
+        "outputs_report.csv",
+    ]
+
+
+async def _offered(
+    harness: _Harness, chat: GeminiChat
+) -> tuple[list[str | None], list[str | None]]:
+    """The files one reply offers and the pictures it shows."""
+    before, answer = len(harness.sender.activities), _Answer()
+    await harness.delivery.sweep(make_inbound(), chat.runtime, append=answer)
+    sent = [_card(harness.sender, n) for n in range(before, len(harness.sender.activities))]
+    cards = [card.name for card in sent if card.content_type == FILE_CONSENT_CONTENT_TYPE]
+    images = [card.name for card in sent if card.content_type != FILE_CONSENT_CONTENT_TYPE]
+    return cards, [name for edit in answer.previews for name in edit] + images
+
+
+async def test_a_picture_takes_no_documents_place_in_a_reply(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Ten documents, each with its picture, all go out; an eleventh waits with its picture."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    names = [f"outputs/r{n:02}.pdf" for n in range(11)]
+    await chat.turn(
+        {**dict.fromkeys(names, b"%PDF"), **{f"{n}.preview.png": picture for n in names}}
+    )
+    cards, shown = await _offered(harness, chat)
+    assert cards == [f"outputs_r{n:02}.pdf" for n in range(10)]
+    assert len(shown) == 10, "no picture without its document"
+    cards, shown = await _offered(harness, chat)
+    assert cards == ["outputs_r10.pdf"] and len(shown) == 1
+
+
+async def test_a_picture_brings_no_second_copy_of_a_document_already_shared(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The agent copied its document into the outputs folder: the original stays out."""
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    shared = {"outputs/deck.pdf": b"%PDF", "outputs/deck.pdf.preview.png": picture}
+    await chat.turn({**shared, "deck.pdf": b"%PDF"})
+    cards, shown = await _offered(harness, chat)
+    assert cards == ["outputs_deck.pdf"] and len(shown) == 1
+
+
+async def test_pictures_alone_are_capped_too(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    await chat.turn({f"outputs/p{n:02}.preview.png": picture for n in range(30)})
+    cards, shown = await _offered(harness, chat)
+    assert cards == [] and len(shown) == 10
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["picture alone", "beside a report"])
+async def test_a_picture_in_the_outputs_folder_brings_its_document_from_the_work_folder(
+    db_session_factory: async_sessionmaker[AsyncSession], beside: bool
+) -> None:
+    _, picture = _png("file_pic")
+    harness, chat = _harness(db_session_factory), await gemini_chat()
+    others = [f"outputs/z{n}.csv" for n in range(9)] if beside else []
+    await chat.turn(
+        {
+            "outputs/deck.pdf.preview.png": picture,
+            "zz/deck.pdf": b"%PDF",
+            "zz/scratch.py": b"x",
+            **dict.fromkeys(others, b"x"),
+        }
+    )
+    cards, shown = await _offered(harness, chat)
+    assert "zz_deck.pdf" in cards and len(shown) == 1
+    assert ("zz_scratch.py" in cards) is not beside, "a picture alone holds nothing back"
 
 
 async def test_channel_outputs_are_logged_not_posted_and_are_deleted(

@@ -405,6 +405,7 @@ class PlatformExport(Protocol):
 __all__ = [
     "Agents",
     "Artifacts",
+    "DismissesArtifacts",
     "Environments",
     "EnvironmentsFork",
     "Events",

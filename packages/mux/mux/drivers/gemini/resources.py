@@ -36,6 +36,7 @@ from mux.drivers.gemini.storage import (
     Keys,
     Records,
     RowKey,
+    SessionRecord,
     SkillRecord,
     Storage,
     owner,
@@ -78,6 +79,23 @@ def _workspace_path(path: str, roots: set[str]) -> bool:
         any(part.startswith(".") or part in _NON_OUTPUT_FOLDERS for part in parts[:-1])
         or any(path.startswith(root + "/") for root in roots)
     )
+
+
+def _earlier_turn_unlisted(record: SessionRecord) -> bool:
+    """Whether a turn before this one may have left files no listing has seen: its listing
+    failed, or the next message came first. A completed turn with no tool call left none."""
+    roots = list(dict.fromkeys(record.interactions.values()))
+    if record.root not in roots or record.listed_root == record.root:
+        return False
+    earlier = roots[: roots.index(record.root)]
+    if record.listed_root in earlier:
+        earlier = earlier[earlier.index(record.listed_root) + 1 :]
+    without_files = {
+        event.turn_id
+        for event in record.events.values()
+        if event.type == "session.turn_ended" and event.payload.get("outcome") == "completed"
+    } - {event.turn_id for event in record.events.values() if event.type == "agent.tool_use"}
+    return not without_files.issuperset(earlier)
 
 
 def parse_snapshot(
@@ -128,6 +146,8 @@ def parse_snapshot(
                         skipped.append((path, "link"))
                     continue
                 if not member.isfile():
+                    if member.size != 0:
+                        raise ValueError("special member carries data")
                     if skipped is not None:
                         skipped.append(
                             (path, "link" if member.issym() or member.islnk() else "other")
@@ -469,6 +489,10 @@ class GeminiArtifacts(Base):
                     and path not in current.placed
                     and not mounted.covers_skipped(path)
                 )
+                # A file first seen now is this turn's, unless an earlier turn could have left it.
+                made_in = None if _earlier_turn_unlisted(current) else root
+                if current.session.active_root_turn is None:
+                    current.listed_root = root
                 for path, (id_, data) in sorted(candidates.items(), reverse=order == "desc"):
                     sha = hashlib.sha256(data).hexdigest()
                     artifact = Artifact(
@@ -477,7 +501,7 @@ class GeminiArtifacts(Base):
                         media_type="application/octet-stream",
                         size_bytes=len(data),
                         session=session,
-                        turn_id=root,
+                        turn_id=made_in,
                         created_at=now(),
                         native={
                             "storage": "environment_snapshot",
@@ -503,7 +527,7 @@ class GeminiArtifacts(Base):
             except ValueError:
                 raise ValueError("invalid snapshot cursor") from None
         async with self._storage.read(session_keys(session.id)) as records:
-            self._record(records, scope, session)
+            latest = self._record(records, scope, session).root
             listing = records.artifact_pages.get(snapshot)
         if listing is None or listing[:3] != (session.id, turn_id, order):
             raise ScopeViolation(session.id, "snapshot cursor does not belong to this query")
@@ -518,6 +542,7 @@ class GeminiArtifacts(Base):
                 data=tuple(records.artifacts[id_].artifact for id_ in ids[start:end]),
                 has_more=end < len(ids),
                 next_cursor=f"{snapshot}:{end}" if end < len(ids) else None,
+                turn_id=latest,
                 skipped_entries=skipped if start == 0 and page.cursor is None else (),
             )
 

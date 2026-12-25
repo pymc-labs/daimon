@@ -559,6 +559,7 @@ __all__ = [
     "ExtensionsByNamespace",
     "Purpose",
     "eval_tools",
+    "in_outputs_folder",
     "self_hosted_allowed",
     "Lifecycle",
     "MCPConnection",

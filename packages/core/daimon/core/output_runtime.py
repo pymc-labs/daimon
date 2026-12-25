@@ -44,6 +44,8 @@ class SessionOutput:
     size_bytes: int
     max_read_bytes: int | None = None
     """The provider's own download limit; a larger file is never read."""
+    carried_over: bool = False
+    """In a workspace listing: an earlier turn made this file, or may have."""
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,12 @@ class NewWork:
     held_back: tuple[SessionOutput, ...] = ()
     """Work files beside the outputs folder that this delivery leaves out."""
     held_back_links: tuple[tuple[str, str], ...] = ()
+    deciding: frozenset[str] = frozenset()
+    """The ids that held the rest back: once one arrives, the rest is not news."""
+
+
+def _basename(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
 
 
 def choose_new_work(
@@ -63,6 +71,9 @@ def choose_new_work(
     skipped: Sequence[tuple[str, str]],
     *,
     can_send: Callable[[SessionOutput], bool],
+    made_now: Callable[[SessionOutput], bool],
+    exclude_prefixes: tuple[str, ...],
+    pictured: Callable[[str], str | None] = lambda _: None,
 ) -> NewWork:
     """The outputs folder comes first where a listing covers the whole workspace.
 
@@ -70,15 +81,57 @@ def choose_new_work(
     that in different ways, so the choice is made here and not in the listing. Only a file
     that can be sent decides: a link or an oversize file stays in the folder on every
     later turn, and must not hold back the files those turns make elsewhere.
+
+    `made_now` tells what this delivery's own turns made. Only such a file holds others
+    back or is held back: one carried over from an earlier delivery is sent, whatever is new.
+    Names with one of `exclude_prefixes` are nobody's to send: they take no part.
+    `pictured` names the document a file is only a preview of: a preview decides nothing,
+    and brings its document along from wherever it sits.
     """
+    kept: list[SessionOutput] = []
+    for output in listed:
+        if exclude_prefixes and _basename(output.filename).startswith(exclude_prefixes):
+            # Left listed on purpose: the owner of this file deletes it.
+            _log.info(
+                "output_delivery.skipped_excluded",
+                session_id=runtime.session_id,
+                file_id=output.id,
+                filename=output.filename,
+            )
+            continue
+        kept.append(output)
     whole = isinstance(runtime, ArtifactOutputRuntime) and runtime.lists_workspace
-    if not whole or not any(in_outputs_folder(m.filename) and can_send(m) for m in listed):
-        return NewWork(tuple(listed), tuple(skipped))
+    deciding = frozenset(
+        m.id
+        for m in kept
+        if whole
+        and in_outputs_folder(m.filename)
+        and made_now(m)
+        and can_send(m)
+        and pictured(m.filename) is None
+    )
+    if not deciding:
+        return NewWork(tuple(kept), tuple(skipped))
+    # Documents whose preview is in the outputs folder while they are not.
+    outside = {
+        _basename(name).lower()
+        for m in kept
+        if in_outputs_folder(m.filename) and (name := pictured(m.filename)) is not None
+    } - {_basename(m.filename).lower() for m in kept if in_outputs_folder(m.filename)}
+
+    def goes(m: SessionOutput) -> bool:
+        return (
+            in_outputs_folder(m.filename)
+            or not made_now(m)
+            or _basename(m.filename).lower() in outside
+        )
+
     return NewWork(
-        tuple(m for m in listed if in_outputs_folder(m.filename)),
+        tuple(m for m in kept if goes(m)),
         tuple(entry for entry in skipped if in_outputs_folder(entry[0])),
-        tuple(m for m in listed if not in_outputs_folder(m.filename)),
+        tuple(m for m in kept if not goes(m)),
         tuple(entry for entry in skipped if not in_outputs_folder(entry[0])),
+        deciding,
     )
 
 
@@ -172,12 +225,14 @@ class ArtifactOutputRuntime:
         self.skipped_output_entries = ()
         self.listing_limit = None
         cursor: str | None = None
+        checked = 0
         for index in range(self._max_pages):
             page = await self._artifacts.list(
                 self._scope, self._session, page=PageRequest(cursor=cursor, limit=self._page_limit)
             )
             if page.skipped_entries:
                 self.skipped_output_entries += tuple(page.skipped_entries)
+            checked += len(page.data)
             for artifact in page.data:
                 if artifact.size_bytes is None:
                     # Without a size the cap cannot apply and an empty file cannot be told apart.
@@ -191,15 +246,17 @@ class ArtifactOutputRuntime:
                         artifact.media_type,
                         artifact.size_bytes,
                         artifact.max_download_bytes,
+                        carried_over=self.lists_workspace and artifact.turn_id != page.turn_id,
                     )
                 )
             if not page.has_more or page.next_cursor is None:
                 break
             if index + 1 == self._max_pages:
-                self.listing_limit = self._max_pages * self._page_limit
+                self.listing_limit = checked  # a driver may cap a page below what was asked
                 break
             cursor = page.next_cursor
-        return tuple(found)
+        # A backlog must not use up a delivery's limit before the newest files.
+        return tuple(sorted(found, key=lambda output: output.carried_over))
 
     async def read_output(self, output_id: str) -> bytes:
         chunks = [

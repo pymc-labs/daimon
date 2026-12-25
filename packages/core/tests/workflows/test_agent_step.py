@@ -41,7 +41,12 @@ from daimon.core.lead_intake_execution import (
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.routine_files import STEP_FILES_FAILED, STEP_FILES_UNREADABLE, file_key
+from daimon.core.routine_files import (
+    LANE_UNLISTED,
+    STEP_FILES_FAILED,
+    STEP_FILES_UNREADABLE,
+    file_key,
+)
 from daimon.core.skill_zip import build_skill_zip
 from daimon.core.stores import (
     workflow_deliveries,
@@ -517,7 +522,8 @@ async def test_a_step_in_flight_with_no_snapshot_keeps_out_only_what_earlier_ste
     assert lane.steps[0].before.take is None, "a later list would hold its own files"
     assert [f["filename"] for f in collect.files] == ["mine.csv"], "it keeps its own"
     async with world.sm() as s:
-        assert await workflow_runs.files_before(s, claimed.step.id) == [], "and every retry"
+        saved = await workflow_runs.files_before(s, claimed.step.id)
+    assert saved == [LANE_UNLISTED], "and every retry, which knows the lane was never listed"
 
 
 async def test_a_provider_steps_turns_each_list_its_files_so_it_keeps_and_warns_once(

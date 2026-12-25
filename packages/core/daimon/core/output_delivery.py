@@ -55,6 +55,7 @@ from daimon.core.output_runtime import (
     choose_new_work,
 )
 from mux.contracts.ids import Scope
+from mux.contracts.resources import in_outputs_folder
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -179,6 +180,27 @@ def render_skip_notice(
 
 def _entry_id(session_id: str, path: str, kind: str) -> str:
     return "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest()
+
+
+# More skipped entries than this are remembered as one set, named again only when it changes.
+# A conda or Node install holds thousands of links: one id each would push the notices of
+# other conversations out of `NoticedFiles`.
+_MAX_ENTRY_IDS = 200
+
+
+def _entry_ids(
+    session_id: str, entries: Sequence[tuple[str, str]]
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """What `NoticedFiles` remembers of skipped entries: an id with the entries it covers.
+    The outputs folder counts apart, as a reply can name its links alone."""
+    ids: dict[str, tuple[tuple[str, str], ...]] = {}
+    for inside in (True, False):
+        group = tuple(entry for entry in entries if in_outputs_folder(entry[0]) is inside)
+        if len(group) > _MAX_ENTRY_IDS:
+            ids[_entry_id(session_id, repr(sorted(group)), "set")] = group
+        else:
+            ids |= {_entry_id(session_id, path, kind): ((path, kind),) for path, kind in group}
+    return ids
 
 
 def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
@@ -353,6 +375,7 @@ async def sweep_outputs(
     discard_skipped_up_to: int = 0,
     order: Callable[[Sequence[str]], Sequence[int]] | None = None,
     waiting: Callable[[], Collection[str]] | None = None,
+    pictured: Callable[[str], str | None] = lambda _: None,
     quiet_s: float | None = None,
     tenant_id: uuid.UUID | None = None,
     platform: str | None = None,
@@ -368,6 +391,11 @@ async def sweep_outputs(
     ``waiting`` returns the ids of files an earlier reply already offered. They are
     not this reply's files: they use none of its limit and hold nothing back.
 
+    ``pictured`` names the document a listed file is only a preview of, None for any other
+    file. A preview takes no document's place in the reply's limit; as many previews go as
+    documents may, and none once the documents are cut. ``order`` puts one just before its
+    document, so neither goes without the other.
+
     Raises :class:`OutputPostingUnavailable` when ``post`` signals that
     delivery is impossible for the whole workspace — nothing further is
     downloaded or deleted; files already posted-and-deleted stay deleted.
@@ -376,9 +404,9 @@ async def sweep_outputs(
     all: neither posted nor deleted, so they stay in the listing for the
     machinery that owns them. The default excludes workspace-transfer
     bundles, which are written into the same outputs directory but belong to
-    :mod:`daimon.core.workspace_transfer`, not to the user. The listing is
-    basename-only (capability matrix P4.a), so a name prefix is the whole
-    available key.
+    :mod:`daimon.core.workspace_transfer`, not to the user. The prefix is matched
+    on the basename: Managed Agents lists nothing else (capability matrix P4.a), while
+    a workspace listing gives whole paths.
 
     An output over ``max_bytes`` is kept listed, never downloaded, and
     passed to ``on_skip`` unless ``noticed`` already holds its id; it is
@@ -407,16 +435,21 @@ async def sweep_outputs(
         listed,
         runtime.skipped_output_entries,
         can_send=lambda meta: 0 < meta.size_bytes <= limit_of(meta),
+        made_now=lambda meta: not meta.carried_over,
+        exclude_prefixes=exclude_filename_prefixes,
+        pictured=pictured,
     )
     listed = list(work.files)
     held_back = [meta.id for meta in work.held_back]
 
-    async def leave_out_the_rest() -> None:
-        """Once the person got a file from the outputs folder, this turn's other work
+    async def leave_out_the_rest(sent: SessionOutput) -> None:
+        """Once the person got a file this turn put in the outputs folder, its other work
         files and links are not the next reply's news."""
+        if sent.id not in work.deciding:
+            return
         if noticed is not None:
-            for path, kind in work.held_back_links:
-                noticed.add(_entry_id(session_id, path, kind))
+            for entry_id in _entry_ids(session_id, work.held_back_links):
+                noticed.add(entry_id)
         if held_back and isinstance(runtime, ArtifactOutputRuntime):
             await runtime.dismiss_outputs(held_back)
             held_back.clear()
@@ -449,11 +482,11 @@ async def sweep_outputs(
                 if noticed is not None:
                     noticed.add(limit_id)
 
-    entry_ids = {_entry_id(session_id, path, kind): (path, kind) for path, kind in work.skipped}
+    entry_ids = _entry_ids(session_id, work.skipped)
     if noticed is not None:
-        entry_ids = {id_: entry for id_, entry in entry_ids.items() if id_ not in noticed}
+        entry_ids = {id_: covered for id_, covered in entry_ids.items() if id_ not in noticed}
     if entry_ids and on_skip is not None:
-        entries = tuple(entry_ids.values())
+        entries = tuple(entry for covered in entry_ids.values() for entry in covered)
         try:
             await on_skip(
                 SkippedFile(
@@ -476,20 +509,10 @@ async def sweep_outputs(
                     noticed.add(skip_id)
 
     posted = 0
-    allowance_used = 0
+    documents = previews = 0
     chat_limit = runtime.chat_file_limit if isinstance(runtime, ArtifactOutputRuntime) else None
     count_noticed = False
     for meta in listed:
-        if exclude_filename_prefixes and meta.filename.startswith(exclude_filename_prefixes):
-            # Left listed on purpose: the owner of this file deletes it.
-            _log.info(
-                "output_delivery.skipped_excluded",
-                session_id=session_id,
-                file_id=meta.id,
-                filename=meta.filename,
-            )
-            continue
-
         if meta.size_bytes == 0:
             # Snapshot-at-first-write means a 0-byte entry can never gain
             # content; it is permanent noise unless deleted.
@@ -498,8 +521,11 @@ async def sweep_outputs(
             continue
 
         limit = limit_of(meta)
+        is_preview = pictured(meta.filename) is not None
         try:
-            if chat_limit is not None and allowance_used >= chat_limit:
+            if chat_limit is not None and (
+                documents >= chat_limit or (is_preview and previews >= chat_limit)
+            ):
                 if on_skip is not None and not count_noticed:
                     count_noticed = True
                     await on_skip(
@@ -549,10 +575,12 @@ async def sweep_outputs(
                     content=await runtime.read_output(meta.id),
                 )
             )
-            allowance_used += 1
+            previews += is_preview
+            documents += not is_preview
         except OutputDeliveryDeferred:
-            allowance_used += 1
-            await leave_out_the_rest()
+            previews += is_preview
+            documents += not is_preview
+            await leave_out_the_rest(meta)
             _log.info("output_delivery.deferred", session_id=session_id, file_id=meta.id)
             continue
         except OutputPostingUnavailable as exc:
@@ -598,7 +626,7 @@ async def sweep_outputs(
             continue
 
         await runtime.delete_output(meta.id)
-        await leave_out_the_rest()
+        await leave_out_the_rest(meta)
         posted += 1
         _log.info(
             "output_delivery.posted",

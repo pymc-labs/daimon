@@ -134,6 +134,11 @@ def preview_label(filename: str) -> str:
     return filename[: -len(PREVIEW_SUFFIX)] or filename
 
 
+def pictured_document(filename: str) -> str | None:
+    """For `sweep_outputs`: the document a preview output pictures, None for any other file."""
+    return preview_label(filename) if is_preview_output(filename) else None
+
+
 def picture_key(filename: str) -> str:
     """Matches a preview output's label to its document, as saved (`sanitize_title`)."""
     return sanitize_title(filename).lower()
@@ -144,14 +149,20 @@ def previews_first(filenames: Sequence[str]) -> list[int]:
 
     The agent renders a document before picturing it, so the listing may name
     the picture second; the previews then keep the order of the cards below.
-    A picture of `report.pdf` also pairs with `report`, which a mime type saves so.
+    A picture of `report.pdf` also pairs with `report`, which a mime type saves so, and
+    with a `report.pdf` in another folder when its own has none.
     """
-    documents = {picture_key(name) for name in filenames if not is_preview_output(name)}
+    documents = {
+        picture_key(name): picture_key(name) for name in filenames if not is_preview_output(name)
+    }
+    for name in filenames:
+        if not is_preview_output(name):
+            documents.setdefault(picture_key(name.rsplit("/", 1)[-1]), picture_key(name))
 
     def pictured(name: str) -> str | None:
         label = preview_label(name)
-        keys = (picture_key(label), picture_key(label.rsplit(".", 1)[0]))
-        return next((key for key in keys if key in documents), None)
+        found = (label, label.rsplit(".", 1)[0], label.rsplit("/", 1)[-1])
+        return next((documents[k] for name in found if (k := picture_key(name)) in documents), None)
 
     held: dict[str, list[int]] = {}
     for index, name in enumerate(filenames):
@@ -341,6 +352,7 @@ class TeamsOutputDelivery:
                 on_skip=_log_skip,
                 sleep=self._sleep,
                 order=previews_first,
+                pictured=pictured_document,
                 waiting=self._waiting,
                 quiet_s=quiet_s,
                 tenant_id=_tenant(inbound),
@@ -456,6 +468,7 @@ class TeamsOutputDelivery:
                 on_skip=_log_skip,
                 sleep=self._sleep,
                 order=previews_first,
+                pictured=pictured_document,
                 quiet_s=quiet_s,
                 tenant_id=_tenant(inbound),
                 platform="teams",

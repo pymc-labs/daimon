@@ -328,6 +328,9 @@ class PostgresRecordsDatabase:
     ) -> list[GeminiRecordRow]:
         """Rows by id (None: every row) and of `kinds`; `lock` in the one lock order."""
         wanted = list(ids) if ids is not None else None
+        if wanted and lock:  # each batch orders itself; this orders the batches
+            rank = {"account": 0, "session": 2}
+            wanted.sort(key=lambda row: (rank.get(row[0], 1), row))
         kinds = list(kinds)
         if wanted == [] and not kinds:
             return []

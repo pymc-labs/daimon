@@ -23,6 +23,7 @@ from mux.contracts.resources import (
 from mux.drivers.gemini import GeminiManagedAgents
 from mux.drivers.gemini.resources import parse_snapshot
 from mux.drivers.gemini.skill_deployment import GCSBundleDeployment, file_manifest
+from mux.drivers.gemini.transport import Object
 from mux.errors import (
     ContinuityLost,
     OperationConflict,
@@ -356,6 +357,46 @@ async def test_an_unchanged_file_keeps_its_id_on_a_later_turn(resources: Resourc
     assert after["kept.csv"] == before["kept.csv"], "same path and bytes, same id"
     assert after["edited.csv"] != before["edited.csv"], "new bytes are a new file"
     assert b"".join([p async for p in ma.artifacts.download(SCOPE, later.data[0].ref)])
+
+
+@pytest.mark.asyncio
+async def test_a_file_names_its_turn_only_when_every_earlier_turn_was_listed_at_its_end(
+    resources: Resources,
+) -> None:
+    """A turn listed while it still ran may have left more files afterwards."""
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    transport.snapshots["e1"] = snapshot({"a.csv": b"1"})
+    stamp = datetime.now(UTC).isoformat()
+    running: Object = {
+        "id": "i1",
+        "status": "in_progress",
+        "created": stamp,
+        "updated": stamp,
+        "environment_id": "e1",
+        "steps": [],
+        "usage": None,
+    }
+    transport.responses.append(running)
+    text = (UserMessage(content=(TextPart(text="hello"),)),)
+    await ma.events.send(SCOPE, s.ref, text, key="send")
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert (page.turn_id, [a.turn_id for a in page.data]) == ("i1", ["i1"])
+    call: Object = {"type": "code_execution_call", "id": "c", "arguments": {"code": "ls"}}
+    transport.saved["i1"] = {**running, "status": "completed", "steps": [call]}
+    await ma.sessions.retrieve(SCOPE, s.ref)
+    await send(ma, transport, s, "second", "i2")
+    transport.snapshots["e1"] = snapshot({"a.csv": b"1", "b.csv": b"1"})
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert (page.turn_id, [a.turn_id for a in page.data]) == ("i2", ["i1", None])
+    await send(ma, transport, s, "third", "i3")
+    transport.snapshots["e1"] = snapshot({"a.csv": b"1", "b.csv": b"1", "c.csv": b"1"})
+    page = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    assert (page.turn_id, [a.turn_id for a in page.data]) == ("i3", ["i1", None, "i3"])
 
 
 @pytest.mark.parametrize("path", ["../escape", "/absolute", "a/../b", "a\\b"])
@@ -750,11 +791,12 @@ async def test_snapshot_network_failure_returns_typed_error_without_partial_byte
     assert exc.value.category == "transient_network" and not emitted
 
 
-def test_snapshot_refuses_directory_payload_before_skipping_it() -> None:
+@pytest.mark.parametrize("kind", [tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.FIFOTYPE])
+def test_snapshot_refuses_an_entry_that_carries_data_before_skipping_it(kind: bytes) -> None:
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w") as archive:
-        info = tarfile.TarInfo("directory")
-        info.type, info.size = tarfile.DIRTYPE, 10
+        info = tarfile.TarInfo("entry")
+        info.type, info.size, info.linkname = kind, 10, "elsewhere"
         archive.addfile(info, io.BytesIO(b"1234567890"))
     with pytest.raises(ProviderError, match="invalid_snapshot"):
         parse_snapshot(out.getvalue())
