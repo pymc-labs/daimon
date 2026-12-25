@@ -455,6 +455,7 @@ _CONTROLS_RENDERERS = {
 }
 _CONTROLS_EXEMPT = {
     f"{_CONTROLS}/handoff_context.py::render_checkpoint_controls": "a host checkpoint, no person",
+    f"{_CONTROLS}/turn_origin.py::with_session_loss": "edits existing controls; does not decide feature visibility",
 }
 
 

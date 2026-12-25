@@ -79,7 +79,24 @@ roles can grant access to data.
 Everything listed for a guest room can reach its guests, including progress text.
 Writes and staff-only tools stay closed in rooms with outside viewers.
 After taking away someone's Space role, also remove their view of the room and start new
-threads there, since open threads keep what they already read.
+threads there, since an open thread can still show earlier messages to its viewers.
+
+If the fitting Space changes during an answer, Daimon stops posting it. The next
+request starts a clean conversation for the room's current Space. A conversation
+with no Space recorded keeps its earlier work and takes the room's current Space
+on its next turn. While room facts are unavailable, Daimon keeps that conversation;
+its usual checks still decide whether a read or post may finish.
+
+Data that Daimon fetches from an attached server is checked twice: before the request
+and before the result reaches the agent. Daimon's own reads of Discord messages are
+checked once, before the read.
+
+A routine's result is not posted in a room that Daimon knows has another Space, or none.
+While the room's facts are unavailable, the result is posted. A result with
+no Space recorded is posted only while the room has no known Space facts. A withheld
+result shows as skipped, with the reason, in `/routines`. The same rule covers work that
+one agent hands to another. Workflow posts, and messages an
+agent sends with its own tools, have no Space check.
 
 Contained rooms cannot use these servers. Data-server reads use the definition of narrow
 above when checking memory access.

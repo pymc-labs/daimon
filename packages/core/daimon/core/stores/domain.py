@@ -509,6 +509,7 @@ class TaskContinuationRow(BaseModel):
     target_ma_agent_id: str
     target_name: str
     requested_work: str | None
+    source_space_binding: str | None = None
     reason: ContinuationReason
     status: ContinuationStatus
     skip_reason: str | None

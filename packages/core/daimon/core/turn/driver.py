@@ -153,6 +153,7 @@ log = structlog.get_logger(__name__)
 # user's message is handed to the provider, so the caller knows whether a failed
 # turn ever sent it (and may put back what it would have carried).
 SEND_ATTEMPTED: ContextVar[list[bool] | None] = ContextVar("turn_send_attempted", default=None)
+SEND_SUCCEEDED: ContextVar[list[bool] | None] = ContextVar("turn_send_succeeded", default=None)
 
 # Nested executions can inherit this value while sharing the same restrictions.
 # Only the execution with this exact flags object owns the binding.
@@ -1074,6 +1075,9 @@ async def run_turn(
             send_check_token = initial_send_check.set(before_send)
             try:
                 await io.send(batch)
+                succeeded = SEND_SUCCEEDED.get()
+                if succeeded is not None:
+                    succeeded.append(True)
                 context_input.accepted()
             except _anthropic.BadRequestError as err:
                 if _AWAITING_CONFIRMATIONS in str(err) and unwedge_attempts[0] == 0:

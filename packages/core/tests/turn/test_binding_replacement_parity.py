@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from daimon.core.session_compat import ReplaceSession, UpdateInPlace
+from daimon.core.session_compat import ReplaceSession, ReuseAsIs, UpdateInPlace
 from daimon.core.turn import prepare as preparation
 from daimon.core.turn.replace_binding import (
     BINDING_FIELDS,
@@ -85,6 +85,37 @@ def test_host_decides_and_replaces_through_the_core_helper(profile: str) -> None
     assert {"binding_decision", "replace_binding"} <= called, module.__name__
 
 
+def test_every_host_uses_the_shared_space_label_rule() -> None:
+    from daimon.core import session_preparation
+
+    hosts = [
+        *HOSTS.values(),
+        session_preparation._prepare_session_for_turn_locked,  # pyright: ignore[reportPrivateUsage]
+    ]
+    for host in hosts:
+        module = inspect.getmodule(host)
+        assert module is not None
+        functions = {
+            node.name: node
+            for node in ast.parse(inspect.getsource(module)).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        visited: set[str] = set()
+        pending = [host.__name__]
+        while pending:
+            name = pending.pop()
+            if name in visited or name not in functions:
+                continue
+            visited.add(name)
+            # Every name it uses: a host may hand its own step to a shared wrapper.
+            called = {node.id for node in ast.walk(functions[name]) if isinstance(node, ast.Name)}
+            if "resolve_space_label" in called:
+                break
+            pending.extend(called & functions.keys())
+        else:
+            pytest.fail(f"{module.__name__}.{host.__name__} misses resolve_space_label")
+
+
 TEXT_ONLY: tuple[object, ...] = (
     AgentMessagePayload(item_id="i", content=(TextPart(text="It is 42."),)),
     UserMessagePayload(input_id="u", content=(TextPart(text="What is the answer?"),)),
@@ -99,6 +130,7 @@ class _Backend:
     archive_supported: bool = False
     payloads: tuple[object, ...] = TEXT_ONLY
     more_pages: bool = False
+    reads: int = 0
 
     def __post_init__(self) -> None:
         self.events = SimpleNamespace(list=self._list)
@@ -109,6 +141,7 @@ class _Backend:
         return SimpleNamespace(data=())
 
     async def _list(self, scope: Scope, ref: ResourceRef, *, page: object) -> object:
+        self.reads += 1
         events = [SimpleNamespace(typed_payload=lambda p=p: p) for p in self.payloads]
         cursor = "next" if self.more_pages else None
         return SimpleNamespace(data=events, has_more=self.more_pages, next_cursor=cursor)
@@ -155,6 +188,29 @@ def _binding(facts: BindingFacts) -> ProviderBinding:
         generation=1,
         config_revision=facts.config_revision,
         legacy_account_id="a",
+    )
+
+
+@pytest.mark.parametrize("profile", sorted(HOSTS))
+def test_a_provider_binding_replaces_when_its_room_moves_spaces(profile: str) -> None:
+    recorded = _facts(profile)
+    binding = _binding(recorded)
+    assert recorded_facts(binding).space_binding is None
+    assert (
+        binding_decision(recorded_facts(binding), replace(recorded, space_binding="north"))
+        == ReuseAsIs()
+    )
+    north = binding.model_copy(
+        update={"native_refs": {**binding.native_refs, "space_binding": "north"}}
+    )
+    assert recorded_facts(north).space_binding == "north"
+    assert isinstance(
+        binding_decision(recorded_facts(north), replace(recorded, space_binding="south")),
+        ReplaceSession,
+    )
+    assert isinstance(
+        binding_decision(recorded_facts(north), replace(recorded, space_binding="")),
+        ReplaceSession,
     )
 
 
@@ -217,6 +273,41 @@ async def test_every_binding_field_change_continues_without_raising(
     # Only text was exchanged, so the transcript carried all of it.
     assert continuity.transfer_kind == "full" and continuity.session_state().lost == ()
     assert "held no files" in continuity.user_prefix
+
+
+async def test_a_space_replacement_reads_none_of_the_old_conversation() -> None:
+    old = _binding(_facts("openai.persistent_workspace"))
+    store = MemoryStateStore()
+    await store.put_binding(old, expected_generation=0)
+    backend = _Backend(archive_supported=True)
+    file_reads = 0
+
+    async def files(*args: object, **kwargs: object) -> object:
+        nonlocal file_reads
+        file_reads += 1
+        raise AssertionError("old files must not be read across Spaces")
+
+    backend.artifacts = SimpleNamespace(list=files)
+    uploads = SimpleNamespace(upload=files)
+    ref = ResourceRef(
+        id="old-session", kind="session", provider="openai", account_scope_id="scope-1"
+    )
+
+    async def create(era: str, mounts: object, lease: object) -> ProviderBinding:
+        return old.model_copy(update={"native_refs": {"session": f"new{era}"}})
+
+    replaced = await replace_binding(
+        store=store, slot=SLOT, scope=SCOPE,
+        old=OldSession(binding=old, ref=ref, backend=backend),  # pyright: ignore[reportArgumentType]
+        reasons=("space_binding",), create=create, now=datetime.now(UTC),
+        model_id="gpt-5", agent_name="Daimon", crossed_space=True, target_artifacts=uploads,
+    )  # fmt: skip
+    assert backend.reads == 0
+    assert file_reads == 0
+    assert backend.ended == ["old-session"]
+    assert replaced.continuity.user_prefix == ""
+    assert replaced.continuity.system_blocks == ()
+    assert replaced.continuity.transfer_kind is None
 
 
 def _framing(continuity: object) -> str:

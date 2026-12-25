@@ -587,6 +587,48 @@ async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
     assert told == ["notified"], "the agent hears it too"
 
 
+async def test_selfhosted_room_space_adopts_then_replaces_without_old_workspace(composed):
+    request, _, store, _ = composed
+    north = replace(request, space_binding="north")
+    unlabelled = await prepare_selfhosted(request)
+    first = await prepare_selfhosted(north)
+    assert first.session_ref == unlabelled.session_ref
+    slot = Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=str(ACCOUNT))
+    recorded = await store.get_binding(slot)
+    assert recorded is not None and recorded.native_refs.get("space_binding") == "north"
+
+    again = await prepare_selfhosted(north)
+    assert again.session_ref == first.session_ref
+
+    unknown = await prepare_selfhosted(request)
+    assert unknown.session_ref == first.session_ref and unknown.space_binding == "north"
+
+    south = await prepare_selfhosted(replace(request, space_binding="south"))
+    assert south.session_ref != first.session_ref
+    assert south.continuity.crossed_space
+    assert not south.continuity.files
+    recorded = await store.get_binding(slot)
+    assert recorded is not None and recorded.native_refs.get("space_binding") == "south"
+
+
+async def test_selfhosted_successor_inherits_space_when_room_facts_are_unknown(composed):
+    from mux.state.store import released_successor
+
+    request, _, store, _ = composed
+    await prepare_selfhosted(replace(request, space_binding="north"))
+    slot = Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"), account_id=str(ACCOUNT))
+    old = await store.get_binding(slot)
+    assert old is not None
+    await store.put_binding(
+        released_successor(old, released_at=datetime.now(UTC)),
+        expected_generation=old.generation,
+    )
+    successor = await prepare_selfhosted(request)
+    binding = await store.get_binding(slot)
+    assert binding is not None and binding.native_refs["space_binding"] == "north"
+    assert successor.space_binding == "north"
+
+
 @pytest.mark.parametrize("prior_observations", [0, 501])
 async def test_two_real_host_turns_keep_roots_and_usage_separate(composed, prior_observations):
     from daimon.core.turn.outcomes import drain_outcomes

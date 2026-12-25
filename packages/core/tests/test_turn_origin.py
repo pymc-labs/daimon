@@ -390,6 +390,18 @@ def test_session_state_reports_what_was_applied_and_what_was_lost() -> None:
     )
 
 
+def test_space_change_controls_distinguish_visible_room_history_from_old_session_context() -> None:
+    from daimon.core.turn.prepare import ContinuityOutcome
+
+    state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
+    rendered = render_turn_origin(_origin(), effective_is_admin=False, session_state=state)
+    assert "Earlier messages posted in this room that its readers can open now" in rendered
+    assert (
+        "old session's conversation, tool results, files, pending retry text, "
+        "hand-off summary and carried context were left behind"
+    ) in rendered
+
+
 def test_handoff_block_carries_identity_files_and_the_demonstration_instruction() -> None:
     rendered = render_turn_origin(
         _origin(),
@@ -449,6 +461,24 @@ def test_requested_work_is_bounded_and_json_encoded_never_interpolated() -> None
     assert handoff["requested_work"] == hostile[:MAX_REQUESTED_WORK_CHARS], (
         "the continuation is truncated to its bound and otherwise preserved verbatim"
     )
+
+
+def test_a_late_loss_keeps_the_loss_the_controls_already_name() -> None:
+    from daimon.core.turn_origin import with_session_loss
+
+    rendered = render_turn_origin(
+        _origin(),
+        effective_is_admin=False,
+        session_state=SessionState(state="replaced", lost=("earlier hand-off details",)),
+    )
+
+    told = with_session_loss(
+        rendered, SessionState(state="replaced", lost=("checkout",)), ["hand-off summary"]
+    )
+
+    state = _controls(told)["session_state"]
+    assert isinstance(state, dict)
+    assert state["lost"] == ["earlier hand-off details", "checkout", "hand-off summary"]
 
 
 def test_rendering_the_same_facts_twice_produces_the_same_bytes() -> None:

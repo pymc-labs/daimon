@@ -27,7 +27,12 @@ from daimon.core.mux_backend import (
     owner_turn_scope,
 )
 from daimon.core.pricing import ProviderPrice
-from daimon.core.session_compat import ChangeReason, ReplaceSession, UpdateInPlace
+from daimon.core.session_compat import (
+    ChangeReason,
+    ReplaceSession,
+    UpdateInPlace,
+    resolve_space_label,
+)
 from daimon.core.shared_threads import shared_owner
 from daimon.core.stores import mux_state
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -59,6 +64,7 @@ from daimon.core.turn.replace_binding import (
     OldSession,
     Replacement,
     WorkspaceCarry,
+    adopt_space_binding,
     binding_decision,
     end_session,
     recorded_facts,
@@ -657,6 +663,11 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     )
     binding = await store.get_binding(slot)
     reused = binding is not None
+    space_label = resolve_space_label(
+        binding.native_refs.get("space_binding") if binding is not None else None,
+        request.space_binding,
+    )
+    request = replace(request, space_binding=space_label.value)
     continuity = CONTINUED
     environment_id = spec.environment.id
     create_key = "selfhosted:prepare:" + str(uuid5(NAMESPACE_URL, slot.model_dump_json() + digest))
@@ -691,6 +702,11 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 "model": runtime.model,
                 "plan_digest": digest,
                 ANSWERS_REF: current.agent.id,
+                **(
+                    {"space_binding": request.space_binding}
+                    if request.space_binding is not None
+                    else {}
+                ),
             },
             generation=1,
             config_revision=revision.local,
@@ -766,6 +782,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 else None,
             ),
             reasons=reasons,
+            crossed_space=space_label.changed,
             create=successor,
             now=request.now(),
             model_id=runtime.model,
@@ -796,6 +813,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 account_scope=runtime.account_scope_id,
                 model=runtime.model,
                 plan_digest=digest,
+                space_binding=request.space_binding,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,
             updatable=UPDATABLE_FIELDS,
@@ -813,6 +831,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         )
         if carried is not None:
             continuity = carried.continuity
+            request = replace(request, space_binding=carried.space_binding)
         _, published = await created("")
         binding = await store.put_binding(published, expected_generation=0)
     elif isinstance(decision, ReplaceSession):
@@ -843,6 +862,10 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 binding = advanced
     if current.settles_release is not None:
         await settle_release(request.deps.sessionmaker, slot, generation=current.settles_release)
+    if reused and not space_label.changed:
+        binding = await adopt_space_binding(
+            store, slot, binding, request.space_binding, now=request.now()
+        )
     runtime = await _with_checkout(request, runtime)
     backend = driver(runtime, revision, scope, binding, store=store)
     ref = session_ref(binding)
@@ -885,6 +908,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         runtime=runtime,
         continuity=continuity,
         model_input=request.selfhosted.model.input if request.selfhosted is not None else None,
+        space_binding=binding.native_refs.get("space_binding"),
         _scope=scope if shared is not None else None,
     )
 

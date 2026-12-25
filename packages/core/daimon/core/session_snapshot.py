@@ -237,6 +237,8 @@ class SessionSnapshot(BaseModel):
                 data.pop(name, None)
         if self.legacy_receiver_names is None:
             data.pop("legacy_receiver_names", None)
+        if self.space_binding is None:
+            data.pop("space_binding", None)
         # Absent means direct, so every snapshot written before routing existed,
         # and every direct one since, keeps its stored and compared JSON.
         if data.get("github_transport") == "direct":
@@ -313,6 +315,8 @@ class SessionSnapshot(BaseModel):
     # Kept apart from `memory_store_id` so the scope is known even when the
     # store failed to provision and nothing mounted.
     memory_scope: str | None = None
+    # A missing value on older sessions stays compatible outside rooms where a Space grants data.
+    space_binding: str | None = None
     # The session-identity features off their default when the session was created
     # (`daimon.core.features.session_identity`). The session keeps them until `/new`
     # or a replacement; they already show in the system, skills and memory fields,
@@ -502,6 +506,8 @@ def fingerprint_identity(snapshot: SessionSnapshot) -> str:
         fields = (*fields, "mcp_hold")
     if snapshot.memory_scope is not None:
         fields = (*fields, "memory_scope")
+    if snapshot.space_binding is not None:
+        fields = (*fields, "space_binding")
     if snapshot.model_effort is not None:
         fields = (*fields, "model_effort")
     if snapshot.loadable_skills:
