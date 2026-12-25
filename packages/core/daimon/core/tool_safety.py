@@ -53,14 +53,22 @@ and keep their own copy and I/O.
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
+
+if TYPE_CHECKING:
+    from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.authz import AgentRef, Place, Subject
+    from daimon.core.turn_hold import TurnHold
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 __all__ = [
     "APPROVAL_SKIPPABLE_TOOLS",
@@ -398,6 +406,140 @@ PUBLISH_TOOLS: Final[frozenset[str]] = frozenset(
 )
 
 
+_PAGE_MENTION: Final = re.compile(r"<@[!&]?(\w+)>\Z")
+
+
+def page_ref_is_email(ref: str) -> bool:
+    """An invitation address, excluding a chat mention such as ``<@member>``."""
+    return "@" in ref and _PAGE_MENTION.fullmatch(ref.strip()) is None
+
+
+@dataclass(frozen=True)
+class PagePublishDecision:
+    """The stored page and audience that one publish approval would cover."""
+
+    needs_card: bool
+    title: str
+    audience: str
+    beyond_team: bool
+    refusal: str | None = None
+
+
+async def page_publish_decision(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    policy: TenantAccessPolicy,
+    subject: Subject,
+    agent: AgentRef,
+    origin: Place,
+    hold: TurnHold | None,
+    platform: str | None,
+    slug: str,
+    title: str | None,
+    access: str | None,
+    people: object,
+) -> PagePublishDecision:
+    """One rule for a chat turn publishing a page, with its stored audience.
+
+    An unreadable page is treated as public. An unresolved agent must ask. A
+    tool or room rule can still add a card independently of this decision.
+    """
+    from daimon.core.artifact_pages.standing import visitor_accounts
+    from daimon.core.authz import Action, authorize
+    from daimon.core.stores import artifact_pages, identity, web_people
+
+    try:
+        # A savepoint: the reads below still work after this one failed.
+        async with db.begin_nested():
+            existing = await artifact_pages.get_by_slug(db, tenant_id=tenant_id, slug=slug)
+        current_access = existing.access if existing is not None else None
+    except Exception:
+        existing = None
+        current_access = "unknown"
+    final_access = access or current_access or "workspace"
+    listed = cast(list[object], people) if isinstance(people, list) else None
+    invited = [person for person in listed or [] if isinstance(person, str)]
+    names: list[str] = []
+    account_ids: set[uuid.UUID] = set()
+    if final_access == "people" and listed is None and existing is not None:
+        account_ids.update(existing.people)
+        known = await web_people.get_people_for_accounts(
+            db, tenant_id=tenant_id, account_ids=existing.people
+        )
+        names.extend(
+            known[account].display_name if account in known else "Named reader"
+            for account in existing.people
+        )
+    unresolved = False
+    for ref in invited:
+        if page_ref_is_email(ref):
+            names.append(ref.strip())
+            continue
+        bare = ref.strip()
+        match = _PAGE_MENTION.fullmatch(bare)
+        if match is not None:
+            bare = match.group(1)
+        person = None
+        with suppress(ValueError):
+            person = await web_people.get_person(db, tenant_id=tenant_id, person_id=uuid.UUID(bare))
+        if person is None and platform is not None:
+            person = await web_people.get_person_for_platform_user(
+                db, tenant_id=tenant_id, platform=platform, platform_user_id=bare
+            )
+        if person is not None:
+            account_ids.add(person.account_id)
+            names.append(person.display_name)
+            continue
+        principal = (
+            await identity.find_platform_principal(
+                db, tenant_id=tenant_id, platform=platform, external_id=bare
+            )
+            if platform is not None
+            else None
+        )
+        if principal is not None:
+            account_ids.add(principal.account_id)
+            names.append(bare)
+        else:
+            unresolved = True
+            names.append(bare)
+    try:
+        async with db.begin_nested():
+            visitors = await visitor_accounts(db, tenant_id=tenant_id, account_ids=account_ids)
+    except Exception:
+        visitors = account_ids
+    beyond = (
+        page_publish_needs_card(access=access, current_access=current_access, people=listed)
+        or bool(visitors)
+        or unresolved
+    )
+    audience = (
+        "Anyone with the link"
+        if final_access in {"public", "unknown"}
+        else ", ".join(names)
+        if names
+        else "Named readers"
+        if final_access == "people"
+        else "Everyone on the team"
+    )
+    decision = authorize(
+        policy, subject=subject, action=Action.PUBLISH, agent=agent, origin=origin, hold=hold
+    )
+    refusal = (
+        "The page's publishing permission could not be checked. Nothing was published."
+        if beyond and decision.reason not in (None, "needs_approval") and agent.resolved
+        else None
+    )
+    return PagePublishDecision(
+        needs_card=beyond and (not agent.resolved or decision.reason == "needs_approval"),
+        title=title or (existing.title if existing is not None else slug),
+        audience=audience,
+        beyond_team=beyond,
+        refusal=refusal,
+    )
+
+
 def page_publish_needs_card(
     *, access: str | None, current_access: str | None, people: object
 ) -> bool:
@@ -409,8 +551,8 @@ def page_publish_needs_card(
     """
     final_access = access or current_access or "workspace"
     invited = cast(list[object], people) if isinstance(people, list) else []
-    return final_access in {"public", "unknown"} or (
-        any(isinstance(person, str) and "@" in person for person in invited)
+    return final_access in {"public", "unknown"} or any(
+        isinstance(person, str) and page_ref_is_email(person) for person in invited
     )
 
 
@@ -1049,16 +1191,7 @@ def _confirmed_daimon_write(
 
 def is_publish_call(call: ToolCall, trusted_servers: frozenset[str]) -> bool:
     """`call` publishes through daimon's own server (`PUBLISH_TOOLS`)."""
-    access = call.input.get("access")
-    return call.server_name in trusted_servers and (
-        call.tool_name in PUBLISH_TOOLS
-        or call.tool_name == "artifact_publish"
-        and page_publish_needs_card(
-            access=access if isinstance(access, str) else None,
-            current_access=None,
-            people=call.input.get("people"),
-        )
-    )
+    return call.server_name in trusted_servers and call.tool_name in PUBLISH_TOOLS
 
 
 def proxy_refusal(name: str) -> str | None:

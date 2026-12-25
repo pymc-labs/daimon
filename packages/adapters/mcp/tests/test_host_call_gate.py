@@ -47,6 +47,7 @@ from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.host_calls import ConfirmedCallRunner, confirmed_call_prefix, run_confirmed_calls
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.outbound.reach import ReachPlan, ReachTally, turn_tally_key
 from daimon.core.session_seal import SEAL_CLAIM
@@ -70,12 +71,14 @@ from daimon.core.turn.approvals import agent_rule_lookup, interactive_decider, u
 from daimon.core.turn.unattended_capabilities import protected_tools
 from daimon.core.turn_origin import ExecutionFlags, current_execution_origin_id, execution_origin
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms.search import BM25SearchTransform
 from fastmcp.tools import Tool, ToolResult
 from mcp.types import TextContent
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn, PrivateAttr, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -261,8 +264,31 @@ async def rig(
     )
 
 
-def _attach(rig: Rig, **features: str) -> None:
-    runtime = SimpleNamespace(session_factory=rig.sessions, settings=_settings(**features))
+def _attach(
+    rig: Rig,
+    *,
+    safety: ToolSafetyPolicy | None = None,
+    agent_alias: str | None = None,
+    **features: str,
+) -> None:
+    router = MARouter()
+    agent = ma_agent(
+        id=_MA_AGENT,
+        name="Researcher",
+        tenant_id=rig.tenant_id,
+        metadata={"daimon_name": agent_alias} if agent_alias else None,
+    )
+    router.add_agent_list(agent)
+    router.add_agent(agent)
+    settings = _settings(**features)
+    if safety is not None:
+        settings.tool_safety = safety
+    runtime = SimpleNamespace(
+        session_factory=rig.sessions,
+        settings=settings,
+        client=build_fake_anthropic(router.dispatch),
+        resolver_cache=ResolverCache(),
+    )
     rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
 
 
@@ -776,6 +802,71 @@ async def test_a_hosted_page_stays_with_the_team_or_waits_for_a_public_card(rig:
         await _call(rig, rig.identity(), "artifact_publish", {"slug": "page", "access": "public"})
     assert [name for name, _, _ in rig.ran] == ["artifact_publish", "artifact_publish"]
     assert len(await _cards(rig)) == 1, "the off switch adds no card"
+
+
+async def test_page_rule_under_another_agent_name_still_cards(rig: Rig) -> None:
+    rig.extra = ("artifact_publish",)
+    async with rig.sessions.begin() as session:
+        await set_access_policy(
+            session,
+            tenant_id=rig.tenant_id,
+            policy=TenantAccessPolicy(agent_channel_pins={"seeded": (_CHANNEL,)}),
+        )
+    _attach(rig, host_call_gate="on", agent_alias="seeded")
+    await _call(rig, rig.identity(), "artifact_publish", {"slug": "page", "access": "public"})
+    assert rig.ran == []
+    card = await _card(rig)
+    assert card.tool_name == "artifact_publish"
+    shown = host_calls.requested_call_card(card)
+    assert shown.headline == "Publish a page?"
+    assert shown.facts == ("Page: page", "Who can open it: Anyone with the link")
+
+
+async def test_an_independent_page_tool_rule_keeps_its_card_for_a_team_page(rig: Rig) -> None:
+    rig.extra = ("artifact_publish",)
+    await _set_rule(rig, "artifact_publish", "ask", None)
+    _attach(
+        rig,
+        host_call_gate="on",
+        safety=ToolSafetyPolicy(enabled=True, agent_rules=True),
+    )
+    await _call(rig, rig.identity(), "artifact_publish", {"slug": "page", "access": "workspace"})
+    assert rig.ran == []
+    assert (await _card(rig)).tool_name == "artifact_publish"
+
+
+async def test_linked_web_turn_can_publish_a_team_page(rig: Rig) -> None:
+    rig.extra = ("artifact_publish",)
+    grant = f"web-{uuid.uuid4()}"
+    now = dt.datetime.now(dt.UTC)
+    async with rig.sessions.begin() as session:
+        await create_origin(
+            session,
+            tenant_id=rig.tenant_id,
+            account_id=rig.account_id,
+            platform="web",
+            parent_channel_id=f"web:{rig.account_id}",
+            thread_id=f"web:{rig.account_id}",
+            responder_ma_agent_id=_MA_AGENT,
+            responder_name="Researcher",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=now + dt.timedelta(hours=1),
+            now=now,
+            sender_foreign=False,
+            shared_channel=False,
+            chat_session_id=grant,
+        )
+    _attach(rig, host_call_gate="on")
+    await _call(
+        rig,
+        rig.identity(chat_session_id=grant),
+        "artifact_publish",
+        {"slug": "web-page", "access": "workspace"},
+    )
+    assert [name for name, _, _ in rig.ran] == ["artifact_publish"]
+    assert await _cards(rig) == []
 
 
 async def test_dispatch_refuses_a_gated_tool_when_no_gate_is_attached(rig: Rig) -> None:

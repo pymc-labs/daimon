@@ -58,6 +58,7 @@ from daimon.core.stores.domain import (
     WatchRow,
 )
 from daimon.core.stores.file_uploads import create_upload, get_upload
+from daimon.core.tool_safety import PagePublishDecision, page_publish_decision, page_ref_is_email
 from daimon.core.untrusted import render_untrusted
 from daimon.core.web_admin import WebAdminError, person_for_email
 from daimon.core.web_roles_rules import is_admin, role_of_account
@@ -124,6 +125,7 @@ class SourceLink(BaseModel):
     url: str
     version: int
     expires_in_minutes: int
+    use: str = "Read the page's source with this link. Do not pass it on."
 
 
 class Written(BaseModel):
@@ -238,64 +240,67 @@ async def person_call(
 
 async def page_publish_requires_approval(
     db: AsyncSession,
+    runtime: McpRuntime,
     auth: AuthIdentity,
     origin: TurnOriginRow,
     *,
+    slug: str,
+    title: str | None,
     access_mode: str | None,
-    current_access: str | None,
     people: object,
-) -> bool:
-    """Apply the turn's publishing rule to the page's actual current access."""
+) -> PagePublishDecision:
+    """The one page rule, with the executing agent's names and the held place."""
     from daimon.adapters.mcp.tools._authz_facts import mcp_subject
-    from daimon.core.authz import Action, AgentRef, Place, authorize
-    from daimon.core.stores.access_policy import load_access_policy
-    from daimon.core.tool_safety import page_publish_needs_card
-
-    if not page_publish_needs_card(
-        access=access_mode, current_access=current_access, people=people
-    ):
-        return False
-    policy = await load_access_policy(db, tenant_id=auth.tenant_id)
-    decision = authorize(
-        policy,
-        subject=mcp_subject(auth),
-        action=Action.PUBLISH,
-        agent=AgentRef.of(origin.responder_name),
-        origin=Place.from_origin(
-            parent_channel_id=origin.parent_channel_id,
-            thread_id=origin.thread_id,
-            setup_thread=origin.is_setup,
-        ),
-        hold=auth.hold,
+    from daimon.adapters.mcp.tools._channel_policy import (
+        _executing_agent,  # pyright: ignore[reportPrivateUsage]
+        _running_hold,  # pyright: ignore[reportPrivateUsage]
     )
-    if decision.reason not in (None, "needs_approval"):
-        raise ToolError(
-            "The page's publishing permission could not be checked. Nothing was published."
-        )
-    return decision.reason == "needs_approval"
+    from daimon.core.authz import AgentRef, Place
+    from daimon.core.stores.access_policy import load_access_policy
+
+    policy = await load_access_policy(db, tenant_id=auth.tenant_id)
+    agent = await _executing_agent(runtime, auth, policy)
+    if not agent.present and auth.chat_agent_id is None and auth.agent_id is None:
+        agent = AgentRef.of(origin.responder_name)
+    place = await _running_hold(runtime, auth, policy, agent) or Place.from_origin(
+        parent_channel_id=origin.parent_channel_id,
+        thread_id=origin.thread_id,
+        setup_thread=origin.is_setup,
+    )
+    return await page_publish_decision(
+        db,
+        tenant_id=auth.tenant_id,
+        policy=policy,
+        subject=mcp_subject(auth),
+        agent=agent,
+        origin=place,
+        hold=auth.hold,
+        platform=auth.platform,
+        slug=slug,
+        title=title,
+        access=access_mode,
+        people=people,
+    )
 
 
 async def hosted_page_publish_requires_approval(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, args: dict[str, object]
-) -> bool:
+) -> PagePublishDecision:
     """Read the page before a hosted call's card decision; unreadable means public."""
     slug = args.get("slug")
     if not isinstance(slug, str):
-        return False
+        return PagePublishDecision(True, "page", "Anyone with the link", True)
     async with runtime.session_factory() as db:
-        try:
-            existing = await store.get_by_slug(db, tenant_id=auth.tenant_id, slug=slug)
-        except Exception:
-            return True
-        else:
-            current_access = existing.access if existing is not None else None
         access_mode = args.get("access")
+        title = args.get("title")
         return await page_publish_requires_approval(
             db,
+            runtime,
             auth,
             origin,
+            slug=slug,
+            title=title if isinstance(title, str) else None,
             access_mode=access_mode if isinstance(access_mode, str) else None,
-            current_access=current_access,
             people=args.get("people"),
         )
 
@@ -421,10 +426,6 @@ async def _check_sources(
     if not all(results):
         raise refusal
     return readers
-
-
-def _is_email(ref: str) -> bool:
-    return "@" in ref and _MENTION.match(ref.strip()) is None
 
 
 async def _person_by_email(
@@ -591,30 +592,23 @@ async def publish_impl(
                 raise ToolError(
                     "The page could not be checked. Try again later. Nothing was published."
                 ) from error
-            else:
-                current_access = existing.access if existing is not None else None
             if by.turn_origin is not None:
-                from daimon.adapters.mcp.confirmed_call import card_satisfied
                 from daimon.adapters.mcp.tools._session_gate import session_card_gap
 
                 origin = by.turn_origin
-                if await page_publish_requires_approval(
+                assessment = await page_publish_requires_approval(
                     db,
+                    runtime,
                     auth,
                     origin,
+                    slug=slug,
+                    title=title,
                     access_mode=access_mode,
-                    current_access=current_access,
                     people=people,
-                ):
-                    if (
-                        current_access == "public"
-                        and access_mode is None
-                        and not card_satisfied(auth)
-                    ):
-                        raise ToolError(
-                            "Ask me to publish it for the team, or ask for public access "
-                            "so I can show your approval card. Nothing was published."
-                        )
+                )
+                if assessment.refusal is not None:
+                    raise ToolError(assessment.refusal)
+                if assessment.needs_card:
                     try:
                         gap = await session_card_gap(
                             runtime, auth, origin, tool_name="artifact_publish"
@@ -623,8 +617,8 @@ async def publish_impl(
                         gap = "unavailable"
                     if gap is not None:
                         raise ToolError(
-                            "Ask me to publish it for the team, or choose public and wait for "
-                            "my approval card. Nothing was published."
+                            "Ask me to publish it for the team, or ask me to share it more "
+                            "widely so I can show an approval card. Nothing was published."
                         )
             role: access.Role = "none"
             if existing is not None:
@@ -642,12 +636,12 @@ async def publish_impl(
             }
             final = access_mode or (existing.access if existing else "workspace")
             if people is not None:
-                if final != "people" and any(map(_is_email, people)):
+                if final != "people" and any(map(page_ref_is_email, people)):
                     raise ToolError('People are added by email to a page with access "people".')
                 fields["people"] = tuple(
                     [
                         await _person_by_email(runtime, db, auth, p)
-                        if _is_email(p)
+                        if page_ref_is_email(p)
                         else await _account_of(db, auth, p)
                         for p in people
                     ]
@@ -1088,7 +1082,8 @@ _DOC: Final = {
         Get a 15-minute URL to download a page's HTML (the current version, or `version`).
 
         Fetch it with curl from your sandbox before changing a page, then republish with
-        artifact_upload_url and artifact_publish. {_TURN}
+        artifact_upload_url and artifact_publish. This link is for reading the page's
+        source, not for passing on to others. {_TURN}
         """
     ),
     "artifact_db_query": cleandoc(

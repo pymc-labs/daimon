@@ -15,6 +15,7 @@ from daimon.core.tool_safety import (
     OPEN_TOOL_SAFETY,
     PUBLISH_TOOLS,
     WATCH_APPROVAL_TOOLS,
+    PagePublishDecision,
     ResolvedAgentToolRule,
     ToolAnnotations,
     ToolCall,
@@ -29,7 +30,12 @@ from daimon.core.tool_safety import (
     trusted_servers_for,
     unwrap_daimon_call,
 )
-from daimon.core.turn.approvals import interactive_decider, unattended_decider
+from daimon.core.turn.approvals import (
+    chat_tool_confirmation,
+    interactive_decider,
+    unattended_decider,
+)
+from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import protected_tools
 
 _ON = ToolSafetyPolicy(enabled=True)
@@ -503,6 +509,7 @@ def test_a_publish_call_asks_in_chat_and_is_denied_unattended_with_safety_off_or
         (None, "public", None, True),
         (None, "unknown", None, True),
         ("people", None, ["reader@example.com"], True),
+        ("people", None, ["<@member>"], False),
     ],
 )
 def test_page_publish_card_depends_on_who_can_open_it(access, current, people, needs):
@@ -512,22 +519,37 @@ def test_page_publish_card_depends_on_who_can_open_it(access, current, people, n
 @pytest.mark.parametrize(
     "access,people,expected",
     [
-        ("public", None, "ask"),
-        ("people", ["reader@example.com"], "ask"),
-        ("workspace", None, "allow"),
+        ("public", None, True),
+        ("people", ["reader@example.com"], True),
+        ("workspace", None, False),
+        (None, None, False),
+        ("people", ["member-id"], False),
     ],
 )
-def test_page_publish_decider_cards_only_open_access(access, people, expected):
+async def test_page_publish_decider_cards_only_open_access(access, people, expected):
     call = ToolCall(
         tool_use_id="page",
         server_name=DAIMON_SERVER_NAME,
         tool_name="artifact_publish",
         input={"access": access, "people": people},
     )
-    result = decide_tool_call(
-        OPEN_TOOL_SAFETY, call, attended=True, trusted_servers=frozenset({DAIMON_SERVER_NAME})
+    card = AsyncMock(return_value="approved")
+
+    async def page_publish_for(call: ToolCall) -> PagePublishDecision:
+        del call
+        return PagePublishDecision(expected, "Votes", "Anyone with the link", expected)
+
+    posture = chat_tool_confirmation(
+        OPEN_TOOL_SAFETY,
+        requester_platform_user_id="requester",
+        confirm=card,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        asks_before_publishing=True,
+        page_publish_for=page_publish_for,
     )
-    assert result.outcome == expected
+    assert isinstance(posture, PolicyApproval)
+    assert (await posture.decide(call)).allow
+    assert card.await_count == int(expected)
 
 
 def test_the_approval_card_timeout_defaults_to_ten_minutes_and_is_bounded() -> None:

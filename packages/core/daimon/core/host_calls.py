@@ -141,13 +141,28 @@ def json_block(text: str) -> str:
 def requested_call_card(row: HostCallCardRow) -> PostedCard:
     """The card as posted: the exact call it approves, and Approve / Deny for its requester."""
     from daimon.core.posted_controls import CardButton, PostedCard
+    from daimon.core.tool_titles import DAIMON_TOOL_TITLES, one_line
 
+    page = row.tool_name == "artifact_publish"
     args = json.dumps(canonical_args(row.reference.get("args", {})), indent=2, ensure_ascii=False)
+    facts = (
+        (
+            f"Page: {one_line(str(row.reference.get('page_name') or 'page'))}",
+            "Who can open it: "
+            + one_line(str(row.reference.get("page_audience") or "Anyone with the link")),
+        )
+        if page
+        else (json_block(args),)
+    )
     return PostedCard(
         kind="call",
         state="requested",
-        headline=row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}",
-        facts=(json_block(args),),
+        headline=(
+            f"{DAIMON_TOOL_TITLES['artifact_publish']}?"
+            if page
+            else row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}"
+        ),
+        facts=facts,
         buttons=(
             CardButton(
                 label="Approve", style="primary", custom_id=card_custom_id(row.id, "approve")

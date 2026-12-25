@@ -203,6 +203,12 @@ class HostCallGate:
                 chat_session_id=identity.chat_session_id,
                 now=now,
             )
+            if origin is None:
+                from daimon.adapters.mcp.tools._call_place import (
+                    _web_origin,  # pyright: ignore[reportPrivateUsage]
+                )
+
+                origin = await _web_origin(self._runtime, identity, session=session)
         if (
             origin is None
             or derive_agent_uuid(
@@ -265,13 +271,16 @@ class HostCallGate:
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)
+        page_decision = None
         if name == "artifact_publish":
             from daimon.adapters.mcp.tools.artifacts import hosted_page_publish_requires_approval
 
-            required = await hosted_page_publish_requires_approval(
+            page_decision = await hosted_page_publish_requires_approval(
                 self._runtime, identity, origin, args
             )
-            if required and verdict.outcome == "allow":
+            if page_decision.refusal is not None:
+                raise _refuse("page_permission", page_decision.refusal)
+            if page_decision.needs_card and verdict.outcome == "allow":
                 verdict = ToolVerdict(
                     outcome="ask" if origin.attended else "deny",
                     effect="write",
@@ -279,8 +288,6 @@ class HostCallGate:
                     if origin.attended
                     else "unattended_publish",
                 )
-            elif not required and verdict.reason == "publish_needs_confirmation":
-                verdict = ToolVerdict(outcome="allow", effect="write", reason="not_attached")
         if verdict.outcome == "allow":
             return await run(context)
         if verdict.outcome != "ask":
@@ -309,6 +316,11 @@ class HostCallGate:
                     "server": self._server,
                     "args": args,
                     "title": title,
+                    **(
+                        {"page_name": page_decision.title, "page_audience": page_decision.audience}
+                        if page_decision is not None
+                        else {}
+                    ),
                     # An admin's ask is pressed by a person who must still be one.
                     "admin": identity.is_admin,
                     # The confirmed call's credential answers for the same eval item.

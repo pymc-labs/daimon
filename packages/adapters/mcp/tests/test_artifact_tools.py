@@ -34,17 +34,19 @@ from daimon.adapters.mcp.tools.artifacts import (
     upload_url_impl,
     write_impl,
 )
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.artifact_pages.access import PageChange
 from daimon.core.artifact_pages.documents import BatchWrite, CollectionRule, DocumentWrite
 from daimon.core.artifact_pages.keys import page_event_key
+from daimon.core.authz import AgentRef, Place, Subject
 from daimon.core.config import ArtifactPagesSettings, Settings
 from daimon.core.continuity.page_events import sign_page_event
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import ResolverCache
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
 from daimon.core.stores import watches, web_identities, web_people, workflow_runs, workflows
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.domain import (
     AccountRow,
     LockReader,
@@ -57,6 +59,7 @@ from daimon.core.stores.file_uploads import store_upload_content
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.core.tool_safety import page_publish_decision
 from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import (
     make_account,
@@ -120,6 +123,7 @@ async def world(db_session_factory: async_sessionmaker[AsyncSession], monkeypatc
     runtime = SimpleNamespace(
         session_factory=db_session_factory,
         client=object(),
+        resolver_cache=ResolverCache(),
         membership_resolver=SimpleNamespace(
             resolve=AsyncMock(return_value=Membership(is_member=True))
         ),
@@ -241,7 +245,7 @@ async def test_a_room_tied_agent_cannot_open_a_page_without_a_card(world: World)
         )
     async with turn(world) as origin_id:
         by = await person_call(world.runtime, world.auth, origin_id)
-        with pytest.raises(ToolError, match="ask for public access"):
+        with pytest.raises(ToolError, match="ask me to share it more widely"):
             await publish_impl(
                 world.runtime,
                 world.auth,
@@ -278,6 +282,72 @@ async def test_a_room_tied_agent_cannot_open_a_page_without_a_card(world: World)
             )
 
 
+async def test_page_rule_reads_stored_audience_and_all_agent_names(world: World) -> None:
+    await put_page(world, access="public")
+    async with world.factory.begin() as db:
+        await set_access_policy(
+            db,
+            tenant_id=world.tenant.id,
+            policy=TenantAccessPolicy(agent_rules={"provider": AgentRule(runs_in=("4241",))}),
+            written_by=world.account.id,
+        )
+        visitor_account = await make_account(db, tenant=world.tenant)
+        visitor = await web_people.create_invited(
+            db,
+            person_id=uuid.uuid4(),
+            tenant_id=world.tenant.id,
+            account_id=visitor_account.id,
+            kind="visitor",
+            display_name="Guest reader",
+            workspace_name="Test Workspace",
+            email="reader@example.com",
+            invite_id=None,
+            invited_by_account_id=world.account.id,
+        )
+    async with world.factory() as db:
+        policy = await load_access_policy(db, tenant_id=world.tenant.id)
+
+        async def decide(*, slug: str, agent: AgentRef, access: str | None = None):
+            return await page_publish_decision(
+                db,
+                tenant_id=world.tenant.id,
+                policy=policy,
+                subject=Subject(platform_user_id="123"),
+                agent=agent,
+                origin=Place.from_origin(parent_channel_id="4241", thread_id="4242"),
+                hold=None,
+                platform="discord",
+                slug=slug,
+                title=None,
+                access=access,
+                people=None,
+            )
+
+        named = AgentRef.of("seeded", "provider")
+        public = await decide(slug="votes", agent=named)
+        assert public.needs_card and public.audience == "Anyone with the link"
+        assert public.title == "Votes"
+        assert not (await decide(slug="votes", agent=named, access="workspace")).needs_card
+        assert not (await decide(slug="new-team-page", agent=named)).needs_card
+        assert (await decide(slug="votes", agent=AgentRef.unresolved())).needs_card
+        visitor_page = await page_publish_decision(
+            db,
+            tenant_id=world.tenant.id,
+            policy=policy,
+            subject=Subject(platform_user_id="123"),
+            agent=named,
+            origin=Place.from_origin(parent_channel_id="4241", thread_id="4242"),
+            hold=None,
+            platform="discord",
+            slug="visitor-page",
+            title="A visitor page",
+            access="people",
+            people=[str(visitor.id)],
+        )
+        assert visitor_page.needs_card
+        assert visitor_page.audience == "Guest reader"
+
+
 async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> None:
     """A turn no person's message started is refused publishing; list, query and write
     need no origin and work."""
@@ -286,8 +356,8 @@ async def test_a_routine_may_query_and_write_but_not_publish(world: World) -> No
         with pytest.raises(ToolError, match="Only a person in this conversation"):
             await person_call(world.runtime, world.auth, origin_id)
     _, workflow_auth = await _run(world, sealed=False)
-    async with turn(world, human=False) as origin_id:
-        with pytest.raises(ToolError):
+    async with turn(world, human=True) as origin_id:
+        with pytest.raises(ToolError, match="signed conversation grant from this active reply"):
             await person_call(world.runtime, workflow_auth, origin_id)
 
     written = await write_impl(

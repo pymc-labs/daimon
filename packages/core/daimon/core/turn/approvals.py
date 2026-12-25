@@ -57,6 +57,7 @@ from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     WILDCARD_TOOL,
     WITHHELD_ANNOTATIONS,
+    PagePublishDecision,
     ResolvedAgentToolRule,
     SessionAnnotationLookup,
     ToolAnnotations,
@@ -112,6 +113,7 @@ AnnotationLookup = Callable[[ToolCall], Awaitable[ToolAnnotations | None]]
 RuleCardFor = Callable[[ToolCall], ToolRuleCardReference | None]
 
 SkillUpdateLookup = Callable[[ToolCall], Awaitable[ServerSkillUpdateCard | None]]
+PagePublishLookup = Callable[[ToolCall], Awaitable[PagePublishDecision]]
 """The waiting update a skill-approval call names, read from the mirror."""
 
 
@@ -1215,6 +1217,7 @@ def interactive_decider(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    page_publish_for: PagePublishLookup | None = None,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -1247,6 +1250,24 @@ def interactive_decider(
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=True)
+        page_decision: PagePublishDecision | None = None
+        if call.server_name in trusted_servers and call.tool_name == "artifact_publish":
+            try:
+                page_decision = (
+                    await page_publish_for(call) if page_publish_for is not None else None
+                )
+            except Exception:
+                log.warning("tool_safety.page_publish_read_failed", tool=call.key)
+            if page_decision is None:
+                page_decision = PagePublishDecision(
+                    True, str(call.input.get("title") or "page"), "Anyone with the link", True
+                )
+            if page_decision.refusal is not None:
+                return ToolConfirmationResult(allow=False, deny_message=page_decision.refusal)
+            if page_decision.needs_card and verdict.outcome == "allow":
+                verdict = ToolVerdict(
+                    outcome="ask", effect="write", reason="publish_needs_confirmation"
+                )
         protected_name = gate_protected_tool(call.tool_name)
         if (
             policy.enabled
@@ -1316,6 +1337,7 @@ def interactive_decider(
                 timeout=timeout,
                 trusted_servers=trusted_servers,
                 server_skill_update=skill_update,
+                page_publish=page_decision,
             )
             if policy.enabled and policy.agent_rules:
                 prompt = prompt.model_copy(update={"tool_rules_enabled": True})
@@ -1399,6 +1421,7 @@ def chat_tool_confirmation(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    page_publish_for: PagePublishLookup | None = None,
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
@@ -1428,6 +1451,7 @@ def chat_tool_confirmation(
             approval_gate_for=approval_gate_for,
             server_urls=server_urls,
             skill_update_for=skill_update_for,
+            page_publish_for=page_publish_for,
         )
         if attended
         else unattended_decider(
@@ -1462,8 +1486,10 @@ def _selected_only(
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
             return _unseen_refusal(call)
-        if (asks_before_publishing and is_publish_call(call, trusted_servers)) or (
-            call.server_name in trusted_servers and call.tool_name in confirmed_tools
+        if (
+            (asks_before_publishing and is_publish_call(call, trusted_servers))
+            or (call.server_name in trusted_servers and call.tool_name == "artifact_publish")
+            or (call.server_name in trusted_servers and call.tool_name in confirmed_tools)
         ):
             return await decide(call)
         name = refusal_tool_name(call.key)
