@@ -401,7 +401,7 @@ async def test_a_private_file_is_not_offered_by_a_listing_that_ends_as_it_is_upl
 
     vars(transport)["upload_archive"] = raced
     assert await talk.ma.sessions.place_file(  # type: ignore[attr-defined]
-        SCOPE, talk.session.ref, "outputs/key.txt", b"secret"
+        SCOPE, talk.session.ref, "./outputs/key.txt", b"secret"
     )
     assert seen == [{}]
 
@@ -424,6 +424,38 @@ async def test_a_sent_file_without_a_stamp_is_compared_every_time() -> None:
         unstamp(transport, "outputs/a.csv")
         assert await talk.deliver() == ["outputs/a.csv"]
         assert await talk.deliver() == []
+
+
+@pytest.mark.parametrize(
+    "bodies", [(b"1", b"12", b"9", b"8"), (b"1", b"2", b"3", b"2")], ids=["size", "content"]
+)
+async def test_a_file_without_a_stamp_is_sent_when_it_is_again_as_long_or_the_same(
+    bodies: tuple[bytes, ...],
+) -> None:
+    transport = FakeTransport()
+    talk = await chat(transport)
+    for body in bodies:
+        transport.leave("e1", {"outputs/a.csv": body})
+        unstamp(transport, "outputs/a.csv")
+        assert await talk.deliver() == ["outputs/a.csv"]
+        await talk.turn()
+        assert await talk.deliver() == []
+
+
+async def test_files_that_keep_arriving_do_not_hold_back_one_that_waits() -> None:
+    transport = FakeTransport()
+    talk = await chat(transport)
+    sent = {f"outputs/{n:02}.csv": b"0" for n in range(25)}
+    transport.leave("e1", sent)
+    await talk.deliver()
+    sent["outputs/24.csv"] = b"1"
+    seen: list[str] = []
+    for reply in range(3):
+        await talk.turn()
+        sent |= {f"outputs/new-{reply}-{n:02}.csv": b"0" for n in range(20)}
+        transport.leave("e1", sent, renew_stamps=True)
+        seen += await talk.deliver()
+    assert "outputs/24.csv" in seen
 
 
 async def test_a_missing_stamp_does_not_show_that_stamps_hold() -> None:

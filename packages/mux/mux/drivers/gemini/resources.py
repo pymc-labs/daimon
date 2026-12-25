@@ -513,12 +513,13 @@ class GeminiArtifacts(Base):
         known: Mapping[str, WorkspaceFile],
         inputs: Mapping[str, tuple[int, str]],
         binding: str,
+        turn: str,
     ) -> tuple[dict[str, WorkspaceFile], set[str]]:
         """Each found file as this session knows it, and the paths that are still the
         mounted input.
 
-        `known` is a queue: the file that waited longest for a comparison is first, and
-        what is compared now goes last, so every file's turn comes.
+        `known` is a queue: the file that waited longest for a comparison is first, then
+        the new ones, and what is compared now goes last, so every file's turn comes.
 
         A size and stamp as before is the same file. Where only the stamp moved, the file
         was rewritten, or the environment renewed every stamp as it resumed: it kept them
@@ -560,7 +561,7 @@ class GeminiArtifacts(Base):
                 compared.add(path)
                 compared_bytes += size
                 digest = await self._digest(environment, path, size, binding, deadline)
-            new = WorkspaceFile(size, modified, modified or digest or "", digest)
+            new = WorkspaceFile(size, modified, modified or f"{turn}:{digest or ''}", digest)
             if digest is not None:
                 if digest != expected:
                     files[path] = new
@@ -580,7 +581,7 @@ class GeminiArtifacts(Base):
                 files[path] = old._replace(modified=modified)
         if waiting:
             log.warning("gemini_files_wait_for_comparison files=%d", waiting)
-        queue = sorted(files, key=lambda path: path in compared)
+        queue = sorted(files, key=lambda path: (path in compared, path not in known))
         return {path: files[path] for path in queue}, mounted
 
     async def list(
@@ -625,7 +626,9 @@ class GeminiArtifacts(Base):
 
             found = [file for file in found if offered(file[0])]
             skipped = tuple(e for e in skipped if offered(e[0]) and e[0] not in mounts.inputs)
-            files, mounted = await self._same_files(env or "", found, known, mounts.inputs, binding)
+            files, mounted = await self._same_files(
+                env or "", found, known, mounts.inputs, binding, root or ""
+            )
             ids_of = await asyncio.to_thread(
                 lambda: {p: _file_id(session.id, env or "", p, file) for p, file in files.items()}
             )

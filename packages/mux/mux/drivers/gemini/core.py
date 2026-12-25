@@ -1256,7 +1256,8 @@ class GeminiSessions(Base):
         )
         if environments is None or self._max_output_tokens is not None:
             return False
-        directory, name = posixpath.split(relative_path(path))
+        path = relative_path(path)
+        directory, name = posixpath.split(path)
         async with self._storage.read(session_keys(ref.id)) as records:
             record = self._record(records, scope, ref)
             if isinstance(record.request["environment"], str):
@@ -1298,7 +1299,10 @@ class GeminiSessions(Base):
         if placed is None:
             # Before the upload: a listing that ends meanwhile may already see the file.
             async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
-                self._record(records, scope, ref).placed.setdefault(path, "")
+                record = self._record(records, scope, ref)
+                if record.environment_id != environment_id:
+                    return False
+                record.placed.setdefault(path, "")
         await environments.upload_archive(environment_id, directory, archive, overwrite=True)
         async with self._storage.transaction(session_keys(ref.id, lock=True)) as records:
             record = self._record(records, scope, ref)

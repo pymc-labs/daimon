@@ -45,8 +45,8 @@ class WorkspaceFile(NamedTuple):
     size: int
     modified: str
     first: str
-    """`modified` when these bytes were first seen, or their hash where the API gave none:
-    part of the artifact's id."""
+    """`modified` when these bytes were first seen, or that turn and their hash where the
+    API gave none: part of the artifact's id."""
     sha256: str | None = None
     """Known once the file was read, for a delivery or a comparison."""
 
