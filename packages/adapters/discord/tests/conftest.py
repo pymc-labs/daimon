@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from daimon.testing.db import add_background_drain
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool
@@ -39,17 +38,6 @@ async def _end_audience_renewal() -> AsyncIterator[None]:  # pyright: ignore[rep
         task.cancel()
     await asyncio.gather(*loops, return_exceptions=True)
 
-
-async def _end_card_polls() -> None:
-    """A shown approval card reads its stored row every two seconds for up to 90 s. End that
-    with the test, before its database fixtures check that every connection came back."""
-    polls = [task for task in asyncio.all_tasks() if task.get_name() == "door.approval_notice"]
-    for task in polls:
-        task.cancel()
-    await asyncio.gather(*polls, return_exceptions=True)
-
-
-add_background_drain(_end_card_polls)
 
 _xdist_worker = False
 

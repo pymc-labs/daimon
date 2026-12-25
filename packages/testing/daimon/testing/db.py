@@ -1082,6 +1082,21 @@ def add_background_drain(drain: Callable[[], Awaitable[object]]) -> None:
         _PACKAGE_DRAINS.append(drain)
 
 
+async def _end_card_polls() -> None:
+    """End the reads of shown approval cards: every two seconds, for up to 90 s, each opens a
+    session of the test's own. One already cancelled is only awaited, because a second cancel
+    would interrupt the rollback on its pooled connection."""
+    polls = [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name() == "door.approval_notice" and not task.done()
+    ]
+    for task in polls:
+        if not task.cancelling():
+            task.cancel()
+    await asyncio.gather(*polls, return_exceptions=True)
+
+
 async def _drain_background_tasks() -> None:
     """Finish a test's background database work before closing or wiping it.
 
@@ -1092,6 +1107,7 @@ async def _drain_background_tasks() -> None:
     """
     for drain in _PACKAGE_DRAINS:
         await drain()
+    await _end_card_polls()
     from daimon.core.agent_identity import cancel_and_wait_pending_agent_faces
     from daimon.core.channel_budget_notice import drain_budget_notices
     from daimon.core.ops_events import drain_ops_events
