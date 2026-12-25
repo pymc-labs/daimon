@@ -49,6 +49,7 @@ async def attach_imported_skills(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     outcomes: Sequence[ResourceOutcome],
+    by: uuid.UUID,
 ) -> SkillAttach:
     """Attach the just-imported skills to the agent the request named. Never raises:
     the import already succeeded, so a failure here is partial and reported."""
@@ -89,7 +90,7 @@ async def attach_imported_skills(
         )
 
     async with runtime.sessionmaker.begin() as session:
-        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=None)
+        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=by)
     try:
         await update_agent_with_version_retry(
             runtime.anthropic,

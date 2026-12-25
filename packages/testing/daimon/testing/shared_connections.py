@@ -19,7 +19,7 @@ from daimon.core.connections.deps import build
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.spaces import from_yaml_spaces
-from daimon.core.stores import connection_moves
+from daimon.core.stores import connection_consents, connection_moves
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
@@ -28,7 +28,7 @@ from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.spaces import named_space_id, put_named_spaces
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
-from daimon.testing.factories import make_account
+from daimon.testing.factories import make_account, make_tenant
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -108,6 +108,47 @@ def moved_row(**given: Any) -> connection_moves.MoveRow:  # noqa: ANN401 - MoveR
 
 
 @dataclass
+@dataclass(frozen=True)
+class PrivateYeses:
+    """A workspace where two people, neither an admin, said yes to a connection for their private
+    chats with one agent: for the tests of whose yes a change of the agent ends."""
+
+    sessions: Sessions
+    tenant_id: uuid.UUID
+    sender: uuid.UUID
+    other: uuid.UUID
+
+    async def standing(self) -> set[uuid.UUID]:
+        async with self.sessions() as session:
+            return await connection_consents.list_people(session, tenant_id=self.tenant_id)
+
+
+async def seed_private_yeses(sessions: Sessions, agent_id: str) -> PrivateYeses:
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        sender, other = (
+            (await make_account(session, tenant=tenant)).id,
+            (await make_account(session, tenant=tenant)).id,
+        )
+        conn = await store.create_connection(
+            session,
+            tenant_id=tenant.id,
+            key="docs",
+            name="Docs",
+            url="https://docs.example.com/mcp",
+            sign_in="none",
+            signed_server=None,
+            added_by=None,
+            approve_until=datetime.now(UTC),
+        )
+        for person in (sender, other):
+            key = connection_consents.private_key(
+                tenant_id=tenant.id, account_id=person, agent_id=agent_id
+            )
+            await connection_consents.allow(session, key, conn.id)
+    return PrivateYeses(sessions, tenant.id, sender, other)
+
+
 class FakeServer:
     """Answers the MCP handshake, `tools` and calls to them; keeps each call and its key."""
 

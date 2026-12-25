@@ -766,6 +766,7 @@ class SkillRepoModal(discord.ui.Modal):
                 tenant_id=consumed_row.tenant_id,
                 agent_id=consumed_row.agent_id,
                 outcomes=imported,
+                by=consumed_row.account_id,
             )
             if attach_failure is not None:
                 # The skills are in the library but not on the agent: the waiting
@@ -856,6 +857,7 @@ class SkillRepoModal(discord.ui.Modal):
         tenant_id: uuid.UUID,
         agent_id: uuid.UUID,
         outcomes: list[ResourceOutcome],
+        by: uuid.UUID,
     ) -> str | None:
         """Attach the just-imported skills to the agent this request named.
 
@@ -914,7 +916,7 @@ class SkillRepoModal(discord.ui.Modal):
             )
 
         async with self._runtime.sessionmaker.begin() as session:
-            await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=None)
+            await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=by)
         try:
             await update_agent_with_version_retry(
                 self._runtime.anthropic,

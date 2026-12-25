@@ -859,6 +859,7 @@ class TeamsCredentialRequests:
                 tenant_id=consumed.tenant_id,
                 agent_id=consumed.agent_id,
                 outcomes=imported,
+                by=consumed.account_id,
             )
             log.info(
                 "teams.credential.skill_repo_imported",

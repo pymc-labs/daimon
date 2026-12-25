@@ -41,6 +41,7 @@ from daimon.core.turn.deps import build_turn_deps
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.asgi import asgi_lifespan
 from daimon.testing.db import build_test_engine
+from daimon.testing.db import committing_sessionmaker as committing_sessionmaker
 from daimon.testing.db import db_clean as db_clean
 from daimon.testing.db import db_committing_engine as db_committing_engine
 from daimon.testing.db import db_committing_pool as db_committing_pool

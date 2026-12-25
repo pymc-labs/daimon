@@ -699,6 +699,7 @@ async def _attach_skills_to_requested_agent(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     outcomes: list[ResourceOutcome],
+    by: uuid.UUID,
 ) -> SkillAttachOutcome:
     """Attach the just-imported skills to the agent this request named.
 
@@ -760,7 +761,7 @@ async def _attach_skills_to_requested_agent(
         )
 
     async with runtime.sessionmaker.begin() as session:
-        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=None)
+        await end_for_change(session, tenant_id=tenant_id, agent_id=agent.id, by=by)
     try:
         await update_agent_with_version_retry(
             runtime.anthropic,
@@ -1073,7 +1074,11 @@ async def run_skill_repo_credential_submission(
             return
 
         attach = await _attach_skills_to_requested_agent(
-            runtime, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id, outcomes=imported
+            runtime,
+            tenant_id=consumed.tenant_id,
+            agent_id=consumed.agent_id,
+            outcomes=imported,
+            by=consumed.account_id,
         )
         log.info(
             "credential_request.skill_repo.attach",
