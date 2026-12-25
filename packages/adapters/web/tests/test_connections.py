@@ -659,10 +659,13 @@ async def test_a_key_the_server_refuses_is_not_saved_and_the_person_reads_why(
         path = f"{BASE}/{conn['id']}"
         wrong = await member.put(f"{path}/key", json={"key": "not-the-key"}, headers=OWN)
         after_wrong = (await member.get(path)).json()["has_key"]
+        says_wrong = (await member.get(path)).json()["status"]
         right = await member.put(f"{path}/key", json={"key": SERVER_KEY}, headers=OWN)
         after_right = (await member.get(path)).json()["has_key"]
+        says_right = (await member.get(path)).json()["status"]
     assert wrong.status_code == 422 and "did not accept this key" in wrong.json()["detail"]
     assert (after_wrong, right.status_code, after_right) == (False, 204, True)
+    assert (says_wrong, says_right) == ("needs_key", "ready"), "it is ready once it has its key"
 
 
 async def _waiting(
