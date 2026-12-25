@@ -1,12 +1,20 @@
 """Retained providers drive real participation gates, classifier and guard scopes."""
 
+from contextlib import nullcontext
 from decimal import Decimal
-from typing import Literal
+from functools import partial
+from typing import Literal, cast
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
-from daimon.core.anthropic_guard import anthropic_disabled, guard_selfhosted_channel
+from daimon.core import channel_backend
+from daimon.core.anthropic_guard import (
+    anthropic_disabled,
+    guard_selfhosted_channel,
+    settle_selfhosted_guard,
+)
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import ThreadParticipationSettings
 from daimon.core.features.resolver import ResolvedFeature
@@ -204,3 +212,32 @@ async def test_an_agent_on_a_self_hosted_model_is_guarded_before_its_first_reply
         assert requests == [], "the classifier never reaches Anthropic"
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("predicted", ["selfhosted", "anthropic"])
+async def test_the_admitted_turn_settles_the_guard_opened_for_its_channel(
+    monkeypatch: pytest.MonkeyPatch, predicted: str
+) -> None:
+    monkeypatch.setattr(
+        channel_backend, "effective_thread_backend", AsyncMock(return_value=predicted)
+    )
+    sessions = cast(async_sessionmaker[AsyncSession], lambda: nullcontext())
+    opened = partial(
+        guard_selfhosted_channel,
+        sessions,
+        tenant_id=uuid4(),
+        platform="slack",
+        channel_id="channel",
+        thread_id="thread",
+        caller_id=None,
+    )
+    async with opened() as disabled:
+        assert disabled == (predicted == "selfhosted")
+        settle_selfhosted_guard("dm", "openai" if disabled else "selfhosted")
+        assert anthropic_disabled() == disabled, "another channel's turn"
+        settle_selfhosted_guard("channel", "openai" if disabled else "selfhosted")
+        assert anthropic_disabled() != disabled
+    async with opened(force=True):
+        settle_selfhosted_guard("channel", "openai")
+        assert anthropic_disabled(), "a turn sealed off from Claude stays so"
+    assert not anthropic_disabled()

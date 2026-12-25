@@ -40,6 +40,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resourc
     BetaManagedAgentsGitHubRepositoryResource,
 )
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.anthropic_guard import settle_selfhosted_guard
 from daimon.core.authz import Surface
 from daimon.core.channel_backend import BackendUnsupported, backend_refusal_causes
 from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
@@ -1616,6 +1617,7 @@ async def bind_session(
                     backend_revision=shared.revision,
                     backend_revision_origin=origin,
                 )
+                settle_selfhosted_guard(admission.origin_channel_id, shared.revision.backend)
                 session_account_id = shared.owner
             publish: Callable[[PreparedTurn], Awaitable[None]] | None = None
             if (
