@@ -21,6 +21,7 @@ from mux.contracts.config import DEFAULT_BACKEND
 from mux.drivers.selfhosted.wire import (
     ACTION_NOT_PENDING,
     CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
@@ -691,6 +692,10 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
     MODEL_KEY_REFUSED: (
         "Daimon's AI provider didn't accept its key.",
         "Ask whoever runs Daimon to check the key.",
+    ),
+    MODEL_INCOMPLETE: (
+        "Daimon reached its length limit before it finished.",
+        "Ask it to carry on, or for a shorter answer.",
     ),
 }
 

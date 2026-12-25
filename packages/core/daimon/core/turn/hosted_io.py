@@ -64,6 +64,7 @@ from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
     MODEL_KEY_REFUSED,
     MODEL_NO_CREDIT,
     MODEL_RATE_LIMITED,
@@ -104,7 +105,14 @@ class HostedPersistence(Protocol):
 
 #: A failed self-hosted root's reasons a person is told of (`notices.selfhosted_copy`).
 _TOLD_REASONS = frozenset(
-    {CLEANUP_EXHAUSTED, SANDBOX_LOST, MODEL_RATE_LIMITED, MODEL_NO_CREDIT, MODEL_KEY_REFUSED}
+    {
+        CLEANUP_EXHAUSTED,
+        SANDBOX_LOST,
+        MODEL_RATE_LIMITED,
+        MODEL_NO_CREDIT,
+        MODEL_KEY_REFUSED,
+        MODEL_INCOMPLETE,
+    }
 )
 
 

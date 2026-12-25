@@ -62,6 +62,7 @@ from daimon.core.stores.turn_usage import list_turn_usage
 from daimon.core.turn import selfhosted_records, steering
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import render_termination_notice, selfhosted_copy
+from daimon.core.turn.state import extract_final_response
 from daimon.core.turn.steering import Attached
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.testing.turn_fakes import RecordingLifecycle
@@ -366,6 +367,23 @@ async def test_a_model_provider_that_refuses_is_told_apart(
     [(state, error)] = reply.lifecycle.terminal_failures
     notice = render_termination_notice(state.termination or termination_reason(error), state=state)
     assert notice is not None and (notice.title, notice.next_step) == (title, next_step)
+
+
+async def test_an_answer_cut_at_the_output_limit_stays_and_says_so(e2e: E2E) -> None:
+    steps = replying("Half a sentence")
+    [ended] = [s["emit"] for s in steps if s.get("emit", {}).get("type") == "message_end"]
+    ended["message"]["stopReason"] = "length"
+    e2e.pi.script(steps)
+    e2e.gateway.script([say("Half a sentence")])
+
+    reply = await e2e.reply("Write a story")
+
+    [(state, error)] = reply.lifecycle.terminal_failures
+    notice = render_termination_notice(state.termination or termination_reason(error), state=state)
+    assert notice is not None
+    assert notice.title == "Daimon reached its length limit before it finished."
+    assert "Half a sentence" in extract_final_response(state.content)
+    assert len(await e2e.ledger()) == 1
 
 
 class CardProvider:

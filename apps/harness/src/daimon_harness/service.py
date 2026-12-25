@@ -32,6 +32,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    MODEL_INCOMPLETE,
     OPEN_EVENT_TYPES,
     WORKSPACE_TOO_LARGE,
     ActionRequest,
@@ -1177,6 +1178,8 @@ class Supervisor:
                 request.session_id,
                 cast(list[JsonValue], redact(history, credentials)),
             )
+            if context.cut_short:
+                raise HarnessError(MODEL_INCOMPLETE, "The model reached its output limit")
         except (asyncio.CancelledError, TimeoutError) as exc:
             outcome = "interrupted"
             if isinstance(exc, TimeoutError):

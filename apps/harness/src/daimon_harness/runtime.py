@@ -248,6 +248,9 @@ class TurnContext:
     disk_count: asyncio.Task[float] | None = field(default=None, repr=False)
     disk_counted_at: float = 0.0
     disk_unmeasured: float = 0.0
+    # The model's output limit cut the turn's answer short: the turn fails once its history,
+    # with what the model wrote, is saved.
+    cut_short: bool = False
     # Clips the model watches this turn, by the marker their message holds: never journaled.
     videos: dict[str, Video] = field(default_factory=dict[str, Video], repr=False)
 

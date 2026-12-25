@@ -600,7 +600,8 @@ class PiModelAdapter:
                         if relay.failure is not None:
                             raise  # an unmetered request fails the turn: stop every worker
                         raise ToolErrorResult(str(error)) from None
-                    return message_text(last)
+                    cut = last.get("stopReason") == "length"
+                    return message_text(last) + ("\n[cut off at the output limit]" if cut else "")
 
                 delegate = delegate_tool(context, request.workers.max_parallel, worker)
 
@@ -647,7 +648,8 @@ class PiModelAdapter:
                     held.append(context.inputs.get_nowait())
                 parts = [part for item in held for part in item.parts]
                 initial = pi_message(parts) if held else cast(Message, {"message": f"/{resume}"})
-            _, entries = await launch(None, initial, tools, history)
+            last, entries = await launch(None, initial, tools, history)
+            context.cut_short = last.get("stopReason") == "length"
             return entries
         raise AssertionError("unreachable")
 

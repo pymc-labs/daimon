@@ -46,6 +46,7 @@ __all__ = [
     "DATA_MODELS",
     "FILE_PARTS_MAX_BYTES",
     "FILE_PART_MAX_BYTES",
+    "MODEL_INCOMPLETE",
     "MODEL_KEY_REFUSED",
     "MODEL_NO_CREDIT",
     "MODEL_RATE_LIMITED",
@@ -140,6 +141,9 @@ SANDBOX_LOST = "sandbox_lost"
 MODEL_RATE_LIMITED = "model_rate_limited"
 MODEL_NO_CREDIT = "model_no_credit"
 MODEL_KEY_REFUSED = "model_key_refused"
+# Error kind for a turn whose answer the model's output limit cut short: what it wrote stays in
+# the conversation, so the next message can carry on from it.
+MODEL_INCOMPLETE = "model_incomplete"
 # The driver's code for a decision on an approval the conversation holds no request for (a
 # stale or old card): the working files are intact, but nothing waits for that decision.
 ACTION_NOT_PENDING = "action_not_pending"
