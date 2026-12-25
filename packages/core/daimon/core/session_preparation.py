@@ -640,7 +640,14 @@ async def _run_replacement(
         **({"trigger": trigger} if trigger is not None else {}),
     )
     return _Replaced(
-        fresh=fresh, continuity=_replaced_outcome(reasons, replacement, row.ma_session_id)
+        fresh=fresh,
+        continuity=_replaced_outcome(
+            reasons,
+            replacement,
+            row.ma_session_id,
+            crossed_space=recorded is not None
+            and space_binding_changed(recorded.space_binding, space_binding),
+        ),
     )
 
 
@@ -648,6 +655,8 @@ def _replaced_outcome(
     reasons: tuple[ChangeReason, ...],
     replacement: PreparedReplacement | None,
     predecessor_session_id: str,
+    *,
+    crossed_space: bool = False,
 ) -> ContinuityOutcome:
     """Describe the switch, using what the transfer actually managed to carry.
 
@@ -656,12 +665,16 @@ def _replaced_outcome(
     """
     if replacement is None:
         return ContinuityOutcome(
-            state="replaced", applied=reasons, predecessor_session_id=predecessor_session_id
+            state="replaced",
+            applied=reasons,
+            predecessor_session_id=predecessor_session_id,
+            crossed_space=crossed_space,
         )
     return ContinuityOutcome(
         state="replaced",
         applied=reasons,
         predecessor_session_id=predecessor_session_id,
+        crossed_space=crossed_space,
         transfer_kind=replacement.transfer_kind,
         user_prefix=replacement.user_prefix,
         system_blocks=replacement.system_blocks,
@@ -893,7 +906,13 @@ async def _prepare_session_for_turn_locked(
             continuity=continuity,
             session_model_id=model_id,
             snapshot=snapshot,
-            space_binding=snapshot.space_binding if snapshot is not None else space_binding,
+            space_binding=(
+                space_binding
+                if space_binding is not None
+                else snapshot.space_binding
+                if snapshot is not None
+                else None
+            ),
         )
 
     async def from_fresh(
@@ -1149,9 +1168,18 @@ async def _prepare_session_for_turn_locked(
             memory_hold=admission.hold,
             model_effort=admission.model_effort,
         )
+        observed_space = space_binding
         if space_binding is None and recorded is not None:
             # Missing room facts cannot move an existing conversation.
             space_binding = recorded.space_binding
+        found = (
+            await find_carry_over(observed_space)
+            if fresh_start and not admission.relay_scoped and find_carry_over is not None
+            else None
+        )
+        if found is not None and observed_space is None and found[1] is not None:
+            # A newer provider is the predecessor here, ahead of the old Claude row.
+            space_binding = found[1]
         desired = desired.model_copy(update={"space_binding": space_binding})
         if fresh_start:
             decision = ReplaceSession(reasons=())
@@ -1362,14 +1390,6 @@ async def _prepare_session_for_turn_locked(
                     retry_after=moment + dt.timedelta(seconds=BUSY_RETRY_S),
                 )
             # A fresh start may be a move here from another provider: carry that over.
-            found = (
-                await find_carry_over(space_binding)
-                if fresh_start and not admission.relay_scoped and find_carry_over is not None
-                else None
-            )
-            inherited_space = (
-                found[1] if found is not None and space_binding is None else space_binding
-            )
             outcome = await _run_replacement(
                 deps,
                 admission,
@@ -1385,7 +1405,7 @@ async def _prepare_session_for_turn_locked(
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
                 transfer=None if tightening_memory or leaving_memory or not carry else transfer,
-                space_binding=inherited_space,
+                space_binding=space_binding,
                 tenant_id=tenant_id,
                 platform=platform,
                 thread_id=thread_id,
@@ -1395,6 +1415,13 @@ async def _prepare_session_for_turn_locked(
             )
             if isinstance(outcome, PreparationFailure):
                 return outcome
+            if found is not None and outcome.continuity.crossed_space:
+                from daimon.core.stores.pending_carry_overs import delete_pending_carry_over
+
+                async with deps.sessionmaker.begin() as session:
+                    await delete_pending_carry_over(
+                        session, tenant_id=tenant_id, session_id=row.ma_session_id
+                    )
             carried = await found[0](outcome.fresh.ma_session_id) if found is not None else None
             return await from_fresh(outcome.fresh, carried or outcome.continuity, recorded)
 

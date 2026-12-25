@@ -969,6 +969,7 @@ async def _replace_dead_session(
     dead_session_id: str,
     dead_mapping_id: uuid.UUID,
     active_turn_message_id: str | None = None,
+    space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> _Replacement:
     async def attempt():
         async with deps.preparation_gate.hold(), pool_headroom(deps.sessionmaker, preparation=True):
@@ -981,6 +982,7 @@ async def _replace_dead_session(
                 dead_session_id=dead_session_id,
                 dead_mapping_id=dead_mapping_id,
                 active_turn_message_id=active_turn_message_id,
+                space_check=space_check,
             )
 
     return await retry_fences(attempt)
@@ -1058,6 +1060,32 @@ async def _replace_dead_session_locked(
                 # back the dead-mark) so the next turn rebuilds it read-only.
                 current = await reauthorize(deps, admission)
                 snapshot = live.effective_config
+                dead_snapshot = dead_row.effective_config if dead_row is not None else None
+                recorded_space = (
+                    dead_snapshot.space_binding
+                    if dead_snapshot is not None
+                    else prepared.space_binding
+                )
+                current_space = await (
+                    space_check()
+                    if space_check is not None
+                    else room_space_for_turn(
+                        deps,
+                        current,
+                        tenant_id=tenant_id,
+                        platform=platform,
+                        now=lambda: datetime.now(UTC),
+                    )
+                )
+                live_space = snapshot.space_binding if snapshot is not None else None
+                if space_binding_changed(live_space, current_space) or (
+                    live_space is None and space_binding_changed(recorded_space, current_space)
+                ):
+                    raise SessionBusyError(
+                        pending_reasons=("space_binding",),
+                        retry_after=datetime.now(UTC) + timedelta(seconds=1),
+                    )
+                crossed_space = space_binding_changed(recorded_space, live_space)
                 writable = snapshot is None or not snapshot.memory_read_only
                 if (
                     current.origin_seal_ids != admission.origin_seal_ids
@@ -1113,6 +1141,7 @@ async def _replace_dead_session_locked(
                     transfer_kind=live.transfer_kind or "history",
                     previous_session=None,
                     adopted=True,
+                    crossed_space=crossed_space,
                     snapshot=snapshot,
                     admission=admission,
                 )
@@ -1259,7 +1288,7 @@ async def _with_handoff_summary(
     platform: str,
     thread_id: str,
     user_message: str,
-) -> tuple[str, tuple[str, str] | None]:
+) -> tuple[str, tuple[str, str, str | None] | None]:
     """The person's message, after the summary a cross-provider hand-off left here.
 
     Taken once, for the agent the thread was handed to and the person who
@@ -1290,7 +1319,7 @@ async def _with_handoff_summary(
         # A relay turn is handed no summary: it is taken (so it is not kept) and dropped.
         log.info("turn.handoff_summary_dropped_for_relay", thread_id=thread_id)
         return user_message, None
-    from_name, summary = taken
+    from_name, summary, _recorded_space = taken
     log.info("turn.handoff_summary_seeded", thread_id=thread_id, chars=len(summary))
     seeded = f"{render_handoff_summary(summary, from_agent_name=from_name)}\n\n{user_message}"
     return seeded, taken
@@ -1308,7 +1337,7 @@ async def _with_pending_carry_over(
     """
     continuity = prepared.continuity
     replaced = continuity.state in ("replaced", "replaced_after_loss")
-    crossed_space = "space_binding" in continuity.applied
+    crossed_space = continuity.crossed_space
     # Only a replacement's, or a new, session not yet sent to can hold one.
     if not replaced and prepared.watermark is not None:
         return prepared, False
@@ -1421,7 +1450,7 @@ async def _keep_recovery_notice(
 async def _restore_handoff_summary(
     deps: TurnDeps,
     prepared: PreparedTurn,
-    taken: tuple[str, str],
+    taken: tuple[str, str, str | None],
     *,
     tenant_id: uuid.UUID,
     platform: str,
@@ -1433,7 +1462,7 @@ async def _restore_handoff_summary(
     parent = getattr(prepared.admission, "origin_channel_id", None)
     if parent is None:
         return
-    from_name, summary = taken
+    from_name, summary, recorded_space = taken
     try:
         async with deps.sessionmaker.begin() as db:
             await set_handoff_summary(
@@ -1446,7 +1475,7 @@ async def _restore_handoff_summary(
                 account_id=prepared.admission.account_id,
                 from_name=from_name,
                 summary=summary,
-                space_binding=prepared.space_binding,
+                space_binding=recorded_space,
             )
     except Exception as error:  # a lost summary must never mask the turn's own outcome
         log.warning("turn.handoff_summary_restore_failed", error=type(error).__name__)
@@ -1567,6 +1596,7 @@ async def run_prepared_turn(
     steerable: bool = False,
     direct_mention_message_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
+    recovery_space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> RunOutcome:
     """Drive an admitted turn, including unattended wakes.
 
@@ -1592,10 +1622,11 @@ async def run_prepared_turn(
     )
     # This turn may edit the thread's earlier footers.
     LATE_TURN_COSTS.release(tenant_id, platform, thread_id)
+    clean_user_message = request_text if request_text is not None else user_message
     prepared, carry_over_pending = await _with_pending_carry_over(
         deps, prepared, tenant_id=tenant_id
     )
-    seeded: tuple[str, str] | None = None
+    seeded: tuple[str, str, str | None] | None = None
     # Marked by the driver once the message is handed to the provider: a summary
     # goes back only if this turn never sent it (`_restore_handoff_summary`).
     sent: list[bool] = []
@@ -1731,6 +1762,7 @@ async def run_prepared_turn(
                     thread_id=thread_id,
                     external_user_id=external_user_id,
                     user_message=user_message,
+                    clean_user_message=clean_user_message,
                     lifecycle=lifecycle,
                     cancel=cancel,
                     reseed_user_message=reseed_user_message,
@@ -1755,6 +1787,7 @@ async def run_prepared_turn(
                     request_text=request_text,
                     direct_mention_message_id=direct_mention_message_id,
                     mention_check=mention_check,
+                    recovery_space_check=recovery_space_check,
                 )
     except BaseException as exc:
         if sent and isinstance(exc, AdmissionDenied):
@@ -1959,6 +1992,7 @@ async def run_prepared_turn_impl(
     thread_id: str,
     external_user_id: str,
     user_message: str,
+    clean_user_message: str | None = None,
     lifecycle: TurnLifecycle,
     cancel: asyncio.Event,
     reseed_user_message: Callable[[], Awaitable[str]],
@@ -1983,6 +2017,7 @@ async def run_prepared_turn_impl(
     request_text: str | None = None,
     direct_mention_message_id: str | None = None,
     mention_check: Callable[[], bool] | None = None,
+    recovery_space_check: Callable[[], Awaitable[str | None]] | None = None,
 ) -> RunOutcome:
     """Run one turn against `prepared`'s session; on a dead-session (404)
     signature, recover exactly once: mark the stale mapping dead, create a
@@ -3462,6 +3497,7 @@ async def run_prepared_turn_impl(
                 dead_session_id=ma_session_id,
                 dead_mapping_id=mapping_id,
                 active_turn_message_id=active_turn_message_id,
+                space_check=recovery_space_check,
             )
             new_session_id = recovery.ma_session_id
             new_mapping_id = recovery.mapping_id
@@ -3504,6 +3540,7 @@ async def run_prepared_turn_impl(
             continuity_cell[0] = replace(
                 prepared.continuity,
                 state="replaced" if recovery.crossed_space else "replaced_after_loss",
+                crossed_space=recovery.crossed_space,
                 transfer_kind=loss_transfer_kind,
                 user_prefix=loss_user_prefix,
                 system_blocks=loss_system_blocks,
@@ -3556,7 +3593,11 @@ async def run_prepared_turn_impl(
             # died. What goes instead is this loss's own framing -- daimon's
             # words on the privileged channel where the replacement's model
             # takes one, the quoted conversation always in the user message.
-            reseed = user_message if recovery.crossed_space else await reseed_user_message()
+            reseed = (
+                (clean_user_message if clean_user_message is not None else user_message)
+                if recovery.crossed_space
+                else await reseed_user_message()
+            )
             # A replacement needs the full state even if the old session already
             # had it. Reuse this turn's single read, only for the same principal
             # and repo-binding agent under an equally eligible admission.
@@ -3597,13 +3638,19 @@ async def run_prepared_turn_impl(
                 ) as recovery_confirmation:
                     reseeded_message = _frame_user_message(
                         prefix=(
-                            plans
+                            await briefing(recovery_admission, fresh_cancel)
+                            if recovery.crossed_space
+                            else plans
                             + sources
                             + loss_user_prefix
                             + await briefing(recovery_admission, fresh_cancel)
                         ),
-                        message=with_memory_prefix(reseed, recovery_memory),
-                        context=context,
+                        message=(
+                            reseed
+                            if recovery.crossed_space
+                            else with_memory_prefix(reseed, recovery_memory)
+                        ),
+                        context="" if recovery.crossed_space else context,
                         origin=origin,
                     )
                     mark = SEND_ATTEMPTED.get()
@@ -3641,7 +3688,7 @@ async def run_prepared_turn_impl(
                             render_interval_s=render_interval_s,
                             billing=Billed(record=new_record),
                             tool_confirmation=recovery_confirmation,
-                            image_blocks=image_blocks,
+                            image_blocks=None if recovery.crossed_space else image_blocks,
                             system_blocks=loss_system_blocks,
                             context_hook=context_hook_for(
                                 recovery.admission or prepared.admission, recovery.model_id

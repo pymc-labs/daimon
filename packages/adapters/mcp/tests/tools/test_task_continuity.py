@@ -1488,7 +1488,7 @@ async def test_a_hand_off_to_another_provider_moves_only_with_a_summary(
                 responder_ma_agent_id=_DESTINATION_ID,
                 account_id=caller.id,
             )
-        assert taken == ("daimon", _SUMMARY) and again is None, "taken once"
+        assert taken == ("daimon", _SUMMARY, None) and again is None, "taken once"
 
 
 @pytest.mark.parametrize("next_space", ["north", "south"])
@@ -1566,7 +1566,75 @@ async def test_hand_off_then_switch_moves_the_copy_with_its_summary_too(
             account_id=caller.id,
             space_binding=next_space,
         )
-    assert taken == (("daimon", _SUMMARY) if next_space == "north" else None)
+    assert taken == (("daimon", _SUMMARY, "north") if next_space == "north" else None)
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_hosted_handoff_summary_uses_the_source_sessions_space(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    provider: str,
+) -> None:
+    from daimon.core.stores import mux_state
+    from daimon.core.thread_release import caller_slot
+    from mux.contracts.resources import ProviderBinding
+
+    tenant = await make_tenant(db_session)
+    caller = await make_account(db_session, tenant=tenant)
+    slot = caller_slot(
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id="C_PARENT",
+        thread_id="T_THREAD",
+        account_id=caller.id,
+    )
+    await mux_state.put_binding(
+        db_session,
+        ProviderBinding(
+            id="hosted-source",
+            thread=slot.thread,
+            provider=provider,
+            profile=f"{provider}.persistent_workspace",
+            native_refs={"session": "hosted-source-session", "space_binding": "north"},
+            generation=1,
+            config_revision=0,
+            legacy_account_id=slot.account_id,
+        ),
+        expected_generation=0,
+    )
+    await db_session.commit()
+    runtime = _runtime(committing_sessionmaker, _client([_destination(tenant.id)]))
+    auth = auth_identity(
+        caller.id,
+        tenant.id,
+        platform="discord",
+        platform_user_id="42",
+        chat_session_id="hosted-source-session",
+    )
+    async with discord_turn_origin(
+        committing_sessionmaker, tenant, caller, chat_session_id="hosted-source-session"
+    ) as origin:
+        await _hand_off_task_impl(
+            runtime,
+            auth,
+            origin_context_id=str(origin.id),
+            agent_id=_DESTINATION_ID,
+            summary=_SUMMARY,
+        )
+    async with committing_sessionmaker.begin() as session:
+        assert (
+            await take_handoff_summary(
+                session,
+                tenant_id=tenant.id,
+                platform="discord",
+                parent_channel_id="C_PARENT",
+                thread_id="T_THREAD",
+                responder_ma_agent_id=_DESTINATION_ID,
+                account_id=caller.id,
+                space_binding="south",
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize("why", ["sealed_elsewhere", "another_participant"])

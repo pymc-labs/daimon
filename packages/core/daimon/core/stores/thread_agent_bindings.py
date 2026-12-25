@@ -558,8 +558,8 @@ async def take_handoff_summary(
     responder_ma_agent_id: str,
     account_id: uuid.UUID,
     space_binding: str | None = None,
-) -> tuple[str, str] | None:
-    """(from, summary) waiting for this responder and person here, cleared as read.
+) -> tuple[str, str, str | None] | None:
+    """(from, summary, recorded Space) waiting here, cleared as read.
 
     Another participant's turn in the same thread leaves it waiting. The row is
     locked first, so two first turns racing take it once between them.
@@ -598,4 +598,4 @@ async def take_handoff_summary(
     origin, summary = record.get("from"), record.get("summary")
     if not isinstance(origin, str) or not isinstance(summary, str) or not summary:
         return None
-    return origin, summary
+    return origin, summary, recorded_space if isinstance(recorded_space, str) else None

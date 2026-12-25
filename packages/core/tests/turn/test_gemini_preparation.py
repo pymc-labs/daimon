@@ -191,10 +191,11 @@ async def test_explicit_registered_preparation_reuses_authorized_persisted_bindi
 
 
 @pytest.mark.parametrize("final_space", ["south", ""])
+@pytest.mark.parametrize("reuse_existing", [True, False])
 async def test_gemini_adopts_room_space_without_losing_its_session(
-    host: Host, final_space: str
+    host: Host, final_space: str, reuse_existing: bool
 ) -> None:
-    async def with_space(space: str | None) -> PreparedTurn:
+    async def with_space(space: str | None, *, reuse: bool = True) -> PreparedTurn:
         def now() -> datetime:
             return datetime.now(UTC)
 
@@ -207,7 +208,7 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
             "user",
             "thread",
             ACCOUNT,
-            True,
+            reuse,
             DEFAULT_MA_CAPABILITIES,
             None,
             now() + timedelta(seconds=30),
@@ -226,12 +227,13 @@ async def test_gemini_adopts_room_space_without_losing_its_session(
     assert stale.session_ref == before.session_ref
     stale_binding = await host.journal.state_store.get_binding(slot)
     assert stale_binding is not None and stale_binding.generation == binding.generation
-    moved = await with_space(final_space)
+    moved = await with_space(final_space, reuse=reuse_existing)
     changed = await host.journal.state_store.get_binding(slot)
     assert changed is not None and changed.generation == binding.generation + 1
     assert changed.native_refs["space_binding"] == final_space
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
+    assert moved.continuity.crossed_space
     from mux.state.store import released_successor
 
     await host.journal.state_store.put_binding(

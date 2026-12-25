@@ -85,7 +85,29 @@ async def test_a_handoff_summary_stays_with_its_recorded_space(
     if current == "south":
         assert message == "hello" and taken is None
     else:
-        assert "Plan agreed." in message and taken == ("daimon", INJECTION)
+        assert "Plan agreed." in message and taken == ("daimon", INJECTION, recorded)
+        if recorded == "north" and current is None:
+            from daimon.core.turn.run import (
+                _restore_handoff_summary,  # pyright: ignore[reportPrivateUsage]
+            )
+
+            await _restore_handoff_summary(
+                SimpleNamespace(sessionmaker=db_session_factory),  # pyright: ignore[reportArgumentType]
+                _prepared(COPY, space_binding=None),  # pyright: ignore[reportArgumentType]
+                taken,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="T_THREAD",
+            )
+            next_message, next_taken = await _with_handoff_summary(
+                SimpleNamespace(sessionmaker=db_session_factory),  # pyright: ignore[reportArgumentType]
+                _prepared(COPY, space_binding="south"),  # pyright: ignore[reportArgumentType]
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="T_THREAD",
+                user_message="next",
+            )
+            assert next_message == "next" and next_taken is None
 
 
 def test_the_summary_is_quoted_untrusted_text_it_cannot_close() -> None:
@@ -143,7 +165,7 @@ async def test_only_the_agent_it_was_handed_to_takes_it(
     async with db_session_factory.begin() as db:
         assert await bindings.take_handoff_summary(
             db, tenant_id=tenant.id, responder_ma_agent_id=COPY, account_id=HANDER, **WHERE
-        ) == ("daimon", INJECTION)
+        ) == ("daimon", INJECTION, None)
 
 
 @pytest.mark.parametrize("how", ["replaced", "archived", "deleted"])
@@ -201,7 +223,7 @@ async def test_another_participant_speaking_first_never_gets_it(
         thread_id="T_THREAD",
         user_message="hi copy",
     )
-    assert taken == ("daimon", INJECTION) and mine.endswith("hi copy")
+    assert taken == ("daimon", INJECTION, None) and mine.endswith("hi copy")
 
 
 async def test_a_failed_first_turn_puts_the_summary_back(
@@ -234,7 +256,7 @@ async def test_a_failed_first_turn_puts_the_summary_back(
     async with db_session_factory.begin() as db:
         assert await bindings.take_handoff_summary(
             db, tenant_id=tenant.id, responder_ma_agent_id=COPY, account_id=HANDER, **WHERE
-        ) == ("daimon", INJECTION), "the next turn still has it"
+        ) == ("daimon", INJECTION, None), "the next turn still has it"
 
 
 @pytest.mark.parametrize("sent", [False, True])

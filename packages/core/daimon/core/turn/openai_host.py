@@ -733,6 +733,9 @@ async def _prepare_with_runtime(
             return published
 
         successors: list[Session] = []
+        crossed_space = space_binding_changed(
+            old.native_refs.get("space_binding"), request.space_binding
+        )
 
         replaced = await replace_binding(
             store=store,
@@ -751,9 +754,8 @@ async def _prepare_with_runtime(
                 else None,
             ),
             reasons=decision.reasons,
-            carry=not space_binding_changed(
-                old.native_refs.get("space_binding"), request.space_binding
-            ),
+            carry=not crossed_space,
+            crossed_space=crossed_space,
             create=successor,
             now=request.now(),
             model_id=revision.model or "",

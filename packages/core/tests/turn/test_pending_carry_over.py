@@ -361,10 +361,12 @@ async def test_a_second_replacement_before_the_first_send_keeps_the_conversation
 
 
 @pytest.mark.parametrize("profile", [None, "openai.persistent_workspace"])
+@pytest.mark.parametrize("reasons", [(), ("agent_identity",), ("budget_channel",)])
 async def test_a_space_change_discards_an_unsent_predecessors_framing(
     monkeypatch: pytest.MonkeyPatch,
     db_session_factory: async_sessionmaker[AsyncSession],
     profile: str | None,
+    reasons: tuple[str, ...],
 ) -> None:
     """A -> unsent A replacement -> B: neither turn in B receives A's saved text."""
     async with db_session_factory.begin() as db:
@@ -383,7 +385,7 @@ async def test_a_space_change_discards_an_unsent_predecessors_framing(
     assert await _kept(db_session_factory, tenant.id, "sess_a1") == REPLACED.user_prefix
 
     into_b = ContinuityOutcome(
-        state="replaced", applied=("space_binding",), predecessor_session_id="sess_a1"
+        state="replaced", applied=reasons, predecessor_session_id="sess_a1", crossed_space=True
     )
     handed = await _turn(
         monkeypatch,

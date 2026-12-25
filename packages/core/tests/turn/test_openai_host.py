@@ -485,7 +485,10 @@ async def test_native_preparation_binding_and_reuse(composed):
 
 
 @pytest.mark.parametrize("final_space", ["south", ""])
-async def test_openai_adopts_room_space_without_losing_its_session(composed, final_space):
+@pytest.mark.parametrize("reuse_existing", [True, False])
+async def test_openai_adopts_room_space_without_losing_its_session(
+    composed, final_space, reuse_existing
+):
     request, _, store, _, _ = composed
     before = await prepare_openai(request)
     after = await prepare_openai(replace(request, space_binding="north"))
@@ -500,13 +503,16 @@ async def test_openai_adopts_room_space_without_losing_its_session(composed, fin
     assert stale.session_ref == before.session_ref
     stale_binding = await store.get_binding(slot)
     assert stale_binding is not None and stale_binding.generation == binding.generation
-    moved = await prepare_openai(replace(request, space_binding=final_space))
+    moved = await prepare_openai(
+        replace(request, space_binding=final_space, reuse_existing=reuse_existing)
+    )
     south = await store.get_binding(slot)
     assert not moved.reused and south is not None
     assert south.generation == binding.generation + 1
     assert south.native_refs["space_binding"] == final_space
     assert moved.continuity.user_prefix == ""
     assert moved.continuity.transfer_kind is None
+    assert moved.continuity.crossed_space
 
 
 async def test_openai_successor_inherits_space_when_room_facts_are_unknown(composed):

@@ -486,8 +486,17 @@ async def _prepare(
     transfer: Any = None,
     now: datetime = _NOW,
     receiver_offer: ReceiverOffer | None = None,
+    space_binding: str | None = None,
 ) -> PreparedTurn | PreparationDeferred | PreparationBusy | PreparationFailure:
-    return await prepare_session_for_turn(
+    if space_binding is not None:
+        from daimon.core.session_preparation import (
+            _prepare_session_for_turn_locked,  # pyright: ignore[reportPrivateUsage]
+        )
+
+        prepare = _prepare_session_for_turn_locked
+    else:
+        prepare = prepare_session_for_turn
+    return await prepare(
         deps,
         admission,
         ops=_OPS,
@@ -500,6 +509,7 @@ async def _prepare(
         transfer=transfer,
         now=lambda: now,
         receiver_offer=receiver_offer,
+        **({"space_binding": space_binding} if space_binding is not None else {}),
     )
 
 
@@ -1438,13 +1448,30 @@ async def test_an_in_place_change_is_deferred_while_a_turn_is_running(
         await mark_turn_active(session, id=row.id, active_turn_message_id="msg-in-flight", now=_NOW)
     before = len(transport.calls)
 
-    deferred = await _prepare(deps, admission, tenant=tenant, account=account)
+    from daimon.core.session_preparation import (
+        _prepare_session_for_turn_locked,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    deferred = await _prepare_session_for_turn_locked(
+        deps,
+        admission,
+        ops=_OPS,
+        tenant_id=tenant.id,
+        platform="discord",
+        external_user_id="user-1",
+        thread_id="thread-1",
+        session_account_id=account.id,
+        reuse_existing=True,
+        now=lambda: _NOW,
+        space_binding="north",
+    )
 
     assert isinstance(deferred, PreparationDeferred), (
         "swapping a running session's .env is a race we have no reason to run"
     )
     assert deferred.pending_reasons == ("env_file",)
     assert deferred.prepared.ma_session_id == first.ma_session_id, "the turn runs as it is"
+    assert deferred.prepared.space_binding == "north", "the output stop uses this turn's known room"
     assert deferred.prepared.continuity.pending == ("env_file",), (
         "the deferral must be visible on the prepared turn, for the adapter to say so"
     )
@@ -1674,6 +1701,7 @@ async def _exhaust_receiver_offers(
     )
 
 
+@pytest.mark.parametrize("space_change", [False, True])
 @pytest.mark.parametrize(
     ("workspace", "hold"),
     [
@@ -1685,6 +1713,7 @@ async def _exhaust_receiver_offers(
 async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     workspace: bool,
     hold: TurnHold | None,
+    space_change: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1695,7 +1724,13 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     deps = _deps(db_session_factory, transport)
     admission = replace(_admission(account=account), hold=hold)
 
-    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    first = await _prepare(
+        deps,
+        admission,
+        tenant=tenant,
+        account=account,
+        space_binding="north" if space_change else None,
+    )
     assert isinstance(first, PreparedTurn)
     assert _mounted_stores(transport, first)
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
@@ -1719,7 +1754,14 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
         raise AssertionError("a fresh start must carry nothing")
 
     current = _with_features(admission, **_NO_MEMORY) if workspace else admission
-    second = await _prepare(deps, current, tenant=tenant, account=account, transfer=_transfer)
+    second = await _prepare(
+        deps,
+        current,
+        tenant=tenant,
+        account=account,
+        transfer=_transfer,
+        space_binding="south" if space_change else None,
+    )
 
     assert isinstance(second, PreparedTurn)
     assert second.ma_session_id != first.ma_session_id, "starting over means a new session"
@@ -1736,6 +1778,7 @@ async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     assert retired.status == "retired", "a fresh start retires the old row, it is not superseded"
     assert retired.fresh_start_requested_at is None, "the request is cleared once honoured"
     assert second.continuity.applied == (), "a fresh start is not a configuration change"
+    assert second.continuity.crossed_space is space_change
 
 
 async def _released_openai(
@@ -1853,9 +1896,11 @@ async def test_a_move_back_to_claude_carries_the_earlier_provider_on_both_create
     assert back.continuity.user_prefix == "carried openai-t-2", "fresh start carried nothing"
 
 
+@pytest.mark.parametrize("older_claude", [False, True])
 async def test_claude_successor_keeps_the_predecessors_space_when_room_facts_are_unknown(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    older_claude: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -1865,8 +1910,29 @@ async def test_claude_successor_keeps_the_predecessors_space_when_room_facts_are
     store = MemoryStateStore()
     channel = ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="c")
     slot = Slot(thread=ThreadRef(channel=channel, thread_id="t-stale"), account_id="a")
+    if older_claude:
+        from daimon.core.stores.thread_sessions import record_snapshot
+
+        earlier = await _prepare(
+            deps, admission, tenant=tenant, account=account, thread_id="t-stale"
+        )
+        assert isinstance(earlier, PreparedTurn) and earlier.snapshot is not None
+        async with db_session_factory.begin() as session:
+            await record_snapshot(
+                session,
+                id=earlier.mapping_id,
+                snapshot=earlier.snapshot.model_copy(update={"space_binding": "south"}),
+                identity_fingerprint="earlier",
+                mutable_fingerprint="earlier",
+            )
+            await request_fresh_start(session, id=earlier.mapping_id, at=_NOW)
     await _released_openai(
-        store, slot, at=datetime.now(UTC) - timedelta(minutes=1), space_binding="north"
+        store,
+        slot,
+        at=datetime.now(UTC) + timedelta(minutes=1)
+        if older_claude
+        else datetime.now(UTC) - timedelta(minutes=1),
+        space_binding="north",
     )
     prepared = await prepare_session_for_turn(
         deps,
@@ -2669,9 +2735,11 @@ async def test_a_responder_change_without_a_handoff_binding_leaves_the_workspace
     assert transport.creates == 1
 
 
+@pytest.mark.parametrize("space_change", [False, True])
 async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_session(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    space_change: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -2679,7 +2747,13 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
 
-    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    first = await _prepare(
+        deps,
+        _admission(account=account),
+        tenant=tenant,
+        account=account,
+        space_binding="north" if space_change else None,
+    )
     assert isinstance(first, PreparedTurn)
     old_row = await _live_row(db_session_factory, tenant=tenant, account=account)
     assert old_row is not None
@@ -2696,6 +2770,7 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
         _admission(account=account, agent=successor_agent, thread_binding_id=binding.id),
         tenant=tenant,
         account=account,
+        space_binding="south" if space_change else None,
     )
 
     assert isinstance(handed, PreparedTurn), "an authorized handoff continues the task"
@@ -2703,6 +2778,7 @@ async def test_a_responder_change_authorized_by_a_handoff_binding_replaces_the_s
     assert handed.snapshot is not None and handed.snapshot.receiver_offered == ()
     assert handed.continuity.state == "replaced"
     assert handed.continuity.applied == ("agent_identity",)
+    assert handed.continuity.crossed_space is space_change
     superseded = await get_thread_session_by_id(db_session, id=old_row.id)
     assert superseded is not None and superseded.status == "superseded"
     assert await _count_live_rows(db_session_factory, tenant=tenant, account=account) == 1
@@ -6258,6 +6334,36 @@ async def test_open_room_session_adopts_space_then_stays_during_stale_facts_and_
         assert moved.continuity.transfer_kind is None
     finally:
         await deps.anthropic.close()
+
+
+async def test_channel_timer_scope_id_uses_its_room_for_space_lookup(
+    committing_sessionmaker, monkeypatch
+) -> None:
+    deps, create, _, _, _ = await _receiver_creation_world(committing_sessionmaker, monkeypatch)
+    admission = create.args[1]
+    assert admission.grant is not None
+    try:
+        scoped = replace(
+            admission,
+            grant=replace(admission.grant, thread_id=f"ch:{_RECEIVER_ROOM}"),
+        )
+        assert (
+            await room_space_for_turn(
+                deps,
+                scoped,
+                tenant_id=create.keywords["tenant_id"],
+                platform="discord",
+                now=lambda: _NOW,
+            )
+            == "team"
+        )
+    finally:
+        await deps.anthropic.close()
+
+
+def test_clean_space_change_tells_the_agent_what_was_left_behind() -> None:
+    state = ContinuityOutcome(state="replaced", crossed_space=True).session_state()
+    assert state.lost == ("earlier conversation", "working files")
 
 
 @pytest.mark.parametrize("management", [True, False], ids=["management", "receiver-only"])

@@ -220,6 +220,121 @@ async def test_recovery_checks_the_room_before_replaying_its_predecessor(
     assert (kept is not None) is carries
 
 
+async def test_recovery_sends_only_the_persons_request_after_a_space_change(
+    db_session, db_committing_engine
+) -> None:
+    from daimon.core.stores.thread_agent_bindings import (
+        set_handoff_summary,
+        upsert_responder_binding,
+    )
+
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-clean-recovery", vault=True
+    )
+    old = make_snapshot(space_binding="north")
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=old,
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        await upsert_responder_binding(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-clean-recovery",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            responder_name="daimon",
+            created_by_account_id=None,
+            now=datetime.now(UTC),
+        )
+        await set_handoff_summary(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            parent_channel_id="vault",
+            thread_id="thread-clean-recovery",
+            responder_ma_agent_id=prepared.admission.agent.id,
+            account_id=prepared.admission.account_id,
+            from_name="previous agent",
+            summary="Private details from north Space.",
+            space_binding="north",
+        )
+    prepared = replace(prepared, snapshot=old, space_binding="north")
+
+    async def current_space() -> str:
+        return "south"
+
+    outcome = await run_prepared(
+        deps,
+        prepared,
+        tenant_id=tenant.id,
+        thread_id="thread-clean-recovery",
+        user_message="Earlier conversation context. Please continue my request",
+        request_text="Please continue my request",
+        recovery_space_check=current_space,
+    )
+    assert outcome.recovered and outcome.state.error is None
+    assert outcome.continuity.crossed_space
+    assert outcome.continuity.session_state().lost == ("earlier conversation", "working files")
+    (sent,) = _texts(batches, "sess_1")
+    assert "Please continue my request" in sent
+    assert "Private details from north Space" not in sent
+    assert "Earlier conversation context" not in sent
+    assert "full history reseed" not in sent
+
+
+async def test_recovery_adopts_a_clean_successor_with_its_space_boundary(
+    db_session, db_committing_engine
+) -> None:
+    from daimon.core.stores.thread_session_lineage import mark_superseded
+
+    tenant, factory, deps, prepared, _, _ = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-adopt-space", vault=False
+    )
+    old = make_snapshot(space_binding="north")
+    async with factory.begin() as db:
+        await record_snapshot(
+            db,
+            id=prepared.mapping_id,
+            snapshot=old,
+            identity_fingerprint="old",
+            mutable_fingerprint="old",
+        )
+        successor = await create_thread_session(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="thread-adopt-space",
+            account_id=prepared.admission.account_id,
+            ma_session_id="sess_1",
+            ma_agent_id=prepared.admission.agent.id,
+            effective_config=make_snapshot(space_binding="south"),
+            identity_fingerprint="successor",
+            mutable_fingerprint="successor",
+        )
+        await mark_superseded(db, id=prepared.mapping_id, replaced_by_id=successor.id)
+
+    async def current_space() -> str:
+        return "south"
+
+    recovery = await _replace_dead_session_locked(
+        deps,
+        replace(prepared, snapshot=old, space_binding="north"),
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="thread-adopt-space",
+        dead_session_id="sess_old",
+        dead_mapping_id=prepared.mapping_id,
+        space_check=current_space,
+    )
+    assert recovery.adopted and recovery.crossed_space
+    assert recovery.snapshot is not None and recovery.snapshot.space_binding == "south"
+
+
 async def test_ceiling_during_reseed_leaves_adopted_session_and_usage_to_its_holder(
     db_session, db_committing_engine, monkeypatch
 ):

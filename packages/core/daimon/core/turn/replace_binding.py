@@ -579,6 +579,7 @@ async def replace_binding(
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
     carry_workspace: CarryWorkspace | None = None,
     carry: bool = True,
+    crossed_space: bool = False,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
@@ -671,11 +672,15 @@ async def replace_binding(
             if carried.framing.system is not None
             else (),
             predecessor_session_id=old.session_id,
+            crossed_space=crossed_space,
             files=held_files(target_artifacts),
             has_previous_session=carried.framing.has_previous_session,
         )
         if carried is not None
         else ContinuityOutcome(
-            state="replaced", applied=reasons, predecessor_session_id=old.session_id
+            state="replaced",
+            applied=reasons,
+            predecessor_session_id=old.session_id,
+            crossed_space=crossed_space,
         ),
     )

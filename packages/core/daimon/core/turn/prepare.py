@@ -199,6 +199,8 @@ class ContinuityOutcome:
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     # The replaced session, whose framing may still wait for its first send.
     predecessor_session_id: str | None = None
+    crossed_space: bool = False
+    """The known room Space changed, independent of why this session was replaced."""
     # A moved conversation's files for a self-hosted workspace, sent with the first
     # message (`daimon.core.media.files`). Held in memory, never stored.
     files: tuple[WorkspaceFile, ...] = field(default=(), repr=False)
@@ -212,7 +214,11 @@ class ContinuityOutcome:
         says what did not survive; that keeps the controls' "say what is
         missing" instruction accurate.
         """
-        lost = _LOST_BY_TRANSFER.get(self.transfer_kind, ())
+        lost = (
+            ("earlier conversation", "working files")
+            if self.crossed_space
+            else _LOST_BY_TRANSFER.get(self.transfer_kind, ())
+        )
         return SessionState(state=self.state, applied=self.applied, lost=lost)
 
     def announces_replacement(self) -> bool:
@@ -690,6 +696,7 @@ async def room_space_for_turn(
     now: Callable[[], dt.datetime],
 ) -> str | None:
     """The Space this room's data access belongs to; None when Spaces do not decide it."""
+    from daimon.core.access_policy import place_thread_id
     from daimon.core.call_place import CallPlace
     from daimon.core.room_space import room_space_binding
 
@@ -712,7 +719,7 @@ async def room_space_for_turn(
         admission.account_id,
         grant.subject.platform_user_id,
         grant.channel_id,
-        grant.thread_id,
+        place_thread_id(grant.thread_id),
         public_thread=grant.public_thread,
         held=admission.hold.channel_id if admission.hold else None,
         attended=True,

@@ -70,6 +70,7 @@ from daimon.core.stores.thread_agent_bindings import set_handoff_summary
 from daimon.core.stores.thread_session_lineage import request_fresh_start
 from daimon.core.stores.thread_sessions import (
     get_live_thread_session,
+    get_thread_session_at,
     set_pending_unsaved_work,
 )
 from daimon.core.thread_handoff import (
@@ -266,6 +267,7 @@ async def _hand_off_task_impl(
             "connection does not carry. Ask from the conversation itself."
         )
 
+    summary_space: str | None = None
     async with runtime.session_factory() as session:
         live_session = await get_live_thread_session(
             session,
@@ -274,22 +276,46 @@ async def _hand_off_task_impl(
             thread_id=origin.thread_id,
             account_id=auth.account_id,
         )
-    summary_space: str | None = None
-    if summary is not None and platform == "discord":
-        if (
-            live_session is not None
-            and live_session.ma_session_id == origin.chat_session_id
-            and live_session.effective_config is not None
-        ):
-            summary_space = live_session.effective_config.space_binding
-        if summary_space is None:
-            summary_space = await room_space_binding(
-                runtime.session_factory,
-                of_turn(
-                    origin, person=auth.account_id, asker_user_id=auth.platform_user_id, held=None
-                ),
-                clock=lambda: datetime.now(UTC),
-            )
+        if summary is not None and platform == "discord":
+            source = live_session
+            if source is None or source.ma_session_id != origin.chat_session_id:
+                source = await get_thread_session_at(
+                    session,
+                    tenant_id=auth.tenant_id,
+                    platform=platform,
+                    thread_id=origin.thread_id,
+                    account_id=auth.account_id,
+                    at=origin.created_at,
+                )
+            if source is not None and source.ma_session_id == origin.chat_session_id:
+                summary_space = (
+                    source.effective_config.space_binding
+                    if source.effective_config is not None
+                    else None
+                )
+            if summary_space is None:
+                from daimon.core.stores import mux_state
+                from daimon.core.thread_release import caller_slot
+
+                slot = caller_slot(
+                    tenant_id=auth.tenant_id,
+                    platform=platform,
+                    channel_id=origin.parent_channel_id,
+                    thread_id=origin.thread_id,
+                    account_id=auth.account_id,
+                )
+                binding = await mux_state.get_binding(session, slot, include_released=True)
+                if (
+                    binding is not None
+                    and binding.native_refs.get("session") == origin.chat_session_id
+                ):
+                    summary_space = binding.native_refs.get("space_binding")
+    if summary is not None and platform == "discord" and summary_space is None:
+        summary_space = await room_space_binding(
+            runtime.session_factory,
+            of_turn(origin, person=auth.account_id, asker_user_id=auth.platform_user_id, held=None),
+            clock=lambda: datetime.now(UTC),
+        )
 
     # We cannot know whether the checkout is dirty without spending a turn in
     # the session, so the rule is: ask only for a meaningful choice involving loss — when a
