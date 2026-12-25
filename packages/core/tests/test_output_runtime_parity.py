@@ -13,6 +13,7 @@ import base64
 import io
 import re
 import tarfile
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
@@ -290,13 +291,44 @@ async def test_files_held_back_by_the_outputs_folder_are_not_the_next_replys_new
     runtime, transport = await _gemini()
     work = {"scratch.py": b"x", "data/raw.json": b"{}"}
     transport.snapshots["e1"] = _snapshot({"outputs/report.csv": b"ok", **work}, ("linked.csv",))
-    assert await _reply(runtime) == (["outputs/report.csv"], [])
-    posted, skipped = await _reply(runtime)
-    assert posted == [] and [file.entries for file in skipped] == [_links("linked.csv")]
+    noticed = NoticedFiles()
+    assert await _reply(runtime, noticed) == (["outputs/report.csv"], [])
+    assert await _reply(runtime, noticed) == ([], [])
     transport.snapshots["e1"] = _snapshot(
         {"outputs/report.csv": b"ok", **work, "analysis.csv": b"new", "scratch.py": b"changed"}
     )
     assert await _reply(runtime) == (["analysis.csv", "scratch.py"], [])
+
+
+async def test_a_file_the_caller_never_takes_holds_nothing_back() -> None:
+    """Agent chat keeps charts only: a table in the outputs folder must not hide them."""
+    runtime, transport = await _gemini()
+    transport.snapshots["e1"] = _snapshot({"outputs/data.csv": b"1", "chart.png": b"p"})
+    kept: list[str] = []
+
+    async def keep(file: DeliverableFile) -> None:
+        kept.append(file.filename)
+
+    def charts(names: Sequence[str]) -> list[int]:
+        return [index for index, name in enumerate(names) if name.endswith(".png")]
+
+    await sweep_outputs(runtime, post=keep, order=charts, sleep=_no_sleep)
+    assert kept == ["chart.png"]
+
+
+async def test_an_offer_still_waiting_uses_none_of_the_replys_limit() -> None:
+    runtime, transport = await _gemini()
+    waiting = {f"outputs/file-{n:02}.csv": b"x" for n in range(10)}
+    transport.snapshots["e1"] = _snapshot({**waiting, "outputs/summary.csv": b"new"})
+    offered: list[str] = []
+
+    async def offer(file: DeliverableFile) -> None:
+        if file.filename in waiting:
+            raise OutputDeliveryDeferred(file.file_id, still_waiting=True)
+        offered.append(file.filename)
+
+    await sweep_outputs(runtime, post=offer, sleep=_no_sleep)
+    assert offered == ["outputs/summary.csv"]
 
 
 async def test_only_a_file_that_can_be_sent_holds_work_files_back() -> None:

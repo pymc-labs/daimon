@@ -658,7 +658,7 @@ class TeamsOutputDelivery:
         self._offers = {k: v for k, v in self._offers.items() if v.expires_at > now}
         pending = {offer.file_id for offer in self._offers.values()} | self._claimed
         if file.file_id in pending:
-            raise OutputDeliveryDeferred(file.file_id)  # Still waiting on the last card.
+            raise OutputDeliveryDeferred(file.file_id, still_waiting=True)
         name = display_filename_for(file.filename, file.mime_type)
         if file.file_id not in self._previewed:
             self._previewed.add(file.file_id)

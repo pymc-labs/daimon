@@ -279,8 +279,9 @@ for OpenAI:
 
 `platform`, `channel_id` and `account_id` accept `"*"`; `daimon openai init`
 writes a wildcard row for one tenant. `tenant_id` and `profile` require exact
-values. A narrower row wins. Equally specific or conflicting rows are
-ambiguous. Unknown fields, stale digests and missing resources are refused.
+values. A narrower row wins. Equally specific rows, or rows naming different
+fields, are refused as ambiguous. So are unknown fields, stale digests and
+missing resources.
 
 An optional `spend_limit_usd_cents` caps each reply, not the whole session. OpenAI
 refuses a native session spend limit, so the host enforces it: it prices the reply's

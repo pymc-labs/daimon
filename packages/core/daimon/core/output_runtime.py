@@ -54,6 +54,7 @@ class NewWork:
     skipped: tuple[tuple[str, str], ...]
     held_back: tuple[SessionOutput, ...] = ()
     """Work files beside the outputs folder that this delivery leaves out."""
+    held_back_links: tuple[tuple[str, str], ...] = ()
 
 
 def choose_new_work(
@@ -77,6 +78,7 @@ def choose_new_work(
         tuple(m for m in listed if in_outputs_folder(m.filename)),
         tuple(entry for entry in skipped if in_outputs_folder(entry[0])),
         tuple(m for m in listed if not in_outputs_folder(m.filename)),
+        tuple(entry for entry in skipped if not in_outputs_folder(entry[0])),
     )
 
 

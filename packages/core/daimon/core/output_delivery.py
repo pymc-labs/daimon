@@ -122,7 +122,12 @@ class OutputDeliveryDeferred(DaimonError):
 
     The sweep leaves it listed and moves on; that step deletes it with
     :func:`delete_output_file` once the file is delivered or declined.
+    ``still_waiting`` says that an earlier reply asked, and this one showed nothing.
     """
+
+    def __init__(self, message: str = "", *, still_waiting: bool = False) -> None:
+        super().__init__(message)
+        self.still_waiting = still_waiting
 
 
 def megabytes(size_bytes: int) -> str:
@@ -175,6 +180,10 @@ def render_skip_notice(
             "ask me to check the rest."
         )
     return prefix + skipped_entries_notice(skipped.entries)
+
+
+def _entry_id(session_id: str, path: str, kind: str) -> str:
+    return "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest()
 
 
 def skipped_entries_notice(entries: Sequence[tuple[str, str]]) -> str:
@@ -387,15 +396,28 @@ async def sweep_outputs(
         # The provider's own download limit applies too: a larger file only fails to read.
         return max_bytes if meta.max_read_bytes is None else min(max_bytes, meta.max_read_bytes)
 
+    listed = await _poll_outputs(runtime, sleep=sleep, quiet_s=quiet_s)
+    if order is not None:
+        # First: a file this caller never takes must not hold back one it does.
+        listed = [listed[index] for index in order([meta.filename for meta in listed])]
     work = choose_new_work(
         runtime,
-        await _poll_outputs(runtime, sleep=sleep, quiet_s=quiet_s),
+        listed,
         runtime.skipped_output_entries,
         can_send=lambda meta: 0 < meta.size_bytes <= limit_of(meta),
     )
     listed = list(work.files)
-    if order is not None:
-        listed = [listed[index] for index in order([meta.filename for meta in listed])]
+    held_back = [meta.id for meta in work.held_back]
+
+    async def leave_out_the_rest() -> None:
+        """Once the person got a file from the outputs folder, this turn's other work
+        files and links are not the next reply's news."""
+        if noticed is not None:
+            for path, kind in work.held_back_links:
+                noticed.add(_entry_id(session_id, path, kind))
+        if held_back and isinstance(runtime, ArtifactOutputRuntime):
+            await runtime.dismiss_outputs(held_back)
+            held_back.clear()
 
     if (
         isinstance(runtime, ArtifactOutputRuntime)
@@ -425,13 +447,7 @@ async def sweep_outputs(
                 if noticed is not None:
                     noticed.add(limit_id)
 
-    entry_ids = {
-        "skipped:" + hashlib.sha256(f"{session_id}:{kind}:{path}".encode()).hexdigest(): (
-            path,
-            kind,
-        )
-        for path, kind in work.skipped
-    }
+    entry_ids = {_entry_id(session_id, path, kind): (path, kind) for path, kind in work.skipped}
     if noticed is not None:
         entry_ids = {id_: entry for id_, entry in entry_ids.items() if id_ not in noticed}
     if entry_ids and on_skip is not None:
@@ -532,8 +548,10 @@ async def sweep_outputs(
                 )
             )
             allowance_used += 1
-        except OutputDeliveryDeferred:
-            allowance_used += 1
+        except OutputDeliveryDeferred as deferred:
+            if not deferred.still_waiting:
+                allowance_used += 1
+                await leave_out_the_rest()
             _log.info("output_delivery.deferred", session_id=session_id, file_id=meta.id)
             continue
         except OutputPostingUnavailable as exc:
@@ -579,6 +597,7 @@ async def sweep_outputs(
             continue
 
         await runtime.delete_output(meta.id)
+        await leave_out_the_rest()
         posted += 1
         _log.info(
             "output_delivery.posted",
@@ -588,8 +607,4 @@ async def sweep_outputs(
             size_bytes=meta.size_bytes,
         )
 
-    if allowance_used and isinstance(runtime, ArtifactOutputRuntime):
-        # The person got the outputs folder: this turn's other work files are not
-        # the next reply's news.
-        await runtime.dismiss_outputs([meta.id for meta in work.held_back])
     return posted
