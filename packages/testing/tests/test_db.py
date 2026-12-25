@@ -21,6 +21,7 @@ from daimon.core._models import Base
 from daimon.testing import db as db_fixtures
 from daimon.testing.db import (
     _WORKER_ENGINES,  # pyright: ignore[reportPrivateUsage]
+    DatabasePreflight,
     _assert_committing_pool_clean,  # pyright: ignore[reportPrivateUsage]
     _create_schema_with_tables,  # pyright: ignore[reportPrivateUsage]
     _drain_background_tasks,  # pyright: ignore[reportPrivateUsage]
@@ -38,15 +39,16 @@ from daimon.testing.db import (
 )
 from daimon.testing.factories import make_tenant
 from daimon.testing.watch_fixtures import install_poll_ports
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     AsyncSessionTransaction,
     async_sessionmaker,
+    create_async_engine,
 )
-from sqlalchemy.pool import NullPool, QueuePool
+from sqlalchemy.pool import ConnectionPoolEntry, NullPool, QueuePool
 
 # A pid past this host's pid_max (4194304 on Linux) can never be alive.
 _DEAD_PID = 4194304
@@ -218,6 +220,106 @@ async def test_committing_pool_guard_rejects_a_transaction_left_open_on_a_pooled
     finally:
         await session.close()
     await _assert_committing_pool_clean(db_committing_pool, pool, baseline, db_schema)
+
+
+class _LostPrePingPoolSlot(AssertionError):
+    """The cancelled checkout failed to return the pool's one slot."""
+
+
+# Before upgrading, put a limit on the wait for close and test it with a silent database.
+@pytest.mark.xfail(
+    strict=True,
+    raises=_LostPrePingPoolSlot,
+    reason=(
+        "SQLAlchemy 2.0.55 fixes the lost slot. From that version on, leaving a session or "
+        "connection context waits without limit for close, so asyncio.timeout limits can "
+        "stop working when the database stops answering."
+    ),
+)
+async def test_double_cancellation_during_pre_ping_returns_the_pool_slot(
+    db_preflight: DatabasePreflight, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = create_async_engine(db_preflight.url, pool_pre_ping=True, pool_size=1, max_overflow=0)
+    pool = engine.pool
+    assert isinstance(pool, QueuePool)
+    ping_started = asyncio.Event()
+    close_started = asyncio.Event()
+    release = asyncio.Event()
+    execute = asyncpg.Connection.execute
+    close = asyncpg.Connection.close
+    closing: asyncio.Task[Any] | None = None
+    record: ConnectionPoolEntry | None = None
+    checked_out: int | None = None
+
+    @event.listens_for(pool, "connect")
+    def remember_entry(_dbapi_connection: object, entry: ConnectionPoolEntry) -> None:
+        nonlocal record
+        record = entry
+
+    async def hold_ping(
+        connection: asyncpg.Connection, query: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        if connection is raw and query.startswith("BEGIN"):
+            ping_started.set()
+            await release.wait()
+        return await execute(connection, query, *args, **kwargs)
+
+    async def hold_close(connection: asyncpg.Connection, *args: Any, **kwargs: Any) -> None:
+        nonlocal closing
+        if connection is raw:
+            closing = asyncio.current_task()
+            close_started.set()
+            await release.wait()
+        await close(connection, *args, **kwargs)
+
+    async def checkout() -> None:
+        async with engine.connect():
+            pytest.fail("the cancelled checkout unexpectedly completed")
+
+    try:
+        async with engine.connect() as warm:
+            raw = (await warm.get_raw_connection()).driver_connection
+            assert isinstance(raw, asyncpg.Connection)
+        assert record is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncpg.Connection, "execute", hold_ping)
+            patch.setattr(asyncpg.Connection, "close", hold_close)
+            task = asyncio.create_task(checkout())
+            try:
+                # Bound a broken gate, but send each cancellation as soon as its driver call starts.
+                with pytest.raises(asyncio.CancelledError):
+                    async with asyncio.timeout(2):
+                        await ping_started.wait()
+                        task.cancel()
+                        await close_started.wait()
+                        task.cancel()
+                        release.set()
+                        await asyncio.shield(task)
+                checked_out = pool.checkedout()
+            finally:
+                release.set()
+                try:
+                    async with asyncio.timeout(2):
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+                        if closing is not None and closing is not task:
+                            await closing
+                finally:
+                    if not raw.is_closed():
+                        raw.terminate()
+                    # A lost slot leaves a closed driver on the entry. A returned one is
+                    # left as it is, so that the checkout below tests it.
+                    if checked_out != 0:
+                        record.invalidate()
+        if checked_out == 0:
+            async with engine.connect() as fresh:
+                assert await fresh.scalar(text("SELECT 1")) == 1
+    finally:
+        await engine.dispose()
+    if checked_out == 1:
+        raise _LostPrePingPoolSlot("one connection is still checked out")
+    assert checked_out == 0
 
 
 @asynccontextmanager
