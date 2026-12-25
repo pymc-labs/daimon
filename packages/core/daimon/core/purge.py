@@ -95,6 +95,9 @@ Deliberate carve-outs:
   FK to `accounts`, so they survive the account row as the record of what is
   left, and `sweep_privacy_session_deletes` finishes any delete that failed or
   never ran.
+- A shared thread's vault belongs to the thread, not to a person, so it stays with the
+  thread. The person's own vaults, which hold their sign-ins and copies of the agents'
+  shared keys, are deleted with their sessions, in the same work item.
 - message_feedback rows cast in a tenant where the person has NO principal are
   out of reach of an erasure run from another tenant. This is the one table
   that records rows for someone with no principal anywhere: the reaction path
@@ -124,7 +127,7 @@ from functools import partial
 from typing import Literal
 
 import structlog
-from anthropic import APIError, AsyncAnthropic
+from anthropic import APIError, AsyncAnthropic, NotFoundError
 from daimon.core import platform_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
@@ -143,10 +146,13 @@ from daimon.core.erasure import PURGE_ATTEMPTS as PURGE_ATTEMPTS
 from daimon.core.erasure import PURGE_LOCK_TIMEOUT as PURGE_LOCK_TIMEOUT
 from daimon.core.errors import StoreError, UserFacingError
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
+from daimon.core.mcp_vault import is_account_vault_name
 from daimon.core.memory_resource import (
     delete_personal_memory_stores_for_account,
     sweep_erased_personal_memory,
 )
+from daimon.core.mux_backend import platform_scope
+from daimon.core.mux_compat import delete_vault, list_vaults
 from daimon.core.provider_purge import ProviderSessionDeleter, delete_provider_sessions
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import artifact_pages, erasure_capture, erasure_work
@@ -168,6 +174,7 @@ from daimon.core.stores.domain import (
     WebSessionRow,
 )
 from daimon.core.stores.web_sessions import lock_current_person
+from daimon.core.tenant_retirement import names_owner
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -277,18 +284,34 @@ class AccountPurgeResult(BaseModel):
     )
     receiver_cleanup_queued: bool = False
 
-    def personal_memory_warning(self, display_name: str) -> str | None:
-        return None
+    def cleanup_warnings(self, display_name: str) -> list[str]:
+        """What the clean-up after the deletion has not finished, one line each."""
+        lines: list[str] = []
+        failed = 0 if self.sessions.upstream_error else self.sessions.failed
+        if self.sessions.upstream_error:
+            lines += [
+                "We could not confirm deletion of all chat transcripts from Anthropic.",
+                f"Ask the person who runs {display_name} to check and help remove them.",
+            ]
+        elif failed:
+            noun = "chat transcript" if failed == 1 else "chat transcripts"
+            lines.append(f"We could not delete {failed} {noun} from Anthropic.")
+        if self.sessions.vaults_left:
+            lines.append("We could not delete all your saved sign-ins from Anthropic.")
+        if failed or self.sessions.vaults_left:
+            lines.append(f"You do not need to retry while {display_name} keeps trying.")
+        return lines
 
 
 class AccountPurgeWithPendingMemory(AccountPurgeResult):
     """Local deletion committed, but personal-memory cleanup was not confirmed."""
 
-    def personal_memory_warning(self, display_name: str) -> str:
-        return (
+    def cleanup_warnings(self, display_name: str) -> list[str]:
+        return [
+            *super().cleanup_warnings(display_name),
             "We could not confirm deletion of all your personal memories "
-            f"from Anthropic. Ask the person who runs {display_name} to check."
-        )
+            f"from Anthropic. Ask the person who runs {display_name} to check.",
+        ]
 
 
 @dataclass(frozen=True)
@@ -626,7 +649,7 @@ async def _purge_account_transaction(
 
     # Account-owned records can outlast the last principal in a tenant.
     subject = replace(subject, tenant_ids={p.tenant_id for p in discovered.values()})
-    if subject.tenant_ids:
+    if current_home is not None or subject.tenant_ids:  # its vaults can outlast them too
         await privacy_deletes_store.ensure_work(
             session, account_id=account_id, tenant_ids=subject.tenant_ids
         )
@@ -781,7 +804,8 @@ async def purge_account(
 
     The local transaction retains the account and all principal tenant IDs in
     a durable MA deletion work item. When `anthropic` is provided, attempts
-    upstream hard-deletion after commit; the scheduler retries unfinished work.
+    upstream hard-deletion of the sessions and the account's vaults after commit;
+    the scheduler retries unfinished work.
     `legacy_anthropic` also reaches sessions left in the deployment's previous
     Anthropic workspace (`delete_sessions_for_account`).
     Sessions are enumerated across EVERY linked-principal tenant —
@@ -826,7 +850,7 @@ async def purge_account(
             log.warning(
                 "purge.provider_cleanup_failed", phase="sessions", error_type=type(error).__name__
             )
-            sessions = replace(sessions, upstream_error=True)
+            sessions = replace(sessions, upstream_error=True, vaults_left=True)
         try:
             if not await delete_personal_memory_stores_for_account(
                 anthropic, sm, account_id=account_id
@@ -846,6 +870,53 @@ async def purge_account(
     )
 
 
+async def _delete_account_vaults(
+    anthropic: AsyncAnthropic, *, account_id: uuid.UUID, legacy_anthropic: AsyncAnthropic | None
+) -> bool:
+    """Delete every vault of the account, here and in the previous Anthropic workspace.
+
+    False when one may be left. Archived vaults go too: their names hold the account's id.
+    A name that has the account but not the shape of an account's vault is left and logged.
+    """
+    scope = platform_scope("purge.delete_account_vaults")
+    clear = True
+    for client in (anthropic, legacy_anthropic):
+        if client is None or not anthropic_configured(client):
+            continue
+        try:
+            named = [
+                (vault.id, vault.display_name)
+                async for vault in list_vaults(client, scope=scope, include_archived=True)
+                if names_owner(vault.display_name, str(account_id))
+            ]
+        except APIError as err:
+            _log_vault_failure(err, account_id, None)
+            clear = False
+            continue
+        for vault_id, name in named:
+            if not is_account_vault_name(name, account_id):
+                log.warning("purge.vault_left", account_id=str(account_id), vault_id=vault_id)
+                continue
+            try:
+                await delete_vault(client, vault_id, scope=scope)
+            except NotFoundError:
+                continue
+            except APIError as err:
+                _log_vault_failure(err, account_id, vault_id)
+                clear = False
+    return clear
+
+
+def _log_vault_failure(err: APIError, account_id: uuid.UUID, vault_id: str | None) -> None:
+    log.warning(
+        "purge.vaults_failed",
+        account_id=str(account_id),
+        vault_id=vault_id,
+        error_type=type(err).__name__,
+        causes=backend_refusal_causes(err),
+    )
+
+
 async def retry_account_session_delete(
     anthropic: AsyncAnthropic,
     sm: async_sessionmaker[AsyncSession],
@@ -853,7 +924,10 @@ async def retry_account_session_delete(
     account_id: uuid.UUID,
     legacy_anthropic: AsyncAnthropic | None = None,
 ) -> SessionDeletionReport:
-    """Retry one durable work item; retain it until all tenant scans succeed."""
+    """Retry one durable work item: the account's sessions, then its vaults.
+
+    It is kept until every session and vault is gone.
+    """
     async with sm() as lock_session, lock_session.begin():
         await privacy_deletes_store.lock_account(lock_session, account_id=account_id)
         return await _retry_account_session_delete_locked(
@@ -913,12 +987,22 @@ async def _retry_account_session_delete_locked(
         deleted += sub.deleted
         failed += sub.failed
 
-    if not upstream_error and failed == 0:
+    # The keys go even while a session is stuck: nothing may run as this account again.
+    vaults_left = not await _delete_account_vaults(
+        anthropic, account_id=account_id, legacy_anthropic=legacy_anthropic
+    )
+    async with sm() as session, session.begin():
+        await privacy_deletes_store.set_vaults_owed(
+            session, account_id=account_id, owed=vaults_left
+        )
+    if not upstream_error and failed == 0 and not vaults_left:
         async with sm() as session, session.begin():
             current = await privacy_deletes_store.get_work(session, account_id=account_id)
             if current is not None and not any(current.pending_session_ids.values()):
                 await privacy_deletes_store.finish_work(session, account_id=account_id)
-    return SessionDeletionReport(deleted=deleted, failed=failed, upstream_error=upstream_error)
+    return SessionDeletionReport(
+        deleted=deleted, failed=failed, upstream_error=upstream_error, vaults_left=vaults_left
+    )
 
 
 async def sweep_privacy_session_deletes(
@@ -933,17 +1017,15 @@ async def sweep_privacy_session_deletes(
     (`sweep_erased_personal_memory`), whether or not a session work item is
     left for it. With no Anthropic key the queued work waits for one.
     """
-    configured = anthropic_configured(anthropic)
-    if configured:
-        try:
-            await sweep_erased_personal_memory(anthropic, sm)
-        except Exception:
-            log.exception("purge.personal_memory_sweep_failed")
+    if not anthropic_configured(anthropic):
+        return
+    try:
+        await sweep_erased_personal_memory(anthropic, sm)
+    except Exception:
+        log.exception("purge.personal_memory_sweep_failed")
     async with sm() as session:
         work = await privacy_deletes_store.list_work(session)
     for item in work:
-        if not configured and item.tenant_ids:
-            continue
         try:
             await retry_account_session_delete(
                 anthropic, sm, account_id=item.account_id, legacy_anthropic=legacy_anthropic
