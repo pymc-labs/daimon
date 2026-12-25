@@ -372,13 +372,8 @@ class HostedTurnIO:
             over = await guard.exceeded(self.replay_usage)
         except (ProviderError, TurnConnectionLost, TimeoutError) as error:
             over = guard.unread(error)
-        if not over:
-            return
-        await self.interrupt(timeout_s=30.0)
-        await guard.notify()
-        from daimon.core.turn.driver import InterruptedDuringRecovery
-
-        raise InterruptedDuringRecovery(phase="replay")
+        if over:
+            await guard.stop(self.interrupt)
 
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         raise NotImplementedError

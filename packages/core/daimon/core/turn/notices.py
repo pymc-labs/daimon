@@ -14,6 +14,7 @@ from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.platform_words import Place, words_for
 from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
+from daimon.core.turn.host_spend_cap import SpendLimitPassed
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
 from daimon.core.turn.termination import TerminationReason
@@ -701,9 +702,15 @@ _SELFHOSTED_COPY: dict[str | None, tuple[str, str]] = {
 
 
 def selfhosted_copy(error: BaseException | None) -> tuple[str, str] | None:
-    """Plain words and the next step for a self-hosted reply that failed for a reason the
-    person can act on, else None."""
+    """Plain words and the next step for a reply the host stopped at its spend limit, or a
+    self-hosted one that failed for a reason the person can act on, else None."""
     for cause in _error_chain(error):
+        if isinstance(cause, SpendLimitPassed):
+            return (
+                f"This reply passed its ${cause.limit_cents / 100:.2f} spend limit, "
+                "so Daimon stopped it.",
+                "Ask whoever runs Daimon to raise the limit, or ask for less at once.",
+            )
         if isinstance(cause, ProviderError) and cause.native_code in _SELFHOSTED_COPY:
             return _SELFHOSTED_COPY[cause.native_code]
     return None

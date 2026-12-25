@@ -1617,6 +1617,7 @@ async def _pump(
                 render_once=_render_once,
                 session_id=session_id,
                 phase=err.phase,
+                cause=err.__cause__,
                 renders_failed=renders_failed_cell[0],
             )
         except _InterruptInConsume:
@@ -2616,10 +2617,11 @@ async def _finalize_interrupted(
     render_once: RenderOnce,
     session_id: str,
     phase: InterruptPhase,
+    cause: BaseException | None,
     renders_failed: int,
 ) -> TurnState:
     log.info("turn.interrupt.during_reconnect", session_id=session_id, phase=phase)
-    turn_err = TurnError(kind="interrupted", message=f"interrupted during {phase}")
+    turn_err = TurnError(kind="interrupted", message=f"interrupted during {phase}", cause=cause)
     state_cell[0] = dataclasses.replace(
         state_cell[0],
         error=turn_err,

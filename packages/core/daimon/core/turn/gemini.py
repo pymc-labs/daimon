@@ -704,13 +704,8 @@ class GeminiTurnIO:
             over = await guard.exceeded(self._local_usage)
         except (ProviderError, TimeoutError) as error:
             over = guard.unread(error)
-        if not over:
-            return
-        await self.interrupt(timeout_s=30.0)
-        await guard.notify()
-        from daimon.core.turn.driver import InterruptedDuringRecovery
-
-        raise InterruptedDuringRecovery(phase="replay")
+        if over:
+            await guard.stop(self.interrupt)
 
     async def replay_usage(self) -> Sequence[UsageObservation]:
         if self._delivery_unknown and self.root is None:

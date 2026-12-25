@@ -18,6 +18,7 @@ from daimon.core.pricing import ProviderPrice
 from daimon.core.shared_threads import shared_owner
 from daimon.core.turn import selfhosted_host
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.notices import (
     RefusalNouns,
     admission_refusal_text,
@@ -567,6 +568,28 @@ async def test_a_new_thread_on_an_unreachable_harness_never_says_it_may_still_wo
     assert notice.title == "Daimon's AI service failed on this reply."
     assert notice.next_step == "@mention Daimon to try again."
     assert wire.posts == 0
+
+
+@pytest.mark.parametrize("composed", ["postgres"], indirect=True)
+async def test_a_reply_stopped_at_its_spend_limit_says_so(composed):
+    request, _, _, _ = composed
+    # 15 tokens at $10,000/M is 15 cents, past the limit; the wire has the whole turn at once.
+    rate = Decimal(10_000)
+    price = ProviderPrice("selfhosted", "gpt-6-luna", date(2020, 1, 1), rate, rate, rate)
+    told: list[str] = []
+
+    async def notify():
+        told.append("notified")
+
+    guard = SpendGuard(limit_cents=5, price=price, notify=notify, provider="selfhosted")
+    runtime = replace(request.deps.turn_runtimes[PROFILE], spend_guard=guard)
+    deps = replace(request.deps, turn_runtimes={PROFILE: runtime})
+    notice = await failed_reply(replace(request, deps=deps))
+    assert notice.title == "This reply passed its $0.05 spend limit, so Daimon stopped it."
+    assert (
+        notice.next_step == "Ask whoever runs Daimon to raise the limit, or ask for less at once."
+    )
+    assert told == ["notified"], "the agent hears it too"
 
 
 @pytest.mark.parametrize("prior_observations", [0, 501])
