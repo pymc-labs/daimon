@@ -25,7 +25,7 @@ allowed, with no card; `company_data_changes` and `file_grants` leave out the ag
 conversation of what a person's own app does itself. Contract only for the replaced checks on
 `credential_requests.kind` and `write_proofs`, which accept everything the release still running
 writes, and the columns that may now be empty, which that release reads as no owner or never looks
-for.
+for. The downgrade refuses while a moved server is not back on its agent.
 
 downgrade: destructive
 schema: contract
@@ -427,6 +427,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Those rows are all that says what to put back on the agents.
+    if op.get_bind().scalar(
+        sa.text(
+            "SELECT count(*) FROM connection_moves WHERE entry IS NOT NULL AND undone_at IS NULL"
+        )
+    ):
+        raise RuntimeError("Run `daimon connections move --undo` before this downgrade.")
     for table, column in _BY_AGENT:
         op.execute(f"DELETE FROM {table} WHERE {column} IS NULL")
         op.alter_column(table, column, nullable=False)

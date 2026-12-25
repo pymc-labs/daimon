@@ -105,3 +105,27 @@ async def test_an_owner_whose_account_goes_is_kept_without_one_and_dropped_on_do
     )
     await connection.run_sync(_run("upgrade"))
     assert await _owner_column(db_session) == ("YES", "n")
+
+
+@pytest.mark.fresh_schema
+async def test_a_downgrade_waits_until_moved_servers_are_back_on_their_agents(
+    db_session: AsyncSession,
+) -> None:
+    connection = await db_session.connection()
+    tenant = await make_tenant(db_session)
+    await db_session.execute(
+        text(
+            "INSERT INTO connection_moves (tenant_id, agent_id, name, agent_name, url, entry, safety)"
+            " VALUES (:t, 'agent_a', 'tracker', 'Helper', 'https://t.example.com', '{}', '{}'),"
+            " (:t, 'agent_a', 'declared', 'Helper', 'https://d.example.com', NULL, '{}')"
+        ),
+        {"t": tenant.id},
+    )
+    with pytest.raises(RuntimeError, match="daimon connections move --undo"):
+        await connection.run_sync(_run("downgrade"))
+    assert await _tables(db_session) == TABLES, "nothing was dropped"
+    await db_session.execute(
+        text("UPDATE connection_moves SET undone_at = now() WHERE name = 'tracker'")
+    )
+    await connection.run_sync(_run("downgrade"))
+    assert await _tables(db_session) == set(), "an operator's server was never in a definition"

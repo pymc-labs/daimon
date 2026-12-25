@@ -214,11 +214,21 @@ The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_ur
 
 The scheduler goes on each hour until nothing is left. An agent's next turn moves its servers too.
 
-To go back to an older version after the move started, run the command below first. It puts the servers back, and they stay until you start the move again. A sign-in or key changed after the move may have to be entered again.
+To go back to an older version:
 
-```bash
-docker compose run --rm init "daimon connections move --undo"
-```
+1. If the move started, put the servers back. They stay until you start the move again. A sign-in or key changed after the move may have to be entered again.
+
+    ```bash
+    docker compose run --rm init "daimon connections move --undo"
+    ```
+
+2. Stop the services. The older version cannot start on a newer database, so take it back with this version, to the migration named in the older version's `packages/core/alembic/head.txt`. Connections added since the upgrade are lost:
+
+    ```bash
+    docker compose run --rm init "alembic downgrade <migration>"
+    ```
+
+3. Start the older version.
 
 Who may use the connection follows from who could ask the agent on that day:
 
