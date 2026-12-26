@@ -21,7 +21,7 @@ _SESSION_HEADER = b"mcp-session-id"
 _RELAY_PREFIX = RELAY_PATH + "/"
 
 
-def _forwarded(path: str) -> bool:
+def forwarded(path: str) -> bool:
     """A path whose session id belongs to the upstream server it forwards to."""
     return path.startswith(_RELAY_PREFIX) or path == GITHUB_ROUTER_ROUTE
 
@@ -31,7 +31,7 @@ class StripSessionIdMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and not _forwarded(str(scope["path"])):
+        if scope["type"] == "http" and not forwarded(str(scope["path"])):
             headers: list[tuple[bytes, bytes]] = scope["headers"]
             scope = {
                 **scope,

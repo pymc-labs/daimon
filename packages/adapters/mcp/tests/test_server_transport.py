@@ -11,6 +11,7 @@ import contextlib
 from collections.abc import AsyncIterator
 
 import httpx
+import httpx2
 import pytest
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
@@ -19,6 +20,10 @@ from daimon.core.stores.domain import Role
 from daimon.testing.asgi import INIT_HEADERS, asgi_lifespan, parse_jsonrpc_response
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from fastmcp import Context, FastMCP
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
+from mcp.types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
@@ -36,6 +41,24 @@ _SEARCH: dict[str, object] = {
 
 
 pytestmark = pytest.mark.usefixtures("platform_admin_edge")
+
+#: One handshake era and the stateless one. A request of the stateless era is turned back
+#: before any tool, because it would keep an account's visibility rules between requests.
+ERAS = ["2025-06-18", MODERN_PROTOCOL_VERSIONS[-1]]
+_MODERN_ENVELOPE = {
+    PROTOCOL_VERSION_META_KEY: MODERN_PROTOCOL_VERSIONS[-1],
+    CLIENT_CAPABILITIES_META_KEY: {},
+}
+
+
+def _assert_sent_to_handshake(response: httpx.Response) -> None:
+    """The answer a client reads as "use initialize": the SDK's unsupported-version error,
+    naming the handshake versions, and nothing that ran a tool."""
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["code"] == -32022, error
+    assert error["data"]["supported"] == list(HANDSHAKE_PROTOCOL_VERSIONS), error
+    assert "result" not in response.json()
 
 
 def _app(sessionmaker: async_sessionmaker[AsyncSession]) -> Starlette:
@@ -74,8 +97,9 @@ async def _tokens(sessionmaker: async_sessionmaker[AsyncSession]) -> tuple[str, 
     ), await registered_account_token(sessionmaker, account_id=member.id)
 
 
+@pytest.mark.parametrize("era", ERAS)
 async def test_admin_visibility_does_not_carry_over_on_a_shared_session_id(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    sessionmaker: async_sessionmaker[AsyncSession], era: str
 ) -> None:
     # fastmcp keys the visibility rules by the client's session id header: an
     # admin's request on it must not widen a member's later request on it.
@@ -83,20 +107,30 @@ async def test_admin_visibility_does_not_carry_over_on_a_shared_session_id(
     app = _app(sessionmaker)
 
     async def found(token: str) -> str:
-        headers = {**INIT_HEADERS, "Authorization": f"Bearer {token}", "Mcp-Session-Id": "shared"}
+        headers = {
+            **INIT_HEADERS,
+            "Authorization": f"Bearer {token}",
+            "Mcp-Session-Id": "shared",
+            "Mcp-Protocol-Version": era,
+        }
         response = await c.post("/mcp", json=_SEARCH, headers=headers)
+        if era in MODERN_PROTOCOL_VERSIONS:
+            _assert_sent_to_handshake(response)
+            return ""
         assert response.status_code == 200, response.text
         return str(parse_jsonrpc_response(response)["result"])
 
     async with _client(app) as c:
         admin_result = await found(admin)
         member_result = await found(member)
-    assert "archive_agent" in admin_result, "an admin finds admin tools with no initialize"
+    if era not in MODERN_PROTOCOL_VERSIONS:
+        assert "archive_agent" in admin_result, "an admin finds admin tools with no initialize"
     assert "archive_agent" not in member_result, "a member never sees an earlier admin's tools"
 
 
+@pytest.mark.parametrize("era", ERAS)
 async def test_visibility_rules_do_not_accumulate_on_a_resent_session_id(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    sessionmaker: async_sessionmaker[AsyncSession], era: str
 ) -> None:
     admin, _ = await _tokens(sessionmaker)
     app = _app(sessionmaker)
@@ -113,11 +147,95 @@ async def test_visibility_rules_do_not_accumulate_on_a_resent_session_id(
         "method": "tools/call",
         "params": {"name": "count_visibility_rules", "arguments": {}},
     }
-    headers = {**INIT_HEADERS, "Authorization": f"Bearer {admin}", "Mcp-Session-Id": "resent"}
+    headers = {
+        **INIT_HEADERS,
+        "Authorization": f"Bearer {admin}",
+        "Mcp-Session-Id": "resent",
+        "Mcp-Protocol-Version": era,
+    }
     counts: list[int] = []
     async with _client(app) as c:
         for _ in range(3):
             response = await c.post("/mcp", json=call, headers=headers)
+            if era in MODERN_PROTOCOL_VERSIONS:
+                _assert_sent_to_handshake(response)
+                continue
             assert response.status_code == 200, response.text
             counts.append(response.json()["result"]["structuredContent"]["result"])
-    assert counts[0] == counts[1] == counts[2], f"rules must not pile up per request: {counts}"
+    if era not in MODERN_PROTOCOL_VERSIONS:
+        assert counts[0] == counts[1] == counts[2], f"rules must not pile up per request: {counts}"
+
+
+async def test_an_admin_request_never_widens_a_plain_tokens_next_request(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    admin, member = await _tokens(sessionmaker)
+    app = _app(sessionmaker)
+    headers = {**INIT_HEADERS, "Mcp-Protocol-Version": "2025-06-18"}
+
+    async def listed(token: str, extra: dict[str, str]) -> set[str]:
+        response = await c.post(
+            "/mcp", json=_LIST, headers={**headers, "Authorization": f"Bearer {token}", **extra}
+        )
+        assert response.status_code == 200, response.text
+        return {t["name"] for t in parse_jsonrpc_response(response)["result"]["tools"]}
+
+    async with _client(app) as c:
+        plain_before = await listed(member, {})
+        await listed(admin, {})
+        await listed(admin, {"Mcp-Session-Id": "x"})
+        plain_after = await listed(member, {})
+        plain_resent = await listed(member, {"Mcp-Session-Id": "x"})
+    assert plain_before == plain_after == plain_resent
+
+
+@pytest.mark.parametrize("how", ["header", "body", "header and body"])
+async def test_a_request_of_the_stateless_era_never_reaches_a_tool(
+    sessionmaker: async_sessionmaker[AsyncSession], how: str
+) -> None:
+    admin, _ = await _tokens(sessionmaker)
+    app = _app(sessionmaker)
+    call: dict[str, object] = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "search_tools",
+            "arguments": {"query": "archive agent"},
+            **({"_meta": _MODERN_ENVELOPE} if "body" in how else {}),
+        },
+    }
+    headers = {**INIT_HEADERS, "Authorization": f"Bearer {admin}"}
+    if "header" in how:
+        headers["Mcp-Protocol-Version"] = MODERN_PROTOCOL_VERSIONS[-1]
+    async with _client(app) as c:
+        response = await c.post("/mcp", json=call, headers=headers)
+    _assert_sent_to_handshake(response)
+    assert response.json()["id"] == 9, "the refusal answers the request it refuses"
+
+
+async def test_an_sdk_2_client_in_auto_mode_falls_back_to_initialize_and_keeps_its_own_tools(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    admin, member = await _tokens(sessionmaker)
+    app = _app(sessionmaker)
+    async with _client(app):
+        for token, sees_admin_tools in (
+            (admin, True),
+            (member, False),
+            (admin, True),
+            (member, False),
+        ):
+            sdk_http = httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app),  # pyright: ignore[reportArgumentType]
+                base_url="http://t",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            transport = streamable_http_client("http://t/mcp", http_client=sdk_http)
+            async with Client(transport, mode="auto") as client:
+                assert client.session.initialize_result is not None, "it fell back to initialize"
+                assert client.session.discover_result is None, (
+                    "and never settled on the new revision"
+                )
+                found = await client.call_tool("search_tools", {"query": "archive agent"})
+                assert ("archive_agent" in str(found.content)) is sees_admin_tools

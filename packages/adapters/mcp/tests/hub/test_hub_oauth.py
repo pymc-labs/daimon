@@ -525,3 +525,26 @@ async def test_approving_without_the_pages_own_cookie_signs_nobody_in(hub, platf
         )
     assert approved.status_code in (400, 403), "the approval is refused"
     assert "location" not in approved.headers, "and the browser is sent nowhere"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack"])
+@pytest.mark.parametrize("how", ["header", "body"])
+async def test_a_hub_turns_the_stateless_revision_back_to_initialize(hub, platform, how):
+    serve, _ = hub
+    call = {"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}}
+    headers = {"Accept": "application/json, text/event-stream"}
+    if how == "header":
+        headers["MCP-Protocol-Version"] = "2026-07-28"
+    else:
+        call["params"] = {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+        }
+    async with serve() as client:
+        response = await client.post(f"/base/{platform}/mcp", json=call, headers=headers)
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["code"] == -32022 and "2025-11-25" in error["data"]["supported"], error
+    assert response.json()["id"] == 5

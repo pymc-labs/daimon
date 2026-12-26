@@ -29,6 +29,7 @@ from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, Hu
 from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
 from daimon.adapters.mcp.hub.storage import asyncpg_dsn, build_hub_kv_base, hub_kv_for
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
+from daimon.adapters.mcp.middleware.protocol_era import HandshakeEraOnlyMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._hub_budget import StampArrival
 from daimon.adapters.mcp.tools.hub import register_hub_tools
@@ -48,6 +49,7 @@ from fastmcp.tools.base import Tool
 from key_value.aio.protocols import AsyncKeyValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.middleware import Middleware as AsgiMiddleware
 from starlette.routing import Mount
 
 import mcp.types as mt
@@ -230,7 +232,12 @@ def mount_hub_apps(
             desk=desk,
             files=files,
         )
-        sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
+        sub_app = mcp.http_app(
+            path=HUB_MCP_PATH,
+            stateless_http=True,
+            json_response=True,
+            middleware=[AsgiMiddleware(HandshakeEraOnlyMiddleware, path=HUB_MCP_PATH)],
+        )
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):
             # This address names no platform, so it would answer for whichever mounted first.
             if route.path != "/.well-known/openid-configuration":
