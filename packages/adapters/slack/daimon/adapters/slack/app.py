@@ -390,9 +390,10 @@ TENANT_CAP_NOTICE = (
 )
 
 # Grace window for graceful shutdown drain. Must be strictly less
-# than the deployment's 60s kill timeout to leave headroom for client.close()
-# and health-server cleanup after the drain completes.
+# than the deployment's 90s stop grace: the drain, the cleanup wait for
+# cancelled turns, client.close() and the health-server cleanup all follow it.
 _DRAIN_GRACE_S: float = 50.0
+_DRAIN_CLEANUP_S: float = 5.0
 
 # Recovery gates turn admission, so retry transient failures with a capped
 # delay instead of leaving the process permanently unable to turn.
@@ -4152,8 +4153,8 @@ class SlackApp:
         Sets draining=True so new mentions are rejected, ends every direct
         message burst's wait so it is answered now, waits for acked
         mention handlers and ``_processing`` to drain (or the grace window to
-        elapse), then closes the WebSocket client. Stays within the
-        deployment's 60s kill timeout.
+        elapse), then closes the WebSocket client. Cancels what still runs
+        and waits for it to unwind, all within the deployment's 90s stop grace.
         """
         self.draining = True
         self.runtime.dm_bursts.stop()
@@ -4174,7 +4175,17 @@ class SlackApp:
         )
         # Whatever still runs now is cancelled with the process. Each such turn
         # keeps its marker, so the next start finds its card and its result.
-        self.runtime.turn_deps.running_turns.begin_shutdown()
+        # The provider client is still open here, so a private chat can
+        # interrupt its session while it unwinds. Closing it first would turn
+        # that into a connection error and let a thread turn clear its marker.
+        self.turn_queue.stop_dispatch()
+        cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
+            timeout=_DRAIN_CLEANUP_S
+        )
+        if cancelled:
+            log.info("slack.drain_cancelled", turns=cancelled)
+        if pending:
+            log.warning("slack.drain_turn_cleanup_pending", remaining=pending)
         if self._card_recovery_task is not None and not self._card_recovery_task.done():
             self._card_recovery_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

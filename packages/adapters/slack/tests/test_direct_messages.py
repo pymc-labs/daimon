@@ -36,6 +36,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import shown_text
+from .harness import make_orchestrate_app, streaming_that_never_ends
 
 _TEAM = "T_DM_BUDGET"
 _CHANNEL = "C_SOURCE"
@@ -961,26 +962,23 @@ async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
     ), texts
 
 
-async def test_a_private_chat_turn_cancelled_by_the_shutdown_has_its_session_interrupted(
+async def test_the_shutdown_drain_interrupts_a_private_chat_session_while_the_client_is_open(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """The shutdown drain now reaches private chats: the turn it stops is interrupted."""
-    turn = asyncio.current_task()
-    assert turn is not None
-
-    def the_drain_comes(runtime: Any) -> httpx.Response:
-        runtime.turn_deps.running_turns.begin_shutdown()
-        turn.cancel()
-        return sse_response(turn_events())
-
+    """`drain_and_close` cancels the running turn, and its session is told to stop before it returns."""
+    streaming = asyncio.Event()
     runtime, sent = await _real_core_dm_world(
-        db_session_factory, monkeypatch, tmp_path, the_drain_comes
+        db_session_factory,
+        monkeypatch,
+        tmp_path,
+        lambda _runtime: streaming_that_never_ends(streaming),
     )
-
-    with pytest.raises(asyncio.CancelledError):
-        await dm_module.handle_direct_message(
+    app, _ = make_orchestrate_app(db_session_factory)
+    app.runtime = runtime
+    turn = asyncio.create_task(
+        dm_module.handle_direct_message(
             runtime,
             {
                 "type": "message",
@@ -992,7 +990,14 @@ async def test_a_private_chat_turn_cancelled_by_the_shutdown_has_its_session_int
             },
             team_id=_TEAM,
         )
+    )
+    await asyncio.wait_for(streaming.wait(), timeout=10)
+    socket = MagicMock()
+    socket.close = AsyncMock()
 
+    await app.drain_and_close(socket)
+
+    assert turn.cancelled()
     assert "user.interrupt" in [event["type"] for body in sent for event in body["events"]], (
         "the cancelled turn's session was told to stop"
     )

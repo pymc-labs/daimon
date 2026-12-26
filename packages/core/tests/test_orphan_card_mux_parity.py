@@ -256,6 +256,26 @@ async def test_missing_consumed_status_keeps_the_sdk_none_default(
     after.assert_consumed()
 
 
+@pytest.mark.parametrize(
+    ("status", "known"),
+    [
+        ("running", True),
+        ("rescheduling", True),
+        ("terminated", False),
+        (None, False),
+        ("future-provider-status", False),
+    ],
+)
+async def test_only_a_running_session_is_known_to_be_running(
+    status: str | None, known: bool
+) -> None:
+    after = ScriptedTransport()
+    after.queue(*replies({"status": status}, scenario="current"))
+    async with after.client() as new:
+        turn = await orphan_card.read_orphan_turn(new, row())
+    assert (turn.finished, turn.known) == (False, known)
+
+
 async def test_sdk_read_retries_and_then_replays_without_mutating_client_policy() -> None:
     after = ScriptedTransport()
     after.queue(*replies({"status": "idle"}, scenario="current", retry=True))

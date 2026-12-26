@@ -5,6 +5,7 @@ tests that drive `_orchestrate` / `_run_thread_turn`.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Callable
 from decimal import Decimal
@@ -186,3 +187,15 @@ def register_thread(
         return CallbackResult(payload={"ok": True, "messages": found, "has_more": False})
 
     mock.get(_REPLIES_URL, callback=answer, repeat=repeat)  # pyright: ignore[reportUnknownMemberType]
+
+
+class _NeverEnds(httpx.AsyncByteStream):
+    async def __aiter__(self) -> Any:
+        yield b""
+        await asyncio.Event().wait()
+
+
+def streaming_that_never_ends(started: asyncio.Event) -> httpx.Response:
+    """An event stream that opens and then says nothing: a turn left running at shutdown."""
+    started.set()
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_NeverEnds())

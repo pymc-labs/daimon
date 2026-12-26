@@ -41,8 +41,9 @@ class OrphanTurn:
     """What the provider says of a dead process's turn.
 
     `finished`: its session is idle and waits for nothing, so there is nothing to interrupt.
-    `text`: the answer of a successful current turn, if it holds one. `known`: false when
-    the provider did not answer; the turn then counts as not finished.
+    `text`: the answer of a successful current turn, if it holds one. `known`: true only when
+    the provider said the turn runs or waits for approval. A terminated or unreported
+    session, or a failed read, is not known: its card may still hold the answer.
     """
 
     finished: bool
@@ -73,7 +74,9 @@ async def read_orphan_turn(anthropic_client: AsyncAnthropic, row: ThreadSessionR
             # Match SDK partial replies; recovery consumes only status here.
             session = construct_type_unchecked(value=native, type_=BetaManagedAgentsSession)
             if session.status != "idle":
-                return OrphanTurn(False)
+                # Only a positive "running" counts as known: a card may still
+                # hold a finished answer under a terminated or unreported session.
+                return OrphanTurn(False, known=session.status in ("running", "rescheduling"))
             events = await turn_io(anthropic_client, row.ma_session_id, scope=scope).replay(
                 timeout_s=4
             )

@@ -1418,16 +1418,13 @@ class DaimonBot(commands.Bot):
         # marker stays for the next process's orphan sweep, and a DM interrupts
         # its own session (`RunningTurns.is_drain_cancel`).
         self.turn_queue.stop_dispatch()
-        self.runtime.turn_deps.running_turns.begin_shutdown()
-        tasks = self._running_turn_tasks()
-        if tasks:
-            log.info("discord.drain_cancelling", turns=len(tasks))
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=_DRAIN_CLEANUP_S)
-            if pending:
-                log.warning("discord.drain_turn_cleanup_pending", remaining=len(pending))
+        cancelled, pending = await self.runtime.turn_deps.running_turns.cancel_for_shutdown(
+            self._running_turn_tasks(), timeout=_DRAIN_CLEANUP_S
+        )
+        if cancelled:
+            log.info("discord.drain_cancelling", turns=cancelled)
+        if pending:
+            log.warning("discord.drain_turn_cleanup_pending", remaining=pending)
 
         # Both retained lifecycle writes and confirmation edits need the HTTP
         # client. Share one deadline so either kind cannot extend shutdown.

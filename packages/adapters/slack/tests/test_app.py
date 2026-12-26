@@ -33,6 +33,7 @@ from aioresponses import CallbackResult, aioresponses
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsSession
 from cryptography.fernet import Fernet
+from daimon.adapters.slack import app as app_module
 from daimon.adapters.slack.admin import SlackRequester
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
@@ -87,7 +88,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from yarl import URL
 
 from .conftest import shown_text
-from .harness import make_orchestrate_app
+from .harness import make_orchestrate_app, streaming_that_never_ends
 
 _tool_use_block = partial(ToolUseBlock, kind="tool_use", type="agent.tool_use", name="bash")
 
@@ -7622,22 +7623,21 @@ async def test_a_model_search_from_an_unverified_asker_or_another_select_lists_n
     panel.assert_not_awaited()
 
 
-async def test_a_turn_cancelled_by_the_shutdown_drain_keeps_its_marker(
+async def test_a_turn_still_running_after_the_drain_grace_keeps_its_marker(
     db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
 ) -> None:
-    """The next process reads the card and the provider's result through the marker."""
+    """`drain_and_close` cancels it before the clients close; the next process finds it by its marker."""
     from daimon.core.stores.identity import get_or_create_platform_principal
     from daimon.testing.ma import resolved_agent_env_router
     from daimon.testing.ma_models import ma_environment
-    from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import (
         json_body,
         list_response,
         make_fake_memory_store_handler,
         send_events_response,
-        sse_response,
     )
 
     team_id = "T_DRAIN_CANCEL"
@@ -7668,14 +7668,7 @@ async def test_a_turn_cancelled_by_the_shutdown_drain_keeps_its_marker(
         )
         return httpx.Response(200, json=row.model_dump(mode="json"))
 
-    turns: list[SlackApp] = []
-    drained = asyncio.current_task()
-    assert drained is not None
-
-    def the_drain_comes_while_the_answer_streams(_r: httpx.Request, _m: object) -> httpx.Response:
-        turns[0].runtime.turn_deps.running_turns.begin_shutdown()
-        drained.cancel()  # the process is stopping: the task that runs the turn is cancelled
-        return sse_response(turn_events())
+    streaming = asyncio.Event()
 
     router.add("POST", r"/v1/sessions", session_row)
     router.add("GET", r"/v1/sessions/sess-drain-001", session_row)
@@ -7683,11 +7676,11 @@ async def test_a_turn_cancelled_by_the_shutdown_drain_keeps_its_marker(
     router.add(
         "GET",
         r"/v1/sessions/sess-drain-001/events/stream",
-        the_drain_comes_while_the_answer_streams,
+        lambda _r, _m: streaming_that_never_ends(streaming),
     )
     router.add("GET", r"/v1/sessions/sess-drain-001/events", lambda _r, _m: list_response([]))
     app, _ = make_orchestrate_app(db_session_factory, provider=router.dispatch)
-    turns.append(app)
+    monkeypatch.setattr(app_module, "_DRAIN_GRACE_S", 0.05)
 
     event: dict[str, Any] = {
         "type": "app_mention",
@@ -7697,8 +7690,8 @@ async def test_a_turn_cancelled_by_the_shutdown_drain_keeps_its_marker(
         "user": "U_DRAIN",
         "text": "<@U_BOT> hello",
     }
-    with pytest.raises(asyncio.CancelledError):
-        await app._orchestrate(  # pyright: ignore[reportPrivateUsage]
+    turn = asyncio.create_task(
+        app._orchestrate(  # pyright: ignore[reportPrivateUsage]
             event,
             team_id=team_id,
             channel="C_TEST",
@@ -7706,6 +7699,13 @@ async def test_a_turn_cancelled_by_the_shutdown_drain_keeps_its_marker(
             web_client=fake_slack_web_client.client,
             tenant_id=tenant_id,
         )
+    )
+    await asyncio.wait_for(streaming.wait(), timeout=10)
+    socket = MagicMock()
+    socket.close = AsyncMock()
+    await app.drain_and_close(socket)
+    assert turn.cancelled()
+    socket.close.assert_awaited_once()
 
     orphans = await list_orphaned_turns(db_session, platform="slack")
     assert [o.thread_id for o in orphans] == [thread_ts]
