@@ -89,7 +89,11 @@ from daimon.core.stores.connections import (
 )
 from daimon.core.stores.domain import AgentMcpCredentialRow, ConnectorTokenRow, TenantRow
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import SERVER_SEPARATOR
+from daimon.core.tool_safety import (
+    SERVER_SEPARATOR,
+    ResolvedAgentToolRule,
+    stricter_agent_tool_rule,
+)
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -97,6 +101,7 @@ log = structlog.get_logger(__name__)
 
 #: How long a server that does not answer has until an admin reviews its tools.
 APPROVE_FOR: Final = timedelta(days=7)
+_ASK: Final = ResolvedAgentToolRule(rule="ask")
 
 
 class NotYet(Exception):
@@ -201,7 +206,7 @@ async def keep_data_servers(
             for conn in await store.list_connections(session, tenant_id=tenant_id)
             if conn.signed_server is not None and not conn.withdrawn
         }
-        for server, reads in declared.reads_of(deps.settings.mcp_identity):
+        for server, reads, changes in declared.kinds_of(deps.settings.mcp_identity):
             if (conn := found.get(server.name)) is None:
                 continue
             rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
@@ -212,7 +217,7 @@ async def keep_data_servers(
                 if listed and str(agent.id) not in kept:
                     place = await Place.read(session, deps, tenant_id, agent)
                     if not place.late:
-                        await place.keep(server, reads, conn, agent)
+                        await place.keep(server, reads, changes, conn, agent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +450,7 @@ class Place:
         self,
         server: SignedIdentityServer,
         reads: Collection[str],
+        changes: Collection[str],
         conn: ConnectionRow,
         agent: BetaManagedAgentsAgent,
     ) -> None:
@@ -454,7 +460,13 @@ class Place:
         only_read = {f"{server.name}{SERVER_SEPARATOR}{tool}": "read" for tool in reads}
         effects = {**safety.policy.effects, **only_read}
         policy = safety.policy.model_copy(update={"effects": effects})
-        safety = safety.model_copy(update={"policy": policy, "asked": False})
+        # What the declaration calls a change asks first, whatever its name says and also where
+        # tool safety is off. A stricter rule of the agent's stays.
+        rules = dict(safety.rules)
+        for tool in changes:
+            if (rule := stricter_agent_tool_rule(rules.get(tool), _ASK)) is not None:
+                rules[tool] = rule
+        safety = safety.model_copy(update={"policy": policy, "asked": False, "rules": rules})
         noted = {"entry": None, "connection_id": conn.id, "safety": safety.model_dump(mode="json")}
         await moves.save(self.session, says.model_copy(update=noted))
         await self._let_in(conn)

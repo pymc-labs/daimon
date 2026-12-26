@@ -26,11 +26,16 @@ from daimon.adapters.mcp.personal_decision import PersonalRefused
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools import agent_chat, agent_company_data
 from daimon.adapters.mcp.tools._hub_budget import StampArrival
-from daimon.adapters.mcp.tools.agent_company_data import BUSY, NEW_CONVERSATION, NOT_A_PERSON
+from daimon.adapters.mcp.tools.agent_company_data import (
+    BUSY,
+    NEW_CONVERSATION,
+    NOT_A_PERSON,
+)
 from daimon.core.after_company_data import AFTER_COMPANY_DATA_REFUSAL
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
 from daimon.core.company_data_calls import CallLog
 from daimon.core.connections import calls, declared, review
+from daimon.core.connections.agent_use import NOT_YOURS_ALONE
 from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHAT_SESSION,
@@ -43,10 +48,11 @@ from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.mcp_identity import generate_signing_key, identity_signer
 from daimon.core.membership import Membership
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import connections
+from daimon.core.stores import agent_owners, connections
+from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.company_data_changes import set_switch
-from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.session_settle_state import has_read_company_data
@@ -507,6 +513,51 @@ async def test_the_declarations_list_of_agents_does_not_count(chat: Setup) -> No
     bearer = await chat.token()
     for server in ("company", "other"):
         assert await chat.read(bearer, server=server) == (False, "9 clicks")
+
+
+async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat: Setup) -> None:
+    """No card asks the person in their own app, so a member who can change the agent must not
+    get their data by it. Their own agent, and one only admins change, read as before."""
+    bearer = await chat.token()
+    ids = {"tenant_id": chat.room.tenant_id, "agent_id": chat.agent}
+    async with chat.room.sessions.begin() as db:
+        tenant = await get_tenant(db, chat.room.tenant_id)
+        assert tenant is not None
+        principal = await make_platform_principal(
+            db, platform="discord", external_id="730000000000005003", tenant=tenant
+        )
+        member = principal.account_id
+        await agent_owners.record_creator(db, **ids, account_id=member)
+
+    async def refused_with_a_next_step() -> bool:
+        change = {"tool": "edit", "arguments": {"title": "Plan"}}
+        said = [
+            await chat.read(bearer),
+            await chat.call("prepare_company_data_change", bearer, **change),
+        ]
+        return all(refused and NOT_YOURS_ALONE in text for refused, text in said)
+
+    assert await refused_with_a_next_step(), "a member can change it"
+    stamp = chat.metadata.pop(MA_METADATA_KEY_PRIVATE_DM)
+    assert await refused_with_a_next_step(), "a conversation begun since has no stamp"
+    chat.metadata[MA_METADATA_KEY_PRIVATE_DM] = stamp
+
+    async def give_to(owner: uuid.UUID) -> None:
+        async with chat.room.sessions.begin() as db:
+            await agent_owners.set_owner(db, **ids, owner_account_id=owner, source="created")
+
+    async with chat.room.sessions.begin() as db:
+        # What erasing the owner's account leaves.
+        await db.execute(text("UPDATE agent_owner SET owner_account_id = NULL"))
+    assert await refused_with_a_next_step(), "nobody can say who can change it"
+    assert "tools/call" not in chat.seen
+
+    await give_to(chat.person.account_id)
+    assert await chat.read(bearer) == (False, "9 clicks"), "the person's own agent"
+    async with chat.room.sessions.begin() as db:
+        await set_role(db, member, Role.ADMIN)
+    await give_to(member)
+    assert await chat.read(bearer) == (False, "9 clicks"), "an admin's"
 
 
 async def test_listed_reads_include_inputs_and_a_change_waits_for_its_own_tools(

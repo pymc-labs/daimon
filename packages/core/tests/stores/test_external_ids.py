@@ -3,18 +3,21 @@ with no account yet, their erasure, and the carry-over of the GitHub links."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import pytest
 from daimon.core._models import Account, AccountExternalId, AccountGitHubLink, GitHubUserLink
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
 from daimon.core.stores import external_ids as store
-from daimon.core.stores import github_links
+from daimon.core.stores import github_links, workspace_members
 from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -96,6 +99,233 @@ async def test_a_held_tie_moves_to_the_account_once_it_exists_unless_it_has_its_
     ), "nothing stays held"
 
 
+async def _hold(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    user: str,
+    *ties: tuple[str, str],
+    platform: str = "discord",
+) -> None:
+    """Hold imported ties for a chat user with no account, as the import writes them."""
+    for kind, value in ties:
+        tie = ExternalId(kind, value, store.IMPORTED, None, platform, user)
+        assert (
+            await store.add_if_free(session, tenant_id=tenant_id, account_id=None, tie=tie) is None
+        )
+
+
+async def _first_message(
+    session: AsyncSession, tenant_id: uuid.UUID, user: str, *, platform: str = "discord"
+) -> uuid.UUID:
+    return (
+        await get_or_create_platform_principal(
+            session, tenant_id=tenant_id, platform=platform, external_id=user
+        )
+    ).account_id
+
+
+async def _links(session: AsyncSession, account_id: uuid.UUID) -> dict[str, str]:
+    found = {k: await store.get(session, account_id=account_id, kind=k) for k in (EMAIL, GITHUB)}
+    return {k: tie.value for k, tie in found.items() if tie is not None}
+
+
+async def _held(
+    session: AsyncSession, tenant_id: uuid.UUID, user: str, *, platform: str = "discord"
+) -> dict[str, str]:
+    ties = await store.held(session, tenant_id=tenant_id, platform=platform, platform_user_id=user)
+    return {tie.kind: tie.value for tie in ties}
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_new_account_takes_the_links_held_for_its_chat_id_and_no_others(
+    db_session: AsyncSession, platform: Literal["discord", "slack", "teams"]
+) -> None:
+    tenant = await make_tenant(db_session, platform=platform)
+    other = await make_tenant(db_session, platform=platform)
+    await _hold(
+        db_session, tenant.id, "1", (EMAIL, "a@example.com"), (GITHUB, "42"), platform=platform
+    )
+    await _hold(db_session, tenant.id, "2", (EMAIL, "b@example.com"), platform=platform)
+    await _hold(db_session, other.id, "1", (EMAIL, "c@example.com"), platform=platform)
+
+    account = await _first_message(db_session, tenant.id, "1", platform=platform)
+
+    assert await _links(db_session, account) == {EMAIL: "a@example.com", GITHUB: "42"}
+    email = await store.get(db_session, account_id=account, kind=EMAIL)
+    assert email is not None and (email.how, email.platform, email.platform_user_id) == (
+        store.IMPORTED,
+        platform,
+        "1",
+    )
+    assert await _held(db_session, tenant.id, "1", platform=platform) == {}
+    assert await _held(db_session, tenant.id, "2", platform=platform) == {EMAIL: "b@example.com"}
+    assert await _held(db_session, other.id, "1", platform=platform) == {EMAIL: "c@example.com"}
+
+
+async def test_the_links_move_in_the_accounts_own_transaction(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as writer:
+        tenant = await make_tenant(writer)
+        await _hold(writer, tenant.id, "1", (EMAIL, "a@example.com"))
+    async with sessions() as undone:
+        account = await _first_message(undone, tenant.id, "1")
+        assert await _links(undone, account) == {EMAIL: "a@example.com"}
+        await undone.rollback()
+    async with sessions() as reader:
+        assert await _held(reader, tenant.id, "1") == {EMAIL: "a@example.com"}
+        assert await _links(reader, account) == {}
+
+
+async def test_two_first_messages_at_once_make_one_account_with_its_links(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as writer:
+        tenant = await make_tenant(writer)
+        await _hold(writer, tenant.id, "1", (EMAIL, "a@example.com"), (GITHUB, "42"))
+
+    async def second() -> uuid.UUID:
+        async with sessions.begin() as session:
+            return await _first_message(session, tenant.id, "1")
+
+    async with sessions() as first:
+        account = await _first_message(first, tenant.id, "1")
+        waiting = asyncio.create_task(second())
+        async with sessions() as watcher:
+            # The second message waits on the first one's uncommitted chat id.
+            while not await watcher.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO platform_principals%'"
+                )
+            ):
+                assert not waiting.done(), "the second message must wait for the first"
+                await watcher.rollback()
+                await asyncio.sleep(0.01)
+        await first.commit()
+    assert await waiting == account
+    async with sessions() as reader:
+        assert await _links(reader, account) == {EMAIL: "a@example.com", GITHUB: "42"}
+        assert await _held(reader, tenant.id, "1") == {}
+
+
+async def test_an_email_held_for_two_chat_ids_goes_to_neither(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    await _hold(db_session, tenant.id, "1", (EMAIL, "same@example.com"), (GITHUB, "42"))
+    await _hold(db_session, tenant.id, "2", (EMAIL, "same@example.com"))
+    for user, own in (("1", {GITHUB: "42"}), ("2", {})):
+        account = await _first_message(db_session, tenant.id, user)
+        assert await _links(db_session, account) == own
+        assert await _held(db_session, tenant.id, user) == {EMAIL: "same@example.com"}
+
+
+async def test_an_email_another_account_has_stays_with_it(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    ana = await make_account(db_session, tenant=tenant)
+    own = ExternalId(EMAIL, "Taken@Example.com", "admin", status="broken")
+    await store.link(db_session, tenant_id=tenant.id, account_id=ana.id, tie=own)
+    await _hold(db_session, tenant.id, "1", (EMAIL, "taken@example.com"), (GITHUB, "42"))
+
+    account = await _first_message(db_session, tenant.id, "1")
+
+    assert await _links(db_session, account) == {GITHUB: "42"}
+    assert await _held(db_session, tenant.id, "1") == {EMAIL: "taken@example.com"}
+    assert await _links(db_session, ana.id) == {EMAIL: "Taken@Example.com"}
+
+
+async def test_a_removed_link_stays_removed_when_the_person_leaves_and_comes_back(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    who = {"tenant_id": tenant.id, "platform_user_id": "1", "now": NOW}
+    await _hold(db_session, tenant.id, "1", (EMAIL, "a@example.com"), (GITHUB, "42"))
+    account = await _first_message(db_session, tenant.id, "1")
+    assert await store.unlink(db_session, account_id=account, kind=EMAIL) == "a@example.com"
+
+    await workspace_members.delete_member(db_session, **who)
+    await workspace_members.upsert_member(db_session, **who, is_admin=False)
+
+    assert await _first_message(db_session, tenant.id, "1") == account
+    assert await _links(db_session, account) == {GITHUB: "42"}
+
+
+@pytest.mark.parametrize("moved", [True, False])
+async def test_a_link_does_not_come_back_after_the_account_is_deleted(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], moved: bool
+) -> None:
+    """`moved=False`: the links were held when the person already had their account."""
+    tenant = await make_tenant(db_session)
+    if moved:
+        await _hold(db_session, tenant.id, "1", (EMAIL, "a@example.com"))
+    account = await _first_message(db_session, tenant.id, "1")
+    if not moved:
+        await _hold(db_session, tenant.id, "1", (EMAIL, "a@example.com"))
+    assert await _links(db_session, account) == ({EMAIL: "a@example.com"} if moved else {})
+    await db_session.commit()
+
+    await purge_account(doors=(), confirmation=None, sm=db_session_factory, account_id=account)
+
+    again = await _first_message(db_session, tenant.id, "1")
+    assert again != account
+    assert await _links(db_session, again) == {}
+    assert await _held(db_session, tenant.id, "1") == {}
+
+
+@pytest.mark.parametrize("on_account", [True, False])
+async def test_an_erased_link_does_not_come_back_through_a_second_chat_id(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], on_account: bool
+) -> None:
+    """The erased person had the email on their account, or held for their own chat ids."""
+    tenant, other = await make_tenant(db_session), await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    for user in ("1", "2"):
+        await make_platform_principal(
+            db_session, platform="discord", external_id=user, tenant=tenant, account=account
+        )
+    if on_account:
+        tie = ExternalId(EMAIL, "Same@example.com", store.IMPORTED, None, "discord", "1")
+        await store.link(db_session, tenant_id=tenant.id, account_id=account.id, tie=tie)
+    else:
+        for user in ("1", "2"):
+            await _hold(db_session, tenant.id, user, (EMAIL, "same@example.com"))
+    await _hold(db_session, tenant.id, "3", (EMAIL, "same@example.com"), (GITHUB, "42"))
+    await _hold(db_session, other.id, "3", (EMAIL, "same@example.com"))
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
+
+    assert preview.pending_identity_links.count == report.db.pending_identity_links
+    assert report.db.pending_identity_links == (1 if on_account else 3), "each row once"
+    assert await _held(db_session, other.id, "3") == {EMAIL: "same@example.com"}
+    second = await _first_message(db_session, tenant.id, "3")
+    assert await _links(db_session, second) == {GITHUB: "42"}
+
+
+async def test_an_erased_github_sign_in_does_not_come_back_through_a_second_chat_id(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A sign-in made after the copy migration has no row in `account_external_ids`."""
+    tenant = await make_tenant(db_session)
+    account = await _first_message(db_session, tenant.id, "1")
+    await _github_link(db_session, account, 42)
+    await _hold(db_session, tenant.id, "2", (GITHUB, "42"))
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=account)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account
+    )
+
+    assert (preview.pending_identity_links.count, report.db.pending_identity_links) == (1, 1)
+    second = await _first_message(db_session, tenant.id, "2")
+    assert await _links(db_session, second) == {}
+
+
 async def test_add_if_free_never_replaces_a_tie_or_a_held_tie(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -137,11 +367,11 @@ async def test_erasure_counts_and_removes_a_persons_ties_and_held_ties(
     who = {"tenant_id": tenant.id, "platform": "discord", "platform_user_id": "730000000000000002"}
     await store.hold(db_session, **who, tie=ExternalId(EMAIL, "b@x", "imported"))
     assert await store.count_for_account(db_session, account_id=account.id) == 1
-    assert await store.count_pending_for_platform_user(db_session, **who) == 1
+    assert await _held(db_session, tenant.id, "730000000000000002") == {EMAIL: "b@x"}
     assert await store.delete_for_account(db_session, account_id=account.id) == 1
     assert await store.delete_pending_for_platform_user(db_session, **who) == 1
     assert await store.count_for_account(db_session, account_id=account.id) == 0
-    assert await store.count_pending_for_platform_user(db_session, **who) == 0
+    assert await _held(db_session, tenant.id, "730000000000000002") == {}
 
 
 async def _github_link(
@@ -310,12 +540,9 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
     ).db
     assert (preview.account_external_ids.count, preview.pending_identity_links.count) == (1, 1)
     assert (report.account_external_ids, report.pending_identity_links) == (1, 1)
-    assert (
-        await store.count_pending_for_platform_user(
-            db_session, **held, platform_user_id="730000000000000006"
-        )
-        == 1
-    ), "another person's held tie stays"
+    assert await _held(db_session, tenant.id, "730000000000000006") == {GITHUB: "2"}, (
+        "another person's held tie stays"
+    )
 
 
 @pytest.mark.parametrize(
