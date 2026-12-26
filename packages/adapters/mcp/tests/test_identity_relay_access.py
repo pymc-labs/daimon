@@ -297,10 +297,13 @@ async def test_a_new_session_lists_tools_after_its_room_is_written(
     upstream = _UpstreamWithoutTools() if place == "marked" else _UpstreamWithTools()
     room_read = asyncio.Event()
     lookups = 0
+    # A bound turn's room is its turn row, which a lookup reads after the session row: count
+    # that read, so the row lands only when a lookup has really missed it.
+    room_table = "SELECT turn_origins." if place == "bound-turn" else "SELECT thread_sessions.id"
 
     def observe(_conn: object, _cursor: object, statement: str, *_: object) -> None:
         nonlocal lookups
-        if statement.startswith("SELECT thread_sessions.id"):
+        if statement.startswith(room_table):
             lookups += 1
             if lookups == (1 if auth == "signed" else 2):
                 room_read.set()
