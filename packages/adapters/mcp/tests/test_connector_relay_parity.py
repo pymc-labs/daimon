@@ -103,7 +103,6 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import (
-    agent_mcp_credentials,
     agent_tool_rules,
     connection_moves,
     connections,
@@ -133,6 +132,7 @@ from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.shared_connections import moved_row
+from daimon.testing.stored_rows import mark_flow_completed, upsert_credential
 from daimon.testing.wire import compare_wire, recorded_transport
 from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
@@ -1057,7 +1057,7 @@ async def _sign_in(
             scope=None,
         )
         if finished:
-            await mcp_oauth_flows.mark_flow_completed(session, state=flow, now=now)
+            await mark_flow_completed(session, state=flow, now=now)
 
 
 async def _credential_request(
@@ -1200,7 +1200,7 @@ async def test_nothing_goes_out_without_a_key_to_a_server_known_to_need_one(
         ]  # fmt: skip
     elif known == "unread-key":
         async with rig.sessions.begin() as session:
-            await agent_mcp_credentials.upsert_credential(
+            await upsert_credential(
                 session,
                 tenant_id=rig.tenant_id,
                 agent_id=rig.agent_id,

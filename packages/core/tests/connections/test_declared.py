@@ -568,6 +568,7 @@ async def test_a_workspace_that_is_made_has_the_connections_that_name_it(
 
 #: Who makes a workspace that no operator's server names.
 NO_SERVERS = {
+    "adapters/cli/commands/selfhosted.py": "the command line's own workspace",
     "core/defaults/apply.py": "the command line's own workspace",
     "core/smoke.py": "a workspace of the smoke check",
     "core/evals/eval_tenant.py": "a workspace of the evals",

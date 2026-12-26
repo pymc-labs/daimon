@@ -9,7 +9,6 @@ import pytest
 from daimon.core import retention
 from daimon.core._models import (
     AgentChatBundle,
-    Connection,
     ConnectorToken,
     DirectMessageConversation,
     DoorOffer,
@@ -38,7 +37,7 @@ from daimon.testing.factories import (
     make_web_person,
 )
 from daimon.testing.mcp_sign_ins import record_sign_in, store_token
-from sqlalchemy import delete, event, select, text, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -220,7 +219,7 @@ async def test_a_token_with_no_finished_sign_in_goes_after_a_day(
     assert set(await db_session.scalars(select(ConnectorToken.id))) == kept
 
 
-async def test_a_sign_in_to_a_connection_stays_and_goes_with_the_connection(
+async def test_a_sign_in_to_a_connection_survives_the_sweep(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
@@ -241,12 +240,12 @@ async def test_a_sign_in_to_a_connection_stays_and_goes_with_the_connection(
     owner = {"tenant_id": account.tenant_id, "account_id": account.id, "agent_id": conn.id}
     row = await store_token(db_session, make_fernet(), url=conn.url, now=old, **owner)
 
-    await sweep(db_session_factory, settings, now=NOW)
-    assert list(await db_session.scalars(select(ConnectorToken.id))) == [row]
+    other = {**owner, "agent_id": uuid.uuid4()}
+    await store_token(db_session, make_fernet(), url=conn.url, now=old, **other)
 
-    await db_session.execute(delete(Connection).where(Connection.id == conn.id))
     await sweep(db_session_factory, settings, now=NOW)
-    assert list(await db_session.scalars(select(ConnectorToken.id))) == []
+
+    assert list(await db_session.scalars(select(ConnectorToken.id))) == [row]
 
 
 async def test_a_signed_in_persons_token_survives_the_request_sweep(

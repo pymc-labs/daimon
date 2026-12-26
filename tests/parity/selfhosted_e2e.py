@@ -190,6 +190,7 @@ class E2E:
 
     sessionmaker: async_sessionmaker[AsyncSession]
     deps: Any
+    settings: Settings
     tenant_id: uuid.UUID
     account_id: uuid.UUID
     gateway: FakeModelServer
@@ -505,7 +506,9 @@ async def _on_ports(
         providers.write_text(PROVIDERS.format(url=gateway_url))
         await stack.enter_async_context(serve_app(mcp_app, port=mcp_port))
         home = tmp_path / "home"
-        kit = E2E(sm, deps, tenant.id, account.id, gateway, pi, home, harness_port, agent.ref.id)
+        kit = E2E(
+            sm, deps, settings, tenant.id, account.id, gateway, pi, home, harness_port, agent.ref.id
+        )
         stack.push_async_callback(kit.stop_harness)
         await kit.start_harness()
         async with httpx.AsyncClient() as http:

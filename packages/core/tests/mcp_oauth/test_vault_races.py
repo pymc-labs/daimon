@@ -184,6 +184,7 @@ async def _put_grant(client: AsyncAnthropic) -> None:
         client,
         vault_id=_VAULT,
         grants=(_grant_row(fernet, version=_NOW),),
+        shared_urls=(_URL,),
         fernet=fernet,
         scope=Scope.legacy_host_authorized(call_site="test"),
     )

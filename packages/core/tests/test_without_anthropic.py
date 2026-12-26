@@ -246,7 +246,7 @@ async def test_a_fork_of_an_agent_without_tools_has_none(
     await db_session.commit()
     scope = resource_scope(tenant_id=str(tenant.id))
     await reconcile_tenant_defaults(
-        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, door_names=frozenset()
+        client, db_session_factory, DEFAULTS_ROOT, tenant_id=tenant.id, settings=None
     )
     agents = SelfHostedAgents(db_session_factory)
     default = await agents.resolve(scope, "default")
@@ -263,7 +263,7 @@ async def test_a_fork_of_an_agent_without_tools_has_none(
         tenant_id=tenant.id,
         source_name="talker",
         new_name="copy",
-        public_url=None,
+        settings=None,
         subject=Subject(is_admin=True),
         default_agent_name="default",
     )
