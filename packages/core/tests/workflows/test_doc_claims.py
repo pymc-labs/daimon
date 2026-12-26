@@ -759,10 +759,14 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "Its agent can run on Claude, OpenAI or Gemini.": _DATA_HOSTED,
     "Self-hosted agents can't use company data.": _DATA_REFUSED[3],
     "A step on OpenAI needs its built-in tools approved": _SHELL,
-    "The agent must be allowed to use that server": _DATA
+    "The agent must be allowed to use connections": _DATA
     + "test_running_step_loses_the_data_server_at_once",
     "The step changes company data only through `writes_to`": _DATA_WRITES,
     "A `writes` setting is not enough.": _DATA_WRITES[1],
+    "List each tool in the step's `tools`": _DATA_REFUSED[0],
+    "The scope stands in for the server's card": _DATA_WRITES[0],
+    "A read needs Full access.": _DATA_PUBLISH
+    + "test_a_level_that_asks_rules_out_a_read_but_no_scoped_change",
     "Actions that need a person, file edits and personal Google tools stay closed.": (
         _DATA_WRITES[0],
         _DATA_REFUSED[0],
