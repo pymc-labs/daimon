@@ -42,6 +42,7 @@ from daimon.adapters.mcp.file_access import FileDesk
 from daimon.adapters.mcp.hub.identity import (
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
+    workspaces_now,
 )
 from daimon.adapters.mcp.resource_ports import mcp_scope, walk_sessions
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -102,7 +103,6 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.session_settle_state import conversation_grant_of
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.workspace_members import list_chat_standings
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
@@ -179,18 +179,11 @@ async def _agents_by_tenant(
     A hub call runs outside every channel, so an isolated channel's own agents
     are neither listed nor resolvable here, except for an admin of that
     workspace (the isolation exemption in their own hub). A tenant whose access policy can't
-    be read is left out whole, so one bad workspace doesn't hide the others. So is one
-    whose member list no longer has the caller, from the next call on.
+    be read is left out whole, so one bad workspace doesn't hide the others. So is one the
+    caller left (`workspaces_now`).
     """
     async with runtime.session_factory() as session:
-        standings = await list_chat_standings(
-            session, people=[(t.tenant_id, t.account_id) for t in hub.tenants]
-        )
-    tenants = [
-        t
-        for t in hub.tenants
-        if (standing := standings.get((t.tenant_id, t.account_id))) is None or standing.admitted
-    ]
+        tenants = await workspaces_now(session, hub)
     by_id = await list_agents_by_tenants(
         runtime.client,
         tenant_ids=[t.tenant_id for t in tenants],

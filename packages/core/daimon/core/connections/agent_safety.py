@@ -23,10 +23,10 @@ from daimon.core.confirmation import CHANGE_VALUES_LIMIT, ConnectionCard, card_w
 from daimon.core.connections.access import Sessions
 from daimon.core.connections.agent_use import (
     UNCHECKED,
-    YOUR_OWN,
     AgentTurn,
     AgentUse,
     agent_use,
+    ask_in_person,
     for_yes,
     pick,
     turn_on_record,
@@ -230,7 +230,7 @@ async def connection_card(
     no card names it. A change the server declares a card for gets that card."""
     if call.tool_name in CONNECTION_MANAGE_TOOLS:
         if turn.person is None or not turn.asks:
-            return Refused(YOUR_OWN)
+            return Refused(ask_in_person(settings, turn))
         return await manage_card(
             sessions, settings.mcp_identity, client, Actor(turn.person, admin), call
         )

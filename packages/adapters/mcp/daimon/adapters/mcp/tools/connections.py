@@ -32,15 +32,13 @@ from daimon.adapters.mcp.tools.teams._directory import people_here
 from daimon.core.agent_github import agent_name_of
 from daimon.core.connections import calls, inbox, requests, review, views, words
 from daimon.core.connections.agent_use import (
-    IN_AN_APP,
     PRIVATE_ONLY,
     UNKNOWN,
-    YOUR_OWN,
     agent_use,
+    ask_in_person,
     shown_in,
 )
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.deps import hub_address
 from daimon.core.connections.manage_card import CHOOSE, NO_SPACE, NOTHING_NAMED
 from daimon.core.connections.model import (
     ADMIN_ONLY,
@@ -58,6 +56,7 @@ from daimon.core.connections.model import (
     shown_address,
     shown_host,
 )
+from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.people import (
     NO_SPACE_MEMBERS,
     ONE_PERSON,
@@ -244,7 +243,7 @@ async def _asker(
     if (asking := await live_asker(runtime, auth)) is not None:
         person = asking.turn.person
         if person is None or not asking.turn.asks or person.account_id != auth.account_id:
-            raise ToolError(IN_AN_APP if asking.turn.in_an_app else YOUR_OWN)
+            raise ToolError(ask_in_person(deps.settings, asking.turn))
         if private and asking.turn.place.hide_personal:
             raise ToolError(PRIVATE_ONLY)
     if card is not None:

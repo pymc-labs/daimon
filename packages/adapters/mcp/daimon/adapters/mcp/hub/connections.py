@@ -21,9 +21,12 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Final
 
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.connection_tools import (
     CHANGES,
     HUB_NOTE,
+    NONE,
+    NONE_TO_ADD,
     READS,
     Connection,
     Found,
@@ -34,6 +37,7 @@ from daimon.adapters.mcp.hub.identity import (
     HUB_AUTH_STATE_KEY,
     HubIdentity,
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
+    workspaces_now,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._hub_labels import HUB_LABELS
@@ -46,6 +50,7 @@ from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Offered, Person
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
+from daimon.core.panel_audit import PanelOutcome, record_panel_write
 from daimon.core.stores.connections import ConnectionRow
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -65,6 +70,9 @@ SEARCH_AFTER: Final = 40
 NAME_LIMIT: Final = 40
 _SEPARATOR: Final = "__"
 _OFF: Final = "Connections are off here. Ask an admin."
+_GUEST: Final = "Guests from another organisation can't add connections here."
+
+_ADDS: Final = frozenset({"add_connection"})
 
 _Work = Callable[[dict[str, Any]], Awaitable[ToolResult]]
 
@@ -94,6 +102,16 @@ class _Tool(Tool):
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:20] or "workspace"
+
+
+def _listed(tenant: HubTenant) -> str:
+    return f"{tenant.workspace_name} ({tenant.workspace_id})"
+
+
+def _called(tenant: HubTenant) -> set[str]:
+    """What a person or their coding tool may call a workspace."""
+    names = (tenant.workspace_name, tenant.workspace_id, _listed(tenant))
+    return {name.casefold() for name in names}
 
 
 def _handles(found: Sequence[tuple[HubTenant, ConnectionRow]]) -> list[str]:
@@ -138,13 +156,14 @@ class ConnectionsHub:
         self._runtime = runtime
         self._deps = deps
 
-    async def _on(self, identity: HubIdentity) -> list[HubTenant]:
-        """The person's workspaces that turned connections on."""
+    async def _on(self, identity: HubIdentity, *, guests: bool = True) -> list[HubTenant]:
+        """The person's workspaces that turned connections on; without `guests`, those where
+        they can add one."""
         settings = self._runtime.settings
         async with self._runtime.session_factory() as session:
             return [
                 t
-                for t in identity.tenants
+                for t in await workspaces_now(session, identity, guests=guests)
                 if (
                     await feature_in(
                         session,
@@ -155,8 +174,11 @@ class ConnectionsHub:
                 ).on
             ]
 
-    async def any_on(self, identity: HubIdentity) -> bool:
-        return bool(await self._on(identity))
+    async def hidden(self, identity: HubIdentity) -> frozenset[str]:
+        """The fixed tools with nothing to do for this person."""
+        if not await self._on(identity):
+            return CAPABILITY_TOOLS["connections"]
+        return frozenset() if await self._on(identity, guests=False) else _ADDS
 
     async def connections(self, identity: HubIdentity) -> list[Connection]:
         """Every connection the person reaches, in every workspace with the feature on."""
@@ -195,29 +217,49 @@ class ConnectionsHub:
         """Who is asking, for the shared tools."""
         identity = await _hub_auth(ctx)
         mine, unread = await self._reached(identity)
+        empty = NONE if mine or await self._on(identity, guests=False) else NONE_TO_ADD
         if unread:
-            return Found(mine, missing=SPACES_UNREAD, notes=(SPACES_UNREAD, HUB_NOTE))
-        return Found(mine, notes=(HUB_NOTE,))
+            notes = (SPACES_UNREAD, HUB_NOTE)
+            return Found(mine, missing=SPACES_UNREAD, empty=empty, notes=notes)
+        return Found(mine, empty=empty, notes=(HUB_NOTE,))
 
     async def add(self, ctx: Context, *, url: str, name: str | None, workspace: str | None) -> str:
         """Add a server for the person alone, in the one workspace they have or name."""
         identity = await _hub_auth(ctx)
-        tenants = await self._on(identity)
+        tenants = await self._on(identity, guests=False)
         if not tenants:
-            raise ToolError(_OFF)
+            raise ToolError(_GUEST if await self._on(identity) else _OFF)
+        named = tenants
         if workspace is not None:
             wanted = workspace.strip().casefold()
-            named = [t for t in tenants if wanted in (t.workspace_name.casefold(), t.workspace_id)]
-        else:
-            named = tenants
+            named = [t for t in tenants if wanted in _called(t)]
         if len(named) != 1:
-            has = ", ".join(f"{t.workspace_name} ({t.workspace_id})" for t in named or tenants)
+            has = ", ".join(_listed(t) for t in named or tenants)
             raise ToolError(
                 f"Ask the person where to add it, then name that as `workspace`: {has}."
             )
         auth = await _auth_for(self._runtime, identity, named[0], None)
-        return await add_connection_impl(
-            self._runtime, auth, origin_context_id=None, url=url, name=name, requested_work=None
+        try:
+            said = await add_connection_impl(
+                self._runtime, auth, origin_context_id=None, url=url, name=name, requested_work=None
+            )
+        except ToolError:
+            await self._record_add(auth, "denied", "add:refused")
+            raise
+        await self._record_add(auth, "allowed", "add:done")
+        return said
+
+    async def _record_add(self, auth: AuthIdentity, outcome: PanelOutcome, reason: str) -> None:
+        """As the web app records its own adds."""
+        assert auth.platform is not None and auth.platform_user_id is not None, "a sign-in has both"
+        await record_panel_write(
+            self._runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            platform=auth.platform,
+            platform_user_id=auth.platform_user_id,
+            op="connection_change",
+            outcome=outcome,
+            reason=reason,
         )
 
     # --- each connection's own tools ----------------------------------------------
@@ -300,8 +342,8 @@ class ConnectionsProvider(Provider):
 
 
 class ConnectionsListMiddleware(Middleware):
-    """Lists the fixed connection tools only to someone with a workspace that turned
-    connections on. A call elsewhere finds nothing to use."""
+    """Lists the fixed connection tools only to someone they can do something for. A call
+    elsewhere finds nothing to use."""
 
     def __init__(self, hub: ConnectionsHub) -> None:
         self._hub = hub
@@ -312,9 +354,10 @@ class ConnectionsListMiddleware(Middleware):
         tools = await call_next(context)
         ctx = context.fastmcp_context
         identity = await ctx.get_state(HUB_AUTH_STATE_KEY) if ctx is not None else None
-        if isinstance(identity, HubIdentity) and not await self._hub.any_on(identity):
-            return [t for t in tools if t.name not in CAPABILITY_TOOLS["connections"]]
-        return tools
+        if not isinstance(identity, HubIdentity):
+            return tools
+        hidden = await self._hub.hidden(identity)
+        return [t for t in tools if t.name not in hidden]
 
 
 def register_hub_connections(mcp: FastMCP, hub: ConnectionsHub) -> None:

@@ -13,7 +13,11 @@ from typing import Any
 
 import httpx
 import pytest
-from daimon.adapters.mcp.connection_tools import CONNECTION_TOOLS, HUB_NOTE
+from daimon.adapters.mcp.connection_tools import (
+    CONNECTION_TOOLS,
+    HUB_NOTE,
+    NONE_TO_ADD,
+)
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
 from daimon.adapters.mcp.hub.connections import NAME_LIMIT, SEARCH_AFTER
@@ -41,7 +45,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.security_audit import list_events
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.stores.workspace_members import upsert_member
+from daimon.core.stores.workspace_members import replace_members, upsert_member
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
     make_account,
@@ -542,6 +546,19 @@ async def test_a_workspace_with_connections_off_offers_and_runs_nothing(
     assert hub.server.listed == 0 and await hub.records(ana.tenant_id) == []
 
 
+async def _in_chat(
+    sm: async_sessionmaker[AsyncSession], user: str, who: HubTenant, platform: str = "discord"
+) -> None:
+    """The chat account `who` signs in with."""
+    async with sm.begin() as session:
+        tenant = await get_tenant(session, who.tenant_id)
+        account = await get_account(session, who.account_id)
+        assert tenant is not None and account is not None
+        await make_platform_principal(
+            session, platform=platform, external_id=user, tenant=tenant, account=account
+        )
+
+
 async def _added(
     sm: async_sessionmaker[AsyncSession], *people: HubTenant
 ) -> list[tuple[str, uuid.UUID | None]]:
@@ -561,15 +578,8 @@ async def test_a_coding_tool_adds_a_connection_for_its_person_alone_and_runs_it(
     """No admin and no card: the coding tool asked its person before the call."""
     hub = Hub(sessionmaker, Server(["search"]), platform)
     ana, ben = await _workspace(sessionmaker, "Acme", members=2, platform=platform)
-    async with sessionmaker.begin() as session:
-        tenant = await get_tenant(session, ana.tenant_id)
-        assert tenant is not None
-        for user, person in (("ana", ana), ("ben", ben)):
-            account = await get_account(session, person.account_id)
-            assert account is not None
-            await make_platform_principal(
-                session, platform=platform, external_id=user, tenant=tenant, account=account
-            )
+    await _in_chat(sessionmaker, "ana", ana, platform)
+    await _in_chat(sessionmaker, "ben", ben, platform)
     hub.people |= {"ana": [ana], "ben": [ben]}
 
     async with hub.serving():
@@ -579,11 +589,18 @@ async def test_a_coding_tool_adds_a_connection_for_its_person_alone_and_runs_it(
             "ana", "use_tool", {"connection": "docs", "tool": "search", "arguments": {}}
         )
         his = _direct(await hub.names("ben"))
+        again, refused = await hub.call("ana", "add_connection", {"url": URL})
 
-    assert not failed and "docs" in said, said
+    assert (said, failed) == ("Docs is added. what_can_i_use lists its tools.", False)
     assert label["readOnlyHint"] is False, "so a coding tool asks its person first"
     assert answer == ("ran search", False), "it works at once"
     assert await _added(sessionmaker, ana) == [(URL, ana.account_id)] and his == set()
+    assert refused and "already: Docs" in again and "what_can_i_use" in again, again
+    assert await hub.records(ana.tenant_id) == [
+        ("docs/search", "ran"),
+        ("panel:connection_change", "add:done"),
+        ("panel:connection_change", "add:refused"),
+    ]
 
 
 async def test_a_coding_tool_says_which_workspace_when_its_person_has_more_than_one(
@@ -600,8 +617,13 @@ async def test_a_coding_tool_says_which_workspace_when_its_person_has_more_than_
             said, failed = await hub.call("ana", "add_connection", {"url": URL, **given})
             assert failed and "Acme" in said and "Beta" in said and "Gamma" not in said, said
         assert await _added(sessionmaker, *everywhere) == []
-        _, failed = await hub.call("ana", "add_connection", {"url": URL, "workspace": "beta"})
+        listed = f"Beta ({beta[0].workspace_id})"
+        assert listed in said, "what it says to name is taken back"
+        _, failed = await hub.call("ana", "add_connection", {"url": URL, "workspace": listed})
         assert not failed and await _added(sessionmaker, *everywhere) == [(URL, beta[0].account_id)]
+        for name in ("beta", beta[0].workspace_id):
+            said, _ = await hub.call("ana", "add_connection", {"url": URL, "workspace": name})
+            assert "already" in said, said
         _, failed = await hub.call("ben", "add_connection", {"url": URL})
         assert not failed and await _added(sessionmaker, acme[0]) == [(URL, acme[0].account_id)]
 
@@ -611,24 +633,57 @@ async def test_a_coding_tool_adds_nothing_where_connections_are_off_or_for_an_ou
 ) -> None:
     (off,) = await _workspace(sessionmaker, "Gamma", on=False)
     (guest,) = await _workspace(sessionmaker, "Acme")
+    await _in_chat(sessionmaker, "guest1", guest)
     async with sessionmaker.begin() as session:
-        tenant = await get_tenant(session, guest.tenant_id)
-        account = await get_account(session, guest.account_id)
-        assert tenant is not None and account is not None
-        await make_platform_principal(
-            session, platform="discord", external_id="guest1", tenant=tenant, account=account
-        )
         await mark_principal_foreign(session, account_id=guest.account_id)
     hub.people |= {"ana": [off], "guest1": [guest]}
 
     async with hub.serving():
         said, failed = await hub.call("ana", "add_connection", {"url": URL})
         assert failed and "Connections are off" in said, said
-        _, failed = await hub.call("guest1", "add_connection", {"url": URL})
-        assert failed
+        said, failed = await hub.call("guest1", "add_connection", {"url": URL})
+        assert failed and "Guests from another organisation" in said, said
+        names = await hub.names("guest1")
+        overview, _ = await hub.call("guest1", "what_can_i_use")
 
+    assert names & (CONNECTION_TOOLS | {"add_connection"}) == CONNECTION_TOOLS
+    assert NONE_TO_ADD in overview, "nor is a guest told to add one"
     assert await _added(sessionmaker, off, guest) == []
     assert hub.server.listed == 0, "the server was never contacted"
+
+
+async def test_someone_who_left_a_workspace_neither_sees_nor_adds_its_connections(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    """The sign-in still names the workspace; its member list has the last word."""
+    ana, ben = await _workspace(sessionmaker, "Acme", members=2)
+    conn = await _connect(sessionmaker, ana)
+    await _share(sessionmaker, conn, ana)
+    await _set(sessionmaker, conn, "full", "search")
+    await _in_chat(sessionmaker, "ana", ana)
+    await _in_chat(sessionmaker, "ben", ben)
+    hub.people |= {"ana": [ana], "ben": [ben]}
+    async with sessionmaker.begin() as session:
+        await replace_members(
+            session, tenant_id=ana.tenant_id, members={"ana": False}, workspace_name="Acme",
+            now=datetime.now(UTC),
+        )  # fmt: skip
+
+    async with hub.serving():
+        assert "docs__search" in await hub.names("ana"), "whoever is still there keeps it"
+        names = await hub.names("ben")
+        overview, _ = await hub.call("ben", "what_can_i_use")
+        use = {"connection": "docs", "tool": "search", "arguments": {}}
+        refused = [
+            await hub.call("ben", "docs__search"),
+            await hub.call("ben", "use_tool", use),
+            await hub.call("ben", "add_connection", {"url": "https://more.example.com/mcp"}),
+        ]
+
+    assert not names & (CONNECTION_TOOLS | {"add_connection"}) and not _direct(names)
+    assert NONE_TO_ADD in overview and all(failed for _, failed in refused), refused
+    assert hub.server.called == [], "nothing of the workspace ran for them"
+    assert await _added(sessionmaker, ana) == [(URL, ana.account_id)]
 
 
 async def test_a_coding_tool_never_takes_the_key_and_says_where_it_goes(

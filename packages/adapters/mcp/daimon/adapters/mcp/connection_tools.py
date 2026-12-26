@@ -45,6 +45,8 @@ HUB_INSTRUCTION: Final = (
 #: The line a coding tool's list ends with.
 HUB_NOTE: Final = "Daimons you can talk to are listed by list_daimons."
 NONE: Final = "No connections are available to you. Add one, or ask an admin to share one."
+#: The same for someone who can add none.
+NONE_TO_ADD: Final = "No connections are available to you. Ask an admin to share one."
 _FIND: Final = "find_tools searches them by what they do."
 _HOW_APP: Final = "Run a tool that reads with use_tool, and any other with make_change."
 _HOW_AGENT: Final = "Run a tool with use_tool, and one that says ask first with make_change."
@@ -316,6 +318,7 @@ __all__ = [
     "HUB_INSTRUCTION",
     "HUB_NOTE",
     "NONE",
+    "NONE_TO_ADD",
     "READS",
     "Connection",
     "Found",

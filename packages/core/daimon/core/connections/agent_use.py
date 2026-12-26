@@ -29,6 +29,7 @@ from daimon.core.config import Settings
 from daimon.core.connections import moved
 from daimon.core.connections.access import Sessions, on_the_team, reachable, reached
 from daimon.core.connections.model import Person, Reach, Refused, own_account
+from daimon.core.connections.own_app import hub_address
 from daimon.core.connections.people import person_of
 from daimon.core.continuity.continuation import WATCH_REASONS
 from daimon.core.continuity.timers import set_by_person
@@ -125,7 +126,9 @@ SIGN_IN_FIRST: Final = (
 PRIVATE_ONLY: Final = "I can only do that in a private chat with you."
 TRY_AGAIN: Final = "I can't check who would read this. Try again in a moment."
 YOUR_OWN: Final = "Ask for this in your own conversation with me."
-#: Instead of `YOUR_OWN` where a person's own app asks: no card reaches them there.
+#: Instead of `YOUR_OWN` where a person's own app asks (`ask_in_person`).
+NO_CARD: Final = "I can't show you a card here. Ask me in a Daimon chat."
+#: The same where that app can sign in to Daimon.
 IN_AN_APP: Final = (
     "I can't show you a card here. Your coding tool can add a connection, and use yours, by "
     "itself once it is signed in to Daimon. For anything else, ask me in a Daimon chat."
@@ -691,7 +694,7 @@ async def _read(
         )
         own = await moved.signed_in(session, rows, None if person is None else person.account_id)
     if person is None:
-        return AgentUse(room, _called(guests, rows, own), _closed(turn, room, on=False))
+        return AgentUse(room, _called(guests, rows, own), _closed(turn, room, YOUR_OWN, on=False))
     named, channel = await _yeses(sessions, turn, room, now)
     changers = await member_owners(sessions, tenant_id=tenant_id, agent_id=turn.agent_id)
     on = turn.own and not changers and changers is not None
@@ -739,9 +742,10 @@ async def _read(
             and not (turn.common and reach.own_account)
         )
     )
-    closed = _closed(turn, room, on=on)
+    not_own = ask_in_person(settings, turn)
+    closed = _closed(turn, room, not_own, on=on)
     held = any(r.connection.kept_to_spaces and r.connection.id not in known for r in reaches)
-    if closed in (YOUR_OWN, IN_AN_APP) and turn.where == "app" and held and not theirs_alone:
+    if closed == not_own and turn.where == "app" and held and not theirs_alone:
         closed = NOT_YOURS_ALONE
     return AgentUse(
         room, (*usable, *more), closed, lacking, have.spaces_unread, elsewhere, _app(platform)
@@ -770,7 +774,16 @@ def asks_first(reach: Reach, *, shared_by_changers: bool) -> bool:
     return not shared_by_changers and all(share.audience != "everyone" for share in reach.shares)
 
 
-def _closed(turn: AgentTurn, room: Room, *, on: bool) -> str | None:
+def ask_in_person(settings: Settings, turn: AgentTurn) -> str:
+    """What a turn that is not the person's own says, where only their own may ask: the same
+    message again changes nothing in an app, as no card reaches them there."""
+    if not turn.in_an_app:
+        return YOUR_OWN
+    signs_in = turn.person is not None and hub_address(settings, turn.person.platform) is not None
+    return IN_AN_APP if signs_in else NO_CARD
+
+
+def _closed(turn: AgentTurn, room: Room, not_own: str, *, on: bool) -> str | None:
     """Why no more of the person's connections can be used, from the turn and the room alone.
     On answers the question in a private chat; in a room each connection still needs a yes."""
     if room.kind == "outsiders":
@@ -780,9 +793,7 @@ def _closed(turn: AgentTurn, room: Room, *, on: bool) -> str | None:
     if turn.person is None:
         return NOBODY
     if not turn.own:
-        if turn.task is not None or turn.place.entry == "routine":
-            return IN_A_RUN
-        return IN_AN_APP if turn.in_an_app else YOUR_OWN
+        return IN_A_RUN if turn.task is not None or turn.place.entry == "routine" else not_own
     return None if on and room.kind == "private" else ASK_FIRST
 
 
@@ -1026,8 +1037,10 @@ __all__ = [
     "ASK_FIRST",
     "IN_AN_APP",
     "NOT_YOURS_ALONE",
+    "NO_CARD",
     "ROOM_RULE",
     "YOUR_OWN",
+    "ask_in_person",
     "AgentTurn",
     "AgentUse",
     "Named",

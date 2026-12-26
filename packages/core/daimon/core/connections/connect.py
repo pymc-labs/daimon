@@ -79,7 +79,7 @@ HAVE_IT: Final = (
 UNAVAILABLE: Final = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
 FAILED: Final = "Something went wrong. Nothing was saved. Try again."
 LINK_FOR: Final = "Sign in to {server}. This link is yours alone and works for ten minutes."
-_NO_KEY: Final = "This connection has no saved key yet. Ask who added it, or an admin."
+NO_KEY: Final = "This connection has no saved key yet. Ask who added it, or an admin."
 _ASK_AGAIN: Final = "Ask Daimon to connect it again."
 _ADDED: Final = f"This server was added while the card was open. {_ASK_AGAIN}"
 _NAMES: Final = 12
@@ -138,7 +138,7 @@ class _Stop(Exception):
 # What the card says
 
 
-async def _known(deps: CallDeps, actor: Actor, url: str) -> tuple[ConnectionRow | None, bool]:
+async def known(deps: CallDeps, actor: Actor, url: str) -> tuple[ConnectionRow | None, bool]:
     """The connection at this address the asker may use, their own first, and whether they manage
     it. One that somebody else added for themselves is not theirs to find, nor an admin's: they
     connect their own."""
@@ -164,14 +164,14 @@ async def propose(
     wanted = plain(name or "") or look.name_for(url)
     if (refusal := requests.new_refusal(deps.changes, wanted, url)) is not None:
         return refusal
-    conn, managed = await _known(deps, actor, url)
+    conn, managed = await known(deps, actor, url)
     if conn is not None:
-        needs = await _needs(deps, actor.person, conn)
+        needs = await still_needs(deps, actor.person, conn)
         if needs is None:
             return Refused(HAVE_IT)
         if needs == "sign_in":
             return await sign_in_card(deps, actor, conn, here=here)
-        return key_card(conn) if managed else Refused(_NO_KEY)
+        return key_card(conn) if managed else Refused(NO_KEY)
     found = await look.look(deps, url)
     if isinstance(found, Refused):
         return found
@@ -234,7 +234,7 @@ async def add_alone(deps: CallDeps, actor: Actor, *, url: str, name: str | None)
     return await requests.add(deps.changes, actor, name=wanted, url=url, sign_in=found.sign_in)
 
 
-async def _needs(
+async def still_needs(
     deps: CallDeps, person: Person, conn: ConnectionRow
 ) -> Literal["key", "sign_in"] | None:
     if conn.sign_in == "key":
@@ -257,7 +257,7 @@ async def sign_in_card(
     """The card for a person's own account on a connection that is there."""
     if (refusal := await sign_in.sign_in_refusal(deps, actor, conn.id)) is not None:
         return refusal
-    if await _needs(deps, actor.person, conn) is None:
+    if await still_needs(deps, actor.person, conn) is None:
         return Refused(HAVE_IT)
     shown = Shown(
         sign_in=conn.sign_in,
@@ -418,7 +418,7 @@ async def _answer(
     keyed = None if key is None else await _tried(deps, row, conn, key)
     listed = keyed.listed if keyed is not None else await _heard(deps, row, conn, shown)
     signs_in = shown.sign_in == "person" and (
-        conn is None or await _needs(deps, person, conn) == "sign_in"
+        conn is None or await still_needs(deps, person, conn) == "sign_in"
     )
     if signs_in and deps.app_root_url is None:
         raise _Stop(sign_in.SIGN_IN_NOT_SET_UP)
@@ -476,7 +476,7 @@ async def _still(
 ) -> ConnectionRow | None:
     """The connection the card is for, as it is now: None for a new one."""
     if row.connection_id is None:
-        if (await _known(deps, actor, row.mcp_server_url or ""))[0] is not None:
+        if (await known(deps, actor, row.mcp_server_url or ""))[0] is not None:
             raise _Stop(_ADDED)
         return None
     async with deps.upstream.sessions() as session:
@@ -640,6 +640,7 @@ __all__ = [
     "FAILED",
     "HAVE_IT",
     "LINK_FOR",
+    "NO_KEY",
     "Proposed",
     "Step",
     "UNAVAILABLE",
@@ -647,11 +648,13 @@ __all__ = [
     "held",
     "hold",
     "key_card",
+    "known",
     "let_go",
     "opened",
     "press",
     "propose",
     "sign_in_card",
     "signed_in",
+    "still_needs",
     "wants_key",
 ]

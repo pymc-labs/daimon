@@ -19,9 +19,10 @@ from aioresponses import aioresponses
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.tools import connection_forms as forms
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
-from daimon.core.config import DiscordSettings, McpIdentitySettings, WebSettings
-from daimon.core.connections.agent_use import IN_AN_APP, YOUR_OWN
+from daimon.core.config import DiscordSettings, HubSettings, McpIdentitySettings, WebSettings
+from daimon.core.connections.agent_use import IN_AN_APP, NO_CARD, YOUR_OWN
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.connect import NO_KEY
 from daimon.core.connections.model import NOT_YOURS, Deps
 from daimon.core.connections.sign_in import NO_OWN_SIGN_IN
 from daimon.core.connections.upstream import UpstreamDeps
@@ -79,6 +80,20 @@ class Scene:
 
     def coding_tool(self) -> AuthIdentity:
         return self.auth(chat_agent_id=None, chat_session_id=None)
+
+    def coding_tools_sign_in(self) -> None:
+        """This Daimon has the sign-in that coding tools use."""
+        hub = HubSettings(
+            public_url=HttpUrl("https://daimon.example.com"),
+            discord_client_id="id",
+            discord_client_secret=SecretStr("secret"),
+        )
+        deps = self.turns.runtime.connections
+        assert deps is not None
+        settings = deps.settings.model_copy(update={"hub": hub})
+        self.turns.runtime = replace(
+            self.turns.runtime, connections=replace(deps, settings=settings)
+        )
 
     async def room(self, **fields: Any) -> TurnOriginRow:
         """A turn in a channel, by default one Ana's own message began."""
@@ -321,30 +336,55 @@ async def test_only_the_askers_own_turn_gets_a_card(scene: Scene) -> None:
     assert await scene.requests() == [] and scene.posts == []
 
 
-@pytest.mark.parametrize(("wants", "sign_in"), [("none", "none"), ("key", "key")])
+@pytest.mark.parametrize(
+    ("wants", "next_step"),
+    [
+        ("none", "what_can_i_use lists its tools."),
+        ("key", "shared key"),
+        ("person", "once the person has signed in: what_can_i_use has their link."),
+    ],
+)
 async def test_a_coding_tool_adds_it_and_never_has_to_say_which_sign_in(
-    scene: Scene, wants: Wants, sign_in: str
+    scene: Scene, wants: Wants, next_step: str
 ) -> None:
+    """It hears what comes next, and the same when it asks for a server its person has."""
     scene.server.wants = wants
     said = await scene.add(None, scene.coding_tool())
     [conn] = await scene.connections()
-    assert conn.sign_in == sign_in and conn.key in said
-    assert ("shared key" in said) is (wants == "key")
+    assert conn.sign_in == wants and said.startswith(f"{conn.name} is added. ")
+    with pytest.raises(ToolError) as again:
+        await scene.add(None, scene.coding_tool())
+    assert f"already: {conn.name}. " in str(again.value) and await scene.connections() == [conn]
     page = f"https://app.example.com/w/{scene.turns.tenant.id}/integrations/connections"
-    assert (page in said and str(conn.id) in said) is (wants == "key"), "the panel that asks for it"
+    for heard in (said, str(again.value)):
+        assert next_step in heard
+        assert ("shared key" in heard) is (wants == "key")
+        panel = page in heard and str(conn.id) in heard
+        assert panel is (wants == "key"), "the panel that asks for it"
     assert await scene.requests() == [] and scene.posts == []
 
 
-async def test_an_agent_asked_from_a_coding_tool_says_what_that_tool_can_do_itself(
+async def test_a_coding_tool_is_never_told_to_enter_a_key_its_person_does_not_manage(
     scene: Scene,
 ) -> None:
+    await scene.connected("key", by_ana=False)
+    with pytest.raises(ToolError, match=re.escape(NO_KEY)):
+        await scene.add(None, scene.coding_tool())
+
+
+@pytest.mark.parametrize("signs_in", [True, False])
+async def test_an_agent_asked_from_a_coding_tool_says_what_that_tool_can_do_itself(
+    scene: Scene, signs_in: bool
+) -> None:
     """No card reaches the person there, and sending the same message again changes nothing."""
+    if signs_in:
+        scene.coding_tools_sign_in()
     async with scene.turns.runtime.session_factory.begin() as session:
         await record_agent_chat_driver(
             session, managed_session_id="sesn_1", signed_in=True, send=True,
             new_session=True, provenance=SessionProvenance(GRANT, None, scene.turns.ana.id),
         )  # fmt: skip
-    with pytest.raises(ToolError, match=re.escape(IN_AN_APP)):
+    with pytest.raises(ToolError, match=re.escape(IN_AN_APP if signs_in else NO_CARD)):
         await scene.add(None)
     assert await scene.connections() == [] and await scene.requests() == []
 

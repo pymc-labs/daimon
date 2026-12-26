@@ -52,7 +52,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import NOW, connection
-from .test_agent_use import AGENT, ROOM, World
+from .test_agent_use import AGENT, ROOM, World, coding_tools_sign_in
 
 FIRST, CHANGE = "use_my_connections", "make_change"
 ZERO = "\u200b"
@@ -107,7 +107,7 @@ async def asking(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> W
 async def _card(world: World, call: ToolCall, *, room: bool = False) -> ConnectionCard | Refused:
     turn = world.turn(ROOM) if room else world.turn()
     return await connection_card(
-        world.sessions, make_settings(), turn, "Analyst", call, client=None, admin=False
+        world.sessions, world.settings, turn, "Analyst", call, client=None, admin=False
     )
 
 
@@ -347,6 +347,25 @@ async def test_a_call_with_no_card_is_denied_and_nobody_is_asked(
     assert not result.allow and result.deny_message, "denied, with a reason for the agent"
     assert says is None or result.deny_message == says, "the rule's own words when it has some"
     ask.assert_not_awaited()
+
+
+@pytest.mark.parametrize("signs_in", [True, False])
+async def test_every_path_tells_a_persons_own_app_the_same(asking: World, signs_in: bool) -> None:
+    """A connection, a change to one and a yes for a routine: no card reaches the person there."""
+    if signs_in:
+        asking.settings = coding_tools_sign_in()
+    app = asking.in_an_app()
+    says = agent_use.ask_in_person(asking.settings, app)
+    assert says == (agent_use.IN_AN_APP if signs_in else agent_use.NO_CARD)
+    assert (await asking.ready(app)).closed == says
+    managed = await connection_card(
+        asking.sessions, asking.settings, app, "Analyst",
+        _call("remove_connection", connection="Tracker"), client=None, admin=False,
+    )  # fmt: skip
+    routine = await standing.routine_yes(
+        asking.sessions, asking.settings, app, connection="Tracker", routine="Digest", now=NOW
+    )
+    assert managed == routine == Refused(says)
 
 
 async def _origin(world: World, **fields: Any) -> TurnOriginRow:
