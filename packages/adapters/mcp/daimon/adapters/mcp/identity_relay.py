@@ -785,6 +785,7 @@ class SignedServers:
             server,
             workspace=f"{platform}:{source.workspace}",
             agent_name=binding.agent_name,
+            agent_id=source.agent_id,
             is_seeded=lambda: _is_seeded(
                 self.anthropic,
                 sessionmaker,

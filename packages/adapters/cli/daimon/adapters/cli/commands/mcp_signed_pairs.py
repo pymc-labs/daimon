@@ -53,6 +53,9 @@ class SignedPair:
     workspace: str
     agent: str
     agent_id: str
+    # The id to put in a server's `agents` list: it survives a rename, and `agent_id` (the
+    # provider's) is not accepted there.
+    list_id: str
     answers_on: str
     server: str
     auth: str
@@ -101,6 +104,7 @@ async def signed_pairs(rt: CliRuntime) -> list[SignedPair]:
                         workspace=f"{tenant.platform}:{tenant.external_id}",
                         agent=agent.name,
                         agent_id=agent.id,
+                        list_id=str(ids[agent.id]),
                         answers_on=(revision.backend if revision else None) or "default",
                         server=name,
                         auth="unknown" if server is None else server.auth,
@@ -143,6 +147,7 @@ async def _closed(
             server,
             workspace=f"{tenant.platform}:{tenant.external_id}",
             agent_name=name,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.id),
             is_seeded=is_seeded,
             must_be_named=True,
         )
@@ -161,11 +166,14 @@ def show_pairs(pairs: Sequence[SignedPair], *, console: Console, as_json: bool) 
     if as_json:
         typer.echo(json.dumps([asdict(pair) for pair in pairs], ensure_ascii=False, indent=2))
         return
-    table = Table("workspace", "agent", "answers on", "server", "auth", "on OpenAI or Gemini")
+    table = Table(
+        "workspace", "agent", "id to list", "answers on", "server", "auth", "on OpenAI or Gemini"
+    )
     for pair in pairs:
         table.add_row(
             pair.workspace,
             pair.agent,
+            pair.list_id,
             pair.answers_on,
             pair.server,
             pair.auth,

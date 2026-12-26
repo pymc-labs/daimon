@@ -307,14 +307,16 @@ Security audit retention covers the database login, local operator label and dat
 
 ### Servers that attribute writes to the requester
 
-A server that trusts one key rather than a signature, and attributes each write
-to the person who asked, is listed with `"auth": "bearer"` and
-`"requester_meta": true`. Its key goes in
+A server that trusts one key, and attributes each write to the person who asked,
+is listed with `"auth": "bearer"` and `"requester_meta": true`. Its key goes in
 [`DAIMON_MCP_IDENTITY__BEARERS`](configuration.md#daimon_mcp_identity__bearers),
-a JSON object by server name, kept apart from the server list so it can be a
-secret. Because the key is shared, a bearer server must also list the
-`workspaces` and the `agents` (by name) allowed to use it; any other agent
-gets a 403. No signing key is needed when every server is bearer.
+by server name. It must list the `workspaces` and the `agents` allowed to use it;
+any other agent gets a 403.
+
+An `agents` entry is a name or an id. The id is the UUID under "id to list" in
+`daimon mcp signed-pairs`, not the `agent_...` id. A name does not follow a
+rename, so `daimon agents rename` refuses while a server lists the agent by name.
+An id changes when the deployment moves to another Anthropic workspace.
 
 ```bash
 DAIMON_MCP_IDENTITY__SERVERS='[{"name": "tools", "url": "https://tools.example.com/mcp",
@@ -324,10 +326,10 @@ DAIMON_MCP_IDENTITY__BEARERS='{"tools": "<key>"}'
 ```
 
 Daimon sends the key in place of the caller's own credential, which never
-reaches the server. On every `tools/call` it first removes any
+reaches the server. On every `tools/call` it removes any
 `params._meta.requester_platform_user_id`, `requester_conversation` and
-`requester_kind` the caller supplied, then sets them from the live run. Those
-keys are removed under `_meta` of every method, not only tool calls.
+`requester_kind` the caller supplied, then sets them from the live run. It removes
+those keys under `_meta` of every method.
 
 - `requester_platform_user_id`: the asker's user id (Discord only). For an
   unattended run, the person it runs for: a routine's owner, or whoever set up
@@ -335,9 +337,8 @@ keys are removed under `_meta` of every method, not only tool calls.
 - `requester_conversation`: `{"place_type": "channel" | "thread" | "dm",
   "channel_id": ..., "parent_channel_id": ...}`. `parent_channel_id` is a
   thread's channel and null otherwise. For a routine, its delivery place. A routine
-  with no place (no destination, or a thread with no parent) is stamped with the
-  asker and kind but no place, so a server that requires a place refuses every read
-  from it (fails closed); writes are unaffected.
+  with no place is stamped with the asker and kind but no place, so a server
+  that requires a place refuses its reads (fails closed); writes are unaffected.
 - `requester_kind`: `"person"` only while a person's own message or click is
   being answered. `"routine"` means any unattended run: a routine, watch,
   timer, continuation wake or DM routine. `"agent_chat"` is a turn a person

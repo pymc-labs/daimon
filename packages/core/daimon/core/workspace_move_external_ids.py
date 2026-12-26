@@ -10,7 +10,7 @@ moved agent as unknown. Pure: the caller reads the map, tenants and settings.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from daimon.core.config import SignedIdentityServer
@@ -59,3 +59,24 @@ def external_agent_id_changes(
         )
         for server in servers
     }
+
+
+def listed_agent_id_changes(
+    servers: Iterable[SignedIdentityServer],
+    changes: Mapping[str, Sequence[AgentIdChange]],
+) -> dict[str, tuple[AgentIdChange, ...]]:
+    """Per server name, the changes whose old UUID an entry of its `agents` list holds.
+
+    A list entry that is an agent id (`SignedIdentityServer.lists_agent`) follows the agent's
+    UUID, so after a move the operator replaces `old` with `new` there. Name entries survive.
+    """
+    found: dict[str, tuple[AgentIdChange, ...]] = {}
+    for server in servers:
+        hits = tuple(
+            change
+            for change in changes.get(server.name, ())
+            if server.lists_agent(name="", agent_id=change.old)
+        )
+        if hits:
+            found[server.name] = hits
+    return found
