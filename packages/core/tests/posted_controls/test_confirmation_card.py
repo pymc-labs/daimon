@@ -316,6 +316,9 @@ def test_approved_words_for_each_call_kind(
 
     call = ToolCall(tool_use_id="tu", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=input)
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
+    if "skill" in tool and tool != "add_skill":  # a plan's card leads with the plan itself
+        assert (prompt.consequence or "").endswith(consequence)
+        consequence = prompt.consequence or ""
     assert (prompt.title, prompt.consequence, prompt.denied_action) == (title, consequence, denied)
     assert "origin_context_id" not in "\n".join(prompt.detail_lines)
 
@@ -609,19 +612,25 @@ def test_a_skill_import_card_says_what_comes_in_and_from_where() -> None:
         },
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
-    assert prompt.detail_lines == (
+    face = (prompt.consequence or "").splitlines()
+    assert face[:5] == [
         "Repo: https://github.com/o/r",
         "Branch: dev",
         "Folder: skills",
         "Agent: Daimon",
         "What it does: Adds: beta. Replaces: alpha.",
-    )
+    ], "the plan is on the face of the card, not only behind Details"
+    assert prompt.detail_lines == ("\n".join(face),)
 
 
-def test_a_plan_too_long_for_the_card_says_how_many_are_not_named() -> None:
+def test_a_plan_too_long_for_the_card_keeps_its_totals_and_points_to_the_full_list() -> None:
     from daimon.core.tool_safety import DAIMON_SERVER_NAME
 
-    plan = "Replaces 1: old. " + "Adds 120: " + ", ".join(f"skill-{n}" for n in range(120)) + "."
+    plan = (
+        "Replaces 1 skill, adds 120. Replaces 1: old. Adds 120: "
+        + ", ".join(f"skill-{n}" for n in range(120))
+        + "."
+    )
     call = ToolCall(
         tool_use_id="tu",
         server_name=DAIMON_SERVER_NAME,
@@ -629,13 +638,10 @@ def test_a_plan_too_long_for_the_card_says_how_many_are_not_named() -> None:
         input={"url": "https://github.com/o/r", "preview": plan},
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
-    line = prompt.detail_lines[-1]
-    assert line.startswith("What it does: Replaces 1: old. Adds 120:"), "the losses come first"
-    named = line.count("skill-")
-    assert f"and {120 - named} more skills or files are not named here" in line
-    assert "characters" not in line, "a person cannot use a count of characters"
-    assert "full list in its message in the chat" in line
-    assert "Approving applies exactly that plan" in line
+    line = next(x for x in (prompt.consequence or "").splitlines() if x.startswith("What it does"))
+    assert line.startswith("What it does: Replaces 1 skill, adds 120. Replaces 1: old.")
+    assert line.endswith("... The full list is in the agent's message above.")
+    assert len(line) < 800
 
 
 def test_a_skill_plan_card_shows_a_line_break_or_a_hidden_character_as_plain_text() -> None:
@@ -673,4 +679,4 @@ def test_a_skill_card_with_no_plan_says_approving_changes_nothing() -> None:
         input={"content_hash": "h"},
     )
     prompt = prompt_for_tool_call(call, requester_platform_user_id="U1", now=_NOW)
-    assert prompt.detail_lines[-1].endswith("approving it changes nothing.")
+    assert "approving it changes nothing." in (prompt.consequence or "")

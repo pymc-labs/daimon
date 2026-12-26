@@ -76,9 +76,13 @@ def files_hash(files: dict[str, str | None]) -> str:
 
 
 def files_text(files: dict[str, str | None]) -> str:
-    """The files of an edit in words: the ones written, then the ones kept."""
+    """The files of an edit in words: totals first, then the ones written and the ones kept."""
     written = sorted(path for path, text in files.items() if text is not None)
     kept = sorted(path for path, text in files.items() if text is None)
-    return f"Writes {', '.join(written) or 'no file'}." + (
-        f" Keeps as they are: {', '.join(kept)}." if kept else ""
+
+    def count(names: list[str]) -> str:
+        return f"{len(names)} file{'' if len(names) == 1 else 's'}"
+
+    return f"Writes {count(written)}: {', '.join(written) or 'none'}." + (
+        f" Keeps {count(kept)} as they are: {', '.join(kept)}." if kept else ""
     )

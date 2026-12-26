@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -815,6 +816,7 @@ async def resync(
     sync: SkillResyncDeps,
     audited: ChangeRecorder | None = None,
     approve: ApproveResync | None = None,
+    preview: bool = False,
 ) -> ResyncResults:
     """Sync the agent's repo skills now from their recorded sources; a no-op change is skipped.
 
@@ -823,7 +825,8 @@ async def resync(
     were read, so it is all as shown or nothing.
 
     Holds each source's push-queue lock throughout, so a push sync or another
-    manual one of the same branch, in any process, gets a conflict instead.
+    manual one of the same branch, in any process, gets a conflict instead. A `preview` only
+    reads, so it takes none.
     """
     target, _authority = await _managed_target(deps, actor, ma_agent_id)
     app_id, app_key = sync.app_id, sync.app_private_key
@@ -837,14 +840,16 @@ async def resync(
         sources = repo_sources(target.agent, rows, target.agent_id)
     results: list[SyncedSkill] = []
     tarballs: dict[tuple[str, str], bytes] | None = None
+    read: dict[tuple[str, str, str], SourcePlan] = {}
+    unreadable: list[SyncedSkill] = []
     refs = {(s.repo, f"refs/heads/{s.branch}") for s in sources}
-    async with hold_resync_locks(deps.session_factory, refs) as free:
+    async with (
+        nullcontext(True) if preview else hold_resync_locks(deps.session_factory, refs)
+    ) as free:
         if not free:
             raise AgentEditError("A sync is running. Try again when it ends.", kind="conflict")
         if approve is not None:
             tarballs = {}
-            read: dict[tuple[str, str, str], SourcePlan] = {}
-            unreadable: list[SyncedSkill] = []
             for source in sources:
                 seen: list[SourcePlan] = []
 
@@ -869,7 +874,10 @@ async def resync(
                     unreadable.extend(r for r in outcome if r.action in ("skipped", "failed"))
             if not await approve(agent_name, list(read.values()), unreadable):
                 return ResyncResults(results=[])
+        results.extend(unreadable)
         for source in sources:
+            if approve is not None and (source.url, source.branch, source.path) not in read:
+                continue  # the card did not show it, so it is not synced
             results.extend(
                 await _resync_one(
                     deps,

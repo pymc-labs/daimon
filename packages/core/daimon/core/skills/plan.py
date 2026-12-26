@@ -59,6 +59,31 @@ async def plan_import(
     return items
 
 
+def totals_text(
+    *,
+    adds: int = 0,
+    replaces: int = 0,
+    removes: int = 0,
+    refused: int = 0,
+) -> str:
+    """One line of totals, the losses first: "Replaces 2 skills, removes 1, adds 9."."""
+    parts = [
+        (verb, count)
+        for verb, count in (
+            ("replaces", replaces),
+            ("removes", removes),
+            ("cannot take", refused),
+            ("adds", adds),
+        )
+        if count
+    ]
+    if not parts:
+        return "No skills change."
+    (first, count), rest = parts[0], parts[1:]
+    head = f"{first.capitalize()} {count} skill{'' if count == 1 else 's'}"
+    return ", ".join([head, *(f"{verb} {n}" for verb, n in rest)]) + "."
+
+
 def changes_text(
     *,
     adds: Sequence[str] = (),
@@ -95,7 +120,9 @@ def plan_text(items: Iterable[PlanItem]) -> str:
             if item.action == action
         ]
 
-    return changes_text(adds=named("adds"), replaces=named("replaces"), refused=named("refused"))
+    adds, replaces, refused = named("adds"), named("replaces"), named("refused")
+    totals = totals_text(adds=len(adds), replaces=len(replaces), refused=len(refused))
+    return f"{totals} {changes_text(adds=adds, replaces=replaces, refused=refused)}"
 
 
 def digest(parts: Iterable[tuple[str, str]]) -> str:

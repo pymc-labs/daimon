@@ -344,20 +344,14 @@ _SKILL_PLAN_CARDS = {
 
 
 def _plan_on_card(plan: object) -> str:
-    """The plan as the card shows it; names that do not fit are counted, never silently cut."""
+    """The plan as the card shows it. It opens with its own totals, so a cut loses only names."""
     text = _one_line(plan or "")
     if not text:
         return "No plan came with this call, so approving it changes nothing."
     if len(text) <= _PLAN_ON_CARD:
         return text
-    shown = text[:_PLAN_ON_CARD].rsplit(", ", 1)[0]
-    rest = text[len(shown) :]
-    # Each name left follows a comma; ", branch" and ", folder" of a source are not names.
-    hidden = rest.count(", ") - rest.count(", branch ") - rest.count(", folder ")
-    return (
-        f"{shown} ... and {hidden} more skills or files are not named here. The agent showed "
-        "the full list in its message in the chat. Approving applies exactly that plan."
-    )
+    shown = text[:_PLAN_ON_CARD].rsplit(" ", 1)[0]
+    return f"{shown} ... The full list is in the agent's message above."
 
 
 def _skill_plan_parts(
@@ -977,8 +971,10 @@ def prompt_for_tool_call(
             f"Source: {source_label}",
         )
     elif call.tool_name in _SKILL_PLAN_CARDS and own_server:
-        action, denied_action, consequence, detail_lines = _skill_plan_parts(call.tool_name, data)
-        title = f"{action}?"
+        skill_card = skill_plan_card(call.tool_name, data)
+        title, denied_action = skill_card.title, skill_card.denied
+        action = title.removesuffix("?")
+        consequence, detail_lines = skill_card.note, (skill_card.note,)
     elif (
         call.tool_name == "approve_server_skill_update"
         and own_server

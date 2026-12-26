@@ -18,7 +18,7 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_view import AgentConfigDoc, SkillDoc
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, tenant_scoped_display_title
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
-from daimon.core.skill_listing import reads_catalog
+from daimon.core.skill_listing import library_rows, reads_catalog
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import (
     SkillBundle,
@@ -240,7 +240,7 @@ async def save_target(
     Refused unless the actor may edit the agent, as `save_skill_files` refuses. The skill is
     the one SKILL.md names; a `skill_id` that is another skill is refused, never written to.
     """
-    from daimon.core.skill_library import library_rows, own_skills  # it imports this module
+    from daimon.core.skill_library import own_skills  # it imports this module
 
     agent = await agent_editing.load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
     keeps_files = any(body is None for body in files.values())
@@ -265,13 +265,14 @@ async def save_target(
         )
     base: str | None = None
     head: str | None = None
-    if skill_id is not None:
-        head = await concrete_version(deps, actor=actor, skill_id=skill_id, version="latest")
-        if keeps_files:
-            pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
-            base = await concrete_version(
-                deps, actor=actor, skill_id=skill_id, version=version or pinned
-            )
+    existing = skill_id or next(iter(held), None)
+    if existing is not None:
+        head = await concrete_version(deps, actor=actor, skill_id=existing, version="latest")
+    if skill_id is not None and keeps_files:
+        pinned = await _attached_skill(deps, actor=actor, agent=agent, skill_id=skill_id)
+        base = await concrete_version(
+            deps, actor=actor, skill_id=skill_id, version=version or pinned
+        )
     return SaveTarget(
         agent_name=name,
         skill_name=f"{name}/{bundle.preview.name}",

@@ -5,7 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from daimon.core.skills.discover import discover_skills
-from daimon.core.skills.plan import changes_text, confirmation_hash, digest, package_digest
+from daimon.core.skills.plan import (
+    changes_text,
+    confirmation_hash,
+    digest,
+    package_digest,
+    totals_text,
+)
 
 
 def _skill(root: Path, name: str, **files: str) -> None:
@@ -20,6 +26,12 @@ def test_changes_text_puts_what_is_lost_before_what_is_added() -> None:
     text = changes_text(adds=["c", "d"], replaces=["a"], removes=["b"], refused=["e (default)"])
     assert text == "Replaces 1: a. Removes 1: b. Cannot take 1: e (default). Adds 2: c, d."
     assert changes_text() == "No skills found."
+
+
+def test_totals_text_is_one_line_made_from_the_counts() -> None:
+    assert totals_text(adds=9, replaces=2, removes=1) == "Replaces 2 skills, removes 1, adds 9."
+    assert totals_text(adds=1) == "Adds 1 skill."
+    assert totals_text() == "No skills change."
 
 
 def test_digest_tells_a_file_moved_between_two_skills_from_the_same_files(tmp_path: Path) -> None:

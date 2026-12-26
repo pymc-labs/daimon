@@ -38,7 +38,7 @@ from daimon.core.defaults.loader import load_skill_descriptions
 from daimon.core.mcp_tool_listing import McpToolLister
 from daimon.core.skill_library import SyncedSkill
 from daimon.core.skill_sync.orchestrator import SourcePlan
-from daimon.core.skills.plan import changes_text, confirmation_hash
+from daimon.core.skills.plan import changes_text, confirmation_hash, totals_text
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -296,7 +296,14 @@ async def _save_skill_impl(
 
 def _plans_text(agent_name: str, plans: list[SourcePlan], unreadable: list[SyncedSkill]) -> str:
     """Per recorded source, what it adds, replaces and removes; the agent comes first."""
-    lines = [f'Refreshes the skills of agent "{agent_name}" from its repositories.']
+    lines = [
+        totals_text(
+            adds=sum(len(p.adds) for p in plans),
+            replaces=sum(len(p.replaces) for p in plans),
+            removes=sum(len(p.removes) for p in plans),
+        ),
+        f'Refreshes the skills of agent "{agent_name}" from its repositories.',
+    ]
     for plan in plans:
         where = f"{plan.repo_url}, branch {plan.branch}, folder {plan.path or 'top of the repo'}"
         changes = changes_text(adds=plan.adds, replaces=plan.replaces, removes=plan.removes)
@@ -339,7 +346,7 @@ async def _resync_impl(
         return plan.hash == content_hash and plan.text == preview
 
     try:
-        async with httpx.AsyncClient() as http:
+        async with httpx.AsyncClient(timeout=30.0) as http:
             resynced = await agent_github.resync(
                 _web_edit_deps(runtime),
                 actor=_edit_actor(auth),
@@ -354,6 +361,7 @@ async def _resync_impl(
                 ),
                 audited=audit_to(auth, _RESYNCED),
                 approve=approve,
+                preview=content_hash is None,
             )
     except AgentEditError as err:
         raise ToolError(str(err)) from err

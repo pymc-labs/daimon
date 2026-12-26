@@ -50,8 +50,8 @@ repo skills first shows a plan. It names the skills it replaces and removes, the
 agent that gets them, and the repository, branch and folder.
 
 You approve that same plan on a confirmation card, on Claude, OpenAI and Gemini
-alike. A long plan is cut on the card, and the card says how many skills or files
-are not named; the agent shows the full list in the chat. If the repository, or a
+alike. The plan opens with one line of totals, and it is on the face of the card. A long
+plan is cut after that, and the card says the full list is in the agent's message. If the repository, or a
 skill the plan replaces, changed after the plan, nothing is imported and the agent
 must show it again. One import runs at a time for the team.
 

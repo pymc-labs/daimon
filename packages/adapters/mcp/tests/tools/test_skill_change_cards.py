@@ -270,7 +270,7 @@ async def test_sync_skills_preview_leads_with_replaced_and_names_the_source(
     shown = await _preview(world, _Repo(tmp_path))
     assert shown["status"] == "preview"
     plan = shown["plan"]
-    assert plan.startswith("Attaches none. Replaces 1: alpha. Adds 1: beta."), plan
+    assert plan.startswith("Replaces 1 skill, adds 1. Replaces 1: alpha. Adds 1: beta."), plan
     assert f"From {_URL}, branch main" in plan
 
 
@@ -554,6 +554,22 @@ async def test_agent_skill_save_when_the_skill_moved_after_the_card_saves_nothin
     assert written == [], "no version was published"
 
 
+async def test_agent_skill_save_without_skill_id_still_binds_the_skill_it_replaces(
+    world: World,
+) -> None:
+    arguments: dict[str, Any] = {"agent_id": _AGENT, "skill_id": None, "files": _JOURNAL}
+    async with _versions(world, latest="3"):
+        shown = (
+            await world.call(world.auth, "save_agent_skill_files", **arguments)
+        ).structured_content
+    confirm = arguments | {"content_hash": shown["content_hash"], "preview": shown["plan"]}
+    async with _versions(world, latest="4") as written:
+        with world.pressed() as pressed:
+            out = await world.call(pressed, "save_agent_skill_files", **confirm)
+    assert out.is_error and "changed since it was shown" in out.content[0].text
+    assert written == []
+
+
 async def test_agent_skill_save_names_the_skill_the_files_really_write(world: World) -> None:
     other = {"SKILL.md": "---\nname: billing\ndescription: d\n---\nbody"}
     async with _versions(world) as written:
@@ -625,6 +641,7 @@ class Repos:
     tarballs: dict[str, bytes]
     versions: list[str] = field(default_factory=list[str])
     downloads: list[str] = field(default_factory=list[str])
+    timeouts: list[object] = field(default_factory=list[object])
     one: str = ""
     two: str = ""
 
@@ -754,6 +771,7 @@ def _github_serves(repos: Repos) -> Iterator[None]:
     real = httpx.AsyncClient
 
     def client(*_a: Any, **kwargs: Any) -> httpx.AsyncClient:
+        repos.timeouts.append(kwargs.get("timeout"))
         return real(transport=httpx.MockTransport(serve), **kwargs)
 
     with patch(
@@ -778,7 +796,7 @@ async def test_resync_preview_names_the_agent_and_each_source_and_changes_nothin
         out = await world.call(world.auth, "resync_agent_skills", agent_id=_AGENT)
     assert not out.is_error, out.content
     plan = out.structured_content["plan"]
-    assert plan.startswith('Refreshes the skills of agent "helper"'), plan
+    assert plan.startswith('Replaces 2 skills. Refreshes the skills of agent "helper"'), plan
     assert f"https://github.com/{repos.one}, branch main" in plan and "Replaces 1: one" in plan
     assert f"https://github.com/{repos.two}, branch main" in plan
     assert repos.versions == [] and "github_resync" not in await _audited(world)
@@ -789,6 +807,29 @@ async def test_resync_preview_says_which_source_cannot_be_read(world: World) -> 
     with _github_serves(repos):
         out = await world.call(world.auth, "resync_agent_skills", agent_id=_AGENT)
     assert f"Cannot read {repos.two}" in out.structured_content["plan"], "a missing grant is said"
+
+
+async def test_resync_syncs_only_the_sources_the_card_could_read(world: World) -> None:
+    repos = await _repo_sources(world, grant_two=False)
+    with _github_serves(repos):
+        shown = (
+            await world.call(world.auth, "resync_agent_skills", agent_id=_AGENT)
+        ).structured_content
+        with world.pressed() as pressed:
+            out = await world.call(
+                pressed,
+                "resync_agent_skills",
+                agent_id=_AGENT,
+                content_hash=shown["content_hash"],
+                preview=shown["plan"],
+            )
+    assert not out.is_error, out.content
+    assert repos.versions == ["sk_r1"], "the source the card could not read is left alone"
+    assert any(
+        r["name"] == repos.two and r["action"] == "skipped"
+        for r in out.structured_content["results"]
+    )
+    assert all(repos.two not in name for name in repos.downloads)
 
 
 async def test_resync_without_a_card_or_in_a_routine_changes_nothing(world: World) -> None:
@@ -824,6 +865,7 @@ async def test_resync_approved_syncs_every_source_shown(world: World) -> None:
             )
     assert not out.is_error, out.content
     assert sorted(repos.versions) == ["sk_r1", "sk_r2"]
+    assert set(repos.timeouts) == {30.0}, "the download has the time sync_skills gives it"
     assert len(repos.downloads) == 4, (
         "each repository is downloaded once per call, the write reusing what the card read"
     )

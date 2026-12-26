@@ -265,8 +265,8 @@ async def _sync_plan(
         seeded_skill_names=seeded,
     )
     text = (
-        (f"Attaches the imported skills to {agent_name}. " if agent_name else "Attaches none. ")
-        + f"{plan_text(items)} "
+        f"{plan_text(items)} "
+        + (f"Attaches the imported skills to {agent_name}. " if agent_name else "Attaches none. ")
         + f"From {url}, branch {branch}, folder {path or 'the top of the repo'}."
     )
     held = (f"{item.name}:{item.version}" for item in items if item.action == "replaces")
