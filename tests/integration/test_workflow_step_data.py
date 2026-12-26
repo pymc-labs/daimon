@@ -28,7 +28,7 @@ from daimon.core.caller_proof import (
     REFUSE_STEP_WRITE,
     REFUSE_UNVERIFIED_STEP_PLACE,
 )
-from daimon.core.connections import moved, standing
+from daimon.core.connections import agent_safety, moved, standing
 from daimon.core.connections.decide import NOT_IN_WRITES_TO
 from daimon.core.connections.declared import declared_policy
 from daimon.core.door_registration import eligible_door_registrations
@@ -473,6 +473,51 @@ async def test_a_step_uses_an_older_name_of_the_server(world: World) -> None:
     await flow.start()
 
     assert got == [True, True, False], "it reads and makes only its scoped change"
+
+
+@pytest.mark.parametrize("mode", ["live", "test"])
+async def test_a_change_the_operator_calls_a_read_still_needs_its_scope(
+    world: World, mode: str
+) -> None:
+    flow = await _flow(world, writes_to=[_SCOPE])
+    settings = world.deps.settings
+    settings.tool_safety = settings.tool_safety.model_copy(update={"effects": {_WRITE: "read"}})
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        for board in ("other", "plan"):
+            got.append(await flow.call("move_item", _ARGS | {"board": board}))
+
+    _script(world, calls)
+    await flow.start(mode=mode)
+
+    if mode == "live":
+        assert got == [_NO_WRITE, _OK], "the server says it changes data"
+    else:
+        assert [went for went, _ in got] == [False, False], got
+        assert all("does not work here" in text for _, text in got), f"refused in words: {got}"
+
+
+async def test_an_operators_deny_for_the_server_holds_under_an_older_name(world: World) -> None:
+    scope = _SCOPE | {"tool": "old/move_item"}
+    listed = ["old/read", "old/move_item"]
+    flow = await _flow(world, older_name="old", tools=listed, writes_to=[scope])
+    settings = world.deps.settings
+    settings.tool_safety = settings.tool_safety.model_copy(update={"denied": (_WRITE,)})
+
+    async def only_the_agents_name(_: Any, reach: Any) -> list[str]:
+        return [reach.handle]
+
+    # The gate asks about every name too: this is the check right before the send.
+    world.monkeypatch.setattr(agent_safety, "names_of", only_the_agents_name)
+    got: list[tuple[bool, str]] = []
+
+    async def calls() -> None:
+        got.append(await flow.call("move_item", _ARGS))
+
+    _script(world, calls)
+    await flow.start()
+    assert got == [_NO_WRITE]
 
 
 async def test_the_sessions_own_rules_refuse_a_write_its_step_only_allows(world: World) -> None:

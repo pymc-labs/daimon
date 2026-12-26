@@ -22,7 +22,6 @@ from daimon.core.stores.lead_intake import workflow_execution_expiry
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
-from daimon.core.tool_safety import ToolAnnotations
 from daimon.core.turn.unattended_capabilities import ServerTool
 from daimon.core.workflows.action_step import created_so_far, step_scopes
 from daimon.core.workflows.agent_step import tools_of
@@ -38,7 +37,8 @@ from daimon.core.workflows.runs import (
     running_agent_work,
 )
 from daimon.core.workflows.spec import AgentNode
-from daimon.core.workflows.unattended import Call, decide_unattended_call
+from daimon.core.workflows.taint import data_tools
+from daimon.core.workflows.unattended import scope_allows
 from daimon_door import strict_json
 from mux.profiles.anthropic import MANAGED_AGENTS
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -184,7 +184,12 @@ async def step_may_write(
     now: datetime,
 ) -> bool:
     """Whether the step's published `writes_to` allows this exact call, `arguments` being the
-    text that is signed. Its `writes` never does: only a scope says what may change unasked."""
+    text that is signed. Its `writes` never does: only a scope says what may change unasked. The
+    tool must be a write as its server declares it, denied under none of its names, whatever the
+    operator's `effects` call it, and a test run changes nothing."""
+    key = f"{server}/{tool}"
+    if step.test or data_tools(step.work.catalog).get(key) != "write":
+        return False
     place, args = step.work.place, strict_json(arguments)
     if place is None or not isinstance(args, dict):
         return False
@@ -192,14 +197,5 @@ async def step_may_write(
     cleared = await check(sessions, settings, place, now=now, node_id=node_id, spend=False)
     if not isinstance(cleared, Cleared):
         return False
-    call = Call(
-        server,
-        tool,
-        "refuse",
-        test=step.test,
-        annotations=ToolAnnotations(read_only_hint=False),
-        args=args,
-        scopes=await step_scopes(sessions, settings, step.work, step.node),
-        created=await created_so_far(sessions, step.work.run.id),
-    )
-    return decide_unattended_call(settings.tool_safety, call).verdict == "allow"
+    scopes = await step_scopes(sessions, settings, step.work, step.node)
+    return scope_allows(scopes, key, args, await created_so_far(sessions, step.work.run.id))
