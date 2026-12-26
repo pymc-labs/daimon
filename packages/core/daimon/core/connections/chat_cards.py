@@ -37,7 +37,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-#: A card button: `cnr:<request or ask id>:<action>`; the last action of each card is "Stop these".
+#: A card button: `cnr:<request or ask id>:<action>`, and `cnr:<workspace id>:stop-<kind>` for
+#: "Stop these", the last of each card.
 _ACTIONS: Final = "|".join(["approve", "decline", "allow", "later", *messages.STOPS])
 CUSTOM_ID_PATTERN: Final[str] = (
     rf"{run_cards.CARD_PREFIX}(?P<id>[0-9a-f-]{{36}}):(?P<action>{_ACTIONS})"
@@ -157,7 +158,9 @@ def request_cards(
     with one left out, Approve is only in the web app, and with no web app the card is several
     messages that show all, the buttons on the last."""
     rid = entry.request.id
-    stop = run_cards.stop_button(rid, "share" if entry.request.kind == "share" else "review")
+    stop = run_cards.stop_button(
+        entry.request.tenant_id, "share" if entry.request.kind == "share" else "review"
+    )
     url = None if web is None else web.connections()
     headline = f"🔐 {_ask(entry)}"
     make = partial(_facts, entry, asker=asker, who=who, owner=owner)
@@ -444,7 +447,7 @@ async def _tell_outcome(
     card = run_cards.card(
         f"{mark} {inbox.told(request, entry.name)}",
         (),
-        (run_cards.stop_button(request.id, "answers"),),
+        (run_cards.stop_button(request.tenant_id, "answers"),),
     )
     return await _tell_requester(sm, settings, request, platform, send, card) or 0
 

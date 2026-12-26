@@ -78,7 +78,7 @@ class _Card:
             " ".join(getattr(c, "content", "") for c in sent["view"].walk_children()).strip()
         )
 
-    async def press(self, user: int, action: str) -> None:
+    async def press(self, user: int, action: str, card_id: uuid.UUID | None = None) -> None:
         interaction = SimpleNamespace(
             client=self.client,
             user=SimpleNamespace(id=user),
@@ -86,7 +86,7 @@ class _Card:
             followup=SimpleNamespace(send=self._say),
             edit_original_response=self._edit,
         )
-        custom_id = f"cnr:{self.request_id}:{action}"
+        custom_id = f"cnr:{card_id or self.request_id}:{action}"
         button = discord.ui.Button[discord.ui.LayoutView](custom_id=custom_id)
         self.done = False
         await ConnectionCardControl(button).callback(cast("Any", interaction))
@@ -167,11 +167,13 @@ async def test_stop_these_answers_the_presser_alone_and_leaves_the_card_to_decid
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     card = await _card(db_session_factory)
-    await card.press(ADMIN, "stop-share")
+    async with db_session_factory() as session:
+        workspace = await queue.tenant_of(session, card.request_id)
+    await card.press(ADMIN, "stop-share", workspace)
     assert [text.split(".")[0] for text in card.said] == ["You won't get these any more"]
     assert not card.edited and await card.state() == "open"
 
-    await card.press(ADMIN, "stop-share")
+    await card.press(ADMIN, "stop-share", workspace)
     assert card.said[0] == card.said[1], "a second press says the same"
     await card.press(ADMIN, "approve")
     assert await card.state() == "approved", "the card still decides"

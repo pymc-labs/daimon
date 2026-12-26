@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import timedelta
 
 from daimon.core.connections import chat_cards, messages, requests
@@ -215,6 +214,9 @@ async def test_a_task_with_no_owner_goes_to_the_admins_picked_for_it(world: Worl
     [(user, card)] = chat.sent
     assert user == "u1" and card.headline == "🔐 Weekly report cannot use Linear any more"
     assert [b.label for b in card.buttons] == ["Stop these"]
-    assert str(uuid.UUID(card.buttons[0].custom_id.split(":")[1])) == str(
-        (await _ask(world, place)).id
-    )
+    stop = chat_cards.parse_custom_id(card.buttons[0].custom_id or "")
+    assert stop == (world.tenant_id, "stop-ownerless")
+    async with world.deps.sessions() as session:
+        assert await queue.tenant_of(session, world.tenant_id) == world.tenant_id, (
+            "found by the workspace, so it works once the task is deleted"
+        )

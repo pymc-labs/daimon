@@ -646,7 +646,7 @@ async def test_a_request_card_is_decided_by_an_admin_alone(scene: Scene) -> None
     await scene.decide(MEMBER, request.id)
     assert "Only an admin" in scene.private() and not scene.card_now()
     scene.clear()
-    await scene.decide(ADMIN, request.id, "stop-share")
+    await scene.decide(ADMIN, scene.tenant_id, "stop-share")
     assert "You won't get these any more" in scene.private() and not scene.card_now()
     assert len(await scene.open_requests()) == 1, "the card still decides"
     scene.clear()

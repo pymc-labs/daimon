@@ -67,35 +67,36 @@ def custom_id(card_id: uuid.UUID, action: str) -> str:
     return f"{CARD_PREFIX}{card_id}:{action}"
 
 
-def stop_button(card_id: uuid.UUID, kind: messages.Kind) -> CardButton:
-    """The last button of every message: it turns that kind off for the person who presses it."""
+def stop_button(tenant_id: uuid.UUID, kind: messages.Kind) -> CardButton:
+    """The last button of every message: it turns that kind off for the person who presses it. It
+    names the workspace, not what the message was about, so it works after that is deleted."""
     return CardButton(
         label="Stop these",
         style="secondary",
-        custom_id=custom_id(card_id, next(a for a, k in messages.STOPS.items() if k == kind)),
+        custom_id=custom_id(tenant_id, next(a for a, k in messages.STOPS.items() if k == kind)),
     )
 
 
-def ask_card(ask_id: uuid.UUID, task: Task, connection: str) -> PostedCard:
+def ask_card(ask: RunAskRow, task: Task, connection: str) -> PostedCard:
     """The card a run's owner gets: what to allow, and where its answers go."""
     return card(
         f"🔐 Let {task.name} use your {connection}?",
         (f"Its answers go to {task.where}.",) if task.where else (),
         (
-            CardButton(label="Allow", style="primary", custom_id=custom_id(ask_id, "allow")),
-            CardButton(label="Not now", style="secondary", custom_id=custom_id(ask_id, "later")),
-            stop_button(ask_id, "routines"),
+            CardButton(label="Allow", style="primary", custom_id=custom_id(ask.id, "allow")),
+            CardButton(label="Not now", style="secondary", custom_id=custom_id(ask.id, "later")),
+            stop_button(ask.tenant_id, "routines"),
         ),
     )
 
 
-def lost_card(ask_id: uuid.UUID, task: Task, connection: str, *, owner: bool) -> PostedCard:
+def lost_card(tenant_id: uuid.UUID, task: Task, connection: str, *, owner: bool) -> PostedCard:
     """What the owner, or the admins picked for it where there is none, are told once: it cannot
     use it."""
     return card(
         f"🔐 {task.name} cannot use {connection} any more",
         (standing.LOST.format(name=connection), ASK_AN_ADMIN if owner else ASK_THEM),
-        (stop_button(ask_id, "routines" if owner else "ownerless"),),
+        (stop_button(tenant_id, "routines" if owner else "ownerless"),),
     )
 
 
@@ -228,9 +229,9 @@ async def tell(
         else:
             users = await messages.admins_to_tell(session, settings, ask.tenant_id, "ownerless")
     card = (
-        ask_card(ask.id, task, conn.name)
+        ask_card(ask, task, conn.name)
         if state == "pending"
-        else lost_card(ask.id, task, conn.name, owner=owner is not None)
+        else lost_card(ask.tenant_id, task, conn.name, owner=owner is not None)
     )
     sent = 0
     for user in users:

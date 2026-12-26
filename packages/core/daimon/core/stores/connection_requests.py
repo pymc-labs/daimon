@@ -106,14 +106,17 @@ async def get_request(
     return None if orm is None else ConnectionRequestRow.model_validate(orm)
 
 
-async def tenant_of(session: AsyncSession, request_id: uuid.UUID) -> uuid.UUID | None:
-    """A request's, or a run's ask's, workspace, for a press in a private message that names
-    none."""
-    return await session.scalar(
-        select(ConnectionRequest.tenant_id).where(ConnectionRequest.id == request_id)
-    ) or await session.scalar(
-        select(ConnectionRunAsk.tenant_id).where(ConnectionRunAsk.id == request_id)
-    )
+async def tenant_of(session: AsyncSession, card_id: uuid.UUID) -> uuid.UUID | None:
+    """The workspace of a press in a private message: a request's, a run's ask's, or the one that
+    "Stop these" names itself."""
+    for column, found in (
+        (ConnectionRequest.tenant_id, ConnectionRequest.id),
+        (ConnectionRunAsk.tenant_id, ConnectionRunAsk.id),
+        (Tenant.id, Tenant.id),
+    ):
+        if (tenant_id := await session.scalar(select(column).where(found == card_id))) is not None:
+            return tenant_id
+    return None
 
 
 async def count_pending(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:

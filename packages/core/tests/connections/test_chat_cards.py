@@ -133,7 +133,10 @@ async def test_the_card_of_a_request_has_its_buttons(world: World) -> None:
     assert entry is not None
     [card] = chat_cards.request_cards(entry, asker=None, who=None, owner=None, web=None)
     assert [b.label for b in card.buttons] == ["Decline", "Approve", "Stop these"]
-    assert all(str(request_id) in (b.custom_id or "") for b in card.buttons)
+    parsed = [chat_cards.parse_custom_id(b.custom_id or "") for b in card.buttons]
+    assert parsed == [
+        (request_id, "decline"), (request_id, "approve"), (world.tenant_id, "stop-share"),
+    ]  # fmt: skip
 
 
 async def test_the_press_of_a_guest_of_another_workspace_decides_nothing(world: World) -> None:

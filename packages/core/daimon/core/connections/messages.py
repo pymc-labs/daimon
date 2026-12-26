@@ -95,21 +95,6 @@ async def available(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
     return await views.dm_platform(session, tenant_id) is not None
 
 
-async def _admins(session: AsyncSession, tenant_id: uuid.UUID) -> list[uuid.UUID]:
-    """The admins Daimon can message, by account."""
-    platform = await views.dm_platform(session, tenant_id)
-    if platform is None:
-        return []
-    found = await publish_requests.list_admin_candidates(
-        session, tenant_id=tenant_id, platform=platform, exclude=None
-    )
-    return [
-        a
-        for a in dict.fromkeys(a for a, _ in found)
-        if await may_decide_publish(session, tenant_id, a)
-    ]
-
-
 async def overview(session: AsyncSession, actor: Actor) -> Overview | None:
     """What the person gets and, for an admin, who gets each admin kind. None where the
     workspace allows no private messages."""
@@ -128,13 +113,12 @@ async def overview(session: AsyncSession, actor: Actor) -> Overview | None:
             mine.append(Mine(kind, LABELS[kind], not off, True))
     if not actor.admin:
         return Overview(mine, None)
-    admins = set(await _admins(session, person.tenant_id))
     rows: list[Row] = []
     for kind in ADMIN_KINDS:
         chosen = [
             c
             for c in await store.of_kind(session, tenant_id=person.tenant_id, kind=kind)
-            if c.account_id in admins
+            if await may_decide_publish(session, person.tenant_id, c.account_id)
         ]
         names = await publish_asks.names_of(
             session, person.tenant_id, [c.account_id for c in chosen]
@@ -190,7 +174,7 @@ async def pick(
     tenant_id = actor.person.tenant_id
     if not actor.admin:
         return Refused(ADMIN_ONLY)
-    if account_id not in await _admins(session, tenant_id):
+    if not await may_decide_publish(session, tenant_id, account_id):
         return Refused(NOT_AN_ADMIN)
     (name,) = await publish_asks.names_of(session, tenant_id, [account_id])
     if await _reachable(session, settings, tenant_id, account_id) is None:
@@ -216,15 +200,25 @@ async def drop(
 async def addable(
     session: AsyncSession, actor: Actor, kind: AdminKind, *, query: str, limit: int
 ) -> list[tuple[uuid.UUID, str]]:
-    """The admins whose name holds `query` who are not picked for `kind` yet."""
+    """The admins whose name holds `query` who are not picked for `kind` yet, by name."""
     tenant_id = actor.person.tenant_id
-    if not actor.admin:
+    platform = await views.dm_platform(session, tenant_id)
+    if not actor.admin or platform is None:
         return []
     taken = {c.account_id for c in await store.of_kind(session, tenant_id=tenant_id, kind=kind)}
-    ids = [a for a in await _admins(session, tenant_id) if a not in taken]
+    listed = await publish_requests.list_admin_candidates(
+        session, tenant_id=tenant_id, platform=platform, exclude=None
+    )
+    ids = [a for a in dict.fromkeys(a for a, _ in listed) if a not in taken]
     names = await publish_asks.names_of(session, tenant_id, ids)
     needle = query.strip().lower()
-    return [(a, n) for a, n in zip(ids, names, strict=True) if needle in n.lower()][:limit]
+    found: list[tuple[uuid.UUID, str]] = []
+    for account_id, name in sorted(zip(ids, names, strict=True), key=lambda each: each[1].lower()):
+        if len(found) == limit:
+            break
+        if needle in name.lower() and await may_decide_publish(session, tenant_id, account_id):
+            found.append((account_id, name))
+    return found
 
 
 async def admins_to_tell(
