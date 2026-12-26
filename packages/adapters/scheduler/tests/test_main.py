@@ -6786,14 +6786,15 @@ async def test_receiver_shutdown_releases_resources(receiver_startup, monkeypatc
 
 
 async def test_an_unreadable_session_page_is_logged_and_deletes_no_vault(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The janitor cannot tell which vaults are mounted, so it changes none, and the step ends."""
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import BetaManagedAgentsVault
-    from daimon.adapters.scheduler.main import _archive_idle_relay_vaults
+    from daimon.adapters.scheduler import main as scheduler_main
 
-    now = datetime.now(UTC) + timedelta(days=1)  # past the step's interval from import
+    now = datetime.now(UTC)
+    monkeypatch.setattr(scheduler_main, "_last_relay_vault_archive", {})
     secret = "SECRET-BODY-TEXT"
     old = now - timedelta(hours=1)
     vault = BetaManagedAgentsVault(
@@ -6815,13 +6816,12 @@ async def test_an_unreadable_session_page_is_logged_and_deletes_no_vault(
         writes.append(f"{req.method} {req.url.path}")
         return httpx.Response(200, json=vault)
 
-    client = AsyncAnthropic(
-        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    )
     with structlog.testing.capture_logs() as logs:
-        await _archive_idle_relay_vaults(client, db_session_factory, now=now)
+        async with AsyncAnthropic(
+            api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        ) as client:
+            await scheduler_main._archive_idle_relay_vaults(client, db_session_factory, now=now)
     assert writes == []
     failed = [entry for entry in logs if entry["event"] == "scheduler.relay_vault_archive.failed"]
     assert len(failed) == 1
     assert secret not in repr(logs)
-    await client.close()

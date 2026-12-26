@@ -202,6 +202,7 @@ async def test_live_vault_ids_reads_every_page_and_keeps_only_unarchived_visible
         b'{"data": [{"id": "s", "archived_at": null, "metadata": null, "vault_ids": ["v_1"]}], "next_page": null}',
         b'{"data": [{"id": "s", "archived_at": "", "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
         b'{"data": [{"id": "s", "archived_at": "false", "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
+        b'{"data": [{"id": "s", "archived_at": 0, "metadata": {}, "vault_ids": ["v_1"]}], "next_page": null}',
         b'{"data": [{"id": "s", "archived_at": null, "metadata": {}, "vault_ids": "v_1"}], "next_page": null}',
     ],
 )

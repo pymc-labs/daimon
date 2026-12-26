@@ -55,7 +55,7 @@ class _VaultSession(BaseModel):
     unreadable, never "no vaults mounted".
     """
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", strict=True)
     id: str
     archived_at: datetime | None
     metadata: dict[str, str]
@@ -63,7 +63,7 @@ class _VaultSession(BaseModel):
 
 
 class _VaultSessionPage(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", strict=True)
     data: list[_VaultSession]
     next_page: Annotated[str, Field(min_length=1)] | None
 
