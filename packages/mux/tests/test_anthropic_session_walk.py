@@ -134,3 +134,121 @@ async def test_walk_normalizes_sdk_error_without_an_extra_lookup() -> None:
             _ = [item async for item in port.walk(SCOPE)]
         assert isinstance(error.value.__cause__, NotFoundError)
     transport.assert_consumed()
+
+
+def _page(sessions: list[dict[str, object]], next_page: str | None) -> httpx.Response:
+    return httpx.Response(200, json={"data": sessions, "next_page": next_page, "prev_page": None})
+
+
+def _wire(**kwargs: object) -> dict[str, object]:
+    return ma_session(**kwargs).model_dump(mode="json")  # pyright: ignore[reportArgumentType]
+
+
+async def test_live_vault_ids_reads_every_page_and_keeps_only_unarchived_visible_vaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from anthropic.types.beta import BetaManagedAgentsSession
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the page was built into full SDK objects")
+
+    monkeypatch.setattr(BetaManagedAgentsSession, "model_validate", forbidden)
+    monkeypatch.setattr(BetaManagedAgentsSession, "construct", forbidden)
+    first = _wire(id="a", vault_ids=["v_a1", "v_a2"])
+    first["future_field"] = {"kept": True}
+    archived = _wire(id="b", vault_ids=["v_archived"])
+    archived["archived_at"] = "2026-06-29T00:00:00Z"
+    foreign = _wire(id="c", vault_ids=["v_foreign"], metadata={"daimon_tenant": "other"})
+    ungranted = _wire(id="d", vault_ids=["v_ungranted"])
+    none_mounted = _wire(id="e")
+    none_mounted["vault_ids"] = None
+    late = _wire(id="f", vault_ids=["v_f"])
+    transport = ScriptedTransport()
+    transport.queue(
+        ScriptedReply(
+            "GET",
+            "/v1/sessions",
+            _page([first, archived, foreign, ungranted, none_mounted], "cursor-2"),
+        )
+    )
+    transport.queue(ScriptedReply("GET", "/v1/sessions", _page([late], None)))
+    granted = frozenset({("session", "a"), ("session", "c"), ("session", "e"), ("session", "f")})
+    async with transport.client() as client:
+        port = AnthropicSessions(client, "org", ResourceAuthorization(SCOPE, granted))
+        ids = [vault_id async for vault_id in port.live_vault_ids(SCOPE)]
+    assert ids == ["v_a1", "v_a2", "v_f"]
+    transport.assert_consumed()
+    first_query, second_query = (dict(r.query) for r in transport.requests)
+    assert first_query["include_archived"] == "false"
+    assert first_query["limit"] == "100"
+    assert "page" not in first_query
+    assert second_query["page"] == "cursor-2"
+    assert transport.requests[0].path == "/v1/sessions"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"not json",
+        b'{"next_page": null}',
+        b'{"data": [{"archived_at": null}], "next_page": null}',
+        b'{"data": [{"id": "s", "vault_ids": "v_1"}], "next_page": null}',
+        b'{"data": {"id": "s"}, "next_page": null}',
+    ],
+)
+async def test_live_vault_ids_raises_on_an_unreadable_page(body: bytes) -> None:
+    transport = ScriptedTransport()
+    transport.queue(
+        ScriptedReply(
+            "GET",
+            "/v1/sessions",
+            httpx.Response(200, content=body, headers={"content-type": "application/json"}),
+        )
+    )
+    async with transport.client() as client:
+        port = AnthropicSessions(client, "org", ResourceAuthorization(SCOPE))
+        with pytest.raises(ProviderError):
+            _ = [vault_id async for vault_id in port.live_vault_ids(SCOPE)]
+    transport.assert_consumed()
+
+
+async def test_live_vault_ids_normalizes_sdk_error_and_does_not_end_quietly() -> None:
+    transport = ScriptedTransport()
+    transport.queue(
+        ScriptedReply(
+            "GET",
+            "/v1/sessions",
+            _page([_wire(id="a", vault_ids=["v_a"])], "cursor-2"),
+        )
+    )
+    transport.queue(
+        ScriptedReply(
+            "GET",
+            "/v1/sessions",
+            httpx.Response(404, json={"error": {"type": "not_found_error", "message": "gone"}}),
+        )
+    )
+    seen: list[str] = []
+    async with transport.client() as client:
+        port = AnthropicSessions(
+            client, "org", ResourceAuthorization(SCOPE, frozenset({("session", "a")}))
+        )
+        with pytest.raises(ProviderError) as error:
+            async for vault_id in port.live_vault_ids(SCOPE):
+                seen.append(vault_id)
+        assert isinstance(error.value.__cause__, NotFoundError)
+    assert seen == ["v_a"]
+    transport.assert_consumed()
+
+
+async def test_live_vault_ids_rejects_scope_before_io() -> None:
+    transport = ScriptedTransport()
+    async with transport.client() as client:
+        port = AnthropicSessions(client, "org", ResourceAuthorization(SCOPE))
+        with pytest.raises(ScopeViolation):
+            _ = [
+                v
+                async for v in port.live_vault_ids(SCOPE.model_copy(update={"tenant_id": "other"}))
+            ]
+    assert not transport.requests

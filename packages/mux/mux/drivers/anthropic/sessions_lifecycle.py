@@ -6,12 +6,13 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Annotated, Literal, Protocol, cast, runtime_checkable
 
+import httpx
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.session_create_params import SessionCreateParams
 from anthropic.types.beta.session_list_params import SessionListParams
 from anthropic.types.beta.session_update_params import SessionUpdateParams
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from mux.contracts.actions import UserMessage
 from mux.contracts.config import ConfigRevision
@@ -42,6 +43,31 @@ from mux.drivers.anthropic.resources._errors import provider_call, provider_iter
 from mux.drivers.anthropic.schemas import AgentTool, NativeConfig
 from mux.drivers.anthropic.transport import mutation_client
 from mux.errors import MigrationUnsupported, ProviderError, ScopeViolation, UnsupportedCapability
+
+_SESSIONS_BETA = "managed-agents-2026-04-01"
+
+
+class _VaultSession(BaseModel):
+    """The fields the vault walk needs; the frozen agent and the rest are skipped."""
+
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    archived_at: str | None = None
+    metadata: dict[str, JsonValue] | None = None
+    vault_ids: list[str] | None = None
+
+
+class _VaultSessionPage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    data: list[_VaultSession]
+    next_page: str | None = None
+
+
+async def _read_vault_page(body: bytes) -> _VaultSessionPage:
+    try:
+        return _VaultSessionPage.model_validate_json(body)
+    except ValidationError as error:
+        raise ProviderError("upstream", retryable=False) from error
 
 
 def _native_json(value: object) -> JsonValue:
@@ -512,18 +538,36 @@ class AnthropicSessions:
     async def live_vault_ids(self, scope: Scope) -> AsyncIterator[str]:
         """Vault ids mounted by unarchived sessions, without converting each session.
 
-        A large fleet made the per-session record conversion hold the event loop.
+        A page of 100 sessions is megabytes, nearly all of it each session's frozen
+        agent, and building the SDK's typed objects held the event loop for seconds.
+        This reads the raw page and validates only the three fields it needs. A page
+        that cannot be read raises: callers delete vaults this list does not name.
         """
         authorize(self._authorization, scope, "session")
-        pages = self._client.beta.sessions.list(include_archived=False, limit=100)
-        async for item in provider_iter(pages):
-            if (
-                item.archived_at is None
-                and visible(scope, item.metadata)
-                and visible_grant(self._authorization, scope, "session", item.id)
-            ):
-                for vault_id in item.vault_ids or ():
-                    yield vault_id
+        cursor: str | None = None
+        while True:
+            query: dict[str, object] = {"include_archived": False, "limit": 100}
+            if cursor:
+                query["page"] = cursor
+            response = await provider_call(
+                self._client.get(
+                    "/v1/sessions?beta=true",
+                    cast_to=httpx.Response,
+                    options={"headers": {"anthropic-beta": _SESSIONS_BETA}, "params": query},
+                )
+            )
+            page = await _read_vault_page(response.content)
+            for item in page.data:
+                if (
+                    item.archived_at is None
+                    and visible(scope, item.metadata)
+                    and visible_grant(self._authorization, scope, "session", item.id)
+                ):
+                    for vault_id in item.vault_ids or ():
+                        yield vault_id
+            if not page.next_page:
+                return
+            cursor = page.next_page
 
     async def archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> Operation:
         self._check(scope, ref, "session")

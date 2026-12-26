@@ -637,3 +637,43 @@ async def test_retired_vault_is_not_archived_while_any_live_session_mounts_it(
         assert archives == ([] if mounted else ["/v1/vaults/vlt_old/archive"])
     finally:
         await client.close()
+
+
+async def test_the_session_list_is_read_once_for_all_retired_vaults(db_session_factory):
+    from mux.testing.drivers.anthropic.ma_models import ma_session
+
+    names = {"vlt_a": f"daimon-mcp:{uuid.uuid4()}", "vlt_b": f"daimon-mcp:{uuid.uuid4()}"}
+    session_reads: list[str] = []
+    archives: list[str] = []
+
+    def handler(req):
+        if req.method == "GET" and req.url.path == "/v1/vaults":
+            return httpx.Response(
+                200,
+                json={"data": [_vault_wire(i, n) for i, n in names.items()], "has_more": False},
+            )
+        if req.method == "GET" and req.url.path == "/v1/sessions":
+            session_reads.append(str(req.url))
+            live = ma_session(id="sess_live", vault_ids=["vlt_a"])
+            return httpx.Response(
+                200, json={"data": [live.model_dump(mode="json")], "next_page": None}
+            )
+        assert req.method == "POST" and req.url.path.endswith("/archive")
+        archives.append(req.url.path)
+        vault_id = req.url.path.split("/")[3]
+        return httpx.Response(
+            200, json={**_vault_wire(vault_id, names[vault_id]), "archived_at": _NOW.isoformat()}
+        )
+
+    client = _make_client(httpx.MockTransport(handler))
+    try:
+        report = await _sweep_stale_admin_credentials(
+            client, session_factory=db_session_factory, dry_run=False
+        )
+        assert report.failures == []
+        assert report.in_use_vault_ids == ["vlt_a"]
+        assert report.archived_vault_ids == ["vlt_b"]
+        assert archives == ["/v1/vaults/vlt_b/archive"]
+        assert len(session_reads) == 1
+    finally:
+        await client.close()
