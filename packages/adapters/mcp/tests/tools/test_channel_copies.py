@@ -26,7 +26,12 @@ from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelActor
 from daimon.core.channel_copies import ChannelCopyArchiveRefused
 from daimon.core.channel_settings import retire_channel_copy
-from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_CHANNEL_COPY,
+    MA_METADATA_KEY_NAME,
+    build_metadata,
+)
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.stores import access_policy
@@ -35,9 +40,12 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.scoped_config_read import list_propagations_for_tenant
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -174,6 +182,34 @@ async def test_a_closing_channels_copy_is_archived_with_its_rule_and_default(
     assert {row.channel_id: row.agent_name for row in channels} == {OTHER: "shared"}, (
         "its default is cleared, every other one kept"
     )
+
+
+async def test_a_copy_daimon_stores_itself_is_archived(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """Such a copy is made as the deployment operator, and archived as it too."""
+    world, runtime = await _own_copy(committing_sessionmaker)
+    store, scope = SelfHostedAgents(committing_sessionmaker), owned_scope(world.tenant_id, None)
+    stored = await store.create(
+        scope,
+        AgentSpec(
+            name="stored-copy",
+            model=ModelRef(provider="selfhosted", id="z-ai/glm-5.2"),
+            metadata={
+                **build_metadata(tenant_id=world.tenant_id, name="stored-copy"),
+                MA_METADATA_KEY_CHANNEL_COPY: ROOM,
+            },
+        ),
+        key="stored-copy",
+    )
+
+    done = await _archive_channel_copy_impl(
+        runtime, world.auth(), name="stored-copy", channel_id=ROOM
+    )
+
+    assert done.ma_agent_id == stored.ref.id
+    assert (await store.retrieve(scope, stored.ref)).archived_at is not None
+    assert not world.archived(COPY), "the channel's other copy stays"
 
 
 async def test_archive_channel_copy_keeps_a_live_agents_shared_name(
