@@ -297,10 +297,13 @@ async def test_a_new_session_lists_tools_after_its_room_is_written(
     upstream = _UpstreamWithoutTools() if place == "marked" else _UpstreamWithTools()
     room_read = asyncio.Event()
     lookups = 0
+    # A bound turn's room is its turn row, which a lookup reads after the session row: count
+    # that read, so the row lands only when a lookup has really missed it.
+    room_table = "SELECT turn_origins." if place == "bound-turn" else "SELECT thread_sessions.id"
 
     def observe(_conn: object, _cursor: object, statement: str, *_: object) -> None:
         nonlocal lookups
-        if statement.startswith("SELECT thread_sessions.id"):
+        if statement.startswith(room_table):
             lookups += 1
             if lookups == (1 if auth == "signed" else 2):
                 room_read.set()
@@ -333,11 +336,7 @@ async def test_a_new_session_lists_tools_after_its_room_is_written(
     assert response.status_code == 200
     assert response.json()["result"] == ({"tools": []} if place == "marked" else _CATALOGUE)
     assert len(upstream.requests) == (0 if place == "marked" else 1)
-    # A bearer turn looks for the room twice before the row is written. The row lands after
-    # the second `thread_sessions` read, so the third read is what finds a session's room. A
-    # bound turn's room is its turn row, read right after that same lookup's session read:
-    # the lookup that was already running can find it, and no third read is needed.
-    assert lookups >= (2 if auth == "signed" or place == "bound-turn" else 3)
+    assert lookups >= (2 if auth == "signed" else 3)
 
 
 @pytest.mark.parametrize("disabled", ["spaces", "audience_hold"])

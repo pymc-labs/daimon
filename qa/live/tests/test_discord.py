@@ -1376,16 +1376,42 @@ def join_as_runner(
     return result
 
 
-def test_unattributed_followup_timeout_is_pending_through_the_runner(
-    backend: DiscordBackend, driver: FakeDriver, tmp_path: Path
-) -> None:
-    """REVIEW-723-3c81958 P1: watch timeout on unattributed evidence is not a FAIL."""
+def time_out_the_followup(
+    backend: DiscordBackend,
+    stream: SharedThread,
+    rows: list[dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[int, object]:
+    """Watch both turns; `rows` settle the first, then the second runs out of time.
+
+    Both windows are long, and the second ends when the watchers' clock jumps past it, so no
+    machine speed can end either early.
+    """
     import time
 
+    skew = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], sleep=time.sleep)
+    monkeypatch.setattr("qa.live.discord.time", clock)
+    futures = run_concurrently(backend, stream, 60)
+    try:
+        # Both watchers are polling, so both windows began before the clock jumps.
+        while stream.first.progress_seen_s is None or stream.second.progress_first_poll_s is None:
+            assert not any(future.done() for future in futures)
+            time.sleep(0.001)
+        stream.rows = rows
+        futures[0].result(timeout=30)
+    finally:
+        skew[0] = 3600.0
+        futures[1].exception(timeout=30)
+    return {1: futures[0], 2: futures[1]}
+
+
+def test_unattributed_followup_timeout_is_pending_through_the_runner(
+    backend: DiscordBackend, driver: FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REVIEW-723-3c81958 P1: watch timeout on unattributed evidence is not a FAIL."""
     stream = SharedThread(backend, driver)
-    futures = run_concurrently(backend, stream, 0.5)
-    time.sleep(0.1)
-    stream.rows = [
+    rows = [
         {
             **stream.first_card,
             "working": False,
@@ -1399,9 +1425,8 @@ def test_unattributed_followup_timeout_is_pending_through_the_runner(
             "timestamp": stream.at(1),
         },
     ]
-    result = join_as_runner(
-        tmp_path, {1: futures[0], 2: futures[1]}, [stream.first, stream.second], backend
-    )
+    futures = time_out_the_followup(backend, stream, rows, monkeypatch)
+    result = join_as_runner(tmp_path, futures, [stream.first, stream.second], backend)
     watch = [c for c in result.checks if c.kind == "watch"]  # type: ignore[attr-defined]
     assert [(c.status, c.turn) for c in watch] == [("PENDING", 2)]
     assert "unattributed" in watch[0].reason
@@ -1411,20 +1436,9 @@ def test_unattributed_followup_timeout_is_pending_through_the_runner(
 def test_silent_followup_timeout_without_overlap_evidence_still_fails(
     backend: DiscordBackend, driver: FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import time
-
-    # Both windows are long. The follow-up's ends when the test moves the watchers' clock,
-    # once the predecessor has settled: no machine speed can end either window early.
-    skew = [0.0]
-    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0], sleep=time.sleep)
-    monkeypatch.setattr("qa.live.discord.time", clock)
     stream = SharedThread(backend, driver)
-    futures = run_concurrently(backend, stream, 60)
-    while stream.first.progress_seen_s is None:  # the predecessor's card was seen working
-        assert not futures[0].done()
-        time.sleep(0.001)
     # The predecessor finishes; the follow-up never produces anything at all.
-    stream.rows = [
+    rows = [
         {
             **stream.first_card,
             "working": False,
@@ -1432,11 +1446,8 @@ def test_silent_followup_timeout_without_overlap_evidence_still_fails(
             "edited_timestamp": stream.at(-0.5),
         },
     ]
-    futures[0].result(timeout=30)
-    skew[0] = 3600.0
-    result = join_as_runner(
-        tmp_path, {1: futures[0], 2: futures[1]}, [stream.first, stream.second], backend
-    )
+    futures = time_out_the_followup(backend, stream, rows, monkeypatch)
+    result = join_as_runner(tmp_path, futures, [stream.first, stream.second], backend)
     assert stream.second.attribution_pending is None
     watch = [c for c in result.checks if c.kind == "watch"]  # type: ignore[attr-defined]
     assert [(c.status, c.turn) for c in watch] == [("FAIL", 2)]
