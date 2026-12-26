@@ -81,6 +81,11 @@ def _plan_lines(found: Sequence[Planned]) -> list[str]:
             lines.append(f"  has to sign in again: {', '.join(each.sign_in_again)}")
         if each.needs is not None:
             lines.append(f"  {_NEEDS[each.needs]}")
+        if each.stops:
+            lines.append(
+                "  runs that lose it, as their owner may not use it or never signed in: "
+                f"{', '.join(each.stops)}"
+            )
     return lines
 
 

@@ -5,7 +5,8 @@ this card, once: `follow` sends it by private message with the other connection 
 (`chat_cards.follow_connection_requests`), and the press comes back through `chat_cards.press`
 into `press` here. Only the person it runs for may answer; a second press shows what the first
 decided. When they cannot use the connection any more, they are told once, and with no owner left
-the admins are, found the way a workflow request finds its reviewers.
+the admins picked for it are (`messages.admins_to_tell`). A person who turned the message off is
+told nothing. Every message ends with the button "Stop these".
 """
 
 from __future__ import annotations
@@ -15,9 +16,9 @@ from typing import TYPE_CHECKING, Final, Literal
 
 import structlog
 from daimon.core.config import Settings
-from daimon.core.connections import standing
+from daimon.core.connections import messages, standing
 from daimon.core.connections.access import reachable
-from daimon.core.connections.model import Actor, Deps, Person, Refused
+from daimon.core.connections.model import Actor, Deps, Refused
 from daimon.core.connections.people import person_of
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.stores import connection_run_asks as asks
@@ -26,8 +27,7 @@ from daimon.core.stores.connection_run_asks import RunAskRow
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.watches import get_watch
 from daimon.core.stores.workflows import get_workflow
-from daimon.core.stores.workspace_members import list_chat_standings
-from daimon.core.workflows import publish_asks, views
+from daimon.core.workflows import views
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
@@ -66,23 +66,36 @@ def custom_id(card_id: uuid.UUID, action: str) -> str:
     return f"{CARD_PREFIX}{card_id}:{action}"
 
 
-def ask_card(ask_id: uuid.UUID, task: Task, connection: str) -> PostedCard:
+def stop_button(tenant_id: uuid.UUID, kind: messages.Kind) -> CardButton:
+    """The last button of every message: it turns that kind off for the person who presses it. It
+    names the workspace, not what the message was about, so it works after that is deleted."""
+    return CardButton(
+        label="Stop these",
+        style="secondary",
+        custom_id=custom_id(tenant_id, next(a for a, k in messages.STOPS.items() if k == kind)),
+    )
+
+
+def ask_card(ask: RunAskRow, task: Task, connection: str) -> PostedCard:
     """The card a run's owner gets: what to allow, and where its answers go."""
     return card(
         f"🔐 Let {task.name} use your {connection}?",
         (f"Its answers go to {task.where}.",) if task.where else (),
         (
-            CardButton(label="Allow", style="primary", custom_id=custom_id(ask_id, "allow")),
-            CardButton(label="Not now", style="secondary", custom_id=custom_id(ask_id, "later")),
+            CardButton(label="Allow", style="primary", custom_id=custom_id(ask.id, "allow")),
+            CardButton(label="Not now", style="secondary", custom_id=custom_id(ask.id, "later")),
+            stop_button(ask.tenant_id, "routines"),
         ),
     )
 
 
-def lost_card(task: Task, connection: str, *, owner: bool) -> PostedCard:
-    """What the owner, or the admins where there is none, are told once: it cannot use it."""
+def lost_card(tenant_id: uuid.UUID, task: Task, connection: str, *, owner: bool) -> PostedCard:
+    """What the owner, or the admins picked for it where there is none, are told once: it cannot
+    use it."""
     return card(
         f"🔐 {task.name} cannot use {connection} any more",
         (standing.LOST.format(name=connection), ASK_AN_ADMIN if owner else ASK_THEM),
+        (stop_button(tenant_id, "routines" if owner else "ownerless"),),
     )
 
 
@@ -159,13 +172,6 @@ async def press(
     return outcome_card(task, conn.name, allowed=True)
 
 
-async def _left(session: AsyncSession, person: Person) -> bool:
-    """The workspace's member list is known and no longer has them."""
-    key = (person.tenant_id, person.account_id)
-    standing_of = (await list_chat_standings(session, people=[key])).get(key)
-    return standing_of is not None and standing_of.synced and not standing_of.member
-
-
 async def tell(
     deps: Deps,
     settings: Settings,
@@ -174,8 +180,9 @@ async def tell(
     send: CardSender,
 ) -> int | None:
     """One ask's message: the card to its owner while they wait to answer, and once they cannot
-    use the connection any more, the notice to them, or to the admins where there is no owner.
-    0 where nobody can be reached or the task is gone, None to try again later."""
+    use the connection any more, the notice to them, or to the admins picked for it with no owner
+    left. 0 where nobody is to be told or can be reached or the task is gone, None to try again
+    later."""
     sm = deps.sessions
     async with sm() as session:
         task = await task_of(session, ask, platform)
@@ -183,7 +190,7 @@ async def tell(
             session, tenant_id=ask.tenant_id, connection_id=ask.connection_id
         )
         owner = await person_of(session, ask.tenant_id, ask.account_id)
-        if owner is not None and await _left(session, owner):
+        if owner is not None and await messages.left(session, ask.tenant_id, owner.account_id):
             owner = None
     if task is None or conn is None:
         async with sm.begin() as session:
@@ -209,16 +216,16 @@ async def tell(
             user = await views.requester_dm(
                 session, settings.direct_message_policies, ask.tenant_id, owner.account_id
             )
-            users = [] if user is None else [user]
+            wanted = await messages.wants(session, owner.account_id, "routines")
+            users = [] if user is None or not wanted else [user]
         else:
-            users = [
-                admin.platform_user_id
-                for admin in await publish_asks.reviewers(session, settings, ask.tenant_id, None)
-            ]
+            users = await messages.admins_to_tell(
+                session, settings, ask.tenant_id, "ownerless", raised=ask.created_at
+            )
     card = (
-        ask_card(ask.id, task, conn.name)
+        ask_card(ask, task, conn.name)
         if state == "pending"
-        else lost_card(task, conn.name, owner=owner is not None)
+        else lost_card(ask.tenant_id, task, conn.name, owner=owner is not None)
     )
     sent = 0
     for user in users:
@@ -241,6 +248,7 @@ __all__ = [
     "lost_card",
     "outcome_card",
     "press",
+    "stop_button",
     "task_of",
     "tell",
 ]

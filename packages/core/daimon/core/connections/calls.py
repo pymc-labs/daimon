@@ -480,8 +480,8 @@ async def note_run(
     sessions: Sessions, turn: AgentTurn, lacking: Sequence[Reach], wanted: str
 ) -> None:
     """A run that lacks its owner's yes for the connection it named in a call leaves a note, so
-    the owner is asked once; a run with nobody to run for tells the admins what it lost. The
-    agent reads the same refusal either way."""
+    the owner is asked once; with nobody to run for, what it held is noted as lost. The agent
+    reads the same refusal either way."""
     if turn.task is None:
         return
     if turn.person is None:

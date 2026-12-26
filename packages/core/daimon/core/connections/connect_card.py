@@ -135,7 +135,7 @@ def applied(
     if card.choice != "everyone":
         return f"✅ {name} is connected for you.", _where(card, agent)
     if not card.admin:
-        asked = "An admin was asked to share it."
+        asked = "An admin has to share it, in the web app or by asking Daimon."
         return f"✅ {name} is connected.", asked, _where(card, agent)
     who = f"People in {plain(card.space)}" if card.space_id else "Everyone here"
     return f"✅ {name} is connected.", f"{who} can use it.", *(card.approves or (_WAITS,))

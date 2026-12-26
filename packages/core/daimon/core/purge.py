@@ -278,6 +278,7 @@ class PurgeReport(BaseModel):
     connection_requests: int = 0
     connection_shares: int = 0
     connection_consents: int = 0
+    message_choices: int = 0
 
     def merge(self, other: PurgeReport) -> PurgeReport:
         return PurgeReport.model_validate(
