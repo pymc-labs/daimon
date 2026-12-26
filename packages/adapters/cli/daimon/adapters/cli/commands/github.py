@@ -237,6 +237,67 @@ def retirement_preview() -> None:
     run_cli(_run(), console=console)
 
 
+async def clean_legacy_vault(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    anthropic: AsyncAnthropic,
+    console: Console,
+    *,
+    dry_run: bool,
+) -> None:
+    """Delete each recorded legacy credential from its own agent's vault, and mark it deleted."""
+    async with sessionmaker() as session:
+        pending = (
+            await session.execute(
+                text(
+                    "SELECT tenant_id, agent_id, credential_id "
+                    "FROM github_legacy_vault_cleanup "
+                    "WHERE deleted_at IS NULL ORDER BY tenant_id, agent_id, credential_id"
+                )
+            )
+        ).all()
+    console.print(f"{len(pending)} legacy credential reference(s) pending")
+    if not pending:
+        return
+    scope = Scope.legacy_host_authorized(call_site="cli.github.cleanup_legacy_vault")
+    vaults = [vault async for vault in list_vaults(anthropic, scope=scope)]
+    for tenant_id, agent_id, credential_id in pending:
+        # MA vaults are account scoped; the derived agent UUID is
+        # tenant scoped. Never search a different agent's vault.
+        matches: list[str] = []
+        for vault in vaults:
+            if not vault.display_name.startswith("daimon-mcp:") or not vault.display_name.endswith(
+                f":{agent_id}"
+            ):
+                continue
+            async for credential in list_credentials(anthropic, vault.id, scope=scope):
+                if credential.id != credential_id:
+                    continue
+                url = getattr(credential.auth, "mcp_server_url", None)
+                if not _is_legacy_repo_credential_url(url):
+                    raise ValueError(
+                        f"{credential_id} is not a legacy repo credential; cleanup stopped"
+                    )
+                matches.append(vault.id)
+        console.print(
+            f"{tenant_id} {agent_id} {credential_id}: "
+            + (f"{len(matches)} vault(s)" if matches else "already absent")
+        )
+        if dry_run:
+            continue
+        for vault_id in matches:
+            await delete_credential(anthropic, vault_id, credential_id, scope=scope)
+        async with sessionmaker.begin() as session:
+            await session.execute(
+                text(
+                    "UPDATE github_legacy_vault_cleanup SET deleted_at = now() "
+                    "WHERE tenant_id = :tenant AND agent_id = :agent "
+                    "AND credential_id = :credential AND deleted_at IS NULL"
+                ),
+                {"tenant": tenant_id, "agent": agent_id, "credential": credential_id},
+            )
+    console.print("Dry run complete." if dry_run else "Legacy vault cleanup complete.")
+
+
 @github_app.command("cleanup-legacy-vault")
 def cleanup_legacy_vault(
     dry_run: Annotated[
@@ -257,63 +318,13 @@ def cleanup_legacy_vault(
             apply_role_timeouts=settings.database.apply_role_timeouts,
         )
         try:
-            sessionmaker = build_session_factory(engine)
-            async with sessionmaker() as session:
-                pending = (
-                    await session.execute(
-                        text(
-                            "SELECT tenant_id, agent_id, credential_id "
-                            "FROM github_legacy_vault_cleanup "
-                            "WHERE deleted_at IS NULL ORDER BY tenant_id, agent_id, credential_id"
-                        )
-                    )
-                ).all()
-            console.print(f"{len(pending)} legacy credential reference(s) pending")
-            if not pending:
-                return
-            scope = Scope.legacy_host_authorized(call_site="cli.github.cleanup_legacy_vault")
             async with AsyncAnthropic(
                 api_key=settings.anthropic.resolved_api_key(),
                 base_url=str(settings.anthropic.base_url),
             ) as anthropic:
-                vaults = [vault async for vault in list_vaults(anthropic, scope=scope)]
-                for tenant_id, agent_id, credential_id in pending:
-                    # MA vaults are account scoped; the derived agent UUID is
-                    # tenant scoped. Never search a different agent's vault.
-                    matches: list[str] = []
-                    for vault in vaults:
-                        if not vault.display_name.startswith(
-                            "daimon-mcp:"
-                        ) or not vault.display_name.endswith(f":{agent_id}"):
-                            continue
-                        async for credential in list_credentials(anthropic, vault.id, scope=scope):
-                            if credential.id != credential_id:
-                                continue
-                            url = getattr(credential.auth, "mcp_server_url", None)
-                            if not _is_legacy_repo_credential_url(url):
-                                raise ValueError(
-                                    f"{credential_id} is not a legacy repo credential; "
-                                    "cleanup stopped"
-                                )
-                            matches.append(vault.id)
-                    console.print(
-                        f"{tenant_id} {agent_id} {credential_id}: "
-                        + (f"{len(matches)} vault(s)" if matches else "already absent")
-                    )
-                    if dry_run:
-                        continue
-                    for vault_id in matches:
-                        await delete_credential(anthropic, vault_id, credential_id, scope=scope)
-                    async with sessionmaker.begin() as session:
-                        await session.execute(
-                            text(
-                                "UPDATE github_legacy_vault_cleanup SET deleted_at = now() "
-                                "WHERE tenant_id = :tenant AND agent_id = :agent "
-                                "AND credential_id = :credential AND deleted_at IS NULL"
-                            ),
-                            {"tenant": tenant_id, "agent": agent_id, "credential": credential_id},
-                        )
-            console.print("Dry run complete." if dry_run else "Legacy vault cleanup complete.")
+                await clean_legacy_vault(
+                    build_session_factory(engine), anthropic, console, dry_run=dry_run
+                )
         finally:
             await engine.dispose()
 

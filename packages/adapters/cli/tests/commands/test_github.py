@@ -2,20 +2,29 @@
 
 import re
 import uuid
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+import pytest_asyncio
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsVault
 from daimon.adapters.cli.commands import github as github_command
 from daimon.adapters.cli.commands.github import (
     _grant_session_action,
     _is_legacy_repo_credential_url,
+    clean_legacy_vault,
     github_app,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_snapshot import SessionSnapshot
+from daimon.testing.shared_helpers import NOW, cred_wire
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from rich.console import Console
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
 
@@ -116,3 +125,91 @@ def test_cleanup_legacy_vault_accepts_github_with_or_without_a_trailing_slash_an
 ) -> None:
     """The cleanup deletes what this matches, so only the two recorded forms count."""
     assert _is_legacy_repo_credential_url(url) is legacy
+
+
+@pytest_asyncio.fixture
+async def cleanup_records(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """The cleanup's table: only a migration makes it, so the test schema has none."""
+    async with db_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "CREATE TABLE github_legacy_vault_cleanup "
+                "(tenant_id uuid, agent_id uuid, credential_id text, deleted_at timestamptz)"
+            )
+        )
+    yield db_session_factory
+    async with db_session_factory.begin() as session:
+        await session.execute(text("DROP TABLE github_legacy_vault_cleanup"))
+
+
+@pytest.mark.parametrize(
+    ("url", "dry_run", "deleted"),
+    [
+        ("https://github.com", False, ["cred_recorded"]),
+        ("https://github.com/", False, ["cred_recorded"]),
+        ("https://github.com/", True, []),
+        ("https://api.githubcopilot.com/mcp", False, None),
+    ],
+)
+async def test_cleanup_deletes_only_the_recorded_credential_of_that_agent(
+    url: str,
+    dry_run: bool,
+    deleted: list[str] | None,
+    cleanup_records: async_sessionmaker[AsyncSession],
+) -> None:
+    """`deleted` is None where the cleanup must stop. The neighbours are never touched."""
+    agent = uuid.uuid4()
+    vaults = {"vlt_agent": f"daimon-mcp:x:{agent}", "vlt_other": f"daimon-mcp:x:{uuid.uuid4()}"}
+    calls: list[str] = []
+
+    def vault_service(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "DELETE":
+            calls.append(path)
+            return httpx.Response(200, json={"id": path.rsplit("/", 1)[-1], "type": "deleted"})
+        if path == "/v1/vaults":
+            data = [_vault(vault_id, name) for vault_id, name in vaults.items()]
+        else:
+            vault_id = path.split("/")[3]
+            data = [
+                cred_wire(cred_id=cred_id, vault_id=vault_id, mcp_server_url=target)
+                for cred_id, target in (
+                    ("cred_recorded", url),
+                    ("cred_not_recorded", "https://github.com/"),
+                )
+            ]
+        return httpx.Response(200, json={"data": data, "has_more": False})
+
+    async with cleanup_records.begin() as session:
+        await session.execute(
+            text("INSERT INTO github_legacy_vault_cleanup VALUES (:tenant, :agent, :cred)"),
+            {"tenant": uuid.uuid4(), "agent": agent, "cred": "cred_recorded"},
+        )
+
+    async def clean() -> None:
+        async with build_fake_anthropic(vault_service) as anthropic:
+            await clean_legacy_vault(cleanup_records, anthropic, Console(), dry_run=dry_run)
+
+    if deleted is None:
+        with pytest.raises(ValueError, match="cred_recorded is not a legacy repo credential"):
+            await clean()
+    else:
+        await clean()
+
+    assert calls == [f"/v1/vaults/vlt_agent/credentials/{cred}" for cred in deleted or []]
+    async with cleanup_records() as session:
+        marked = await session.scalar(text("SELECT deleted_at FROM github_legacy_vault_cleanup"))
+    assert (marked is not None) == bool(deleted), "marked deleted only after the delete"
+
+
+def _vault(vault_id: str, name: str) -> dict[str, object]:
+    return BetaManagedAgentsVault(
+        id=vault_id,
+        type="vault",
+        display_name=name,
+        metadata={},
+        created_at=NOW,
+        updated_at=NOW,
+    ).model_dump(mode="json")
