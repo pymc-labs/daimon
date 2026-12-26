@@ -72,6 +72,14 @@ async def connection_at(sm: Sessions, run: RunRow, agent_id: str, address: str) 
     return names[0] if len(names) == 1 else None
 
 
+async def data_server_name(sm: Sessions, run: RunRow, agent_id: str, signed: str) -> str | None:
+    """The agent's name for the connection of the company data server declared as `signed`; None
+    where the person the run runs as does not reach it."""
+    held = await reached_by(sm, tenant_id=run.tenant_id, account_id=run.run_as_account_id)
+    meant = (s for s in held if s.connection is not None and s.connection.signed_server == signed)
+    return next((s.name_for(agent_id) for s in meant), None)
+
+
 async def turn_of_run(
     session: AsyncSession, work: StepWork, agent_id: str, *, held: str | None = None
 ) -> AgentTurn:
@@ -105,18 +113,26 @@ async def turn_of_run(
         )
         place = of_routine(subject, platform=tenant.platform, owner=account, held=held)
         place = replace(place, kind=place.kind or "dm", routine_id=None)
-    return await owner_turn(session, place, agent_id, task=("workflow", str(run.workflow_id)))
+    return await owner_turn(
+        session,
+        place,
+        agent_id,
+        task=("workflow", str(run.workflow_id)),
+        step=run.mode if isinstance(work.node, AgentNode) else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class Behind:
     """The tool behind `use_tool` or `make_change`: the call as if its server were attached to
-    the agent, whether it is a read, what tool safety says of it, and `asks`: the refusal where
-    its level asks a person first and nobody let it run alone."""
+    the agent, whether it is a read, what tool safety says of it, whether it works on company
+    data, and `asks`: the refusal where its level asks a person first and nobody let it run
+    alone."""
 
     call: ToolCall
     reads: bool
     verdict: ToolVerdict
+    company_data: bool
     asks: str | None = None
 
 
@@ -172,9 +188,9 @@ def behind_of(
         rule: Rule = "alone" if runs_alone(policy, turn, reach, tool) else "allow"
         alone = decide_call(reach, tool, "run", app=False, rule=rule, attended=False)
         if verdict.outcome != "allow" or alone.verdict == "run":
-            return Behind(inner, tool.reads, verdict)
+            return Behind(inner, tool.reads, verdict, reach.connection.kept_to_spaces)
         asks = verdict.model_copy(update={"outcome": "deny", "reason": "agent_rule_ask"})
-        return Behind(inner, tool.reads, asks, alone.text)
+        return Behind(inner, tool.reads, asks, reach.connection.kept_to_spaces, alone.text)
 
     return behind
 
@@ -189,5 +205,6 @@ __all__ = [
     "behind_of",
     "connection_address",
     "connection_at",
+    "data_server_name",
     "turn_of_run",
 ]

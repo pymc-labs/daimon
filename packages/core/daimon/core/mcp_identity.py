@@ -866,14 +866,15 @@ class IdentitySigner:
             server: DoorServer, document: Document | None, write: SignedRunWrite
         ) -> bool:
             """A live workflow run writes to one Space's room, for nobody in particular."""
-            from daimon.core.door_selection import run_writes
+            from daimon.core.door_selection import tool_fit
 
             return (
                 document is not None
                 and document.caller == UnattendedCaller("run", None)
                 and isinstance(document.place, Placed)
                 and document.place.kind == "space"
-                and write.tool in run_writes(server)
+                and dict(server.door.tools).get(write.tool) != "read"
+                and tool_fit(server.door, write.tool, "step") == "runs"
                 and document.operation
                 == GateOff("routine", digest(f"{server.name}\n{write.tool}\n{write.arguments}"))
             )

@@ -70,7 +70,7 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.db_transient import is_database_io_failure
 from daimon.core.door_hosted import HostedCredential
-from daimon.core.door_selection import run_writes
+from daimon.core.door_selection import tool_fit
 from daimon.core.door_send import may_send_write
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, is_eval_tenant
 from daimon.core.evals.world.dispatch import FakeWorld
@@ -846,6 +846,7 @@ class ConnectorRelay:
                 method == "tools/call" and params.get("name") == PRIVATE_DRAFT
             ) or self._calls_declared_write(key, message, claims)
             run = _run_credential(claims, turn, origin.thread_id if origin is not None else None)
+            run = None if run is None else replace(run, connection=connection)
             # Keep the admission checks in order so the log names the first refusal.
             if turn is None:
                 refusal = "turn_unbound"
@@ -1122,7 +1123,8 @@ class ConnectorRelay:
                         # The signed handler decides a workflow step's own writes.
                         self._signed_door is not None
                         and credential.workflow_execution is not None
-                        and tool in run_writes(served[1])
+                        and isinstance(tool, str)
+                        and tool_fit(served[1].door, tool, "step") == "runs"
                     )
                 ):
                     note("refused", "needs_person")
