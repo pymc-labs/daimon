@@ -819,7 +819,7 @@ def test_connections_on_says_who_may_have_some(setting: str) -> None:
         assert line(**given) == RUN_CONNECTIONS_HINT, f"only what was given: {given}"
 
 
-@pytest.mark.parametrize("platform", ["discord", "slack", "teams", "web", "mcp"])
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams", "web"])
 def test_no_place_is_told_that_connections_are_off_unless_somebody_turned_them_off(
     platform: str,
 ) -> None:

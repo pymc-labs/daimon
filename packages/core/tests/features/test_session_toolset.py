@@ -202,8 +202,8 @@ def test_an_isolated_agent_gets_the_connection_tools_where_connections_are_open(
     assert needs_chat_session(agent, uses_receiver_session_credentials=False, toolset=open_), (
         "so it gets a credential of its own"
     )
+    assert agent_toolset(_snapshot(), agent) == open_, "a web chat has them with nothing set"
     for closed in (
-        {},
         CONNECTED | {"connections": "off"},
         CONNECTED | {"agent_connections": "off"},
     ):
