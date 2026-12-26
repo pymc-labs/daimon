@@ -129,6 +129,45 @@ async def test_the_requesters_approve_answers_approved_and_edits_the_card() -> N
             await other_waiting
 
 
+@pytest.mark.parametrize("button", [0, 1], ids=["approve", "deny"])
+async def test_a_press_while_the_card_is_still_being_recorded_is_the_answer(button: int) -> None:
+    """The card shows as soon as Slack posts it; a press before our own record of it is
+    written must answer the waiting turn, not be told the card is no longer waiting."""
+    cards = SlackConfirmationCards()
+    client = _client()
+    recording, recorded = asyncio.Event(), asyncio.Event()
+
+    async def record_post(ts: str) -> None:
+        recording.set()
+        await recorded.wait()
+
+    hook = cards.hook(
+        cast(AsyncWebClient, client),
+        team_id="T_HOST",
+        channel="C1",
+        thread_ts="1699.9",
+        record_post=record_post,
+    )
+    waiting = asyncio.create_task(hook(_prompt()))
+    await asyncio.wait_for(recording.wait(), timeout=1)
+    (actions,) = [
+        b
+        for b in client.chat_postMessage.await_args.kwargs["attachments"][0]["blocks"]
+        if b["type"] == "actions"
+    ]
+    press = asyncio.create_task(
+        cards.handle_click(_click(actions["elements"][button]["action_id"], "U1"))
+    )
+    await asyncio.sleep(0.05)
+    recorded.set()
+    await asyncio.wait_for(press, timeout=1)
+
+    result = await asyncio.wait_for(waiting, timeout=1)
+    answer = result.answer if isinstance(result, ApprovedConfirmation) else result
+    assert answer == ("approved", "denied")[button], "the press answered the turn"
+    client.chat_postEphemeral.assert_not_awaited()
+
+
 async def test_the_requesters_deny_answers_denied() -> None:
     cards = SlackConfirmationCards()
     client = _client()
