@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import anthropic
 import httpx
@@ -91,7 +92,12 @@ class Rig:
 
     @asynccontextmanager
     async def open(
-        self, *, delete_enabled: bool = True, visitor: bool = False, enrolled: bool = False
+        self,
+        *,
+        delete_enabled: bool = True,
+        visitor: bool = False,
+        enrolled: bool = False,
+        anthropic: anthropic.AsyncAnthropic | None = None,
     ) -> AsyncIterator[tuple[httpx.AsyncClient, Workspace]]:
         ws = await funded_workspace(self.factory)
         if visitor:
@@ -112,7 +118,9 @@ class Rig:
             "workspaces": [self.workspace],
             "door": {"tools": [], "erasure": True},
         }
-        async with self.client_for(enrolled=enrolled, delete_enabled=delete_enabled) as client:
+        async with self.client_for(
+            enrolled=enrolled, delete_enabled=delete_enabled, anthropic=anthropic
+        ) as client:
             yield client, ws
 
     @asynccontextmanager
@@ -1093,15 +1101,20 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
     paused = asyncio.Event()
     release = asyncio.Event()
 
-    async def hold_provider(_sessions):
+    async def hold_vaults(*_args, **_kwargs):
         paused.set()
         await release.wait()
+        return True
 
-    async def real_purge(**kwargs):
-        return await purge_module.purge_account(**kwargs, delete_provider=hold_provider)
-
-    monkeypatch.setattr(profile_module, "purge_account", real_purge)
-    async with committed_rig.open(enrolled=True) as (client, ws):
+    # The step after the commit that this test holds: the vaults at Anthropic.
+    monkeypatch.setattr(purge_module, "anthropic_configured", lambda _: True)
+    monkeypatch.setattr(purge_module, "_delete_owed_vaults", hold_vaults)
+    monkeypatch.setattr(
+        purge_module, "delete_personal_memory_stores_for_account", AsyncMock(return_value=True)
+    )
+    async with committed_rig.open(
+        enrolled=True, anthropic=anthropic.AsyncAnthropic(api_key="synthetic")
+    ) as (client, ws):
         preview = (await client.get("/api/profile/delete")).json()
         deletion = asyncio.create_task(
             client.post(
@@ -1141,7 +1154,14 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
             result = await deletion
 
         assert result.status_code == 200
-        assert result.json() == {"ok": True, "receiver_cleanup_queued": True, "warnings": []}
+        assert result.json() == {
+            "ok": True,
+            "receiver_cleanup_queued": True,
+            "warnings": [
+                "Daimon is still deleting your conversations from Anthropic. "
+                "You do not need to do anything."
+            ],
+        }
         async with sm() as db:
             assert await erasure_work.get_pending(db, request_id=request_id) == "missing"
 
