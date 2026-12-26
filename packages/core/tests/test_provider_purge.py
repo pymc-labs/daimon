@@ -60,7 +60,9 @@ async def test_each_session_is_deleted_with_its_own_key_and_project(
     saved = provider_purge.savable(sessions)
     assert [item.session_id for item in saved] == ["s-1", "s-2"], "only OpenAI's can be deleted"
     done = [
-        await provider_purge.delete_provider_session(item, openai_project="proj-new")
+        await provider_purge.delete_provider_session(
+            item, account_id=uuid.uuid4(), openai_project="proj-new"
+        )
         for item in saved
     ]
     assert done == [True, False], "a session whose key is not set waits"

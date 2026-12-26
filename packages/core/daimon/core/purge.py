@@ -121,6 +121,7 @@ Deliberate carve-outs:
 from __future__ import annotations
 
 import asyncio
+import random
 import uuid
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, fields, replace
@@ -1020,12 +1021,17 @@ async def _retry_account_session_delete_locked(
 
 
 async def retry_account_provider_delete(
-    sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID, openai_project: str | None
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    account_id: uuid.UUID,
+    openai_project: str | None,
+    rng: random.Random | None = None,
 ) -> bool:
     """Delete the OpenAI conversations saved for the account, each with its keys file. The
     last one removed finishes the work item if nothing is left anywhere.
 
     A conversation that fails stays saved for the next sweep and the others are still tried.
+    They go in random order (`rng`), so one that is only still busy does not always come first.
     False when OpenAI did not answer in time (the driver's deadline, its unknown outcome, the
     keys file's or this sweep's time limit): the rest waits for the next pass, and so does
     every other account's, so that Anthropic's work is not held back. Nothing is deleted
@@ -1043,10 +1049,14 @@ async def retry_account_provider_delete(
             work = await privacy_deletes_store.get_work(session, account_id=account_id)
         if work is None:
             return True
-        for item in work.openai_sessions:
+        saved = list(work.openai_sessions)
+        (rng or random.Random()).shuffle(saved)
+        for item in saved:
             try:
                 async with asyncio.timeout(PROVIDER_DELETE_WAIT_S):
-                    gone = await delete_provider_session(item, openai_project=openai_project)
+                    gone = await delete_provider_session(
+                        item, account_id=account_id, openai_project=openai_project
+                    )
             except (TimeoutError, ProviderNotAnswering) as error:
                 log.warning(
                     "purge.provider_not_answering",
@@ -1071,6 +1081,7 @@ async def sweep_privacy_session_deletes(
     *,
     legacy_anthropic: AsyncAnthropic | None = None,
     openai_project: str | None = None,
+    rng: random.Random | None = None,
 ) -> None:
     """Finish queued account erasures, isolating failures by provider and account: first the
     conversations kept at OpenAI, then every account's vaults, then the sessions, whose list
@@ -1087,12 +1098,16 @@ async def sweep_privacy_session_deletes(
         if item.complete:  # stranded: no step finds anything to do, so none would finish it
             async with sm() as session, session.begin():
                 await privacy_deletes_store.finish_work(session, account_id=item.account_id)
-    for item in work:
-        if not item.openai_sessions:
-            continue
+    # Accounts and conversations go in random order: a conversation that is only busy, or an
+    # account whose OpenAI call ends the pass, must not always be the first one tried.
+    # Anthropic's loop below keeps the order of the work items.
+    rng = rng or random.Random()
+    with_openai = [item for item in work if item.openai_sessions]
+    rng.shuffle(with_openai)
+    for item in with_openai:
         try:
             answering = await retry_account_provider_delete(
-                sm, account_id=item.account_id, openai_project=openai_project
+                sm, account_id=item.account_id, openai_project=openai_project, rng=rng
             )
         except Exception:
             log.exception("purge.queued_provider_sessions_failed", account_id=str(item.account_id))

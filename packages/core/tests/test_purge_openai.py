@@ -9,6 +9,7 @@ replaced; the driver, the key lookup and the database are the real ones.
 from __future__ import annotations
 
 import asyncio
+import random
 import re
 import uuid
 
@@ -62,11 +63,31 @@ class OpenAI:
         self.hang_on: set[str] = set()
         self.hang_files = False
         self.fail_files = 0
+        self.unreachable = False
+        self.busy: set[str] = set()
+        # vault id -> (name, owning account), and the vaults a session carries
+        self.vaults: dict[str, tuple[str, str]] = {}
+        self.session_vaults: dict[str, list[str]] = {}
+        self.fail_vault_deletes = 0
         self.calls: list[tuple[str, str]] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         method, path = request.method, request.url.path
         self.calls.append((method, path))
+        if self.unreachable:
+            raise httpx.ConnectTimeout("no route", request=request)
+        if match := re.fullmatch(r"/v1/vaults/(.+)", path):
+            if match[1] not in self.vaults:
+                return httpx.Response(404, json={"error": {"message": "not found"}})
+            name, owner = self.vaults[match[1]]
+            if method == "GET":
+                body = {"id": match[1], "name": name, "metadata": {"mux_account": owner}}
+                return httpx.Response(200, json=body)
+            if self.fail_vault_deletes:
+                self.fail_vault_deletes -= 1
+                return httpx.Response(500, json={"error": {"message": "down"}})
+            del self.vaults[match[1]]
+            return httpx.Response(200, json={"id": match[1], "deleted": True})
         if match := re.fullmatch(r"/v1/files/(.+)", path):
             if self.hang_files:
                 await asyncio.Event().wait()
@@ -86,7 +107,11 @@ class OpenAI:
         if session not in self.sessions:
             return httpx.Response(404, json={"error": {"message": "not found"}})
         if method == "GET":
-            return httpx.Response(200, json={"id": session, "status": "idle", "vault_ids": []})
+            vault_ids = self.session_vaults.get(session, [])
+            status = "in_progress" if session in self.busy else "idle"
+            return httpx.Response(
+                200, json={"id": session, "status": status, "vault_ids": vault_ids}
+            )
         if self.fail_deletes:
             self.fail_deletes -= 1
             return httpx.Response(500, json={"error": {"message": "down"}})
@@ -106,7 +131,7 @@ class World:
         self.account_id = uuid.uuid4()
         self.tenant_id = uuid.uuid4()
 
-    async def open(self) -> None:
+    async def open(self, *, vault: str | None = None) -> None:
         tenant = await make_tenant(self.session, id=self.tenant_id)
         account = await make_account(self.session, tenant=tenant, id=self.account_id)
         await make_platform_principal(
@@ -126,6 +151,11 @@ class World:
                         "session": session_id,
                         "account_scope": DEFAULT_PROJECT,
                         "env_file": f"file:keys-{number}",
+                        **(
+                            {"mcp_vault": vault, "mcp_vault_name": f"daimon-mcp:{vault}"}
+                            if vault and number == 0
+                            else {}
+                        ),
                     },
                     generation=1,
                     config_revision=1,
@@ -603,3 +633,141 @@ async def test_the_previous_release_finishes_a_row_that_is_complete(world: World
         )
     await _previous_release_finishes(world)
     assert not await world.queued()
+
+
+async def test_an_openai_that_cannot_be_reached_is_tried_once_and_anthropic_goes_on(
+    world: World, openai: OpenAI
+) -> None:
+    anthropic = await _converse_and_delete(world)
+    openai.unreachable = True
+    async with asyncio.timeout(10):
+        await sweep_privacy_session_deletes(anthropic.client, world.sessions)
+    assert len(openai.calls) == 1, "one attempt: no second session, no keys file"
+    assert anthropic.deleted and await world.left_at_openai() == 2
+
+
+async def test_a_conversation_that_never_ends_does_not_hold_back_a_newer_account(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    openai: OpenAI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sessions_module, "_DELETE_TIMEOUT", 0.05)
+    monkeypatch.setattr(sessions_module, "_DELETE_POLL_INTERVAL", 0.01)
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as db:
+        oldest, newer = World(db, sessions), World(db, sessions, ("s-3", "s-4"))
+        openai.sessions |= {"s-3", "s-4"}
+        openai.busy = {"s-1", "s-2"}
+        await oldest.open()
+        await newer.open()
+        client = _anthropic().client()
+        for each in (oldest, newer):
+            await each.delete(client)
+        rng = random.Random(7)
+        for _ in range(10):
+            await sweep_privacy_session_deletes(client, sessions, rng=rng)
+            if await newer.left_at_openai() == 0:
+                break
+        assert await newer.left_at_openai() == 0, "the order of the accounts changes by pass"
+        assert await oldest.left_at_openai() == 2
+
+
+async def test_the_sign_in_vault_a_conversation_owns_goes_with_it(
+    db_clean: None, db_committing_engine: AsyncEngine, openai: OpenAI
+) -> None:
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as db:
+        world = World(db, sessions)
+        await world.open(vault="vlt-own")
+        openai.vaults = {"vlt-own": ("daimon-mcp:vlt-own", str(world.account_id))}
+        openai.session_vaults = {"s-1": ["vlt-own"]}
+        await world.delete(_anthropic().client())
+        await sweep_privacy_session_deletes(_anthropic().client(), sessions)
+        assert openai.vaults == {} and openai.sessions == set()
+        assert not await world.queued()
+
+
+async def test_a_vault_that_is_already_gone_counts_as_gone(
+    world_vault: World, openai: OpenAI
+) -> None:
+    world = world_vault
+    openai.vaults = {}  # the session lists it, the provider no longer has it
+    openai.session_vaults = {"s-1": ["vlt-own"]}
+    await world.delete(_anthropic().client())
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert not await world.queued()
+
+
+async def test_a_vault_that_could_not_be_deleted_keeps_the_entry(
+    world_vault: World, openai: OpenAI
+) -> None:
+    world = world_vault
+    openai.fail_vault_deletes = 1
+    await world.delete(_anthropic().client())
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert "vlt-own" in openai.vaults and await world.left_at_openai() == 1
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert openai.vaults == {} and not await world.queued()
+
+
+@pytest.mark.parametrize("owner", ["name", "account"])
+async def test_a_vault_that_is_not_this_conversations_is_never_deleted(
+    world_vault: World, openai: OpenAI, owner: str
+) -> None:
+    """Three facts together make a vault the conversation's: its id is in the erased
+    account's own private binding, its name is the one saved at creation, and the provider
+    says that account made it. A shared or foreign one fails the last two."""
+    world = world_vault
+    name, account = openai.vaults["vlt-own"]
+    openai.vaults["vlt-own"] = (
+        ("renamed", account) if owner == "name" else (name, str(uuid.uuid4()))
+    )
+    await world.delete(_anthropic().client())
+    with capture_logs() as logs:
+        await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert "vlt-own" in openai.vaults, "left alone"
+    assert ("DELETE", "/v1/vaults/vlt-own") not in openai.calls
+    assert "purge.provider_vault_left" in [entry["event"] for entry in logs]
+    assert openai.sessions == set() and not await world.queued(), "nothing of ours is left"
+
+
+async def test_a_shared_conversations_vault_is_not_saved_for_deletion(
+    world: World, openai: OpenAI
+) -> None:
+    store = PostgresStateStore(world.sessions)
+    channel = ChannelRef(tenant_id=str(world.tenant_id), platform="discord", channel_id="shared")
+    await store.put_binding(
+        ProviderBinding(
+            id="binding-shared",
+            thread=ThreadRef(channel=channel, thread_id="shared-thread"),
+            provider="openai",
+            profile="openai.persistent_workspace",
+            native_refs={
+                "session": "s-shared",
+                "account_scope": DEFAULT_PROJECT,
+                "mcp_vault": "vlt-shared",
+                "mcp_vault_name": "daimon-mcp:shared",
+            },
+            generation=1,
+            config_revision=1,
+        ),
+        expected_generation=0,
+    )
+    openai.vaults = {"vlt-shared": ("daimon-mcp:shared", "somebody-else")}
+    openai.sessions.add("s-shared")
+    await world.delete(_anthropic().client())
+    await sweep_privacy_session_deletes(_anthropic().client(), world.sessions)
+    assert "s-shared" in openai.sessions and "vlt-shared" in openai.vaults
+    assert not [call for call in openai.calls if "shared" in call[1]]
+
+
+@pytest.fixture
+async def world_vault(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], openai: OpenAI
+) -> World:
+    world = World(db_session, db_session_factory)
+    await world.open(vault="vlt-own")
+    openai.vaults = {"vlt-own": ("daimon-mcp:vlt-own", str(world.account_id))}
+    openai.session_vaults = {"s-1": ["vlt-own"]}
+    return world

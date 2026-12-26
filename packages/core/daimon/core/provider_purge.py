@@ -19,14 +19,15 @@ import structlog
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.stores.mux_erasure import ProviderSession
 from daimon.core.turn.replace_binding import ENV_FILE_REF, delete_env_file
-from mux.contracts.ids import ResourceRef, Scope
+from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.drivers.openai import (
+    BindingLookup,
     MemoryRecoveryJournal,
     MemoryUsageRevisions,
     OpenAIDriver,
 )
-from mux.errors import MuxError, ProviderError
+from mux.errors import MuxError, ProviderError, ScopeViolation
 from mux.profiles import MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.state.store import SESSION_REF
 
@@ -47,11 +48,14 @@ def _driver(
     session_id: str,
     *,
     openai_project: str | None,
+    erased_account: uuid.UUID | None = None,
+    binding: ProviderBinding | None = None,
 ) -> tuple[Scope, OpenAIDriver, ResourceRef] | None:
     """An OpenAI driver for the session's own key and project, or None when unresolved.
 
     `openai_project` is the deployment's (`TurnDeps.openai_project`): its code-default
-    sessions are reached naming that project.
+    sessions are reached naming that project. With the `erased_account` and the session's
+    saved `binding`, the driver finds the session's own MCP vault as it does in a turn.
     """
     from daimon.core.turn.openai_deployment import usage_transport
 
@@ -62,7 +66,7 @@ def _driver(
         return None
     scope = Scope(
         tenant_id=str(tenant_id),
-        account_id="erased",
+        account_id="erased" if erased_account is None else str(erased_account),
         principal_id="daimon",
         authorization_id="account-erasure",
     )
@@ -73,6 +77,7 @@ def _driver(
         authorization=_only(scope),
         journal=MemoryRecoveryJournal(),
         usage_revisions=MemoryUsageRevisions(),
+        binding_lookup=_lookup(scope, binding),
     )
     ref = ResourceRef(
         id=session_id,
@@ -83,6 +88,39 @@ def _driver(
         account_id=scope.account_id,
     )
     return scope, driver, ref
+
+
+def _lookup(scope: Scope, binding: ProviderBinding | None) -> BindingLookup | None:
+    """The saved binding, for this erasure's scope and its session only."""
+    if binding is None:
+        return None
+
+    def lookup(asked: Scope, session_id: str) -> ProviderBinding | None:
+        if asked != scope:
+            raise ScopeViolation(session_id, "erasure binding has a foreign scope")
+        return binding if binding.native_refs.get(SESSION_REF) == session_id else None
+
+    return lookup
+
+
+def _saved_binding(item: ProviderSession, account_id: uuid.UUID) -> ProviderBinding:
+    """The binding the erased account's private slot had, rebuilt from its saved refs.
+
+    Only the ids the vault check needs: the driver deletes the vault named in the refs only
+    if the binding is the account's own (tenant, account, profile) and the provider still
+    names the vault as that account's, under the name saved at creation.
+    """
+    channel = ChannelRef(tenant_id=str(item.tenant_id), platform="erasure", channel_id="erased")
+    return ProviderBinding(
+        id=f"erasure:{item.session_id}",
+        thread=ThreadRef(channel=channel, thread_id=item.session_id),
+        provider=OPENAI,
+        profile=item.profile,
+        native_refs=dict(item.native_refs),
+        generation=0,
+        config_revision=0,
+        legacy_account_id=str(account_id),
+    )
 
 
 async def delete_released_env_file(
@@ -135,18 +173,29 @@ class ProviderNotAnswering(Exception):
 ENV_FILE_WAIT_S = 10.0
 # The driver's own answers when OpenAI does not answer: its deadline, and a delete it cannot
 # say the outcome of.
-_NOT_ANSWERING = frozenset({"session_delete_deadline", "session_delete_outcome_unknown"})
+_NOT_ANSWERING = frozenset({"session_delete_deadline", "session_delete_outcome_unknown", "408"})
 
 
-async def delete_provider_session(item: ProviderSession, *, openai_project: str | None) -> bool:
-    """Delete one OpenAI conversation and its keys file. True when both are gone.
+# How the driver's reasons end or begin when a session's vault is not the one the saved refs
+# name: another name, or a vault the provider says another account made. It is never deleted.
+def _vault_not_ours(error: ScopeViolation) -> bool:
+    return error.reason.endswith("identity changed") or error.reason.startswith("foreign account")
+
+
+async def delete_provider_session(
+    item: ProviderSession, *, account_id: uuid.UUID, openai_project: str | None
+) -> bool:
+    """Delete one OpenAI conversation, its sign-in vault and its keys file. True when all are
+    gone.
 
     A conversation the provider no longer has is gone. False, and logged, when either is
     still there or its key is not set: the work item keeps the entry, which names the keys
-    file, for the next sweep. The keys file is deleted after a normal end and after a handled
-    error, with a time limit of its own, and never while this is being cancelled.
+    file and the vault, for the next sweep. A vault the provider no longer has is gone; one
+    that is not this conversation's (see `_vault_not_ours`) is left and logged. The keys
+    file is deleted after a normal end and after a handled error, with a time limit of its
+    own, and never while this is being cancelled.
     Raises `ProviderNotAnswering` when OpenAI does not answer: the driver's deadline or
-    unknown outcome, or the keys file's time limit.
+    unknown outcome, a network failure, or the keys file's time limit.
     """
     assert item.account_scope_id is not None
     opened = _driver(
@@ -155,6 +204,8 @@ async def delete_provider_session(item: ProviderSession, *, openai_project: str 
         item.account_scope_id,
         item.session_id,
         openai_project=openai_project,
+        erased_account=account_id,
+        binding=_saved_binding(item, account_id),
     )
     if opened is None:
         log.warning("purge.provider_session_waiting", tenant_id=str(item.tenant_id))
@@ -165,9 +216,13 @@ async def delete_provider_session(item: ProviderSession, *, openai_project: str 
     try:
         await driver.sessions.delete(scope, ref, key=key)
     except MuxError as error:
-        if isinstance(error, ProviderError) and error.native_code in _NOT_ANSWERING:
-            raise ProviderNotAnswering(error.native_code) from error
-        if not (isinstance(error, ProviderError) and error.native_code == "404"):
+        if isinstance(error, ProviderError) and (
+            error.native_code in _NOT_ANSWERING or error.category == "transient_network"
+        ):
+            raise ProviderNotAnswering(error.native_code or error.category) from error
+        if isinstance(error, ScopeViolation) and _vault_not_ours(error):
+            log.warning("purge.provider_vault_left", tenant_id=str(item.tenant_id))
+        elif not (isinstance(error, ProviderError) and error.native_code == "404"):
             session_gone = False
             log.warning(
                 "purge.provider_session_failed",
