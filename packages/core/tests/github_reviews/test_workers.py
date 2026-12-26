@@ -113,7 +113,33 @@ async def test_neon_is_cancelled_with_its_stream_closed(
     answer = await asyncio.wait_for(work, 5)
     assert answer.outcome == outcome, "the run ends early and says why"
     assert google.cancelled == ["run-1"], "Google was told once, with no stream attached"
-    assert answer.cost.cost_usd == Decimal("0.159"), "what the stream reported is charged"
+    assert answer.cost.cost_usd == Decimal("0.159"), (
+        "a sampled stop can exceed $0.10 by $0.059 before the next usage event"
+    )
+
+
+async def test_plain_read_stops_a_run_when_its_stream_has_no_usage(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress", usage=USAGE)]
+    google.held_streams.add("run-1")
+    worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01, usage_gap_s=0.01)
+    answer = await asyncio.wait_for(worker.run(await order(sm, max_usd="0.10")), 1)
+    assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
+    assert google.requests[0]["agent_config"]["max_total_tokens"] == 6666
+
+
+async def test_a_completed_run_over_the_limit_is_reported_as_over_budget(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    google.reads["run-1"] = [run("completed", usage=USAGE, steps=SAID)]
+    answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+        await order(sm, max_usd="0.10")
+    )
+    assert answer.outcome == "over_budget"
 
 
 async def test_a_neon_run_survives_its_worker_for_reattachment(
@@ -158,6 +184,22 @@ async def test_a_gone_provider_run_is_estimated_without_starting_another(
         True,
     )
     assert not google.requests
+
+
+async def test_unreadable_usage_cancels_a_run_before_its_time_limit(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    given = replace(
+        await order(sm),
+        deadline=datetime.now(UTC) + timedelta(milliseconds=200),
+    )
+    worker = NeonWorker(google, sm, SETTINGS, poll_s=0.01)
+    worker.usage_gap_s = 0.01
+    worker.unreadable_s = 0.02
+    answer = await asyncio.wait_for(worker.run(given), 1)
+    assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
 
 
 async def test_neon_gets_no_network_for_an_outsiders_pull_request(

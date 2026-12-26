@@ -37,6 +37,9 @@ _ANTIGRAVITY: Final = "antigravity-preview-05-2026"
 _GOING: Final = ("in_progress", "queued")
 _MAY_HAVE_STARTED: Final = ("transient_network", "upstream", "overloaded")
 """Errors after which Google may still run what it was sent."""
+USAGE_EVENT_GAP_S: Final = 20.0
+"""A saved healthy stream's longest usage gap was 4s; allow 16s more."""
+USAGE_UNREADABLE_S: Final = 120.0
 
 type Outcome = Literal["done", "stopped", "over_budget", "timed_out", "failed"]
 
@@ -93,14 +96,17 @@ class NotStarted(Exception):
 @dataclass
 class NeonWorker:
     """Gemini reports no cost to a plain read until a run ends, so its event stream is
-    followed for the money stop. Google also refuses to cancel while a stream is attached:
-    the stream is closed first."""
+    followed for the money stop. A stale stream triggers plain usage reads and then a
+    bounded unknown-cost stop. Google refuses cancellation while a stream is attached,
+    so the stream is closed first."""
 
     transport: Transport | None
     """None: the deployment has no Gemini key."""
     sm: async_sessionmaker[AsyncSession]
     settings: Settings
     poll_s: float = 5.0
+    usage_gap_s: float = USAGE_EVENT_GAP_S
+    unreadable_s: float = USAGE_UNREADABLE_S
 
     async def run(self, order: Order) -> Answer:
         started = time.monotonic()
@@ -128,14 +134,17 @@ class NeonWorker:
                     )
                 except ProviderError as error:
                     raise _unpaid(error) from error
+            price = provider_price_on(MODEL, datetime.now(UTC).date())
+            assert price is not None, "the model has a price"
+            highest_rate = max(price.input, price.output, price.cache_read, price.cache_write or 0)
             request: dict[str, JsonValue] = {
                 "agent": _ANTIGRAVITY,
                 "agent_config": {
                     "type": "antigravity",
                     "model": MODEL,
-                    # Google's own stop, for when this process dies: it counts new input
-                    # and output. 200,000 tokens cost about $1 at the usual mix.
-                    "max_total_tokens": int(order.max_usd * 200_000),
+                    # The provider's last backstop uses the costliest token stage.
+                    # Cached reads may not count here; the usage checks remain required.
+                    "max_total_tokens": int(order.max_usd * 1_000_000 / highest_rate),
                 },
                 "tools": [{"type": "code_execution"}],
                 "environment": environment,
@@ -207,8 +216,11 @@ class NeonWorker:
         self, transport: Transport, order: Order, environment: str, run_id: str, started: float
     ) -> Answer:
         live: dict[str, JsonValue] = {}
+        last_usage_at = time.monotonic()
+        plain_seen: dict[str, JsonValue] = {}
 
         async def watch() -> None:
+            nonlocal last_usage_at
             after: str | None = None
             while True:
                 try:
@@ -219,6 +231,7 @@ class NeonWorker:
                         )
                         if isinstance(usage, dict):
                             live.update(usage)
+                            last_usage_at = time.monotonic()
                         if isinstance(event.get("event_id"), str):
                             after = cast(str, event["event_id"])
                 except Exception as error:  # without it the money stop sees nothing
@@ -248,6 +261,16 @@ class NeonWorker:
                     run = {"status": "in_progress"}  # unknown; a stop must still get through
                 if run.get("status") not in _GOING:
                     break
+                now = time.monotonic()
+                unreadable = False
+                if now - last_usage_at > self.usage_gap_s:
+                    plain = run.get("usage")
+                    if isinstance(plain, dict) and plain and plain != plain_seen:
+                        plain_seen = dict(plain)
+                        live.update(plain)
+                        last_usage_at = now
+                    else:
+                        unreadable = now - last_usage_at >= self.usage_gap_s + self.unreadable_s
                 spent = _spent(live)
                 why = (
                     "stopped"
@@ -255,7 +278,7 @@ class NeonWorker:
                     else "timed_out"
                     if datetime.now(UTC) >= order.deadline
                     else "over_budget"
-                    if spent >= order.max_usd
+                    if spent >= order.max_usd or unreadable
                     else None
                 )
                 if why is not None:
@@ -287,7 +310,7 @@ class NeonWorker:
             if status == "incomplete"
             else "failed"
         )
-        outcome = why or ended
+        outcome = why or ("over_budget" if _spent(usage) >= order.max_usd else ended)
         cost = RunCost(
             step=order.step,
             provider="gemini",

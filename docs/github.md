@@ -152,13 +152,14 @@ never runs it.
 
 ### Limit and track the cost
 
-Each request stops at
+Each request has a cost limit set by
 [`DAIMON_GITHUB_REVIEWS__MAX_USD`](configuration.md#daimon_github_reviews__max_usd),
-and a month stops at
+and a monthly limit set by
 [`DAIMON_GITHUB_REVIEWS__MONTHLY_USD`](configuration.md#daimon_github_reviews__monthly_usd).
 A request starts only if its whole limit still fits in the month. Otherwise
-Daimon says so on the pull request. A model can pass its limit by one step
-before it stops.
+Daimon says so on the pull request. A run stops as soon as its measured cost reaches
+the limit, or when its cost cannot be read. The provider's token ceiling is a
+last backstop. Usage can pass the limit between measurements.
 
 Every request is recorded with its repository, pull request, person, model,
 tokens and cost. Add the costs up with:
