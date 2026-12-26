@@ -295,8 +295,8 @@ _ROUND4_CASES = [
 
 
 def assert_no_live_actions(text: str, case: str) -> None:
-    trusted = mark(ASK_ID) if text.endswith(mark(ASK_ID)) else None
-    assert safe_rendered(text, trusted_mark=trusted), case
+    expected = (3 if "<details>" in text else 1) if text.endswith(mark(ASK_ID)) else 0
+    assert safe_rendered(text, expected_raw=expected), case
 
 
 def test_model_text_has_no_live_markdown_actions_outside_code() -> None:
@@ -348,6 +348,80 @@ def test_round4_inputs_through_review_builder() -> None:
         ).payload()["body"]
     )
     assert_no_live_actions(body, "round4 unread filename")
+
+
+@pytest.mark.parametrize(
+    "model_text",
+    [
+        "</details>",
+        "<details open>",
+        "<summary>",
+        "```py\n@victim",
+        "x" * 290 + "\n```py\n" + "@victim" * 10,
+    ],
+)
+def test_review_fold_is_after_findings_and_keeps_mark_hidden(model_text: str) -> None:
+    review = Review(
+        findings=[Finding(title="Finding first", body="Check it")],
+        ran=[model_text],
+        not_checked=["@victim #123 <img src=x> [a](rel)"],
+    )
+    body = str(
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).payload()["body"]
+    )
+    assert body.count("<details>") == body.count("</details>") == 1
+    assert (
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).expected_raw
+        == 3
+    )
+    assert body.index("Finding first") < body.index("<details>")
+    assert body.index("What I ran") > body.index("<details>")
+    assert_no_live_actions(body, "review fold")
+    rendered = cmarkgfm.github_flavored_markdown_to_html(body)
+    assert "daimon-ask" not in rendered
+    assert rendered.rstrip().endswith("<!-- raw HTML omitted -->")
+    shown = cmarkgfm.github_flavored_markdown_to_html(
+        body, options=cmarkgfm.Options.CMARK_OPT_UNSAFE
+    )
+    assert shown.count("<details>") == shown.count("</details>") == 1
+    assert shown.index("Finding first") < shown.index("<details>") < shown.index("What I ran")
+
+
+def test_unfinished_finding_fence_does_not_swallow_the_fold() -> None:
+    review = Review(findings=[Finding(title="Finding first", body="```py\n@victim")])
+    body = str(
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).payload()["body"]
+    )
+    assert_no_live_actions(body, "unfinished fence before fold")
+    assert (
+        cmarkgfm.github_flavored_markdown_to_html(
+            body, options=cmarkgfm.Options.CMARK_OPT_UNSAFE
+        ).count("<details>")
+        == 1
+    )
+
+
+def test_body_cut_inside_fold_keeps_fold_and_mark() -> None:
+    review = Review(
+        findings=[Finding(title="Finding first", body="x" * 3000) for _ in range(25)],
+        ran=["```py\n@victim #123"],
+        not_checked=["<img src=x>"],
+    )
+    body = str(
+        build_review(
+            review, anchors={}, sha="a" * 40, ask_id=ASK_ID, ran_code=True, moved=False
+        ).payload()["body"]
+    )
+    assert body.count("<details>") == body.count("</details>") == 1
+    assert "(cut here: too long)" in body
+    assert body.index("(cut here: too long)") < body.index("<details>")
+    assert_no_live_actions(body, "cut in fold")
 
 
 def test_sourcepos_end_column_zero_excludes_the_following_line() -> None:
@@ -498,9 +572,19 @@ def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
             after_lines = posted.split("\n")
             fallback += any(n < len(after_lines) and "\u2060" in after_lines[n] for n in code)
         if index % 3 == 0:
+            slot = (index // 3) % 4
             body = str(
                 build_review(
-                    Review(summary=raw),
+                    Review(
+                        summary=raw if slot == 0 else "",
+                        findings=[
+                            Finding(
+                                title=raw if slot == 1 else "title", body=raw if slot == 1 else ""
+                            )
+                        ],
+                        ran=[raw] if slot == 2 else [],
+                        not_checked=[raw] if slot == 3 else [],
+                    ),
                     anchors={},
                     sha="a" * 40,
                     ask_id=ASK_ID,
@@ -508,10 +592,10 @@ def test_seeded_github_markdown_inputs_keep_the_rendered_invariant() -> None:
                     moved=False,
                 ).payload()["body"]
             )
-            assert safe_rendered(body, trusted_mark=mark(ASK_ID)), (index, "review", repr(raw))
+            assert safe_rendered(body, expected_raw=3), (index, "review", repr(raw))
         elif index % 3 == 1:
             answer = build_answer(raw, ASK_ID)
-            assert safe_rendered(answer, trusted_mark=mark(ASK_ID)), (index, "answer", repr(raw))
+            assert safe_rendered(answer, expected_raw=1), (index, "answer", repr(raw))
     elapsed = time.perf_counter() - began
     print(
         f"seeded={count} code={real_code} fallback={fallback} share={fallback / real_code if real_code else 0:.4%} seconds={elapsed:.3f}"

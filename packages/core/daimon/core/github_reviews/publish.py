@@ -41,17 +41,28 @@ class ReviewRequest:
     mark: str
     comments: tuple[Mapping[str, object], ...]
     unread: tuple[str, ...] = ()
+    fold: str = ""
+    expected_raw: int = 1
 
     def payload(self) -> dict[str, object]:
         """The body of `POST /pulls/{n}/reviews`: a comment, never an approval."""
         reserve = 80 if self.unread else 0
-        budget = BODY_MAX - len(self.mark) - 2 - reserve
+        folded = ""
+        if self.fold:
+            contents = _close_open_fence(self.fold)
+            folded = (
+                "\n\n<details>\n<summary>What I ran and did not check</summary>\n\n"
+                + contents
+                + "\n\n</details>"
+            )
+        budget = BODY_MAX - len(self.mark) - 2 - reserve - len(folded)
         text = self.text
         if len(text) > budget:
             cut = "\n\n(cut here: too long)"
             text = text[: budget - len(cut)] + cut
-        if self.unread:
+        if self.unread or folded:
             text = _close_open_fence(text)
+        text += folded
         if self.unread:
             prefix = "\n\nChanged files I did not read: "
             names = ""
@@ -77,7 +88,7 @@ class ReviewRequest:
         return {
             "commit_id": self.sha,
             "event": "COMMENT",
-            "body": finish_text(text, "\n\n" + self.mark),
+            "body": finish_text(text, "\n\n" + self.mark, expected_raw=self.expected_raw),
             "comments": comments,
         }
 
@@ -112,12 +123,17 @@ def clean(text: str, limit: int = 6000) -> str:
     return text if len(text) <= limit else text[:limit] + "\n\n(cut here: too long)"
 
 
-def finish_text(text: str, trailer: str = "", *, close_fence: bool = False) -> str:
+def finish_text(
+    text: str, trailer: str = "", *, close_fence: bool = False, expected_raw: int | None = None
+) -> str:
     """Finish one posted text after all joins and cuts. Inline code keeps its breaks."""
     trusted = trailer.strip()
     mark = trusted if re.fullmatch(r"<!-- daimon-ask:[0-9a-f-]{36} -->", trusted) else None
     ready = _close_open_fence(text) if trailer or close_fence else text
-    return _unbreak_code(ready + trailer, trusted_mark=mark)
+    return _unbreak_code(
+        ready + trailer,
+        expected_raw=expected_raw if expected_raw is not None else int(mark is not None),
+    )
 
 
 def _render(text: str) -> str:
@@ -169,14 +185,16 @@ def _parsed(text: str) -> tuple[str, _Rendered]:
     return html, parsed
 
 
-def safe_rendered(text: str, *, trusted_mark: str | None = None) -> bool:
+def safe_rendered(text: str, *, expected_raw: int = 0) -> bool:
     """The one oracle for what GitHub's parser shows outside code."""
     try:
         html, parsed = _parsed(text)
-        allowed = int(trusted_mark is not None and text.endswith(trusted_mark))
-        if allowed and not html.rstrip().endswith("<!-- raw HTML omitted -->"):
+        if expected_raw and (
+            re.search(r"<!-- daimon-ask:[0-9a-f-]{36} -->$", text) is None
+            or not html.rstrip().endswith("<!-- raw HTML omitted -->")
+        ):
             return False
-        return not parsed.bad and parsed.raw == allowed
+        return not parsed.bad and parsed.raw == expected_raw
     except Exception:
         return False
 
@@ -214,7 +232,7 @@ def _close_open_fence(text: str) -> str:
     return _broken_fences(text)
 
 
-def _unbreak_code(text: str, *, trusted_mark: str | None = None) -> str:
+def _unbreak_code(text: str, *, expected_raw: int = 0) -> str:
     """Restore only GitHub-rendered code blocks; fail closed on a changed render."""
 
     try:
@@ -226,7 +244,7 @@ def _unbreak_code(text: str, *, trusted_mark: str | None = None) -> str:
         _, after = _parsed(restored)
         return (
             restored
-            if before.ranges == after.ranges and safe_rendered(restored, trusted_mark=trusted_mark)
+            if before.ranges == after.ranges and safe_rendered(restored, expected_raw=expected_raw)
             else text
         )
     except Exception:
@@ -277,6 +295,7 @@ def build_review(
     moved: bool,
     earlier: Sequence[Finding] = (),
     unread: Sequence[str] = (),
+    _empty_model: bool = False,
 ) -> ReviewRequest:
     """GitHub's review request. A finding on a changed line is a comment there; the rest
     go in the text. It is always a comment, never an approval or a request for changes."""
@@ -307,17 +326,43 @@ def build_review(
         parts.append(_since(review, earlier))
     if loose:
         parts.append("### Not tied to a changed line\n\n" + "\n\n".join(loose))
-    details = f"### What I ran\n\n{_bullets(review.ran)}"
+    details = f"**What I ran**\n\n{_bullets(review.ran)}"
     if review.not_checked:
-        details += f"\n\n### Not checked\n\n{_bullets(review.not_checked)}"
-    parts.append(details)
-    return ReviewRequest(
+        details += f"\n\n**Not checked**\n\n{_bullets(review.not_checked)}"
+    request = ReviewRequest(
         sha=sha,
         text="\n\n".join(part for part in parts if part),
         mark=mark(ask_id),
         comments=tuple(comments),
         unread=tuple(unread),
+        fold=details,
     )
+    if _empty_model:
+        return request
+    empty = review.model_copy(
+        update={
+            "summary": "",
+            "findings": [
+                finding.model_copy(update={"path": "", "title": "", "body": ""})
+                for finding in review.findings
+            ],
+            "ran": ["" for _ in review.ran],
+            "not_checked": ["" for _ in review.not_checked],
+        }
+    )
+    baseline = build_review(
+        empty,
+        anchors=anchors,
+        sha=sha,
+        ask_id=ask_id,
+        ran_code=ran_code,
+        moved=moved,
+        earlier=[item.model_copy(update={"title": "", "body": "", "path": ""}) for item in earlier],
+        unread=["" for _ in unread],
+        _empty_model=True,
+    )
+    expected_raw = _parsed(str(baseline.payload()["body"]))[1].raw
+    return replace(request, expected_raw=expected_raw)
 
 
 def without_lines(request: ReviewRequest, review: Review) -> ReviewRequest:
