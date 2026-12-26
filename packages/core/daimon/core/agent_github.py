@@ -72,7 +72,7 @@ from daimon.core.stores.user_skills import list_user_skills_for_agent_name
 from daimon.core.stores.web_people import get_people_for_accounts
 from daimon.core.stores.workspace_members import list_chat_standings
 from mux.errors import MuxError
-from pydantic import BaseModel, ConfigDict, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -185,7 +185,7 @@ class ResyncResults(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     results: list[SyncedSkill]
-    moved: list[str] = []
+    moved: list[str] = Field(default_factory=list[str], exclude=True)
     """Sources skipped because their files changed after `approve` read them."""
 
 

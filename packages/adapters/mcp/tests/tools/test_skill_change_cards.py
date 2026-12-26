@@ -477,6 +477,8 @@ class Repos:
 
     tarballs: dict[str, bytes]
     versions: list[str] = field(default_factory=list[str])
+    one: str = ""
+    two: str = ""
 
 
 async def _repo_sources(world: World, *, grant_two: bool = True) -> Repos:
@@ -489,17 +491,20 @@ async def _repo_sources(world: World, *, grant_two: bool = True) -> Repos:
 
     tenant_id = world.auth.tenant_id
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=_AGENT)
+    install = 7000 + uuid.uuid4().int % 1_000_000
+    # A sync holds a database-wide lock named by repository, so parallel tests need their own.
+    one, two = f"acme/one-{uuid.uuid4().hex[:8]}", f"acme/two-{uuid.uuid4().hex[:8]}"
     async with world.factory.begin() as db:
         await make_github_app_installation(
             db,
-            installation_id=7001,
+            installation_id=install,
             account_login="acme",
-            repo_full_names=["acme/one", "acme/two"],
-            github_repo_full_names=["acme/one", "acme/two"],
+            repo_full_names=[one, two],
+            github_repo_full_names=[one, two],
         )
         for repo_id, name, skill_id, bundled in (
-            (1, "acme/one", "sk_r1", "one"),
-            (2, "acme/two", "sk_r2", "two"),
+            (1, one, "sk_r1", "one"),
+            (2, two, "sk_r2", "two"),
         ):
             await upsert_user_skill(
                 db,
@@ -521,7 +526,7 @@ async def _repo_sources(world: World, *, grant_two: bool = True) -> Repos:
                 tenant_id=tenant_id,
                 repo_id=repo_id,
                 full_name=name,
-                installation_id=7001,
+                installation_id=install,
                 scope_agent_id=agent_uuid,
                 authorized_by_account_id=world.auth.account_id,
             )
@@ -553,12 +558,8 @@ async def _repo_sources(world: World, *, grant_two: bool = True) -> Repos:
     object.__setattr__(world.runtime, "fernet", MultiFernet([Fernet(Fernet.generate_key())]))
     repos = Repos(
         {
-            "one": make_tarball(
-                {"one-main/SKILL.md": b"---\nname: one\ndescription: d\n---\nbody"}
-            ),
-            "two": make_tarball(
-                {"two-main/SKILL.md": b"---\nname: two\ndescription: d\n---\nbody"}
-            ),
+            one: make_tarball({"one-main/SKILL.md": b"---\nname: one\ndescription: d\n---\nbody"}),
+            two: make_tarball({"two-main/SKILL.md": b"---\nname: two\ndescription: d\n---\nbody"}),
         }
     )
 
@@ -582,6 +583,7 @@ async def _repo_sources(world: World, *, grant_two: bool = True) -> Repos:
         ("POST", re.compile(r"/v1/skills/([^/]+)/versions"), publish),
         ("GET", re.compile(r"/v1/skills/([^/]+)/versions"), lambda _r, _m: list_response([])),
     ]
+    repos.one, repos.two = one, two
     return repos
 
 
@@ -628,8 +630,8 @@ async def test_resync_preview_names_the_agent_and_each_source_and_changes_nothin
     assert not out.is_error, out.content
     plan = out.structured_content["plan"]
     assert plan.startswith('Refreshes the skills of agent "helper"'), plan
-    assert "https://github.com/acme/one, branch main" in plan and "Replaces 1: one" in plan
-    assert "https://github.com/acme/two, branch main" in plan
+    assert f"https://github.com/{repos.one}, branch main" in plan and "Replaces 1: one" in plan
+    assert f"https://github.com/{repos.two}, branch main" in plan
     assert repos.versions == [] and "github_resync" not in await _audited(world)
 
 
@@ -637,7 +639,7 @@ async def test_resync_preview_says_which_source_cannot_be_read(world: World) -> 
     repos = await _repo_sources(world, grant_two=False)
     with _github_serves(repos):
         out = await world.call(world.auth, "resync_agent_skills", agent_id=_AGENT)
-    assert "Cannot read acme/two" in out.structured_content["plan"], "a missing grant is said"
+    assert f"Cannot read {repos.two}" in out.structured_content["plan"], "a missing grant is said"
 
 
 async def test_resync_without_a_card_or_in_a_routine_changes_nothing(world: World) -> None:
@@ -684,7 +686,7 @@ async def test_resync_changes_nothing_when_any_source_moved_after_the_card(world
         shown = (
             await world.call(world.auth, "resync_agent_skills", agent_id=_AGENT)
         ).structured_content
-        repos.tarballs["two"] = make_tarball(
+        repos.tarballs[repos.two] = make_tarball(
             {"two-main/SKILL.md": b"---\nname: two\ndescription: d\n---\nchanged"}
         )
         with world.pressed() as pressed:
