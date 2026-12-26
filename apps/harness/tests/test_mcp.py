@@ -317,3 +317,20 @@ async def test_credential_http_client_does_not_follow_redirects(monkeypatch) -> 
     assert response.status_code == 307
     assert len(requests) == 1
     assert requests[0].url.host == "allowed.example"
+
+
+@pytest.mark.parametrize("status", [404, 500])
+async def test_a_connector_that_answers_the_newer_probe_with_an_error_status(
+    status: int, tmp_path, monkeypatch
+) -> None:
+    """The client tries `server/discover` first. A protocol error (404) sends it on to the
+    handshake; a server error (500) is read by the agents library as the connector being down,
+    so a connector that does that costs the reply its tools, as the changelog says."""
+    monkeypatch.setattr(tools, "MCP_OPEN_S", 1.0)
+    async with (
+        breaking({"server/discover": status}, tmp_path) as context,
+        AsyncExitStack() as stack,
+    ):
+        found = {tool.name for tool in await tools.harness_tools(context, stack)}
+    assert ("notes__find" in found) is (status == 404)
+    assert context.unavailable == ([] if status == 404 else ["notes"])

@@ -8,7 +8,7 @@ intersected with installed tenants, and turned into the tenant map every hub
 tool reads. Fetching here rather than per request means one Discord call per
 login instead of one per tool call.
 
-The consent cookie name carries a platform suffix because the Slack proxy
+The consent cookie names carry a platform prefix because the Slack proxy
 shares this origin and both would otherwise write the same ``__Host-`` cookie
 at ``path=/``, invalidating each other's in-flight authorizations.
 """
