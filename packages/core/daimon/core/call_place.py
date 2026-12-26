@@ -95,6 +95,7 @@ class CallPlace:
             reads=reads,
             held=self.held,
             reach=self.reach,
+            attended=self.attended,
         )
 
     @classmethod

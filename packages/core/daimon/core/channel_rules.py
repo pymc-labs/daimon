@@ -66,6 +66,7 @@ from daimon.core.permissions import (
     with_category_rule,
     with_channel_rule,
 )
+from daimon.core.platform_words import inside_meaning
 from daimon.core.scope import DeploymentDefault, pick_agent
 from daimon.core.stores.access_policy import (
     load_access_policy,
@@ -141,14 +142,14 @@ def as_writers(value: object) -> ChannelWriters | None:
     return None
 
 
-def describe_rule(rule: ChannelRule) -> str:
+def describe_rule(rule: ChannelRule, platform: str = "discord") -> str:
     """Plain name and explanation of a channel rule."""
     if rule.writers == "none":
         return "No replies: agents can't post here."
     if rule.readers == "own":
         return "Own agents only: only this channel's agents read and post here."
     if rule.readers == "inside":
-        return "Private: agents read it only while answering here."
+        return f"Private: {inside_meaning(platform)}."
     return "Open: this channel adds no limits."
 
 
@@ -266,11 +267,13 @@ class RuleChange:
     """Skills left off the copy: another agent's, or the source's own that failed to copy."""
     network_warning: str | None = None
     """Readers were limited while the channel's own environment has an unconfirmed open network."""
+    platform: str = "discord"
+    """The channel's platform, for the words of its rule."""
 
     @property
     def notes(self) -> tuple[str, ...]:
         """What the change means, sentence by sentence, for the person who made it."""
-        notes = [describe_rule(self.rule)]
+        notes = [describe_rule(self.rule, self.platform)]
         if self.copied_from is not None:
             notes.append(f"Made {self.agent_name}, a copy of {self.copied_from}, for this channel.")
         elif self.agent_name is not None:
@@ -572,7 +575,7 @@ async def _write_rule(
             records=records,
         )
         if found.refusal is not None or found.name is None:
-            return RuleChange(ask.channel_id, before, before, False), found
+            return RuleChange(ask.channel_id, before, before, False, platform=platform), found
         updated = keep_to_own(policy, channel_id=ask.channel_id, rule=rule, agent_name=found.name)
     else:
         updated = with_channel_rule(policy, ask.channel_id, rule)
@@ -595,6 +598,7 @@ async def _write_rule(
         before,
         rule,
         updated != policy,
+        platform=platform,
         agent_name=found.name if found is not None else None,
         released=released,
         kept=runs_only_in(updated, ask.channel_id)

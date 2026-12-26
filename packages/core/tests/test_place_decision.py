@@ -635,7 +635,8 @@ async def test_a_switch_turned_off_before_the_snapshot_is_off(
 async def test_the_own_dm_comparison_holds_own_dm_reach(
     world: World, committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A DM turn holds own-DM reach, so the person's own DM a room is compared with does."""
+    """A DM turn holds own-DM reach, so the person's own DM a room is compared with does. It is
+    not the person's attended chat, so it lifts no limit set by hand and opens no pinned room."""
     await _on(committing_sessionmaker, world)
     calls: list[spaces.Call] = []
     decide = spaces.decide
@@ -650,6 +651,7 @@ async def test_the_own_dm_comparison_holds_own_dm_reach(
     assert isinstance(found, Placed) and found.own is not None, found
     own = [c for c in calls if c.path == ("turn", "discord", "dm")]
     assert len(own) == 1 and own[0].reach and own[0].asker_discord == ASKER, calls
+    assert not own[0].attended
 
 
 # ---- On: unplaced -------------------------------------------------------------------------------

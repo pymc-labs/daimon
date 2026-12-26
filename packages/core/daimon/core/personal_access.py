@@ -1060,13 +1060,34 @@ def private_history(
     raw_parents = {
         prefix + c.id: prefix + c.parent_id for c in raw.channels if c.parent_id is not None
     }
+
+    # The facts must hold for the bot at all; a room it cannot read is left out with its
+    # threads, and the rest of the history stays.
+    def bot_reads(*rooms: str) -> bool:
+        return certified_bot_can_read(
+            bot,
+            raw=raw,
+            checked_at=checked_at,
+            history=PlacementHistory(rooms, (), ()),
+            parent_id=None,
+        )
+
+    if not bot_reads():
+        return "unavailable"
+    unread: set[str] = (
+        set()
+        if bot_reads(*history.rooms)
+        else {room for room in history.rooms if not bot_reads(room)}
+    )
+    shut = tuple(t for t in history.open_threads if raw_parents.get(t) in unread)
+    history = PlacementHistory(
+        tuple(room for room in history.rooms if room not in unread),
+        tuple(sorted(history.closed_threads + shut)),
+        tuple(t for t in history.open_threads if t not in shut),
+    )
     parents = tuple(sorted((thread, raw_parents[thread]) for thread in history.open_threads))
     if any(parent not in history.rooms for _, parent in parents):
         return "invalid"
-    if not certified_bot_can_read(
-        bot, raw=raw, checked_at=checked_at, history=history, parent_id=None
-    ):
-        return "unavailable"
     return History(history.rooms, history.closed_threads, history.open_threads, "closed"), parents
 
 

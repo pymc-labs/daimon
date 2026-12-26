@@ -181,7 +181,7 @@ A Discord run whose agent can read rooms can read all they said between two time
 self-hosted agents can't. Ask for a week or two: a huge answer fails, or needs file
 tools to open.
 
-A run into its owner's private messages also reads limited rooms they can open.
+A run into its owner's private messages also reads narrow rooms they can open.
 
 ## Delivery
 

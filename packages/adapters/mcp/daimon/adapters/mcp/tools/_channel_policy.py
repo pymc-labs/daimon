@@ -64,6 +64,7 @@ from daimon.core.permissions import (
     home_of,
     needs_executing_agent,
 )
+from daimon.core.platform_words import inside_meaning
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import TurnOriginRow
@@ -98,11 +99,16 @@ _RUNS_IN_SEND_MSG = (
 _UNREADABLE_MSG = (
     "the access settings here could not be read, so daimon won't read or post channels"
 )
-_INSIDE_MSG = (
-    "this channel's readers are limited to conversations inside it: it can only be read from a "
-    "conversation there. If you are answering in that channel, pass your "
-    "origin_context_id; otherwise tell the caller. Do not retry."
-)
+
+
+def _inside_msg(platform: str) -> str:
+    return (
+        "this channel's readers are limited to conversations inside it. "
+        f"{inside_meaning(platform)}. If you are answering in that channel, pass your "
+        "origin_context_id; otherwise tell the caller. Do not retry."
+    )
+
+
 _HELD_READ_MSG = (
     "this conversation is in a channel kept to its own agents, so nothing outside it is "
     "read here. Tell the caller. Do not retry."
@@ -660,6 +666,8 @@ class ChannelReadPolicy:
     subject: Subject = field(default_factory=Subject)
     #: The channel a held credential stays in; None for an unheld call.
     hold: TurnHold | None = None
+    #: The caller's chat platform, for the words of a refusal; empty when unknown.
+    platform: str = ""
     #: Targets this call read through own-DM reach; `record_reach` latches the turn.
     reached: set[str] = field(default_factory=set[str], compare=False)
 
@@ -706,7 +714,9 @@ class ChannelReadPolicy:
             or not self.origin.own_dm_reach
         ):
             return decision
-        reached = decide(OwnDmRead(self.origin.platform, frozenset({channel_id})))
+        reached = decide(
+            OwnDmRead(self.origin.platform, frozenset({channel_id}), self.origin.attended)
+        )
         if reached:
             self.reached.add(channel_id)
         return reached
@@ -802,7 +812,7 @@ class ChannelReadPolicy:
             raise ChannelReadRefused(_HELD_READ_MSG)
         if decision.reason == "own_agents_only":
             raise ChannelReadRefused(_OWN_AGENTS_MSG)
-        raise ChannelReadRefused(_INSIDE_MSG)
+        raise ChannelReadRefused(_inside_msg(self.platform))
 
 
 # What an impl reads with when no dispatcher loaded a policy (direct test calls).
@@ -847,6 +857,7 @@ async def load_read_policy(
             agent,
             origin_place=hold_place(auth.hold),
             subject=mcp_subject(auth),
+            platform=auth.platform or "",
             hold=auth.hold,
         )
     bound = token_channel_id(auth)
@@ -857,16 +868,25 @@ async def load_read_policy(
             agent,
             origin_place=Place(channel_id=bound),
             subject=mcp_subject(auth),
+            platform=auth.platform or "",
         )
     # Readers own are limited too, so an origin that holds a call is resolved.
     if not (any_readers_limited(policy) or resolve_without_seals):
-        return ChannelReadPolicy(policy, agent=agent, subject=mcp_subject(auth))
+        return ChannelReadPolicy(
+            policy, agent=agent, subject=mcp_subject(auth), platform=auth.platform or ""
+        )
     origin = await get_verified_origin(runtime, auth, origin_context_id)
     origin = await _held_origin(runtime, auth, policy, agent, origin)
     if origin is None:
         # A provider turn named no origin: its signed seals are the inside, so it
         # reads its own sealed conversations and none sealed elsewhere.
-        return ChannelReadPolicy(policy, auth.seal_ids, agent=agent, subject=mcp_subject(auth))
+        return ChannelReadPolicy(
+            policy,
+            auth.seal_ids,
+            agent=agent,
+            subject=mcp_subject(auth),
+            platform=auth.platform or "",
+        )
     inside = {origin.parent_channel_id, origin.thread_id}
     if auth.platform == "slack":
         # A Slack thread's rule is keyed by its channel_id:thread_ts form.
@@ -878,6 +898,7 @@ async def load_read_policy(
         origin,
         origin_place=turn_origin_place(origin),
         subject=mcp_subject(auth),
+        platform=auth.platform or "",
     )
 
 

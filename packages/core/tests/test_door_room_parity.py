@@ -347,3 +347,23 @@ async def test_live_private_reads_observe_access_changes(
             setup.queue()
             await door_decision.decide_read(setup.sessions, **setup.request)
     assert refused.value.message == message
+
+
+@pytest.mark.parametrize("read_setup", ["private"], indirect=True)
+@pytest.mark.parametrize("surface", ["managed", "hosted"])
+async def test_a_private_chat_copies_a_pinned_room_the_person_can_open_on_every_provider(
+    read_setup: ReadSetup, surface: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.core import door_routine
+
+    setup = read_setup
+    monkeypatch.setattr(door_routine, "database_clock", setup.clock.read)
+    if surface == "hosted":
+        decision = await _hosted_read(setup)
+    else:
+        setup.queue()
+        decision = await door_decision.decide_read(setup.sessions, **setup.request)
+    assert decision.document.place.history.rooms == (
+        "discord:700000000000000001:720000000000000001",
+        "discord:700000000000000001:720000000000000002",
+    ), "both rooms are pinned to a Space"
