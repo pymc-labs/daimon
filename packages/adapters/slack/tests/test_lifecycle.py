@@ -1656,6 +1656,33 @@ async def test_terminal_failure_flush_failure_repairs_status_message(
     assert deregistered == ["1000000000.000001"], "deregister must still run in finally"
 
 
+async def test_a_repaired_card_is_ended_so_a_later_render_cannot_bring_it_back(
+    fake_slack_web_client: Any,
+) -> None:
+    """A failure before the terminal flush is repaired to the error card; the card is then
+    final. Told but not ended would let the next render tick put the live card back with
+    a cancel button, and let the turn's starter replace the notice with another."""
+    _reset_slack_responses(fake_slack_web_client)
+    for url in (_POST_URL, _UPDATE_URL):
+        fake_slack_web_client.mock.post(  # pyright: ignore[reportUnknownMemberType]
+            str(url), payload=CHAT_OK_PAYLOAD, repeat=True
+        )
+    lc, _, _registered, _deregistered = _make_lifecycle(fake_slack_web_client)
+    await lc.post_initial()
+    await lc.on_sse_event(_thinking_event())
+    lc._last_flush = lc._clock() - 3600  # the debounce window has long passed
+    broken = TurnState(usage_totals=None)  # type: ignore[arg-type]  # fails before the flush
+
+    await lc.on_terminal_failure(broken, RuntimeError("upstream blew up"))
+
+    assert lc.told, "the repair told the person"
+    assert lc.ended, "a card that told the person is final"
+    updates = _update_count(fake_slack_web_client)
+    await lc.on_render(_running_tool_turn())
+    assert _update_count(fake_slack_web_client) == updates, "no render may replace the notice"
+    assert "Something went wrong." in _block_text(_last_update_blocks(fake_slack_web_client))
+
+
 async def test_terminal_success_transport_error_repairs_and_does_not_raise(
     fake_slack_web_client: Any,
 ) -> None:

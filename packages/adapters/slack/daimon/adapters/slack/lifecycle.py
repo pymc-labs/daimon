@@ -796,6 +796,8 @@ class SlackTurnLifecycle(OutputGate):
         """
         if self._status_ts is None:
             return
+        # The error card is the card's last words: no render may bring the live one back.
+        self._terminal = True
         with contextlib.suppress(*_SLACK_SEND_ERRORS):
             # The status_ts guard above pins _post_or_update to its update branch.
             await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
