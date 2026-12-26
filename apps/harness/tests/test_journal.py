@@ -151,6 +151,39 @@ def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once
         journal.close()
 
 
+def test_a_settled_cost_held_back_by_a_failed_reservation_is_kept(tmp_path: Path) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    record: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_tokens": 0,
+        "generation_id": "gen-1",
+    }
+    estimate = {**record, "estimated": True}
+
+    def unavailable(session_id: str, high_water: int) -> None:
+        raise OSError("sequence store unavailable")
+
+    try:
+        journal.claim(request)
+        journal.append(request, "usage", estimate)
+        journal.append(request, "turn_ended", {"outcome": "completed"})
+        journal.reserve = unavailable
+        with pytest.raises(HarnessError, match="reservation"):
+            journal.append(request, "usage", record)
+        journal.reserve = None
+        with pytest.raises(ConflictError, match="already ended"):  # the held one goes first
+            journal.append(request, "usage", record)
+        found = [e.data for e in journal.events(request.session_id) if e.type == "usage"]
+        assert found == [estimate, record]
+    finally:
+        journal.close()
+
+
 def test_usage_held_back_by_a_failed_reservation_keeps_its_thread(tmp_path: Path) -> None:
     """A worker's usage that could not take a sequence is appended after a restart, still
     under the worker's thread."""

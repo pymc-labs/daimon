@@ -137,7 +137,8 @@ async def _publish(
     audited: ChangeRecorder | None,
 ) -> SkillRef:
     try:
-        bundle = bundle_from_files(bodies)
+        # The skill exists already, so it keeps its name; a changed one is refused below.
+        bundle = bundle_from_files(bodies, stored=True)
     except SkillIngestError as exc:
         raise AgentEditError(str(exc), kind="invalid") from exc
     if bundle.preview.name != name:

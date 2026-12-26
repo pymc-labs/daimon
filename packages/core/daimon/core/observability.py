@@ -620,8 +620,9 @@ _SIGNED_TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_=-]{8,})+$")
 def _looks_like_credential(segment: str) -> bool:
     if _UUID.match(segment):
         return False
+    # Random base64url carries capitals; a lower-case dotted slug is a model id.
     if _SIGNED_TOKEN.match(segment):
-        return True
+        return any(c.isupper() for c in segment)
     return (
         any(c.islower() for c in segment)
         and any(c.isupper() for c in segment)

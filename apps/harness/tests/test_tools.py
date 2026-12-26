@@ -55,6 +55,9 @@ async def test_builtin_definitions_keep_their_agents_sdk_shape(tmp_path: Path) -
     context, _ = recording(tmp_path)
     tools = {name: agents_sdk_tool(tool) for name, tool in (await tools_of(context)).items()}
     assert list(tools) == ["bash", "read", "write", "edit", "glob", "grep"]
+    told = tools["bash"].description
+    assert "at most 300 seconds" in told and "stopped when it returns" in told
+    assert "pypdf" in told, "a model reads a PDF with what the image has only when told"
     read = tools["read"]
     assert read.description == "read in the persistent workspace"
     assert read.strict_json_schema
@@ -244,6 +247,15 @@ def test_glob_lists_sorted_relative_paths_and_skips_hidden(tmp_path: Path) -> No
     assert run(tmp_path, "glob", str(skills), pattern="*").splitlines() == [
         str(skills / "s/SKILL.md")
     ]
+
+
+@needs_rg
+def test_a_search_reads_a_path_as_the_shell_does(tmp_path: Path) -> None:
+    work = seed(tmp_path)
+    for pattern in ("~/src/*.py", f"{work}/src/*.py", "src/*.py"):
+        assert run(tmp_path, "glob", pattern=pattern) == "src/a.py", pattern
+    assert run(tmp_path, "glob", "~/src/deep", pattern="*.py") == "src/deep/b.py"
+    assert run(tmp_path, "grep", "~", pattern="gamma", glob="~/src/*.py") == "src/a.py:3:gamma"
 
 
 @needs_rg

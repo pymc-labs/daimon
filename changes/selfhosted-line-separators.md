@@ -1,0 +1,1 @@
+- **Text from PDFs and web pages no longer loses a reply.** A rare line separator in what a self-hosted agent read ended its reply as failed, and one in a connector's streamed answer made that call fail for any agent.

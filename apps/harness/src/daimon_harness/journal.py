@@ -442,11 +442,15 @@ class Journal:
     ) -> Event:
         self.require_converged()
         db = self.connection(request.session_id)
-        if db.execute(
-            "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
-            (request.turn_id,),
-        ).fetchone() and not (kind == "usage" and self.late_usage(db, request.turn_id, data)):
-            raise ConflictError("turn already ended; events refused")
+
+        def refuse_after_end() -> None:
+            if db.execute(
+                "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
+                (request.turn_id,),
+            ).fetchone() and not (kind == "usage" and self.late_usage(db, request.turn_id, data)):
+                raise ConflictError("turn already ended; events refused")
+
+        refuse_after_end()
         try:
             self.reserve_append(request.session_id)
         except Exception:
@@ -463,6 +467,7 @@ class Journal:
                         ),
                     )
             raise
+        refuse_after_end()  # the reservation can have appended this very usage, held back before
         remote_attempted = pending_committed = False
         try:
             with db:
@@ -721,17 +726,15 @@ class Journal:
             request = self.find(turn_id)
             if request is None:
                 raise HarnessError("durability_unavailable", "Pending usage has no turn claim")
+            record = json.loads(body)
+            # A row written before worker threads holds the usage data alone.
+            data, thread_id = (
+                (record["data"], record["thread_id"]) if "thread_id" in record else (record, None)
+            )
             if not any(
                 event.type == "usage" and event.data.get("request_id") == request_id
                 for event in self.events(session_id, include_pending=True)
-            ):
-                record = json.loads(body)
-                # A row written before worker threads holds the usage data alone.
-                data, thread_id = (
-                    (record["data"], record["thread_id"])
-                    if "thread_id" in record
-                    else (record, None)
-                )
+            ) or self.late_usage(db, turn_id, data):
                 self.append(request, "usage", data, thread_id)
             with db:
                 db.execute("DELETE FROM pending_usage WHERE request_id=?", (request_id,))

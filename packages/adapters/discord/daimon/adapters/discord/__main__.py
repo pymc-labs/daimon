@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import os
 import signal
-import sys
 from datetime import UTC, datetime
 from typing import cast
 
@@ -134,11 +133,23 @@ async def _gateway_closed(bot: DaimonBot) -> bool:
     return not bot.runtime.ownership_lost.is_set()
 
 
+async def idle(health_port: int = 8081) -> None:
+    """Stay up without a bot, answering the health check, until stopped. An exit, even a
+    clean one, is restarted for ever by the compose file, which always starts this service."""
+    stopped = asyncio.Event()
+    async with await start_liveness_responder(health_port):
+        # As a container's first process it ignores a SIGTERM it does not handle.
+        with contextlib.suppress(NotImplementedError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
+        await stopped.wait()
+
+
 async def main() -> None:
     settings = load_settings()
     if settings.discord is None:
         log.info("discord adapter disabled", reason="no bot token")
-        sys.exit(0)
+        await idle()
+        return
     # Configure the JSON log chain BEFORE the first log line so it takes effect.
     # This entrypoint owns the call site.
     configure_logging(settings.log.level)

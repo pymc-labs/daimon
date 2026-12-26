@@ -179,6 +179,7 @@ async def test_a_refused_dm_timer_settles_skipped_and_never_retries(
     [
         AdmissionDenied(reason="backend_unsupported", cause="provider_busy"),
         AdmissionDenied(reason="backend_unsupported", cause="provider_cooling"),
+        AdmissionDenied(reason="backend_unsupported", cause="harness_unreachable"),
     ],
 )
 async def test_a_timer_with_a_temporary_refusal_is_offered_again(
@@ -194,6 +195,38 @@ async def test_a_timer_with_a_temporary_refusal_is_offered_again(
     again = await _read(db_session_factory, row.idempotency_key)
     assert again.status == "pending", "a refusal that clears by itself must not drop the timer"
     assert again.available_at is not None and again.available_at > datetime.now(UTC)
+
+
+@pytest.mark.parametrize(
+    ("error", "settled"),
+    [
+        (
+            AdmissionDenied(reason="backend_unsupported", cause="harness_unreachable"),
+            "admission_denied:backend_unsupported",
+        ),
+        (
+            ProviderError("upstream", retryable=True, native_code="harness_unreachable"),
+            "dispatch_failed",
+        ),
+    ],
+)
+async def test_a_timer_whose_harness_stays_away_settles_after_a_day(
+    db_session_factory: async_sessionmaker[AsyncSession], error: Exception, settled: str
+) -> None:
+    row = await _seed(db_session_factory)
+    due = row.available_at
+    assert due is not None
+
+    async def run(_row: TaskContinuationRow, _seed: str) -> None:
+        raise error
+
+    for hours, status in ((0, "pending"), (12, "pending"), (23, "pending"), (24, "skipped")):
+        instant = due + timedelta(hours=hours)
+        await dispatch_scope_timer(db_session_factory, row, run_timer=run, now=lambda: instant)  # noqa: B023
+        row = await _read(db_session_factory, row.idempotency_key)
+        assert (row.status, hours) == (status, hours)
+    assert row.skip_reason == settled
+    assert [issue[0] for issue in await _wake_issues(db_session_factory, row)] == ["wake.failed"]
 
 
 @pytest.mark.parametrize("reason", ["timer", "watch_report"])

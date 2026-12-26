@@ -195,6 +195,37 @@ async def test_a_kept_file_comes_from_the_base_version_not_the_live_pin(
     assert fake.downloads == ["2"], "the base version is downloaded once"
 
 
+async def test_a_skill_with_an_underscore_in_its_name_keeps_it_when_saved(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Daimon's own `marimo_notebooks` predates the rule a new name follows."""
+    fake, deps, actor = await _setup(db_session, db_session_factory, live_pin="2")
+    marimo = _SKILL_MD.replace("name: notes", "name: marimo_notebooks")
+    fake.versions["2"]["SKILL.md"] = marimo.encode()
+    fake.title = tenant_scoped_display_title(
+        tenant_id=actor.tenant_id, name="marimo_notebooks", agent_name="agent"
+    )
+
+    saved = await agent_skill_files.save_skill_files(
+        deps,
+        actor=actor,
+        ma_agent_id="ag_1",
+        skill_id="sk_1",
+        files={"SKILL.md": marimo + "More.\n", "ref.md": None},
+    )
+
+    assert saved.version == "3"
+    renamed = marimo.replace("marimo_notebooks", "other_notebooks")
+    with pytest.raises(AgentEditError, match="lowercase letters, digits or hyphens"):
+        await agent_skill_files.save_skill_files(
+            deps,
+            actor=actor,
+            ma_agent_id="ag_1",
+            skill_id="sk_1",
+            files={"SKILL.md": renamed, "ref.md": None},
+        )
+
+
 async def test_a_kept_file_defaults_to_the_version_the_draft_pins(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

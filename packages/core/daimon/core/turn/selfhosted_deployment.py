@@ -692,7 +692,10 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             from daimon.core.stores.mux_state import PostgresStateStore
 
             store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
-            floor = await persisted_cursor(store, session_id)
+            projection = await store.projection(session_id)
+            # A turn an earlier reply lost is still open: its events tell this one to end it.
+            lost = projection is not None and projection.active_root_turn is not None
+            floor = 0 if lost else await persisted_cursor(store, session_id)
             if active is not None:
                 baseline = await active.store.get_operation(
                     active.scope, active.operation_key + ":baseline:0"
