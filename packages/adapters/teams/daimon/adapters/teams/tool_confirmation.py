@@ -250,11 +250,14 @@ class TeamsConfirmationCards:
         *,
         feed: ActivityFeed | None = None,
         direct: DirectChats | None = None,
+        post_wait_s: float = 1.5,
     ) -> None:
         self._sender = sender
         self._feed = feed
         self._direct = direct
-        self._controls = PostedConfirmations[_PostedCard]()
+        # A press is answered inside Teams' 5 s invoke window, which an admin card's own
+        # check (database and Graph) already uses: the wait stays short.
+        self._controls = PostedConfirmations[_PostedCard](post_wait_s=post_wait_s)
         self._always_tasks: set[asyncio.Task[None]] = set()
 
     def hook(
@@ -459,7 +462,6 @@ class TeamsConfirmationCards:
                 prompt,
                 post=post,
                 retire=retire,
-                post_errors=TEAMS_SEND_ERRORS,
                 remind=remind,
             )
             if result == "approved" and posted_cards:
@@ -485,7 +487,7 @@ class TeamsConfirmationCards:
         data = submitted_fields(activity.value.action.data)
         token = str(data.get("token") or "")
         if data.get("op") == "always":
-            posted = self._controls.cards.get(token)
+            posted = await self._controls.card(token)
             if posted is None or posted.prompt.tool_rule is None:
                 return toast(self._controls.missing_message(token))
             if canonical_uuid(activity.from_.aad_object_id) is None:
@@ -495,7 +497,7 @@ class TeamsConfirmationCards:
             task.add_done_callback(self._always_tasks.discard)
             return toast("Checking you're an admin...")
         answer = _ANSWERS.get(str(data.get("op") or ""))
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None or answer is None:
             return toast(self._controls.missing_message(token))
         clicker = canonical_uuid(activity.from_.aad_object_id)
@@ -530,7 +532,7 @@ class TeamsConfirmationCards:
     async def _on_always(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity], token: str
     ) -> None:
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None:
             return
         reference = posted.prompt.tool_rule

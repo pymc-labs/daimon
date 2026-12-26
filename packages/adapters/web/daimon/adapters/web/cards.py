@@ -67,9 +67,15 @@ class _PostedCard:
 class WebCards:
     """Approval cards awaiting their requester, keyed by card id."""
 
-    def __init__(self, sessionmaker: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, sessionmaker: async_sessionmaker[AsyncSession], *, post_wait_s: float | None = None
+    ) -> None:
         self._sessionmaker = sessionmaker
-        self._controls = PostedConfirmations[_PostedCard]()
+        self._controls = (
+            PostedConfirmations[_PostedCard]()
+            if post_wait_s is None
+            else PostedConfirmations[_PostedCard](post_wait_s=post_wait_s)
+        )
 
     def hook(
         self, *, thread_id: uuid.UUID, lifecycle: Callable[[], WebTurnLifecycle], subject: Subject
@@ -104,11 +110,15 @@ class WebCards:
                 )
                 await posted.settle(self._sessionmaker, ended)
 
-            answer = await self._controls.confirm(prompt, post=post, retire=retire, post_errors=())
+            answer = await self._controls.confirm(prompt, post=post, retire=retire)
             lifecycle().next_segment()
             return answer
 
         return confirm
+
+    async def ready(self, card_id: str) -> bool:
+        """Wait for a card whose post is under way to be posted and saved; whether it is there."""
+        return await self._controls.card(card_id) is not None
 
     def missing_message(self, card_id: str) -> str:
         return self._controls.missing_message(card_id)
@@ -127,7 +137,7 @@ class WebCards:
         reload_subject: RuleReader | None = None,
     ) -> str | None:
         """Answer an open card, retaining an authorized rule save and its settlement."""
-        posted = self._controls.cards.get(card_id)
+        posted = await self._controls.card(card_id)
         if posted is None or posted.thread_id != thread_id:
             return self._controls.missing_message(card_id)
         if choice == "always":

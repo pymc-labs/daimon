@@ -250,8 +250,6 @@ class SlackConfirmationCards:
                     parse="none",
                 )
                 ts = str(response.get("ts") or "")  # pyright: ignore[reportUnknownMemberType]
-                if record_post is not None and ts:
-                    await record_post(ts)
                 parent_thread_ts = (
                     thread_ts
                     if thread_ts and thread_ts != ts and not channel.startswith("D")
@@ -292,8 +290,13 @@ class SlackConfirmationCards:
                     attachments=notice_attachments(STILL_WAITING_MESSAGE, neutral=True),
                 )
 
+            async def note_post(posted: _PostedCard) -> None:
+                # Our own record of the post: the card can already be pressed.
+                if record_post is not None and posted.ts:
+                    await record_post(posted.ts)
+
             result = await self._controls.confirm(
-                prompt, post=post, retire=retire, post_errors=(SlackApiError,), remind=remind
+                prompt, post=post, retire=retire, remind=remind, after_post=note_post
             )
             if result == "approved" and posted_cards:
                 answered_posted = posted_cards[0]
@@ -315,7 +318,7 @@ class SlackConfirmationCards:
         actions: list[dict[str, Any]] = payload.get("actions") or []
         action_id = str(actions[0].get("action_id") or "") if actions else ""
         if details_token := parse_details_custom_id(action_id):
-            posted = self._controls.cards.get(details_token)
+            posted = await self._controls.card(details_token)
             if posted is not None:
                 details_user: dict[str, Any] = payload.get("user") or {}
                 details_clicker = str(details_user.get("id") or "")
@@ -348,7 +351,7 @@ class SlackConfirmationCards:
         token, answer = parsed
         user: dict[str, Any] = payload.get("user") or {}
         clicker = str(user.get("id") or "")
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None:
             await _ephemeral_from_payload(payload, clicker, self._controls.missing_message(token))
             return
@@ -369,7 +372,7 @@ class SlackConfirmationCards:
     async def _handle_always(self, payload: dict[str, Any], token: str) -> None:
         user: dict[str, Any] = payload.get("user") or {}
         clicker = str(user.get("id") or "")
-        posted = self._controls.cards.get(token)
+        posted = await self._controls.card(token)
         if posted is None:
             await _ephemeral_from_payload(payload, clicker, self._controls.missing_message(token))
             return
