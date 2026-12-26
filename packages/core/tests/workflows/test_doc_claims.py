@@ -376,14 +376,19 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[a budget over the default]",
         f"{_V}[agents per item at high concurrency with built-ins]",
     ),
-    "from a DM or the inbox": _CHAT_ASK,
+    "The admin approves from the inbox": (
+        _CHAT_ASK,
+        _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
+        _W + "test_chat_cards.py::"
+        "test_nobody_is_messaged_until_an_admin_picks_and_the_member_is_told_where_it_waits",
+    ),
     "The member is told where the answer shows": (
         _CHAT_ASK,
         _W + "test_chat_cards.py::"
         "test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_by_dm",
         _MCP + "test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_it",
     ),
-    "the grant carries over to later versions": (
+    "grant carries over to later versions": (
         _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
         _W + "test_actions.py::test_a_write_grant_is_requested_approved_and_carried_over",
     ),
