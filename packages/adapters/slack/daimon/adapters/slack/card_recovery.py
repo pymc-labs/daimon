@@ -228,12 +228,6 @@ class CardRead(enum.StrEnum):
     UNKNOWN = "unknown"
 
 
-@dataclasses.dataclass(frozen=True)
-class CardReading:
-    state: CardRead
-    retry_after_seconds: float | None = None
-
-
 #: The errors `conversations.replies` gives when the thread or its channel is no longer there.
 _THREAD_GONE = frozenset({"thread_not_found", "message_not_found"})
 
@@ -259,7 +253,7 @@ def retry_after_of(error: BaseException) -> float | None:
 
 async def read_turn_card(
     client: AsyncWebClient, *, channel: str, thread_ts: str, message_ts: str
-) -> CardReading:
+) -> CardRead:
     """Read the one message a turn marker names: working, finished, gone, unreadable or unknown.
 
     Asked of Slack as the thread with `oldest` and `latest` both the card's own time:
@@ -281,15 +275,15 @@ async def read_turn_card(
             )
     except (SlackApiError, SlackRequestError, aiohttp.ClientError, TimeoutError) as error:
         if is_transient_slack_error(error):
-            return CardReading(CardRead.UNKNOWN, retry_after_of(error))
+            return CardRead.UNKNOWN
         code = cast(Mapping[str, object], error.response).get("error")  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        return CardReading(CardRead.GONE if code in _THREAD_GONE else CardRead.UNREADABLE)
+        return CardRead.GONE if code in _THREAD_GONE else CardRead.UNREADABLE
     messages = cast(Mapping[str, object], response).get("messages")
     if not isinstance(messages, list):
-        return CardReading(CardRead.UNKNOWN)
+        return CardRead.UNKNOWN
     for raw_message in cast(list[object], messages):
         message = _as_mapping(raw_message)
         if message is not None and message.get("ts") == message_ts:
             working = _has_cancel_key(message, cancel_key=None)
-            return CardReading(CardRead.WORKING if working else CardRead.FINISHED)
-    return CardReading(CardRead.GONE)
+            return CardRead.WORKING if working else CardRead.FINISHED
+    return CardRead.GONE

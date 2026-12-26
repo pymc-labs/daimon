@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
@@ -27,8 +27,10 @@ from daimon.core.stores.domain import Role
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_account, make_dm_conversation, make_tenant
 from daimon.testing.stopped_clock import stopped_clock
+from daimon.testing.turn_router import turn_events
 from mux.contracts.ids import Page
 from mux.errors import ProviderError
+from mux.testing.drivers.anthropic.ma import sse_response
 from pydantic import SecretStr
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -825,12 +827,17 @@ async def test_a_steered_message_with_a_file_carries_its_link(
     assert [f.name for f in taken.files] == ["notes.txt"]
 
 
-async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
+async def _real_core_dm_world(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-) -> None:
-    """Through the real core on a Managed Agents agent, the model's message carries the link."""
+    stream: Callable[[SimpleNamespace], httpx.Response],
+) -> tuple[Any, list[dict[str, Any]]]:
+    """A private chat through the real core on a Managed Agents agent against a fake provider.
+
+    `stream` answers the event stream; it gets the runtime, which it may use to begin a
+    shutdown. Returns the runtime and the events sent to the session.
+    """
     from daimon.core.membership import CachedMembershipResolver, Membership
     from daimon.core.stores.direct_messages import set_dm_agent_name
     from daimon.testing.builders import plain_turn_deps
@@ -841,14 +848,12 @@ async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
     )
     from daimon.testing.ma import resolved_agent_env_router
     from daimon.testing.ma_models import ma_agent, ma_environment
-    from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import (
         build_fake_anthropic,
         json_body,
         list_response,
         make_fake_memory_store_handler,
         send_events_response,
-        sse_response,
     )
     from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 
@@ -889,9 +894,7 @@ async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
     router.add("POST", r"/v1/sessions", create)
     router.add("GET", r"/v1/sessions/sess_1", create)
     router.add("POST", r"/v1/sessions/sess_1/events", events)
-    router.add(
-        "GET", r"/v1/sessions/sess_1/events/stream", lambda _r, _m: sse_response(turn_events())
-    )
+    router.add("GET", r"/v1/sessions/sess_1/events/stream", lambda _r, _m: stream(runtime))
     router.add("GET", r"/v1/sessions/sess_1/events", lambda _r, _m: list_response([]))
     deps = plain_turn_deps(
         build_fake_anthropic(router.dispatch),
@@ -914,6 +917,18 @@ async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
     runtime.turn_deps = deps
     runtime.settings.mcp.app_root_url = "https://mcp.example"
     runtime.settings.mcp.jwt_secret = SecretStr("secret")
+    return runtime, sent
+
+
+async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Through the real core on a Managed Agents agent, the model's message carries the link."""
+    runtime, sent = await _real_core_dm_world(
+        db_session_factory, monkeypatch, tmp_path, lambda _runtime: sse_response(turn_events())
+    )
     await dm_module.handle_direct_message(
         runtime,
         {
@@ -944,3 +959,40 @@ async def test_a_private_chat_agent_that_is_not_self_hosted_is_told_of_the_file(
     assert any(
         "[attachment] `notes.txt`" in t and "https://mcp.example/slack/file/" in t for t in texts
     ), texts
+
+
+async def test_a_private_chat_turn_cancelled_by_the_shutdown_has_its_session_interrupted(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The shutdown drain now reaches private chats: the turn it stops is interrupted."""
+    turn = asyncio.current_task()
+    assert turn is not None
+
+    def the_drain_comes(runtime: Any) -> httpx.Response:
+        runtime.turn_deps.running_turns.begin_shutdown()
+        turn.cancel()
+        return sse_response(turn_events())
+
+    runtime, sent = await _real_core_dm_world(
+        db_session_factory, monkeypatch, tmp_path, the_drain_comes
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await dm_module.handle_direct_message(
+            runtime,
+            {
+                "type": "message",
+                "channel_type": "im",
+                "channel": "D_FILES",
+                "user": "U1",
+                "ts": "4.2",
+                "text": "hello",
+            },
+            team_id=_TEAM,
+        )
+
+    assert "user.interrupt" in [event["type"] for body in sent for event in body["events"]], (
+        "the cancelled turn's session was told to stop"
+    )

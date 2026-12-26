@@ -40,7 +40,7 @@ import contextlib
 import datetime as dt
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from datetime import datetime
 from functools import partial
 from itertools import zip_longest
@@ -624,7 +624,7 @@ async def _sweep_rows(
         async with gate:
             sweep.turns[row.id] = await read_orphan_turn(runtime.anthropic, row)
 
-    await asyncio.gather(*(ask(row) for row in orphans))
+    await _all(ask(row) for row in orphans)
 
     tenants = await list_tenants_by_platform(runtime.sessionmaker, platform="slack")
     team_id_by_tenant = {t.id: t.external_id for t in tenants}
@@ -673,7 +673,17 @@ async def _sweep_rows(
         clients[tenant_id] = client
     # Workspaces take turns, so no one waits behind another's rows.
     ordered = [row for group in zip_longest(*by_tenant.values()) for row in group if row]
-    await asyncio.gather(*(settle(clients[row.tenant_id], row) for row in ordered))
+    await _all(settle(clients[row.tenant_id], row) for row in ordered)
+
+
+async def _all(coros: Iterable[Coroutine[None, None, None]]) -> None:
+    """Run them together; the first failure cancels the rest and is raised as itself."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            for coro in coros:
+                group.create_task(coro)
+    except ExceptionGroup as failures:
+        raise failures.exceptions[0] from None
 
 
 async def _clear_open_rows(
@@ -741,23 +751,6 @@ class _Sweep:
         return True
 
 
-async def _read_card(
-    client: AsyncWebClient, row: ThreadSessionRow, channel_id: str, message_id: str, sweep: _Sweep
-) -> CardRead:
-    """Read the card, once more if Slack could not say; else UNREADABLE."""
-    for attempt in range(_SLACK_ATTEMPTS):
-        reading = await read_turn_card(
-            client, channel=channel_id, thread_ts=row.thread_id, message_ts=message_id
-        )
-        if reading.state is not CardRead.UNKNOWN:
-            return reading.state
-        log.warning("slack.turn.orphan_card_unreadable", thread_id=row.thread_id, attempt=attempt)
-        wait = max(_SLACK_RETRY_PAUSE_SECONDS, reading.retry_after_seconds or 0.0)
-        if attempt == _SLACK_ATTEMPTS - 1 or not await sweep.pause(wait):
-            break
-    return CardRead.UNREADABLE
-
-
 async def _retrying(sweep: _Sweep, send: Callable[[], Awaitable[object]]) -> None:
     """Send, once more after a rate limit or an outage if time allows."""
     for attempt in range(_SLACK_ATTEMPTS):
@@ -782,32 +775,38 @@ async def _retire_orphan_row(
     """Settle one orphaned turn.
 
     The provider's answer (`sweep.turns`) alone decides about the session: a finished
-    turn is never interrupted, whatever Slack says or does. The card is read first. A
-    card that already holds an answer or a notice is left as it is. A working card gets
-    the finished answer if the provider has it, and the cut-off notice if not. A card
-    that is gone, or that Slack will not (or, in time, cannot) let us read, is never
-    written to.
+    turn is never interrupted, whatever Slack says or does. A turn that has not finished
+    gets the cut-off notice, with no read of its card. The card of a finished turn is read
+    first: one that already holds an answer or a notice is left as it is, a working one
+    gets the finished answer, and one that is gone, or that Slack will not (or, in time,
+    cannot) let us read, is never written to.
     """
     message_id = row.active_turn_message_id
     if message_id is None:  # pragma: no cover - list_orphaned_turns filters this out
         return
     channel_id = row.active_turn_channel_id
     turn = sweep.turns.get(row.id, _RUNNING)
-    card = CardRead.GONE
-    if client is not None and channel_id is not None:
-        card = (
-            await _read_card(client, row, channel_id, message_id, sweep)
-            if sweep.has_time()
-            else CardRead.UNREADABLE
-        )
-    if card is CardRead.WORKING and not turn.finished and sweep.has_time():
+    if not turn.finished and sweep.has_time():
         # It may have finished since the first question; ask again before cutting it off.
         turn = sweep.turns[row.id] = await read_orphan_turn(runtime.anthropic, row)
+    if client is None or channel_id is None:
+        card = CardRead.GONE
+    elif not turn.finished:
+        # Its answer cannot be on the card, so the notice goes there without a read: Slack
+        # allows some apps one read a minute, and a read here would cost another card its notice.
+        card = CardRead.WORKING
+    elif sweep.has_time():
+        card = await read_turn_card(
+            client, channel=channel_id, thread_ts=row.thread_id, message_ts=message_id
+        )
+    else:
+        card = CardRead.UNREADABLE
 
     async def known() -> OrphanTurn:
         return turn
 
-    if card in (CardRead.GONE, CardRead.UNREADABLE):
+    if card in (CardRead.GONE, CardRead.UNREADABLE, CardRead.UNKNOWN):
+        # A finished turn whose card cannot be read is left alone; the card recovery marks it.
         decision = OrphanCardDecision("cut_off")
     else:
         async with runtime.sessionmaker() as session:
