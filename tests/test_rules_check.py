@@ -174,6 +174,7 @@ def test_the_tools_read_committed_files_and_nothing_else(repo: Path) -> None:
     [
         ({}, True),
         ({"rule": "copied logic"}, True),
+        ({"rule": "copied logic: the change repeats logic"}, True),
         ({"quote": "  a   brand new line "}, True),
         ({"rule": "Never write a test at all, ever."}, False),
         ({"rule": "Do not"}, False),

@@ -36,6 +36,7 @@ AUTHOR = "github-actions[bot]"
 MAX_CHARS = 700_000
 MAX_USD_PER_MILLION = {"prompt": 0.3, "completion": 1.2}
 MAX_OUTPUT_TOKENS = 24_000
+EFFORT = "medium"
 MAX_FINDINGS = 8
 #: One run ends at whichever comes first; the model is then asked for its answer.
 MAX_RUN_USD = 0.25
@@ -358,7 +359,7 @@ def converse(
     spent: Counter[str] = Counter()
     ends = time.monotonic() + max_s
     last = False
-    effort = "medium"
+    effort = EFFORT
     while True:
         body = {
             "model": MODEL,
@@ -419,6 +420,8 @@ def keep_real(rows: list[dict[str, str]], rules: str, sources: list[Source]) -> 
     seen: set[tuple[str, int]] = set()
     for row in rows:
         rule, quote = flat(row.get("rule", "")).strip('"'), flat(row.get("quote", ""))
+        # It sometimes copies a smell's explanation along with its name.
+        rule = next((name for name in SMELLS if rule.startswith(f"{name}:")), rule)
         source = by_path.get(row.get("file", ""))
         real = rule in SMELLS or (len(rule) >= 20 and rule in known)
         lines = source.added.items() if source else ()
