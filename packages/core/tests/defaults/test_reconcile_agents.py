@@ -863,7 +863,7 @@ async def test_a_new_agent_follows_a_workspace_that_turned_memory_off(
         spec,
         tenant_id=tenant.id,
         dry_run=False,
-        door_names=frozenset(),
+        settings=None,
         sessions=db_session_factory,
     )
 
