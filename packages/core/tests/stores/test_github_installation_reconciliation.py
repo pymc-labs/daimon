@@ -205,7 +205,7 @@ async def test_deleted_delivery_fences_a_delayed_repository_snapshot(
 
 
 async def test_delete_and_snapshot_completion_serialize_without_restoring_cache(
-    db_committing_engine: AsyncEngine,
+    db_clean: None, db_committing_engine: AsyncEngine
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     now = datetime.now(UTC)
@@ -275,8 +275,10 @@ async def test_delete_and_snapshot_completion_serialize_without_restoring_cache(
 
 
 async def test_confirmation_and_reconcile_same_installation_complete_without_deadlock(
-    db_nullpool_engine: AsyncEngine,
+    db_clean: None, db_nullpool_engine: AsyncEngine
 ) -> None:
+    # `claim_due` takes the oldest due job of any installation: a job an earlier test
+    # committed would be claimed here, and its `finish` would not wait for this test's lock.
     sessions = async_sessionmaker(db_nullpool_engine, expire_on_commit=False)
     installation_id = 8813
     now = datetime.now(UTC)

@@ -243,23 +243,23 @@ async def fleet(
     async def resolved_env(*_args: object, **_kwargs: object) -> str:
         return "env_recovery"
 
-    with (
-        unittest.mock.patch("daimon.adapters.scheduler.main.resolve_agent", side_effect=resolved),
-        unittest.mock.patch(
-            "daimon.adapters.scheduler.main.resolve_environment", side_effect=resolved_env
-        ),
-    ):
-        service = Fleet(
-            world=world,
-            engine=db_committing_engine,
-            settings=settings,
-            tenant_id=tenant.id,
-            routine=routine,
-        )
-        try:
-            yield service
-        finally:
-            await service.close()
+    # Through the test's own `monkeypatch`, so that a test that sets the same name again
+    # undoes its change first and this one last. A separate `patch` context would restore
+    # the real function at this fixture's teardown, and the test's `monkeypatch` would then
+    # put this stand-in back for every later test in the process.
+    monkeypatch.setattr("daimon.adapters.scheduler.main.resolve_agent", resolved)
+    monkeypatch.setattr("daimon.adapters.scheduler.main.resolve_environment", resolved_env)
+    service = Fleet(
+        world=world,
+        engine=db_committing_engine,
+        settings=settings,
+        tenant_id=tenant.id,
+        routine=routine,
+    )
+    try:
+        yield service
+    finally:
+        await service.close()
 
 
 def routine_state(row: RoutineRow) -> dict[str, object]:

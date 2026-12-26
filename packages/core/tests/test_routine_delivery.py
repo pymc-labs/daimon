@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from unittest.mock import MagicMock
@@ -14,6 +16,7 @@ import pytest
 from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
+from daimon.core import delivery
 from daimon.core import routine_delivery as routine_delivery_module
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
@@ -1262,3 +1265,71 @@ async def test_a_dm_result_rechecks_the_owners_standing_in_mode_on(
         membership_resolver=CachedMembershipResolver(fetch),  # type: ignore[arg-type]
     )
     assert ("cleared" if isinstance(result, TenantAccessPolicy) else result) == expected
+
+
+def _poller(
+    run_cards: Callable[[], Awaitable[int]], should_stop: Callable[[], bool]
+) -> asyncio.Task[None]:
+    """A poller with no database: each round of posts fails and is logged, and it polls on."""
+
+    async def no_routine(_job: object) -> DeliveryOutcome:
+        raise AssertionError("nothing is due")
+
+    return asyncio.create_task(
+        delivery.run_poller(
+            MagicMock(side_effect=ConnectionError("no database here")),
+            platform="discord",
+            post=delivery.JobPoster(no_routine, run_cards=run_cards),
+            should_stop=should_stop,
+            interval_s=0,
+        )
+    )
+
+
+@pytest.mark.parametrize("stop", ["asked", "cancelled"])
+async def test_a_stopped_poller_waits_for_its_run_cards_to_end(stop: str) -> None:
+    """Cancelling alone leaves a query open on a connection that shutdown closes next."""
+    started, stopping, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def run_cards() -> int:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            for _ in range(5):  # as a cancelled query takes a moment to let go
+                await asyncio.sleep(0)
+            ended.set()
+        return 0
+
+    poller = _poller(run_cards, stopping.is_set)
+    ended_first: list[bool] = []
+    poller.add_done_callback(lambda _: ended_first.append(ended.is_set()))
+    await started.wait()
+    if stop == "asked":
+        stopping.set()
+    else:
+        poller.cancel()
+    await asyncio.wait({poller}, timeout=5)
+    assert ended_first == [True]
+    assert poller.cancelled() == (stop == "cancelled")
+
+
+async def test_run_cards_that_fail_while_being_stopped_still_end() -> None:
+    """An error raised while the cancel is handled replaces it: the loop must not go on."""
+    started = asyncio.Event()
+
+    async def run_cards() -> int:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise RuntimeError("the connection broke")
+
+    poller = _poller(run_cards, lambda: False)
+    await started.wait()
+    poller.cancel()
+    done, _ = await asyncio.wait({poller}, timeout=0.5)
+    if not done:  # let go of the one that hangs, so that the failure is this assertion
+        poller.cancel()
+        await asyncio.wait({poller}, timeout=5)
+    assert done

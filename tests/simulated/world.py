@@ -235,6 +235,25 @@ def _compressed_waits() -> Iterator[None]:
             task.cancel()
 
 
+def _describe(task: asyncio.Task[Any]) -> str:
+    """A task by what it runs and where it waits, not by `Task-N`: the coroutine, then each
+    coroutine it awaits, then the line the innermost one stopped at."""
+    names: list[str] = []
+    waiting: Any = task.get_coro()
+    where = ""
+    while waiting is not None:
+        code = getattr(waiting, "cr_code", None) or getattr(waiting, "gi_code", None)
+        frame = getattr(waiting, "cr_frame", None) or getattr(waiting, "gi_frame", None)
+        if code is None:
+            names.append(type(waiting).__name__)
+            break
+        names.append(code.co_qualname)
+        if frame is not None:
+            where = f"{code.co_filename.rsplit('/', 1)[-1]}:{frame.f_lineno}"
+        waiting = getattr(waiting, "cr_await", None) or getattr(waiting, "gi_yieldfrom", None)
+    return f"{task.get_name()} {' > '.join(names)} waiting at {where}"
+
+
 async def _end_leftover_work(started_before: set[asyncio.Task[Any]]) -> list[str]:
     """Cancel the tasks a test left running, and name them.
 
@@ -250,7 +269,7 @@ async def _end_leftover_work(started_before: set[asyncio.Task[Any]]) -> list[str
         ]
         if not left:
             return sorted(names)
-        names.update(task.get_name() for task in left)
+        names.update(_describe(task) for task in left)
         for task in left:
             task.cancel()
         await asyncio.gather(*left, return_exceptions=True)
