@@ -82,7 +82,7 @@ export function MultiPicker({ items, value, onAdd, onRemove, onSearch, locked = 
         <PopoverTrigger asChild>
           <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground" disabled={disabled}><Plus className="size-3.5" />{addLabel}</Button>
         </PopoverTrigger>
-        <PopoverContent className="w-64 p-0" align="start">
+        <PopoverContent className="w-64 p-0" align="start" collisionPadding={8}>
           <Command shouldFilter={!onSearch}>
             <CommandInput placeholder={placeholder} value={onSearch ? text : undefined} onValueChange={onSearch ? search : undefined} />
             <CommandList className="max-h-64">
