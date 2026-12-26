@@ -17,6 +17,8 @@ from daimon.core.config import (
     ArtifactPagesEnvSettings,
     ArtifactPagesSettings,
     FeatureEnvSettings,
+    GithubReviewsEnvSettings,
+    GithubReviewsSettings,
     Settings,
 )
 from daimon.core.features.registry import (
@@ -97,10 +99,20 @@ def _env_artifact_pages() -> ArtifactPagesSettings:
     return ArtifactPagesEnvSettings().artifact_pages  # pyright: ignore[reportCallIssue]
 
 
+@cache
+def _env_github_reviews() -> GithubReviewsSettings:
+    return GithubReviewsEnvSettings().github_reviews  # pyright: ignore[reportCallIssue]
+
+
 _IN_WORKSPACE: Mapping[Requirement, Callable[[Settings | None, uuid.UUID], bool]] = {
     "artifact_workspace": lambda s, tenant_id: (
         s.artifact_pages if s is not None else _env_artifact_pages()
     ).has_workspace(tenant_id),
+    "github_reviews_workspace": lambda s, tenant_id: (
+        (s.github_reviews if s is not None else _env_github_reviews()).on
+        and (s.github_reviews if s is not None else _env_github_reviews()).workspace_id
+        == tenant_id
+    ),
 }
 """A requirement the workspace itself meets or not. Unmet, the feature does not exist there:
 no listing shows it, no change takes it, and its tools, pages and skill are gone."""

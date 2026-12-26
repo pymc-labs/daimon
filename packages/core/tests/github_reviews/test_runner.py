@@ -1286,6 +1286,19 @@ async def test_a_queued_review_obeys_the_workspace_feature_when_it_runs(world: W
     assert not model.orders and not world.github.reviews
 
 
+async def test_a_stop_passes_the_off_switch(world: World) -> None:
+    waiting = await world.ask()
+    stop_id = await world.ask("stop")
+    async with world.sm.begin() as db:
+        await feature_values.set_feature_value(
+            db, tenant_id=world.tenant_id, target=FeatureTarget("workspace"),
+            key="github_reviews", value="off", set_by=None, surface="system",
+        )
+    await world.drain(world.runner(Model([])))
+    assert (await world.row(stop_id)).state == "done"
+    assert (await world.row(waiting)).stop_requested
+
+
 async def test_github_being_down_leaves_the_ask_waiting(world: World) -> None:
     ask_id = await world.ask()
     world.github.down = True

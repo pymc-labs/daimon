@@ -399,7 +399,7 @@ class ReviewRunner:
             return await self._drive(resumed, self._client(resumed), stop, resume=True)
         async with self.sm() as db:
             enabled = await reviews_on(db, self.settings, ask.tenant_id)
-        if not enabled:
+        if not enabled and ask.kind != "stop":
             return await self._finish(ask, "ignored", note="reviews are off")
         client = self._client(ask)
         # Asked of GitHub each time: the right to push may be gone since the comment.

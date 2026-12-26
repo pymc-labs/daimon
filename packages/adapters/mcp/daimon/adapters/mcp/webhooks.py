@@ -250,7 +250,7 @@ async def _handle_comment(
     if ask is None or reviews.workspace_id is None or not reviews.takes(ask.repo_full_name):
         return Response(status_code=200)
     async with sessionmaker.begin() as session:
-        if not await reviews_on(session, settings, reviews.workspace_id):
+        if ask.kind != "stop" and not await reviews_on(session, settings, reviews.workspace_id):
             return Response(status_code=200)
         added = await github_asks.add(
             session, tenant_id=reviews.workspace_id, values=row_values(ask)

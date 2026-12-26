@@ -76,6 +76,16 @@ def _settings(**extra: object) -> Settings:
     )
 
 
+def test_github_reviews_exist_only_in_the_paying_workspace() -> None:
+    paying = uuid.uuid4()
+    other = uuid.uuid4()
+    settings = _settings(github_reviews={"workspace_id": paying, "owners": ["acme"]})
+    spec = FEATURES["github_reviews"]
+    assert resolve_one(spec, settings, FeaturePlace(paying, "github"), []).on
+    assert resolve_one(spec, settings, FeaturePlace(other, "github"), []).unavailable
+    assert resolve_one(spec, _settings(), FeaturePlace(paying, "github"), []).unavailable
+
+
 @pytest.mark.parametrize("spec", FEATURES.values(), ids=list(FEATURES))
 def test_every_feature_is_well_formed(spec: FeatureSpec) -> None:
     assert spec is FEATURES[spec.key]

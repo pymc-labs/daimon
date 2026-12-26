@@ -874,3 +874,26 @@ async def test_a_tagged_comment_obeys_the_workspace_review_switch(
     assert response.status_code == 200
     async with sessionmaker() as session:
         assert await github_asks.queued(session, limit=10) == []
+
+
+async def test_a_stop_comment_passes_the_off_switch(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with sessionmaker.begin() as session:
+        tenant = await make_tenant(session)
+        await feature_values.set_feature_value(
+            session, tenant_id=tenant.id, target=FeatureTarget("workspace"),
+            key="github_reviews", value="off", set_by=None, surface="system",
+        )
+    app = _build_app(
+        sessionmaker,
+        reviews=GithubReviewsSettings(workspace_id=tenant.id, owners=("acme",)),
+    )
+    response = await _post_github(
+        app, payload_dict=comment_event(repo="acme/model", body="@pymc-daimon stop"),
+        event="issue_comment",
+    )
+    assert response.status_code == 200
+    async with sessionmaker() as session:
+        asks = await github_asks.queued(session, limit=10)
+    assert len(asks) == 1 and asks[0].kind == "stop"

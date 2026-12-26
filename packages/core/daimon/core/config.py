@@ -4683,6 +4683,20 @@ class ArtifactPagesEnvSettings(BaseSettings):
     )
 
 
+class GithubReviewsEnvSettings(BaseSettings):
+    """Only `DAIMON_GITHUB_REVIEWS__*`, for a reader handed no `Settings`."""
+
+    github_reviews: GithubReviewsSettings = Field(default_factory=GithubReviewsSettings)
+
+    model_config = SettingsConfigDict(
+        env_prefix="DAIMON_",
+        env_nested_delimiter="__",
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+
 class _DatabaseRoleSettings(BaseModel):
     apply_role_timeouts: bool = False
 
