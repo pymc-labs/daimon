@@ -68,6 +68,17 @@ def guidance_applies(*, isolated: bool, features: FeatureSnapshot) -> bool:
     return not isolated and features.on("guidance")
 
 
+MEMORY_KEYS: Final[tuple[str, ...]] = ("memory_shared", "memory_personal", "memory_channel")
+"""The features that mount a memory store in a session."""
+
+
+def memory_applies(features: FeatureSnapshot) -> bool:
+    """Whether the agent mounts a memory store in any place: the one predicate every
+    guidance writer asks, beside `guidance_applies`. A channel or thread that turns the
+    stores off later is not seen here: the block is the agent's, not the place's."""
+    return any(features.on(key) for key in MEMORY_KEYS)
+
+
 @dataclass(frozen=True)
 class HistoryDepth:
     """How many earlier messages a chat adapter reads: the thread's, and the channel's."""

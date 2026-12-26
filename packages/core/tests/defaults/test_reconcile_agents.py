@@ -792,6 +792,37 @@ async def test_reconcile_agent_injects_credential_guidance_into_system_on_create
     )
 
 
+async def test_reconcile_agent_leaves_the_memory_store_out_of_the_guidance_when_memory_is_off() -> (
+    None
+):
+    """An agent whose memory features are all Off has no store mounted, so its guidance
+    does not name /mnt/memory; one with memory on keeps the exact text."""
+    spec = _agent_spec().model_copy(
+        update={
+            "features": {
+                "memory_shared": "off",
+                "memory_personal": "off",
+                "memory_channel": "off",
+            }
+        }
+    )
+    router = _router_with_agents([])
+    created_payload: dict[str, Any] = {}
+
+    def on_create(req: httpx.Request, _m: object) -> httpx.Response:
+        created_payload.update(json.loads(req.content))
+        return httpx.Response(
+            200, json=_tagged_agent(id_="ag_new", name=spec.name, tenant_id=TENANT_ID)
+        )
+
+    router.add("POST", r"/v1/agents", on_create)
+
+    await _reconcile_agent(build_fake_anthropic_http(router.dispatch), spec)
+
+    system = created_payload["system"]
+    assert "/mnt/memory" not in system and "/mnt/session/uploads" in system
+
+
 async def test_reconcile_agent_dedup_skips_archive_when_duplicate_account_differs() -> None:
     """Defense in depth: when canonical and duplicate carry different daimon_account
     values, the duplicate must NOT be archived — only a warning is emitted. Cross-account
