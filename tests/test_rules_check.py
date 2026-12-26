@@ -112,6 +112,15 @@ def test_what_is_removed_or_renamed_is_shown_and_a_name_is_not_a_pattern(repo: P
     assert unread == []
 
 
+def test_a_large_deleted_file_is_not_called_unread(repo: Path) -> None:
+    _commit(repo, {"gen.json": "x" * 50_000})
+    (repo / "gen.json").unlink()
+    _commit(repo, {})
+    sources, unread = check.read_change("HEAD^1", "HEAD")
+    assert "not shown" in sources[0].text and len(sources[0].text) < 17_000
+    assert check.read_change("HEAD^1", "HEAD", limit=10) == ([], []) and unread == []
+
+
 def test_a_large_change_keeps_the_changed_lines_then_names_what_was_not_read(repo: Path) -> None:
     long = [f"line {n}" for n in range(1000)]
     _commit(repo, {"big.py": "\n".join(long)})
@@ -263,6 +272,9 @@ def test_findings_that_quote_the_same_text_stay_apart() -> None:
     rows = [{**row, "line": line} for line in ("3", "41", "about 40")]
     result = check.keep_real(rows, RULE, [source])
     assert [finding.line for finding in result.findings] == [3, 40]
+    gone = check.Source("a.py", "", [(0, "first line"), (0, "second line")])
+    rows = [{**row, "quote": quote} for quote in ("first line", "second line", "first line")]
+    assert len(check.keep_real(rows, RULE, [gone]).findings) == 2
 
 
 @pytest.mark.parametrize(
@@ -339,23 +351,34 @@ def test_a_pull_request_has_one_comment_and_loses_it_when_clean(github: Any) -> 
 
 
 class _Gateway(BaseHTTPRequestHandler):
-    """A gateway that refuses. observed: OpenRouter answers 404 when no host is allowed."""
+    """observed: OpenRouter answers 404 when no host is allowed. synthetic: the odd answer."""
+
+    status = 404
 
     def do_POST(self) -> None:
-        self.send_response(404)
+        self.send_response(self.status)
         self.end_headers()
+        self.wfile.write(b'{"choices": [{"message": "hello"}]}')
 
     def log_message(self, format: str, *args: object) -> None: ...
 
 
-@pytest.mark.parametrize("github_is_up", [True, False])
+@pytest.mark.parametrize(
+    ("status", "github_is_up", "why"),
+    [(404, True, "answered 404"), (200, True, "it failed"), (404, False, "earlier push")],
+)
 def test_a_push_that_was_not_checked_says_so_and_never_fails(
-    repo: Path, github: Any, github_is_up: bool, tmp_path_factory: pytest.TempPathFactory
+    repo: Path,
+    github: Any,
+    status: int,
+    github_is_up: bool,
+    why: str,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     client, server = github
     client.replace(f"{check.MARK} about an earlier push")
     _commit(repo, {"a.py": "new\n"})
-    gateway = HTTPServer(("127.0.0.1", 0), _Gateway)
+    gateway = HTTPServer(("127.0.0.1", 0), type("Handler", (_Gateway,), {"status": status}))
     threading.Thread(target=gateway.serve_forever, kwargs={"poll_interval": 0.01}).start()
     folder = tmp_path_factory.mktemp("run")
     script = _SCRIPT.read_text()
@@ -378,8 +401,7 @@ def test_a_push_that_was_not_checked_says_so_and_never_fails(
     gateway.server_close()
     assert done.returncode == 0, done.stderr
     assert "::warning title=Rules check::Not checked" in done.stdout
-    said = list(server.comments.values())[-1]["body"]
-    assert ("answered 404" in said) if github_is_up else ("earlier push" in said)
+    assert why in list(server.comments.values())[-1]["body"]
 
 
 def test_a_gateway_that_sends_blanks_for_ever_is_left(monkeypatch: pytest.MonkeyPatch) -> None:

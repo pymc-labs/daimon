@@ -235,13 +235,16 @@ def read_source(base: str, head: str, paths: list[str], context: int) -> Source:
         elif at >= 0 and line[:1] == "-":
             lines.append(f"- {line}")
             changed.append((at, line[1:]))
-    return Source(paths[-1], "\n".join(lines), changed)
+    text = "\n".join(lines)
+    if at == 0 and len(text) > MAX_RESULT_CHARS:
+        text = text[:MAX_RESULT_CHARS] + "\n(the rest of this deleted file is not shown)"
+    return Source(paths[-1], text, changed)
 
 
 def list_changed(base: str, head: str) -> list[list[str]]:
     """The path of each changed file; for a renamed one the old path, then the new."""
     words = iter(
-        git("diff", "-M", "--name-status", "--diff-filter=AMDR", "-z", base, head).split("\0")
+        git("diff", "-M", "--name-status", "--diff-filter=AMDRT", "-z", base, head).split("\0")
     )
     found = [[next(words) for _ in range(1 + (kind[0] == "R"))] for kind in words if kind]
     return [paths for paths in found if not _SKIP.search(paths[-1])]
@@ -262,7 +265,8 @@ def read_change(base: str, head: str, limit: int = MAX_CHARS) -> tuple[list[Sour
     while sources and sum(len(item.text) for item in sources) > limit:
         largest = max(sources, key=lambda item: len(item.text))
         sources.remove(largest)
-        unread.append(largest.path)
+        if any(line for line, _ in largest.changed):  # a deleted file leaves nothing to read
+            unread.append(largest.path)
     return sources, unread
 
 
@@ -370,7 +374,9 @@ def ask(body: dict[str, Any], key: str, left_s: float) -> dict[str, Any]:
             break
         time.sleep(wait_s)
         try:
-            with urllib.request.urlopen(request, timeout=ends - time.monotonic()) as response:
+            with urllib.request.urlopen(
+                request, timeout=min(ends - time.monotonic(), 240)
+            ) as response:
                 parts: list[bytes] = []
                 # The gateway sends blanks while the model thinks, so a socket timeout never comes.
                 while part := response.read1(65_536):
@@ -511,13 +517,17 @@ def keep_real(rows: list[dict[str, str]], rules: str, sources: list[Source]) -> 
         source = by_path.get(row.get("file", ""))
         real = rule in SMELLS or (len(rule) >= 20 and rule in known)
         lines = source.changed if source else []
-        at = [n for n, text in lines if len(quote) >= 4 and quote in flat(text)]
+        at = [
+            (n, place)
+            for place, (n, text) in enumerate(lines)
+            if len(quote) >= 4 and quote in flat(text)
+        ]
         near = int(said) if (said := row.get("line", "")).isdecimal() else 0
-        line = min(at, key=lambda n: abs(n - near), default=None)
-        if not real or source is None or line is None or (source.path, line) in seen:
+        line, place = min(at, key=lambda found: abs(found[0] - near), default=(None, 0))
+        if not real or source is None or line is None or (source.path, place) in seen:
             result.dropped.append(f"{'line' if real else 'rule'}: {json.dumps(row)}")
             continue
-        seen.add((source.path, line))
+        seen.add((source.path, place))
         problem, fix = flat(row.get("problem", "")), flat(row.get("fix", ""))
         result.findings.append(Finding(rule, source.path, line, problem, fix))
     return result
@@ -652,7 +662,6 @@ def main() -> int:
         if "pull_request" in event
         else None
     )
-    failures = (OSError, http.client.HTTPException, subprocess.SubprocessError, ValueError)
     try:
         # Asked for now: `gh pr create --label` adds the label after the event that starts this
         # run, and a second run of the job must see the description as it is.
@@ -667,7 +676,7 @@ def main() -> int:
             print(f"too large to read: {path}")
         sha = os.environ.get("GITHUB_SHA") or git("rev-parse", args.head).strip()
         body = render(result, repo, sha) if result.findings or result.unread else None
-    except (NoAnswer, *failures) as error:
+    except Exception as error:
         # Advice that did not arrive must not hold up a pull request, but it must show, and it must
         # replace what the comment said about an earlier push.
         why = str(error) if isinstance(error, NoAnswer) else f"it failed ({type(error).__name__})"
@@ -678,7 +687,7 @@ def main() -> int:
         return 0
     try:
         github.replace(body)
-    except failures as error:
+    except Exception as error:
         print(f"::warning title=Rules check::The comment failed ({type(error).__name__}).")
     return 0
 
