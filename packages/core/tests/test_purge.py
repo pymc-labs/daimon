@@ -2005,7 +2005,8 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
     tenant_a = await make_tenant(db_session, workspace_id="mt-guild-a")
     tenant_b = await make_tenant(db_session, workspace_id="mt-guild-b")
     home = await make_tenant(db_session, workspace_id="1")
-    account = await make_account(db_session, id=uuid.UUID(int=1), tenant=home)
+    # Its own id: a sweep skips an account whose lock another test holds.
+    account = await make_account(db_session, id=uuid.UUID(int=0xACC0), tenant=home)
     await make_cli_principal(db_session, os_user="mt-cli", tenant=tenant_a, account=account)
     await make_platform_principal(
         db_session,
@@ -2087,7 +2088,7 @@ async def test_purge_account_deletes_sessions_across_all_principal_tenants(
 
     assert report.receiver_cleanup_queued is True
     assert await erasure_work.pending_ids(db_session) == (
-        uuid.UUID("3732b570-4f02-562a-86b0-cf1b31cef65b"),
+        uuid.UUID("6203b52b-b43f-58ef-abdb-12db5c6138b2"),
     )
 
 
