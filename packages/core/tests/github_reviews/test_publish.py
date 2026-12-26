@@ -198,7 +198,7 @@ def test_a_review_puts_changed_lines_inline_and_the_rest_in_the_text() -> None:
     assert [c["line"] for c in request.comments] == [3], "only the changed line takes a comment"
     for words in (
         "New commits landed",
-        "without running its code",
+        "without checking out its code",
         "`other.py` line 9",
         "Fixed: Old one",
         "Still open: Old two",

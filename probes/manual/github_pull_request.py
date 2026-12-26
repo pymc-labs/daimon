@@ -6,6 +6,10 @@ GITHUB_REPO (owner/name) and GITHUB_PR of an open pull request there.
 Run: uv run python probes/manual/github_pull_request.py
 
 `core.github_reviews.client.RepoClient` rests on these facts.
+
+The stale-commit facts in the JSON were observed by hand on 2026-12-26 using
+unpublished draft reviews and a commit from another pull request's history.
+The accepted variants would leave reviews behind, so this script skips them.
 """
 
 import io
@@ -78,4 +82,8 @@ if __name__ == "__main__":
             seen = look(client, number)
     except httpx.TransportError as error:
         cannot_ask(type(error).__name__)
-    compare(__file__, seen)
+    compare(__file__, seen, skip={
+        "a stale commit with a line comment is refused",
+        "a stale commit without line comments is accepted",
+        "a review without a commit is accepted",
+    })

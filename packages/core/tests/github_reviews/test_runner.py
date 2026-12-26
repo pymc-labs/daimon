@@ -367,19 +367,20 @@ async def test_a_push_during_diff_collection_restarts_on_one_commit(world: World
     assert newer in model.orders[0].prompt
 
 
-async def test_an_outsiders_code_never_reaches_a_sandbox(world: World) -> None:
+async def test_an_outsiders_code_is_not_checked_out(world: World) -> None:
     world.github.author = "eve"
     ask_id = await world.ask()
     model = Model([review_text()])
     await world.drain(world.runner(model))
     assert model.orders[0].files is None, "the pull request goes in as text"
     assert "+two" in model.orders[0].prompt, "the text holds the change"
+    assert "You may run commands in the empty sandbox" in model.orders[0].prompt
     assert (await world.row(ask_id)).ran_code is False, "the record says so"
-    assert "without running its code" in world.github.reviews[0]["body"], "and so does the review"
+    assert "without checking out its code" in world.github.reviews[0]["body"]
 
 
 @pytest.mark.parametrize(("owner", "ran"), [(6, True), (8, False)])
-async def test_code_from_someone_elses_fork_is_not_run(world: World, owner: int, ran: bool) -> None:
+async def test_code_from_someone_elses_fork_is_not_checked_out(world: World, owner: int, ran: bool) -> None:
     world.github.head_owner = owner  # bo, who can push, opened the pull request
     ask_id = await world.ask()
     await world.drain(world.runner(Model([review_text()])))

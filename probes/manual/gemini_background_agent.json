@@ -1,5 +1,6 @@
 {
   "a plain read reports tokens while the run goes on": false,
+  "an empty tools list still lets the agent run a command": true,
   "an environment with a type is refused": 400,
   "cancel after the stream is closed": 200,
   "cancel while a stream is attached": 400,

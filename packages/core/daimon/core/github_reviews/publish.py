@@ -179,7 +179,7 @@ def build_review(
         else:
             loose.append(_loose(finding))
     count = len(review.findings)
-    how = "" if ran_code else " without running its code"
+    how = "" if ran_code else " without checking out its code"
     said = f"{count or 'No'} finding{'' if count == 1 else 's'}."
     parts = [f"I read this pull request at `{sha[:8]}`{how}. {said}", clean(review.summary, 2500)]
     if moved:

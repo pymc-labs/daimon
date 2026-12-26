@@ -35,6 +35,41 @@ def usage_events(lines: Iterator[str]) -> Iterator[bool]:
             yield '"total_input_tokens"' in line
 
 
+def empty_tools_command(client: httpx.Client, environment: str) -> bool:
+    """The 2026-12-26 live check saw code_execution_call even with tools: []."""
+    started = ask(
+        client,
+        "POST",
+        "/v1beta/interactions",
+        {
+            "agent": "antigravity-preview-05-2026",
+            "agent_config": {
+                "type": "antigravity", "model": "gemini-4-neon", "max_total_tokens": 10_000,
+            },
+            "tools": [],
+            "environment": environment,
+            "background": True,
+            "store": True,
+            "input": [{
+                "type": "user_input",
+                "content": [{"type": "text", "text": "Run `printf 4` in bash, then say done."}],
+            }],
+        },
+    )
+    if started.status_code != 200:
+        return False
+    path = f"/v1beta/interactions/{started.json()['id']}"
+    for _ in range(30):
+        run = ask(client, "GET", path).json()
+        if any(step.get("type") == "code_execution_call" for step in run.get("steps", [])):
+            return True
+        if run.get("status") not in {"queued", "in_progress"}:
+            return False
+        time.sleep(1)
+    ask(client, "POST", f"{path}/cancel", {})
+    return False
+
+
 def look(client: httpx.Client) -> dict[str, object]:
     typed = ask(client, "POST", "/v1beta/environments", {"type": "remote", "network": "disabled"})
     if typed.status_code == 200:
@@ -92,6 +127,9 @@ def look(client: httpx.Client) -> dict[str, object]:
             "cancel while a stream is attached": attached,
             "cancel after the stream is closed": detached,
             "status after the cancel": ended.get("status"),
+            "an empty tools list still lets the agent run a command": empty_tools_command(
+                client, environment
+            ),
         }
     finally:
         client.delete(f"/v1beta/environments/{environment}")

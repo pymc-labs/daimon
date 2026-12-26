@@ -2,8 +2,9 @@
 
 It holds the repository's files and the pull request's text and nothing else: no GitHub
 token, agent keys, memory, connectors, web search or web page tool. Its network reaches
-Python package sites only. An order without files gets an empty sandbox with no network; that
-is how a pull request from someone who cannot push is read, so its code never runs.
+Python package sites only. A change from someone who cannot push, or from a fork, is never
+checked out. The model gets it as text in an empty sandbox with no network, secrets or
+repository files, and may run commands there.
 """
 
 from __future__ import annotations
@@ -149,9 +150,9 @@ class NeonWorker:
                     # Which token categories the provider counts here is unverified.
                     "max_total_tokens": int(order.max_usd * 1_000_000 / price.input),
                 },
-                # Live probe boundary: if empty tools are refused, the "never runs it"
-                # sentence in docs/github.md must change with the provider fallback.
-                "tools": [] if order.files is None else [{"type": "code_execution"}],
+                # The same honest tool request applies to both kinds of order. An empty
+                # tools list still lets the background agent run commands (live probe).
+                "tools": [{"type": "code_execution"}],
                 "environment": environment,
                 "background": True,
                 "store": True,

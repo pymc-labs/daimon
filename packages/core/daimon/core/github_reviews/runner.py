@@ -519,7 +519,7 @@ class ReviewRunner:
         if self._left(ask) < _MIN_USD:
             await self._ended(ask, pr.head_sha, "over_budget")
             return
-        # Outsiders' code is read, never run: what runs in the worker could write its answer.
+        # A change from a fork or someone who cannot push is text, never checked out.
         trusted = pr.authors_own_code and await client.can_push(
             user_id=pr.author_id, login=pr.author_login
         )

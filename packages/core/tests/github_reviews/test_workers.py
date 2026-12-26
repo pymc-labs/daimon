@@ -217,14 +217,14 @@ async def test_unreadable_usage_cancels_a_run_before_its_time_limit(
     assert answer.outcome == "over_budget" and google.cancelled == ["run-1"]
 
 
-async def test_neon_gets_no_network_for_an_outsiders_pull_request(
+async def test_outsider_text_gets_code_tool_but_no_network_or_files(
     committing_sessionmaker: Sessions,
 ) -> None:
     sm, google = committing_sessionmaker, FakeTransport()
     google.responses = [run("completed")]
     answer = await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(await order(sm, files=None))
     assert google.environments["environment-1"]["network"] == "disabled", "it cannot reach out"
-    assert google.requests[0]["tools"] == [], "outsider text has no code execution tool"
+    assert google.requests[0]["tools"] == [{"type": "code_execution"}]
     assert not google.uploads, "no files go in"
     assert answer.cost.cost_usd == 5, "a run that reports no cost counts as the most it can be"
 
