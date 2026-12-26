@@ -559,10 +559,15 @@ async def test_an_agent_somebody_else_can_change_reads_nothing_from_an_app(chat:
             )  # fmt: skip
 
     await switch("off")
-    refused, said = await chat.call(
-        "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
-    )
-    assert refused and NOT_YOURS_ALONE not in said, "an agent of their own would not help here"
+    for kept in ({MA_METADATA_KEY_PRIVATE_DM: stamp}, {}):
+        chat.metadata.pop(MA_METADATA_KEY_PRIVATE_DM, None)
+        chat.metadata.update(kept)
+        refused, said = await chat.call(
+            "prepare_company_data_change", bearer, tool="edit", arguments={"title": "Plan"}
+        )
+        assert refused and NOT_YOURS_ALONE not in said, "an agent of their own would not help"
+        assert NEW_CONVERSATION not in said, "nor would a new conversation"
+    chat.metadata[MA_METADATA_KEY_PRIVATE_DM] = stamp
     await switch("on")
     assert "tools/call" not in chat.seen
 

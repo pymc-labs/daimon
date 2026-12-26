@@ -405,6 +405,22 @@ async def test_a_token_discord_refuses_ends_the_sign_in_with_401(hub, grant):
     assert refused.json()["error"] == "invalid_grant"
 
 
+@pytest.mark.parametrize("status", [429, 503])
+async def test_a_discord_outage_does_not_end_the_sign_in(hub, status):
+    serve, upstream = hub
+    async with serve() as client:
+        client_id, first = await sign_in(client, "discord")
+        form = {
+            "client_id": client_id,
+            "grant_type": "refresh_token",
+            "refresh_token": first["refresh_token"],
+        }
+        upstream.user_status = status
+        # Raised, so a server answers 500 and the client keeps its sign-in.
+        with pytest.raises(httpx.HTTPStatusError, match=str(status)):
+            await client.post("/base/discord/token", data=form)
+
+
 async def test_refresh_lasts_thirty_days_when_discord_names_no_lifetime(hub, db_session):
     serve, upstream = hub
     upstream.refresh_lifetime = {}

@@ -424,12 +424,12 @@ def test_only_daimons_own_links_leave_its_replayed_answer() -> None:
     assert 'messageid=502">Done.</message>' in text, "an old heading goes with its unlinked lines"
 
 
-@pytest.mark.parametrize("label", ["_b_.csv", r"\_b\_.csv"], ids=["before", "now"])
+@pytest.mark.parametrize("label", [r"_b\[1\]_.csv", r"\_b\[1\]\_.csv"], ids=["before", "now"])
 def test_a_saved_link_leaves_the_replayed_answer_however_its_name_was_written(label: str) -> None:
-    link = "https://contoso.sharepoint.com/sites/T/Shared%20Documents/General/_b_.csv"
+    link = "https://contoso.sharepoint.com/sites/T/Shared%20Documents/General/_b%5B1%5D_.csv"
     answer = _bot("503", body={"contentType": "text", "content": f"Done.\n\n- [{label}]({link})"})
     _, files = history_media([answer], group_id="g", channel_id="c")
-    assert [f.name for f in files] == ["_b_.csv"]
+    assert [f.name for f in files] == ["_b[1]_.csv"]
     block = channel_block(
         GraphPage(value=[answer]), skip_ids=frozenset(), bot_app_id=BOT, channel_id="c"
     )
