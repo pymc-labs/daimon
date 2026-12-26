@@ -111,16 +111,17 @@ async def test_a_task_that_is_not_a_session_exit_is_still_reported() -> None:
 async def test_a_real_leftover_is_reported_and_cancelled_at_once_while_an_exit_is_going(
     db_nullpool_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch, context: str
 ) -> None:
+    """The exit ends only once the leak is cancelled, so waiting for the exit first would fail."""
     before = asyncio.all_tasks()
-    ran_on = asyncio.Event()
-
-    async def leak() -> None:
-        await asyncio.Event().wait()
-        ran_on.set()  # only if it were let run on
-
     async with _exit_left_behind(db_nullpool_engine, monkeypatch, context) as held:
+
+        async def leak() -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                held.release.set()
+
         leaked = asyncio.create_task(leak(), name="real-leak")
-        asyncio.get_running_loop().call_soon(held.release.set)
-        left = await _end_leftover_work(before)
+        left = await _end_leftover_work(before, closing_s=0.05)
         assert [name.split()[0] for name in left] == ["real-leak"], left
-        assert leaked.cancelled() and not ran_on.is_set()
+        assert leaked.cancelled()
