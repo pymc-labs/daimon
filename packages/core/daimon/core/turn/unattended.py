@@ -205,7 +205,10 @@ def require_native_unattended_capabilities(
         )
         for tool in spec.tools or ()
     ):
-        raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
+        raise AdmissionDenied(
+            reason="backend_unsupported",
+            detail="Automatic sandbox or custom tools cannot run without someone watching.",
+        )
     if profile.undeclared_model_options(spec.model.options) or (
         not gated
         and (

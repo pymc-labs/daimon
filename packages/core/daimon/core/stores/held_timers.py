@@ -10,18 +10,14 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from daimon.core._models import HeldTimer
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
-from daimon.core.continuity.timers import MAX_PENDING_TIMERS
+from daimon.core.continuity.timers import MAX_PENDING_TIMERS, can_fire_on, provider_at_fire
 from daimon.core.continuity.watch_imports import NOTE_LIMIT, clip
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.task_continuations import (
     count_pending_timer_rows,
     lock_timer_quota,
     record_continuation,
 )
-from mux.contracts.ids import ChannelRef
-from mux.profiles import backend_profile
 from sqlalchemy import (
     Boolean,
     ColumnElement,
@@ -211,20 +207,6 @@ async def delete_for_users(
     return len(removed)
 
 
-async def agent_runs_scope_timers(
-    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
-) -> bool:
-    """Whether a timer can fire on the agent's backend (`runs_scope_timers`)."""
-    from daimon.core.turn.unattended import runs_scope_timers
-
-    revision = await agent_backends.current(
-        session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
-    )
-    if revision is None or revision.backend is None:
-        return True
-    return runs_scope_timers(revision.profile or backend_profile(revision.backend))
-
-
 def _open_timers(tenant_id: uuid.UUID, agent_id: str) -> tuple[ColumnElement[bool], ...]:
     return (
         HeldTimer.tenant_id == tenant_id,
@@ -235,41 +217,27 @@ def _open_timers(tenant_id: uuid.UUID, agent_id: str) -> tuple[ColumnElement[boo
 
 
 async def list_unrunnable_timers(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: str,
-    agent_runs: bool,
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
 ) -> list[str]:
-    """Source ids of the agent's open timers that would never fire.
-
-    A timer in a channel or one of its threads runs on the channel's own backend when one is set,
-    else on the agent's (`agent_runs`), as its turn's admission decides. Such timers stay held,
-    never scheduled.
-    """
-    timers = await session.execute(
-        select(HeldTimer.source_id, HeldTimer.place_type, HeldTimer.channel_id)
-        .where(*_open_timers(tenant_id, agent_id))
-        .order_by(HeldTimer.source_id)
+    """Source ids of the agent's open timers that would never fire where they were set, by the
+    rule for a timer set today (`provider_at_fire`). They stay held, never scheduled."""
+    timers = await session.scalars(
+        select(HeldTimer).where(*_open_timers(tenant_id, agent_id)).order_by(HeldTimer.source_id)
     )
-    from daimon.core.turn.unattended import runs_scope_timers
-
     unrunnable: list[str] = []
-    for source_id, place_type, channel_id in timers:
-        runs = agent_runs
-        if place_type != "direct-message":
-            channel = ChannelRef(
-                tenant_id=str(tenant_id), platform="discord", channel_id=channel_id
-            )
-            revision = await mux_state.latest_config_revision(session, channel, overrides_only=True)
-            if (
-                revision is not None
-                and await mux_state.config_origin(session, channel, revision.local)
-                != "channel_clear"
-            ):
-                runs = runs_scope_timers(revision.profile)
-        if not runs:
-            unrunnable.append(source_id)
+    for timer in timers:
+        parent, thread = _place(timer)
+        provider = await provider_at_fire(
+            session,
+            tenant_id=tenant_id,
+            platform=timer.platform,
+            channel_id=parent,
+            thread_id=thread,
+            caller_id=timer.external_user_id,
+            target_ma_agent_id=agent_id,
+        )
+        if provider is not None and not can_fire_on(provider):
+            unrunnable.append(timer.source_id)
     return unrunnable
 
 
@@ -307,20 +275,25 @@ async def settle_held_timers(
     return counts
 
 
+def _place(timer: HeldTimer) -> tuple[str, str]:
+    """The parent channel and thread a held timer is queued under."""
+    if timer.place_type == "direct-message":
+        # The bot opens the owner's private conversation when it fires; this scope only
+        # keeps each timer apart in the queue.
+        scope = f"{DM_SCOPE_PREFIX}{uuid.uuid4()}"
+        return scope, scope
+    if timer.place_type == "channel":
+        # The channel stays the parent; the scope keeps each timer apart in the queue.
+        return timer.channel_id, f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}"
+    return timer.channel_id, timer.thread_id or timer.channel_id
+
+
 async def _settle_one(
     session: AsyncSession, timer: HeldTimer, *, agent_id: str, agent_name: str, now: datetime
 ) -> Outcome:
     if timer.fire_at < now + MIN_LEAD:
         return "past"
-    parent = timer.channel_id
-    thread = timer.thread_id or timer.channel_id
-    if timer.place_type == "direct-message":
-        # The bot opens the owner's private conversation when it fires; this scope only
-        # keeps each timer apart in the queue.
-        parent = thread = f"{DM_SCOPE_PREFIX}{uuid.uuid4()}"
-    elif timer.place_type == "channel":
-        # The channel stays the parent; the scope keeps each timer apart in the queue.
-        thread = f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}"
+    parent, thread = _place(timer)
     await lock_timer_quota(session, tenant_id=timer.tenant_id, account_id=timer.account_id)
     pending = await count_pending_timer_rows(
         session, tenant_id=timer.tenant_id, requester_account_id=timer.account_id
@@ -349,7 +322,6 @@ __all__ = [
     "EMPTY_NOTE_PROMPT",
     "MIN_LEAD",
     "TimerImport",
-    "agent_runs_scope_timers",
     "cancel_missing_timers",
     "count_for_users",
     "delete_for_users",

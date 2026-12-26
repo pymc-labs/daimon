@@ -55,13 +55,14 @@ async def _schedule(
     account_id: uuid.UUID,
     fire_at: datetime,
     note: str = "check whether the nightly build went green",
+    thread_id: str = "thread-1",
 ) -> uuid.UUID:
     return await schedule_timer(
         sessionmaker,
         tenant_id=tenant_id,
         platform="discord",
         parent_channel_id="channel-1",
-        thread_id="thread-1",
+        thread_id=thread_id,
         requester_account_id=account_id,
         requester_external_user_id="discord-user-1",
         target_ma_agent_id="agent_stats",
@@ -74,6 +75,57 @@ async def _schedule(
 async def _tenant(sessionmaker: async_sessionmaker[AsyncSession]) -> uuid.UUID:
     async with sessionmaker.begin() as session:
         return (await make_tenant(session)).id
+
+
+async def _agent_on(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_id: uuid.UUID, backend: Provider
+) -> None:
+    await agent_backends.put_revision(
+        session,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        local=1,
+        backend=backend,
+        model=None if backend == "anthropic" else "m",
+        digest="d",
+        previous_local=None,
+        agent_name="stats-bot",
+        preview_digest="d",
+    )
+
+
+async def _pick_in(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    conversation: str,
+    backend: Provider,
+) -> None:
+    await set_thread_model(
+        session,
+        tenant_id=tenant_id,
+        platform="discord",
+        thread_id=conversation,
+        model="m",
+        provider=backend,
+    )
+    await put_thread_consent(
+        session,
+        platform="discord",
+        thread_id=conversation,
+        revision=AgentBackendRevision(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            local=1,
+            backend=backend,
+            model="m",
+            agent_name="stats-bot",
+            preview_digest="p",
+            digest="d",
+            previous_local=None,
+            created_at=_NOW,
+        ),
+    )
 
 
 @pytest.mark.parametrize(
@@ -103,18 +155,7 @@ async def test_a_timer_is_refused_where_its_turn_could_never_run(
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_stats")
     async with db_session_factory.begin() as session:
         if agent is not None:
-            await agent_backends.put_revision(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                local=1,
-                backend=agent,
-                model=None if agent == "anthropic" else "m",
-                digest="d",
-                previous_local=None,
-                agent_name="stats-bot",
-                preview_digest="d",
-            )
+            await _agent_on(session, tenant_id, agent_id, agent)
         if channel is not None:
             await set_channel_backend(
                 session,
@@ -122,31 +163,7 @@ async def test_a_timer_is_refused_where_its_turn_could_never_run(
                 BackendConfig(backend=channel, model="m", profile=backend_profile(channel)),
             )
         if thread is not None:
-            await set_thread_model(
-                session,
-                tenant_id=tenant_id,
-                platform="discord",
-                thread_id="thread-1",
-                model="m",
-                provider=thread,
-            )
-            await put_thread_consent(
-                session,
-                platform="discord",
-                thread_id="thread-1",
-                revision=AgentBackendRevision(
-                    tenant_id=tenant_id,
-                    agent_id=agent_id,
-                    local=1,
-                    backend=thread,
-                    model="m",
-                    agent_name="stats-bot",
-                    preview_digest="p",
-                    digest="d",
-                    previous_local=None,
-                    created_at=_NOW,
-                ),
-            )
+            await _pick_in(session, tenant_id, agent_id, "thread-1", thread)
     account_id = uuid.uuid4()
     expected = (
         pytest.raises(TimerError, match="runs on OpenAI.*Nothing was saved.*another provider")
@@ -157,6 +174,41 @@ async def test_a_timer_is_refused_where_its_turn_could_never_run(
         await _schedule(
             db_session_factory, tenant_id, account_id=account_id, fire_at=_NOW + timedelta(hours=2)
         )
+    pending = await list_timers(db_session_factory, tenant_id=tenant_id, account_id=account_id)
+    assert len(pending) == (0 if refused else 1), pending
+
+
+@pytest.mark.parametrize(
+    ("agent", "picked", "refused"), [("openai", "anthropic", True), ("anthropic", "openai", False)]
+)
+async def test_in_a_private_chat_the_agents_own_provider_decides(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    agent: Provider,
+    picked: Provider,
+    refused: bool,
+) -> None:
+    """A Discord private chat's timer fires in a new scope, where the chat's pick does not reach."""
+    tenant_id = await _tenant(db_session_factory)
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_stats")
+    chat = "dm:0b7e"
+    async with db_session_factory.begin() as session:
+        await _agent_on(session, tenant_id, agent_id, agent)
+        await _pick_in(session, tenant_id, agent_id, chat, picked)
+    expected = (
+        pytest.raises(TimerError, match="This agent runs on OpenAI.*private chat.*Nothing was")
+        if refused
+        else contextlib.nullcontext()
+    )
+    account_id = uuid.uuid4()
+    with expected as refusal:
+        await _schedule(
+            db_session_factory,
+            tenant_id,
+            account_id=account_id,
+            fire_at=_NOW + timedelta(hours=2),
+            thread_id=chat,
+        )
+    assert refusal is None or "pick a model" not in str(refusal.value), "a pick would not help"
     pending = await list_timers(db_session_factory, tenant_id=tenant_id, account_id=account_id)
     assert len(pending) == (0 if refused else 1), pending
 

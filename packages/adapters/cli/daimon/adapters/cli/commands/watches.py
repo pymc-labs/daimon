@@ -20,7 +20,6 @@ from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.stores.domain import WatchRow
 from daimon.core.stores.held_timers import (
     TimerImport,
-    agent_runs_scope_timers,
     cancel_missing_timers,
     import_held_timer,
     list_unrunnable_timers,
@@ -432,14 +431,7 @@ def go_live_command(
                     continue
                 watches["live" if row.status == "active" else "kept_paused"] += 1
             async with runtime.sessionmaker() as db:
-                unrunnable = await list_unrunnable_timers(
-                    db,
-                    tenant_id=tenant,
-                    agent_id=agent_id,
-                    agent_runs=await agent_runs_scope_timers(
-                        db, tenant_id=tenant, agent_id=agent_id
-                    ),
-                )
+                unrunnable = await list_unrunnable_timers(db, tenant_id=tenant, agent_id=agent_id)
             for source_id in unrunnable:
                 typer.echo(
                     f"timer {source_id} not scheduled: timers cannot run on OpenAI, whose shell "

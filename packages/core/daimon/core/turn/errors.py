@@ -108,7 +108,7 @@ MissingConfigPart = Literal["agent", "environment"]
 
 
 #: Why a provider whose shell is always on can't run unattended without a built-ins grant.
-SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
+SHELL_UNATTENDED: Final = "This provider's shell cannot be left out without someone watching."
 
 
 class AdmissionDenied(DaimonError):

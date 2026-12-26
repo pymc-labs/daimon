@@ -53,7 +53,7 @@ from daimon.core.turn import steering
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.notices import (
@@ -77,6 +77,9 @@ BUNDLE_EXPIRED = "The report bundle expired. Upload it again and start a new con
 RESTARTED = "The service restarted during this reply. Use continue_turn to go on."
 AGENT_CHANGED = "This agent changed since this conversation started. Start a new one."
 FAILED = "Something went wrong. Send your message again."
+CANT_ANSWER_HERE = (
+    "This agent's model can't answer here. Ask the agent in your team's chat instead."
+)
 HEARTBEAT_S = 10.0
 STALE_AFTER = timedelta(seconds=60)
 _SCOPE = conversations.SCOPE_PREFIX
@@ -417,6 +420,8 @@ def _described(error: BaseException) -> str:
     detail is logged)."""
     if isinstance(error, AdmissionDenied) and error.reason == "membership_unavailable":
         return admission_refusal_text(error.reason, RefusalNouns.for_caller(None))
+    if isinstance(error, AdmissionDenied) and error.detail == SHELL_UNATTENDED:
+        return CANT_ANSWER_HERE
     if (told := ai_service_copy(error)) is not None:
         return " ".join(told)
     if isinstance(error, TurnError) and error.message:
