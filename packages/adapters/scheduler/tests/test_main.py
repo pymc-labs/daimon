@@ -6783,3 +6783,45 @@ async def test_receiver_shutdown_releases_resources(receiver_startup, monkeypatc
         assert await connection.scalar(
             text("SELECT pg_try_advisory_lock(:key)"), {"key": startup.key}
         )
+
+
+async def test_an_unreadable_session_page_is_logged_and_deletes_no_vault(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The janitor cannot tell which vaults are mounted, so it changes none, and the step ends."""
+    from anthropic import AsyncAnthropic
+    from anthropic.types.beta import BetaManagedAgentsVault
+    from daimon.adapters.scheduler import main as scheduler_main
+
+    now = datetime.now(UTC)
+    monkeypatch.setattr(scheduler_main, "_last_relay_vault_archive", {})
+    secret = "SECRET-BODY-TEXT"
+    old = now - timedelta(hours=1)
+    vault = BetaManagedAgentsVault(
+        id="vlt_relay",
+        type="vault",
+        display_name=f"daimon-relay:{uuid.uuid4()}:{uuid.uuid4()}",
+        metadata={},
+        archived_at=None,
+        created_at=old,
+        updated_at=old,
+    ).model_dump(mode="json")
+    writes: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET" and req.url.path == "/v1/vaults":
+            return httpx.Response(200, json={"data": [vault], "has_more": False})
+        if req.method == "GET" and req.url.path == "/v1/sessions":
+            return httpx.Response(200, content=f'{{"data": "{secret}"'.encode())
+        writes.append(f"{req.method} {req.url.path}")
+        return httpx.Response(200, json=vault)
+
+    with structlog.testing.capture_logs() as logs:
+        async with AsyncAnthropic(
+            api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        ) as client:
+            await scheduler_main._archive_idle_relay_vaults(client, db_session_factory, now=now)
+    assert writes == []
+    failed = [entry for entry in logs if entry["event"] == "scheduler.relay_vault_archive.failed"]
+    assert len(failed) == 1
+    assert secret not in repr(logs)

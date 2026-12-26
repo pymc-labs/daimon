@@ -154,6 +154,16 @@ copy of a rule that was left behind. Before you change a behaviour:
    its reason. A comment alone is not enough. Example:
    `tests/parity/test_teams_deliberate_gaps.py`.
 
+## Fix the cause
+
+Make a change fundamental, not a patch. A special case, a retry, a sleep, a
+swallowed error or a flag placed around a fault leaves the fault in place. Find
+why it happens and remove that, even when it takes a larger change.
+
+The one exception is a hotfix: something people use is broken now. Give the PR the
+`hotfix` label, keep the patch small, and name in its description the follow-up
+that removes the cause.
+
 ## Where a change starts
 
 Start where the row says and finish its last step before opening the PR.

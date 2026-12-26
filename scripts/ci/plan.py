@@ -48,6 +48,7 @@ FILES: dict[str, str] = {
     "scripts/ci/tests_ran.py": "repo",
     "scripts/ci/tests_changed.py": "repo",
     "scripts/check_probe_line.py": "repo",
+    "scripts/ci/rules_check.py": "repo",
     "scripts/nightly_probes.py": "repo",
     "scripts/dev_setup.sh": "repo",
     # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
