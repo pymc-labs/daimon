@@ -38,7 +38,7 @@ from daimon.core.connections.model import (
     may_resume,
 )
 from daimon.core.connections.requests import ConnectionStatus, status
-from daimon.core.connections.upstream import NeedsSignIn, plan_upstream
+from daimon.core.connections.upstream import NeedsSignIn, asked_here, plan_upstream
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.stores import connections as store
@@ -255,6 +255,8 @@ async def detail(
     knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why.
     An admin who does not reach it sees them as last noted, and the server is not asked; but one
     that nobody added has nobody to try it out, so it is asked as that admin, for its tools only.
+    A company data server is asked by the MCP service alone: any other process shows it as last
+    noted, with no `note`, as nothing is wrong.
 
     An agent that shows it `in_room` shows what anyone there may see. `unasked` says why it may
     not use the connection now: then the server is not asked either, and `note` says that."""
@@ -276,7 +278,9 @@ async def detail(
     visible: list[SkillEntry] | NeedsSignIn | Refused = Refused("")
     knowledge: list[tuple[str, str]] | NeedsSignIn | Refused = Refused("")
     note = None if reach is None else unasked
-    if reach is not None and unasked is None:
+    if not asked_here(deps.upstream, conn):
+        pass
+    elif reach is not None and unasked is None:
         offered, visible, knowledge = await asyncio.gather(
             calls.list_tools(deps, person, reach),
             skills_knowledge.list_skills(deps, person, reach),
