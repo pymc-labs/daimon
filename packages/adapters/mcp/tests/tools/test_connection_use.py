@@ -78,6 +78,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.invocation import human_invocation
 from daimon.core.turn.selfhosted_state import decision_event
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.builders import revision_of
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
@@ -516,7 +517,9 @@ async def _routine_run(scene: Scene, routine: uuid.UUID) -> AsyncIterator[AuthId
         row = await get_routine(session, routine, tenant_id=tenant.id)
         assert row is not None
         began = await revision_now(session, row)
-    async with routine_execution(scene.sessions, tenant.id, routine, lifetime_s=60, revision=began):
+    async with routine_execution(
+        scene.sessions, tenant.id, routine, lifetime_s=60, revision=revision_of(began)
+    ):
         grant = current_intake_execution.get()
         assert grant is not None
         yield scene.turns.auth(routine_id=routine, execution_id=grant[1], is_chat_execution=True)

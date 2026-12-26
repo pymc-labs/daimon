@@ -2870,7 +2870,7 @@ async def test_cancelled_grant_entry_retires_the_committed_insert(fleet, monkeyp
     inserted = set()
     observed = []
 
-    def began(session, transaction, connection):
+    def began(session, flush_context, instances):
         if any(type(row).__name__ == "LeadIntakeExecution" for row in session.new):
             inserted.add(id(session))
 
@@ -2881,7 +2881,7 @@ async def test_cancelled_grant_entry_retires_the_committed_insert(fleet, monkeyp
             await resume.wait()
         return result
 
-    event.listen(Session, "after_begin", began)
+    event.listen(Session, "before_flush", began)
     monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", leave)
     try:
         await fleet.tick(NOW)
@@ -2892,7 +2892,7 @@ async def test_cancelled_grant_entry_retires_the_committed_insert(fleet, monkeyp
         await fleet.interrupt("cancel")
     finally:
         resume.set()
-        event.remove(Session, "after_begin", began)
+        event.remove(Session, "before_flush", began)
     assert task.cancelled()
     assert await grant_count(fleet) == 0
     await assert_retired(fleet, observed[0])
