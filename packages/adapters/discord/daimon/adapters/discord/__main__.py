@@ -142,7 +142,8 @@ async def main() -> None:
         health_port = int(os.environ.get("DAIMON_DISCORD__HEALTH_PORT", "8081"))
         stopped = asyncio.Event()
         # As a container's first process it ignores a SIGTERM it does not handle.
-        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
+        with contextlib.suppress(NotImplementedError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
         async with await start_liveness_responder(health_port):
             await stopped.wait()
         return

@@ -667,7 +667,10 @@ async def due_again(e2e: E2E) -> None:
     """The harness is back, and the wait of what it could not run is over."""
     e2e.fault = None
     async with e2e.sessionmaker.begin() as db:
-        await db.execute(text("UPDATE task_continuations SET available_at = now()"))
+        # A second ago: the database's clock may run ahead of the poll's.
+        await db.execute(
+            text("UPDATE task_continuations SET available_at = now() - interval '1 second'")
+        )
 
 
 async def bindings(e2e: E2E) -> int | None:

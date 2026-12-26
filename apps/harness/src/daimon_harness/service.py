@@ -898,7 +898,10 @@ class Supervisor:
                     ) from None
                 if isinstance(exc, HarnessError):
                     raise exc
-                if isinstance(exc, ValidationError) and exc.errors()[0]["type"] != "json_invalid":
+                if isinstance(exc, ValidationError) and any(
+                    error["type"] in ("extra_forbidden", "literal_error", "enum")
+                    for error in exc.errors()
+                ):
                     # A whole record with fields or values this version does not know.
                     raise newer_version() from None
                 raise HTTPException(status_code=503, detail="Session restore unavailable") from None

@@ -379,6 +379,18 @@ async def test_a_newer_harness_version_is_named_and_nothing_is_set_aside(tmp_pat
         assert await warned_turns(client) == []
 
 
+@pytest.mark.parametrize("damaged", [b"", b"{}", b"null", b"[]", b'{"request": 1'])
+async def test_a_damaged_write_ahead_record_is_not_named_a_newer_version(tmp_path, damaged):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        await run_turn(supervisor, client, 1)
+    (name,) = [name for name in blobs.blobs if "/wal/" in name]
+    blobs.blobs[name] = damaged
+    async with harness(tmp_path / "new", blobs) as (supervisor, client):
+        refused = await run_turn(supervisor, client, 2, 503)
+        assert refused.json()["detail"] == "Session restore unavailable"
+
+
 async def test_a_checkpoint_that_cannot_be_read_now_is_not_set_aside(tmp_path, monkeypatch):
     blobs = MemoryBlobs()
     async with harness(tmp_path / "old", blobs) as (supervisor, client):
