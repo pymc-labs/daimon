@@ -405,7 +405,10 @@ A snapshot that reads in full but is damaged is kept as `<name>.unreadable` (the
 newest one of a session) and logged (`checkpoint_unreadable`); restore goes on from
 the one before it, or from none, and the next turn carries a `checkpoint_warning`,
 also when that start failed or its sandbox was lost. Write-ahead records still
-name every turn and cost, so no turn runs or bills again. A failing store, a
+name every turn and cost, so no turn runs or bills again. A snapshot or record that
+a newer harness wrote (an unknown `layout` in the manifest, an unknown file or
+request field) is never set aside: requests answer a retryable 503 with kind
+`checkpoint_newer` until that version, or a later one, runs again. A failing store, a
 damaged write-ahead record and conflicting local workspace state fail closed. Journal
 sequence numbers, history and replay keys continue without re-executing a turn.
 Every request includes `after_seq`, seeded from the host's persisted session

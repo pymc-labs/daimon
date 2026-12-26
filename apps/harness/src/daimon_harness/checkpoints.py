@@ -26,6 +26,7 @@ from mux.drivers.selfhosted.wire import Event, TurnRequest
 from pydantic import BaseModel, ConfigDict, Field
 
 from .checkpoint_archive import EXPORT_UID, MAX_BYTES, LimitedReader, restore_work
+from .errors import HarnessError
 from .identity import CapturedIdentity
 from .isolation import tool_identity, validate_credential_sources
 from .journal import MAX_CURSOR, Journal, identifier, request_body
@@ -34,6 +35,8 @@ logger = logging.getLogger("daimon_harness.checkpoints")
 
 MAX_ARCHIVE_BYTES = MAX_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
+# Raise it when the archive's files change; a manifest without one is from before it had any.
+LAYOUT = 1
 UNREADABLE = ".unreadable"
 
 
@@ -384,6 +387,10 @@ def told(journal: Journal, session_id: str) -> bool:
     return any(event.type == "checkpoint_warning" for event in journal.events(session_id))
 
 
+def newer_version() -> HarnessError:
+    return HarnessError("checkpoint_newer", "A newer harness version saved this conversation")
+
+
 class UnreadableCheckpoint(ValueError):
     """A checkpoint read in full whose content is unusable: no later read mends it."""
 
@@ -687,6 +694,7 @@ class Checkpoints:
             if total > MAX_ARCHIVE_BYTES - 1024 * 1024:
                 raise ValueError("checkpoint exceeds archive size limit")
             manifest = {
+                "layout": LAYOUT,
                 "session_id": session_id,
                 "seq": seq,
                 "sha256": digests,
@@ -781,9 +789,10 @@ class Checkpoints:
                 ):
                     for member in tar:
                         size += member.size
+                        if member.name not in expected:
+                            raise newer_version()
                         if (
-                            member.name not in expected
-                            or member.name in seen
+                            member.name in seen
                             or not member.isfile()
                             or member.size < 0
                             or size > MAX_ARCHIVE_BYTES
@@ -796,9 +805,13 @@ class Checkpoints:
                             raise ValueError("missing checkpoint file")
                         with (stage / member.name).open("xb") as output:
                             shutil.copyfileobj(content, output, length=1024 * 1024)
+                if "manifest.json" not in seen:
+                    raise ValueError("checkpoint has no manifest")
+                manifest = json.loads((stage / "manifest.json").read_bytes())
+                if manifest.get("layout", LAYOUT) != LAYOUT:
+                    raise newer_version()
                 if seen != expected:
                     raise ValueError("incomplete checkpoint archive")
-                manifest = json.loads((stage / "manifest.json").read_bytes())
                 if manifest.get("session_id") != session_id or manifest.get("seq") != seq:
                     raise ValueError("checkpoint session or sequence mismatch")
                 for filename in expected - {"manifest.json"}:

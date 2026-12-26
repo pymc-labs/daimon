@@ -6,16 +6,21 @@ import asyncio
 import base64
 import errno
 import gzip
+import hashlib
 import io
+import json
 import shutil
+import sqlite3
 import tarfile
+import tempfile
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import cast
 
 import httpx
 import pytest
+import zstandard
 from daimon_harness.checkpoint_archive import restore_work
 from daimon_harness.checkpoints import Checkpoints, FileCheckpointStore, configured_checkpoints
 from daimon_harness.journal import BLOCK, Journal
@@ -310,6 +315,68 @@ async def test_every_loss_is_told_once_even_when_the_start_that_found_it_failed(
             await run_turn(supervisor, client, number)
         assert await warned_turns(client) == ["turn-3", "turn-5"]
     assert [name for name in blobs.blobs if name.endswith(".unreadable")] == [again + ".unreadable"]
+
+
+def repacked(blob, manifest=None, request=None, extra=None):
+    """The checkpoint as another harness version would have written it."""
+    raw = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(blob)).read()
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+        files = {member.name: tar.extractfile(member).read() for member in tar}
+    if request is not None:
+        with tempfile.NamedTemporaryFile() as copy:
+            copy.write(files["turns.sqlite3"])
+            copy.flush()
+            with closing(sqlite3.connect(copy.name)) as db:
+                db.execute("PRAGMA journal_mode=DELETE")
+                changed = json.dumps(request)
+                db.execute("UPDATE turns SET request=json_patch(request, ?)", (changed,))
+                db.commit()
+            files["turns.sqlite3"] = Path(copy.name).read_bytes()
+    body = json.loads(files["manifest.json"])
+    body["sha256"]["turns.sqlite3"] = hashlib.sha256(files["turns.sqlite3"]).hexdigest()
+    body.pop("layout", None)
+    files["manifest.json"] = json.dumps(body | (manifest or {})).encode()
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        for name, content in (files | (extra or {})).items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return zstandard.ZstdCompressor().compress(out.getvalue())
+
+
+@pytest.mark.parametrize(
+    "newer",
+    [
+        {"manifest": {"layout": 2}},
+        {"extra": {"notes.sqlite3": b"x"}},
+        {"request": {"a_newer_field": 1}},
+        "write-ahead",
+    ],
+)
+async def test_a_newer_harness_version_is_named_and_nothing_is_set_aside(tmp_path, newer):
+    blobs = MemoryBlobs()
+    async with harness(tmp_path / "old", blobs) as (supervisor, client):
+        await run_turn(supervisor, client, 1)
+    (latest,) = saved(blobs)
+    whole = dict(blobs.blobs)
+    if newer == "write-ahead":
+        (name,) = [name for name in blobs.blobs if "/wal/" in name]
+        record = json.loads(blobs.blobs[name])
+        record["request"]["a_newer_field"] = 1
+        blobs.blobs[name] = json.dumps(record).encode()
+    else:
+        blobs.blobs[latest] = repacked(blobs.blobs[latest], **newer)
+    left = dict(blobs.blobs)
+    async with harness(tmp_path / "new", blobs) as (supervisor, client):
+        for _ in range(2):
+            refused = await run_turn(supervisor, client, 2, 503)
+            assert refused.json()["detail"]["kind"] == "checkpoint_newer"
+        assert blobs.blobs == left
+        # The version that knows it, or one written before layouts had a number, goes on.
+        blobs.blobs = whole | {latest: repacked(whole[latest])}
+        await run_turn(supervisor, client, 2)
+        assert await warned_turns(client) == []
 
 
 async def test_a_checkpoint_that_cannot_be_read_now_is_not_set_aside(tmp_path, monkeypatch):

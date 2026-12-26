@@ -72,6 +72,7 @@ from .checkpoints import (
     Checkpoints,
     Snapshot,
     configured_checkpoints,
+    newer_version,
     sync_directory,
     told,
 )
@@ -897,6 +898,9 @@ class Supervisor:
                     ) from None
                 if isinstance(exc, HarnessError):
                     raise exc
+                if isinstance(exc, ValidationError) and exc.errors()[0]["type"] != "json_invalid":
+                    # A whole record with fields or values this version does not know.
+                    raise newer_version() from None
                 raise HTTPException(status_code=503, detail="Session restore unavailable") from None
             self.restored = True
         self.journal.flush_inventory(session_id)
