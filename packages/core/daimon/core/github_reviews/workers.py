@@ -55,7 +55,7 @@ class Order:
     ask_id: uuid.UUID
     tenant_id: uuid.UUID
     step: Step
-    prompt: str
+    prompt: str | None
     files: bytes | None
     max_usd: Decimal
     deadline: datetime
@@ -114,6 +114,8 @@ class NeonWorker:
 
     async def run(self, order: Order) -> Answer:
         started = time.monotonic()
+        if order.prompt is None:
+            raise ValueError("a new provider run needs a prompt")
         transport = self.transport
         if transport is None:
             raise NotStarted("the deployment has no Gemini key")

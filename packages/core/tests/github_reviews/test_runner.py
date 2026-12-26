@@ -30,6 +30,7 @@ from daimon.core.config import (
     GithubReviewsSettings,
     Settings,
 )
+from daimon.core.github_reviews.asks import read_ask, row_values
 from daimon.core.github_reviews.client import RepoFile
 from daimon.core.github_reviews.runner import ReviewRunner
 from daimon.core.github_reviews.workers import Answer, NotStarted, Order, Outcome
@@ -42,7 +43,7 @@ from daimon.core.stores import tenant_retirement as retirement_store
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.github_asks import GithubAskRow, RunCost
 from daimon.testing.factories import make_account, make_tenant
-from daimon.testing.github_reviews import SHA, GitHub
+from daimon.testing.github_reviews import SHA, GitHub, comment_event
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -526,6 +527,138 @@ async def test_an_answer_replaces_the_status_or_goes_in_the_thread(world: World)
     assert (await world.row(done)).result_url == "https://r/reply", "the record links to it"
 
 
+async def test_finished_answer_keeps_no_question_in_the_ask(world: World) -> None:
+    secret = "private question sentinel"
+    ask_id = await world.ask("question", question=secret)
+    runner = world.runner(Model(["The answer."]))
+    await world.drain(runner)
+    await world.delivered(runner, ask_id)
+    row = await world.row(ask_id)
+    assert row.run_context is None
+    assert secret not in row.model_dump_json()
+
+
+async def test_erasure_removes_active_run_context(world: World) -> None:
+    ask_id = await world.ask("question", question="private question sentinel")
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        assert isinstance(
+            await store.claim(
+                db,
+                ask_id,
+                owner=owner,
+                now=world.now,
+                max_usd=Decimal(5),
+                monthly_usd=Decimal(150),
+                max_running=6,
+            ),
+            GithubAskRow,
+        )
+        await store.note(
+            db,
+            ask_id,
+            owner=owner,
+            run_context={"sha": SHA, "prompt": "private question sentinel"},
+        )
+        await store.forget_person(db, github_user_id=5)
+    row = await world.row(ask_id)
+    assert row.run_context is None
+    assert "private question sentinel" not in row.model_dump_json()
+
+
+async def test_erasure_stops_and_settles_an_active_run(world: World) -> None:
+    secret = "private question sentinel"
+    ask_id = await world.ask("question", question=secret)
+    model = Model([], wait_for_stop=True, cost=Decimal("0.30"))
+    runner = world.runner(model)
+    await world.started(runner, model)
+    while (await world.row(ask_id)).run_id is None:
+        await asyncio.sleep(0.01)
+    async with world.sm.begin() as db:
+        await store.forget_person(db, github_user_id=5)
+    await asyncio.wait_for(runner.wait(), 2)
+    row = await world.row(ask_id)
+    assert (row.state, row.cost_usd) == ("stopped", Decimal("0.30"))
+    assert secret not in row.model_dump_json()
+
+
+async def test_erasure_removes_question_from_saved_answer(world: World) -> None:
+    secret = "private question sentinel"
+    ask_id = await world.ask("question", question=secret)
+    runner = world.runner(Model([f"The answer quotes {secret}. "]))
+    await world.drain(runner)
+    await world.delivered(runner, ask_id)
+    async with world.sm.begin() as db:
+        await store.forget_person(db, github_user_id=5)
+    assert secret not in (await world.row(ask_id)).model_dump_json()
+
+
+async def test_saved_delivery_and_lost_ask_drop_run_context(world: World) -> None:
+    delivered = await world.ask()
+    lost = await world.ask("question")
+    owner = uuid.uuid4()
+    async with world.sm.begin() as db:
+        for ask_id in (delivered, lost):
+            assert isinstance(
+                await store.claim(
+                    db,
+                    ask_id,
+                    owner=owner,
+                    now=world.now,
+                    max_usd=Decimal(5),
+                    monthly_usd=Decimal(150),
+                    max_running=6,
+                ),
+                GithubAskRow,
+            )
+            await store.note(
+                db,
+                ask_id,
+                owner=owner,
+                run_context={"sha": SHA, "changed": ["a.py"], "anchors": {"a.py": [2]}},
+            )
+        assert await store.save_delivery(
+            db,
+            delivered,
+            owner=owner,
+            kind="notice",
+            payload={"body": "some\x00 text"},
+            result_state="done",
+            now=world.now,
+        )
+        await store.take_lost(db, now=world.now + store.LEASE + timedelta(seconds=1))
+    assert (await world.row(delivered)).run_context is None
+    assert (await world.row(delivered)).delivery_payload == {"body": "some text"}
+    assert (await world.row(lost)).run_context is None
+
+
+async def test_nul_in_comment_and_saved_paths_is_removed(world: World) -> None:
+    ask = read_ask("issue_comment", comment_event("@pymc-daimon why\x00?"), slug="pymc-daimon")
+    assert ask is not None
+    async with world.sm.begin() as db:
+        assert await store.add(db, tenant_id=world.tenant_id, values=row_values(ask))
+        row = (await store.queued(db, limit=1))[0]
+        owner = uuid.uuid4()
+        await store.claim(
+            db,
+            row.id,
+            owner=owner,
+            now=world.now,
+            max_usd=Decimal(5),
+            monthly_usd=Decimal(150),
+            max_running=6,
+        )
+        await store.note(
+            db,
+            row.id,
+            owner=owner,
+            run_context={"sha": SHA, "changed": ["a\x00.py"], "anchors": {"a\x00.py": [2]}},
+        )
+    saved = await world.row(row.id)
+    assert "\x00" not in saved.model_dump_json()
+    assert saved.question == "why?"
+
+
 async def test_stop_ends_the_running_review(world: World) -> None:
     ask_id = await world.ask()
     model = Model([], wait_for_stop=True)
@@ -559,6 +692,8 @@ async def test_a_restart_reattaches_the_existing_provider_run(world: World) -> N
         await asyncio.sleep(0.01)
     await runner.close()
     row = await world.row(ask_id)
+    assert row.run_context is not None
+    assert set(row.run_context) == {"sha", "changed", "unavailable", "anchors"}
     assert (row.state, row.cost_usd, row.reserved_usd) == ("queued", 0, Decimal(5)), (
         "the existing run waits to be reattached"
     )
@@ -1113,12 +1248,9 @@ async def test_a_lost_ask_resumes_its_saved_provider_run(world: World) -> None:
             head_sha=SHA,
             run_context={
                 "sha": SHA,
-                "prompt": "saved review prompt",
-                "diff": world.github.diff_text,
                 "changed": ["a.py"],
                 "unavailable": [],
-                "trusted": True,
-                "earlier": [],
+                "anchors": {"a.py": [1, 2]},
             },
         )
     model = Model([review_text()])

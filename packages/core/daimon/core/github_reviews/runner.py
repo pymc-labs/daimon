@@ -29,6 +29,7 @@ from daimon.core.github_reviews.client import (
     pack,
     passing,
 )
+from daimon.core.github_reviews.diffs import diff_lines
 from daimon.core.github_reviews.findings import (
     Finding,
     Review,
@@ -562,11 +563,27 @@ class ReviewRunner:
     async def _resume(self, ask: GithubAskRow, client: RepoClient, stop: asyncio.Event) -> None:
         """Follow the saved run against the exact commit and line inventory it read."""
         context = ask.run_context
-        if context is None or ask.head_sha is None:
-            raise ValueError("a provider run has no saved review context")
         deadline = (ask.started_at or self.clock()) + timedelta(
             minutes=self.settings.github_reviews.max_minutes
         )
+        if context is None:
+            # Erasure removed the publication inventory. Settle the live run, then stop.
+            stop.set()
+            result = await self._run(
+                Order(
+                    ask_id=ask.id,
+                    tenant_id=ask.tenant_id,
+                    step="review" if ask.kind == "review" else "answer",
+                    prompt=None,
+                    files=None,
+                    max_usd=self._left(ask),
+                    deadline=deadline,
+                    stop=stop,
+                )
+            )
+            outcome = "stopped" if result.outcome == "done" else result.outcome
+            await self._ended(ask, ask.head_sha or "", outcome)
+            return
         if ask.kind == "review":
             await self._review(ask, client, None, stop, deadline, context=context)
         else:
@@ -722,26 +739,30 @@ class ReviewRunner:
         *,
         context: Mapping[str, object] | None = None,
     ) -> None:
+        async with self.sm() as db:
+            last = await store.last_review(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
+        earlier = [Finding.model_validate(f) for f in (last.findings if last else None) or []]
         if material is not None:
             sha, changed = material.pr.head_sha, material.changed()
-            async with self.sm() as db:
-                last = await store.last_review(db, repo_id=ask.repo_id, pr_number=ask.pr_number)
-            earlier = [Finding.model_validate(f) for f in (last.findings if last else None) or []]
             prompt = prompts.REVIEW.format(
                 places=material.places,
                 data_rule=prompts.DATA_RULE,
                 check=material.check,
                 earlier=prompts.EARLIER.format(findings=prompts.listed(earlier)) if earlier else "",
             )
-            context = {
-                "sha": sha,
-                "prompt": prompt,
-                "diff": material.diff,
-                "changed": changed,
-                "unavailable": list(material.unavailable),
-                "trusted": material.trusted,
-                "earlier": [finding.model_dump() for finding in earlier],
-            }
+            context = cast(
+                dict[str, object],
+                store.without_nul(
+                    {
+                        "sha": sha,
+                        "changed": changed,
+                        "unavailable": list(material.unavailable),
+                        "anchors": {
+                            path: sorted(lines) for path, lines in diff_lines(material.diff).items()
+                        },
+                    }
+                ),
+            )
             async with self.sm.begin() as db:
                 await store.note(db, ask.id, owner=self.owner, run_context=context)
             files = material.archive
@@ -750,10 +771,7 @@ class ReviewRunner:
                 raise ValueError("missing saved review context")
             sha = cast(str, context["sha"])
             changed = cast(list[str], context["changed"])
-            prompt = cast(str, context["prompt"])
-            earlier = [
-                Finding.model_validate(item) for item in cast(list[object], context["earlier"])
-            ]
+            prompt = None
             files = None
 
         result = await self._run(
@@ -788,10 +806,10 @@ class ReviewRunner:
             moved = False
         request = publish.build_review(
             review,
-            diff=cast(str, context["diff"]),
+            anchors=cast(dict[str, list[int]], context["anchors"]),
             sha=sha,
             ask_id=ask.id,
-            ran_code=cast(bool, context["trusted"]),
+            ran_code=material.trusted if material is not None else bool(ask.ran_code),
             moved=moved,
             earlier=earlier,
             unread=sorted(
@@ -825,7 +843,7 @@ class ReviewRunner:
                 check=material.check,
                 question=ask.question,
             )
-            context = {"sha": sha, "prompt": prompt}
+            context = {"sha": sha}
             async with self.sm.begin() as db:
                 await store.note(db, ask.id, owner=self.owner, run_context=context)
             files = material.archive
@@ -833,7 +851,7 @@ class ReviewRunner:
             if context is None:
                 raise ValueError("missing saved answer context")
             sha = cast(str, context["sha"])
-            prompt = cast(str, context["prompt"])
+            prompt = None
             files = None
         answer = await self._run(
             Order(

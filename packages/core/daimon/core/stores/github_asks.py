@@ -53,6 +53,21 @@ type Refusal = Literal["month_spent", "already_running", "stopped"]
 SpendBy = Literal["repo", "person", "model", "month", "ask"]
 
 
+def without_nul[T](value: T) -> T:
+    """Postgres JSONB and text reject NUL; remove it from provider and comment data."""
+    if isinstance(value, str):
+        return cast(T, value.replace("\x00", ""))
+    if isinstance(value, dict):
+        items = cast(dict[object, object], value).items()
+        return cast(
+            T,
+            {without_nul(key): without_nul(item) for key, item in items},
+        )
+    if isinstance(value, (list, tuple)):
+        return cast(T, [without_nul(item) for item in cast(Sequence[object], value)])
+    return value
+
+
 class GithubAskRow(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -129,7 +144,7 @@ async def add(session: AsyncSession, *, tenant_id: uuid.UUID, values: dict[str, 
     """Save an ask; False when its comment is already saved."""
     inserted = await session.execute(
         pg_insert(GithubAsk)
-        .values(tenant_id=tenant_id, **values)
+        .values(tenant_id=tenant_id, **without_nul(values))
         .on_conflict_do_nothing(constraint="uq_github_asks_comment_key")
         .returning(GithubAsk.id)
     )
@@ -229,26 +244,31 @@ async def save_delivery(
     findings: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Keep the complete publication payload before any GitHub write."""
-    result = await session.execute(
-        update(GithubAsk)
+    row = await session.scalar(
+        select(GithubAsk)
         .where(
             GithubAsk.id == ask_id,
             GithubAsk.state == "running",
             GithubAsk.lease_owner == owner,
         )
-        .values(
-            state="delivering",
-            delivery_kind=kind,
-            delivery_payload=payload,
-            delivery_result_state=result_state,
-            delivery_expires_at=now + timedelta(hours=24),
-            reserved_usd=Decimal(0),
-            lease_owner=None,
-            lease_expires_at=None,
-            findings=findings if findings is not None else GithubAsk.findings,
-        )
+        .with_for_update()
     )
-    return bool(cast(CursorResult[Any], result).rowcount)
+    if row is None:
+        return False
+    erased = row.asker_id == 0
+    row.state = "delivering"
+    row.delivery_kind = "notice" if erased else kind
+    row.delivery_payload = {"body": "Stopped."} if erased else without_nul(payload)
+    row.delivery_result_state = "stopped" if erased else result_state
+    row.delivery_expires_at = now + timedelta(hours=24)
+    row.reserved_usd = Decimal(0)
+    row.run_context = None
+    row.lease_owner = None
+    row.lease_expires_at = None
+    if erased or findings is not None:
+        row.findings = None if erased else without_nul(findings)
+    await session.flush()
+    return True
 
 
 async def month_spent(session: AsyncSession, *, now: datetime) -> tuple[Decimal, Decimal]:
@@ -394,7 +414,7 @@ async def note(
         & GithubAsk.run_id.is_(None)
     )
     result = await session.execute(
-        update(GithubAsk).where(GithubAsk.id == ask_id, state).values(**values)
+        update(GithubAsk).where(GithubAsk.id == ask_id, state).values(**without_nul(values))
     )
     return bool(cast(CursorResult[Any], result).rowcount)
 
@@ -568,6 +588,7 @@ async def finish(
             note=note[:500] if note else GithubAsk.note,
             result_url=result_url,
             question="",
+            run_context=None,
             finished_at=now,
             reserved_usd=0,
             lease_owner=None,
@@ -601,6 +622,7 @@ async def take_lost(session: AsyncSession, *, now: datetime) -> list[GithubAskRo
         ask.cleanup_pending = ask.environment_id is not None
         ask.note = "the process running it went away"
         ask.question = ""
+        ask.run_context = None
         ask.reserved_usd = Decimal(0)
         ask.finished_at = now
         ask.lease_owner = None
@@ -629,7 +651,31 @@ async def forget_person(session: AsyncSession, *, github_user_id: int) -> None:
     await session.execute(
         update(GithubAsk)
         .where(GithubAsk.asker_id == github_user_id)
-        .values(asker_id=0, asker_login="(deleted person)", question="")
+        .values(
+            asker_id=0,
+            asker_login="(deleted person)",
+            question="",
+            run_context=None,
+            stop_requested=True,
+            state=case((GithubAsk.state == "delivering", "stopped"), else_=GithubAsk.state),
+            finished_at=case(
+                (GithubAsk.state == "delivering", func.now()), else_=GithubAsk.finished_at
+            ),
+            cleanup_pending=case(
+                (GithubAsk.state == "delivering", GithubAsk.environment_id.is_not(None)),
+                else_=GithubAsk.cleanup_pending,
+            ),
+            lease_owner=case((GithubAsk.state == "delivering", None), else_=GithubAsk.lease_owner),
+            lease_expires_at=case(
+                (GithubAsk.state == "delivering", None), else_=GithubAsk.lease_expires_at
+            ),
+            delivery_payload=None,
+            delivery_kind=None,
+            delivery_result_state=None,
+            delivery_expires_at=None,
+            findings=None,
+            note=None,
+        )
     )
 
 

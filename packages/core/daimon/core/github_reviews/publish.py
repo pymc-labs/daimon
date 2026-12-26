@@ -6,7 +6,7 @@ nothing, starts no other bot and cannot look like Daimon's own hidden mark."""
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final
 from uuid import UUID
@@ -187,7 +187,8 @@ def _since(review: Review, earlier: Sequence[Finding]) -> str:
 def build_review(
     review: Review,
     *,
-    diff: str,
+    diff: str | None = None,
+    anchors: Mapping[str, Collection[int]] | None = None,
     sha: str,
     ask_id: UUID,
     ran_code: bool,
@@ -197,7 +198,11 @@ def build_review(
 ) -> ReviewRequest:
     """GitHub's review request. A finding on a changed line is a comment there; the rest
     go in the text. It is always a comment, never an approval or a request for changes."""
-    lines, comments, loose = diff_lines(diff), list[dict[str, object]](), list[str]()
+    if anchors is None:
+        if diff is None:
+            raise ValueError("a review needs changed-line anchors")
+        anchors = diff_lines(diff)
+    lines, comments, loose = anchors, list[dict[str, object]](), list[str]()
     for finding in review.findings:
         if finding.line in lines.get(finding.path, ()):
             comments.append(
