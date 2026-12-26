@@ -486,7 +486,15 @@ class ReviewRunner:
                     # The run may have saved its delivery and still be posting it.
                     async with self.sm() as db:
                         current = await store.get(db, ask.id)
-                    if current is not None and current.state == "delivering":
+                    if current is not None and current.state in (
+                        "delivering",
+                        "done",
+                        "failed",
+                        "stopped",
+                        "over_budget",
+                        "timed_out",
+                        "refused",
+                    ):
                         await work
                         break
                     if not work.done():

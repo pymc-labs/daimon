@@ -234,6 +234,38 @@ async def test_a_review_is_one_run_posted_once_and_costed(world: World) -> None:
     assert world.github.token_bodies[0]["repositories"] == ["model"], "one repository only"
 
 
+async def test_heartbeat_waits_for_done_status_edit(world: World) -> None:
+    ask_id = await world.ask()
+    editing = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = False
+
+    async def github(request: httpx.Request) -> httpx.Response:
+        nonlocal cancelled
+        if request.method == "PATCH" and "/issues/comments/" in request.url.path:
+            editing.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+        return world.github(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(github)) as http:
+        world.http = http
+        runner = world.runner(Model([review_text(FINDING)]))
+        sweep = asyncio.create_task(world.drain(runner))
+        try:
+            await asyncio.wait_for(editing.wait(), 2)
+            assert (await world.row(ask_id)).state == "done"
+            await asyncio.sleep(0.06)  # three short heartbeats after settlement
+            assert not cancelled, "a finished ask still owns its final status edit"
+        finally:
+            release.set()
+            await sweep
+    assert "Done:" in world.github.comments[100]
+
+
 async def test_settlement_writes_the_ask_and_workspace_once(world: World) -> None:
     ask_id = await world.ask()
     await world.drain(world.runner(Model([review_text()])))
