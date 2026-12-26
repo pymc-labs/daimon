@@ -138,9 +138,8 @@ If the account you confirm differs from the current account when the server rece
 The preview explains connected-server deletion when it applies. After deletion,
 **Signed out** confirms that your account was deleted from this workspace. If
 connected-server requests were saved, the receipt says they were saved and
-confirms local deletion. If something of yours could not be deleted from
-Anthropic, the page says what is left. The response lists the same lines in
-`warnings`.
+confirms local deletion. The page also says what Daimon is still deleting from
+Anthropic. The response lists the same lines in `warnings`.
 
 A successful deletion response includes `receiver_cleanup_queued`. It is true
 when the deletion has saved requests, including requests preserved earlier.

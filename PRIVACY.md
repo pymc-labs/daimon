@@ -160,7 +160,8 @@ You can:
 - **Delete** your account and its linked personal records.
 
 Deletion covers every server, workspace and organisation linked to your
-account in this deployment. Daimon also deletes what Anthropic keeps for you.
+account in this deployment. Daimon also deletes your data at Anthropic, except
+what the list below says stays.
 First go the vaults, with your tool-server sign-ins and copies of agents' shared
 keys, including vaults Daimon no longer uses. Your conversations go afterwards,
 because finding them can take some minutes. That includes conversations Daimon
