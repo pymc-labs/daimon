@@ -50,6 +50,13 @@ if TYPE_CHECKING:
     )
 
 
+def live_tenant_ids(platform: str | None = None) -> Select[tuple[uuid.UUID]]:
+    """Tenants that are not archived (on `platform`, when given): a claim query for a post or
+    a run reads only these, so an archived workspace gets nothing new and holds up no one."""
+    live = select(Tenant.id).where(Tenant.archived_at.is_(None))
+    return live if platform is None else live.where(Tenant.platform == platform)
+
+
 def background_tenant_ids() -> Select[tuple[uuid.UUID]]:
     """Tenants background loops serve: live ones, never the hidden eval tenant."""
     from daimon.core.evals.eval_tenant import EVAL_TENANT_ID  # it imports the stores

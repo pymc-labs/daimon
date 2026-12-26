@@ -7,6 +7,7 @@ test fails. Every kind goes through the real `dispatch` and the real interaction
 from __future__ import annotations
 
 import asyncio
+import uuid
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -431,18 +432,27 @@ async def test_the_bot_leaving_an_already_archived_refused_server_keeps_its_cloc
     assert (after.archived_at, after.retired_at) == (before.archived_at, before.retired_at)
 
 
+@pytest.mark.parametrize(
+    "thread_id", ["123", f"dm:{uuid.uuid4()}", "channel:456"], ids=["thread", "private", "channel"]
+)
 async def test_a_wake_in_an_archived_server_opens_nothing_and_is_pushed_back(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], thread_id: str
 ) -> None:
     from daimon.core.ma_identity import derive_tenant_uuid
 
     await _world(db_session_factory)
     bot = _bot(db_session_factory, None)  # no list: an archived server gets no new post either
     bot.get_channel = lambda _id: pytest.fail("the thread must not be opened")  # type: ignore[assignment]
+    private = AsyncMock()
+    scoped = AsyncMock()
+    bot._go_on_in_private = private  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
+    bot._open_scope_timers = scoped  # type: ignore[method-assign]  # pyright: ignore[reportPrivateUsage]
     wake = SimpleNamespace(
         tenant_id=derive_tenant_uuid(platform="discord", workspace_id=str(_REFUSED)),
-        thread_id="123",
+        thread_id=thread_id,
         parent_channel_id="1",
         requester_account_id=None,
     )
     assert await bot._open_wake_thread(wake) is False  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage]
+    private.assert_not_called()
+    scoped.assert_not_called()

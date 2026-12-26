@@ -13,13 +13,13 @@ from typing import Any, Literal
 from daimon.core._models import (
     Account,
     PlatformPrincipal,
-    Tenant,
     WorkflowGrant,
     WorkflowPublishRequest,
     WorkspaceAdmin,
     WorkspaceMember,
 )
 from daimon.core.stores import locked_batch_ids
+from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
@@ -223,9 +223,7 @@ async def unclaim(
 
 
 def _on(platform: str) -> ColumnElement[bool]:
-    return WorkflowPublishRequest.tenant_id.in_(
-        select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
-    )
+    return WorkflowPublishRequest.tenant_id.in_(live_tenant_ids(platform))
 
 
 async def claim_uncarded(

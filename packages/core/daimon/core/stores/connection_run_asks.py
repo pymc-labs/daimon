@@ -17,9 +17,10 @@ import uuid
 from datetime import datetime
 from typing import Final, Literal
 
-from daimon.core._models import ConnectionRunAsk, Tenant
+from daimon.core._models import ConnectionRunAsk
 from daimon.core.stores import CLAIM_LAPSES, claimable, locked_batch_ids
 from daimon.core.stores.connection_requests import TELL_FOR
+from daimon.core.stores.tenants import live_tenant_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -196,9 +197,7 @@ async def claim_uncarded(
             ConnectionRunAsk.state.in_(("pending", "failed")),
             claimable(ConnectionRunAsk.carded_at, ConnectionRunAsk.retry_at, now),
             ConnectionRunAsk.created_at >= func.now() - TELL_FOR,
-            ConnectionRunAsk.tenant_id.in_(
-                select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
-            ),
+            ConnectionRunAsk.tenant_id.in_(live_tenant_ids(platform)),
         )
         .order_by(ConnectionRunAsk.created_at),
         limit,

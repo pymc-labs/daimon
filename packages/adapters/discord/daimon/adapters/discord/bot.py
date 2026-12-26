@@ -4944,6 +4944,12 @@ class DaimonBot(commands.Bot):
         """
         if self.draining:
             return True
+        tenant = await get_tenant_liveness(self.runtime.sessionmaker, wake.tenant_id)
+        if tenant is None or tenant.archived_at is not None:
+            # Archived, whatever the scope (thread, private chat or channel): no new post. The
+            # rows are pushed back, not offered every poll, and run if the server comes back
+            # (as on Slack and Teams).
+            return False
         if wake.thread_id.startswith(DM_SCOPE_PREFIX):
             self._spawn(self._go_on_in_private(wake))
             return await self._open_scope_timers(wake)
@@ -4960,11 +4966,6 @@ class DaimonBot(commands.Bot):
                 now=datetime.now(UTC),
             )
             return True
-        tenant = await get_tenant_liveness(self.runtime.sessionmaker, wake.tenant_id)
-        if tenant is None or tenant.archived_at is not None:
-            # Archived: no new post. The rows are pushed back, not offered every poll, and
-            # run if the server comes back (as on Slack and Teams).
-            return False
         try:
             channel = self.get_channel(thread_id) or await self.fetch_channel(thread_id)
         except (discord.NotFound, discord.Forbidden) as exc:

@@ -28,6 +28,7 @@ from daimon.core._models import (
     WorkflowWait,
 )
 from daimon.core.stores.file_uploads import delete_run_uploads
+from daimon.core.stores.tenants import live_tenant_ids
 from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import (
@@ -604,7 +605,7 @@ async def ready_steps(
             WorkflowStep.status == "ready",
             WorkflowStep.ready_at <= now,
             WorkflowRun.status.in_(("running", "waiting")),
-            WorkflowStep.tenant_id.in_(select(Tenant.id).where(Tenant.archived_at.is_(None))),
+            WorkflowStep.tenant_id.in_(live_tenant_ids()),
             WorkflowStep.lane.is_(None) | room,
         )
         .order_by(WorkflowStep.ready_at)
@@ -1049,7 +1050,7 @@ async def due_waits(
         .where(
             WorkflowWait.status == "waiting",
             WorkflowWait.kind == kind,
-            WorkflowWait.tenant_id.in_(select(Tenant.id).where(Tenant.archived_at.is_(None))),
+            WorkflowWait.tenant_id.in_(live_tenant_ids()),
             (WorkflowWait.remind_at <= now) | (WorkflowWait.expires_at <= now),
         )
         .order_by(WorkflowWait.opened_at)
@@ -1065,7 +1066,7 @@ async def due_poll_waits(session: AsyncSession, *, now: datetime, limit: int) ->
         .where(
             WorkflowWait.status == "waiting",
             WorkflowWait.kind == "poll",
-            WorkflowWait.tenant_id.in_(select(Tenant.id).where(Tenant.archived_at.is_(None))),
+            WorkflowWait.tenant_id.in_(live_tenant_ids()),
             WorkflowWait.next_check_at <= now,
             (WorkflowWait.expires_at.is_(None)) | (WorkflowWait.expires_at > now),
         )
@@ -1237,7 +1238,7 @@ async def last_succeeded(session: AsyncSession, *, workflow_id: uuid.UUID) -> Ru
 async def queued_runs(session: AsyncSession, *, limit: int) -> list[uuid.UUID]:
     rows = await session.scalars(
         select(WorkflowRun.id)
-        .where(WorkflowRun.status == "queued")
+        .where(WorkflowRun.status == "queued", WorkflowRun.tenant_id.in_(live_tenant_ids()))
         .order_by(WorkflowRun.created_at)
         .limit(limit)
     )
@@ -1247,7 +1248,12 @@ async def queued_runs(session: AsyncSession, *, limit: int) -> list[uuid.UUID]:
 async def overdue_runs(session: AsyncSession, *, now: datetime, limit: int) -> list[uuid.UUID]:
     rows = await session.scalars(
         select(WorkflowRun.id)
-        .where(WorkflowRun.status.in_(ACTIVE_RUN_STATES), WorkflowRun.deadline_at < now)
+        .where(
+            WorkflowRun.status.in_(ACTIVE_RUN_STATES),
+            WorkflowRun.deadline_at < now,
+            # A paused run is not timed out while its workspace is archived.
+            WorkflowRun.tenant_id.in_(live_tenant_ids()),
+        )
         .order_by(WorkflowRun.deadline_at)
         .limit(limit)
     )
