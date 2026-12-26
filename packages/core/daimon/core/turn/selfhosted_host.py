@@ -101,7 +101,7 @@ from mux.drivers.selfhosted import (
     Transport,
     TurnOptions,
 )
-from mux.drivers.selfhosted.wire import DURABILITY_UNAVAILABLE, WORKSPACE_TOO_LARGE, Workers
+from mux.drivers.selfhosted.wire import HISTORY_UNREADABLE, WORKSPACE_TOO_LARGE, Workers
 from mux.errors import (
     CERTIFICATE_UNVERIFIED,
     BindingConflict,
@@ -568,7 +568,7 @@ async def _served(
     try:
         native = await backend.sessions.retrieve(scope, ref)
     except ProviderError as error:
-        if error.category != "conflict" and error.native_error_code != DURABILITY_UNAVAILABLE:
+        if error.category != "conflict" and error.native_error_code not in HISTORY_UNREADABLE:
             raise
         first, last = _refused.get(ref.id, (now, now))
         if now - last > REFUSAL_FORGOTTEN_AFTER:
