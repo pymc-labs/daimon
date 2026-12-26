@@ -27,6 +27,7 @@ from daimon.core.turn.errors import (
     TurnNotStarted,
 )
 from daimon.testing.factories import make_account, make_tenant
+from mux.errors import ProviderError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..shared_fakes import wake_origin
@@ -144,6 +145,11 @@ async def _wake_issues(
         ),
         (TurnNotStarted("stopped"), "not_started:stopped", ("not_started:stopped", "warning")),
         (DaimonError("boom"), "dispatch_failed", ("DaimonError", "error")),
+        (
+            ProviderError("overloaded", retryable=True),
+            "dispatch_failed",
+            ("ProviderError", "error"),
+        ),
     ],
 )
 async def test_a_refused_dm_timer_settles_skipped_and_never_retries(

@@ -6407,21 +6407,22 @@ class DaimonBot(commands.Bot):
                     guild_id=guild_id,
                     user_id=str(message.author.id),
                 )
-            elif err.reason == "backend_unsupported":
-                log.info(
-                    "turn.skipped.backend_unsupported",
-                    guild_id=guild_id,
-                    channel_id=parent_channel_id,
-                    cause=err.cause,
-                    provider=err.provider,
-                    site=err.site,
-                    ref=short_ref(bound_request_id()),
-                )
-            else:
+            elif err.reason == "cap_exceeded":
                 log.info(
                     "turn.skipped.over_cap",
                     guild_id=guild_id,
                     user_id=str(message.author.id),
+                )
+            else:
+                log.info(
+                    f"turn.skipped.{err.reason}",
+                    guild_id=guild_id,
+                    channel_id=parent_channel_id,
+                    user_id=str(message.author.id),
+                    cause=err.cause,
+                    provider=err.provider,
+                    site=err.site,
+                    ref=short_ref(bound_request_id()),
                 )
             if err.reason != "writers_none":
                 await target.send(

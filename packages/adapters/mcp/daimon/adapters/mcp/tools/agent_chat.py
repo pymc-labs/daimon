@@ -179,7 +179,11 @@ from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_lines,
+    admission_refusal_text,
+)
 from daimon.core.turn.outcomes import current_outcome
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.reducers import refusal_error
@@ -2265,6 +2269,14 @@ def _elsewhere(handle: str) -> bool:
 def _denied_text(denied: AdmissionDenied, nothing: str) -> str:
     if denied.reason == "membership_unavailable":
         return f"{admission_refusal_text(denied.reason, RefusalNouns.for_caller(None))} {nothing}"
+    if denied.detail is None and denied.cause is not None:
+        told = admission_refusal_lines(
+            denied.reason,
+            RefusalNouns.for_caller(None),
+            cause=denied.cause,
+            provider=denied.provider,
+        )
+        return " ".join((*told, nothing))
     why = denied.detail or "this reply is not allowed. Ask an admin."
     return f"This agent cannot run here: {why} {nothing}"
 

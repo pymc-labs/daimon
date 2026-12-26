@@ -52,7 +52,6 @@ from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import (
     accounts,
-    selfhosted_catalog,
     tenants,
     watches,
     web_logins,
@@ -448,15 +447,29 @@ async def test_a_workflow_step_pinned_to_a_self_hosted_model_gets_its_reply(e2e:
     await billed_once(e2e, 100, 20)
 
 
-async def test_a_reply_at_its_time_limit_shows_what_a_claude_reply_shows(e2e: E2E) -> None:
+async def test_a_reply_at_its_time_limit_shows_what_a_claude_reply_shows(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
     async with e2e.sessionmaker.begin() as db:
-        setup = await selfhosted_catalog.get_setup(db, tenant_id=e2e.tenant_id)
-        assert setup is not None
-        await selfhosted_catalog.upsert_setup(db, setup.model_copy(update={"deadline_s": 3}))
+        await set_feature_value(
+            db,
+            tenant_id=e2e.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="turn_time_limit",
+            value="15",
+            set_by=None,
+            surface="cli",
+        )
+    # The shortest limit a workspace can set, in seconds a test can wait.
+    seconds = {15: 10.0}
+    monkeypatch.setattr("daimon.core.turn.admission.limit_ceiling_s", seconds.__getitem__)
     e2e.pi.script([PROMPT, {"hang": {}}])
 
+    started = time.monotonic()
     posted = await SelfHostedSlack(e2e=e2e).mention("Take your time")
 
+    assert e2e.pi.records("command"), "the reply was with the agent when its time ran out"
+    assert time.monotonic() - started >= seconds[15]
     assert any("This took too long, so Daimon stopped waiting." in text for text in posted), posted
     assert not any("AI service failed" in text for text in posted), posted
 

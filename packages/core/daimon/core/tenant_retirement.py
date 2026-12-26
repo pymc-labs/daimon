@@ -28,7 +28,7 @@ from daimon.core.defaults.ma_index import list_agents_by_tenant, list_environmen
 from daimon.core.errors import SettlePending, StoreError
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma import core_admin_port, delete_skill_and_versions
-from daimon.core.mcp_vault import RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX
+from daimon.core.mcp_vault import ACCOUNT_VAULT_PREFIX, RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX
 from daimon.core.mux_backend import managed_agents, platform_scope, resource_ref, resource_scope
 from daimon.core.mux_compat import (
     archive_agent,
@@ -63,7 +63,7 @@ log = structlog.get_logger(__name__)
 _UPSTREAM_TIMEOUT_SECONDS = 10.0
 # Removing finished items rewrites the whole queue, so it is done this many at a time.
 _REMOVE_BATCH = 50
-_NAMED_VAULT_PREFIXES = ("daimon-mcp:", RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX)
+_NAMED_VAULT_PREFIXES = (ACCOUNT_VAULT_PREFIX, RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX)
 
 Deleter = Callable[[str], Awaitable[None]]
 

@@ -111,6 +111,7 @@ workspace retired.
 | Finished task requests | 30 days | [`DAIMON_RETENTION__TASK_CONTINUATIONS_DAYS`](docs/configuration.md#daimon_retention__task_continuations_days) |
 | Changes to company data confirmed in your own app: the values and the answer | 24 hours after the change ended | Fixed |
 | The same changes: who, when, which tool and how it ended | 30 days after the change ended | Fixed |
+| The token of a tool-server sign-in that did not finish | 24 hours | Fixed |
 | Uploads with no owner (routine files awaiting delivery: 7 days) | 24 hours | Fixed |
 | File and team lookups for a change you may ask for | 30 minutes, then deleted within about an hour | Fixed |
 | A permission to edit a file, and the record of its edits | 24 hours after it ended; it lasts at most 30 minutes | Fixed |
@@ -159,9 +160,14 @@ You can:
 - **Delete** your account and its linked personal records.
 
 Deletion covers every server, workspace and organisation linked to your
-account in this deployment. Daimon also tries to delete your conversations
-from Anthropic, and from OpenAI for conversations stored there. That can fail.
-If Daimon reports a failure, ask the operator to check and remove the rest.
+account in this deployment. Daimon also deletes your data at Anthropic, except
+what the list below says stays.
+First go the vaults, with your tool-server sign-ins and copies of agents' shared
+keys, including vaults Daimon no longer uses. Your conversations go afterwards,
+because finding them can take some minutes. That includes conversations Daimon
+had archived. Daimon tells you what it is still deleting, and tries again if that
+fails. It tries once to delete your conversations stored at OpenAI. The operator
+can check there and remove the rest.
 Google offers no delete for stored Gemini conversations, so Google keeps them
 for its own retention period.
 
@@ -182,8 +188,8 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
   confirm.
 - **Shared agents.** Their memory may mention you. Records they own stay, with
   the link to your account cleared.
-- **Anthropic.** Uploaded skill files stay. Transcripts remain if deletion
-  fails.
+- **Anthropic.** Uploaded skill files stay. Conversations stay if Anthropic
+  keeps refusing to delete them; the operator can remove them.
 - **Hosted artifacts.** Reports and notebooks expire on their own schedule.
   Blogs stay until deleted. Charts stay in the operator's object storage until
   its lifecycle rule removes them.

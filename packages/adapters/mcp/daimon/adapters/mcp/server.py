@@ -851,29 +851,32 @@ def create_mcp_app(
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
     signed_room = app_read = None
+    signed_servers = None
     if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
             RELAY_METHODS,
             RELAY_ROUTE,
+            SignedServers,
             build_identity_relay_route,
             known_servers,
         )
 
-        relay_handler = build_identity_relay_route(
+        signed_servers = SignedServers(
             servers=known_servers(identity),
-            auth=effective_auth,
             sessionmaker=effective_sessionmaker,
             tokens=signer,
             bearers=identity.bearers,
             anthropic=effective_anthropic,
             clients=relay_clients,
             clock=lambda: datetime.now(UTC),
-            world=eval_world,
             public_url=(
                 str(effective_settings.mcp.public_url)
                 if effective_settings.mcp.public_url is not None
                 else None
             ),
+        )
+        relay_handler = build_identity_relay_route(
+            signed_servers, auth=effective_auth, world=eval_world
         )
         relay_route = Route(RELAY_ROUTE, relay_handler, methods=RELAY_METHODS)
         app.router.routes.append(relay_route)
@@ -993,7 +996,12 @@ def create_mcp_app(
         # Registered always; the deployment feature is read per request, so off is a 404.
         public_url = str(effective_settings.mcp.public_url)
         relay = build_connector_relay(
-            runtime, effective_auth, public_url, signed_door=signed_room, calls=calls
+            runtime,
+            effective_auth,
+            public_url,
+            signed_door=signed_room,
+            signed=signed_servers,
+            calls=calls,
         )
         if sender is not None and app_read is not None:
             from daimon.adapters.mcp.door_sender import Routes

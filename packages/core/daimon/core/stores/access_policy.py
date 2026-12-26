@@ -332,6 +332,22 @@ async def load_access_policy(
     )
 
 
+async def allowed_providers(session: AsyncSession, *, tenant_id: uuid.UUID) -> tuple[Provider, ...]:
+    """The providers the team's agents may run on. Read apart from the policy, so a caller
+    that needs no more never fails on an unreadable policy or feature."""
+    stored = (
+        await session.execute(
+            select(
+                TenantAccessPolicyRecord.enabled_backends,
+                TenantAccessPolicyRecord.enabled_backends_explicit,
+            ).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
+        )
+    ).one_or_none()
+    if stored is None or not stored.enabled_backends_explicit:
+        return await tenant_default_backends(session, tenant_id)
+    return tuple(cast("list[Provider]", stored.enabled_backends))
+
+
 async def selfhosted_allowlist(
     session: AsyncSession, *, tenant_id: uuid.UUID
 ) -> tuple[str, ...] | None:

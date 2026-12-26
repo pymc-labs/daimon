@@ -20,6 +20,7 @@ __all__ = [
     "GITHUB_KEY_RESTART_NOTICE",
     "HANDED_OVER_NOTICE",
     "LOST_WORKSPACE_NOTICE",
+    "connections_over_limit_notice",
     "dm_report_notice",
     "loadable_skills_notice",
     "mcp_failure_notices",
@@ -99,6 +100,18 @@ def missing_skills_notice(names: Sequence[str], *, attached_limit: int | None = 
     return (
         f"These skills could not be added to this conversation, so they are missing: {listed}. "
         f"{after}"
+    )
+
+
+def connections_over_limit_notice(names: Sequence[str]) -> str:
+    """Connections a new conversation goes without: the provider keeps a limited number of
+    connection names per conversation, and these did not fit."""
+    listed = ", ".join(f"`{_server(name)}`" for name in names)
+    return (
+        f"These connections did not fit in this conversation, so their tools are missing: "
+        f"{listed}. This model can use only a limited number of connections at once, and long "
+        "connection names use up the room sooner. Tell the person this once. Asking them to "
+        "reconnect will not help; an admin can remove connections this agent does not need."
     )
 
 

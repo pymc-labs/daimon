@@ -41,7 +41,7 @@ export type DeletePreview = {
   display_name: string
 }
 
-export type DeleteReceipt = { ok: true; receiver_cleanup_queued: boolean }
+export type DeleteReceipt = { ok: true; receiver_cleanup_queued: boolean; warnings: string[] }
 
 async function readDeletePreview(): Promise<DeletePreview> {
   const p = await api.get<DeletePreview>("/api/profile/delete")
@@ -230,10 +230,10 @@ function DeleteDialog({ onClose, onUncertain }: { onClose: () => void; onUncerta
   const erase = useMutation({
     mutationFn: (body: { confirm: string; account_id: string }) =>
       api.post<DeleteReceipt>("/api/profile/delete", body),
-    onSuccess: ({ receiver_cleanup_queued }) => {
+    onSuccess: ({ receiver_cleanup_queued, warnings }) => {
       qc.clear()
       reset()
-      void navigate("/signed-out", { replace: true, state: { receiver_cleanup_queued } })
+      void navigate("/signed-out", { replace: true, state: { receiver_cleanup_queued, warnings } })
     },
     onError: (error) => {
       if (error instanceof ApiError && error.status === 503 && error.code === "delete_commit_uncertain") {

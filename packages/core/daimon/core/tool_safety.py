@@ -1156,6 +1156,11 @@ class ToolCall(BaseModel):
         """`server/tool`, the form operator keys use."""
         return f"{self.server_name}/{self.tool_name}"
 
+    @property
+    def label(self) -> str:
+        """`key` for a message, or the bare tool name where the tool has no server."""
+        return self.tool_name if self.server_name is None else self.key
+
 
 class ToolVerdict(BaseModel):
     model_config = ConfigDict(frozen=True)

@@ -15,7 +15,7 @@ from daimon.core.provider_key_gate import ProviderKey
 from daimon.core.turn.daily_model_cap import CappedFlashAccounting
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.provider_gate import CooldownTransport, gated_turn
-from mux.contracts.errors import ProviderError
+from mux.contracts.errors import ProviderError, ProviderErrorCategory
 from mux.contracts.ids import ModelRef
 from mux.drivers.gemini import FlashAttempt
 
@@ -172,17 +172,24 @@ async def test_a_turn_with_no_gate_or_no_key_runs_ungated(gated: bool):
     assert isinstance(await run(request_for(gate), source, prepare), Prepared)
 
 
-async def test_a_provider_rate_limit_puts_the_key_and_model_on_cooldown():
+@pytest.mark.parametrize(
+    ("category", "cooldowns"),
+    [("rate_limited", [(KEY, "gpt", 7.5)]), ("overloaded", [])],
+    ids=["rate limit", "a busy upload check, not the model's limit"],
+)
+async def test_only_a_provider_rate_limit_puts_the_key_and_model_on_cooldown(
+    category: ProviderErrorCategory, cooldowns: list[tuple[object, str, float]]
+):
     gate = FakeGate()
 
     class Limited:
         async def request(self, *args: object, **kwargs: object) -> object:
-            raise ProviderError("rate_limited", retryable=True, retry_after_s=7.5)
+            raise ProviderError(category, retryable=True, retry_after_s=7.5)
 
     transport = CooldownTransport(Limited(), gate, KEY, "gpt")  # type: ignore[arg-type]
     with pytest.raises(ProviderError):
         await transport.request("GET", "/agents/sessions/s")
-    assert gate.cooldowns == [(KEY, "gpt", 7.5)]
+    assert gate.cooldowns == cooldowns
 
 
 async def test_gemini_records_a_rate_limit_and_refuses_a_cooling_fallback():

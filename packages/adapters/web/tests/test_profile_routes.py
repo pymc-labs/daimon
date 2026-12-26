@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+import anthropic
 import httpx
 import pytest
 from daimon.adapters.web import profile as profile_module
@@ -19,6 +20,7 @@ from daimon.core._models import WebPerson
 from daimon.core.config import Settings
 from daimon.core.errors import StoreError
 from daimon.core.features.registry import BACKEND_NAMES
+from daimon.core.mcp_oauth.connector_tokens import connector_access_token
 from daimon.core.platform_words import WORDS
 from daimon.core.stores import (
     accounts,
@@ -39,6 +41,7 @@ from daimon.core.stores.domain import CHAT_PLATFORMS, FeatureTarget, Platform, W
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.web_admin import token_sha256
 from daimon.core.web_identity import PLATFORM_OF, VerifiedIdentity, link_web_identity
+from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import (
     enable_all_providers,
     make_account,
@@ -46,6 +49,7 @@ from daimon.testing.factories import (
     make_tenant,
     make_web_person,
 )
+from daimon.testing.mcp_sign_ins import SIGN_IN_URL, SignInVaults, record_sign_in, store_token
 from daimon.testing.turn_router import build_turn_router
 from mux.profiles import (
     INLINE_REUSE,
@@ -94,7 +98,9 @@ class Rig:
         ws = await funded_workspace(self.factory)
         if visitor:
             ws = Workspace(ws.tenant_id, await visitor_of(self.factory, ws))
-        self.turns = build_turns(self.factory, build_turn_router(str(ws.tenant_id)), self.tmp_path)
+        router = build_turn_router(str(ws.tenant_id))
+        self.vaults = SignInVaults(router)
+        self.turns = build_turns(self.factory, router, self.tmp_path)
         self.token = await signed_in(self.factory, ws.person)
         async with self.factory() as db:
             tenant = await tenants.get_tenant(db, ws.tenant_id)
@@ -112,7 +118,13 @@ class Rig:
             yield client, ws
 
     @asynccontextmanager
-    async def client_for(self, *, enrolled: bool, delete_enabled: bool = True):
+    async def client_for(
+        self,
+        *,
+        enrolled: bool,
+        delete_enabled: bool = True,
+        anthropic: anthropic.AsyncAnthropic | None = None,
+    ):
         settings = Settings(
             _env_file=None,  # pyright: ignore[reportCallIssue]
             database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
@@ -120,7 +132,11 @@ class Rig:
             privacy={"delete_enabled": delete_enabled},  # pyright: ignore[reportArgumentType]
         )
         async with self.web_client(
-            web_settings(), sessionmaker=self.factory, turns=self.turns, settings=settings
+            web_settings(),
+            sessionmaker=self.factory,
+            turns=self.turns,
+            settings=settings,
+            anthropic=anthropic,
         ) as client:
             client.cookies.set(_SESSION, self.token, domain="web.example.com")
             client.headers.update(_OWN)
@@ -260,6 +276,47 @@ async def test_the_last_sign_in_stays_and_a_spare_can_go(rig: Rig) -> None:
         assert len((await client.get("/api/profile")).json()["sign_ins"]) == 1
 
 
+async def test_disconnecting_a_tool_server_leaves_no_key_and_never_claims_success_early(
+    rig: Rig,
+) -> None:
+    async with rig.open() as (client, ws):
+        fernet, agent_id = make_fernet(), uuid.uuid4()
+        owner = {
+            "tenant_id": ws.tenant_id,
+            "account_id": ws.person.account_id,
+            "agent_id": agent_id,
+        }
+        async with rig.factory.begin() as db:
+            await record_sign_in(db, **owner)
+            await store_token(db, fernet, **owner)
+        rig.vaults.hold(ws.person.account_id, agent_id)
+        listed = (await client.get("/api/profile")).json()["connections"]
+        assert [(c["kind"], c["key"]) for c in listed] == [("mcp", SIGN_IN_URL)], listed
+        body = {"kind": "mcp", "agent_id": str(agent_id), "key": SIGN_IN_URL}
+
+        rig.vaults.refusing = True
+        with pytest.raises(anthropic.PermissionDeniedError):  # a 500 page: a copy is left
+            await client.post("/api/profile/connections/disconnect", json=body)
+        rig.vaults.refusing = False
+        done = await client.post("/api/profile/connections/disconnect", json=body)
+        assert (done.status_code, done.json()) == (200, {"ok": True}), done.text
+
+        assert (await client.get("/api/profile")).json()["connections"] == []
+        assert rig.vaults.credentials == {}, "the vault copy went"
+        key = await connector_access_token(
+            rig.factory,
+            tenant_id=ws.tenant_id,
+            agent_id=agent_id,
+            server_url=SIGN_IN_URL,
+            requester_account_id=ws.person.account_id,
+            hide_personal=False,
+            fernet=fernet,
+        )
+        assert key is None, "the relay has no key for them"
+        again = await client.post("/api/profile/connections/disconnect", json=body)
+        assert again.status_code == 404, "there is nothing left to disconnect"
+
+
 def _assert_preview_identity(
     preview: dict[str, object],
     person: WebPersonRow,
@@ -338,6 +395,26 @@ async def test_deleting_needs_the_name_and_the_setting(rig: Rig) -> None:
             assert "set-cookie" not in paused.headers
 
 
+async def test_deleting_says_which_sign_ins_are_still_at_anthropic(rig: Rig) -> None:
+    vaults = SignInVaults()
+    vaults.router.add_agent_list()
+    async with (
+        rig.open() as (_, ws),
+        rig.client_for(enrolled=False, anthropic=vaults.client()) as client,
+    ):
+        vaults.hold(ws.person.account_id, uuid.uuid4())
+        vaults.refusing = True
+        done = await client.post(
+            "/api/profile/delete",
+            json={"confirm": ws.person.display_name, "account_id": str(ws.person.account_id)},
+        )
+        assert done.status_code == 200, done.text
+        assert done.json()["warnings"] == [
+            "Daimon is still deleting your saved sign-ins and conversations from Anthropic. "
+            "You do not need to do anything."
+        ]
+
+
 @pytest.mark.parametrize("visitor", [False, True], ids=["member", "visitor"])
 async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig, visitor: bool) -> None:
     async with rig.open(visitor=visitor) as (client, ws):
@@ -352,7 +429,7 @@ async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig, visito
             "/api/profile/delete", json={"confirm": confirm, "account_id": preview["account_id"]}
         )
         assert done.status_code == 200, done.text
-        assert done.json() == {"ok": True, "receiver_cleanup_queued": False}
+        assert done.json() == {"ok": True, "receiver_cleanup_queued": False, "warnings": []}
         assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
         assert "max-age=0" in done.headers["set-cookie"].lower()
         assert _SESSION not in client.cookies
@@ -461,7 +538,7 @@ async def test_web_delete_rejects_another_tabs_workspace_switch(
             headers=_OWN,
         )
         assert done.status_code == 200, done.text
-        assert done.json() == {"ok": True, "receiver_cleanup_queued": False}
+        assert done.json() == {"ok": True, "receiver_cleanup_queued": False, "warnings": []}
         assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
         assert "max-age=0" in done.headers["set-cookie"].lower()
         assert _SESSION not in client.cookies
@@ -752,7 +829,7 @@ async def test_web_delete_receipt_follows_commit_when_enrollment_changes(
             )
 
             assert done.status_code == 200, done.text
-            assert done.json() == {"ok": True, "receiver_cleanup_queued": queued}
+            assert done.json() == {"ok": True, "receiver_cleanup_queued": queued, "warnings": []}
             assert done.headers["set-cookie"].startswith(f"{_SESSION}=")
             assert "max-age=0" in done.headers["set-cookie"].lower()
             assert _SESSION not in posting.cookies
@@ -1045,6 +1122,7 @@ async def test_browser_confirmation_locks_the_current_person(
         assert result.status_code == 200 and result.json() == {
             "ok": True,
             "receiver_cleanup_queued": True,
+            "warnings": [],
         }
         async with sm() as db:
             assert not await accounts.account_exists(db, account_id=ws.person.account_id)
@@ -1106,7 +1184,7 @@ async def test_receiver_completion_before_render_keeps_the_committed_receipt(
             result = await deletion
 
         assert result.status_code == 200
-        assert result.json() == {"ok": True, "receiver_cleanup_queued": True}
+        assert result.json() == {"ok": True, "receiver_cleanup_queued": True, "warnings": []}
         async with sm() as db:
             assert await erasure_work.get_pending(db, request_id=request_id) == "missing"
 

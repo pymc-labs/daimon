@@ -252,6 +252,7 @@ class SlackTurnLifecycle(OutputGate):
         self._status_ts: str | None = adopt_status_ts
         self._last_flush: float = 0.0
         self._terminal: bool = False
+        self._notice_shown = False
         # Opt-out answers per mentioned person, so a streamed card asks once per
         # new mention rather than on every flush.
         self._opted_out: dict[str, bool] = {}
@@ -759,15 +760,28 @@ class SlackTurnLifecycle(OutputGate):
             f"{_STOPPED_TITLE} {_STOPPED_NEXT_STEP}",
         )
 
+    @property
+    def ended(self) -> bool:
+        """Whether this turn's card was given its last words, so nothing may replace them."""
+        return self._terminal or self.final_ts is not None
+
+    @property
+    def told(self) -> bool:
+        """Whether the person can read how the turn ended: Slack took the whole answer, or the
+        notice in its place. A card that only shrank to its summary, or holds the first part
+        of an answer, says neither."""
+        return self._notice_shown or self.final_ts is not None
+
     async def end_unstarted(self, *, stopped: bool, text: str = QUEUE_TIMED_OUT_TEXT) -> None:
         """End a card whose turn never started: Stop while it waited for a slot
         (the stopped turn's words), or `text` (the ordinary error after the
         queue's max wait, or a refusal)."""
         if stopped:
             await self._flush_cancelled()
-            return
-        self._terminal = True
-        await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+        else:
+            self._terminal = True
+            await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+        self._notice_shown = True
 
     async def _repair_terminal_flush(self, text: str) -> None:
         """Best-effort collapse of the status message after a failed terminal flush.
@@ -785,6 +799,7 @@ class SlackTurnLifecycle(OutputGate):
         with contextlib.suppress(*_SLACK_SEND_ERRORS):
             # The status_ts guard above pins _post_or_update to its update branch.
             await self._post_or_update(error_blocks_from_text(text), text.replace("\n", " "))
+            self._notice_shown = True
 
     async def on_terminal_success(self, state: TurnState) -> None:
         """Replace status message with final answer; post overflow chunks; widen final_ts.

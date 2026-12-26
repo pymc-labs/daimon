@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import uuid
 import zipfile
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -681,6 +682,53 @@ async def full(switched_request, source_mcp, monkeypatch, tmp_path, request):
         await binding.close()
     await request.deps.provider_clients.aclose()
     assert all(client.is_closed for client in clients)
+
+
+async def pinned_turn_labels(request, resolve):
+    """The registry label of the credential `resolve` gets, for each turn a pinned file can't
+    serve by itself: sealed, a routine's run and a queued turn nobody attends."""
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.turn.mutation_gate import unattended_execution
+
+    sealed = replace(
+        request, admission=replace(request.admission, origin_seal_ids=frozenset({"chan-1"}))
+    )
+    labels = {}
+    for kind, asked, unattended, fire in (
+        ("sealed", sealed, False, None),
+        ("routine", request, True, (uuid.uuid4(), uuid.uuid4())),
+        ("queued", request, True, None),
+    ):
+        nobody = unattended_execution.set(unattended)
+        run = current_intake_execution.set(fire)
+        try:
+            token = await resolve(asked)
+        finally:
+            current_intake_execution.reset(run)
+            unattended_execution.reset(nobody)
+        async with request.deps.sessionmaker() as db:
+            row = await get_mcp_token(db, jti=token_jti(token))
+        assert row is not None and row.surface == "provider_turn"
+        labels[kind] = row.label
+    return labels
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("full", [False], indirect=True)
+async def test_a_pinned_deployments_own_turn_is_never_labelled_a_templates(full):
+    """Only a template's turn reaches a server Daimon signs for (`TEMPLATE_TURN_LABELS`)."""
+    request, _, canonical, *_ = full
+    connection = canonical.target_spec.mcp_servers[0]
+
+    async def resolve(asked):
+        selected = await read_preparation_counterpart(scope_channel_runtimes(asked)[0])
+        runtime = build_gemini_runtime(selected)
+        assert await runtime.read_agent_counterpart(selected) == selected.counterpart
+        transport = runtime.transport_factory(asked.admission.backend_revision, asked.scope)
+        return await transport.mcp_secrets(asked.scope, connection.credential_ref, connection.url)
+
+    assert set((await pinned_turn_labels(request, resolve)).values()) == {"gemini-pinned-turn"}
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

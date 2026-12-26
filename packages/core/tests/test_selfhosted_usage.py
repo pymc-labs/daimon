@@ -1307,9 +1307,7 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
         return Harness()
 
     async def setup(*_, **__):
-        return SimpleNamespace(
-            infrastructure_usd=Decimal(0), deadline_s=300.0, agent_id="setup-agent"
-        )
+        return SimpleNamespace(infrastructure_usd=Decimal(0), agent_id="setup-agent")
 
     monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
     monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
@@ -1529,7 +1527,7 @@ async def test_the_scheduler_reads_a_stopped_long_jobs_last_request(sessions, mo
         return Harness()
 
     async def setup(*_, **__):
-        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0, agent_id="a")
+        return SimpleNamespace(infrastructure_usd=Decimal(0), agent_id="a")
 
     monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
     monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
@@ -1569,13 +1567,13 @@ async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could
         return Harness()
 
     async def setup(*_, **__):
-        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0)
+        return SimpleNamespace(infrastructure_usd=Decimal(0))
 
     monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
     monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
     rereads = SelfhostedRereads()
     with capture_logs() as logs:
-        for minutes, up in ((10, False), (12, True), (20, True)):
+        for minutes, up in ((40, False), (47, True), (60, True)):
             down[0] = not up
             await rereads.run(sessions, markup=Decimal(1), now=NOW + timedelta(minutes=minutes))
             await rereads.wait()
@@ -1709,7 +1707,7 @@ def _harness(monkeypatch, events):
         return Harness()
 
     async def setup(*_, **__):
-        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0, agent_id="a")
+        return SimpleNamespace(infrastructure_usd=Decimal(0), agent_id="a")
 
     monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
     monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
@@ -1727,8 +1725,8 @@ async def test_the_scheduler_reads_on_until_the_record_replaces_an_estimate(sess
     assert await balance(sessions) == Decimal("-0.001500")
     served = events[:3]
     reads, rereads = _harness(monkeypatch, served), SelfhostedRereads()
-    for minutes in (10, 12, 14):
-        if minutes == 12:
+    for minutes in (50, 52, 54):
+        if minutes == 52:
             served.append(events[3])  # the gateway's record reached the harness
         await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minutes))
         await rereads.wait()
@@ -1748,7 +1746,7 @@ async def test_a_request_never_reported_is_billed_its_estimate_once(sessions, mo
     started = _estimate_then_record()[0]
     assert await _replay(sessions, [started], after=0, person="person-a") == 1
     reads, rereads = _harness(monkeypatch, [started]), SelfhostedRereads()
-    first = timedelta(hours=25) if ends == "gave_up" else timedelta(minutes=10)
+    first = timedelta(hours=25) if ends == "gave_up" else timedelta(minutes=50)
     for at in (first, first + timedelta(hours=2)):
         await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + at)
         await rereads.wait()
@@ -1801,15 +1799,15 @@ async def test_a_request_the_harness_closed_is_billed_the_harnesss_estimate(
         await _replay(sessions, batch, after=batch[0]["seq"] - 1, person="person-a")
     served = events[:3]
     reads, rereads = _harness(monkeypatch, served), SelfhostedRereads()
-    steps = [(10, None), (12, 3), (14, 4)] if reports else [(10, None), (60 * 25, None)]
+    steps = [(50, None), (52, 3), (54, 4)] if reports else [(50, None), (60 * 25, None)]
     for minutes, more in steps:
         if more is not None:
             served.append(events[more])
         await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minutes))
         await rereads.wait()
-        if minutes == 10:
+        if minutes == 50:
             assert await balance(sessions) == 0, "the harness reports it"
-        if minutes == 12:
+        if minutes == 52:
             assert await balance(sessions) == Decimal("-0.002100"), "the harness's estimate"
     assert await pending(sessions) == []
     if reports:
@@ -1836,11 +1834,11 @@ async def test_a_closed_request_the_harness_never_reports_is_read_briefly(sessio
     for minute in minutes:
         await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minute))
         await rereads.wait()
-        if minute == 60:
+        if minute == 119:
             ended = len(reads)
     assert 2 <= ended <= 8 and len(reads) == ended, "read for minutes, not for a day"
     assert await balance(sessions) == Decimal("-0.002100")
-    assert await awaited(sessions, NOW + timedelta(minutes=60)) == []
+    assert await awaited(sessions, NOW + timedelta(minutes=119)) == []
 
 
 async def test_a_closure_recorded_without_its_start_is_billed_its_own_estimate(
@@ -1898,6 +1896,42 @@ async def test_an_estimate_is_read_past_the_harnesss_last_lookup_then_no_more(
     assert tried == [estimate.id]
     assert await pending(sessions) == [], "the older request is billed"
     assert await balance(sessions) == Decimal("-0.005550")
+
+
+async def test_a_billed_estimate_is_read_a_few_times_a_day_and_never_from_a_full_pool(
+    sessions, monkeypatch
+):
+    """Each read may start the conversation's container, so an estimate is read in a few pairs
+    over the day, only in a free slot, and a full pool's refusal uses up none of them."""
+    from daimon.core import selfhosted_models
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+    from mux.errors import ProviderError
+
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    assert await _replay(sessions, _estimate_then_record()[:3], after=0, person="person-a") == 3
+    _harness(monkeypatch, [])
+    paths, read, full = [], [], range(30, 100)
+
+    class Harness:
+        async def request(self, method, path, **_):
+            paths.append(path)
+            if minute in full:
+                raise ProviderError("rate_limited", retryable=True, native_error_code="pool_full")
+            read.append(minute)
+            return {"events": [], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    rereads = SelfhostedRereads()
+    for minute in range(1, 26 * 60):
+        await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minute))
+        await rereads.wait()
+    assert len(read) == 8 and read[:2] == [1, 3] and read[2] >= 100, read
+    assert len([a for a, b in zip([-60, *read], read, strict=False) if b - a > 15]) == 4
+    assert len(paths) - len(read) <= 8, "a full pool is asked every ten minutes"
+    assert all(path.endswith("&if_room=true") for path in paths)
 
 
 @pytest.mark.timeout(5)

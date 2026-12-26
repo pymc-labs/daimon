@@ -256,8 +256,6 @@ class PrivacyPanel:
             log.info(
                 "teams.privacy.deleted",
                 account_id=str(account_id),
-                sessions_deleted=result.sessions.deleted,
-                sessions_failed=result.sessions.failed,
                 **result.db.model_dump(),
             )
             card = post_delete_card(result, bot=bot)

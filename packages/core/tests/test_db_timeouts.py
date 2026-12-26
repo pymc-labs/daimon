@@ -13,6 +13,8 @@ from anthropic import AsyncAnthropic
 from daimon.core import db
 from daimon.core.db_transient import sqlstate
 from daimon.core.defaults._reconcile import _reconcile_core, reconcile_lock_key
+from daimon.core.purge import sweep_privacy_session_deletes
+from daimon.core.stores.privacy_session_deletes import ensure_work, get_work
 from daimon.testing.db import DatabasePreflight
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
@@ -237,6 +239,44 @@ async def test_defaults_apply_holds_lock_past_app_idle_limit(
         assert not report.is_failure()
         async with probe.begin() as contender:
             assert await contender.scalar(try_apply_lock, apply_key) is True
+
+
+async def test_an_account_deletion_holds_its_lock_past_the_app_idle_limit(
+    db_clean: None, db_preflight: DatabasePreflight, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listing a workspace's conversations can take longer than the limit."""
+    monkeypatch.setitem(db._ROLE_TIMEOUTS["app"], "idle_in_transaction_session_timeout", "100")
+    account_id = uuid.uuid4()
+    held: list[bool] = []
+    async with _engine(db_preflight) as app, _engine(db_preflight, "migrate") as probe:
+        sessions = async_sessionmaker(app, expire_on_commit=False)
+        async with sessions.begin() as session:
+            await ensure_work(session, account_id=account_id, tenant_ids={uuid.uuid4()})
+
+        async def provider(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/agents":
+                await asyncio.sleep(0.2)  # twice the limit
+                async with probe.begin() as contender:
+                    held.append(
+                        not await contender.scalar(
+                            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+                            {"key": str(account_id)},
+                        )
+                    )
+            return httpx.Response(200, json={"data": [], "next_page": None})
+
+        async with (
+            asyncio.timeout(3),
+            AsyncAnthropic(
+                api_key="test",
+                max_retries=0,
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(provider)),
+            ) as client,
+        ):
+            await sweep_privacy_session_deletes(client, sessions)
+        assert held and all(held)
+        async with sessions() as session:
+            assert await get_work(session, account_id=account_id) is None
 
 
 @pytest.mark.parametrize("enabled", [False, True])

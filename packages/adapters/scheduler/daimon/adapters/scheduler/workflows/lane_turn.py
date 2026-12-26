@@ -471,6 +471,7 @@ class HeadlessLaneTurn:
                 session_id=session_id,
                 step=step,
                 step_dm_channel=place.dm_channel,
+                mcp_vault_ids=self.resolver_cache.mcp_vault_ids,
             )
         posted = (
             await posted_places(

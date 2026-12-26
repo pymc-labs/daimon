@@ -27,6 +27,7 @@ from daimon.adapters.cli.sessions_bootstrap import (
 )
 from daimon.adapters.cli.tenant import discover_tenant
 from daimon.core.agent_chat_turns import conversation_of
+from daimon.core.agent_mcp_credentials import sync_session_vault
 from daimon.core.config import get_repo_memory_settings, load_settings
 from daimon.core.connections.move import before_turn
 from daimon.core.features.snapshot import FeaturePlace
@@ -141,6 +142,18 @@ async def sessions_create(
         rt.settings,
         FeaturePlace(tenant_id, "cli", agent_id=agent_row.id, backend=MANAGED_AGENTS.provider),
         agent_row,
+    )
+    # `create_session` gets no workspace here, so it would leave the person's vault as it is.
+    keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
+    await sync_session_vault(
+        rt.anthropic,
+        mcp=rt.settings.mcp,
+        sessionmaker=rt.sessionmaker,
+        fernet=build_multifernet(keys) if keys else None,
+        tenant_id=tenant_id,
+        agent_id=agent_uuid,
+        account_id=principal.account_id,
+        server_urls=[server.url for server in agent_row.mcp_servers],
     )
     ma_session = await create_session(
         rt.anthropic,

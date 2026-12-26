@@ -37,6 +37,7 @@ from daimon.core.turn.errors import (
     TurnNotStarted,
 )
 from daimon.core.turn_origin import wake_turn
+from mux.errors import MuxError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -115,7 +116,7 @@ async def dispatch_scope_timer(
             if await retry_admission_denial(sessionmaker, claim, row, exc, now=now):
                 return
             skip_reason = f"admission_denied:{exc.reason}"
-        except (DaimonError, anthropic_pkg.APIError, *dispatch_errors) as exc:
+        except (DaimonError, MuxError, anthropic_pkg.APIError, *dispatch_errors) as exc:
             log.warning(
                 "scope_timer.dispatch_failed",
                 row_id=str(row.id),

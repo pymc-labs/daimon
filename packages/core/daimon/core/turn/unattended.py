@@ -235,7 +235,7 @@ async def refuse_ungated_confirmation(call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(
         allow=False,
         deny_message=(
-            f"Refused {call.key}: this model provider cannot refresh the conversation's "
+            f"Refused {call.label}: this model provider cannot refresh the conversation's "
             "tool safety "
             "gate before unattended confirmations. The tool call did not run."
         ),

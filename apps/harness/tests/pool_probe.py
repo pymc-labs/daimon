@@ -34,6 +34,7 @@ from uuid import uuid4
 import httpx
 import uvicorn
 from mux.drivers.selfhosted.transport import sandbox_id
+from mux.drivers.selfhosted.wire import ActionRequest
 from mux.testing.fake_model_server import FakeModelServer, call_tool, say
 from mux.testing.harness_conformance import (
     CASES,
@@ -65,6 +66,13 @@ CLONE_URL = "https://github.com/octocat/Hello-World"  # small, public and long-l
 GIT_PORT = 18093  # the private-style repository's host, allowlisted
 PRIVATE_URL = f"https://{FAKE_HOST}:{GIT_PORT}/owner/private"
 REPOSITORY_TOKEN = f"ghs_probe{secrets.token_hex(12)}"
+# Modules the service loads with no bytecode in the image, which every start would compile.
+UNCOMPILED = """
+import os, sys
+import daimon_harness.service
+cached = {name: getattr(module, "__cached__", None) for name, module in sys.modules.items()}
+print([name for name, path in cached.items() if path and not os.path.exists(path)])
+"""
 WORK = Path(tempfile.mkdtemp(prefix="pool-probe-"))
 
 OVERRIDE = f"""\
@@ -463,15 +471,32 @@ async def lifecycle(fake: FakeModelServer) -> str:
         need(health.status_code == 200, f"healthz of a new session answered {health.status_code}")
         need(not await containers(key), "asking for a new session's health started a container")
 
-        write = {"command": f"echo {marker} > pool-marker.txt"}
+        write = {
+            "command": f"echo {marker} | tee pool-marker.txt && mkdir -p outputs"
+            " && cp pool-marker.txt outputs/saved.txt"
+        }
         ctx.script(call_tool(ctx.tool("bash"), write, call_id="write"), say("written"))
         first = await ctx.run_turn()
         need(first.outcome == "completed", f"the first turn ended {first.outcome}")
         started = await containers(key, running=True)
         need(len(started) == 1, f"expected one running container after a turn, found {started}")
+        compiled = await run("docker", "exec", started[0], "python", "-B", "-c", UNCOMPILED)
+        need(compiled.strip() == "[]", f"the image lacks bytecode for {compiled[:600]}")
+        saved = f"/v0/sessions/{session}/outputs"
+        listed = await ctx.client.request("GET", f"{saved}?session_id={session}")
+        need(listed.status_code == 200, f"listing saved files answered {listed.status_code}")
+        files = listed.json()["outputs"]
+        need([file["path"] for file in files] == ["saved.txt"], f"saved files are {files}")
+        read = await ctx.client.request("GET", f"{saved}/{files[0]['id']}?session_id={session}")
+        need(read.status_code == 200, f"reading a saved file answered {read.status_code}")
+        content = base64.b64decode(read.json()["content_b64"]).decode()
+        need(content == f"{marker}\n", f"the saved file holds {content!r}")
 
         async def removed() -> bool:
             return not await containers(key)
+
+        log = await run("docker", "logs", await manager_id(), merge=True)
+        need(f"pool.model_request key={key}" in log, "the manager logged no model request")
 
         await until(removed, 150, f"the idle container was not removed (idle limit {IDLE_S} s)")
         volumes = (
@@ -489,6 +514,12 @@ async def lifecycle(fake: FakeModelServer) -> str:
         need(marker in shown, f"the resumed conversation lost its file: {shown}")
         resumed = await containers(key, running=True)
         need(len(resumed) == 1 and resumed != started, "a resume did not start a fresh container")
+
+        await run("docker", "kill", resumed[0])
+        ctx.script(say("back"))
+        third = await ctx.run_turn()
+        need(third.outcome == "completed", f"the turn after a kill ended {third.outcome}")
+        need(await containers(key, running=True) != resumed, "the killed container still runs")
     return key
 
 
@@ -775,15 +806,17 @@ async def cut_upload(fake: FakeModelServer) -> None:
 
 async def eviction(fake: FakeModelServer) -> None:
     """With room for one container, an idle one makes way for a new conversation; a busy one
-    does not, and the new conversation is refused until it ends."""
+    does not, and the new conversation is refused until it ends. A reply waiting on an approval
+    makes way too, and continues once decided."""
     await compose("stop", "-t", "60", "harness")
     await start_manager(settings={"HARNESS_POOL_MAX_RUNNING": "1"})
-    sessions = [f"pool-{uuid4().hex[:10]}" for _ in range(3)]
+    sessions = [f"pool-{uuid4().hex[:10]}" for _ in range(4)]
     keys = [sandbox_id(session) for session in sessions]
     async with (
         conversation(fake, "evict-idle", sessions[0]) as idle,
         conversation(fake, "evict-busy", sessions[1]) as busy,
         conversation(fake, "evict-wait", sessions[2]) as waiting,
+        conversation(fake, "evict-asking", sessions[3]) as asking,
     ):
         idle.script(say("idle"))
         need((await idle.run_turn()).outcome == "completed", "the first conversation's turn failed")
@@ -803,6 +836,24 @@ async def eviction(fake: FakeModelServer) -> None:
         waiting.script(say("waited"))
         need((await waiting.run_turn()).outcome == "completed", "the waiting turn failed")
         need(not await containers(keys[1]), "the container idle after its turn was not evicted")
+
+        call = {"path": "asked.txt", "content": "x"}
+        asking.script(call_tool(asking.tool("write"), call, call_id="ask"), say("written"))
+        asked = asking.turn_request(tool_policy={"write": "ask"})
+        await asking.start(asked)
+        events = await asking.client.wait_event(sessions[3], asked.turn_id, "requires_action")
+        waiting.script(say("again"))
+        need((await waiting.run_turn()).outcome == "completed", "the turn beside a question failed")
+        need(not await containers(keys[3]), "the container waiting on a question was not evicted")
+        [action] = [event for event in events if event.type == "requires_action"]
+        allow = ActionRequest(action_id=str(action.data["action_id"]), decision="allow")
+        decided = await asking.client.act(asked.turn_id, allow)
+        need(decided.status_code == 200, f"the late decision answered {decided.status_code}")
+        events = await asking.client.wait_ended(sessions[3], asked.turn_id)
+        need(events[-1].data["outcome"] == "completed", f"the asking turn ended {events[-1].data}")
+        need(
+            asking.tool_result(events, "ask").data["is_error"] is False, "the approved call failed"
+        )
     await compose("stop", "-t", "60", "harness")
     await start_manager(IDLE_S)
 

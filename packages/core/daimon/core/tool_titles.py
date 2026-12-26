@@ -58,7 +58,8 @@ def refusal_tool_name(
     """Quote a reviewed title, with the bare name as the MCP rule backstop's fallback."""
     server, _, tool = key.partition("/")
     title = reviewed_tool_title(server, tool, reviewed_titles=reviewed_titles)
-    fallback = tool if bare_fallback else key
+    # `ToolCall.key` of a built-in tool starts with "None": it has no server.
+    fallback = tool if bare_fallback or server == "None" else key
     return f'"{title}"' if title else fallback
 
 

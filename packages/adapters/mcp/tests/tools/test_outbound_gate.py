@@ -46,7 +46,12 @@ from daimon.core.stores.tag_opt_outs import set_opt_out
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
-from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.factories import (
+    make_account,
+    make_platform_principal,
+    make_routine,
+    make_tenant,
+)
 from fastmcp.exceptions import ToolError
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -725,6 +730,36 @@ async def test_turn_scope_when_routine_then_unattended(
 
     assert scope.kind == "unattended", "a routine run is the server's own turn"
     assert scope.key == f"routine:{auth.execution_id}", "one tally per run"
+
+
+async def test_a_routines_own_posts_are_limited_alike_on_claude_openai_and_gemini(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A run has no conversation of its own: a post to its thread says which routine it is
+    from, is never counted, and is stopped where posting to others is off. OpenAI's and
+    Gemini's runs, whose turn has a record with that thread, do the same."""
+    seen: list[object] = []
+    for carded in (False, True):
+        runtime, auth, _ = await _session_turn(sessionmaker, turns=int(carded), attended=False)
+        async with sessionmaker.begin() as session:
+            tenant = await get_tenant(session, auth.tenant_id)
+            routine = await make_routine(session, tenant=tenant, agent_name="Weekly report")
+        auth = dataclasses.replace(
+            auth,
+            routine_id=routine.id,
+            execution_id=uuid.UUID(int=1),
+            no_confirmation_surface=carded,
+        )
+        scope = await _outbound.turn_scope(runtime, auth)
+        post = OutgoingPost(text="Done.", place="T0")
+        [out] = await prepare_posts(runtime, auth, [post], plan=None, scope=scope)
+        await _workspace_sets(runtime, auth, outbound_reach="off")
+        with pytest.raises(ToolError, match=REACH_OFF):
+            await prepare_posts(runtime, auth, [post], plan=None, scope=scope)
+        seen.append((scope, out.text, await _tally(runtime, auth, scope)))
+    claude, provider = seen
+    assert claude == provider
+    assert "Weekly report" in out.text and await _tally(runtime, auth, scope) == ReachTally()
 
 
 @pytest.mark.parametrize("session_id", ["chat-1", None], ids=["no-origin", "no-session"])

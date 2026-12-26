@@ -83,12 +83,14 @@ def _spec_agent_router(
     skills: list[dict[str, Any]] | None = None,
     managed: bool = False,
     vaults: dict[str, list[str]] | None = None,
+    stuck: str | None = None,
 ) -> tuple[dict[str, Any], list[str], AsyncAnthropic]:
     """MARouter + fake client for one agent; captures the PATCH body and a
     request log (method+path) so tests can assert zero requests were issued.
     `managed` stamps the reconciler's provenance marker, i.e. a seeded agent.
     `vaults` maps each vault's display name to the URLs of its static
-    credentials; a credential delete removes its URL from the list."""
+    credentials; a credential delete removes its URL from the list, but is
+    refused in the vault named `stuck`."""
     held = vaults if vaults is not None else {}
     names = list(held)
     listed: dict[str, tuple[str, str]] = {}
@@ -160,6 +162,10 @@ def _spec_agent_router(
     def on_delete_credential(_req: httpx.Request, m: re.Match[str]) -> httpx.Response:
         request_log.append("DELETE /v1/vaults/{id}/credentials/{id}")
         name, url = listed.pop(m["cid"])
+        if name == stuck:
+            # synthetic: any refusal will do, and the SDK does not retry this one
+            error = {"type": "permission_error", "message": "no"}
+            return httpx.Response(403, json={"type": "error", "error": error})
         held[name].remove(url)
         return httpx.Response(200, json={"id": m["cid"], "type": "vault_credential_deleted"})
 

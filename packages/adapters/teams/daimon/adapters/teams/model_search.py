@@ -25,6 +25,7 @@ AGENT_DATASET: Final = "daimon.models:agent:"
 def typeahead(choice_set: ChoiceSetInput, dataset: str) -> ChoiceSetInput:
     """`choice_set` searching `dataset` as the person types; its own choices show first."""
     choice_set.style = "filtered"
+    choice_set.placeholder = "Type to narrow"
     choice_set.choices_data = QueryData(dataset=dataset)
     return choice_set
 

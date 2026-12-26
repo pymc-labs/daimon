@@ -338,17 +338,10 @@ async def test_a_watch_whose_feature_cannot_be_read_is_retried_not_disabled(
             await watches.leased_poll(db, watch.id, claimed["lease"], now=datetime.now(UTC))
 
 
-@pytest.mark.fresh_schema
-async def test_a_report_whose_feature_cannot_be_read_stays_pending_and_off_settles_it(
-    permanent_watch, monkeypatch
-):
-    from daimon.core.continuity.watch_reports import dispatch_watch_report
-    from daimon.core.stores.domain import FeatureTarget
-    from daimon.core.stores.feature_values import set_feature_value
+async def _fired_report(factory, binding):
+    """Register a poll watch and let it fire: the watch and its pending report."""
     from daimon.core.stores.task_continuations import get_continuation
-    from sqlalchemy import text
 
-    factory, _, binding = permanent_watch
     async with factory.begin() as db:
         watch = await watches.register_poll_watch(
             db,
@@ -383,6 +376,22 @@ async def test_a_report_whose_feature_cannot_be_read_stays_pending_and_off_settl
     async with factory() as db:
         row = await get_continuation(db, idempotency_key=wake)
     assert row is not None and row.reason == "watch_report"
+    return watch, row
+
+
+@pytest.mark.fresh_schema
+async def test_a_report_whose_feature_cannot_be_read_stays_pending_and_off_settles_it(
+    permanent_watch, monkeypatch
+):
+    from daimon.core.continuity.watch_reports import dispatch_watch_report
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from daimon.core.stores.task_continuations import get_continuation
+    from sqlalchemy import text
+
+    factory, _, binding = permanent_watch
+    watch, row = await _fired_report(factory, binding)
+    wake = row.idempotency_key
     ran: list[str] = []
 
     async def run_report(_row, seed: str) -> None:
@@ -413,6 +422,25 @@ async def test_a_report_whose_feature_cannot_be_read_stays_pending_and_off_settl
     await dispatch_watch_report(factory, row, run_report=run_report)
     assert not ran, "Off still stops it"
     assert await status() == ("skipped", "skip_target_changed", 1), "a real Off settles it"
+
+
+@pytest.mark.fresh_schema
+async def test_a_report_its_ai_service_refuses_is_settled_as_failed(permanent_watch):
+    from daimon.core.continuity.watch_reports import dispatch_watch_report
+    from daimon.core.stores.task_continuations import get_continuation
+    from mux.errors import ProviderError
+
+    factory, _, binding = permanent_watch
+    _, row = await _fired_report(factory, binding)
+
+    async def run_report(_row, _seed: str) -> None:
+        raise ProviderError("overloaded", retryable=True)
+
+    await dispatch_watch_report(factory, row, run_report=run_report)
+    async with factory() as db:
+        settled = await get_continuation(db, idempotency_key=row.idempotency_key)
+    assert settled is not None
+    assert (settled.status, settled.skip_reason) == ("skipped", "dispatch_failed")
 
 
 @pytest.mark.fresh_schema

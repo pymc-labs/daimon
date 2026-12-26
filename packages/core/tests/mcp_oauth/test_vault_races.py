@@ -18,6 +18,7 @@ import asyncio
 import datetime as dt
 import json
 import os
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -52,7 +53,12 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.server_keys import save_agent_mcp_credential
 from mux.contracts.ids import Scope
-from mux.testing.drivers.anthropic.ma import list_response, session_response
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_fake_anthropic,
+    list_response,
+    session_response,
+)
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.pool import NullPool
@@ -285,6 +291,7 @@ async def test_a_grant_mirror_writes_the_slot_by_what_holds_it(
         vault.client(),
         vault_id=_VAULT,
         grants=(grant,),
+        shared_urls=(),
         fernet=fernet,
         scope=Scope.legacy_host_authorized(call_site="test"),
     )
@@ -316,11 +323,43 @@ async def test_a_grant_mirror_deletes_a_copy_whose_grant_is_gone() -> None:
         vault.client(),
         vault_id=_VAULT,
         grants=(),
+        shared_urls=(),
         fernet=make_fernet(),
         scope=Scope.legacy_host_authorized(call_site="test"),
     )
     assert vault._holder(_URL) is None, "the copy of a deleted grant is gone"  # pyright: ignore[reportPrivateUsage]
     assert vault._holder("https://legacy.example/mcp") is not None, "an unstamped sign-in stays"  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_grant_mirror_reads_the_whole_list_before_it_deletes() -> None:
+    """A delete while the list pages would shift the next page past a credential."""
+    held = [f"https://s{n}.example/mcp" for n in range(4)]
+    creds = {f"vcrd_{n}": _held("static_bearer", "v1") for n in range(4)}
+    for (cred_id, cred), url in zip(creds.items(), held, strict=True):
+        cred |= {"id": cred_id, "auth": {**cred["auth"], "mcp_server_url": url}}
+
+    def listed(request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
+        start = int(request.url.params.get("page", "0"))
+        rows, end = list(creds.values()), start + 2
+        after = str(end) if end < len(rows) else None
+        return httpx.Response(200, json={"data": rows[start:end], "next_page": after})
+
+    def deleted(_r: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        del creds[match[1]]
+        return httpx.Response(200, json={"id": match[1], "type": "vault_credential_deleted"})
+
+    router = MARouter()
+    router.add("GET", rf"/v1/vaults/{_VAULT}/credentials", listed)
+    router.add("DELETE", rf"/v1/vaults/{_VAULT}/credentials/([^/]+)", deleted)
+    await agent_mcp_credentials.mirror_grants_into_vault(
+        build_fake_anthropic(router.dispatch),
+        vault_id=_VAULT,
+        grants=(),
+        shared_urls=(),
+        fernet=make_fernet(),
+        scope=Scope.legacy_host_authorized(call_site="test"),
+    )
+    assert creds == {}, "every copy of a removed token goes in one turn"
 
 
 # ----- Three turns mirroring a new sign-in into one vault (real Postgres) -----

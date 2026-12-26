@@ -1057,10 +1057,10 @@ async def test_m03_a_switch_mid_message_keeps_its_move_when_the_follow_fails(
     never deleted (0cc9f903's withdraw deleted whatever request the slot held)."""
     from dataclasses import replace
 
+    from daimon.core import channel_backend
     from daimon.core.stores import thread_provider_releases
     from daimon.core.stores.mux_state import PostgresStateStore
     from daimon.core.thread_release import request_thread_release
-    from daimon.core.turn import admission as admission_module
     from daimon.core.turn.admission import admit
     from daimon.core.turn.errors import AdmissionDenied
     from daimon.core.turn.runtimes import build_channel_runtime
@@ -1080,7 +1080,7 @@ async def test_m03_a_switch_mid_message_keeps_its_move_when_the_follow_fails(
         ),
         account_id=str(chat.auth.account_id),
     )
-    follow = admission_module._thread_follow  # pyright: ignore[reportPrivateUsage]
+    follow = channel_backend.thread_follow
     confirmed: list[bool] = []
 
     async def switch_meanwhile(*args, **kwargs):
@@ -1091,7 +1091,7 @@ async def test_m03_a_switch_mid_message_keeps_its_move_when_the_follow_fails(
                 await request_thread_release(session, slot, generation=0, now=datetime.now(UTC))
         return decided
 
-    monkeypatch.setattr(admission_module, "_thread_follow", switch_meanwhile)
+    monkeypatch.setattr(channel_backend, "thread_follow", switch_meanwhile)
     sm = chat.runtime.session_factory
     deps = replace(
         deps_for_pinned_mux(chat.runtime.client, sm),

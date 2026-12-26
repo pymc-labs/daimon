@@ -20,7 +20,6 @@ from typing import BinaryIO, Protocol, cast
 from urllib.parse import urlsplit
 
 import zstandard
-from azure.storage.blob import ContainerClient
 from mux.drivers.selfhosted.transport import sandbox_id
 from mux.drivers.selfhosted.wire import Event, TurnRequest
 from pydantic import BaseModel, ConfigDict, Field
@@ -74,6 +73,9 @@ class AzureCheckpointStore:
         validate_credential_sources()
         if not (os.environ.get("IDENTITY_ENDPOINT") and os.environ.get("IDENTITY_HEADER")):
             raise RuntimeError("checkpoint managed identity requires a header-protected endpoint")
+        # Only this store needs it, and a pool conversation starts without its import time.
+        from azure.storage.blob import ContainerClient
+
         self.credential = identity or CapturedIdentity()
         self.client = ContainerClient(
             account_url,
@@ -375,6 +377,8 @@ class Checkpoints:
 
     def write_ahead(self, journal: Journal, request: TurnRequest) -> bytes:
         journal.require_converged()
+        # The claim is the request as journaled: a resumed turn runs with less time left.
+        request = journal.find(request.turn_id) or request
         body = request_body(request)
         minimal = request.model_copy(
             update={
@@ -462,8 +466,12 @@ class Checkpoints:
             self.reservation_high_water(session_id),
             max((record.high_water for record in records), default=0),
         )
+        # No checkpoint yet: a journal that still has the conversation was never lost, so its
+        # parked turn waits on. An unfinished restore still counts as lost.
+        intact = not cursor_file.exists() and bool(journal.turns(session_id))
         if (
             (records or remote_seq or after_seq)
+            and not intact
             and not self.names(session_id)
             and not pending.exists()
         ):

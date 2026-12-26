@@ -811,7 +811,7 @@ async def test_fork_agent_leaves_off_outside_servers_and_copies_its_own_skills(
         "the copy keeps library skills and gets a new id for its own; it never shares skill_own"
     )
     assert copy.copied_skills == ("team-alpha/notes",), copy.copied_skills
-    assert copy.dropped_skills == ("other/tips", "shared/broken"), (
+    assert copy.dropped_skills == ("other/tips", "shared/broken (couldn't be copied)"), (
         "another agent's skill and the one that failed to download are named, not copied"
     )
     assert len(downloads) == 2, "only the source's own skills are downloaded"

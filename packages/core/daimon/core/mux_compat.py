@@ -902,12 +902,12 @@ def _vault_port(
 
 
 async def list_vaults(
-    client: AsyncAnthropic, *, scope: Scope
+    client: AsyncAnthropic, *, scope: Scope, include_archived: bool = False
 ) -> AsyncIterator[BetaManagedAgentsVault]:
     from anthropic.types.beta import BetaManagedAgentsVault
 
     _backend, port = _vault_port(client, scope=scope)
-    async for record in legacy_iter(port.walk(scope)):
+    async for record in legacy_iter(port.walk(scope, include_archived=include_archived)):
         yield BetaManagedAgentsVault.model_construct(_fields_set=None, **_mapping(record.native))
 
 

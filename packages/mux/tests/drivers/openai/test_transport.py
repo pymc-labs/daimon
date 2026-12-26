@@ -101,12 +101,16 @@ async def test_errors_are_owned_redacted_and_mutations_never_retry(
         ({"retry-after": "100000"}, "rate_limit_exceeded", 600.0),
         ({}, "rate_limit_exceeded", 30.0),
         ({"retry-after": "5"}, "insufficient_quota", None),
+        ({"retry-after": "5"}, "skill_archive_concurrency_limit_exceeded", 5.0),
+        ({}, "skill_archive_concurrency_limit_exceeded", None),
     ],
 )
 async def test_a_429_carries_its_bounded_wait_unless_the_quota_never_refills(
     headers: dict[str, str], code: str, wait: float | None
 ) -> None:
-    """`retry-after-ms`, then `retry-after`, else 30 s, at most 10 minutes; billing quota none."""
+    """`retry-after-ms`, then `retry-after`, else 30 s, at most 10 minutes; billing quota none.
+
+    A busy archive check waits only as long as it asks: it is over in seconds."""
 
     def handle(request: httpx.Request) -> httpx.Response:
         return httpx.Response(429, headers=headers, json={"error": {"code": code}})
@@ -173,12 +177,19 @@ async def test_malformed_reply_and_network_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sse_error_is_owned_and_redacted() -> None:
+@pytest.mark.parametrize(
+    ("code", "category", "kept"),
+    [
+        ("rate_limit_exceeded", "rate_limited", None),
+        ("insufficient_quota", "upstream", "insufficient_quota"),
+    ],
+)
+async def test_sse_error_is_owned_and_redacted(code: str, category: str, kept: str | None) -> None:
     wire = {
         "type": "error",
         "event_id": "error",
         "session_id": "s",
-        "error": {"type": "server_error", "code": "rate_limit_exceeded", "message": "sensitive"},
+        "error": {"type": "server_error", "code": code, "message": "sensitive"},
     }
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -198,7 +209,7 @@ async def test_sse_error_is_owned_and_redacted() -> None:
         source = await SDKTransport(sdk).open_stream("/agents/sessions/s/events")
         with pytest.raises(ProviderError) as exc:
             [item async for item in source]
-        assert exc.value.category == "rate_limited"
+        assert (exc.value.category, exc.value.native_error_code) == (category, kept)
         assert "sensitive" not in str(exc.value) and exc.value.__cause__ is None
 
 
@@ -307,6 +318,31 @@ async def test_an_mcp_secret_that_looks_like_a_key_is_masked_whole(
     full = "x" * before + "[redacted] refused: di[redacted]"
     assert caught.value.native_message == full[:512]
     assert caught.value.native_param == "[redacted]"
+
+
+@pytest.mark.parametrize(
+    ("code", "kept"), [("insufficient_quota", "insufficient_quota"), ("bearer-1a2b3c", None)]
+)
+async def test_a_vault_with_unknown_secrets_keeps_only_the_no_credit_code(
+    code: str, kept: str | None
+) -> None:
+    """The one fixed code that tells an account without credit from a busy service."""
+    from mux.drivers.openai.transport import suppress_mcp_error_details
+
+    def handle(_: httpx.Request) -> httpx.Response:
+        error = {"message": "bearer-1a2b3c", "param": "bearer-1a2b3c", "code": code}
+        return httpx.Response(429, json={"error": error})
+
+    async with build_async_openai(
+        transport=httpx.MockTransport(handle),
+        api_key="offline-placeholder",
+        base_url="https://openai.invalid/v1",
+    ) as sdk:
+        with pytest.raises(ProviderError) as caught, suppress_mcp_error_details(None):
+            await SDKTransport(sdk).request("POST", "/agents/sessions", body={})
+    error = caught.value
+    assert (error.category, error.native_error_code) == ("rate_limited", kept)
+    assert (error.native_message, error.native_param) == (None, None)
 
 
 async def test_an_mcp_secret_is_known_only_inside_its_flow() -> None:

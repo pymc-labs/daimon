@@ -32,9 +32,10 @@ from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.runtime_manifest import (
     capture_preparation_source,
     prepare_source,
+    read_preparation_counterpart,
     source_preservation_pin,
 )
-from daimon.core.turn.runtimes import build_channel_runtime
+from daimon.core.turn.runtimes import build_channel_runtime, scope_channel_runtimes
 from daimon.testing import f2_mcp_binding
 from daimon.testing.db import sibling_nullpool_engine
 from daimon.testing.f2_mcp_binding import AgentMCPAuthority, AgentMCPBinding
@@ -48,7 +49,7 @@ from mux.drivers.openai.skills import bundle_digest
 
 from ..test_agent_backend import owned as owned
 from .test_declared_drop_preparation import switched_request as switched_request
-from .test_gemini_full_source import CUSTOM, F2_PARAMS, ROOT, archive
+from .test_gemini_full_source import CUSTOM, F2_PARAMS, ROOT, archive, pinned_turn_labels
 from .test_gemini_full_source import source_mcp as source_mcp
 from .test_openai_host import Wire
 from .test_openai_runtime_transport import clients_for
@@ -598,6 +599,21 @@ async def test_full_default_public_switch_real_factory_and_authenticated_session
         )
         assert "confirmation card" in json.dumps(refused), name
     assert "Bearer" not in json.dumps(wire.agent)
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_pinned_deployments_own_turn_is_never_labelled_a_templates(full_openai):
+    """Only a template's turn reaches a server Daimon signs for (`TEMPLATE_TURN_LABELS`)."""
+    request, _, canonical, *_ = full_openai
+    connection = canonical.target_spec.mcp_servers[0]
+
+    async def resolve(asked):
+        selected = await read_preparation_counterpart(scope_channel_runtimes(asked)[0])
+        runtime = build_openai_runtime(selected)
+        assert await runtime.read_agent_counterpart(selected) == selected.counterpart
+        return await runtime.mcp_secrets(asked.scope, connection.credential_ref, connection.url)
+
+    assert set((await pinned_turn_labels(request, resolve)).values()) == {"openai-pinned-turn"}
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

@@ -33,6 +33,7 @@ from daimon.adapters.mcp.identity_relay import (
     MAX_BODY_BYTES,
     RELAY_METHODS,
     RELAY_ROUTE,
+    SignedServers,
     TurnWait,
     build_identity_relay_route,
     build_relay_clients,
@@ -394,29 +395,31 @@ def _relay(
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
-            servers=servers,
-            auth=DaimonJWTVerifier(secret=jwt_secret, sessionmaker=factory),
-            sessionmaker=sessions or factory,
-            tokens=(
-                identity_signer(identity)
-                if identity is not None
-                else signer
-                or (IdentitySigner(key, door_names=frozenset()) if key is not None else None)
-            ),
-            bearers=bearers,
-            anthropic=anthropic,
-            clients={
-                name: httpx.AsyncClient(
-                    transport=(
-                        recorded_transport(upstream.handle, expected_wire)
-                        if expected_wire is not None
-                        else httpx.MockTransport(upstream.handle)
+            SignedServers(
+                servers=servers,
+                sessionmaker=sessions or factory,
+                tokens=(
+                    identity_signer(identity)
+                    if identity is not None
+                    else signer
+                    or (IdentitySigner(key, door_names=frozenset()) if key is not None else None)
+                ),
+                bearers=bearers,
+                anthropic=anthropic,
+                clients={
+                    name: httpx.AsyncClient(
+                        transport=(
+                            recorded_transport(upstream.handle, expected_wire)
+                            if expected_wire is not None
+                            else httpx.MockTransport(upstream.handle)
+                        )
                     )
-                )
-                for name in client_names
-            },
-            clock=clock,
-            turn_wait=turn_wait,
+                    for name in client_names
+                },
+                clock=clock,
+                turn_wait=turn_wait,
+            ),
+            auth=DaimonJWTVerifier(secret=jwt_secret, sessionmaker=factory),
             world=world,
         ),
         methods=RELAY_METHODS,

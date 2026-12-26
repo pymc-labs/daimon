@@ -193,8 +193,9 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
 
     async def view_of(caller: WebCaller, ma_agent_id: str) -> AgentDetail:
         tenant_id = caller.person.tenant_id
+        d = deps()
         view = await agent_view.load_agent_view(
-            deps().view,
+            d.view,
             tenant_id=tenant_id,
             ma_agent_id=ma_agent_id,
             viewer=viewer_of(caller),

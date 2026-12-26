@@ -23,7 +23,12 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+from daimon.core.lead_intake_execution import (
+    WorkflowExecution,
+    current_intake_execution,
+    current_routine_fire,
+)
+from daimon.core.own_tools import ROOM_WINDOW_TOOLS, ROUTINE_RUN_TOOLS
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.ceiling import PROVIDER_TURN_TOKEN_MAX_TTL_S
 from daimon.core.turn.errors import AdmissionDenied
@@ -117,6 +122,7 @@ class TemplateMCPCredential:
 
     The host sets `catalogue` once the counterpart is verified (`consented_catalogue`)
     and clears it whenever verification restarts; nothing resolves without it.
+    `label` is the host's own for a template, and another for a pinned deployment.
     `scope` is the asker's; `session_scope`, a shared thread's owner's, keys the session.
     """
 
@@ -167,6 +173,7 @@ class TemplateMCPCredential:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP."""
         from daimon.core.connector_relay import daimon_destination
         from daimon.core.mcp_auth import (
+            TEMPLATE_TURN_LABELS,
             mint_agent_mcp_token,
             token_jti,
             validate_agent_mcp_token,
@@ -206,6 +213,10 @@ class TemplateMCPCredential:
         toolset = admission.toolset
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = toolset.hidden_daimon_tools
+        fire = current_routine_fire()
+        if fire is not None:
+            # A run is listed a few tools no chat is; the catalogue was read as a chat's.
+            hidden = hidden | ROUTINE_RUN_TOOLS | ROOM_WINDOW_TOOLS
         if not toolset.daimon_tools:
             # An isolated agent's allowlist holds these alone, whatever the server lists.
             expected = expected & toolset.isolated_tools
@@ -238,6 +249,9 @@ class TemplateMCPCredential:
                 # An agent step's run and lane, so its decider and claims apply.
                 workflow_execution=step,
                 isolated=not toolset.daimon_tools,
+                # A routine's fire, so the server knows the run for one.
+                routine_fire=fire,
+                template_turn=self._label in TEMPLATE_TURN_LABELS,
             )
         self._minted = token, token_jti(token)
         self._start_renewal()

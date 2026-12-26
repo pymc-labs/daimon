@@ -22,11 +22,13 @@ from daimon.adapters.cli.run.lifecycle import NdjsonLifecycle
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import discover_tenant
 from daimon.core.agent_chat_turns import conversation_of
+from daimon.core.agent_mcp_credentials import sync_session_vault
 from daimon.core.config import Settings, load_settings
-from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import unattended_ceiling_s
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import relay_catalogues
 from daimon.core.mux_backend import platform_scope, resource_scope
 from daimon.core.session_ports_compat import retrieve_session_record
@@ -160,6 +162,7 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                 rt=rt,
                 session_id=session,
                 user_message=user_message,
+                snapshot=snapshot,
                 deadline=turn_deadline(now=datetime.now(UTC), ceiling_s=ceiling_s),
                 tool_confirmation=unattended_posture(
                     settings.tool_safety,
@@ -218,6 +221,7 @@ async def run_conversation(
     rt: CliRuntime,
     session_id: str,
     user_message: str,
+    snapshot: BetaManagedAgentsSession | None = None,
     deadline: datetime | None = None,
     tool_confirmation: ToolConfirmation = _DEFAULT_TOOL_CONFIRMATION,
 ) -> int:
@@ -226,6 +230,7 @@ async def run_conversation(
             rt=rt,
             session_id=session_id,
             user_message=user_message,
+            snapshot=snapshot,
             deadline=deadline,
             tool_confirmation=tool_confirmation,
         )
@@ -236,6 +241,7 @@ async def run_conversation_observed(
     rt: CliRuntime,
     session_id: str,
     user_message: str,
+    snapshot: BetaManagedAgentsSession | None = None,
     deadline: datetime | None = None,
     tool_confirmation: ToolConfirmation = _DEFAULT_TOOL_CONFIRMATION,
 ) -> int:
@@ -271,6 +277,8 @@ async def run_conversation_observed(
     )
 
     try:
+        if snapshot is not None:
+            await _update_vault(rt, snapshot, tenant_id=tenant_id, operator=account.id)
         state = await run_turn(
             anthropic=rt.anthropic,
             session_id=session_id,
@@ -296,6 +304,36 @@ async def run_conversation_observed(
     if (observation := current_outcome.get()) is not None:
         observation.finish(state=state)
     return 0 if state.error is None else 1
+
+
+async def _update_vault(
+    rt: CliRuntime, session: BetaManagedAgentsSession, *, tenant_id: uuid.UUID, operator: uuid.UUID
+) -> None:
+    """Bring the session's vault up to date, as every reused conversation's is: a shared
+    token replaced or removed since its last message reaches this one.
+
+    The vault is the stamped account's, which may be another person's; a session with no
+    stamp is the operator's own. A deleted account's vaults went with it, and none is made.
+    """
+    if not session.vault_ids:
+        return
+    stamped = (session.metadata or {}).get(MA_METADATA_KEY_ACCOUNT)
+    account_id = operator if stamped is None else uuid.UUID(stamped)
+    async with rt.sessionmaker() as db:
+        account = await get_account(db, account_id)
+    if account is None or account.tenant_id != tenant_id:
+        return
+    keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
+    await sync_session_vault(
+        rt.anthropic,
+        mcp=rt.settings.mcp,
+        sessionmaker=rt.sessionmaker,
+        fernet=build_multifernet(keys) if keys else None,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
+        account_id=account_id,
+        server_urls=[server.url for server in session.agent.mcp_servers],
+    )
 
 
 async def _refuse_foreign_session(

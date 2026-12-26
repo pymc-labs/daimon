@@ -89,6 +89,11 @@ class McpCallError(Exception):
         self.status = status
         self.text = text
 
+    @property
+    def asks_sign_in(self) -> bool:
+        """Whether the server turned the caller away: a wrong key, or none where it takes one."""
+        return self.kind == "refused" and self.status in (401, 403)
+
 
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_COMPATIBLE = ipaddress.IPv6Network("::/96")

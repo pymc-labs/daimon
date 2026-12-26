@@ -25,6 +25,9 @@ Nothing new is stored here: a server is a connection now, and its key is the con
 This is the read side for an agent the move (`connections/move.py`) has not reached yet, or
 cannot; it goes with the old key tables.
 
+A stored token that is gone takes its copies with it: a stamped copy goes at the start of
+that person's next turn (``mirror_grants_into_vault``).
+
 A shared thread has no caller to mirror into, so its session mounts a vault of
 the thread's own (``sync_shared_mcp_credentials``) that holds these tokens and
 nothing else.
@@ -38,7 +41,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import uuid
-from collections.abc import AsyncIterator, Collection, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Mapping, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
@@ -49,10 +52,12 @@ from anthropic.types.beta.vaults.beta_managed_agents_environment_variable_auth_r
     BetaManagedAgentsEnvironmentVariableAuthResponse,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core.config import McpSettings
 from daimon.core.db import allow_provider_lock_wait
 from daimon.core.github_credentials import decrypt_token
+from daimon.core.mcp_identity import relay_base
 from daimon.core.mcp_personal_servers import hidden_mcp_server_names
-from daimon.core.mcp_server_url import canonical_mcp_url
+from daimon.core.mcp_server_url import canonical_mcp_url, is_under_mcp_endpoint, same_mcp_endpoint
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
     SHARED_VAULT_PREFIX,
@@ -179,7 +184,8 @@ async def mirror_credentials_into_vault(
       predates the stamp) → update it in place
     - stamp matches → already current, no call
 
-    **Never deletes.** Rotation is an in-place ``credentials.update``: MA accepts
+    **Never deletes** (``mirror_grants_into_vault`` drops the copy of a removed
+    token, before this runs). Rotation is an in-place ``credentials.update``: MA accepts
     a token-only ``static_bearer`` auth body and keeps the URL, verified against
     the live API on 2026-08-14 (a body carrying ``mcp_server_url`` is a 400 —
     the URL is immutable, and a duplicate POST at the same URL is still a 409).
@@ -420,6 +426,61 @@ async def sync_agent_mcp_credentials(
     await mirror(vault_id)
 
 
+def has_external_server(urls: Iterable[str], *, public_url: str) -> bool:
+    """Whether any server is neither Daimon's own nor one it signs people in to: with none,
+    there is nothing to copy into a person's vault, or to clean there."""
+    return any(
+        not same_mcp_endpoint(url, public_url)
+        and not is_under_mcp_endpoint(url, relay_base(public_url))
+        for url in urls
+    )
+
+
+async def sync_session_vault(
+    client: AsyncAnthropic,
+    *,
+    mcp: McpSettings | None,
+    sessionmaker: async_sessionmaker[AsyncSession] | None,
+    fernet: MultiFernet | None,
+    tenant_id: uuid.UUID | None,
+    agent_id: uuid.UUID | None,
+    account_id: uuid.UUID | None,
+    server_urls: Iterable[str],
+    vault_ids: McpVaultIds | None = None,
+    hold: TurnHold | None = None,
+) -> None:
+    """`sync_agent_mcp_credentials` for a session run outside a chat: a workflow step that
+    continues one, or an operator's (`daimon sessions create`, `daimon run`). No call when
+    there is nothing it could do.
+    """
+    if (
+        mcp is None
+        or mcp.public_url is None
+        or mcp.jwt_secret is None
+        or sessionmaker is None
+        or fernet is None
+        or tenant_id is None
+        or agent_id is None
+        or account_id is None
+        or not has_external_server(server_urls, public_url=str(mcp.public_url))
+    ):
+        return
+    await sync_agent_mcp_credentials(
+        client,
+        sessionmaker=sessionmaker,
+        fernet=fernet,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
+        public_url=str(mcp.public_url),
+        now=dt.datetime.now(dt.UTC),
+        exclude_github_copilot=True,
+        vault_ids=vault_ids,
+        hold=hold,
+    )
+
+
 async def sync_shared_mcp_credentials(
     client: AsyncAnthropic,
     *,
@@ -565,16 +626,21 @@ async def mirror_stored_credentials(
     async with hold_agent_vault_lock(
         sessionmaker, account_id=lock_account_id, agent_id=agent_id
     ) as locked:
+        credentials = await _read_agent_mcp_credentials(
+            locked, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
+        )
         if not prune:
             grants = await connector_tokens_store.list_connector_tokens(
                 locked, tenant_id=tenant_id, agent_id=agent_id, account_id=lock_account_id
             )
             await mirror_grants_into_vault(
-                client, vault_id=vault_id, grants=grants, fernet=fernet, scope=scope
+                client,
+                vault_id=vault_id,
+                grants=grants,
+                shared_urls=[credential.mcp_server_url for credential in credentials],
+                fernet=fernet,
+                scope=scope,
             )
-        credentials = await _read_agent_mcp_credentials(
-            locked, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
-        )
         if exclude_github_copilot:
             credentials = tuple(
                 credential
@@ -606,6 +672,7 @@ async def mirror_grants_into_vault(
     *,
     vault_id: str,
     grants: Sequence[ConnectorTokenRow],
+    shared_urls: Collection[str],
     fernet: MultiFernet,
     scope: Scope,
 ) -> None:
@@ -617,20 +684,32 @@ async def mirror_grants_into_vault(
     updated in place, never deleted, so a turn in another thread keeps a
     credential; an unstamped grant (Anthropic-refreshed, signed in before
     Daimon held grants) or the agent's stamped shared token is replaced, since
-    a sign-in outranks both; an unstamped static token is the person's own
-    pasted one and stays. Callers hold the vault lock (`mirror_stored_credentials`).
+    a sign-in outranks both; an unstamped static token was not copied from
+    anything Daimon stores and stays. Callers hold the vault lock (`mirror_stored_credentials`).
 
     A stamped copy whose grant is gone (a refused refresh, an erasure, a deleted
-    agent) is deleted, so it never outlives the grant it copied.
+    agent) is deleted, so it never outlives the grant it copied. So is a stamped
+    copy of the agent's shared token when no token is stored for its URL any more
+    (``shared_urls``): that finishes a removal that could not delete it.
     """
     granted = {_url_key(grant.server_url) for grant in grants}
+    shared = {_url_key(url) for url in shared_urls}
     slots: dict[str, tuple[str, str, str | None]] = {}
-    async for existing in list_credentials(client, vault_id, scope=scope):
+    # Collect first: deleting while the list paginates can skip an entry.
+    held = [existing async for existing in list_credentials(client, vault_id, scope=scope)]
+    for existing in held:
         if existing.auth.type != "mcp_oauth" and existing.auth.type != "static_bearer":
             continue
-        stamp = (existing.metadata or {}).get(METADATA_VERSION_KEY)
+        marks = existing.metadata or {}
+        stamp = marks.get(METADATA_VERSION_KEY)
         url = _url_key(existing.auth.mcp_server_url)
-        if existing.auth.type == "mcp_oauth" and stamp is not None and url not in granted:
+        # A credential Daimon signs carries another mark beside the stamp and is no copy.
+        signed = any(k.startswith("daimon_") for k in marks if k != METADATA_VERSION_KEY)
+        if stamp is not None and (
+            url not in granted
+            if existing.auth.type == "mcp_oauth"
+            else url not in shared and not signed
+        ):
             await delete_credential(client, vault_id, existing.id, scope=scope)
             continue
         slots[url] = (existing.id, existing.auth.type, stamp)

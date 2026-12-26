@@ -1527,6 +1527,8 @@ class SourceRepresentation(_Facts):
     # `environment` (None: the provider's default). `finer_drops.sandbox_losses`
     # names what the source's environment had beyond it.
     provider_execution: bool = False
+    # Connections left out because the provider holds only so many connection names.
+    over_limit_connectors: tuple[str, ...] = ()
 
 
 class BackendAgent(_Facts):
@@ -1591,7 +1593,6 @@ class SelfHostedSetupRow(_Facts):
     infrastructure_usd: Decimal = Decimal(0)
     reply_limit_cents: int = 50
     max_tool_calls: int = 100
-    deadline_s: float = 300
 
 
 class SelfHostedModelRow(_Facts):

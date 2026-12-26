@@ -344,6 +344,16 @@ async def test_mint_agent_token_requires_secret_writes_no_row(
     assert calls == [], "the writer must never be reached when jwt_secret is unset"
 
 
+async def test_an_operator_cannot_label_a_token_as_a_templates_turn(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    rt = _make_rt(settings=_build_settings(jwt_secret="c" * 32), sessionmaker=schema_sessionmaker)
+    with pytest.raises(ConfigError, match="Choose another"):
+        await mint_agent_token(
+            rt=rt, tenant=str(uuid.uuid4()), agent="any", label="openai-agent-turn", ttl_days=90
+        )
+
+
 def test_mcp_mint_agent_token_via_runner_prints_token(
     runner: CliRunner,
     monkeypatch: pytest.MonkeyPatch,

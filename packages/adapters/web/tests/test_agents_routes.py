@@ -19,6 +19,7 @@ from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_usage_event
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.mcp_sign_ins import SignInVaults
 from mux.testing.drivers.anthropic.ma import json_body
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -586,6 +587,7 @@ async def test_an_agents_server_takes_no_token_from_the_web(
     """A key for a server is a connection's, never stored on the agent from this app."""
     server = {"type": "url", "name": "notes", "url": "https://notes.example.com/mcp"}
     agents, owner, _other = await _people(db_session, mcp_servers=[server])
+    SignInVaults(agents.router)
     token = await _token(db_session_factory, owner)
     async with _client(agents, owner.tenant_id, db_session_factory, token) as client:
         put = await client.put(

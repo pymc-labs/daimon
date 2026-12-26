@@ -375,6 +375,15 @@ NO_CONFIRMATION_LABEL = "gemini-agent-turn"
 #: The registry label identifies ordinary OpenAI template credentials.
 OPENAI_TEMPLATE_MCP_LABEL = "openai-agent-turn"
 
+#: What only an agent template's own turn is labelled: such a turn may reach a server Daimon
+#: signs for. `mint_agent_mcp_token` gives these to no other credential.
+TEMPLATE_TURN_LABELS: Final = frozenset({NO_CONFIRMATION_LABEL, OPENAI_TEMPLATE_MCP_LABEL})
+
+#: The same for an operator's own pinned deployment, which is no template: it mints one only
+#: where its file can't carry the turn (`template_mcp.needs_turn_credential`).
+GEMINI_PINNED_MCP_LABEL: Final = "gemini-pinned-turn"
+OPENAI_PINNED_MCP_LABEL: Final = "openai-pinned-turn"
+
 
 #: Registry label prefix of a short-lived internal credential the server itself
 #: uses (a tool list read for a viewer); swept with the chat tokens once expired.
@@ -714,6 +723,8 @@ async def mint_agent_mcp_token(
     workflow_execution: WorkflowExecution | None = None,
     action_step: bool = False,
     isolated: bool = False,
+    routine_fire: tuple[uuid.UUID, uuid.UUID] | None = None,
+    template_turn: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -767,7 +778,13 @@ async def mint_agent_mcp_token(
     credential does, so the server and relay apply that step's decider and claims;
     ``action_step`` marks its execution as an Action step's own-tool call
     (`ACTION_STEP_CLAIM`). ``isolated`` signs `ISOLATED_CLAIM`: an isolated agent's turn.
-    Nothing else may carry any of them.
+    ``routine_fire`` signs the routine and the execution of the fire the turn runs in, as
+    MA's chat credential does, so the server knows a routine's run for one. Nothing else may
+    carry any of them.
+
+    ``template_turn`` says an agent template's own turn mints this, under one of
+    `TEMPLATE_TURN_LABELS`, and nothing else may take such a label: a server Daimon signs
+    for opens on it.
     """
     # Registered chat execution retains the ordinary chat surface. External
     # agent keys keep their existing restricted agent-chat surface. The signed
@@ -778,6 +795,8 @@ async def mint_agent_mcp_token(
         PROVIDER_TURN_TOKEN_MAX_TTL_S,
     )
 
+    if template_turn != (label in TEMPLATE_TURN_LABELS):
+        raise ValueError("only an agent template's own turn takes a template's label")
     max_ttl_s = (
         PROVIDER_TURN_TOKEN_MAX_TTL_S if surface == "provider_turn" else PINNED_CHAT_TOKEN_MAX_TTL_S
     )
@@ -798,8 +817,11 @@ async def mint_agent_mcp_token(
         or host_builtins
         or isolated
         or workflow_execution is not None
+        or routine_fire is not None
     ) and surface != "provider_turn":
         raise ValueError("only a provider-turn credential carries turn flags")
+    if workflow_execution is not None and routine_fire is not None:
+        raise ValueError("a turn runs in a routine's fire or a workflow's step, never both")
     jti = jti or uuid.uuid4()
     if hold is not None:
         if platform is not None:
@@ -847,6 +869,8 @@ async def mint_agent_mcp_token(
         claims["execution_id"] = str(workflow_execution.execution_id)
         if action_step:
             claims[ACTION_STEP_CLAIM] = True
+    if routine_fire is not None:
+        claims["routine_id"], claims["execution_id"] = map(str, routine_fire)
     return pyjwt.encode(claims, secret, algorithm="HS256")
 
 
@@ -939,6 +963,9 @@ def registered_agent_claims_match(
             expected |= {"workflow_run_id", "execution_id"}
             if claims.get(ACTION_STEP_CLAIM) is True:
                 expected.add(ACTION_STEP_CLAIM)
+        # A routine's fire: both or neither, and never beside a step.
+        elif isinstance(claims.get("routine_id"), str):
+            expected |= {"routine_id", "execution_id"}
     if allow_session_grant and chat_execution and isinstance(claims.get("chat_session_id"), str):
         expected.add("chat_session_id")
         if isinstance(claims.get("requester_account_id"), str):

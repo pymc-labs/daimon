@@ -26,6 +26,7 @@ from daimon.core.fire import admit
 from daimon.core.fire.run import FireDeps, fire_turn
 from daimon.core.fire.store import FireResult, FireStore
 from daimon.core.fire.subject import routine_subject
+from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.provider_routine import ProviderRoutineRun
 from daimon.core.scope import DeploymentDefault
@@ -255,7 +256,7 @@ async def _workflow_posted(
         client,  # type: ignore[arg-type]
         world.sm, world.settings,
         DeploymentDefault(),
-        {},  # type: ignore[arg-type]
+        new_resolver_cache(),
         membership_resolver=MEMBER,
         provider=None if native is None else ProviderLaneTurn(
             cast("Any", SimpleNamespace(sessionmaker=world.sm)), **native

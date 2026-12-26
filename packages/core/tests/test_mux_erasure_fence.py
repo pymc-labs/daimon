@@ -22,7 +22,6 @@ import pytest
 from daimon.core import _erasure_guards, platform_names, thread_release
 from daimon.core import purge as purge_module
 from daimon.core.config import DoorServer
-from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import AccountPurgeFailed, purge_account
 from daimon.core.stores import (
     erasure_work,
@@ -913,9 +912,9 @@ async def test_a_retried_purge_drops_queued_names_once_and_only_after_it_commits
         forget(keys)
 
     monkeypatch.setattr(platform_names, "forget_users", track)
-    upstream = AsyncMock(return_value=SessionDeletionReport())
+    upstream = AsyncMock(return_value=True)
     memory = AsyncMock(return_value=True)
-    monkeypatch.setattr(purge_module, "retry_account_session_delete", upstream)
+    monkeypatch.setattr(purge_module, "_delete_owed_vaults", upstream)
     monkeypatch.setattr(purge_module, "delete_personal_memory_stores_for_account", memory)
     attempts = 0
 

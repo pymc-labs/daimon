@@ -22,7 +22,7 @@ The sign-in page reports that Daimon cannot drive sign-in. Register a client by 
 the MCP servers it may serve. A sign-in uses the client only when the MCP server
 URL is listed (compared exactly, ignoring host case, a default port and a
 trailing slash) and the authorization server is the listed
-`authorization_server_host`. Every other sign-in registers dynamically.
+`authorization_server_host`.
 
 > **Warning:** List only MCP servers you trust. A listed server decides which
 > scopes the sign-in asks for unless you set `scope`, and it receives the
@@ -186,7 +186,8 @@ Set `channel_scoped: false` when the server checks the asker and place on every 
 When all their relays set it, agents keep normal memory and sessions and can recall information in other channels.
 Existing conversations keep their limits until `/new`. Remove the key before rolling back to a release that rejects it.
 
-Only agents on Anthropic Managed Agents can use the relay.
+[Stricter rules](outside-people.md#signed-servers-on-openai-and-gemini) apply on OpenAI
+and Gemini.
 
 ### Prepare and check a signed receiver
 

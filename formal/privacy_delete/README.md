@@ -12,13 +12,17 @@ Run through `formal/check.sh`; CI pins these counts in `formal/expected.tsv`. Th
 
 | Model action | Code boundary |
 | --- | --- |
-| `CommitLocal` | `purge.py:498-511` locks the account and inserts the work item with `ensure_work` inside the local purge transaction. |
+| `CommitLocal` | `_purge_account_transaction` in `purge.py` locks the account and inserts the work item with `ensure_work` inside the local purge transaction. |
 | `Crash`, `Restart` | Process death and a later scheduler tick; durable rows remain. |
-| `RetryPending`, `NoSessions` | `purge.py` retries saved IDs and scans tenants again; an empty scan after acknowledgement permits queue removal. |
-| `EnumerationFailure`, `Enumerate` | `ma.py:438-447` lists tenant agents and sessions; `purge.py:648-665` retains work on an API error. |
-| `Remember` | `ma.py:449-450` calls the `purge.py:636-642` callback, which commits discovered IDs before MA deletion. |
-| `DeleteFailure`, `DeleteSuccess` | `ma.py:455-467` counts non-404 status errors; success and 404 both count as deleted. |
-| `Acknowledge` | `purge.py:644-648` removes a confirmed deleted ID in its own transaction. |
-| `Finish` | `purge.py:669-674` clears the work row only after all tenant scans succeed with no failed or pending IDs. |
+| `RetryPending`, `NoSessions` | `retry_account_session_delete` in `purge.py` retries saved IDs and scans tenants again; an empty scan after acknowledgement permits queue removal. |
+| `EnumerationFailure`, `Enumerate` | `delete_sessions_for_account` in `ma.py` lists tenant agents and sessions; `retry_account_session_delete` retains work on an API error. |
+| `Remember` | `delete_sessions_for_account` calls the `remember` callback, which commits discovered IDs before MA deletion. |
+| `DeleteFailure`, `DeleteSuccess` | `delete_sessions_for_account` counts non-404 status errors; success and 404 both count as deleted. |
+| `Acknowledge` | The `forget` callback removes a confirmed deleted ID in its own transaction. |
+| `Finish` | `finish_work` clears the work row only after all tenant scans succeed with no failed or pending IDs. |
+
+Only the scheduler's sweep takes the steps from `Enumerate` to `Finish`. The request that deletes the account ends after `CommitLocal`, the vaults and the personal memories. For the model that is the same as a crash after `CommitLocal`, so its states do not change.
+
+Deleting the account's vaults is not modelled. It runs before the steps for sessions, once in the request and again in each sweep until no vault is left. The row holds a "vaults owed" mark in the same JSON map, set in the local transaction and cleared once no vault is left, and `Finish` waits for it as it does for a pending session ID. `packages/core/tests/test_purge_vaults.py` covers that part.
 
 The old commit counterexample is replayed by `test_privacy_delete_can_retry_upstream_after_transient_failure`. Crash and partial-failure cases are replayed by `test_privacy_delete_crash_before_upstream_is_recovered_by_sweep`, `test_privacy_delete_recovers_after_upstream_success_crash`, and `test_privacy_delete_failed_session_stays_queued`. Those tests use an HTTP transport fake; they do not establish that MA always enumerates every relevant session. The model assumes a successful API enumeration is complete, 404 means gone, and a live scheduler eventually runs another tick. Those upstream and scheduling assumptions have not been checked against staging traces.

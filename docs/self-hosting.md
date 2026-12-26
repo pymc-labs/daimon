@@ -159,7 +159,9 @@ when you serve Discord. The bot must be able to read members, roles and server
 details.
 
 Keep the scheduler running even when no routine is due. It deletes expired
-lead evidence, compute machines and watch evidence on its own schedule.
+lead evidence, compute machines and watch evidence on its own schedule. It also
+finishes account deletions: only the scheduler deletes a person's conversations
+at Anthropic, and it retries any saved sign-ins and personal memories left there.
 
 ### Upgrade with private routine data
 
@@ -195,7 +197,7 @@ copied rows do not come back.
 
 ### Move agents' servers to connections
 
-An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. An upgrade moves nothing: agents keep their servers until you start the move. Start it within days, and before the next release. Until then nobody can replace such a server's key or sign in to it again on the agent. Whoever has to can add the server as a connection of their own.
+An outside server in an agent's definition becomes a [connection](connections.md) of the people who could ask that agent. An upgrade moves nothing: agents keep their servers until you start the move. Start it within days, and before the next release. Until then nobody can replace such a server's key, or sign in to it again or disconnect it on the agent. Whoever has to can add the server as a connection of their own.
 
 The move needs [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url).
 

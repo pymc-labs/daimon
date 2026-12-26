@@ -9,13 +9,12 @@ memory stays in Daimon's database.
 
 ## Start the harness with Compose
 
-The `harness` profile runs a pool manager next to the other services. It needs
+The `harness` profile runs a pool manager. It needs
 Docker Engine 26 or newer and a key for a model gateway such as OpenRouter. Run
 step 3 only after the [quickstart](quickstart.md) stack is up and its bot has
 joined a server, which creates the team.
 
-1. Add two lines to `.env`. Generate the token yourself; the harness checks
-   it. Check that `DAIMON_MCP__PUBLIC_URL` is an HTTPS address your Docker host
+1. Add two lines to `.env`. Generate the token yourself. Check that `DAIMON_MCP__PUBLIC_URL` is an HTTPS address your Docker host
    reaches, not the quickstart's `http://localhost:8765/mcp`.
 
    ```bash
@@ -39,38 +38,39 @@ joined a server, which creates the team.
    ```
 
 4. Mention the bot in a channel. A team with no provider key has its default
-   agents on the harness, so it answers. Otherwise add `--agent <name>` to
-   step 3, or pick a model with `/model` or the agent's panel.
+   agents on the harness, so it answers. Otherwise its own agents still answer:
+   add `--agent <name>` to step 3, or pick a model with `/model` or the agent's panel.
 
-Nothing else is merged by hand. The harness publishes no port, so only the
-Compose services reach `http://harness:8088`. Plain HTTP is safe there, and
-`--allow-insecure-http` permits it for internal names and private addresses
-only. Add `--tenant-id <uuid>` when Daimon has more than one team. Azure
-OpenAI works the same way: set `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY`
-instead of the gateway key.
+Only the Compose services reach `http://harness:8088`, so plain HTTP is safe
+there. `--allow-insecure-http` permits it for internal names and private
+addresses only. With more than one team, add `--tenant-id <uuid>`.
+Azure OpenAI works the same way: set `AZURE_OPENAI_ENDPOINT` and
+`AZURE_OPENAI_API_KEY` instead of the gateway key.
 
 ## Connect Daimon to a harness
 
 `daimon selfhosted init` stores an agent and an environment for a team. It
 reads the harness's model list into the team's catalog and stores the setup. It
 needs the database and the harness token, read from the variable named by
-`--auth-ref`. It never prints or stores the token. Run it again to update in
+`--auth-ref` and never printed or stored. Run it again to update in
 place. Outside Compose the harness URL must be HTTPS.
 
 On a team with no provider key it also seeds the default agents, so the
-first message is answered. It ends with one line for each thing left to do.
+first message is answered. On any other team, including one whose records show
+another provider, it leaves every agent as it is and names its own
+`self-hosted`. It ends by listing what is left to do.
 
 | Flag | Meaning |
 | --- | --- |
 | `--harness-url` | Required. The harness origin. |
 | `--database-url` | Required unless `DAIMON_DATABASE__URL` is set. |
-| `--tenant-id` | The team's ID. Optional when there is only one. |
+| `--tenant-id` | The team's ID. Optional when there is only one; with none, init makes the CLI's local team. |
 | `--default-model` | The `<provider>/<model>` new selections get. Optional when the harness offers one model. |
-| `--side-call-model` | The model for thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
-| `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
-| `--infrastructure-usd` | Your audited cost per model request, added to each request's bill. Default 0. |
+| `--side-call-model` | For thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
+| `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, checked and audited like an admin's change. |
+| `--infrastructure-usd` | Your audited cost per model request, added to each bill. Default 0. |
 | `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
-| `--name` | Default `default`. The environment takes the name `defaults/config.yaml` sets. |
+| `--name` | Default `default`, or `self-hosted` on a team with a provider key. The environment takes the name `defaults/config.yaml` sets. |
 | `--system-file` | Read the system prompt from a file. |
 | `--auth-ref` | A variable name, never its value. Default `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. |
 | `--allow-insecure-http` | Permit HTTP on internal names and private addresses. |
@@ -79,7 +79,7 @@ first message is answered. It ends with one line for each thing left to do.
 ## Choose the models a workspace offers
 
 A team offers every model its harness lists until an admin chooses some, in
-chat (confirming the card) or, for a Discord server, from the CLI.
+chat (confirming the card) or, on Discord, from the CLI.
 
 <!-- knowledge: web -->
 In the web app, an admin picks them under Providers in the workspace settings,
@@ -90,9 +90,9 @@ from a searchable list of the harness's current models, or turns on All models.
 daimon tenants backend-policy apply discord <guild-id> --actor-user <admin-user-id> --snapshot before.json --selfhosted-models 'openrouter/openai/*,local/qwen-coder' --yes
 ```
 
-`*` matches any part of an id, and `--selfhosted-models all` offers every model
-again; a list names at least one. A model off the list is never shown or
-picked, and a turn on it is refused, even for a pick saved earlier. `daimon tenants access-policy set --clear`
+`*` matches any part of an id; `--selfhosted-models all` offers every model
+again, and a list names at least one. A model off the list is never shown or
+picked, and a turn on it is refused, even for a saved pick. `daimon tenants access-policy set --clear`
 keeps a list unless you add `--drop-selfhosted-models`.
 
 ## What a turn reads
@@ -147,11 +147,12 @@ These variables of the `harness` service tune it; set one in
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `HARNESS_POOL_MAX_RUNNING` | 4 | Containers that run at once. An idle one is removed to make room; if all are busy the call is refused with `pool_full`. One still busy 15 minutes past its turns' deadlines counts as idle. |
+| `HARNESS_POOL_MAX_RUNNING` | 4 | Containers that run at once. An idle one is removed to make room; if all are busy, a new reply waits up to 15 seconds for one, then says to try again in a minute. One still busy 15 minutes past its turns' deadlines counts as idle. |
 | `HARNESS_POOL_IDLE_S` | 900 | Seconds without a turn before a container is removed. The conversation resumes on its next message. |
 | `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | 2048, 1, 512 | The limits of each container. |
 | `HARNESS_DISK_MB` | 10240 | The most one conversation's files take on disk. |
 | `HARNESS_POOL_KEEP_DAYS` | 30 | Days a conversation unused for that long is deleted with its volume. |
+| `HARNESS_DAIMON_MCP_URL` | `DAIMON_MCP__PUBLIC_URL` | Optional. The only address a reply's token for Daimon's tools is sent to. When unset, it goes to the address Daimon names in the turn. |
 | `HARNESS_POOL_EGRESS_ALLOW` | empty | Comma-separated `host:port` pairs a container may reach beyond public addresses. |
 | `HARNESS_PROVIDERS_FILE` | unset | A file that adds or overrides providers. Mount it in the override file; name keys by variable, never inline. Set a model's output limit as `max_output_tokens` under `[[provider.model]]` or `[provider.defaults]`; without one, replies stop at 8,192 tokens, or 32,000 for a reasoning model. |
 | `HARNESS_DEFAULT_PROVIDER` | the only provider | The provider a bare model id belongs to. |
@@ -160,7 +161,8 @@ These variables of the `harness` service tune it; set one in
 
 Daimon runs no web search of its own. A model searches only where its gateway
 has a search tool, which you name in the providers file with a price per
-search. Every model of the built-in `openrouter` provider searches. For
+search. Every model of the built-in `openrouter` provider searches, and agents use it
+unless `tool.web_search` is off. For
 another gateway:
 
 ```toml
@@ -180,13 +182,14 @@ web_search_price = "0.01"
   The setup's default fills in; a channel pin outranks the agent's.
 - **Where it applies.** A shared thread is one session for everyone. Its
   connectors use only the agent's own sign-ins, and Daimon's tools run as each
-  asker. A tool that needs approval, such as an `ask` rule, a connection's change or a
-  publishing confirmation, pauses for Daimon's Approve card. Replies run in the setup's
+  asker. A tool that needs approval, such as an `ask` rule, a connection's change or
+  publishing, pauses for Daimon's Approve card. Replies run in the setup's
   environment, so a channel with limited readers needs open
   internet access.
 - **Spend limit.** Each reply and side call checks the balance and limits
   first. A reply stops once its bill before markup, infrastructure included,
-  passes the setup's reply limit, or at its tool-call or time limit. A
+  passes the setup's reply limit, at its tool-call limit, or
+  at the time limit other agents have there, 45 minutes by default. A
   [long job](long-jobs.md) stops at its own limit.
   The daily limits above stop a team's turns on one model, and
   all teams' turns, for the day.
@@ -197,42 +200,39 @@ web_search_price = "0.01"
   estimate; own keys add provider charges.
   [Billing](billing.md#what-is-metered) says when a gateway record replaces one.
 - **Commands.** A command stops after 300 seconds, or its turn's limit, and at
-  the turn's deadline. Its processes, background ones included, are killed when
-  it ends.
+  the turn's deadline. Its processes, background ones too, end with it.
 - **Disk.** A conversation's files stay under `HARNESS_DISK_MB`. Over it,
   commands only read and delete; attachments are refused. A command or clone
   still writing stops within a second, plus two seconds per 100,000 files, as
   does one writing, even in the background, under 1 GiB free disk.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
-  sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
-  with an App token that ends with the reply. Only the harness holds it, adding
-  it to git's requests, so agent commands cannot read it. A server with a
-  `credential_ref` is called directly with the operator's own credential.
+  sees neither. A connector that fails leaves out only its own tools. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
+  with an App token that ends with the reply. Only the harness holds it,
+  so commands cannot read it. A server with a
+  `credential_ref` is called directly with the operator's credential.
 - **Skills.** Custom, channel, GitHub-synced and pinned library skills (copied
   once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only
   inside its workspace. Server skills are kept there too. Office skills are
   Daimon's open copies; skill settings apply.
-- **Agent edits.** Edits reach an open thread's next message in the same harness
+- **Agent edits.** Edits reach an open thread's next message in the same
   session; a running reply finishes unchanged, a message sent meanwhile waits. A
   new environment, account scope or archived agent needs a new session, which
   keeps up to 20 MiB of working files within one account scope.
-- **Files.** Files a person attaches, and the files of a conversation that moves
-  here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
+- **Files.** Files a person attaches, or that move here with a conversation, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
-  `~/.daimon/.env`, unless the `provider_keys_file` feature is off. Files the agent saves in its
+  `~/.daimon/.env` unless `provider_keys_file` is off. Files saved in its
   `outputs` folder are attached to its reply, then removed from the harness. A file
-  over 32 MB stays on the harness, and the reply says so.
+  over 32 MB stays on the harness; the reply says so.
 
 The pool adds these limits:
 
-- **Root on the host.** Whoever takes over the manager, which starts containers,
-  is root on the host. Rootless Docker narrows it.
-- **Public internet.** A container can send its own data to any public address
+- **Root on the host.** Whoever takes over the manager, which starts containers, is root on the host. Rootless Docker narrows it.
+- **Public internet.** A container can send data to any public address
   on ports 80 and 443, or in names resolved by the host's DNS. Tools that ignore
-  proxy variables, SSH git remotes and raw sockets have no network. A container
-  holds 64 connections at most; an idle one closes after five minutes. Unknown
+  proxy variables, SSH git remotes and raw sockets get no network. A container
+  holds 64 connections; idle ones close after five minutes. Unknown
   names are refused.
 - **Shared host.** Containers share the kernel.
 - **Restarts.** Stopping the manager removes every container and ends running
@@ -299,12 +299,12 @@ authenticated `/v0/*` requests. Use private ingress and a bearer token.
   every provider. Startup refuses file-backed credentials, certificate
   paths and tool-readable files on external mounts.
 - **Storage.** Mount a persistent home at `/home/harness` and run one worker
-  per home. Keep the image's tini process as PID 1 in custom entrypoints.
+  per home. Keep the image's tini as PID 1 in custom entrypoints.
 - **Sessions.** The default `HARNESS_SESSION_MODE=single` binds the first
   session and answers other IDs with 409. In either mode, a `/proc` mounted
   with `hidepid` must add `gid=60002`, or startup refuses it. Multi-session mode
   needs `hidepid=2,gid=60002` process visibility and shared scratch directories,
-  including `/tmp`, `/var/tmp` and `/dev/shm`, that tools cannot write. Startup
+  including `/tmp`, `/var/tmp` and `/dev/shm`, that tools cannot write; startup
   refuses it otherwise.
 - **Checkpoints.** Ephemeral sandboxes need Blob checkpoints. Set
   `HARNESS_CHECKPOINT_ACCOUNT_URL` and `HARNESS_CHECKPOINT_CONTAINER` to an existing private container, grant the
