@@ -1019,8 +1019,8 @@ async def test_an_approval_tool_sent_through_call_tool_is_refused_at_once(inner:
         return "approved"
 
     expected = (
-        f"Call {inner} directly, not through call_tool: it is listed under its own "
-        "name so the person can approve it. Nothing was done."
+        f"{inner} can't run through call_tool. If it is listed under its own name, call it "
+        "directly; if it is not listed, it is not available here. Nothing was done."
     )
     assert proxy_refusal(inner) == expected
     for decide in (

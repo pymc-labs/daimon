@@ -80,7 +80,7 @@ async def test_search_still_finds_gated_tools() -> None:
 async def test_call_tool_refuses_gated_tool(name: str) -> None:
     mcp = _server()
     async with Client(mcp) as client:
-        with pytest.raises(ToolError, match=f"Call {name} directly"):
+        with pytest.raises(ToolError, match=f"{name} can't run through call_tool"):
             await client.call_tool("call_tool", {"name": name, "arguments": {}})
     assert mcp.calls == [], "a proxied gated call must not reach the tool"  # pyright: ignore[reportAttributeAccessIssue]
 

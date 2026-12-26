@@ -291,7 +291,7 @@ async def test_a_proxied_call_to_a_tool_that_waits_for_approval_says_when_it_is_
     async with Client(mcp) as client:
         message = await _error(client, "call_tool", {"name": call[0], "arguments": call[1]})
     assert (OFF in message) is says_off, message
-    assert ("directly, not through call_tool" in message) is not says_off, message
+    assert ("can't run through call_tool" in message) is not says_off, message
 
 
 async def test_an_agent_key_when_its_channel_turns_the_feature_off_is_refused(

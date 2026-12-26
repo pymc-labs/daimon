@@ -50,7 +50,7 @@ from daimon.core.defaults.spec_merge import (
     merge_tools_with_ma,
 )
 from daimon.core.errors import SpecError
-from daimon.core.features.model_input import guidance_applies
+from daimon.core.features.model_input import MEMORY_KEYS, guidance_applies, memory_applies
 from daimon.core.features.snapshot import Sessions, resolve_agent_features
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
@@ -313,7 +313,7 @@ async def _with_guidance(
         settings,
         tenant_id=tenant_id,
         agent_id=agent_id,
-        keys=("guidance",),
+        keys=("guidance", *MEMORY_KEYS),
         spec_values=spec.features,
     )
     guidance = guidance_applies(isolated=spec.isolated, features=features)
@@ -322,6 +322,7 @@ async def _with_guidance(
         guidance=guidance,
         isolated=spec.isolated,
         new_tools=has_new_own_tools_in([dict(tool) for tool in spec.tools or ()]),
+        memory=memory_applies(features),
     )
     return spec.model_copy(update={"system": system})
 

@@ -146,6 +146,12 @@ Regenerate with `uv run pytest packages/adapters/mcp/tests/test_tool_schema_snap
 CI's `conventions` job (`scripts/check_conventions.py`) enforces the changelog,
 migration and generated-page rules in `AGENTS.md`; each failure names the section.
 
+The `Rules check` workflow (`scripts/ci/rules_check.py`) has a model read each pull request
+from a branch of this repository against `AGENTS.md` and this page. It keeps one comment up
+to date, with the rule, the file and the line of each finding, and posts nothing when it finds
+nothing. When it could not check a push, the comment says why. It is advice: fix a finding, or
+leave it when it is wrong. Drafts and forks are skipped.
+
 CI splits the Postgres-backed pytest run into parallel jobs, and the largest
 suites (`core`, `mcp`, `discord`) into shards by test file with
 `-p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=S --ci-shard-index=N --ci-shard-count=M`.
