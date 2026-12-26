@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from daimon.core.stores.turn_origins import get_active_origin
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import SHELL_UNATTENDED, AdmissionDenied
 from daimon.core.turn.unattended import (
     provider_origin,
     require_native_unattended_capabilities,
@@ -56,7 +56,7 @@ def test_gated_mcp_runs_unattended_and_hosted_shell_needs_the_sandbox_opt_in(
     opted_in = capability_policy(entry).allow_builtins
     spec = _spec(ToolSpec(name="web_search", kind="builtin", permission="auto"))
     if hosted_shell and not opted_in:
-        with pytest.raises(AdmissionDenied, match="Automatic sandbox"):
+        with pytest.raises(AdmissionDenied, match=SHELL_UNATTENDED):
             _check(spec, profile, entry, gated=True)
     else:
         _check(spec, profile, entry, gated=True)
