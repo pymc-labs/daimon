@@ -41,6 +41,8 @@ _MAY_HAVE_STARTED: Final = ("transient_network", "upstream", "overloaded")
 USAGE_EVENT_GAP_S: Final = 20.0
 """A saved healthy stream's longest usage gap was 4s; allow 16s more."""
 USAGE_UNREADABLE_S: Final = 120.0
+RUN_ID_SAVE_GRACE_S: Final = 5.0
+"""Maximum time to finish saving an accepted run id during shutdown."""
 
 type Outcome = Literal["done", "stopped", "over_budget", "timed_out", "failed"]
 
@@ -237,11 +239,17 @@ class NeonWorker:
         try:
             saved: asyncio.Future[None] = asyncio.ensure_future(order.holds(environment, run_id))
             cancelled = False
+            save_deadline = time.monotonic() + RUN_ID_SAVE_GRACE_S
             while not saved.done():
                 try:
-                    await asyncio.shield(saved)
+                    await asyncio.wait_for(
+                        asyncio.shield(saved), timeout=max(0, save_deadline - time.monotonic())
+                    )
                 except asyncio.CancelledError:
                     cancelled = True
+                except TimeoutError:
+                    saved.cancel()
+                    raise asyncio.CancelledError from None
             saved.result()
             if cancelled:
                 raise asyncio.CancelledError

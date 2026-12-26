@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.github_reviews import workers
 from daimon.core.github_reviews.client import RepoFile, pack
 from daimon.core.github_reviews.workers import PACKAGE_SITES, NeonWorker, NotStarted, Order
 from daimon.core.stores.github_asks import Step
@@ -370,3 +371,30 @@ async def test_shutdown_after_create_waits_for_the_run_id_to_be_saved(
     with pytest.raises(asyncio.CancelledError):
         await work
     assert saved == ["run-1"], "the run id survives shutdown after create answered"
+
+
+async def test_stalled_run_id_save_has_a_bounded_shutdown(
+    committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(workers, "RUN_ID_SAVE_GRACE_S", 0.02, raising=False)
+    sm, google = committing_sessionmaker, FakeTransport()
+    google.responses = [run("in_progress")]
+    holding = asyncio.Event()
+    release = asyncio.Event()
+
+    async def holds(_environment: str, run_id: str | None) -> None:
+        if run_id is not None:
+            holding.set()
+            await release.wait()
+
+    work = asyncio.create_task(
+        NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(replace(await order(sm), holds=holds))
+    )
+    await asyncio.wait_for(holding.wait(), 1)
+    work.cancel()
+    await asyncio.sleep(0.06)
+    ended_before_release = work.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(work, 1)
+    assert ended_before_release, "shutdown cannot wait for an unresponsive database save"
