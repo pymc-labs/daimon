@@ -85,6 +85,11 @@ def is_id(platform: str, user_id: str) -> bool:
     return PEOPLE[platform].pattern.fullmatch(user_id) is not None
 
 
+def with_asker(said: Iterable[str], user_id: str) -> tuple[str, ...]:
+    """The people named, where "me" is the person asking."""
+    return tuple(user_id if who.strip().casefold() == "me" else who for who in said)
+
+
 def can_name(platform: str, said: str) -> bool:
     """Whether `said` is a way to name a person there. A name may still be nobody's."""
     return is_id(platform, said) or (PEOPLE[platform].by_name and bool(said.strip()))

@@ -22,6 +22,7 @@ from daimon.core.connections import messages
 from daimon.core.connections.manage_card import WHICH_ADMINS
 from daimon.core.connections.messages import AdminKind, Kind
 from daimon.core.connections.model import ADMIN_ONLY, Done, Refused
+from daimon.core.connections.people import with_asker
 from daimon.core.stores.identity import find_platform_principal
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -114,7 +115,8 @@ async def pick_message_admins_impl(
         raise ToolError(ADMIN_ONLY)
     if not people:
         raise ToolError(WHICH_ADMINS)
-    accounts = await _accounts(runtime, auth, people)
+    named = with_asker(people, actor.person.platform_user_id)
+    accounts = await _accounts(runtime, auth, named)
     async with runtime.session_factory.begin() as session:
         if not await messages.available(session, actor.person.tenant_id):
             raise ToolError(_OFF_HERE)
@@ -170,7 +172,8 @@ def register_connection_message_tools(mcp: FastMCP, runtime: McpRuntime) -> None
             ),
         ],
         people: Annotated[
-            tuple[str, ...], Field(description="The admins, named as in share_connection.")
+            tuple[str, ...],
+            Field(description='The admins, named as in share_connection, or "me".'),
         ],
         stop: Annotated[
             bool, Field(description="True for these admins to stop getting it.")

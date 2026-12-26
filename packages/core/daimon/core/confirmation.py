@@ -157,6 +157,8 @@ class ConfirmationPrompt(BaseModel):
     requester_platform_user_id: str
     requester_display_name: str | None = None
     expires_at: datetime
+    # The lines above Details already say what a decision needs, so the web app folds Details.
+    fold_details: bool = Field(default=False, exclude_if=lambda value: not value)
     # Opt-in only: legacy prompts and their rendered cards stay unchanged.
     admin: bool = Field(default=False, exclude_if=lambda value: not value)
     configuration: ConfigurationReference | None = Field(
@@ -968,6 +970,7 @@ def prompt_for_tool_call(
         detail_lines=detail_lines,
         requester_platform_user_id=requester_platform_user_id,
         expires_at=now + timeout,
+        fold_details=call.tool_name in CONNECTION_CARD_TOOLS and own_server,
         # Every publish: a slug-only notebook re-upload can land on an existing
         # permanent or editable notebook, which the call's own flags don't show.
         lasting_public_link=publishing,

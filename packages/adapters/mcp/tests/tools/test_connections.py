@@ -554,3 +554,5 @@ async def test_a_person_chooses_their_messages_and_an_admin_who_gets_the_rest(
     assert "does not get share requests" in await pick(scene.admin, "111", stop=True)
     dropped = await ask(scene.admin)
     assert dropped.who_gets is not None and dropped.who_gets[0].people == []
+    asker = replace(scene.admin, platform_user_id="111")
+    assert "gets share requests" in await pick(asker, "me")

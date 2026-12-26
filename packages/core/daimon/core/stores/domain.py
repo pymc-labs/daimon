@@ -2181,6 +2181,7 @@ class WebApprovalCard(BaseModel):
     title: str
     consequence: str | None = None
     details: tuple[str, ...] = ()
+    fold_details: bool = False
     footer: str | None = None
     always_allowed: bool = False
 

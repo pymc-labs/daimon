@@ -18,7 +18,7 @@
         "type": "string"
       },
       "people": {
-        "description": "The admins, named as in share_connection.",
+        "description": "The admins, named as in share_connection, or \"me\".",
         "items": {
           "type": "string"
         },

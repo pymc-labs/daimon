@@ -44,8 +44,8 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
           <div className="text-sm font-medium">{card.title}</div>
           {card.consequence && <p className="mt-0.5 whitespace-pre-line text-sm text-muted-foreground">{card.consequence}</p>}
           {card.details.length > 0 && (
-            // Behind Details, as in chat; open only where the card says nothing else.
-            <details open={!card.consequence} className="group mt-2">
+            // Closed only where the lines above already say what a decision needs.
+            <details open={!card.fold_details} className="group mt-2">
               <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-sm text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
                 <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />Details
               </summary>
