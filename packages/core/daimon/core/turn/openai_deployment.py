@@ -430,6 +430,10 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
             return False
         if kind == "skill" and (id_ in copied or (copying and id_ is None)):
             return True
+        if kind == "artifact":
+            # Input files this host uploads (the agent's keys file, files carried from an
+            # earlier agent) and mounts; published artifacts go through the driver's session.
+            return id_ is None or id_.startswith("file:")
         if kind == "session":
             # The host driver obtains existing sessions from its persisted scoped
             # binding; creation publishes the acknowledged native identity there.
