@@ -473,21 +473,6 @@ async def _debit(
     )
 
 
-async def owned(session: AsyncSession, ask_id: uuid.UUID, *, owner: uuid.UUID) -> bool:
-    """Lock a running ask through publication so recovery cannot take it mid-post."""
-    return (
-        await session.scalar(
-            select(GithubAsk.id)
-            .where(
-                GithubAsk.id == ask_id,
-                GithubAsk.state == "running",
-                GithubAsk.lease_owner == owner,
-            )
-            .with_for_update()
-        )
-    ) is not None
-
-
 async def charge_reserve(
     session: AsyncSession,
     ask_id: uuid.UUID,

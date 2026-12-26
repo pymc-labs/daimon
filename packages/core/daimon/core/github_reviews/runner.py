@@ -106,8 +106,6 @@ class ReviewRunner:
     worker: Worker
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     heartbeat_s: float = 5.0
-    grace_s: float = 30.0
-    """How long `close` waits for the model runs to end and say what they cost."""
     waits_s: Sequence[float] = (1, 4, 15, 40, 120, 300)
     owner: uuid.UUID = field(default_factory=uuid.uuid4)
     tasks: dict[uuid.UUID, asyncio.Task[None]] = field(

@@ -328,3 +328,19 @@ async def test_what_a_dead_process_left_is_cleared_by_its_ids(
     else:
         assert confirmed
     assert google.deleted_environments == ["environment-1"], "and the code is deleted"
+
+
+async def test_shutdown_before_create_deletes_its_sandbox(
+    committing_sessionmaker: Sessions,
+) -> None:
+    sm, google = committing_sessionmaker, FakeTransport()
+
+    async def holds(_environment: str, _run_id: str | None) -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await NeonWorker(google, sm, SETTINGS, poll_s=0.01).run(
+            replace(await order(sm), holds=holds)
+        )
+    assert google.requests == []
+    assert google.deleted_environments == ["environment-1"]

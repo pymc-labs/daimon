@@ -124,6 +124,7 @@ class NeonWorker:
             else {"allowlist": [{"domain": site} for site in PACKAGE_SITES]}
         )
         keep_environment = False
+        create_started = False
         try:
             environment = await transport.create_environment({"network": network})
         except ProviderError as error:
@@ -163,6 +164,7 @@ class NeonWorker:
             }
             try:
                 order.creating()
+                create_started = True
                 made = await transport.create(request)
             except ProviderError as error:
                 if error.category in _MAY_HAVE_STARTED:
@@ -170,7 +172,7 @@ class NeonWorker:
                 raise _unpaid(error) from error
             return await self._follow(transport, order, environment, str(made["id"]), started)
         except asyncio.CancelledError:
-            keep_environment = True
+            keep_environment = create_started
             raise
         finally:
             if not keep_environment:

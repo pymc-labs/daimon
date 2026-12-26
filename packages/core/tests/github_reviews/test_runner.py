@@ -182,7 +182,6 @@ class World:
             model,
             clock=lambda: self.now,
             heartbeat_s=0.02,
-            grace_s=0.5,
             waits_s=(0, 0),
         )
 
@@ -643,7 +642,6 @@ async def test_a_run_interrupted_by_shutdown_is_resumed(world: World) -> None:
     ask_id = await world.ask()
     model = Model([], hangs=True)
     runner = world.runner(model)
-    runner.grace_s = 0.05
     await world.started(runner, model)
     while (await world.row(ask_id)).run_id is None:
         await asyncio.sleep(0.01)
