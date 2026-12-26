@@ -477,9 +477,12 @@ def _assert_pageless(tools: list[mt.Tool]) -> None:
     watch = {t.name: t for t in tools if t.name in ("create_watch", "rotate_watch_key")}
     assert set(watch) == {"create_watch", "rotate_watch_key"}, "the watch tools stay listed"
     for tool in watch.values():
-        text = json.dumps(tool.inputSchema) + (tool.description or "")
+        text = json.dumps(tool.input_schema) + (tool.description or "")
         assert not re.search("page|artifact", text, re.I), f"{tool.name} names pages: {text}"
-    assert watch["create_watch"].inputSchema["properties"]["source"]["enum"] == ["poll", "callback"]
+    assert watch["create_watch"].input_schema["properties"]["source"]["enum"] == [
+        "poll",
+        "callback",
+    ]
 
 
 async def test_watch_tools_name_no_pages_where_artifacts_is_off(
@@ -493,7 +496,7 @@ async def test_watch_tools_name_no_pages_where_artifacts_is_off(
         [before] = [t for t in await client.list_tools() if t.name == "create_watch"]
         await _set(sessionmaker, tenant_id, "artifacts", "off")
         after = await client.list_tools()
-    assert "page_event" in before.inputSchema["properties"]["source"]["enum"], "pages are on"
+    assert "page_event" in before.input_schema["properties"]["source"]["enum"], "pages are on"
     _assert_pageless(after)
 
 

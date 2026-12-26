@@ -35,8 +35,8 @@ from pydantic import Field, JsonValue, PrivateAttr, ValidationError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 CONNECTION_TOOLS: Final = CONNECTION_USE_TOOLS
-READS: Final = ToolAnnotations(readOnlyHint=True)
-CHANGES: Final = ToolAnnotations(readOnlyHint=False, destructiveHint=True)
+READS: Final = ToolAnnotations(read_only_hint=True)
+CHANGES: Final = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 HUB_INSTRUCTION: Final = (
     "If you have connections, what_can_i_use shows them; a connection's tool you do not see "
@@ -206,7 +206,7 @@ class _Verbatim(ToolResult):
     _raw: CallToolResult = PrivateAttr()
 
     def __init__(self, raw: CallToolResult) -> None:
-        super().__init__(content=[TextContent(type="text", text="")])
+        super().__init__(content=[TextContent(type="text", text="")], is_error=raw.is_error)
         self._raw = raw
 
     def to_mcp_result(self) -> CallToolResult:  # pyright: ignore[reportIncompatibleMethodOverride]

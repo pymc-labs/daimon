@@ -8,6 +8,7 @@ from daimon.core.stores.security_audit import list_events
 from daimon.testing.factories import make_account, make_tenant
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.tools.base import ToolResult
 
 from .harness import auth_identity
 
@@ -237,6 +238,27 @@ async def test_tool_crash_is_error_not_authorization_denial(committing_sessionma
     assert len(errors) == 1 and errors[0].outcome == "error"
     assert errors[0].reason == "tool_error"
     assert "private failure detail" not in str(errors)
+
+
+async def test_a_tool_that_answers_with_an_error_result_is_audited_as_an_error(
+    committing_sessionmaker,
+):
+    tenant, account = uuid.uuid4(), uuid.uuid4()
+    await seed_identity(committing_sessionmaker, tenant, account)
+    server = make_audited_server(committing_sessionmaker, tenant, account)
+
+    @server.tool
+    async def answers_badly() -> ToolResult:
+        return ToolResult(content="could not do that", is_error=True)
+
+    async with Client(server) as client:
+        answered = await client.call_tool("answers_badly", {}, raise_on_error=False)
+    assert answered.is_error
+    await drain(server)
+    async with committing_sessionmaker() as session:
+        rows = await list_events(session, tenant_id=tenant)
+    [row] = [row for row in rows if row.tool_name == "answers_badly"]
+    assert (row.outcome, row.reason) == ("error", "tool_error")
 
 
 async def test_pending_audit_limit_logs_overflow_and_tracks_tasks(

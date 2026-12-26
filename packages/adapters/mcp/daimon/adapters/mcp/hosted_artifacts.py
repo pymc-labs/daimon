@@ -156,7 +156,7 @@ def _bounded_image_block(content: bytes, content_type: str) -> ImageContent | No
             return ImageContent(
                 type="image",
                 data=encoded.decode("ascii"),
-                mimeType=content_type,
+                mime_type=content_type,
             )
         width, height = image.size
         if max(width, height) <= 128:

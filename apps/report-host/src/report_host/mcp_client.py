@@ -8,7 +8,7 @@ instance state, so one client object can safely serve many reports at once
 with no chance of one report's calls being billed or attributed to another.
 
 Transport shape: a fresh streamable-HTTP MCP session is opened per call, one
-``httpx.AsyncClient`` per call carrying that call's own ``Authorization``
+``httpx2.AsyncClient`` per call carrying that call's own ``Authorization``
 header. An early throwaway prototype measured roughly one second of overhead
 per call and judged it acceptable at a two-second poll interval; nothing
 about this module's scope changes that trade-off, so the shape is kept
@@ -40,9 +40,11 @@ from decimal import Decimal
 from typing import IO, cast
 
 import httpx
+import httpx2
 from mcp import ClientSession
 from mcp import types as mcp_types
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
 
 log = logging.getLogger(__name__)
 
@@ -175,14 +177,14 @@ def _first_text(result: mcp_types.CallToolResult) -> str:
 
 
 def _decode_tool_result(tool: str, result: mcp_types.CallToolResult) -> dict[str, object]:
-    if result.isError:
+    if result.is_error:
         text = _first_text(result)
         if _BUNDLE_EXPIRED_TEXT in text:
             raise BundleExpiredError(text)
         if _SKILL_GONE_TEXT in text:
             raise SkillGoneError(text)
         raise SeamError(f"{tool}: {text}")
-    structured = result.structuredContent
+    structured = result.structured_content
     if isinstance(structured, dict):
         return cast("dict[str, object]", structured)
     text = _first_text(result)
@@ -213,7 +215,7 @@ class SeamClient:
         mcp_url: str,
         http_client: httpx.AsyncClient,
         max_bundle_bytes: int = 25 * 1024 * 1024,
-        transport: httpx.AsyncBaseTransport | None = None,
+        transport: httpx2.AsyncBaseTransport | None = None,
     ) -> None:
         self._mcp_url = mcp_url
         self._bundles_url = str(httpx.URL(mcp_url).copy_with(path="/bundles"))
@@ -226,29 +228,30 @@ class SeamClient:
     ) -> dict[str, object]:
         headers = {"Authorization": f"Bearer {token}"}
         log.debug("seam call tool=%s handle=%s", tool, arguments.get("handle"))
+        statuses: list[int] = []
+
+        async def note_status(response: httpx2.Response) -> None:
+            statuses.append(response.status_code)
+
         try:
             async with (
-                httpx.AsyncClient(
-                    transport=self._transport, headers=headers, follow_redirects=True
+                httpx2.AsyncClient(
+                    transport=self._transport,
+                    headers=headers,
+                    follow_redirects=True,
+                    event_hooks={"response": [note_status]},
                 ) as call_client,
-                streamable_http_client(self._mcp_url, http_client=call_client) as streams,
+                streamable_http_client(self._mcp_url, http_client=call_client) as (read, write),
+                ClientSession(read, write) as session,
             ):
-                # mcp 1.x yields a 3-tuple (read, write, get_session_id); 2.x
-                # narrowed this to a 2-tuple (read, write). Index rather than
-                # destructure so a resolver drift past the pyproject pin
-                # (mcp>=1.27,<2) fails loudly there, not as a bare
-                # `ValueError: not enough values to unpack` at runtime.
-                read, write = streams[0], streams[1]
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    result = await session.call_tool(tool, arguments)
-        except* httpx.HTTPStatusError as eg:
+                await session.initialize()
+                result = await session.call_tool(tool, arguments)
+        except* (MCPError, httpx2.HTTPError) as eg:
             err = _flatten_first(eg)
-            if err.response.status_code == 401:
+            # MCP SDK 2 turns an HTTP error status into a bare protocol error
+            # that carries no status, so the 401 is read off the response.
+            if 401 in statuses:
                 raise SeamUnauthorizedError(f"seam rejected the bearer for {tool}") from err
-            raise SeamError(f"{tool} transport error: {err}") from err
-        except* httpx.HTTPError as eg:
-            err = _flatten_first(eg)
             raise SeamError(f"{tool} transport error: {err}") from err
         return _decode_tool_result(tool, result)
 

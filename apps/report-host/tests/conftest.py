@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
 from mcp import types as mcp_types
+from mcp.server import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
@@ -40,7 +42,7 @@ class _StreamableHTTPEndpoint:
         self._manager = manager
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self._manager.handle_request(scope, receive, send)
+        await self._manager.asgi_app(scope, receive, send)
 
 
 def _build_fake_seam(
@@ -64,27 +66,38 @@ def _build_fake_seam(
     ``SeamClient`` built with the same transport for both its MCP session and
     its plain-HTTP client can exercise ``push_bundle`` against this fake too.
     """
-    server = Server("fake-seam")
 
-    @server.call_tool()
-    async def handle_call_tool(  # pyright: ignore[reportUnusedFunction]
-        name: str, arguments: dict[str, object]
-    ) -> dict[str, object]:
+    async def handle_call_tool(
+        _ctx: ServerRequestContext[None], params: mcp_types.CallToolRequestParams
+    ) -> mcp_types.CallToolResult:
+        arguments = params.arguments or {}
         if captured_arguments is not None:
-            captured_arguments[name] = arguments
-        behavior = behaviors[name]
-        return behavior(arguments)
+            captured_arguments[params.name] = arguments
+        try:
+            data = behaviors[params.name](arguments)
+        except Exception as exc:
+            return mcp_types.CallToolResult(
+                content=[mcp_types.TextContent(text=str(exc))], is_error=True
+            )
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(text=json.dumps(data))], structured_content=data
+        )
 
-    @server.list_tools()
-    async def handle_list_tools() -> list[mcp_types.Tool]:  # pyright: ignore[reportUnusedFunction]
-        # No outputSchema: the mcp client's own call_tool() fetches this list
-        # to validate structuredContent against a declared schema, and skips
-        # validation entirely when a tool has none — exactly what these tests
+    async def handle_list_tools(
+        _ctx: ServerRequestContext[None], _params: mcp_types.PaginatedRequestParams | None
+    ) -> mcp_types.ListToolsResult:
+        # No output schema: the mcp client's own call_tool() fetches this list
+        # to validate structured content against a declared schema, and skips
+        # validation entirely when a tool has none, which is what these tests
         # want, since they assert on the client's own decoding, not a schema.
-        return [
-            mcp_types.Tool(name=name, inputSchema={"type": "object", "properties": {}})
-            for name in behaviors
-        ]
+        return mcp_types.ListToolsResult(
+            tools=[
+                mcp_types.Tool(name=name, input_schema={"type": "object", "properties": {}})
+                for name in behaviors
+            ]
+        )
+
+    server = Server("fake-seam", on_call_tool=handle_call_tool, on_list_tools=handle_list_tools)
 
     manager = StreamableHTTPSessionManager(app=server, stateless=True)
     routes = [Route("/mcp", endpoint=_StreamableHTTPEndpoint(manager))]

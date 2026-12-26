@@ -8,10 +8,23 @@ annotations stay as they are, since an approved watch pins them (`catalogue_dige
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import Final
 
 from fastmcp.server.transforms import GetToolNext, Transform
 from fastmcp.tools.base import Tool
 from fastmcp.utilities.versions import VersionSpec
+
+#: The tools only the Discord and Slack sign-in addresses offer. The rest take
+#: `DAIMON_TOOL_TITLES`.
+HUB_ONLY_TOOL_TITLES: Final[Mapping[str, str]] = {
+    "allow_document_edits": "Allow edits to a document",
+    "check_change": "Check a change",
+    "confirm_change": "Confirm a change",
+    "confirm_sensitive_change": "Confirm a sensitive change",
+    "describe_daimon": "Describe an agent",
+    "list_daimons": "List agents",
+    "stop_document_edits": "Stop edits to a document",
+}
 
 
 class ToolTitles(Transform):

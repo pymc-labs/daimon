@@ -41,9 +41,7 @@ class HarnessCallMiddleware(Middleware):
         ctx = context.fastmcp_context
         request = ctx.request_context if ctx is not None else None
         meta = request.meta if request is not None else None
-        # A model on FastMCP 3, a plain dict on FastMCP 4.
-        extra = meta if meta is None or isinstance(meta, dict) else meta.model_extra
-        key = requested_call_key(extra) if extra else None
+        key = requested_call_key(meta) if meta else None
         call = (
             None
             if key is None

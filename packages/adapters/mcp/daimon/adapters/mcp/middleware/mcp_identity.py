@@ -267,7 +267,7 @@ class IdentityMiddleware(Middleware):
         with capture_decision() as decision:
             try:
                 result = await self._resolve_request(context, call_next)
-                if getattr(result, "isError", False) is True and decision.reason in {
+                if getattr(result, "is_error", False) is True and decision.reason in {
                     "completed",
                     "policy_allow",
                 }:

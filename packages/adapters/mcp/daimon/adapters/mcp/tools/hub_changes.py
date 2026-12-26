@@ -38,7 +38,7 @@ def app_asks(ctx: Context) -> bool:
     terminal new enough to honour the mark. An app built on its SDK can answer by itself."""
     request = ctx.request_context
     meta = None if request is None else request.meta
-    if meta is None or "claudecode/toolUseId" not in (meta.model_extra or {}):
+    if meta is None or "claudecode/toolUseId" not in meta:
         return False
     client = _CLAUDE_CODE.match(get_http_headers(include={"user-agent"}).get("user-agent", ""))
     return client is not None and tuple(map(int, client.groups())) >= _FIRST_THAT_ASKS

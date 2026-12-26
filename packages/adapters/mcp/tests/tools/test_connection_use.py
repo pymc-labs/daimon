@@ -1576,3 +1576,20 @@ async def test_a_skill_is_copied_only_from_a_connection_everyone_has(scene: Scen
             )  # fmt: skip
         said = await refusal()  # the server has no such skill
         assert (said == connection_use.NOT_SHARED) is (audience == "person"), (audience, said)
+
+
+async def test_a_connections_error_answer_stays_an_error_in_the_result_daimon_audits() -> None:
+    from daimon.adapters.mcp import connection_tools
+    from mcp.types import CallToolResult, TextContent
+
+    raw = CallToolResult(content=[TextContent(type="text", text="nope")], is_error=True)
+
+    class Source:
+        names = ("Example",)
+
+        async def call(self, *_: object) -> dict[str, object]:
+            return raw.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    answered = await connection_tools.run(Source(), "find", {}, None)  # type: ignore[arg-type]
+    assert answered.is_error is True
+    assert answered.to_mcp_result().is_error is True

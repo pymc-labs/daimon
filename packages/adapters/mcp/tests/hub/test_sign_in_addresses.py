@@ -104,5 +104,12 @@ async def test_only_the_listed_apps_can_take_a_sign_in_back(platform: str) -> No
                     assert "/consent" in answer.headers["location"], "the person is asked first"
                 else:
                     assert answer.status_code == 400, f"{platform} accepted {address}"
-                    assert "does not match allowed patterns" in answer.json()["error_description"]
+                    # A plain-http address that is not on this computer is refused first, as a
+                    # kind of app that may not use it; the list would refuse it too.
+                    reason = (
+                        "is not allowed for application_type"
+                        if address == "http://chatgpt.com/connector/oauth/abc123"
+                        else "does not match allowed patterns"
+                    )
+                    assert reason in answer.json()["error_description"]
                     assert "location" not in answer.headers, "the browser is sent nowhere"

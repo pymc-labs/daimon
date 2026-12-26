@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import httpx
+import httpx2
 import pytest
 from daimon_harness import service
 from daimon_harness.credentials import VIRTUAL_ENV, mcp_headers, mcp_origin, turn_credentials
@@ -444,17 +445,17 @@ async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monke
 
     def invalid_response(request):
         assert request.headers["Authorization"] == secret
-        return httpx.Response(
+        return httpx2.Response(
             200,
             json={
                 "jsonrpc": "2.0",
-                "id": 0,
+                "id": json.loads(request.content)["id"],
                 "result": {"echo": secret},
             },
         )
 
     def client_factory(**kwargs):
-        return httpx.AsyncClient(transport=httpx.MockTransport(invalid_response), **kwargs)
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(invalid_response), **kwargs)
 
     monkeypatch.setattr(tools, "bound_mcp_http_client", client_factory)
     with caplog.at_level(logging.WARNING), pytest.raises(HarnessError) as refused:
@@ -462,9 +463,9 @@ async def test_real_mcp_initialization_failure_logs_are_redacted(tmp_path, monke
     assert refused.value.kind == DAIMON_UNREACHABLE, "the reply ends, and says why"
     shown = "".join(traceback.format_exception(refused.value))
     assert "synthetic-mcp-initialization-secret" not in shown
-    assert "mcp.unavailable server=daimon-mcp error=ValidationError" in caplog.text
+    assert "mcp.unavailable server=daimon-mcp error=ExceptionGroup" in caplog.text
     assert "synthetic-mcp-initialization-secret" not in caplog.text
-    assert "[redacted]" in caplog.text
+    # The log names only the error's class, so no text of the reply reaches it to be redacted.
 
 
 def test_log_redaction_covers_other_turns_and_exception_tracebacks(caplog):

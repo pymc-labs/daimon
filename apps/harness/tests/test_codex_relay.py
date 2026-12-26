@@ -313,7 +313,11 @@ async def test_mcp_policy_mapping_keeps_original_server_tool_identity(
                 SimpleNamespace(
                     name=name,
                     description="echo",
-                    inputSchema={"type": "object", "properties": {}, "additionalProperties": False},
+                    input_schema={
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
                 )
             ]
 
