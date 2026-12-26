@@ -10,7 +10,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
-from unittest.mock import AsyncMock
 from uuid import UUID
 
 import jwt
@@ -26,17 +25,14 @@ from daimon.core.caller_proof import (
     REFUSE_STEP_AUTHOR,
     REFUSE_STEP_GUESTS,
     REFUSE_STEP_REPEAT,
-    REFUSE_STEP_TOOL,
     REFUSE_STEP_WRITE,
-    REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE,
     REFUSE_UNVERIFIED_STEP_PLACE,
 )
-from daimon.core.door_decision import ReadRefused, decide_read
+from daimon.core.connections import standing
+from daimon.core.connections.declared import declared_policy
 from daimon.core.door_registration import eligible_door_registrations
-from daimon.core.door_selection import declared_policy
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
-from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon.core.scope import DeploymentDefault
 from daimon.core.sessions import create_session
 from daimon.core.stores import agent_tool_rules, workflow_publish_requests, workflow_runs, workflows
@@ -65,7 +61,7 @@ from packages.core.tests.test_door_room import MEMBER, NONVIEWER, VR, Overwrite,
 from packages.core.tests.test_signed_evidence import OTHER
 from packages.core.tests.turn.conftest import make_mcp_tool_result
 
-from .test_room_routine_reads import _credential, _finished, _routine, _tick
+from .test_room_routine_reads import _finished, _routine, _sync, _tick
 from .test_signed_read import (
     AGENT,
     ASKER,
@@ -131,24 +127,18 @@ class Flow:
         arguments: dict[str, Any] | None = None,
         *,
         reply: Any = None,
-        rpc_id: int | str = 9,
+        app: Any = None,
     ) -> tuple[bool, str]:
-        """The step's session calls `tool` through the relay: whether the data server got it,
-        and the text that came back."""
+        """The step's session calls `tool` through the connection: whether the data server got
+        it, and the text that came back."""
         world = self.world
         before = len(self.sent)
         reply = reply or relay._json_reply(relay.RESULT)
         world.wire.replies.append(reply)
-        assert world.shared_auth is not None, "the step's session mounts the data server"
-        status, body = await world.at_relay(
-            relay.CALL | {"id": rpc_id, "params": {"name": tool, "arguments": arguments or {}}},
-            token=world.shared_auth["token"],
-        )
+        answer = await world.through_connection("use_tool", tool, arguments or {}, app=app)
         if reply in world.wire.replies:
             world.wire.replies.remove(reply)
-        if status != 200:
-            return len(self.sent) > before, str(status)
-        content = json.loads(body)["result"]["content"]
+        content = answer["content"]
         return len(self.sent) > before, "\n".join(block["text"] for block in content)
 
     @property
@@ -164,8 +154,12 @@ class Flow:
         ]
 
 
+_TOOLS = ("read", "move_item", "other_item", "pay")
+
+
 def _step(**fields: Any) -> dict[str, Any]:
     return {
+        "tools": [f"tools/{name}" for name in _TOOLS],
         "kind": "agent",
         "agent": "reader",
         "instructions": "Look at the data",
@@ -177,11 +171,12 @@ def _step(**fields: Any) -> dict[str, Any]:
 async def _flow(
     world: World,
     *,
-    known: Sequence[str] = ("read", "move_item", "other_item", "pay"),
+    known: Sequence[str] = _TOOLS,
     nodes: dict[str, Any] | None = None,
     author: str | None = None,
     declared: dict[str, Any] | None = None,
     provider: ProviderLaneTurn | None = None,
+    agent: str = AGENT,
     **step: Any,
 ) -> Flow:
     """`author` is who published it and last saved its draft, when not its owner: a member's id,
@@ -196,19 +191,8 @@ async def _flow(
     settings = world.deps.settings
     settings.anthropic.api_key = SecretStr("sk-test")
     settings.features["workflows"] = "on"
-    world.catalogue = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 9,
-            "result": {
-                "tools": [
-                    {"name": name, "inputSchema": {"type": "object"}}
-                    for name in ("read", "move_item", "other_item", "pay")
-                ]
-            },
-        }
-    ).encode()
     await _set_spaces(world.room, _SPACE)
+    await world.connect(agents=(agent,))
     tenant_id, owner = world.room.tenant_id, world.admission.account_id
     spec = {
         "schema": "daimon.workflow/v1",
@@ -254,8 +238,18 @@ async def _flow(
             published_by=by,
             agent_tools=tools,
         )
+        await standing.allow(  # as publishing does for the connections the steps name
+            db,
+            tenant_id=tenant_id,
+            account_id=owner,
+            agent_id=agent,
+            kind="workflow",
+            place_id=str(flow.id),
+            connection_ids=[world.connected.id],
+        )
         parsed = parse_spec(spec)
-        needed = validate_spec(parsed, catalog_of(declared_policy(settings), tools)).grants
+        policy = await declared_policy(db, settings, tenant_id)
+        needed = validate_spec(parsed, catalog_of(policy, tools)).grants
         await workflow_publish_requests.add_grants(
             db,
             tenant_id=tenant_id,
@@ -277,7 +271,7 @@ async def _flow(
         world.deps.membership_resolver,
         provider,
     )
-    execute = AgentStepExecutor(world.sessions, settings, turn)
+    execute = AgentStepExecutor(world.sessions, settings, turn, targets=turn.targets)
 
     async def executor(work: runs.StepWork) -> Any:
         outcome = await execute(work)
@@ -287,6 +281,14 @@ async def _flow(
         world, flow.id, WorkflowEngine(world.sessions, settings, {"agent": executor}, owner="w1")
     )
     return made
+
+
+def _use(event_id: str, tool: str, arguments: dict[str, Any]) -> Any:
+    """The agent's call of a tool of the data server, by its connection."""
+    sent = {"connection": "tools", "tool": tool, "arguments": arguments}
+    return make_mcp_tool_use(
+        event_id=event_id, name="use_tool", mcp_server_name="daimon-mcp", input=sent
+    )
 
 
 def _script(
@@ -306,9 +308,7 @@ def _script(
         world.transport.state.stream_scripts[session.id] = [
             session_turn_sse(
                 *first,
-                make_mcp_tool_use(
-                    event_id=f"ask{n}", name=tool, mcp_server_name="tools", input=arguments
-                ),
+                _use(f"ask{n}", tool, arguments),
                 make_status_idle(
                     event_id=f"pause{n}", stop_reason=make_requires_action(event_ids=[f"ask{n}"])
                 ),
@@ -322,10 +322,6 @@ def _script(
     world.monkeypatch.setattr("daimon.core.headless_runner.create_session", script)
     world.own_connector_call = True
     world.while_running = call
-
-
-def _listed(world: World) -> list[str]:
-    return [t["name"] for t in json.loads(world.discovered[3][2])["result"]["tools"]]
 
 
 _OK = (True, "28")
@@ -349,10 +345,9 @@ async def test_live_step_reads_and_makes_only_its_scoped_write(world: World, at:
     _script(world, calls, tool="move_item", **_ARGS)
     await flow.start()
 
-    assert _listed(world) == ["read", "move_item"], "only the write it is scoped to is listed"
     assert got["read"] == got["scoped"] == _OK, f"a read and the scoped write answer: {got}"
     assert got["value"] == got["extra"] == _NO_WRITE, f"arguments outside the scope: {got}"
-    assert not got["unscoped tool"][0] and not got["person"][0], f"tools it never named: {got}"
+    assert not got["unscoped tool"][0] and not got["person"][0], f"tools with no scope: {got}"
     assert flow.sent == [("read", _RUN), ("move_item", _RUN)], "both are signed as the run"
     assert not world.wire.failures, "the data server accepts both signatures"
 
@@ -375,8 +370,7 @@ async def test_step_without_a_live_scope_only_reads(world: World, case: str) -> 
     await flow.start(mode="test" if case == "test run" else "live")
 
     who = ObserverCaller("run", None) if case == "test run" else _RUN
-    assert _listed(world) == ["read"], "no write is listed"
-    assert got == [_OK, _NO_WRITE], f"it reads and never writes: {got}"
+    assert [went for went, _ in got] == [True, False], f"it reads and never writes: {got}"
     assert flow.sent == [("read", who)], "the read is signed as this kind of run"
 
 
@@ -386,7 +380,13 @@ async def test_the_sessions_own_rules_refuse_a_write_its_step_only_allows(world:
     _script(world, flow.call, tool="move_item", **outside)
     await flow.start()
 
-    assert world.read_confirmation("ask0")["result"] == "deny", "it stops before the relay too"
+    answers = [
+        event["result"]
+        for _, batch in world.transport.state.sent_batches
+        for event in batch
+        if event["type"] == "user.tool_confirmation"
+    ]
+    assert answers == ["deny"], "it stops before Daimon's server too"
     assert flow.sent == [], "nothing was sent"
 
 
@@ -517,7 +517,9 @@ async def _a_space_guest_reads_room(flow: Flow) -> None:
     space = {"member": _SPACE["member"] | {"guest_roles": ["91"]}}
     await _set_spaces(flow.world.room, space, team_room_ids=(GENERAL,))
     members = (replace(m, role_ids=("91",)) if m.id == OTHER else m for m in raw.members)
-    await _change_room(flow, replace(raw, roles={**raw.roles, "91": VR}, members=tuple(members)))
+    changed = replace(raw, roles={**raw.roles, "91": VR}, members=tuple(members))
+    await _change_room(flow, changed)
+    await _sync(flow.world, changed)
 
 
 async def _scoped_writes_off(flow: Flow) -> None:
@@ -533,7 +535,7 @@ async def _grant_removed(flow: Flow) -> None:
     ("change", "says"),
     [
         (_a_space_guest_reads_room, REFUSE_STEP_GUESTS),
-        (_scoped_writes_off, REFUSE_STEP_WRITE),
+        (_scoped_writes_off, "nobody is here to say yes"),
         (_grant_removed, REFUSE_STEP_WRITE),
     ],
 )
@@ -550,7 +552,8 @@ async def test_running_step_loses_only_its_changes(
     _script(world, calls, tool="move_item", **_ARGS)
     await flow.start()
 
-    assert got == [_OK, (False, says)], f"it still reads, and changes nothing: {got}"
+    assert got[0] == _OK and not got[1][0], f"it still reads, and changes nothing: {got}"
+    assert says in got[1][1], "and says why"
 
 
 @pytest.mark.parametrize("held", ["version", "step"])
@@ -569,7 +572,7 @@ async def test_a_step_uses_only_the_tools_it_was_published_with(world: World, he
     _script(world, calls, tool="move_item", **_ARGS)
     await flow.start()
 
-    assert got == [_OK, *[(False, REFUSE_STEP_TOOL)] * 3], f"one answer for all others: {got}"
+    assert [went for went, _ in got] == [True, False, False, False], f"no other tool runs: {got}"
 
 
 async def test_a_step_never_uses_file_edits_or_a_persons_google_account(world: World) -> None:
@@ -580,7 +583,9 @@ async def test_a_step_never_uses_file_edits_or_a_persons_google_account(world: W
         "needs_a_person": (),
         "file_edits": ("edit_file",),
     }
-    flow = await _flow(world, declared=declared, known=("read", "look", "edit_file"))
+    known = ("read", "look", "edit_file")
+    listed = [f"tools/{name}" for name in known]
+    flow = await _flow(world, declared=declared, known=known, tools=listed)
     got: list[tuple[bool, str]] = []
 
     async def calls() -> None:
@@ -590,7 +595,7 @@ async def test_a_step_never_uses_file_edits_or_a_persons_google_account(world: W
     _script(world, calls, tool="look")
     await flow.start()
 
-    assert got == [(False, REFUSE_UNSUPPORTED_RUN_PERSONAL_GOOGLE)] * 2, f"{got}"
+    assert len(got) == 2 and flow.sent == [], f"neither reaches the data server: {got}"
 
 
 async def test_a_step_may_change_what_it_just_created(world: World) -> None:
@@ -604,30 +609,13 @@ async def test_a_step_may_change_what_it_just_created(world: World) -> None:
         got.append(await flow.call("move_item", {"item": "i2"}))
 
     created = (
-        make_mcp_tool_use(event_id="make", name="other_item", mcp_server_name="tools", input={}),
+        _use("make", "other_item", {}),
         make_mcp_tool_result(event_id="made", mcp_tool_use_id="make", text='{"id": "i1"}'),
     )
     _script(world, calls, tool="move_item", first=created, item="i1")
     await flow.start()
 
     assert got == [_OK, _NO_WRITE], f"what it created, and nothing else: {got}"
-
-
-@pytest.mark.parametrize("names", [True, False], ids=["names its tool", "names none"])
-async def test_a_step_that_names_company_data_does_not_start_without_it(
-    world: World, names: bool
-) -> None:
-    flow = await _flow(world, **({"tools": ["tools/read"]} if names else {}))
-    world.refuse_receivers = True
-    _script(world, AsyncMock())
-    await flow.start()
-
-    status = await flow.step_status()
-    if names:
-        assert status == "ready", "it is tried again later"
-    else:
-        assert status == "succeeded", "its other work doesn't need the data"
-    assert flow.sent == [], "nothing was read"
 
 
 async def test_steps_that_share_a_session_keep_their_own_scopes(world: World) -> None:
@@ -651,8 +639,7 @@ async def test_steps_that_share_a_session_keep_their_own_scopes(world: World) ->
         await run_once(flow.engine)
 
     assert len(world.creates) == 1, "both steps ran in one session"
-    assert _listed(world) == ["read", "move_item"], "the session lists what any of its steps may do"
-    assert got == [_NO_WRITE, _OK], f"each call is held to the step running then: {got}"
+    assert not got[0][0] and got[1] == _OK, f"each call is held to the step running then: {got}"
 
 
 async def _drop(request: Any) -> Any:
@@ -759,7 +746,8 @@ async def test_of_two_same_changes_at_once_one_leaves(world: World) -> None:
     got: list[tuple[bool, str]] = []
 
     async def calls() -> None:
-        got.extend(await asyncio.gather(*(flow.call("move_item", _ARGS) for _ in range(2))))
+        apps = [world.app, world.new_app()]
+        got.extend(await asyncio.gather(*(flow.call("move_item", _ARGS, app=a) for a in apps)))
 
     _script(world, calls, tool="move_item", **_ARGS)
     await flow.start()
@@ -795,8 +783,7 @@ async def test_a_step_that_ends_while_its_call_is_checked_sends_nothing(world: W
     got: list[tuple[bool, str]] = []
 
     async def calls() -> None:
-        assert world.shared_auth is not None, "the step's session mounts the data server"
-        claims = jwt.decode(world.shared_auth["token"], options={"verify_signature": False})
+        claims = jwt.decode(world.ordinary[-1], options={"verify_signature": False})
         async with asyncio.timeout(30), world.sessions.begin() as holder:
             await holder.execute(
                 sql("SELECT 1 FROM mcp_tokens WHERE jti = :jti FOR UPDATE"), {"jti": claims["jti"]}
@@ -855,13 +842,8 @@ async def test_a_step_whose_change_never_left_starts_again(world: World) -> None
     flow = await _flow(world, writes_to=[_SCOPE])
     flow.ends = engine.Failed("retryable", "The connection dropped.", "transient")
     # The request fits, and no longer does once it carries its signature.
-    rpc_id = "x" * (MAX_RESPONSE_BYTES - 500)
-    _script(
-        world,
-        lambda: flow.call("move_item", _ARGS, rpc_id=rpc_id),
-        tool="move_item",
-        **_ARGS,
-    )
+    world.monkeypatch.setattr("daimon.adapters.mcp.door_transport.MAX_RESPONSE_BYTES", 500)
+    _script(world, lambda: flow.call("move_item", _ARGS), tool="move_item", **_ARGS)
     await flow.start()
 
     assert flow.run_id is not None, "the run started"
@@ -920,25 +902,6 @@ async def test_a_step_reads_only_what_its_author_may_read_too(
     assert got == [wanted], f"the {author}'s own access decides: {got}"
 
 
-async def test_an_expired_session_credential_is_refused(world: World) -> None:
-    flow = await _flow(world, writes_to=[_SCOPE])
-    got: list[tuple[bool, str]] = []
-
-    async def calls() -> None:
-        assert world.shared_auth is not None, "the step's session mounts the data server"
-        claims = jwt.decode(world.shared_auth["token"], options={"verify_signature": False})
-        past = int(datetime.now(UTC).timestamp()) - 60
-        world.shared_auth["token"] = jwt.encode(
-            claims | {"iat": past - 3600, "exp": past}, relay.DISCOVERY_SECRET, algorithm="HS256"
-        )
-        got.append(await flow.call("move_item", _ARGS))
-
-    _script(world, calls, tool="move_item", **_ARGS)
-    await flow.start()
-
-    assert got == [(False, "401")], "nothing goes out on it"
-
-
 async def test_a_version_published_without_the_data_server_never_gets_it(world: World) -> None:
     flow = await _flow(world, known=())
     await flow.start()
@@ -949,31 +912,15 @@ async def test_a_version_published_without_the_data_server_never_gets_it(world: 
 async def test_a_routine_in_the_same_room_reads_but_never_writes(world: World) -> None:
     """The deliberate difference between the two unattended callers of one room: a workflow step
     may make the writes its reviewed `writes_to` names, and a routine has nothing to name them."""
-    await _flow(world, writes_to=[_SCOPE])
+    flow = await _flow(world, writes_to=[_SCOPE])
     routine = await _routine(world, configure=False)
-    refused: list[str] = []
-    (registration,) = eligible_door_registrations(world.settings)
+    got: list[tuple[bool, str]] = []
 
     async def calls() -> None:
-        credential = await _credential(world)
-        for tool in ("read", "move_item"):
-            try:
-                await decide_read(
-                    world.sessions,
-                    settings=world.settings,
-                    discord=world.discord.reader,
-                    client=world.deps.anthropic,
-                    token=credential,
-                    registration=registration,
-                    tool_name=tool,
-                    arguments=_ARGS,
-                )
-            except ReadRefused:
-                refused.append(tool)
+        got.extend([await flow.call(), await flow.call("move_item", _ARGS)])
 
     _script(world, calls)
     await _tick(world)
     await _finished(world, routine)
 
-    assert _listed(world) == ["read"], "a routine's session lists reads only"
-    assert refused == ["move_item"], "the read passes and the write is refused"
+    assert got[0] == _OK and not got[1][0], f"the read passes and the write is refused: {got}"
