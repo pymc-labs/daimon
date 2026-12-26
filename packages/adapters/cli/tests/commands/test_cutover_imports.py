@@ -126,7 +126,7 @@ async def test_account_links_import_once_and_never_replace_a_link(
     async with sessions() as db:
         assert await external_ids.get(db, account_id=accounts[0], kind=EMAIL) is None
     out = await run(dry_run=False)
-    assert _counts(out) == _counts(dry) == "2 2 0 10 1", "a dry run says what the run does"
+    assert _counts(out) == _counts(dry) == "2 2 0 10 1 0", "a dry run says what the run does"
     who = {n: f"discord user {_user(n)}" for n in range(13)}
     for line in (
         f"{who[0]}: email: linked",
@@ -155,7 +155,7 @@ async def test_account_links_import_once_and_never_replace_a_link(
         assert [(t.kind, t.value) for t in held] == [(EMAIL, "c2@example.com"), (GITHUB, "303")]
 
     again = await run(dry_run=False)
-    assert _counts(again) == "0 0 4 10 1", "nothing twice"
+    assert _counts(again) == "0 0 4 10 1 0", "nothing twice"
 
 
 async def test_a_first_message_gives_no_link_that_running_the_import_again_would_not(
@@ -195,7 +195,7 @@ async def test_a_first_message_gives_no_link_that_running_the_import_again_would
             }
         return {n: tie.value for n, tie in found.items() if tie is not None}
 
-    assert _counts(await run()) == "0 4 0 3 0"
+    assert _counts(await run()) == "0 4 0 3 0 0"
     async with sessions.begin() as db:
         # Someone else took p1's email before p1 first wrote.
         taker = await make_account(db, tenant=tenant)
@@ -217,6 +217,106 @@ async def test_a_first_message_gives_no_link_that_running_the_import_again_would
     assert f"{who}: email: already there" in out and f"{who}: github: already there" in out
     # The export knows that p2's two chat ids are one person; the held links do not.
     assert await emails(accounts) == {**first, 2: "c2@example.com"}
+
+
+async def test_a_newer_export_settles_the_links_an_earlier_import_still_holds(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=WORKSPACE)
+        other = await make_tenant(db, workspace_id="900000000000000003")
+        linked = await make_account(db, tenant=tenant)
+        await make_platform_principal(
+            db, platform="discord", external_id=_user(9), tenant=tenant, account=linked
+        )
+
+    def export(people: list[dict[str, object]], *more: dict[str, str]) -> links.Export:
+        named = [_identity(str(p["id"]), "discord", _user(int(str(p["id"])[1:]))) for p in people]
+        return links.parse_export({"people": people, "identities": [*named, *more]})
+
+    async def run(tenant_id: uuid.UUID, found: links.Export, *, dry_run: bool = False) -> Lines:
+        out = Lines()
+        await links.run_import(sessions, out, tenant_id=tenant_id, export=found, dry_run=dry_run)
+        return out
+
+    async def held(tenant_id: uuid.UUID) -> dict[tuple[int, str], str]:
+        async with sessions() as db:
+            return {
+                (n, tie.kind): tie.value
+                for n in range(10)
+                for tie in await external_ids.held(
+                    db, tenant_id=tenant_id, platform="discord", platform_user_id=_user(n)
+                )
+            }
+
+    old = export(
+        [_person(f"p{n}", email=f"old{n}@example.com") for n in (*range(8), 9)],
+        _identity("p0", GITHUB, "101"),
+    )
+    for tenant_id in (tenant.id, other.id):
+        await run(tenant_id, old)
+    async with sessions.begin() as db:
+        # Held by an admin, not by an import; and an email someone else took since.
+        await external_ids.hold(
+            db, tenant_id=tenant.id, platform="discord", platform_user_id=_user(8),
+            tie=ExternalId(EMAIL, "admin8@example.com", "admin"),
+        )  # fmt: skip
+        taker = await make_account(db, tenant=tenant)
+        await external_ids.link(
+            db, tenant_id=tenant.id, account_id=taker.id,
+            tie=ExternalId(EMAIL, "old3@example.com", "google_sign_in"),
+        )  # fmt: skip
+    before = {tenant_id: await held(tenant_id) for tenant_id in (tenant.id, other.id)}
+
+    new = export(
+        [
+            _person("p0", email="old0@example.com"),
+            _person("p1", email="old1@example.com", status="suspended"),
+            _person("p3", email="old3@example.com"),
+            _person("p4", email="same@example.com"),
+            _person("p5", email="same@example.com"),
+            _person("p6", email="new6@example.com"),
+            _person("p7"),
+            _person("p8", email="old8@example.com", status="suspended"),
+            _person("p9", email="old9@example.com", status="suspended"),
+        ],
+        # Named here only for another workspace, so this one's held link is not settled.
+        _identity("p7", "discord", _user(2), workspace="1"),
+    )
+    dry = await run(tenant.id, new, dry_run=True)
+    assert await held(tenant.id) == before[tenant.id], "a dry run removes nothing"
+    out = await run(tenant.id, new)
+
+    assert _counts(out) == _counts(dry) == "0 1 1 7 0 7"
+    refused, not_given = "this export's link is for a person", "this export does not give it"
+    for n, kind, why in (
+        (0, GITHUB, not_given),
+        (1, EMAIL, refused),
+        (3, EMAIL, refused),
+        (4, EMAIL, refused),
+        (5, EMAIL, refused),
+        (6, EMAIL, not_given),
+        (7, EMAIL, not_given),
+    ):
+        who = f"discord user {_user(n)}"
+        assert f"{who}: {kind}: held link removed: {why}" in out
+        assert f"{who}: {kind}: held link would be removed: {why}" in dry
+    assert (
+        f"discord user {_user(2)}: email: for a person: held by an earlier import, "
+        "and this export does not name them; kept"
+    ) in out
+    assert await held(tenant.id) == {
+        (0, EMAIL): "old0@example.com",
+        (2, EMAIL): "old2@example.com",
+        (6, EMAIL): "new6@example.com",
+        (8, EMAIL): "admin8@example.com",
+    }
+    assert await held(other.id) == before[other.id], "another workspace's held links stay"
+    async with sessions() as db:
+        email = await external_ids.get(db, account_id=linked.id, kind=EMAIL)
+    assert email is not None and email.value == "old9@example.com", "an account's link stays"
+    assert not any("@" in line for line in [*out, *dry]), "no email is printed"
 
 
 def test_a_links_export_refuses_what_it_cannot_read_safely() -> None:

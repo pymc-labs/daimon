@@ -323,6 +323,51 @@ async def held(
     ]
 
 
+async def held_by_import(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str
+) -> list[ExternalId]:
+    """The ties an import holds for the tenant's chat users, by chat user and kind."""
+    rows = await session.scalars(
+        select(PendingIdentityLink)
+        .where(
+            PendingIdentityLink.tenant_id == tenant_id,
+            PendingIdentityLink.platform == platform,
+            PendingIdentityLink.how == IMPORTED,
+        )
+        .order_by(PendingIdentityLink.platform_user_id, PendingIdentityLink.kind)
+    )
+    return [
+        ExternalId(r.kind, r.value, r.how, r.label, platform, r.platform_user_id, made_at=r.made_at)
+        for r in rows
+    ]
+
+
+async def drop_held_by_import(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    platform_user_ids: Collection[str],
+    kind: str,
+    keep: str | None = None,
+) -> list[str]:
+    """Remove the ties of one kind an import holds for these chat users, except those of the
+    value `keep`. A tie someone else held, and every tie on an account, stays. Whose went."""
+    dropped = await session.scalars(
+        delete(PendingIdentityLink)
+        .where(
+            PendingIdentityLink.tenant_id == tenant_id,
+            PendingIdentityLink.platform == platform,
+            PendingIdentityLink.platform_user_id.in_(list(platform_user_ids)),
+            PendingIdentityLink.kind == kind,
+            PendingIdentityLink.how == IMPORTED,
+            *([] if keep is None else [func.lower(PendingIdentityLink.value) != keep.lower()]),
+        )
+        .returning(PendingIdentityLink.platform_user_id)
+    )
+    return sorted(dropped)
+
+
 async def apply_pending(
     session: AsyncSession,
     *,
@@ -398,33 +443,56 @@ async def delete_for_account(session: AsyncSession, *, account_id: uuid.UUID) ->
     return cast(CursorResult[Any], done).rowcount
 
 
-def _pending(tenant_id: uuid.UUID, platform: str, platform_user_id: str) -> list[Any]:
-    return [
-        PendingIdentityLink.tenant_id == tenant_id,
-        PendingIdentityLink.platform == platform,
-        PendingIdentityLink.platform_user_id == platform_user_id,
-    ]
+_HELD_FOR_USER: Final = """
+    SELECT tenant_id, kind, lower(value) FROM pending_identity_links
+    WHERE tenant_id = :tenant AND platform = :platform AND platform_user_id = :user
+"""
+_HELD_FOR_ACCOUNT: Final = """
+    SELECT tenant_id, kind, lower(value) FROM account_external_ids WHERE account_id = :account
+    UNION
+    SELECT a.tenant_id, 'github', l.github_user_id::text FROM account_github_links l
+    JOIN accounts a ON a.id = l.account_id
+    WHERE l.account_id = :account
+    UNION
+    SELECT h.tenant_id, h.kind, lower(h.value) FROM pending_identity_links h
+    JOIN platform_principals p ON p.tenant_id = h.tenant_id AND p.platform = h.platform
+        AND p.external_id = h.platform_user_id
+    WHERE p.account_id = :account
+"""
 
 
-async def count_pending_for_platform_user(
-    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, platform_user_id: str
-) -> int:
-    return (
-        await session.scalar(
-            select(func.count())
-            .select_from(PendingIdentityLink)
-            .where(*_pending(tenant_id, platform, platform_user_id))
-        )
-    ) or 0
+async def _delete_held(session: AsyncSession, values: str, params: dict[str, Any]) -> int:
+    query = f"""
+        DELETE FROM pending_identity_links
+        WHERE (tenant_id, kind, lower(value)) IN ({values})
+    """
+    return cast(CursorResult[Any], await session.execute(text(query), params)).rowcount
 
 
 async def delete_pending_for_platform_user(
     session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, platform_user_id: str
 ) -> int:
-    done = await session.execute(
-        delete(PendingIdentityLink).where(*_pending(tenant_id, platform, platform_user_id))
-    )
-    return cast(CursorResult[Any], done).rowcount
+    """Remove the ties held for a chat user, and those of the same values the tenant holds
+    for other chat ids: the person may have two, and an erased tie must not come back
+    through the second."""
+    who = {"tenant": tenant_id, "platform": platform, "user": platform_user_id}
+    return await _delete_held(session, _HELD_FOR_USER, who)
+
+
+async def count_pending_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    """What the account's erasure removes, over its chat ids, its own ties and its
+    GitHub sign-in, once each."""
+    query = f"""
+        SELECT count(*) FROM pending_identity_links
+        WHERE (tenant_id, kind, lower(value)) IN ({_HELD_FOR_ACCOUNT})
+    """
+    return (await session.scalar(text(query), {"account": account_id})) or 0
+
+
+async def delete_pending_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    """Remove the held ties of the same values as the account's own and its GitHub sign-in's,
+    for the same reason as `delete_pending_for_platform_user`. Run it before those go."""
+    return await _delete_held(session, _HELD_FOR_ACCOUNT, {"account": account_id})
 
 
 # ---- The GitHub links' carry-over ------------------------------------------------------------

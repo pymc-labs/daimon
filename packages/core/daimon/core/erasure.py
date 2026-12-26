@@ -485,6 +485,14 @@ async def _erase_tenant_contexts(session: AsyncSession, subject: Subject) -> int
     )
 
 
+async def _count_held_ties(session: AsyncSession, subject: Subject) -> int:
+    return await external_ids.count_pending_for_account(session, account_id=subject.account_id)
+
+
+async def _erase_held_ties(session: AsyncSession, subject: Subject) -> int:
+    return await external_ids.delete_pending_for_account(session, account_id=subject.account_id)
+
+
 async def _count_links(session: AsyncSession, subject: Subject) -> int:
     # Distinct links: a link between two of the account's principals is deleted once.
     return await identity.count_principal_links_for_account(
@@ -708,16 +716,18 @@ ERASABLE: tuple[Erasable, ...] = (
         "user_configs",
         (accounts.count_user_config_for_account, accounts.delete_user_config_for_account),
     ),
-    # The person's accounts elsewhere (a company email, a GitHub account), and the ties an
-    # admin or an import held for their chat user ids before they had an account.
-    by_account(
-        "account_external_ids",
-        (external_ids.count_for_account, external_ids.delete_for_account),
-    ),
+    # The ties an admin or an import held for the person's chat user ids, or for another chat
+    # id with the same value as one of theirs; then their accounts elsewhere themselves (a
+    # company email, a GitHub account), which the held ones are matched against.
     by_user(
         "pending_identity_links",
         _tpu(external_ids.delete_pending_for_platform_user),
-        count=_tpu(external_ids.count_pending_for_platform_user),
+        total=_count_held_ties,
+        account=_erase_held_ties,
+    ),
+    by_account(
+        "account_external_ids",
+        (external_ids.count_for_account, external_ids.delete_for_account),
     ),
     # The notes the person typed on access settings changes they made; the account's own
     # deletion then clears who made them.

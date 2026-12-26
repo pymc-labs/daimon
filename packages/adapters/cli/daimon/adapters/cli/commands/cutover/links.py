@@ -22,11 +22,18 @@ Before any workspace is chosen, the whole export is checked for claims it cannot
 account elsewhere, or one chat user id, given to two people, or two values of one kind for
 one person. Those go to a person, in every workspace. Then, for this workspace, each link is
 written in its own transaction with `external_ids.add_if_free`: onto the person's account,
-or held for their chat user id until their account exists (`external_ids.hold`,
-`apply_pending`). A link already there is never replaced or removed: the same value is
-"already there", another value goes to a person, and a link someone makes at the same moment
-wins. A value another account here already holds goes to a person too. Running it again
-adds nothing; a dry run writes each link the same way and rolls it back.
+or held for their chat user id until their account exists (`external_ids.apply_pending`). A
+link on an account is never replaced or removed: the same value is "already there", another
+value goes to a person, and a link someone makes at the same moment wins. A value another
+account here already holds goes to a person too. Running it again adds nothing; a dry run
+writes each link the same way and rolls it back.
+
+A newer export settles what an earlier import still holds here. For each chat user the
+export names, an imported held link is removed when this export refuses it or no longer gives
+it. A held link for a chat user it does not name stays and goes to a person: a chat id with no
+workspace holds on every server, so the export cannot say which workspaces it covers, and
+"not named" is not proof that the person is gone. Held links an import did not write
+(`how` is not `IMPORTED`) stay.
 
 What it prints: numeric chat user ids (else the identity's position), people by their
 position (`people[3]`), link kinds, counts and fixed reasons. Never an email, an account
@@ -37,8 +44,9 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
@@ -193,12 +201,17 @@ def _skipped(person: Person) -> str | None:
 
 # ---- Importing ---------------------------------------------------------------------------------
 
-Outcome = Literal["linked", "held", "already", "person", "elsewhere"]
+Outcome = Literal["linked", "held", "already", "person", "elsewhere", "dropped"]
+
+
+_REFUSED: Final = "this export's link is for a person"
+_NOT_GIVEN: Final = "this export does not give it"
 
 
 @dataclass(frozen=True)
 class Result:
-    """What became of one link: whose, which kind, and why when a person must look."""
+    """What became of one link: whose, which kind, and why when a person must look or when
+    a held one went."""
 
     who: str
     kind: str
@@ -213,6 +226,15 @@ class _Target:
     who: str
     account: uuid.UUID | None
     users: tuple[str, ...]
+
+
+def _named(tenant: TenantRow, export: Export) -> dict[str, Identity]:
+    """The chat users here that the export names, by chat user id."""
+    return {
+        i.subject: i
+        for i in reversed(export.identities)
+        if i.provider == tenant.platform and i.workspace in ("", tenant.external_id)
+    }
 
 
 async def _target(
@@ -242,12 +264,29 @@ async def _target(
     return _Target(who, accounts.pop() if accounts else None, tuple(users))
 
 
-async def _write(session: AsyncSession, tenant: TenantRow, target: _Target, link: _Link) -> Result:
+async def _write(
+    session: AsyncSession, tenant: TenantRow, target: _Target, link: _Link
+) -> list[Result]:
+    """Add one link, once the held ones it settles have gone."""
+
+    async def drop(why: str, *, keep: str | None = None) -> list[Result]:
+        gone = await external_ids.drop_held_by_import(
+            session,
+            tenant_id=tenant.id,
+            platform=tenant.platform,
+            platform_user_ids=target.users,
+            kind=link.kind,
+            keep=keep,
+        )
+        return [Result(target.who, link.kind, "dropped", why)] * len(gone)
+
     holders = await external_ids.accounts_with(
         session, tenant_id=tenant.id, kind=link.kind, value=link.value
     )
     if any(a != target.account for a in holders):
-        return Result(target.who, link.kind, "person", "another account here has it; kept")
+        refused = Result(target.who, link.kind, "person", "another account here has it; kept")
+        return [refused, *await drop(_REFUSED)]
+    dropped = await drop(_NOT_GIVEN, keep=link.value)
     users = target.users if target.account is None else target.users[:1]
     there: list[ExternalId] = []
     for user in users:
@@ -258,10 +297,47 @@ async def _write(session: AsyncSession, tenant: TenantRow, target: _Target, link
         if found is not None:
             there.append(found)
     if any(t.value.lower() != link.value.lower() for t in there):
-        return Result(target.who, link.kind, "person", f"they have another {link.kind}; kept")
+        kept = Result(target.who, link.kind, "person", f"they have another {link.kind}; kept")
+        return [kept, *dropped, *await drop(_REFUSED)]
     if len(there) == len(users):
-        return Result(target.who, link.kind, "already")
-    return Result(target.who, link.kind, "linked" if target.account else "held")
+        return [Result(target.who, link.kind, "already"), *dropped]
+    return [Result(target.who, link.kind, "linked" if target.account else "held"), *dropped]
+
+
+async def _settle_held(
+    session: AsyncSession,
+    tenant: TenantRow,
+    named: dict[str, Identity],
+    planned: set[tuple[str, str]],
+    refused: set[tuple[str, str]],
+) -> list[Result]:
+    """Remove the imported held links of the chat users the export names that no planned link
+    is for; the ones of chat users it does not name are for a person."""
+    results: list[Result] = []
+    for tie in await external_ids.held_by_import(
+        session, tenant_id=tenant.id, platform=tenant.platform
+    ):
+        user = tie.platform_user_id
+        if user is None or (user, tie.kind) in planned:
+            continue
+        identity = named.get(user)
+        if identity is None:
+            who = f"{tenant.platform} user"
+            who = f"{who} {user}" if source.numeric(user) else f"a {who}"
+            why = "held by an earlier import, and this export does not name them; kept"
+            results.append(Result(who, tie.kind, "person", why))
+            continue
+        gone = await external_ids.drop_held_by_import(
+            session,
+            tenant_id=tenant.id,
+            platform=tenant.platform,
+            platform_user_ids=[user],
+            kind=tie.kind,
+        )
+        why = _REFUSED if (identity.person, tie.kind) in refused else _NOT_GIVEN
+        who = f"{tenant.platform} user {identity.shown()}"
+        results += [Result(who, tie.kind, "dropped", why)] * len(gone)
+    return results
 
 
 async def import_links(
@@ -272,7 +348,8 @@ async def import_links(
     dry_run: bool,
 ) -> list[Result]:
     """Settle the whole export, find where each person of this workspace goes, then write
-    each link in its own transaction (rolled back with `dry_run`)."""
+    each link in its own transaction, then settle what an earlier import still holds (each
+    rolled back with `dry_run`)."""
     links = _links(export)
     unsettled = _unsettled(export, links)
     people = {p.id: p for p in export.people}
@@ -300,11 +377,20 @@ async def import_links(
             results.append(Result(target.who, link.kind, "person", why))
         else:
             planned.append((target, link))
-    for target, link in planned:
+    named = _named(tenant, export)
+    here = {(user, link.kind) for target, link in planned for user in target.users}
+    refused = {(link.person, link.kind) for link in links} - {
+        (link.person, link.kind) for _, link in planned
+    }
+    steps: list[Callable[[AsyncSession], Awaitable[list[Result]]]] = [
+        partial(_write, tenant=tenant, target=target, link=link) for target, link in planned
+    ]
+    steps.append(partial(_settle_held, tenant=tenant, named=named, planned=here, refused=refused))
+    for step in steps:
         async with sessions() as session:
             tx = await session.begin()
             try:
-                results.append(await _write(session, tenant, target, link))
+                results += await step(session)
             except BaseException:
                 await tx.rollback()
                 raise
@@ -332,12 +418,16 @@ async def run_import(
             out(f"{r.who}: {r.kind}: {said[r.outcome]}")
         elif r.outcome == "person":
             out(f"{r.who}: {r.kind}: for a person: {r.why}")
+        elif r.outcome == "dropped":
+            gone = "would be removed" if dry_run else "removed"
+            out(f"{r.who}: {r.kind}: held link {gone}: {r.why}")
     count = Counter(r.outcome for r in results)
     verb = "Would link" if dry_run else "Linked"
     out(
         f"{verb} {count['linked']} account links; {count['held']} held for people with no "
         f"account yet; {count['already']} already there; {count['person']} for a person; "
-        f"{count['elsewhere']} for another workspace."
+        f"{count['elsewhere']} for another workspace. "
+        f"{count['dropped']} held links {'would be removed' if dry_run else 'removed'}."
         + (" Nothing was written." if dry_run else "")
     )
     return 1 if count["person"] else 0

@@ -273,6 +273,59 @@ async def test_a_link_does_not_come_back_after_the_account_is_deleted(
     assert await _held(db_session, tenant.id, "1") == {}
 
 
+@pytest.mark.parametrize("on_account", [True, False])
+async def test_an_erased_link_does_not_come_back_through_a_second_chat_id(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], on_account: bool
+) -> None:
+    """The erased person had the email on their account, or held for their own chat ids."""
+    tenant, other = await make_tenant(db_session), await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    for user in ("1", "2"):
+        await make_platform_principal(
+            db_session, platform="discord", external_id=user, tenant=tenant, account=account
+        )
+    if on_account:
+        tie = ExternalId(EMAIL, "Same@example.com", store.IMPORTED, None, "discord", "1")
+        await store.link(db_session, tenant_id=tenant.id, account_id=account.id, tie=tie)
+    else:
+        for user in ("1", "2"):
+            await _hold(db_session, tenant.id, user, (EMAIL, "same@example.com"))
+    await _hold(db_session, tenant.id, "3", (EMAIL, "same@example.com"), (GITHUB, "42"))
+    await _hold(db_session, other.id, "3", (EMAIL, "same@example.com"))
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account.id
+    )
+
+    assert preview.pending_identity_links.count == report.db.pending_identity_links
+    assert report.db.pending_identity_links == (1 if on_account else 3), "each row once"
+    assert await _held(db_session, other.id, "3") == {EMAIL: "same@example.com"}
+    second = await _first_message(db_session, tenant.id, "3")
+    assert await _links(db_session, second) == {GITHUB: "42"}
+
+
+async def test_an_erased_github_sign_in_does_not_come_back_through_a_second_chat_id(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A sign-in made after the copy migration has no row in `account_external_ids`."""
+    tenant = await make_tenant(db_session)
+    account = await _first_message(db_session, tenant.id, "1")
+    await _github_link(db_session, account, 42)
+    await _hold(db_session, tenant.id, "2", (GITHUB, "42"))
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=account)
+    report = await purge_account(
+        doors=(), confirmation=None, sm=db_session_factory, account_id=account
+    )
+
+    assert (preview.pending_identity_links.count, report.db.pending_identity_links) == (1, 1)
+    second = await _first_message(db_session, tenant.id, "2")
+    assert await _links(db_session, second) == {}
+
+
 async def test_add_if_free_never_replaces_a_tie_or_a_held_tie(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -314,11 +367,11 @@ async def test_erasure_counts_and_removes_a_persons_ties_and_held_ties(
     who = {"tenant_id": tenant.id, "platform": "discord", "platform_user_id": "730000000000000002"}
     await store.hold(db_session, **who, tie=ExternalId(EMAIL, "b@x", "imported"))
     assert await store.count_for_account(db_session, account_id=account.id) == 1
-    assert await store.count_pending_for_platform_user(db_session, **who) == 1
+    assert await _held(db_session, tenant.id, "730000000000000002") == {EMAIL: "b@x"}
     assert await store.delete_for_account(db_session, account_id=account.id) == 1
     assert await store.delete_pending_for_platform_user(db_session, **who) == 1
     assert await store.count_for_account(db_session, account_id=account.id) == 0
-    assert await store.count_pending_for_platform_user(db_session, **who) == 0
+    assert await _held(db_session, tenant.id, "730000000000000002") == {}
 
 
 async def _github_link(
@@ -487,12 +540,9 @@ async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_i
     ).db
     assert (preview.account_external_ids.count, preview.pending_identity_links.count) == (1, 1)
     assert (report.account_external_ids, report.pending_identity_links) == (1, 1)
-    assert (
-        await store.count_pending_for_platform_user(
-            db_session, **held, platform_user_id="730000000000000006"
-        )
-        == 1
-    ), "another person's held tie stays"
+    assert await _held(db_session, tenant.id, "730000000000000006") == {GITHUB: "2"}, (
+        "another person's held tie stays"
+    )
 
 
 @pytest.mark.parametrize(
