@@ -32,6 +32,7 @@ from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     NotHandled,
+    environment_list_response,
     json_body,
     list_response,
     send_events_response,
@@ -214,7 +215,7 @@ def build_turn_router(
     target = router if router is not None else MARouter()
     target.add("GET", r"/v1/agents", lambda _r, _m: list_response([agent_item]))
     target.add("GET", r"/v1/agents/[^/]+", lambda _r, _m: httpx.Response(200, json=agent_item))
-    target.add("GET", r"/v1/environments", lambda _r, _m: list_response([env_item]))
+    target.add("GET", r"/v1/environments", lambda _r, _m: environment_list_response([env_item]))
     target.add("GET", r"/v1/environments/[^/]+", lambda _r, _m: httpx.Response(200, json=env_item))
     for retrieve_id in replacement_session_ids:
         target.add_session(

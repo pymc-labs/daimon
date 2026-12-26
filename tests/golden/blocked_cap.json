@@ -197,8 +197,7 @@
               "updated_at": "<time:epoch-24278400s>",
               "version": 1
             }
-          ],
-          "next_page": null
+          ]
         },
         "status": 200
       }
