@@ -11,12 +11,16 @@ import pytest
 from daimon.adapters.cli.commands.cutover import cutover_app, links
 from daimon.core.stores import external_ids
 from daimon.core.stores.external_ids import EMAIL, GITHUB, ExternalId
-from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.identity import (
+    find_platform_principal,
+    get_or_create_platform_principal,
+)
 from daimon.testing.factories import (
     make_account,
     make_platform_principal,
     make_tenant,
 )
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from typer.testing import CliRunner
 
@@ -317,6 +321,180 @@ async def test_a_newer_export_settles_the_links_an_earlier_import_still_holds(
         email = await external_ids.get(db, account_id=linked.id, kind=EMAIL)
     assert email is not None and email.value == "old9@example.com", "an account's link stays"
     assert not any("@" in line for line in [*out, *dry]), "no email is printed"
+
+
+async def test_a_removed_link_does_not_come_back_through_the_persons_second_chat_id(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=WORKSPACE)
+
+    async def run(*users: int) -> Lines:
+        found = links.parse_export(
+            {
+                "people": [_person("p1", email="c@example.com")],
+                "identities": [_identity("p1", "discord", _user(n)) for n in users],
+            }
+        )
+        out = Lines()
+        await links.run_import(sessions, out, tenant_id=tenant.id, export=found, dry_run=False)
+        return out
+
+    async def first_message(user: int) -> uuid.UUID:
+        async with sessions.begin() as db:
+            principal = await get_or_create_platform_principal(
+                db, tenant_id=tenant.id, platform="discord", external_id=_user(user)
+            )
+        return principal.account_id
+
+    await run(2)  # The first export knows one chat id of theirs; they write from the other.
+    account = await first_message(1)
+    out = await run(1, 2)
+    assert _counts(out) == "1 0 0 0 0 0", "the held link is on the account now, not removed"
+
+    async with sessions.begin() as db:
+        assert await external_ids.held_by_import(db, tenant_id=tenant.id, platform="discord") == []
+        assert await external_ids.unlink(db, account_id=account, kind=EMAIL) == "c@example.com"
+    second = await first_message(2)
+    async with sessions() as db:
+        assert await external_ids.get(db, account_id=second, kind=EMAIL) is None
+
+
+async def test_a_link_the_same_run_added_is_not_reported_as_removed(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=WORKSPACE)
+        await external_ids.hold(
+            db, tenant_id=tenant.id, platform="discord", platform_user_id=_user(1),
+            tie=ExternalId(EMAIL, "admin@example.com", "admin"),
+        )  # fmt: skip
+    export = links.parse_export(
+        {
+            "people": [_person("p1", email="new@example.com")],
+            "identities": [_identity("p1", "discord", _user(n)) for n in (1, 2)],
+        }
+    )
+    for dry_run in (True, False):
+        out = Lines()
+        await links.run_import(sessions, out, tenant_id=tenant.id, export=export, dry_run=dry_run)
+        assert _counts(out) == "0 0 0 1 0 0"
+        assert "people[0]: email: for a person: they have another email; kept" in out
+    async with sessions() as db:
+        assert await external_ids.held_by_import(db, tenant_id=tenant.id, platform="discord") == []
+
+
+@pytest.mark.parametrize(
+    ("during", "counts", "why"),
+    [
+        ("one chat id writes", "2 0 0 0 0 0", None),
+        ("both chat ids write", "1 0 0 1 0 0", "their chat ids are 2 accounts here"),
+        ("joins another account", "1 0 0 1 0 0", "two people in the export are one account here"),
+    ],
+)
+async def test_an_account_made_during_the_import_is_seen_when_its_link_is_written(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    during: str,
+    counts: str,
+    why: str | None,
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, workspace_id=WORKSPACE)
+        other = await make_account(db, tenant=tenant)
+        await make_platform_principal(
+            db, platform="discord", external_id=_user(0), tenant=tenant, account=other
+        )
+    export = links.parse_export(
+        {
+            "people": [_person("p0"), _person("p1", email="a@example.com")],
+            "identities": [
+                _identity("p0", "discord", _user(0)),
+                _identity("p0", GITHUB, "101"),
+                *(_identity("p1", "discord", _user(n)) for n in (1, 2)),
+            ],
+        }
+    )
+    opened: list[AsyncSession] = []
+
+    async def write_now() -> None:
+        async with sessions.begin() as db:
+            if during == "joins another account":
+                await make_platform_principal(
+                    db, platform="discord", external_id=_user(1), tenant=tenant, account=other
+                )
+                return
+            for user in (1, 2) if during == "both chat ids write" else (1,):
+                await get_or_create_platform_principal(
+                    db, tenant_id=tenant.id, platform="discord", external_id=_user(user)
+                )
+
+    class WrittenDuring(AsyncSession):
+        async def __aenter__(self) -> WrittenDuring:
+            opened.append(self)
+            if len(opened) == 2:  # The import has looked everyone up, and now writes.
+                await write_now()
+            await super().__aenter__()
+            return self
+
+    importing = async_sessionmaker(
+        bind=sessions.kw["bind"], class_=WrittenDuring, expire_on_commit=False
+    )
+    out = Lines()
+    await links.run_import(importing, out, tenant_id=tenant.id, export=export, dry_run=False)
+
+    assert _counts(out) == counts
+    assert why is None or f"people[1]: email: for a person: {why}" in out
+    async with sessions() as db:
+        holders = await external_ids.accounts_with(
+            db, tenant_id=tenant.id, kind=EMAIL, value="a@example.com"
+        )
+        writer = await find_platform_principal(
+            db, tenant_id=tenant.id, platform="discord", external_id=_user(1)
+        )
+        assert writer is not None
+        assert holders == ([writer.account_id] if why is None else [])
+        assert await external_ids.held_by_import(db, tenant_id=tenant.id, platform="discord") == []
+
+
+async def test_held_links_of_unnamed_people_without_a_numeric_id_are_counted_with_a_query(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    sessions = schema_sessionmaker
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db, platform="slack", workspace_id="T0AAAAAA1")
+
+    async def run(*people: int) -> Lines:
+        found = links.parse_export(
+            {
+                "people": [_person(f"p{n}", email=f"a{n}@example.com") for n in people],
+                "identities": [_identity(f"p{n}", "slack", f"U0AAAAAA{n}") for n in people],
+            }
+        )
+        out = Lines()
+        await links.run_import(sessions, out, tenant_id=tenant.id, export=found, dry_run=False)
+        return out
+
+    await run(1, 2, 3)
+    out = await run(3)
+
+    assert _counts(out) == "0 0 1 2 0 0"
+    assert (
+        "slack: email: for a person: 2 links held by an earlier import for chat users this "
+        "export does not name; kept"
+    ) in out
+    (line,) = [line for line in out if "SELECT" in line]
+    assert not any("U0AAAAAA" in each for each in out), "a chat id that is not a number stays out"
+    query = line[line.index("SELECT") :]
+    async with sessions() as db:
+        rows = (await db.execute(text(query))).all()
+    assert sorted(tuple(row) for row in rows) == [
+        ("U0AAAAAA1", "email"),
+        ("U0AAAAAA2", "email"),
+        ("U0AAAAAA3", "email"),
+    ]
 
 
 def test_a_links_export_refuses_what_it_cannot_read_safely() -> None:

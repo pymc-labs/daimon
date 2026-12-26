@@ -30,13 +30,15 @@ writes each link the same way and rolls it back.
 
 A newer export settles what an earlier import still holds here. For each chat user the
 export names, an imported held link is removed when this export refuses it or no longer gives
-it. A held link for a chat user it does not name stays and goes to a person: a chat id with no
+it, and none of the kind stays once the person's account has it. A held link for a chat user
+it does not name stays and goes to a person: a chat id with no
 workspace holds on every server, so the export cannot say which workspaces it covers, and
 "not named" is not proof that the person is gone. Held links an import did not write
 (`how` is not `IMPORTED`) stay.
 
-What it prints: numeric chat user ids (else the identity's position), people by their
-position (`people[3]`), link kinds, counts and fixed reasons. Never an email, an account
+What it prints: numeric chat user ids (else the identity's position, or for people the export
+does not name a count and the query that lists them), people by their position (`people[3]`),
+link kinds, counts and fixed reasons. Never an email, an account
 value, a source person id or a token.
 """
 
@@ -44,7 +46,7 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -201,11 +203,18 @@ def _skipped(person: Person) -> str | None:
 
 # ---- Importing ---------------------------------------------------------------------------------
 
-Outcome = Literal["linked", "held", "already", "person", "elsewhere", "dropped"]
+Outcome = Literal["linked", "held", "already", "person", "unnamed", "elsewhere", "dropped"]
+"""`unnamed`: a link held for a chat user the export does not name, whose id is not a number
+and so is counted, not printed. It is for a person too."""
 
 
 _REFUSED: Final = "this export's link is for a person"
 _NOT_GIVEN: Final = "this export does not give it"
+_TWO_PEOPLE: Final = "two people in the export are one account here"
+
+
+def _two_accounts(accounts: Collection[uuid.UUID]) -> str:
+    return f"their chat ids are {len(accounts)} accounts here"
 
 
 @dataclass(frozen=True)
@@ -237,6 +246,19 @@ def _named(tenant: TenantRow, export: Export) -> dict[str, Identity]:
     }
 
 
+async def _accounts(
+    session: AsyncSession, tenant: TenantRow, users: Iterable[str]
+) -> set[uuid.UUID]:
+    """The accounts these chat users have here."""
+    found = [
+        await find_platform_principal(
+            session, tenant_id=tenant.id, platform=tenant.platform, external_id=user
+        )
+        for user in users
+    ]
+    return {principal.account_id for principal in found if principal is not None}
+
+
 async def _target(
     session: AsyncSession, tenant: TenantRow, export: Export, person: Person
 ) -> _Target | str | None:
@@ -252,25 +274,25 @@ async def _target(
     if not users:
         return None
     who = f"{tenant.platform} user {here[0].shown()}" if len(users) == 1 else person.shown()
-    accounts: set[uuid.UUID] = set()
-    for user in users:
-        found = await find_platform_principal(
-            session, tenant_id=tenant.id, platform=tenant.platform, external_id=user
-        )
-        if found is not None:
-            accounts.add(found.account_id)
+    accounts = await _accounts(session, tenant, users)
     if len(accounts) > 1:
-        return f"{who}: their chat ids are {len(accounts)} accounts here"
+        return f"{who}: {_two_accounts(accounts)}"
     return _Target(who, accounts.pop() if accounts else None, tuple(users))
 
 
 async def _write(
-    session: AsyncSession, tenant: TenantRow, target: _Target, link: _Link
+    session: AsyncSession,
+    tenant: TenantRow,
+    target: _Target,
+    link: _Link,
+    others: Collection[uuid.UUID],
 ) -> list[Result]:
-    """Add one link, once the held ones it settles have gone."""
+    """Add one link, once the held ones it settles have gone. The person may have first written
+    since `_target` looked, so their account is looked up again here. `others` are the accounts
+    the export's people had then."""
 
-    async def drop(why: str, *, keep: str | None = None) -> list[Result]:
-        gone = await external_ids.drop_held_by_import(
+    async def drop(*, keep: str | None = None) -> list[str]:
+        return await external_ids.drop_held_by_import(
             session,
             tenant_id=tenant.id,
             platform=tenant.platform,
@@ -278,30 +300,48 @@ async def _write(
             kind=link.kind,
             keep=keep,
         )
+
+    def dropped(gone: Collection[str], why: str) -> list[Result]:
         return [Result(target.who, link.kind, "dropped", why)] * len(gone)
 
+    async def refuse(why: str) -> list[Result]:
+        return [Result(target.who, link.kind, "person", why), *dropped(await drop(), _REFUSED)]
+
+    accounts = await _accounts(session, tenant, target.users)
+    if len(accounts) > 1:
+        return await refuse(_two_accounts(accounts))
+    account = next(iter(accounts), None)
+    if target.account is None and account in others:
+        return await refuse(_TWO_PEOPLE)
     holders = await external_ids.accounts_with(
         session, tenant_id=tenant.id, kind=link.kind, value=link.value
     )
-    if any(a != target.account for a in holders):
-        refused = Result(target.who, link.kind, "person", "another account here has it; kept")
-        return [refused, *await drop(_REFUSED)]
-    dropped = await drop(_NOT_GIVEN, keep=link.value)
-    users = target.users if target.account is None else target.users[:1]
+    if any(a != account for a in holders):
+        return await refuse("another account here has it; kept")
+    not_given = dropped(await drop(keep=link.value), _NOT_GIVEN)
+    users = target.users if account is None else target.users[:1]
+    added: set[str] = set()
     there: list[ExternalId] = []
     for user in users:
         tie = ExternalId(link.kind, link.value, IMPORTED, None, tenant.platform, user)
         found = await external_ids.add_if_free(
-            session, tenant_id=tenant.id, account_id=target.account, tie=tie
+            session, tenant_id=tenant.id, account_id=account, tie=tie
         )
         if found is not None:
             there.append(found)
+        elif account is None:
+            added.add(user)
     if any(t.value.lower() != link.value.lower() for t in there):
         kept = Result(target.who, link.kind, "person", f"they have another {link.kind}; kept")
-        return [kept, *dropped, *await drop(_REFUSED)]
+        gone = [user for user in await drop() if user not in added]
+        return [kept, *not_given, *dropped(gone, _REFUSED)]
+    if account is not None:
+        # On the account now. Held for a second chat id of theirs, it could come back there
+        # after it was removed from the account on purpose.
+        await drop()
     if len(there) == len(users):
-        return [Result(target.who, link.kind, "already"), *dropped]
-    return [Result(target.who, link.kind, "linked" if target.account else "held"), *dropped]
+        return [Result(target.who, link.kind, "already"), *not_given]
+    return [Result(target.who, link.kind, "held" if account is None else "linked"), *not_given]
 
 
 async def _settle_held(
@@ -322,10 +362,12 @@ async def _settle_held(
             continue
         identity = named.get(user)
         if identity is None:
-            who = f"{tenant.platform} user"
-            who = f"{who} {user}" if source.numeric(user) else f"a {who}"
-            why = "held by an earlier import, and this export does not name them; kept"
-            results.append(Result(who, tie.kind, "person", why))
+            if source.numeric(user):
+                who = f"{tenant.platform} user {user}"
+                why = "held by an earlier import, and this export does not name them; kept"
+                results.append(Result(who, tie.kind, "person", why))
+            else:
+                results.append(Result(tenant.platform, tie.kind, "unnamed"))
             continue
         gone = await external_ids.drop_held_by_import(
             session,
@@ -373,8 +415,7 @@ async def import_links(
         elif why := _skipped(people[link.person]) or unsettled.get((link.person, link.kind)):
             results.append(Result(target.who, link.kind, "person", why))
         elif target.account is not None and accounts[target.account] > 1:
-            why = "two people in the export are one account here"
-            results.append(Result(target.who, link.kind, "person", why))
+            results.append(Result(target.who, link.kind, "person", _TWO_PEOPLE))
         else:
             planned.append((target, link))
     named = _named(tenant, export)
@@ -383,7 +424,8 @@ async def import_links(
         (link.person, link.kind) for _, link in planned
     }
     steps: list[Callable[[AsyncSession], Awaitable[list[Result]]]] = [
-        partial(_write, tenant=tenant, target=target, link=link) for target, link in planned
+        partial(_write, tenant=tenant, target=target, link=link, others=set(accounts))
+        for target, link in planned
     ]
     steps.append(partial(_settle_held, tenant=tenant, named=named, planned=here, refused=refused))
     for step in steps:
@@ -421,7 +463,19 @@ async def run_import(
         elif r.outcome == "dropped":
             gone = "would be removed" if dry_run else "removed"
             out(f"{r.who}: {r.kind}: held link {gone}: {r.why}")
-    count = Counter(r.outcome for r in results)
+    unnamed = Counter((r.who, r.kind) for r in results if r.outcome == "unnamed")
+    for (platform, kind), n in unnamed.items():
+        out(
+            f"{platform}: {kind}: for a person: {n} links held by an earlier import for chat "
+            "users this export does not name; kept"
+        )
+    if unnamed:
+        out(
+            "Theirs are the ones not in the export among: "
+            "SELECT platform_user_id, kind FROM pending_identity_links "
+            f"WHERE tenant_id = '{tenant_id}' AND how = '{IMPORTED}'"
+        )
+    count = Counter("person" if r.outcome == "unnamed" else r.outcome for r in results)
     verb = "Would link" if dry_run else "Linked"
     out(
         f"{verb} {count['linked']} account links; {count['held']} held for people with no "
