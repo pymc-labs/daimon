@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
+from daimon.core.mcp_rpc import sse_lines
 from pydantic import JsonValue
 
 __all__ = [
@@ -227,7 +228,7 @@ def sse_data(lines: Iterable[str]) -> Iterator[str]:
 def _sse_messages(text: str) -> list[JsonValue]:
     """Parse bounded events; ordinary MCP clients also accept a final unterminated event."""
     messages: list[JsonValue] = []
-    for data in sse_data([*text.splitlines(), ""]):
+    for data in sse_data([*sse_lines(text), ""]):
         if len(messages) == MAX_SSE_MESSAGES:
             raise McpCallError("too_large")
         messages.append(strict_json(data))

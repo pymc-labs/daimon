@@ -14,6 +14,7 @@ from daimon_harness.pi_history import (
     from_responses_items,
     is_pi_history,
     open_tool_calls,
+    parse_line,
     to_jsonl,
 )
 from hypothesis import given
@@ -64,6 +65,27 @@ def test_round_trip_keeps_pi_entries_and_names_the_new_directory():
     assert parsed[1:] == PI_WRITTEN[1:], "pi's own entries must pass through unchanged"
     assert parsed[0] == {**HEADER, "cwd": "/pi/abc"}, "pi exits when the header's cwd is missing"
     assert data.endswith(b"\n") and data.count(b"\n") == len(PI_WRITTEN), "one line per entry"
+
+
+def test_from_jsonl_keeps_text_holding_other_line_separators():
+    """pi escapes only what JSON must, so a PDF's or a web page's separators arrive raw."""
+    entry = {"type": "message", "id": "a", "text": "one\u2028two\u2029three\x85four\u2028"}
+    lines = [json.dumps(each, ensure_ascii=False) + "\n" for each in (HEADER, entry)]
+    assert from_jsonl("".join(lines).encode())[1] == entry, "one line is one entry"
+
+
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        (r"a\ud83d", "a?"),
+        (r"\uDE00b", "?b"),
+        (r"\ud83d\ude00", "\U0001f600"),
+        (r"\\ud83d", r"\ud83d"),
+    ],
+)
+def test_parse_line_replaces_only_half_a_character(written: str, read: str):
+    """The journal stores events as UTF-8, so a text pi cut inside an emoji must not reach it."""
+    assert parse_line(f'{{"text":"{written}"}}') == {"text": read}
 
 
 @pytest.mark.parametrize(
