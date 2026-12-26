@@ -108,11 +108,13 @@ ASK_FIRST: Final = (
 WAITING: Final = "These wait for their yes: {names}."
 ASK_FOR_ONE: Final = "To use one, ask first: call use_my_connections with its name."
 OFFER_ONE: Final = "They have no connections. Offer to connect one."
-#: What an agent alone with its person in the web app reads of company data (`AgentUse.away`).
+#: What an agent alone with its person reads of company data where it has none (`AgentUse.away`).
 AWAY: Final = (
-    "Not in the web app's chat: {names}. They can ask you for it in {app}: in a private chat, "
-    "or in a room of its Space."
+    "Does not work here: {names}. They can ask you for it in {app}: in a private chat, or in a "
+    "room of its Space."
 )
+#: What a run reads of its owner's company data where it can use none (`AgentUse.away`).
+NOT_IN_A_RUN: Final = "This kind of run can't use these, even with their yes: {names}."
 #: What ends the list of a run whose owner has something a yes would open.
 ONE_WAITS: Final = "A connection of theirs waits for their yes."
 THEY_ARE_ASKED: Final = "Call use_tool with the name of the one the task needs, and they are asked."
@@ -523,8 +525,8 @@ class AgentUse:
     what the person's yes for one connection would open here: of a task's, only the task's
     owner is told of it. In a person's own turn it is what `named_for_yes` finds. A list shows
     it only by name, in `closing`. `spaces_unread` is `Reached`'s. `elsewhere` is what they have
-    that no yes opens in the web app's chat, as none of its tools works there, and `app` is the
-    workspace's own chat app, where they do."""
+    that no yes opens here, as none of its tools works here, as in the web app's chat, and `app`
+    is the workspace's own chat app, where they do."""
 
     room: Room
     usable: tuple[Reach, ...]
@@ -559,8 +561,11 @@ class AgentUse:
 
     @property
     def away(self) -> str | None:
-        """Where to use what does not work in this chat, for an agent alone with its person."""
+        """What does not work here: for a run, or for an agent alone with its person, who reads
+        where it does."""
         open_there = _not_paused(self.elsewhere)
+        if open_there and self.closed == IN_A_RUN:
+            return NOT_IN_A_RUN.format(names=_named(open_there))
         if not self._alone or not open_there:
             return None
         return AWAY.format(names=_named(open_there), app=self.app)
@@ -683,9 +688,13 @@ async def _read(
     on = on and features.get("agent_connections").value == "on"
     have = await reached(sessions, person, now=now)
     all_of_theirs = _called(have.reaches, rows, own)
-    on_the_web = turn.place.kind == "web"
-    elsewhere = tuple(r for r in all_of_theirs if on_the_web and r.connection.kept_to_spaces)
+    # None of the tools of one kept to its Spaces works there (`door_selection.tool_fit`).
+    nowhere = turn.where == "nowhere"
+    elsewhere = tuple(r for r in all_of_theirs if nowhere and r.connection.kept_to_spaces)
     reaches = [reach for reach in all_of_theirs if reach not in elsewhere]
+    if turn.task is not None and room.kind != "private":
+        # Others read a room: a run names there only what its owner allowed for it.
+        elsewhere = tuple(reach for reach in elsewhere if reach.connection.id in named)
     theirs = await _reached_by_all(sessions, tenant_id, changers, reaches, now)
     usable = [
         replace(reach, reads_only=_only_reads(reach, room))

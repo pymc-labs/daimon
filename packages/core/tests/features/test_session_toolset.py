@@ -118,10 +118,10 @@ _STAGED = ("github_user_access", "spaces")
 _OFF_BY_DEFAULT = ("compute", "long_jobs", "artifacts", *_STAGED)
 
 
-def _snapshot(*, plain: bool = False, **values: str) -> FeatureSnapshot:
-    """A web place with nothing set but the default-Off capabilities turned On, so the
+def _snapshot(*, plain: bool = False, platform: str = "web", **values: str) -> FeatureSnapshot:
+    """A place with nothing set but the default-Off capabilities turned On, so the
     baseline hides nothing; `plain` leaves them at their default (Off)."""
-    place = FeaturePlace(uuid.uuid4(), "web", agent_id="agent_tools", backend="anthropic")
+    place = FeaturePlace(uuid.uuid4(), platform, agent_id="agent_tools", backend="anthropic")
     features = {key: resolve_one(spec, None, place, []) for key, spec in FEATURES.items()}
     if not plain:
         for key in _OFF_BY_DEFAULT:
@@ -202,8 +202,9 @@ def test_an_isolated_agent_gets_the_connection_tools_where_connections_are_open(
     assert needs_chat_session(agent, uses_receiver_session_credentials=False, toolset=open_), (
         "so it gets a credential of its own"
     )
+    assert agent_toolset(_snapshot(), agent) == open_, "a web chat has them with nothing set"
     for closed in (
-        {},
+        {"platform": "cli"},
         CONNECTED | {"connections": "off"},
         CONNECTED | {"agent_connections": "off"},
     ):
