@@ -110,37 +110,41 @@ async def completed_orphan_text(
 
 @dataclass(frozen=True)
 class OrphanCardDecision:
-    """`leave`: the card is already final. `deliver`: put `text` on it. `cut_off`: say so."""
+    """`leave`: the card is already final. `deliver`: put `text` on it. `cut_off`: say so.
+
+    `text` is the finished answer the provider holds, if it holds one.
+    """
 
     action: Literal["leave", "deliver", "cut_off"]
     text: str | None = None
 
     @property
     def interrupts_session(self) -> bool:
-        """Only a cut-off turn may still be running at the provider."""
-        return self.action == "cut_off"
+        """Only a turn that may still be running at the provider is interrupted."""
+        return self.action == "cut_off" and self.text is None
 
 
 async def decide_orphan_card(
     session: AsyncSession,
-    anthropic_client: AsyncAnthropic,
     row: ThreadSessionRow,
     *,
     card_is_working: bool,
+    finished_text: str | None,
 ) -> OrphanCardDecision:
-    """Read the card and the finished text first; then finish, mark cut off, or leave alone.
+    """Finish, mark cut off, or leave alone, given the provider's finished text, if any.
 
     A card that is not showing work already holds its answer or its own notice,
     so it is never overwritten. A working card gets the finished answer when the
     provider holds one, and the cut-off notice otherwise. The people a signed
     read was checked for are lost with the process, so no answer that could hold
-    one is posted.
+    one is posted; the turn is still finished.
     """
     if not card_is_working:
         return OrphanCardDecision("leave")
+    if finished_text is None:
+        return OrphanCardDecision("cut_off")
     if await thread_had_receiver(
         session, tenant_id=row.tenant_id, platform=row.platform, thread_id=row.thread_id
     ):
-        return OrphanCardDecision("cut_off")
-    text = await completed_orphan_text(anthropic_client, row)
-    return OrphanCardDecision("deliver", text) if text else OrphanCardDecision("cut_off")
+        return OrphanCardDecision("cut_off", finished_text)
+    return OrphanCardDecision("deliver", finished_text)

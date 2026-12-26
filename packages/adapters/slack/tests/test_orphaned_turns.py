@@ -487,22 +487,24 @@ async def test_sweep_leaves_a_marker_that_moved_while_the_sweep_was_running(
     )
 
 
-async def test_a_hung_interrupt_does_not_hold_the_sweep(
+async def test_a_provider_that_never_answers_does_not_hold_the_sweep(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Every mention waits on the boot sweep, so an MA endpoint that never
-    answers must cost an orphan the interrupt's own timeout, not the adapter
+    answers must cost an orphan the reads' own timeout and the interrupt's, not the adapter
     client's retry budget (MA_MAX_RETRIES attempts of up to 600 s each)."""
     import asyncio
 
     from anthropic import AsyncAnthropic
     from daimon.core import ma
     from daimon.core.constants import MA_MAX_RETRIES
+    from daimon.core.turn import orphan_card
 
     monkeypatch.setattr(ma, "ORPHAN_INTERRUPT_TIMEOUT_S", 0.05, raising=False)
+    monkeypatch.setattr(orphan_card, "ORPHAN_RESULT_READ_TIMEOUT_S", 0.05)
     fernet_key = Fernet.generate_key().decode()
     await _seed_orphan(
         db_session_factory, fernet_key, team_id="T_RUNNING", ma_session_id="sesn_hung"
@@ -526,7 +528,7 @@ async def test_a_hung_interrupt_does_not_hold_the_sweep(
     async with asyncio.timeout(5):
         await retire_orphaned_turns(runtime, now=_NOW)
 
-    assert calls == ["/v1/sessions/sesn_hung/events"], "the interrupt must have been attempted"
+    assert "/v1/sessions/sesn_hung/events" in calls, "the interrupt must have been attempted"
     assert await list_orphaned_turns(db_session, platform="slack") == [], (
         "the sweep must finish, marker cleared, even though MA never answered"
     )
@@ -687,7 +689,7 @@ async def test_a_card_that_is_rate_limited_once_is_read_again_and_finished(
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
-async def test_a_card_that_stays_unreadable_is_asked_a_few_times_and_then_left_alone(
+async def test_a_card_that_stays_unreadable_is_asked_once_more_and_then_left_alone(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
@@ -711,10 +713,10 @@ async def test_a_card_that_stays_unreadable_is_asked_a_few_times_and_then_left_a
         for (method, url), calls in fake_slack_web_client.mock.requests.items()
         if method == "GET" and "conversations.replies" in str(url)
     ]
-    assert sum(len(calls) for calls in reads) == 3
-    assert len(sleeps.seconds) == 2
+    assert sum(len(calls) for calls in reads) == 2
+    assert len(sleeps.seconds) == 1
     assert not fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
-    assert interrupts.sent == [("sesn_test", "user.interrupt")]
+    assert interrupts.sent == [], "the provider said the turn had finished"
     assert await list_orphaned_turns(db_session, platform="slack") == [], (
         "no turn can run while a row is open, so the row is closed now, not kept for later"
     )
@@ -735,7 +737,7 @@ async def test_a_wait_longer_than_the_budget_is_not_taken(
         payload={"ok": False, "error": "ratelimited"},
         repeat=True,
     )
-    provider, interrupts = _answered_session("sesn_test", answer="Recovered answer")
+    provider, interrupts = _answered_session("sesn_test", answer=None)
     runtime = build_slack_runtime(
         fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
     )
@@ -750,44 +752,85 @@ async def test_a_wait_longer_than_the_budget_is_not_taken(
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 
-async def _hung_workspace(
-    mock: Any, db: async_sessionmaker[AsyncSession], fernet_key: str, *, rows: int
-) -> None:
-    """`rows` orphans in one workspace whose card reads never come back, and one healthy workspace."""
+async def _hung_card_among_working_ones(
+    mock: Any, db: async_sessionmaker[AsyncSession], fernet_key: str, *, hung: int, ok: int
+) -> list[str]:
+    """One workspace with `hung` orphans whose card read never comes back and `ok` working cards."""
     from aioresponses import CallbackResult
 
-    for n in range(rows):
+    for n in range(hung + ok):
         await _seed_orphan(
-            db, fernet_key, team_id="T_HUNG", thread_id=f"{3000 + n}.1", message_id=f"12.{n}"
+            db, fernet_key, team_id="T_BIG", thread_id=f"{3000 + n}.1", message_id=f"{3000 + n}.5"
         )
-    await _seed_orphan(db, fernet_key, team_id="T_QUICK", thread_id="2000.1", message_id="13.1")
     mock.clear()
 
-    async def hung(url: Any, **_kwargs: Any) -> CallbackResult:
-        await asyncio.sleep(60)
-        return CallbackResult(payload={"ok": True, "messages": []})  # pragma: no cover
+    async def card(url: Any, **_kwargs: Any) -> CallbackResult:
+        query = dict(url.query)
+        if int(float(query["ts"])) < 3000 + hung:
+            await asyncio.sleep(60)
+        working = [
+            {"type": "actions", "elements": [{"type": "button", "action_id": "cancel_turn"}]}
+        ]
+        thread = {"ts": query["ts"], "text": "question"}
+        reply = {"ts": query["oldest"], "blocks": working}
+        return CallbackResult(payload={"ok": True, "messages": [thread, reply]})
 
-    mock.get(  # pyright: ignore[reportUnknownMemberType]
-        re.compile(r".*conversations\.replies.*ts=3\d\d\d\.1.*"), callback=hung, repeat=True
-    )
-    _show_card(mock, "13.1", working=True, thread_ts="2000.1")
+    mock.get(_REPLIES, callback=card, repeat=True)  # pyright: ignore[reportUnknownMemberType]
     mock.post(str(_UPDATE_URL), payload=CHAT_OK_PAYLOAD, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+    return [f"{3000 + n}.5" for n in range(hung, hung + ok)]
 
 
-@pytest.mark.parametrize("rows", [2, 12])
-async def test_hung_rows_in_one_workspace_do_not_delay_another_and_the_sweep_ends_at_its_budget(
+async def test_one_hung_card_does_not_cost_its_finished_siblings_their_sessions(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
-    rows: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from daimon.adapters.slack import boot_sweep
     from sqlalchemy import text
 
+    monkeypatch.setattr(boot_sweep, "_FINISH_RESERVE_SECONDS", 0.1)
+
     fernet_key = Fernet.generate_key().decode()
-    await _hung_workspace(
-        fake_slack_web_client.mock, committing_sessionmaker, fernet_key, rows=rows
+    siblings = await _hung_card_among_working_ones(
+        fake_slack_web_client.mock, committing_sessionmaker, fernet_key, hung=1, ok=9
     )
     provider, interrupts = _answered_session("sesn_test", answer="Recovered answer")
+    runtime = build_slack_runtime(
+        fernet_key, committing_sessionmaker, anthropic=build_fake_anthropic(provider)
+    )
+
+    unstopped = await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
+
+    updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
+    assert sorted(u.kwargs["json"]["ts"] for u in updates) == sorted(siblings)
+    assert {json.dumps(u.kwargs["json"]["blocks"]) for u in updates} == {
+        json.dumps([{"type": "markdown", "text": "Recovered answer"}])
+    }
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+    not_live = await db_session.execute(
+        text("SELECT count(*) FROM thread_sessions WHERE status <> 'live'")
+    )
+    assert not_live.scalar_one() == 0, "the provider said all ten had finished"
+    assert unstopped == [] and interrupts.sent == []
+
+
+async def test_turns_still_running_when_time_is_up_have_their_sessions_replaced_and_stopped_later(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    fake_slack_web_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.adapters.slack import boot_sweep
+    from sqlalchemy import text
+
+    monkeypatch.setattr(boot_sweep, "_FINISH_RESERVE_SECONDS", 0.1)
+
+    fernet_key = Fernet.generate_key().decode()
+    await _hung_card_among_working_ones(
+        fake_slack_web_client.mock, committing_sessionmaker, fernet_key, hung=3, ok=0
+    )
+    provider, interrupts = _answered_session("sesn_test", answer=None)
     runtime = build_slack_runtime(
         fernet_key, committing_sessionmaker, anthropic=build_fake_anthropic(provider)
     )
@@ -796,19 +839,14 @@ async def test_hung_rows_in_one_workspace_do_not_delay_another_and_the_sweep_end
     unstopped = await retire_orphaned_turns(runtime, now=_NOW, budget_seconds=0.5)
 
     assert asyncio.get_running_loop().time() - started < 2, "the sweep ends at its budget"
-    updates = fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
-    assert [u.kwargs["json"]["ts"] for u in updates] == ["13.1"], "the healthy workspace finished"
-    assert await list_orphaned_turns(db_session, platform="slack") == [], "every marker is cleared"
-    assert len(unstopped) == rows, "the hung rows' sessions are left for the background stop"
-    dead = (
-        await db_session.execute(
-            text("SELECT count(*) FROM thread_sessions WHERE status <> 'live'")
-        )
-    ).scalar_one()
-    assert dead == rows, "a session that may still run is not reused by the next turn"
-    assert interrupts.sent == [], "the sweep itself stops nothing once time is up"
+    assert await list_orphaned_turns(db_session, platform="slack") == []
+    dead = await db_session.execute(
+        text("SELECT count(*) FROM thread_sessions WHERE status <> 'live'")
+    )
+    assert dead.scalar_one() == 3, "the next turn must not send into a session that may still run"
+    assert interrupts.sent == []
     await stop_orphan_sessions(runtime, unstopped)
-    assert len(interrupts.sent) == rows
+    assert len(interrupts.sent) == 3
 
 
 async def test_a_finished_answer_that_cannot_be_put_on_the_card_is_not_interrupted(
@@ -901,12 +939,14 @@ async def test_a_card_the_sweep_finished_is_not_marked_cut_off_by_the_card_recov
         assert await list_recoverable_turn_card_intents(session, platform="slack") == []
 
 
+@pytest.mark.parametrize("finished", [True, False])
 @pytest.mark.parametrize("why", ["missing_scope", "not_in_channel", "gone"])
 async def test_a_card_that_is_gone_or_cannot_be_read_is_never_written_to(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     fake_slack_web_client: Any,
     why: str,
+    finished: bool,
 ) -> None:
     fernet_key = Fernet.generate_key().decode()
     await _seed_orphan(db_session_factory, fernet_key, team_id="T_NOEDIT", message_id="8.1")
@@ -919,7 +959,9 @@ async def test_a_card_that_is_gone_or_cannot_be_read_is_never_written_to(
         fake_slack_web_client.mock.post(  # pyright: ignore[reportUnknownMemberType]
             str(_UPDATE_URL), payload=CHAT_OK_PAYLOAD, repeat=True
         )
-    provider, interrupts = _answered_session("sesn_test", answer="Recovered answer")
+    provider, interrupts = _answered_session(
+        "sesn_test", answer="Recovered answer" if finished else None
+    )
     runtime = build_slack_runtime(
         fernet_key, db_session_factory, anthropic=build_fake_anthropic(provider)
     )
@@ -928,7 +970,9 @@ async def test_a_card_that_is_gone_or_cannot_be_read_is_never_written_to(
 
     assert not fake_slack_web_client.mock.requests.get(("POST", _UPDATE_URL), [])
     assert not fake_slack_web_client.mock.requests.get(("POST", _POST_URL), [])
-    assert interrupts.sent == [("sesn_test", "user.interrupt")]
+    assert interrupts.sent == ([] if finished else [("sesn_test", "user.interrupt")]), (
+        "only a turn the provider has not finished is interrupted, whatever Slack says"
+    )
     assert await list_orphaned_turns(db_session, platform="slack") == []
 
 

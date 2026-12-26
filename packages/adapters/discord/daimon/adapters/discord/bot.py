@@ -289,7 +289,7 @@ from daimon.core.turn.errors import (
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, short_ref
-from daimon.core.turn.orphan_card import decide_orphan_card
+from daimon.core.turn.orphan_card import completed_orphan_text, decide_orphan_card
 from daimon.core.turn.outcomes import observe_turn, record_refusal
 from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.prepare import (
@@ -2159,11 +2159,16 @@ class DaimonBot(commands.Bot):
                             message = await channel.fetch_message(
                                 int(locked.active_turn_message_id)
                             )
+                            working = is_working_card(message)
                             decision = await decide_orphan_card(
                                 session,
-                                self.runtime.anthropic,
                                 locked,
-                                card_is_working=is_working_card(message),
+                                card_is_working=working,
+                                finished_text=(
+                                    await completed_orphan_text(self.runtime.anthropic, locked)
+                                    if working
+                                    else None
+                                ),
                             )
                             if decision.action == "leave":
                                 # Delivery can precede marker cleanup. Preserve
@@ -2175,7 +2180,7 @@ class DaimonBot(commands.Bot):
                                 )
                                 await session.commit()
                                 return
-                            result = decision.text
+                            result = decision.text if decision.action == "deliver" else None
                             transport = DiscordPostTransport(
                                 self, channel, name="Daimon", avatar_url=None, builtin=False
                             )

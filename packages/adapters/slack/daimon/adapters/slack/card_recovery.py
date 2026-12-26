@@ -26,6 +26,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 _PAGE_LIMIT = 15
 _PAGE_BUDGET = 3
 _PAGE_TIMEOUT_SECONDS = 8.0
+_CARD_READ_TIMEOUT_SECONDS = 4.0
 _PAGE_PACING_SECONDS = 60.0
 _INTENT_TIME_MARGIN_SECONDS = 60
 
@@ -269,7 +270,7 @@ async def read_turn_card(
     unreadable, and a rate limit, an outage or a timeout leaves it unknown.
     """
     try:
-        async with asyncio.timeout(_PAGE_TIMEOUT_SECONDS):
+        async with asyncio.timeout(_CARD_READ_TIMEOUT_SECONDS):
             response = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
                 channel=channel,
                 ts=thread_ts,
