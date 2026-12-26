@@ -11,18 +11,17 @@ A new version moves nothing by itself: the workspaces it finds are held (`tenant
 and their agents go on as before, until an operator who read what would move starts it with
 `daimon connections move`. Then `move_sweep` runs it for every agent, and `before_turn` for one that
 still holds a server when a turn begins, without asking the server anything. `undo` puts all of it
-back and holds the workspace again.
+back and holds the workspace again. Neither messages anyone, then or in a later run: the dry run
+says who is affected, and the operator tells them.
 
 **Goes with the next release.** An install passes through this one and starts the move, so by then
 no definition holds an outside server and no agent waits (`tenants.servers_held` is false and
 `tenants.servers_open_until` empty everywhere):
 
-- the move: this module, `move_sweep`, `move_runs`, `could_ask`, `definitions` and `move_notices`
-  with `chat_cards.follow_connection_requests`' last line, the calls of `before_turn` (chat turns,
-  runs with no chat, `agent_chat`, `daimon sessions`), the scheduler's `server_move`, the command
-  `daimon connections move` with its docs, and `testing.room_readers`;
-- the question who may use a moved server: `chat_cards._used_by` and all that reads `moved` in a
-  request's payload, once no such request is open;
+- the move: this module, `move_sweep`, `move_runs`, `could_ask` and `definitions`, the calls of
+  `before_turn` (chat turns, runs with no chat, `agent_chat`, `daimon sessions`), the scheduler's
+  `server_move`, the command `daimon connections move` with its docs, and `testing.room_readers`;
+- what reads `moved` in a request's payload (`chat_cards`), once no such request is open;
 - the tools as they were: `review._approve_as_found` and `connections.approve_until`, with
   `moved.said`, `Safety`, `level`, `same_terms` and `rules_for`;
 - the turns that were running that day: `moved.still_served` and `Connector.moved_to`;
@@ -40,7 +39,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Final
@@ -65,22 +64,20 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_oauth.connector_tokens import REFRESH_LEASE
 from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.owner_notices import OwnerNotice
 from daimon.core.stores import (
     agent_mcp_credentials,
     agent_owners,
     agent_tool_rules,
     connection_consents,
+    connection_run_asks,
     connector_tokens,
     identity,
     mcp_oauth_flows,
-    routines,
 )
 from daimon.core.stores import connection_moves as moves
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import lock_access_policy
-from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.connection_consents import ConsentKey
 from daimon.core.stores.connection_moves import MoveRow
 from daimon.core.stores.connections import (
@@ -92,7 +89,11 @@ from daimon.core.stores.connections import (
 )
 from daimon.core.stores.domain import AgentMcpCredentialRow, ConnectorTokenRow, TenantRow
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import SERVER_SEPARATOR
+from daimon.core.tool_safety import (
+    SERVER_SEPARATOR,
+    ResolvedAgentToolRule,
+    stricter_agent_tool_rule,
+)
 from daimon.core.web_roles_rules import is_admin, role_of_account
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -100,6 +101,7 @@ log = structlog.get_logger(__name__)
 
 #: How long a server that does not answer has until an admin reviews its tools.
 APPROVE_FOR: Final = timedelta(days=7)
+_ASK: Final = ResolvedAgentToolRule(rule="ask")
 
 
 class NotYet(Exception):
@@ -163,11 +165,8 @@ async def move_agent(
                 return agent
             place = await Place.read(session, deps, tenant_id, agent)
             place = await place.asked_by(asked, agent)
-            lost: dict[uuid.UUID, list[str]] = {}
             for server in servers:
-                for person in await place.connect(server):
-                    lost.setdefault(person, []).append(server.name)
-            await _tell_routine_owners(session, tenant_id, agent_id, lost)
+                await place.connect(server)
 
         def still_there(_: BetaManagedAgentsAgent, now: list[Server]) -> definitions.Change:
             """Only those as they were moved: one edited since is moved the next time."""
@@ -207,7 +206,7 @@ async def keep_data_servers(
             for conn in await store.list_connections(session, tenant_id=tenant_id)
             if conn.signed_server is not None and not conn.withdrawn
         }
-        for server, reads in declared.reads_of(deps.settings.mcp_identity):
+        for server, reads, changes in declared.kinds_of(deps.settings.mcp_identity):
             if (conn := found.get(server.name)) is None:
                 continue
             rows = await moves.list_moves(session, tenant_id=tenant_id, connection_id=conn.id)
@@ -218,7 +217,7 @@ async def keep_data_servers(
                 if listed and str(agent.id) not in kept:
                     place = await Place.read(session, deps, tenant_id, agent)
                     if not place.late:
-                        await place.keep(server, reads, conn, agent)
+                        await place.keep(server, reads, changes, conn, agent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,10 +396,10 @@ class Place:
             moved_at=self.now,
         )
 
-    async def connect(self, server: Server) -> frozenset[uuid.UUID]:
+    async def connect(self, server: Server) -> None:
         """Make the server a connection of the people who could ask the agent, with its key and
         each person's sign-in, and note what the definition held. What an earlier run did is
-        found and kept. Answers with the people who have to sign in again, once."""
+        found and kept."""
         session, tenant_id = self.session, self.tenant_id
         saved = await read_saved(session, tenant_id, self.ours, server.url)
         rows = await moves.list_moves(session, tenant_id=tenant_id, agent_id=self.agent_id)
@@ -415,21 +414,16 @@ class Place:
         # Back in the definition after `undo`: its people get it again.
         again = before is not None and before.undone_at is not None
         new = {"conn": conn is None or again, "mine": mine is None or again}
-        found, lost = conn, frozenset[uuid.UUID]()
+        found = conn
         if conn is None:
             conn = await self._first(server, saved, says, {row.connection_id for row in rows})
-            lost = saved.lost if conn.sign_in == "person" else lost
         if mine is None and saved.holders and conn.sign_in not in ("person", "signed"):
             url = over_https(server.url)
             mine = await self._twin(url, "person", None, says, frozenset()) or await self._add(
                 f"{server.name} (own sign-in)", url, "person", None
             )
         now = says.model_copy(
-            update={
-                "connection_id": conn.id,
-                "own_connection_id": mine and mine.id,
-                "stopped": [] if conn.sign_in == "person" else self._stopped(),
-            }
+            update={"connection_id": conn.id, "own_connection_id": mine and mine.id}
         )
         if again or before is None or _unlike(before, now):
             await moves.save(session, now)
@@ -438,7 +432,9 @@ class Place:
         for each, share in ((conn, new["conn"]), (mine, new["mine"])):
             if each is not None:
                 holds = each.sign_in == "person"
-                await self._hand_over(each, saved.holders if holds else (), share=share)
+                await self._hand_over(
+                    each, saved.holders if holds else (), saved.lost if holds else (), share=share
+                )
                 await self._relevel(each, loosen=found is None and not self.late)
         if conn.url != server.url:
             await agent_tool_rules.follow_server(
@@ -449,12 +445,12 @@ class Place:
                 old_url=server.url,
                 new_url=conn.url,
             )
-        return lost
 
     async def keep(
         self,
         server: SignedIdentityServer,
         reads: Collection[str],
+        changes: Collection[str],
         conn: ConnectionRow,
         agent: BetaManagedAgentsAgent,
     ) -> None:
@@ -464,7 +460,13 @@ class Place:
         only_read = {f"{server.name}{SERVER_SEPARATOR}{tool}": "read" for tool in reads}
         effects = {**safety.policy.effects, **only_read}
         policy = safety.policy.model_copy(update={"effects": effects})
-        safety = safety.model_copy(update={"policy": policy, "asked": False})
+        # What the declaration calls a change asks first, whatever its name says and also where
+        # tool safety is off. A stricter rule of the agent's stays.
+        rules = dict(safety.rules)
+        for tool in changes:
+            if (rule := stricter_agent_tool_rule(rules.get(tool), _ASK)) is not None:
+                rules[tool] = rule
+        safety = safety.model_copy(update={"policy": policy, "asked": False, "rules": rules})
         noted = {"entry": None, "connection_id": conn.id, "safety": safety.model_dump(mode="json")}
         await moves.save(self.session, says.model_copy(update=noted))
         await self._let_in(conn)
@@ -639,10 +641,16 @@ class Place:
                 )
 
     async def _hand_over(
-        self, conn: ConnectionRow, holders: Sequence[ConnectorTokenRow], *, share: bool
+        self,
+        conn: ConnectionRow,
+        holders: Sequence[ConnectorTokenRow],
+        lost: Collection[uuid.UUID],
+        *,
+        share: bool,
     ) -> None:
         """Each person's sign-in, still sealed: of two of one person the newest stays. Then, where
-        `share`, who may use the connection and the yeses that keep what works working."""
+        `share`, who may use the connection and the yeses that keep what works working. The runs
+        of those who sign in again (`lost`) go on after it."""
         signed_in: set[uuid.UUID] = set()
         for held in holders:
             if held.account_id is None:
@@ -666,11 +674,13 @@ class Place:
                 now=self.now,
             )
         if conn.kept_to_spaces:
+            if share:  # as `keep_data_servers`
+                await self._allow_runs(conn, () if self.late else None)
             return
         if share:
             await self._share(conn)
         if share or signed_in:
-            await self._allow(conn, signed_in)
+            await self._allow(conn, signed_in, lost)
 
     async def _share(self, conn: ConnectionRow) -> None:
         """One share to everyone here, or one to each person; where nobody can tell who they are,
@@ -707,18 +717,9 @@ class Place:
                 self.session, tenant_id=self.tenant_id, connection_id=conn.id, outside=True
             )
 
-    def _stopped(self) -> list[str]:
-        """What runs for someone who may not use a connection that everyone who asks may."""
-        people = self.askers.people
-        if people is not None and not people:  # told by the card that asks an admin who may
-            return []
-        return [
-            task.name
-            for task in self.askers.tasks
-            if task.owner is None or (people is not None and task.owner not in people)
-        ]
-
-    async def _allow(self, conn: ConnectionRow, signed_in: Collection[uuid.UUID]) -> None:
+    async def _allow(
+        self, conn: ConnectionRow, signed_in: Collection[uuid.UUID], lost: Collection[uuid.UUID]
+    ) -> None:
         """The channel yeses of an agent kept to channels, for its people and with no person for
         those from outside, each known person's for their private chats, and the standing yes of
         its routines, watches and workflows. What uses a person's own sign-in is allowed only for
@@ -747,40 +748,17 @@ class Place:
                 tenant_id=self.tenant_id, account_id=account_id, agent_id=self.agent_id
             )
             await connection_consents.allow(self.session, key, conn.id)
+        await self._allow_runs(conn, {*signed_in, *lost} if own else owners)
+
+    async def _allow_runs(self, conn: ConnectionRow, owners: Collection[uuid.UUID] | None) -> None:
         await move_runs.allow(
-            self.session, self.tenant_id, self.agent_id, askers.tasks, conn.id, owners
+            self.session, self.tenant_id, self.agent_id, self.askers.tasks, conn.id, owners
         )
 
 
 def _unlike(before: MoveRow, now: MoveRow) -> bool:
-    ignored = {"moved_at", "stopped", "needs", "told_at", "agent_name"}
+    ignored = {"moved_at", "agent_name"}
     return before.model_dump(exclude=ignored) != now.model_dump(exclude=ignored)
-
-
-async def _tell_routine_owners(
-    session: AsyncSession, tenant_id: uuid.UUID, agent_id: str, lost: dict[uuid.UUID, list[str]]
-) -> None:
-    """One message to each person who has to sign in again and has a routine of this agent, as
-    nobody is there to see the sign-in card when it runs. Everyone else gets the card."""
-    if not lost:
-        return
-    names: dict[str, list[str]] = {}
-    for account_id, servers in lost.items():
-        account = await get_account_with_tenant(session, account_id=account_id)
-        if account is not None and account.platform_user_id is not None:
-            names[account.platform_user_id] = servers
-    for routine in await routines.list_routines_for_tenant(session, tenant_id=tenant_id):
-        owner = routine.created_by_user_id
-        if not routine.enabled or routine.agent_id != agent_id or owner not in names:
-            continue
-        servers = " and ".join(names[owner])
-        notice = OwnerNotice(
-            title="Sign in again",
-            body=f"{routine.agent_name} uses {servers} with your sign-in, and Daimon can no "
-            f"longer renew it. Before the next run, ask {routine.agent_name} for something "
-            f"from {servers} and sign in when it asks you to.",
-        )
-        await routines.queue_owner_notice(session, routine.id, asdict(notice), owner=owner)
 
 
 @dataclass(frozen=True, slots=True)
@@ -886,6 +864,8 @@ async def _take_back(session: AsyncSession, tenant_id: uuid.UUID, connection_id:
     for share in await store.list_shares(session, tenant_id=tenant_id):
         if share.connection_id == connection_id and not (share.requested_by or share.decided_by):
             await store.drop_share(session, tenant_id=tenant_id, share_id=share.id)
+    # The definition holds the server again, so the runs that lose the connection lose nothing.
+    await connection_run_asks.silence(session, tenant_id=tenant_id, connection_id=connection_id)
     await store.set_outside(
         session, tenant_id=tenant_id, connection_id=connection_id, outside=False
     )

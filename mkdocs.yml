@@ -31,6 +31,7 @@ nav:
       - GitHub: github.md
       - MCP servers: mcp-servers.md
       - Connections: connections.md
+      - Connection messages: connection-messages.md
       - Skills served by MCP servers: mcp-skills.md
       - Door package: door-package.md
       - Claude Code plugin: plugin.md

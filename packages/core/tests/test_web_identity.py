@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
+from daimon.core.stores import external_ids
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores.domain import Role
+from daimon.core.stores.external_ids import EMAIL, IMPORTED, ExternalId
 from daimon.core.turn_hold import RequesterOrg
-from daimon.core.web_identity import VerifiedIdentity, WebPrincipal, resolve_web_people
-from daimon.testing.factories import make_tenant
+from daimon.core.web_identity import (
+    VerifiedIdentity,
+    WebPrincipal,
+    link_web_identity,
+    resolve_web_people,
+)
+from daimon.testing.factories import make_tenant, make_web_person
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -38,6 +46,33 @@ async def test_sign_in_makes_a_member_on_the_chat_principal_of_each_reached_work
     assert [(i.provider, i.issuer, i.subject) for i in stored] == [("discord", "", "u-1")], (
         "the Discord identity is kept with no issuer"
     )
+
+
+async def test_linking_a_chat_id_to_an_existing_web_account_leaves_its_held_links_held(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A deliberate difference from a first message, which makes the account: here nothing is
+    made, so the links wait for the next import."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="g-1")
+    person = await make_web_person(db_session, tenant=tenant)
+    tie = ExternalId(EMAIL, "held@example.com", IMPORTED, None, "discord", "u-1")
+    await external_ids.add_if_free(db_session, tenant_id=tenant.id, account_id=None, tie=tie)
+    await db_session.commit()
+
+    linked = await link_web_identity(
+        db_session_factory,
+        person=person,
+        identity=_identity(("g-1", "Acme")),
+        now=datetime(2026, 12, 26, tzinfo=UTC),
+    )
+
+    assert linked.account_id == person.account_id
+    async with db_session_factory() as session:
+        assert await external_ids.get(session, account_id=person.account_id, kind=EMAIL) is None
+        held = await external_ids.held(
+            session, tenant_id=tenant.id, platform="discord", platform_user_id="u-1"
+        )
+    assert [t.value for t in held] == ["held@example.com"]
 
 
 async def test_sign_in_stores_the_email_it_carries_and_keeps_it_when_a_later_one_has_none(

@@ -19,8 +19,9 @@ from typing import Final, Literal
 
 from daimon.core._models import ConnectionRunAsk, Tenant
 from daimon.core.stores import CLAIM_LAPSES, claimable, locked_batch_ids
+from daimon.core.stores.connection_requests import TELL_FOR
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, delete, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +31,12 @@ TABLES: Final[tuple[str, ...]] = ("connection_run_asks",)
 TaskKind = Literal["routine", "watch", "workflow"]
 TASKS: Final[tuple[str, ...]] = ("routine", "watch", "workflow")
 AskState = Literal["pending", "allowed", "declined", "failed"]
+#: What makes a row new again: it came up now and nobody was told.
+_RAISED: Final[dict[str, object]] = {
+    "created_at": func.now(),
+    "carded_at": None,
+    "retry_at": None,
+}
 
 
 class RunAskRow(BaseModel):
@@ -56,9 +63,10 @@ async def open_ask(
     kind: TaskKind,
     place_id: str,
     connection_id: uuid.UUID,
+    state: Literal["pending", "declined"] = "pending",
 ) -> bool:
-    """Note that the task lacks the yes. True the first time, when its owner is to be asked;
-    False when it was asked before, whatever they answered."""
+    """Note that the task lacks the yes. True the first time, when its owner is to be asked
+    (never, for `declined`); False when it was asked before, whatever they answered."""
     made = await session.scalar(
         insert(ConnectionRunAsk)
         .values(
@@ -68,6 +76,7 @@ async def open_ask(
             kind=kind,
             place_id=place_id,
             connection_id=connection_id,
+            state=state,
         )
         .on_conflict_do_nothing(constraint="uq_connection_run_asks_task")
         .returning(ConnectionRunAsk.id)
@@ -104,7 +113,7 @@ async def settle(
     tells whoever is to know."""
     values: dict[str, object] = {"state": state, "account_id": account_id}
     if state == "failed":
-        values |= {"carded_at": None, "retry_at": None}
+        values |= _RAISED
     await session.execute(
         insert(ConnectionRunAsk)
         .values(
@@ -124,7 +133,20 @@ async def fail_allowed(session: AsyncSession, *conditions: ColumnElement[bool]) 
     await session.execute(
         update(ConnectionRunAsk)
         .where(ConnectionRunAsk.state == "allowed", *conditions)
-        .values(state="failed", carded_at=None, retry_at=None)
+        .values(state="failed", **_RAISED)
+    )
+
+
+async def silence(session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> None:
+    """Nobody is asked or told about the tasks that lack the connection."""
+    await session.execute(
+        update(ConnectionRunAsk)
+        .where(
+            ConnectionRunAsk.tenant_id == tenant_id,
+            ConnectionRunAsk.connection_id == connection_id,
+            ConnectionRunAsk.state.in_(("pending", "failed")),
+        )
+        .values(state="declined")
     )
 
 
@@ -166,13 +188,14 @@ async def claim_uncarded(
     session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
 ) -> list[RunAskRow]:
     """Asks on `platform` whose message has not gone out (to the owner for `pending`; for
-    `failed`, to the owner or, with none, the admins), claimed (`carded_at` set; one not `sent`
-    within `CLAIM_LAPSES` is claimed again)."""
+    `failed`, to whom `run_cards.tell` says) and that came up within `TELL_FOR`, claimed
+    (`carded_at` set; one not `sent` within `CLAIM_LAPSES` is claimed again)."""
     ids = locked_batch_ids(
         select(ConnectionRunAsk.id)
         .where(
             ConnectionRunAsk.state.in_(("pending", "failed")),
             claimable(ConnectionRunAsk.carded_at, ConnectionRunAsk.retry_at, now),
+            ConnectionRunAsk.created_at >= func.now() - TELL_FOR,
             ConnectionRunAsk.tenant_id.in_(
                 select(Tenant.id).where(Tenant.platform == platform, Tenant.archived_at.is_(None))
             ),
@@ -223,5 +246,6 @@ __all__ = [
     "open_ask",
     "sent",
     "settle",
+    "silence",
     "unclaim",
 ]

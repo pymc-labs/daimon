@@ -14,6 +14,7 @@ from daimon.core.connections import chat_cards, standing
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.posted_controls import PostedCard
 from daimon.core.purge import purge_account
+from daimon.core.stores import connection_run_asks as run_asks
 from daimon.core.stores import connections as store
 from daimon.core.stores.accounts import get_account, set_role
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -114,11 +115,11 @@ async def _run_of(session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
     return row.workflow_id, row.run_as_account_id
 
 
-async def test_a_step_whose_owner_was_erased_tells_the_admins_what_the_workflow_lost(
+async def test_a_step_whose_owner_was_erased_messages_nobody(
     db_session: AsyncSession,
 ) -> None:
     """A run already under way outlives the erasure of the person it runs for: its next call
-    finds nobody, and the admins hear once which workflow lost which connection."""
+    is refused, and no admin is messaged: the workflow's page shows what it lost."""
     scene, held, step = await _step(db_session, None)
     turns, sm = scene.turns, scene.sessions
     async with sm.begin() as session:
@@ -151,9 +152,10 @@ async def test_a_step_whose_owner_was_erased_tells_the_admins_what_the_workflow_
             held.deps.changes, turns.runtime.settings, platform="discord", send=send,
             links=links, now=datetime.now(UTC),
         )  # fmt: skip
-    assert [(user, text.split(" cannot")[1]) for user, text in sent if "cannot" in text] == [
-        ("u-ana", " use Docs any more")
-    ], "once, to the admin"
+    assert sent == []
+    async with sm() as session:
+        asks = await run_asks.list_for_task(session, kind="workflow", place_id=str(workflow))
+    assert [ask.state for ask in asks] == ["failed"], "the page still shows it"
 
 
 async def test_a_step_reaches_a_connection_of_its_owner_only_with_the_workflow_s_yes(

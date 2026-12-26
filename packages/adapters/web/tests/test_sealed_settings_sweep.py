@@ -315,6 +315,11 @@ EXEMPT: dict[str, str] = {
         "the reader's own request, whose agent and channel the chat fixed when it asked"
     ),
     "POST /api/integrations/connections/requests/{request_id}/decision": _CONNECTION,
+    "PUT /api/integrations/connections/messages/{kind}": (
+        "the reader's own choice of the private messages they get"
+    ),
+    "PUT /api/integrations/connections/messages/{kind}/people/{account_id}": _CONNECTION,
+    "DELETE /api/integrations/connections/messages/{kind}/people/{account_id}": _CONNECTION,
     "PATCH /api/integrations/connections/{connection_id}": _CONNECTION,
     "DELETE /api/integrations/connections/{connection_id}": _CONNECTION,
     "PUT /api/integrations/connections/{connection_id}/key": _CONNECTION,
