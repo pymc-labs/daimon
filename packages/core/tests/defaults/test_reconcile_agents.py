@@ -29,6 +29,7 @@ from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic as build_fake_anthropic_http
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TENANT_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 
@@ -818,6 +819,53 @@ async def test_reconcile_agent_leaves_the_memory_store_out_of_the_guidance_when_
     router.add("POST", r"/v1/agents", on_create)
 
     await _reconcile_agent(build_fake_anthropic_http(router.dispatch), spec)
+
+    system = created_payload["system"]
+    assert "/mnt/memory" not in system and "/mnt/session/uploads" in system
+
+
+async def test_a_new_agent_follows_a_workspace_that_turned_memory_off(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A new agent has no agent id yet; the workspace's own rows still decide its guidance."""
+    from daimon.core.features.snapshot import CACHE
+    from daimon.core.stores.feature_values import FeatureTarget, set_feature_value
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session)
+    for key in ("memory_shared", "memory_personal", "memory_channel"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="off",
+            locked=False,
+            set_by=None,
+            surface="web",
+        )
+    await db_session.commit()
+    CACHE.clear()
+    spec = _agent_spec()
+    router = _router_with_agents([])
+    created_payload: dict[str, Any] = {}
+
+    def on_create(req: httpx.Request, _m: object) -> httpx.Response:
+        created_payload.update(json.loads(req.content))
+        return httpx.Response(
+            200, json=_tagged_agent(id_="ag_new", name=spec.name, tenant_id=tenant.id)
+        )
+
+    router.add("POST", r"/v1/agents", on_create)
+
+    await reconcile_agent(
+        build_fake_anthropic_http(router.dispatch),
+        spec,
+        tenant_id=tenant.id,
+        dry_run=False,
+        door_names=frozenset(),
+        sessions=db_session_factory,
+    )
 
     system = created_payload["system"]
     assert "/mnt/memory" not in system and "/mnt/session/uploads" in system
