@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime as dt
 import re
 import uuid
@@ -17,12 +18,12 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.domain import TurnCardIntentRow
+from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
     list_recoverable_turn_card_intents,
     record_turn_card_message,
 )
-from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import build_slack_runtime
@@ -349,50 +350,41 @@ async def test_known_message_id_uses_its_bounded_timestamp_window_after_expiry(
     assert remaining == []
 
 
-async def test_cancellation_closes_recovery_client_session(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    fake_slack_web_client: Any,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("ends", ["finished", "cancelled"])
+async def test_recovery_leaves_the_connection_every_slack_call_uses_open(
+    db_session_factory: async_sessionmaker[AsyncSession], fake_slack_web_client: Any, ends: str
 ) -> None:
+    """Every client of the process shares it: closed, the bot answers nobody until a restart."""
     intent = await _create_intent(db_session_factory)
     clock = _Clock(intent.created_at + dt.timedelta(seconds=1))
-    runtime = build_slack_runtime(Fernet.generate_key().decode(), db_session_factory)
-    fake_slack_web_client.mock.clear()
-    fake_slack_web_client.mock.get(
-        _REPLIES,
-        status=429,
-        headers={"Retry-After": "90"},
-        payload={"ok": False, "error": "ratelimited"},
-    )
-    sleep_started = asyncio.Event()
-    never = asyncio.Event()
-    session = aiohttp.ClientSession()
-    recovery_client = AsyncWebClient(token="xoxb-test", session=session)
-
-    async def hold_retry(_seconds: float) -> None:
-        sleep_started.set()
-        await never.wait()
-
-    async def resolve(_runtime: SlackRuntime, *, team_id: str) -> Any:
-        assert team_id == _TEAM_ID
-        return recovery_client
-
-    monkeypatch.setattr(boot_sweep, "resolve_web_client", resolve)
-    task = asyncio.create_task(
-        recover_slack_card_intents(
-            runtime,
-            [intent],
-            sleep=hold_retry,
-            now=clock.now,
-            monotonic=clock.monotonic,
+    key = Fernet.generate_key()
+    async with db_session_factory.begin() as db:
+        await upsert_slack_bot_token(
+            db, team_id=_TEAM_ID, encrypted_token=Fernet(key).encrypt(b"xoxb-test")
         )
-    )
-    await asyncio.wait_for(sleep_started.wait(), timeout=2)
-    assert not session.closed
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert session.closed, "cancellation must close the per-tenant Slack HTTP session"
+    fake_slack_web_client.mock.clear()
+    fake_slack_web_client.mock.get(_REPLIES, payload=_page([]), repeat=True)
+    waiting = asyncio.Event()
+
+    async def wait(seconds: float) -> None:
+        waiting.set()
+        await (asyncio.Event().wait() if ends == "cancelled" else clock.sleep(seconds))
+
+    async with aiohttp.ClientSession() as shared:
+        runtime = dataclasses.replace(
+            build_slack_runtime(key.decode(), db_session_factory), slack_http=shared
+        )
+        recovery = asyncio.create_task(
+            recover_slack_card_intents(
+                runtime, [intent], sleep=wait, now=clock.now, monotonic=clock.monotonic
+            )
+        )
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        if ends == "cancelled":
+            recovery.cancel()
+        [ended] = await asyncio.gather(recovery, return_exceptions=True)
+        assert isinstance(ended, asyncio.CancelledError) if ends == "cancelled" else ended is None
+        assert not shared.closed
 
 
 async def test_indeterminate_search_keeps_intent_recoverable(
